@@ -1329,6 +1329,768 @@ TESTS = {
         mov eax, 0x00C0FFEE
         ret
     """, [1, 25]),
+
+    "m11a_rcl_rcr_cf_ops": ("""
+        bits 32
+        org 0x10010
+        xor ebx, ebx
+        mov edi, 0x20800
+        mov dword [edi], 0x12345678
+        ; CLC / STC / CMC verification
+        stc
+        adc ebx, 10
+        clc
+        adc ebx, 20
+        cmc
+        adc ebx, 30
+        cmc
+        adc ebx, 40
+        ; RCL / RCR by 1 and imm8 on 32, 16, 8 bits + memory RMW
+        mov eax, 0x89ABCDEF
+        stc
+        rcl eax, 1
+        adc ebx, eax
+        rcr eax, 1
+        adc ebx, eax
+        stc
+        rcl eax, 5
+        adc ebx, eax
+        rcr eax, 13
+        adc ebx, eax
+        stc
+        rcl ax, 1
+        adc ebx, eax
+        rcr ax, 7
+        adc ebx, eax
+        stc
+        rcl al, 1
+        adc ebx, eax
+        rcr ah, 3
+        adc ebx, eax
+        stc
+        rcl dword [edi], 3
+        adc ebx, [edi]
+        rcr word [edi], 5
+        adc ebx, [edi]
+        rcl byte [edi], 2
+        adc ebx, [edi]
+        ; RCL / RCR by CL across edge counts (0, 1, 7, 8, 9, 16, 17, 31, 32)
+        mov dword [edi+16], 0
+        mov dword [edi+20], 1
+        mov dword [edi+24], 7
+        mov dword [edi+28], 8
+        mov dword [edi+32], 9
+        mov dword [edi+36], 16
+        mov dword [edi+40], 17
+        mov dword [edi+44], 31
+        mov dword [edi+48], 32
+        xor esi, esi
+    .lp:
+        mov ecx, [edi + 16 + esi*4]
+        mov eax, 0xA5C39671
+        stc
+        rcl eax, cl
+        adc ebx, eax
+        rol ebx, 3
+        mov eax, 0xA5C39671
+        clc
+        rcr eax, cl
+        adc ebx, eax
+        mov eax, 0x55AA1234
+        stc
+        rcl ax, cl
+        adc ebx, eax
+        mov eax, 0x55AA1234
+        stc
+        rcr ax, cl
+        adc ebx, eax
+        mov eax, 0x112233C5
+        stc
+        rcl al, cl
+        adc ebx, eax
+        mov eax, 0x112233C5
+        clc
+        rcr al, cl
+        adc ebx, eax
+        inc esi
+        cmp esi, 9
+        jne .lp
+        mov eax, ebx
+        hlt
+    """, [25]),
+
+    "m11a_shld_shrd_cl": ("""
+        bits 32
+        org 0x10010
+        xor ebx, ebx
+        mov edi, 0x20900
+        mov dword [edi+0],  0
+        mov dword [edi+4],  1
+        mov dword [edi+8],  5
+        mov dword [edi+12], 15
+        mov dword [edi+16], 16
+        mov dword [edi+20], 23
+        mov dword [edi+24], 31
+        mov dword [edi+28], 32
+        xor esi, esi
+    .lp:
+        mov ecx, [edi + esi*4]
+        mov eax, 0x12345678
+        mov edx, 0x9ABCDEF0
+        stc
+        shld eax, edx, cl
+        adc ebx, eax
+        lahf
+        and eax, 0x0000D500
+        xor ebx, eax
+        mov eax, 0x12345678
+        clc
+        shrd eax, edx, cl
+        adc ebx, eax
+        ; Memory RMW SHLD / SHRD by CL (32-bit & 16-bit)
+        mov dword [edi+64], 0xF0E1D2C3
+        mov edx, 0x5A6B7C8D
+        shld dword [edi+64], edx, cl
+        adc ebx, [edi+64]
+        shrd dword [edi+64], edx, cl
+        adc ebx, [edi+64]
+        ; 16-bit SHLD/SHRD by CL (counts <= 16; preserves upper 16 bits!)
+        cmp ecx, 16
+        ja .skip16
+        mov eax, 0xCAFE1357
+        mov edx, 0xBEEF2468
+        shld ax, dx, cl
+        adc ebx, eax
+        mov eax, 0xCAFE1357
+        shrd ax, dx, cl
+        adc ebx, eax
+        mov dword [edi+68], 0x11223344
+        shld word [edi+68], dx, cl
+        adc ebx, [edi+68]
+        shrd word [edi+68], dx, cl
+        adc ebx, [edi+68]
+    .skip16:
+        inc esi
+        cmp esi, 8
+        jne .lp
+        mov eax, ebx
+        hlt
+    """, [25]),
+
+    "m11a_bcd_xlat": ("""
+        bits 32
+        org 0x10010
+        xor ebx, ebx
+        ; DAA: 0x35 + 0x48 = 0x7D -> DAA -> 0x83, CF=0; 0x79 + 0x45 -> 0x24, CF=1
+        mov eax, 0x12345635
+        add al, 0x48
+        daa
+        adc ebx, eax
+        mov eax, 0x12345679
+        add al, 0x45
+        daa
+        adc ebx, eax
+        ; DAS: 0x83 - 0x48 -> 0x35; 0x24 - 0x45 -> 0x79, CF=1
+        mov eax, 0xAABBCC83
+        sub al, 0x48
+        das
+        adc ebx, eax
+        mov eax, 0xAABBCC24
+        sub al, 0x45
+        das
+        adc ebx, eax
+        ; AAA / AAS
+        mov eax, 0xDEAD0108
+        add al, 0x07
+        aaa
+        adc ebx, eax
+        mov eax, 0xBEEF0302
+        sub al, 0x05
+        aas
+        adc ebx, eax
+        ; AAM / AAD (default 10 & custom base 16 / 7)
+        mov eax, 0xCAFE0059        ; 89 -> AH=8, AL=9
+        aam
+        xor ebx, eax
+        mov eax, 0xCAFE00FE        ; 254 / 16 -> AH=15, AL=14
+        db 0xD4, 0x10
+        xor ebx, eax
+        mov eax, 0xFACE0407        ; 4*10 + 7 = 47 = 0x2F, AH=0
+        aad
+        xor ebx, eax
+        mov eax, 0xFACE0503        ; 5*7 + 3 = 38 = 0x26, AH=0
+        db 0xD5, 0x07
+        xor ebx, eax
+        ; XLATB
+        mov edi, 0x20A00
+        mov ecx, 0
+    .fill:
+        mov eax, ecx
+        imul eax, eax, 37
+        xor eax, 0x5A
+        mov [edi + ecx], al
+        inc ecx
+        cmp ecx, 256
+        jne .fill
+        mov ebx, edi
+        xor esi, esi
+        mov edx, 0x11223300
+        mov ecx, 16
+    .xlp:
+        mov eax, edx
+        xlatb
+        rol esi, 5
+        xor esi, eax
+        add edx, 13
+        dec ecx
+        jnz .xlp
+        mov eax, esi
+        hlt
+    """, [25]),
+
+    "m11a_loop_jcxz_op16_fix": ("""
+        bits 32
+        org 0x10010
+        xor ebx, ebx
+        ; JECXZ taken & not-taken
+        xor ecx, ecx
+        jecxz .was_zero
+        mov ebx, 0xBAD00001
+    .was_zero:
+        add ebx, 0x11
+        mov ecx, 5
+        jecxz .bad_zero
+        jmp .ok_nz
+    .bad_zero:
+        mov ebx, 0xBAD00002
+    .ok_nz:
+        ; LOOP must NOT touch flags (verify CF/ZF preserved!)
+        stc
+        xor edx, edx
+    .l1:
+        adc edx, ecx
+        loop .l1
+        adc ebx, edx
+        ; LOOPE: scan matching bytes
+        mov edi, 0x20B00
+        mov dword [edi], 0x99414141
+        mov esi, edi
+        mov ecx, 4
+    .l2:
+        cmp byte [esi], 0x41
+        inc esi
+        loope .l2
+        xor ebx, ecx
+        xor ebx, esi
+        ; LOOPNE: scan until matching byte
+        mov esi, edi
+        mov ecx, 4
+    .l3:
+        cmp byte [esi], 0x99
+        inc esi
+        loopne .l3
+        xor ebx, ecx
+        xor ebx, esi
+        ; CBW / CWD / 16-bit MOVZX / MOVSX / 16-bit LEA / POP r16 / POP [mem] / POP [esp+4]
+        mov eax, 0x12345685
+        cbw                         ; AX = 0xFF85, upper EAX = 0x1234 preserved!
+        xor ebx, eax
+        mov edx, 0x55667788
+        cwd                         ; DX = 0xFFFF, upper EDX = 0x5566 preserved!
+        xor ebx, edx
+        mov eax, 0xAAAA0000
+        mov cl, 0xFE
+        movzx ax, cl                ; AX = 0x00FE, upper EAX = 0xAAAA preserved!
+        xor ebx, eax
+        movsx ax, cl                ; AX = 0xFFFE, upper EAX = 0xAAAA preserved!
+        xor ebx, eax
+        mov byte [edi+16], 0x83
+        mov eax, 0xBBBB0000
+        movzx ax, byte [edi+16]
+        xor ebx, eax
+        movsx ax, byte [edi+16]
+        xor ebx, eax
+        mov eax, 0xCCCC0000
+        lea ax, [edi + 0x1234]      ; 16-bit LEA preserves upper 16 bits!
+        xor ebx, eax
+        ; POP r16 preserves upper 16 bits; POP [mem] & POP [esp+4] (post-inc ESP!)
+        mov eax, 0xDEAD0000
+        push word 0xBEEF
+        pop ax                      ; EAX MUST be 0xDEADBEEF!
+        xor ebx, eax
+        push dword 0xCAFEBABE
+        pop dword [edi+24]
+        xor ebx, [edi+24]
+        sub esp, 16
+        mov dword [esp],   0x13579BDF
+        mov dword [esp+4], 0x00000000
+        mov dword [esp+8], 0x00000000
+        pop dword [esp+4]           ; Intel SDM: ESP+=4 first, writes to NEW [esp+4] = OLD [esp+8]!
+        xor ebx, [esp]              ; old [esp+4] -> still 0
+        xor ebx, [esp+4]            ; old [esp+8] -> 0x13579BDF!
+        add esp, 12
+        mov eax, ebx
+        hlt
+    """, [25]),
+
+    "m11a_x87_consts_fxam_misc": ("""
+        bits 32
+        org 0x10010
+        sub esp, 64
+        xor ebx, ebx
+        ; Verify all 7 x87 constants bit-exact via FSTP tword
+        fld1
+        fstp tword [esp]
+        xor ebx, [esp]
+        xor ebx, [esp+4]
+        movzx eax, word [esp+8]
+        xor ebx, eax
+        fldl2t
+        fstp tword [esp]
+        rol ebx, 3
+        xor ebx, [esp]
+        xor ebx, [esp+4]
+        movzx eax, word [esp+8]
+        xor ebx, eax
+        fldl2e
+        fstp tword [esp]
+        rol ebx, 3
+        xor ebx, [esp]
+        xor ebx, [esp+4]
+        movzx eax, word [esp+8]
+        xor ebx, eax
+        fldpi
+        fstp tword [esp]
+        rol ebx, 3
+        xor ebx, [esp]
+        xor ebx, [esp+4]
+        movzx eax, word [esp+8]
+        xor ebx, eax
+        fldlg2
+        fstp tword [esp]
+        rol ebx, 3
+        xor ebx, [esp]
+        xor ebx, [esp+4]
+        movzx eax, word [esp+8]
+        xor ebx, eax
+        fldln2
+        fstp tword [esp]
+        rol ebx, 3
+        xor ebx, [esp]
+        xor ebx, [esp+4]
+        movzx eax, word [esp+8]
+        xor ebx, eax
+        fldz
+        fstp tword [esp]
+        rol ebx, 3
+        xor ebx, [esp]
+        xor ebx, [esp+4]
+        movzx eax, word [esp+8]
+        xor ebx, eax
+        ; FXAM + FNSTSW m16 across +0, -0, +pi, -pi
+        fldz
+        fxam
+        fnstsw [esp+16]
+        movzx eax, word [esp+16]
+        and eax, 0x4700             ; C3, C2, C1, C0
+        rol ebx, 4
+        xor ebx, eax
+        fchs
+        fxam
+        fnstsw ax
+        and eax, 0x4700
+        rol ebx, 4
+        xor ebx, eax
+        fstp st0
+        fldpi
+        fxam
+        fnstsw [esp+16]
+        movzx eax, word [esp+16]
+        and eax, 0x4700
+        rol ebx, 4
+        xor ebx, eax
+        fchs
+        fxam
+        fnstsw ax
+        and eax, 0x4700
+        rol ebx, 4
+        xor ebx, eax
+        fstp st0
+        ; FRNDINT across RN / RD / RU / RZ on +3.5 and -3.5
+        mov dword [esp+32], 0x00000000
+        mov dword [esp+36], 0x400C0000 ; +3.5
+        mov dword [esp+40], 0x00000000
+        mov dword [esp+44], 0xC00C0000 ; -3.5
+        fnstcw [esp+48]
+        xor ecx, ecx
+    .rlp:
+        mov ax, [esp+48]
+        and ax, 0xF3FF
+        mov dx, cx
+        shl dx, 10
+        or ax, dx
+        mov [esp+52], ax
+        fldcw [esp+52]
+        fld qword [esp+32]
+        frndint
+        fistp dword [esp+20]
+        rol ebx, 5
+        xor ebx, [esp+20]
+        fld qword [esp+40]
+        frndint
+        fistp dword [esp+20]
+        rol ebx, 5
+        xor ebx, [esp+20]
+        inc ecx
+        cmp ecx, 4
+        jne .rlp
+        fldcw [esp+48]
+        ; FXTRACT on -6.5 -> ST(0)=-1.625, ST(1)=2.0
+        mov dword [esp+32], 0x00000000
+        mov dword [esp+36], 0xC01A0000 ; -6.5
+        fld qword [esp+32]
+        fxtract
+        fstp qword [esp+24]            ; sig = -1.625
+        xor ebx, [esp+24]
+        xor ebx, [esp+28]
+        fstp qword [esp+24]            ; exp = +2.0
+        xor ebx, [esp+24]
+        xor ebx, [esp+28]
+        ; FSCALE: 1.5 * 2^-3 = 0.1875; -1.25 * 2^5 = -40.0
+        mov dword [esp+32], -3
+        fild dword [esp+32]            ; st1 = -3
+        mov dword [esp+32], 0x00000000
+        mov dword [esp+36], 0x3FF80000 ; 1.5
+        fld qword [esp+32]             ; st0 = 1.5
+        fscale
+        fstp qword [esp+24]
+        fstp st0
+        xor ebx, [esp+24]
+        xor ebx, [esp+28]
+        mov dword [esp+32], 5
+        fild dword [esp+32]
+        mov dword [esp+32], 0x00000000
+        mov dword [esp+36], 0xBFF40000 ; -1.25
+        fld qword [esp+32]
+        fscale
+        fistp dword [esp+20]
+        fstp st0
+        xor ebx, [esp+20]
+        ; FDECSTP / FINCSTP / FNOP
+        fnop
+        fldpi
+        fdecstp
+        fincstp
+        fstp dword [esp+20]
+        xor ebx, [esp+20]
+        add esp, 64
+        mov eax, ebx
+        hlt
+    """, [25]),
+
+    "m11a_x87_fp80_fist16_clamp": ("""
+        bits 32
+        org 0x10010
+        sub esp, 64
+        xor ebx, ebx
+        mov edi, 0x20C00
+        ; Store 2 raw 80-bit values (normal + negative odd mantissa) & test SIB FLD/FSTP tword!
+        mov dword [edi+0],  0x2168C235
+        mov dword [edi+4],  0xC90FDAA2
+        mov word  [edi+8],  0x4000       ; +pi exact ext80
+        mov dword [edi+16], 0xDEADBEEF
+        mov dword [edi+20], 0xA55A5AA5
+        mov word  [edi+24], 0xC003       ; -16.xxx exact ext80
+        mov esi, 2
+        fld tword [edi]                  ; back-to-back FLD m80fp!
+        fld tword [edi + esi*8]          ; SIB [edi + 16]!
+        faddp st1, st0
+        fstp tword [edi + esi*8 + 16]    ; SIB FSTP m80fp -> [edi+32]
+        xor ebx, [edi+32]
+        xor ebx, [edi+36]
+        movzx eax, word [edi+40]
+        xor ebx, eax
+        ; FISTP word overflow clamp (+100000 -> 0x8000, -40000 -> 0x8000, +32767 -> 0x7FFF)
+        mov dword [esp], 100000
+        fild dword [esp]
+        fistp word [esp+8]
+        movzx eax, word [esp+8]
+        rol ebx, 4
+        xor ebx, eax
+        mov dword [esp], -40000
+        fild dword [esp]
+        fistp word [esp+8]
+        movzx eax, word [esp+8]
+        rol ebx, 4
+        xor ebx, eax
+        mov dword [esp], 32767
+        fild dword [esp]
+        fistp word [esp+8]
+        movzx eax, word [esp+8]
+        rol ebx, 4
+        xor ebx, eax
+        ; FISTP dword overflow clamp (+1e12 -> 0x80000000)
+        mov dword [esp+16], 0x00000000
+        mov dword [esp+20], 0x426D1A94   ; ~1e12
+        fld qword [esp+16]
+        fistp dword [esp+24]
+        rol ebx, 4
+        xor ebx, [esp+24]
+        add esp, 64
+        mov eax, ebx
+        hlt
+    """, [25]),
+
+    "m11c_pusha_popa_enter": ("""
+        bits 32
+        org 0x10010
+        ; 1. PUSHAD / POPAD (verifying saved orig ESP, skipping ESP on POPAD!)
+        mov eax, 0x11223344
+        mov ecx, 0x22334455
+        mov edx, 0x33445566
+        mov ebx, 0x44556677
+        mov ebp, 0x55667788
+        mov esi, 0x66778899
+        mov edi, 0x778899AA
+        pushad
+        mov eax, [esp+12]      ; pushed original ESP!
+        xor eax, [esp+28]      ; pushed EAX
+        xor eax, [esp+0]       ; pushed EDI
+        mov dword [esp+12], 0xDEADBEEF ; tamper saved ESP slot -> POPAD must ignore!
+        mov ecx, 0xAAAAAAAA
+        mov edx, 0xBBBBBBBB
+        mov ebx, 0xCCCCCCCC
+        mov ebp, 0xDDDDDDDD
+        mov esi, 0xEEEEEEEE
+        mov edi, 0xFFFFFFFF
+        popad
+        ; 2. 16-bit 66 PUSHA / 66 POPA (must preserve upper 16 bits of all 7 GPRs!)
+        db 0x66, 0x60          ; 16-bit PUSHA in 32-bit mode
+        mov ax, 0x0001
+        mov cx, 0x0002
+        mov dx, 0x0003
+        mov bx, 0x0004
+        mov bp, 0x0005
+        mov si, 0x0006
+        mov di, 0x0007
+        mov eax, 0xCAFE0001
+        mov ecx, 0xBABE0002
+        mov edx, 0xF00D0003
+        mov ebx, 0xC0DE0004
+        mov ebp, 0xBEEF0005
+        mov esi, 0xFACE0006
+        mov edi, 0xFEED0007
+        db 0x66, 0x61          ; 16-bit POPA: upper 16 bits CAFE/BABE/... MUST survive!
+        xor eax, ecx
+        xor eax, edx
+        xor eax, ebx
+        xor eax, ebp
+        xor eax, esi
+        xor eax, edi
+        ; 3. ENTER alloc16, nest8: nest=0, nest=1, nest=4 (nested display copy!) + LEAVE
+        mov ebx, eax
+        mov ebp, esp
+        enter 0x20, 0
+        mov dword [ebp-4], 0x13572468
+        xor ebx, ebp
+        xor ebx, esp
+        enter 0x10, 1
+        xor ebx, [ebp-4]       ; FrameTemp pushed for nest=1
+        enter 0x08, 2
+        xor ebx, [ebp-4]
+        xor ebx, [ebp-8]
+        enter 0x04, 4
+        xor ebx, [ebp-4]
+        xor ebx, [ebp-8]
+        xor ebx, [ebp-12]
+        xor ebx, [ebp-16]
+        leave
+        leave
+        leave
+        leave
+        mov eax, ebx
+        hlt
+    """, [25]),
+
+    "m11c_cmps_lods_scas_rep": ("""
+        bits 32
+        org 0x10010
+        ; Populate two test buffers at 0x22000 and 0x22100
+        mov edi, 0x22000
+        mov dword [edi+0],  0x11223344
+        mov dword [edi+4],  0x55667788
+        mov dword [edi+8],  0x99AABBCC
+        mov dword [edi+12], 0xDDEEFF00
+        mov edi, 0x22100
+        mov dword [edi+0],  0x11223344
+        mov dword [edi+4],  0x55667788
+        mov dword [edi+8],  0x99AAFFCC ; differs at byte 10!
+        mov dword [edi+12], 0xDDEEFF00
+
+        xor ebx, ebx
+        ; 1. REPE CMPSB: stops at mismatch byte 10 (ECX=16-11=5, ZF=0)
+        cld
+        mov esi, 0x22000
+        mov edi, 0x22100
+        mov ecx, 16
+        repe cmpsb
+        lahf
+        xor ebx, eax
+        xor ebx, ecx
+        xor ebx, esi
+        xor ebx, edi
+
+        ; 2. REPE CMPSD: full match over 2 dwords (ECX=0, ZF=1)
+        mov esi, 0x22000
+        mov edi, 0x22100
+        mov ecx, 2
+        repe cmpsd
+        lahf
+        rol ebx, 3
+        xor ebx, eax
+        xor ebx, ecx
+
+        ; 3. REPNE CMPSW with ECX=0 (must leave flags/ESI/EDI untouched!)
+        mov eax, 1
+        cmp eax, 1             ; ZF=1
+        mov esi, 0x22000
+        mov edi, 0x22100
+        xor ecx, ecx
+        repne cmpsw
+        lahf
+        rol ebx, 3
+        xor ebx, eax
+        xor ebx, esi
+
+        ; 4. REPNE SCASB: find 0xAA in 0x22000 (byte index 9 -> ECX=16-10=6, ZF=1)
+        mov eax, 0xDEADBEAA
+        mov edi, 0x22000
+        mov ecx, 16
+        repne scasb
+        lahf
+        rol ebx, 3
+        xor ebx, eax
+        xor ebx, ecx
+        xor ebx, edi
+
+        ; 5. Backward REPE SCASW (DF=1)
+        mov edi, 0x22200
+        mov word [edi+0], 0x1234
+        mov word [edi+2], 0x5678
+        mov word [edi+4], 0x5678
+        mov word [edi+6], 0x5678
+        std
+        mov ax, 0x5678
+        mov edi, 0x22206
+        mov ecx, 4
+        repe scasw
+        cld
+        lahf
+        rol ebx, 3
+        xor ebx, eax
+        xor ebx, ecx
+        xor ebx, edi
+
+        ; 6. LODSB / LODSW (must preserve upper bits of EAX!) + single CMPSW/SCASD + REP LODSD
+        mov eax, 0xCAFEBABE
+        mov esi, 0x22000
+        lodsb                  ; AL = 0x44, EAX = 0xCAFEBA44
+        rol ebx, 3
+        xor ebx, eax
+        lodsw                  ; AX = 0x2233, EAX = 0xCAFE2233
+        rol ebx, 3
+        xor ebx, eax
+        mov ecx, 3
+        mov esi, 0x22000
+        rep lodsd              ; final EAX = [0x22008] = 0x99AABBCC
+        rol ebx, 3
+        xor ebx, eax
+        xor ebx, esi
+        xor ebx, ecx
+
+        mov eax, ebx
+        hlt
+    """, [25]),
+
+    "m11c_x87_fprem_fprem1": ("""
+        bits 32
+        org 0x10010
+        sub esp, 64
+        xor ebx, ebx
+        ; 1. FPREM: 17.5 % 3.0 = 2.5 (Q=5 -> C0=1, C3=0, C1=1, C2=0)
+        mov dword [esp+0], 0x40400000  ; 3.0f
+        mov dword [esp+4], 0x418C0000  ; 17.5f
+        fld dword [esp+0]
+        fld dword [esp+4]
+        fprem
+        fnstsw ax
+        and eax, 0x4700
+        xor ebx, eax
+        fstp qword [esp+16]
+        xor ebx, [esp+16]
+        xor ebx, [esp+20]
+        fstp st0
+
+        ; 2. FPREM1 ties-to-even: 3.5 rem 1.0 -> -0.5 (Q=4 even!) vs 2.5 rem 1.0 -> +0.5 (Q=2 even!)
+        mov dword [esp+0], 0x3F800000  ; 1.0f
+        mov dword [esp+4], 0x40600000  ; 3.5f
+        fld dword [esp+0]
+        fld dword [esp+4]
+        fprem1
+        fnstsw ax
+        and eax, 0x4700
+        rol ebx, 3
+        xor ebx, eax
+        fstp qword [esp+16]
+        xor ebx, [esp+16]
+        xor ebx, [esp+20]
+        mov dword [esp+4], 0x40200000  ; 2.5f
+        fld dword [esp+4]
+        fprem1
+        fnstsw ax
+        and eax, 0x4700
+        rol ebx, 3
+        xor ebx, eax
+        fstp qword [esp+16]
+        xor ebx, [esp+16]
+        xor ebx, [esp+20]
+        ; FPREM1 rounding up (D == 0): 1.75 rem 1.0 -> -0.25 (Q=2 -> C3=1!)
+        mov dword [esp+4], 0x3FE00000  ; 1.75f
+        fld dword [esp+4]
+        fprem1
+        fnstsw ax
+        and eax, 0x4700
+        rol ebx, 3
+        xor ebx, eax
+        fstp qword [esp+16]
+        xor ebx, [esp+16]
+        xor ebx, [esp+20]
+        fstp st0
+
+        ; 3. Large exp_diff >= 64 partial reduction loop (2^80 + 13.25) rem 5.0!
+        mov dword [esp+0], 0x00000000
+        mov dword [esp+4], 0x40140000  ; 5.0 double
+        mov dword [esp+8], 0x00000000
+        mov dword [esp+12], 0x44F00000 ; 2^80 double
+        fld qword [esp+0]
+        fld qword [esp+8]
+    .rem_lp:
+        fprem
+        fnstsw ax
+        test ah, 4                     ; C2 == 1 -> incomplete, repeat!
+        jnz .rem_lp
+        and eax, 0x4700
+        rol ebx, 3
+        xor ebx, eax
+        fstp qword [esp+16]
+        xor ebx, [esp+16]
+        xor ebx, [esp+20]
+        fstp st0
+
+        add esp, 64
+        mov eax, ebx
+        hlt
+    """, [25]),
 }
 
 

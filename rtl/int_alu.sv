@@ -3,7 +3,8 @@
 // Clean combinational datapath (<= 8 LUT levels on XCKU5P -> 250+ MHz)
 // ============================================================================
 module int_alu #(
-  parameter bit FAST_BR = 1'b0
+  parameter bit FAST_BR = 1'b0,
+  parameter bit EXT_ALU = 1'b0  // 1 on ALU2 only: RCL/RCR, BCD, CLC/STC/CMC (0 gates added to u_alu0!)
 ) (
   input  x86_k62_pkg::uop_op_t op,
   input  x86_k62_pkg::width_t  width,
@@ -134,6 +135,12 @@ module int_alu #(
                           ((sh_cnt == 5'd16) ? b_lane[15:0] : (b_lane[15:0] >> (5'd16 - sh_cnt)))};
                 sh_cf  = a_lane[5'd16 - sh_cnt];
                 sh_of  = sh_res[15] ^ a_lane[15];
+              end else begin
+                logic [4:0] c2;
+                c2     = sh_cnt - 5'd16;
+                sh_res = {16'd0, (b_lane[15:0] << c2) | (a_lane[15:0] >> (5'd16 - c2))};
+                sh_cf  = b_lane[5'd16 - c2];
+                sh_of  = sh_res[15] ^ a_lane[15];
               end
             end else begin
               sh_res = (a_lane << sh_cnt) | (b_lane >> (6'd32 - {1'b0, sh_cnt}));
@@ -166,6 +173,12 @@ module int_alu #(
                 sh_res = {16'd0, (a_lane[15:0] >> sh_cnt) |
                           ((sh_cnt == 5'd16) ? b_lane[15:0] : (b_lane[15:0] << (5'd16 - sh_cnt)))};
                 sh_cf  = a_lane[sh_cnt - 5'd1];
+                sh_of  = sh_res[15] ^ a_lane[15];
+              end else begin
+                logic [4:0] c2;
+                c2     = sh_cnt - 5'd16;
+                sh_res = {16'd0, (b_lane[15:0] >> c2) | (a_lane[15:0] << (5'd16 - c2))};
+                sh_cf  = b_lane[c2 - 5'd1];
                 sh_of  = sh_res[15] ^ a_lane[15];
               end
             end else begin
@@ -260,15 +273,199 @@ module int_alu #(
             end
           endcase
         end
+        UOP_RCL: begin
+          if (EXT_ALU) begin
+            case (width)
+              W8: begin
+                logic [3:0] r9;
+                logic [8:0] w9, rot9;
+                r9     = (sh_cnt >= 5'd27) ? 4'(sh_cnt - 5'd27) :
+                         (sh_cnt >= 5'd18) ? 4'(sh_cnt - 5'd18) :
+                         (sh_cnt >= 5'd9)  ? 4'(sh_cnt - 5'd9)  : sh_cnt[3:0];
+                w9     = {old_flags[0], a_lane[7:0]};
+                rot9   = (r9 == 4'd0) ? w9 : ((w9 << r9) | (w9 >> (4'd9 - r9)));
+                sh_res = {24'd0, rot9[7:0]};
+                sh_cf  = rot9[8];
+                sh_of  = rot9[7] ^ rot9[8];
+              end
+              W16: begin
+                logic [4:0]  r17;
+                logic [16:0] w17, rot17;
+                r17    = (sh_cnt >= 5'd17) ? (sh_cnt - 5'd17) : sh_cnt;
+                w17    = {old_flags[0], a_lane[15:0]};
+                rot17  = (r17 == 5'd0) ? w17 : ((w17 << r17) | (w17 >> (5'd17 - r17)));
+                sh_res = {16'd0, rot17[15:0]};
+                sh_cf  = rot17[16];
+                sh_of  = rot17[15] ^ rot17[16];
+              end
+              default: begin
+                logic [32:0] w33, rot33;
+                w33    = {old_flags[0], a_lane};
+                rot33  = (w33 << sh_cnt) | (w33 >> (6'd33 - {1'b0, sh_cnt}));
+                sh_res = rot33[31:0];
+                sh_cf  = rot33[32];
+                sh_of  = rot33[31] ^ rot33[32];
+              end
+            endcase
+          end
+        end
+        UOP_RCR: begin
+          if (EXT_ALU) begin
+            case (width)
+              W8: begin
+                logic [3:0] r9;
+                logic [8:0] w9, rot9;
+                r9     = (sh_cnt >= 5'd27) ? 4'(sh_cnt - 5'd27) :
+                         (sh_cnt >= 5'd18) ? 4'(sh_cnt - 5'd18) :
+                         (sh_cnt >= 5'd9)  ? 4'(sh_cnt - 5'd9)  : sh_cnt[3:0];
+                w9     = {old_flags[0], a_lane[7:0]};
+                rot9   = (r9 == 4'd0) ? w9 : ((w9 >> r9) | (w9 << (4'd9 - r9)));
+                sh_res = {24'd0, rot9[7:0]};
+                sh_cf  = rot9[8];
+                sh_of  = rot9[7] ^ rot9[6];
+              end
+              W16: begin
+                logic [4:0]  r17;
+                logic [16:0] w17, rot17;
+                r17    = (sh_cnt >= 5'd17) ? (sh_cnt - 5'd17) : sh_cnt;
+                w17    = {old_flags[0], a_lane[15:0]};
+                rot17  = (r17 == 5'd0) ? w17 : ((w17 >> r17) | (w17 << (5'd17 - r17)));
+                sh_res = {16'd0, rot17[15:0]};
+                sh_cf  = rot17[16];
+                sh_of  = rot17[15] ^ rot17[14];
+              end
+              default: begin
+                logic [32:0] w33, rot33;
+                w33    = {old_flags[0], a_lane};
+                rot33  = (w33 >> sh_cnt) | (w33 << (6'd33 - {1'b0, sh_cnt}));
+                sh_res = rot33[31:0];
+                sh_cf  = rot33[32];
+                sh_of  = rot33[31] ^ rot33[30];
+              end
+            endcase
+          end
+        end
         default: ;
       endcase
     end
   end
 
-  // LEA address calculation
+  // Extended ALU2-only BCD unit (DAA/DAS/AAA/AAS/AAM/AAD; gated out on ALU0/ALU1 via EXT_ALU=0!)
+  logic [31:0] bcd_res;
+  logic [5:0]  bcd_flg;
+  always_comb begin
+    logic [7:0]  al0, ah0, al1, ah1, base8, q8, r8;
+    logic [15:0] ax1, prod16;
+    logic [8:0]  sum9, tr;
+    logic        cf0, af0, cf1, af1;
+    bcd_res = src1_full;
+    bcd_flg = old_flags;
+    al0     = src1_full[7:0];
+    ah0     = src1_full[15:8];
+    cf0     = old_flags[0];
+    af0     = old_flags[2];
+    base8   = b_raw[7:0];
+    al1     = al0;
+    ah1     = ah0;
+    ax1     = src1_full[15:0];
+    sum9    = 9'd0;
+    cf1     = cf0;
+    af1     = af0;
+    q8      = 8'd0;
+    r8      = 8'd0;
+    tr      = 9'd0;
+    prod16  = 16'd0;
+    if (EXT_ALU && (op == UOP_BCD)) begin
+      case (cc[2:0])
+        3'd0: begin // DAA
+          cf1 = 1'b0; af1 = 1'b0;
+          if ((al0[3:0] > 4'd9) || af0) begin
+            sum9 = {1'b0, al0} + 9'd6;
+            al1  = sum9[7:0];
+            cf1  = cf0 | sum9[8];
+            af1  = 1'b1;
+          end
+          if ((al0 > 8'h99) || cf0) begin
+            al1 = al1 + 8'h60;
+            cf1 = 1'b1;
+          end
+          bcd_res = {src1_full[31:8], al1};
+          bcd_flg = {old_flags[5], al1[7], (al1 == 8'd0), af1, ~^al1, cf1};
+        end
+        3'd1: begin // DAS
+          cf1 = 1'b0; af1 = 1'b0;
+          if ((al0[3:0] > 4'd9) || af0) begin
+            sum9 = {1'b0, al0} - 9'd6;
+            al1  = sum9[7:0];
+            cf1  = cf0 | sum9[8];
+            af1  = 1'b1;
+          end
+          if ((al0 > 8'h99) || cf0) begin
+            al1 = al1 - 8'h60;
+            cf1 = 1'b1;
+          end
+          bcd_res = {src1_full[31:8], al1};
+          bcd_flg = {old_flags[5], al1[7], (al1 == 8'd0), af1, ~^al1, cf1};
+        end
+        3'd2: begin // AAA
+          if ((al0[3:0] > 4'd9) || af0) begin
+            ax1 = {ah0, al0} + 16'h0106;
+            al1 = {4'd0, ax1[3:0]};
+            ah1 = ax1[15:8];
+            cf1 = 1'b1; af1 = 1'b1;
+          end else begin
+            al1 = {4'd0, al0[3:0]};
+            ah1 = ah0;
+            cf1 = 1'b0; af1 = 1'b0;
+          end
+          bcd_res = {src1_full[31:16], ah1, al1};
+          bcd_flg = {old_flags[5:3], af1, old_flags[1], cf1};
+        end
+        3'd3: begin // AAS
+          if ((al0[3:0] > 4'd9) || af0) begin
+            ax1 = {ah0, al0} - 16'h0006;
+            al1 = {4'd0, ax1[3:0]};
+            ah1 = ax1[15:8] - 8'd1;
+            cf1 = 1'b1; af1 = 1'b1;
+          end else begin
+            al1 = {4'd0, al0[3:0]};
+            ah1 = ah0;
+            cf1 = 1'b0; af1 = 1'b0;
+          end
+          bcd_res = {src1_full[31:16], ah1, al1};
+          bcd_flg = {old_flags[5:3], af1, old_flags[1], cf1};
+        end
+        3'd4: begin // AAM imm8 (restoring 8b unsigned div; base8==0 handled by decoder/sys)
+          if (base8 != 8'd0) begin
+            for (int i = 7; i >= 0; i--) begin
+              tr = {r8, al0[i]};
+              if (tr >= {1'b0, base8}) begin
+                r8    = 8'(tr - {1'b0, base8});
+                q8[i] = 1'b1;
+              end else begin
+                r8    = tr[7:0];
+              end
+            end
+          end
+          bcd_res = {src1_full[31:16], q8, r8};
+          bcd_flg = {1'b0, r8[7], (r8 == 8'd0), 1'b0, ~^r8, 1'b0};
+        end
+        default: begin // AAD imm8
+          prod16  = {8'd0, ah0} * {8'd0, base8};
+          al1     = al0 + prod16[7:0];
+          bcd_res = {src1_full[31:16], 8'd0, al1};
+          bcd_flg = {1'b0, al1[7], (al1 == 8'd0), 1'b0, ~^al1, 1'b0};
+        end
+      endcase
+    end
+  end
+
+  // LEA address calculation (cc[0]=1 -> 16-bit address-size wrap zero-extended to 32b)
   logic [31:0] lea_res;
   always_comb begin
-    lea_res = imm + (has_base ? src1_full : 32'd0) + (has_idx ? (src2_full << scale) : 32'd0);
+    logic [31:0] lea_raw;
+    lea_raw = imm + (has_base ? src1_full : 32'd0) + (has_idx ? (src2_full << scale) : 32'd0);
+    lea_res = cc[0] ? {16'd0, lea_raw[15:0]} : lea_raw;
   end
 
   // Bit-Scan (BSF/BSR) & Bit-Test (BT/BTS/BTR/BTC) helper for UOP_CDQ subops (0 extra opcodes!)
@@ -302,8 +499,10 @@ module int_alu #(
         lane_res = add_res[31:0];
       UOP_AND, UOP_OR, UOP_XOR, UOP_TEST, UOP_NOT:
         lane_res = logic_res;
-      UOP_SHL, UOP_SHR, UOP_SAR, UOP_ROL, UOP_ROR:
+      UOP_SHL, UOP_SHR, UOP_SAR, UOP_ROL, UOP_ROR, UOP_RCL, UOP_RCR:
         lane_res = sh_res;
+      UOP_BCD:
+        lane_res = EXT_ALU ? bcd_res : b_raw;
       UOP_LEA:
         lane_res = lea_res;
       UOP_MOV:
@@ -314,7 +513,8 @@ module int_alu #(
         lane_res = (width == W8) ? {{24{b_lane[7]}}, b_lane[7:0]} : {{16{b_lane[15]}}, b_lane[15:0]};
       UOP_CDQ: begin
         case (cc[2:0])
-          3'd0: lane_res = {32{src1_full[31]}};                                                   // CDQ
+          3'd0: lane_res = (width == W16) ? {src2_full[31:16], {16{src1_full[15]}}}
+                                          : {32{src1_full[31]}};                                  // CWD / CDQ
           3'd1: lane_res = (b_lane == 32'd0) ? a_lane : {27'd0, bsf_idx};                         // BSF
           3'd2: lane_res = (b_lane == 32'd0) ? a_lane : {27'd0, bsr_idx};                         // BSR
           3'd3: lane_res = {src1_full[7:0], src1_full[15:8], src1_full[23:16], src1_full[31:24]}; // BSWAP
@@ -375,8 +575,16 @@ module int_alu #(
         new_flags = {1'b0, f_sf, f_zf, 1'b0, f_pf, 1'b0};
       UOP_SHL, UOP_SHR, UOP_SAR:
         new_flags = (sh_cnt == 5'd0) ? old_flags : {sh_of, f_sf, f_zf, 1'b0, f_pf, sh_cf};
-      UOP_ROL, UOP_ROR:
+      UOP_ROL, UOP_ROR, UOP_RCL, UOP_RCR:
         new_flags = (sh_cnt == 5'd0) ? old_flags : {sh_of, old_flags[4:1], sh_cf};
+      UOP_CLC:
+        new_flags = EXT_ALU ? {old_flags[5:1], 1'b0} : old_flags;
+      UOP_STC:
+        new_flags = EXT_ALU ? {old_flags[5:1], 1'b1} : old_flags;
+      UOP_CMC:
+        new_flags = EXT_ALU ? {old_flags[5:1], ~old_flags[0]} : old_flags;
+      UOP_BCD:
+        new_flags = EXT_ALU ? bcd_flg : old_flags;
       UOP_SAHF:
         new_flags = {old_flags[5], src1_full[15], src1_full[14], src1_full[12], src1_full[10], src1_full[8]};
       UOP_CDQ: begin
@@ -392,7 +600,9 @@ module int_alu #(
     endcase
 
     // Merge into full 32-bit physical register destination
-    if ((op inside {UOP_MOVZX, UOP_MOVSX, UOP_LEA, UOP_XCHG_HL, UOP_LAHF}) ||
+    if ((op inside {UOP_MOVZX, UOP_MOVSX}) && cc[0]) begin
+      result = {src1_full[31:16], lane_res[15:0]}; // 16-bit dst MOVZX/MOVSX/CBW preserves high 16b!
+    end else if ((op inside {UOP_MOVZX, UOP_MOVSX, UOP_LEA, UOP_XCHG_HL, UOP_LAHF, UOP_BCD}) ||
         ((op == UOP_CDQ) && ((cc[2:0] == 3'd0) || (cc[2:0] == 3'd3)))) begin
       result = lane_res;
     end else begin
@@ -463,11 +673,20 @@ module int_alu #(
       case (op)
         UOP_JCC: begin
           if (has_base) begin
-            case (cc[1:0])
-              2'd0: br_taken = (src1_full == 32'd0);
-              2'd1: br_taken = (src1_full != 32'd0);
-              2'd2: br_taken = (src1_full[31:2] == 30'd0); // ECX < 4 (4x REP guard)
-              2'd3: br_taken = (src1_full[31:4] == 28'd0); // |EDI-ESI| < 16 (4x MOVSD overlap guard)
+            logic ecx_zero;
+            ecx_zero = (width == W16) ? (src1_full[15:0] == 16'd0) : (src1_full == 32'd0);
+            case (cc)
+              4'd0: br_taken = ecx_zero;                        // REP zero guard (internal)
+              4'd1: br_taken = !ecx_zero;                       // REP NZ loop back (internal)
+              4'd2: br_taken = (src1_full[31:2] == 30'd0);      // ECX < 4 (4x REP guard, internal)
+              4'd3: br_taken = (src1_full[31:4] == 28'd0);      // |EDI-ESI| < 16 (4x MOVSD overlap, internal)
+              4'd4: br_taken =  old_flags[3];                   // REPNE CMPS/SCAS ZF==1 exit (internal)
+              4'd5: br_taken = !old_flags[3];                   // REPE  CMPS/SCAS ZF==0 exit (internal)
+              4'd8: br_taken = ecx_zero;                        // JCXZ / JECXZ (E3, architectural)
+              4'd9: br_taken = !ecx_zero;                       // LOOP (E2, architectural)
+              4'd10: br_taken = !ecx_zero &&  old_flags[3];     // LOOPE / LOOPZ (E1, architectural)
+              4'd11: br_taken = !ecx_zero && !old_flags[3];     // LOOPNE / LOOPNZ (E0, architectural)
+              default: br_taken = !ecx_zero;
             endcase
           end else begin
             br_taken = cc_hit;

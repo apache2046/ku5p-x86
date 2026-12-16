@@ -77,78 +77,166 @@ package x86_k62_pkg;
     FU_SYS  = 3'd6   // ROB-head serialized (HLT, IN, OUT, FLDCW, FNSTCW, CLD/STD)
   } fu_t;
 
-  // Internal RISC86 Micro-Operation Opcodes
+  // Segment register IDs (x86 architectural order + FLAT bypass)
+  localparam logic [2:0] SEG_ES   = 3'd0;
+  localparam logic [2:0] SEG_CS   = 3'd1;
+  localparam logic [2:0] SEG_SS   = 3'd2;
+  localparam logic [2:0] SEG_DS   = 3'd3;
+  localparam logic [2:0] SEG_FS   = 3'd4;
+  localparam logic [2:0] SEG_GS   = 3'd5;
+  localparam logic [2:0] SEG_FLAT = 3'd6;
+
+  // Exception vectors (architectural x86-32)
+  localparam logic [4:0] EXC_DE = 5'd0;   // Divide Error
+  localparam logic [4:0] EXC_DB = 5'd1;   // Debug
+  localparam logic [4:0] EXC_NMI= 5'd2;   // NMI
+  localparam logic [4:0] EXC_BP = 5'd3;   // Breakpoint (INT3)
+  localparam logic [4:0] EXC_OF = 5'd4;   // Overflow (INTO)
+  localparam logic [4:0] EXC_BR = 5'd5;   // BOUND Range Exceeded
+  localparam logic [4:0] EXC_UD = 5'd6;   // Invalid Opcode
+  localparam logic [4:0] EXC_NM = 5'd7;   // Device Not Available (x87 TS/EM)
+  localparam logic [4:0] EXC_DF = 5'd8;   // Double Fault
+  localparam logic [4:0] EXC_TS = 5'd10;  // Invalid TSS
+  localparam logic [4:0] EXC_NP = 5'd11;  // Segment Not Present
+  localparam logic [4:0] EXC_SS = 5'd12;  // Stack-Segment Fault
+  localparam logic [4:0] EXC_GP = 5'd13;  // General Protection Fault
+  localparam logic [4:0] EXC_PF = 5'd14;  // Page Fault
+  localparam logic [4:0] EXC_MF = 5'd16;  // x87 Floating-Point Exception
+  localparam logic [4:0] EXC_AC = 5'd17;  // Alignment Check
+
+  // System sub-operations multiplexed through UOP_SYS_OP (imm[7:0])
   typedef enum logic [5:0] {
-    UOP_NOP        = 6'd0,
+    SYS_NOP        = 6'd0,
+    SYS_CLI        = 6'd1,
+    SYS_STI        = 6'd2,
+    SYS_PUSHF      = 6'd3,   // reads full EFLAGS -> rd
+    SYS_POPF       = 6'd4,   // writes EFLAGS from rs1 (masking per CPL/IOPL/VM)
+    SYS_CPUID      = 6'd5,   // CPUID(leaf=EAX) -> writes EAX/EBX/ECX/EDX via 4-uop or reg
+    SYS_RDTSC      = 6'd6,   // RDTSC -> lo(cc=0) / hi(cc=1)
+    SYS_MOV_TO_CR  = 6'd7,   // CR[cc[2:0]] <= rs1
+    SYS_MOV_FRM_CR = 6'd8,   // rd <= CR[cc[2:0]]
+    SYS_MOV_TO_DR  = 6'd9,   // DR[cc[2:0]] <= rs1
+    SYS_MOV_FRM_DR = 6'd10,  // rd <= DR[cc[2:0]]
+    SYS_LGDT       = 6'd11,  // GDTR <= {rs2(base), rs1[15:0](limit)}
+    SYS_LIDT       = 6'd12,  // IDTR <= {rs2(base), rs1[15:0](limit)}
+    SYS_SGDT_LIM   = 6'd13,  // rd <= {16'd0, GDTR.limit} (cc=0) or GDTR.base (cc=1)
+    SYS_SIDT_LIM   = 6'd14,  // rd <= {16'd0, IDTR.limit} (cc=0) or IDTR.base (cc=1)
+    SYS_LLDT       = 6'd15,
+    SYS_SLDT       = 6'd16,
+    SYS_LTR        = 6'd17,
+    SYS_STR        = 6'd18,
+    SYS_LMSW       = 6'd19,
+    SYS_SMSW       = 6'd20,
+    SYS_CLTS       = 6'd21,
+    SYS_INVLPG     = 6'd22,
+    SYS_INVD       = 6'd23,
+    SYS_WBINVD     = 6'd24,
+    SYS_MOV_TO_SEG = 6'd25,  // seg[cc[2:0]] <= rs1[15:0] (descriptor walk in PM)
+    SYS_MOV_FM_SEG = 6'd26,  // rd <= {16'd0, seg_sel[cc[2:0]]}
+    SYS_LAR        = 6'd27,
+    SYS_LSL        = 6'd28,
+    SYS_VERR       = 6'd29,
+    SYS_VERW       = 6'd30,
+    SYS_ARPL       = 6'd31,
+    SYS_FAR_JMP    = 6'd32,
+    SYS_FAR_CALL   = 6'd33,
+    SYS_FAR_RET    = 6'd34,
+    SYS_IRET       = 6'd35,
+    SYS_INT_SW     = 6'd36,
+    SYS_FWAIT      = 6'd37,
+    SYS_FNINIT     = 6'd38,
+    SYS_FNCLEX     = 6'd39,
+    SYS_RDMSR      = 6'd40,
+    SYS_WRMSR      = 6'd41,
+    SYS_BOUND_CHK  = 6'd42,
+    SYS_INTO_CHK   = 6'd43,
+    SYS_IO_CHK     = 6'd44   // IOPB / IOPL permission check before IN/OUT/INS/OUTS
+  } sys_subop_t;
+
+  // Internal RISC86 Micro-Operation Opcodes (7-bit for clean system/x87/ALU2 expansion)
+  typedef enum logic [6:0] {
+    UOP_NOP        = 7'd0,
     // Basic ALU (1 cycle)
-    UOP_MOV        = 6'd1,   // dst = merge(src1, imm/src2)
-    UOP_ADD        = 6'd2,
-    UOP_ADC        = 6'd3,
-    UOP_SUB        = 6'd4,
-    UOP_SBB        = 6'd5,
-    UOP_AND        = 6'd6,
-    UOP_OR         = 6'd7,
-    UOP_XOR        = 6'd8,
-    UOP_CMP        = 6'd9,
-    UOP_TEST       = 6'd10,
-    UOP_INC        = 6'd11,  // preserves CF
-    UOP_DEC        = 6'd12,  // preserves CF
-    UOP_NEG        = 6'd13,
-    UOP_NOT        = 6'd14,  // preserves all flags
-    UOP_LEA        = 6'd15,  // base + (idx << scale) + imm
-    UOP_SHL        = 6'd16,
-    UOP_SHR        = 6'd17,
-    UOP_SAR        = 6'd18,
-    UOP_ROL        = 6'd19,
-    UOP_ROR        = 6'd20,
-    UOP_MOVZX      = 6'd21,  // zero-extend 8/16 -> 32
-    UOP_MOVSX      = 6'd22,  // sign-extend 8/16 -> 32
-    UOP_CDQ        = 6'd23,  // dst = {32{src1[31]}}
-    UOP_SETCC      = 6'd24,  // dst8 = condition_met(cc, flags)
-    UOP_XCHG_HL    = 6'd25,  // swap low/high byte of 16-bit reg (xchg ah, al)
-    UOP_MERGE_BYTE = 6'd26,  // merge src2[7:0] into src1[7:0] or [15:8]
-    UOP_MERGE_WORD = 6'd27,  // merge src2[15:0] into src1[15:0]
-    // Multiply / Divide (Port 1)
-    UOP_IMUL       = 6'd28,  // signed mul (16/32 -> low)
-    UOP_IMUL_HI    = 6'd29,  // signed mul high half (1-op IMUL EDX:EAX)
-    UOP_MUL_LO     = 6'd30,  // unsigned mul low
-    UOP_MUL_HI     = 6'd31,  // unsigned mul high
-    UOP_DIV_Q      = 6'd32,  // unsigned divide quotient (src1=lo, src2=divisor, imm/extra=hi via T2? -> 2-uop pair!)
-    UOP_DIV_R      = 6'd33,  // unsigned divide remainder
-    UOP_IDIV_Q     = 6'd34,  // signed divide quotient
-    UOP_IDIV_R     = 6'd35,  // signed divide remainder
-    UOP_DIV_PREP   = 6'd36,  // latches dividend_hi (EDX) for immediately following DIV/IDIV
+    UOP_MOV        = 7'd1,   // dst = merge(src1, imm/src2)
+    UOP_ADD        = 7'd2,
+    UOP_ADC        = 7'd3,
+    UOP_SUB        = 7'd4,
+    UOP_SBB        = 7'd5,
+    UOP_AND        = 7'd6,
+    UOP_OR         = 7'd7,
+    UOP_XOR        = 7'd8,
+    UOP_CMP        = 7'd9,
+    UOP_TEST       = 7'd10,
+    UOP_INC        = 7'd11,  // preserves CF
+    UOP_DEC        = 7'd12,  // preserves CF
+    UOP_NEG        = 7'd13,
+    UOP_NOT        = 7'd14,  // preserves all flags
+    UOP_LEA        = 7'd15,  // base + (idx << scale) + imm
+    UOP_SHL        = 7'd16,
+    UOP_SHR        = 7'd17,
+    UOP_SAR        = 7'd18,
+    UOP_ROL        = 7'd19,
+    UOP_ROR        = 7'd20,
+    UOP_MOVZX      = 7'd21,  // zero-extend 8/16 -> 32 (cc[0]=1 -> 16-bit dst)
+    UOP_MOVSX      = 7'd22,  // sign-extend 8/16 -> 32 (cc[0]=1 -> 16-bit dst / CBW)
+    UOP_CDQ        = 7'd23,  // cc=0: CDQ/CWD, 1:BSF, 2:BSR, 3:BSWAP, 4..7:BT/BTS/BTR/BTC
+    UOP_SETCC      = 7'd24,  // dst8 = condition_met(cc, flags)
+    UOP_XCHG_HL    = 7'd25,  // swap low/high byte of 16-bit reg (xchg ah, al)
+    UOP_MERGE_BYTE = 7'd26,  // merge src2[7:0] into src1[7:0] or [15:8]
+    UOP_MERGE_WORD = 7'd27,  // merge src2[15:0] into src1[15:0]
+    // Multiply / Divide / 3-Operand Shift (Port 1)
+    UOP_IMUL       = 7'd28,  // signed mul (16/32 -> low)
+    UOP_IMUL_HI    = 7'd29,  // signed mul high half (1-op IMUL EDX:EAX)
+    UOP_MUL_LO     = 7'd30,  // unsigned mul low
+    UOP_MUL_HI     = 7'd31,  // unsigned mul high
+    UOP_DIV_Q      = 7'd32,  // unsigned divide quotient
+    UOP_DIV_R      = 7'd33,  // unsigned divide remainder
+    UOP_IDIV_Q     = 7'd34,  // signed divide quotient
+    UOP_IDIV_R     = 7'd35,  // signed divide remainder
+    UOP_DIV_PREP   = 7'd36,  // latches 3rd operand (EDX for DIV/IDIV, ECX for SHLD/SHRD CL)
     // Branches (Port 0)
-    UOP_JCC        = 6'd37,  // conditional branch using flags
-    UOP_JMP_REL    = 6'd38,  // unconditional direct jump (verify prediction)
-    UOP_JMP_IND    = 6'd39,  // indirect jump / RET (target = src1)
+    UOP_JCC        = 7'd37,  // conditional branch using flags (or ECX/ZF for JCXZ/LOOP*)
+    UOP_JMP_REL    = 7'd38,  // unconditional direct jump (verify prediction)
+    UOP_JMP_IND    = 7'd39,  // indirect jump / RET (target = src1)
     // Memory (LSU)
-    UOP_LD         = 6'd40,  // integer load (8/16/32, zext/sext via subop)
-    UOP_ST         = 6'd41,  // integer store (8/16/32)
-    UOP_LD_FP      = 6'd42,  // load fp32/fp64/int32/int16/int64 -> expand to ext80 in FP PRF
-    UOP_SAHF       = 6'd43,  // load SF/ZF/AF/PF/CF from AH
-    UOP_LAHF       = 6'd44,  // store SF/ZF/0/AF/0/PF/1/CF into AH
+    UOP_LD         = 7'd40,  // integer load (8/16/32, zext/sext via subop)
+    UOP_ST         = 7'd41,  // integer store (8/16/32)
+    UOP_LD_FP      = 7'd42,  // load fp32/fp64/int32/int16/int64/fp80 -> ext80 in FP PRF
+    UOP_SAHF       = 7'd43,  // load SF/ZF/AF/PF/CF from AH
+    UOP_LAHF       = 7'd44,  // store SF/ZF/0/AF/0/PF/1/CF into AH
     // x87 FPU (Full-clock ext80)
-    UOP_FP_MOV     = 6'd45,  // copy ext80 reg (FLD ST(i))
-    UOP_FP_CONST   = 6'd46,  // FLDZ (cc=0), FLD1 (cc=1)
-    UOP_FP_CHS     = 6'd47,  // FCHS
-    UOP_FP_ABS     = 6'd48,  // FABS
-    UOP_FP_ADD     = 6'd49,  // a + b
-    UOP_FP_SUB     = 6'd50,  // a - b
-    UOP_FP_MUL     = 6'd51,  // a * b
-    UOP_FP_DIV     = 6'd52,  // a / b
-    UOP_FP_SQRT    = 6'd53,  // sqrt(a)
-    UOP_FP_CMP     = 6'd54,  // FCOM/FCOMP/FUCOM/FUCOMPP/FTST -> writes FPCC
-    UOP_FP_PACK    = 6'd55,  // convert ext80 -> fp32/fp64/int64 into int T0/T1!
-    UOP_FP_FNSTSW  = 6'd56,  // read FP status word (TOP + FPCC) -> int AX
-    UOP_FP_FLDCW   = 6'd57,  // load 16-bit FPCW from int src1 (ROB head)
-    UOP_FP_FNSTCW  = 6'd58,  // store 16-bit FPCW into int dst
+    UOP_FP_MOV     = 7'd45,  // copy ext80 reg (FLD ST(i))
+    UOP_FP_CONST   = 7'd46,  // cc=0:0, 1:1, 2:L2T, 3:L2E, 4:PI, 5:LG2, 6:LN2
+    UOP_FP_CHS     = 7'd47,  // FCHS
+    UOP_FP_ABS     = 7'd48,  // FABS
+    UOP_FP_ADD     = 7'd49,  // a + b
+    UOP_FP_SUB     = 7'd50,  // a - b
+    UOP_FP_MUL     = 7'd51,  // a * b
+    UOP_FP_DIV     = 7'd52,  // a / b
+    UOP_FP_SQRT    = 7'd53,  // sqrt(a)
+    UOP_FP_CMP     = 7'd54,  // FCOM/FCOMP/FUCOM/FUCOMPP/FTST -> writes FPCC
+    UOP_FP_PACK    = 7'd55,  // convert ext80 -> fp32/fp64/int16/32/64/fp80 into int T0/T1
+    UOP_FP_FNSTSW  = 7'd56,  // read FP status word (TOP + FPCC + exc) -> int AX
+    UOP_FP_FLDCW   = 7'd57,  // load 16-bit FPCW from int src1
+    UOP_FP_FNSTCW  = 7'd58,  // store 16-bit FPCW into int dst
     // System / IO (ROB head)
-    UOP_IN         = 6'd59,  // port I/O read
-    UOP_OUT        = 6'd60,  // port I/O write
-    UOP_CLD        = 6'd61,  // clear DF
-    UOP_STD        = 6'd62,  // set DF
-    UOP_HLT        = 6'd63   // halt
+    UOP_IN         = 7'd59,  // port I/O read
+    UOP_OUT        = 7'd60,  // port I/O write
+    UOP_CLD        = 7'd61,  // clear DF
+    UOP_STD        = 7'd62,  // set DF
+    UOP_HLT        = 7'd63,  // halt (wakes on INTR/NMI when sys_mode)
+    // Extended ALU2-only & System/x87 ops (ZERO gates added to pblock_alu0!)
+    UOP_RCL        = 7'd64,  // rotate left through CF (IQ_ALU2)
+    UOP_RCR        = 7'd65,  // rotate right through CF (IQ_ALU2)
+    UOP_SHLD_CL    = 7'd66,  // double-precision left shift by CL (IQ_ALU1 via div_hi_latch)
+    UOP_SHRD_CL    = 7'd67,  // double-precision right shift by CL (IQ_ALU1 via div_hi_latch)
+    UOP_CLC        = 7'd68,  // clear CF (writes CF only, IQ_ALU2)
+    UOP_STC        = 7'd69,  // set CF (writes CF only, IQ_ALU2)
+    UOP_CMC        = 7'd70,  // complement CF (reads/writes CF only, IQ_ALU2)
+    UOP_BCD        = 7'd71,  // cc=0:DAA, 1:DAS, 2:AAA, 3:AAS, 4:AAM, 5:AAD (IQ_ALU2)
+    UOP_FP_MISC    = 7'd72,  // Pipe0(4..7):FXAM/FP80_LD; Pipe1(0..3):FRNDINT/FXTRACT/FSCALE; Pipe1(8..15):FPREM/1/FSIN/FCOS/FPATAN/F2XM1/FLOG2/P1
+    UOP_SYS_OP     = 7'd73,  // ROB-head serialized sys_unit op (subop in imm[5:0])
+    UOP_FAULT      = 7'd74   // precise architectural exception (vec=imm[4:0], err=imm[31:16])
   } uop_op_t;
 
   // Packed flags: [5]=OF, [4]=SF, [3]=ZF, [2]=AF, [1]=PF, [0]=CF
@@ -217,6 +305,8 @@ package x86_k62_pkg;
     logic        is_fused;     // 1 for macro-fused ALU/CMP/TEST + JCC (retires 2 x86 insns!)
     logic        is_pred;      // 1 for predicated 1-insn hammock ALU uop (preserves src1/flags if !cc)
     logic [15:0] fuse_imm;     // 16-bit signed immediate (-32768..+32767) for fused ALU/CMP/TEST + JCC
+    logic [2:0]  seg_id;       // segment selector index (0=ES..5=GS, 6=FLAT)
+    logic        addr16;       // 1 -> 16-bit effective address wrap before seg_base
   } dec_uop_t;
 
   // Pre-decoded static dispatch metadata stored alongside uq[0:15] (cuts 3 LUT6 lvls off u_fe->u_be->u_lsu!)
@@ -233,18 +323,20 @@ package x86_k62_pkg;
     logic is_nop_l, is_fp_p1;
     m          = '0;
     m.has_rd   = (u.rd != REG_NONE);
-    m.is_prd2  = (u.op == UOP_FP_PACK) && (u.cc == 4'd1 || u.cc == 4'd2);
+    m.is_prd2  = (u.op == UOP_FP_PACK) && (u.cc inside {4'd1, 4'd2, 4'd5});
     m.is_fldcw = (u.op == UOP_FP_FLDCW);
     m.is_ckpt  = u.is_branch || (u.op inside {UOP_CLD, UOP_STD});
     is_nop_l   = (u.op == UOP_NOP) || (u.fu == FU_SYS);
-    is_fp_p1   = (u.op inside {UOP_FP_MUL, UOP_FP_DIV, UOP_FP_SQRT, UOP_FP_PACK});
+    is_fp_p1   = (u.op inside {UOP_FP_MUL, UOP_FP_DIV, UOP_FP_SQRT, UOP_FP_PACK}) ||
+                 ((u.op == UOP_FP_MISC) && (u.cc[3] || !u.cc[2]));
     if (is_nop_l)                                      m.qtype = 4'd4;
     else if (u.fu == FU_BR)                            m.qtype = 4'd0;
     else if (u.fu == FU_MUL)                           m.qtype = 4'd1;
     else if (u.fu == FU_LD)                            m.qtype = 4'd2;
     else if (u.fu == FU_ST)                            m.qtype = 4'd5;
     else if (u.fu == FU_FP)                            m.qtype = is_fp_p1 ? 4'd7 : 4'd3;
-    else if (u.op inside {UOP_FP_FLDCW, UOP_FP_FNSTCW})m.qtype = 4'd6;
+    else if (u.op inside {UOP_FP_FLDCW, UOP_FP_FNSTCW, UOP_RCL, UOP_RCR,
+                          UOP_CLC, UOP_STC, UOP_CMC, UOP_BCD}) m.qtype = 4'd6;
     else                                               m.qtype = 4'd8;
     return m;
   endfunction
@@ -317,6 +409,8 @@ package x86_k62_pkg;
     logic [SQ_BITS-1:0]   sq_idx;
     logic [SQ_BITS-1:0]   sq_tail_snap; // stores older than this load
     logic                 sq_wrap_snap;
+    logic [2:0]           seg_id;       // segment selector index (0=ES..5=GS, 6=FLAT)
+    logic                 addr16;       // 1 -> 16-bit EA wrap
   } ren_uop_t;
 
   // Common Data Bus (CDB) writeback broadcast
@@ -333,6 +427,9 @@ package x86_k62_pkg;
     logic [FPCW_BITS-1:0] pfpcw_dst;
     logic                writes_fpcw;
     logic [5:0]          flags;
+    logic                exc_valid;    // precise architectural exception raised during EX
+    logic [4:0]          exc_vec;      // x86 exception vector (0=#DE, 6=#UD, 13=#GP, 14=#PF...)
+    logic [15:0]         exc_err;      // error code (0 when none)
   } cdb_t;
 
   // FP CDB writeback broadcast

@@ -2,8 +2,8 @@
 RTL := \
 	rtl/x86_k62_pkg.sv rtl/int_alu.sv rtl/int_muldiv.sv rtl/bpu.sv \
 	rtl/l1i_cache.sv rtl/l1d_cache.sv rtl/l2_uram_cache.sv \
-	rtl/x87_expand.sv rtl/x87_divsqrt_rom.sv rtl/x87_fpu.sv \
-	rtl/lsu.sv rtl/x86_len_dec.sv rtl/x86_uop_dec.sv \
+	rtl/x87_expand.sv rtl/x87_divsqrt_rom.sv rtl/x87_trans_rom.sv rtl/x87_trans.sv rtl/x87_fpu.sv \
+	rtl/lsu.sv rtl/x86_len_dec.sv rtl/x86_uop_dec.sv rtl/ucode_seq.sv \
 	rtl/uop_cache.sv rtl/fetch_decode.sv rtl/ooo_backend.sv \
 	rtl/x86_k62_top.sv
 

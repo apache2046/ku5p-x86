@@ -10,8 +10,13 @@ module x86_uop_dec #(
   input  logic                          valid_in,
   input  logic [31:0]                   pc,
   input  logic [31:0]                   next_pc,
+  input  logic                          cs_d_mode,  // 1=32-bit CS, 0=16-bit CS
+  input  logic                          ss_b_mode,  // 1=32-bit SS (ESP), 0=16-bit SS (SP)
   input  logic                          pfx_66,
+  input  logic                          pfx_67,
   input  logic                          pfx_rep,
+  input  logic                          pfx_f2,
+  input  logic [2:0]                    seg_ovr,    // 0..5=ES..GS, 7=default
   input  logic                          is_0f,
   input  logic [7:0]                    op,
   input  logic                          has_modrm,
@@ -39,12 +44,18 @@ module x86_uop_dec #(
   wire [2:0] idx_f = sib[5:3];
   wire [2:0] bas_f = sib[2:0];
 
-  // Addressing mode decode helper
+  wire eff_op32    = SIMPLE_ONLY ? !pfx_66 : (cs_d_mode ^ pfx_66);
+  wire eff_addr32  = SIMPLE_ONLY ? 1'b1    : (cs_d_mode ^ pfx_67);
+  wire addr16      = !eff_addr32;
+  wire [2:0] eff_ds_seg = (seg_ovr != 3'd7) ? seg_ovr : SEG_DS;
+
+  // Addressing mode decode helper (supports BOTH 32-bit SIB & 16-bit ModR/M + default SS/DS!)
   logic        is_mem;
   logic        ea_has_base, ea_has_idx;
   logic [3:0]  ea_base, ea_idx;
   logic [1:0]  ea_scale;
   logic [31:0] ea_disp;
+  logic [2:0]  ea_def_seg, eff_mrm_seg;
 
   always_comb begin
     is_mem      = has_modrm && (mod != 2'b11);
@@ -54,11 +65,28 @@ module x86_uop_dec #(
     ea_idx      = REG_NONE;
     ea_scale    = 2'd0;
     ea_disp     = disp;
+    ea_def_seg  = SEG_DS;
     if (is_mem) begin
-      if (has_sib) begin
+      if (!SIMPLE_ONLY && addr16) begin
+        case (rm)
+          3'd0: begin ea_has_base = 1'b1; ea_base = REG_EBX; ea_has_idx = 1'b1; ea_idx = REG_ESI; end
+          3'd1: begin ea_has_base = 1'b1; ea_base = REG_EBX; ea_has_idx = 1'b1; ea_idx = REG_EDI; end
+          3'd2: begin ea_has_base = 1'b1; ea_base = REG_EBP; ea_has_idx = 1'b1; ea_idx = REG_ESI; ea_def_seg = SEG_SS; end
+          3'd3: begin ea_has_base = 1'b1; ea_base = REG_EBP; ea_has_idx = 1'b1; ea_idx = REG_EDI; ea_def_seg = SEG_SS; end
+          3'd4: begin ea_has_base = 1'b1; ea_base = REG_ESI; end
+          3'd5: begin ea_has_base = 1'b1; ea_base = REG_EDI; end
+          3'd6: begin
+            if (mod != 2'b00) begin
+              ea_has_base = 1'b1; ea_base = REG_EBP; ea_def_seg = SEG_SS;
+            end
+          end
+          default: begin ea_has_base = 1'b1; ea_base = REG_EBX; end
+        endcase
+      end else if (has_sib) begin
         if (!(mod == 2'b00 && bas_f == 3'd5)) begin
           ea_has_base = 1'b1;
           ea_base     = {1'b0, bas_f};
+          if (bas_f == 3'd4 || bas_f == 3'd5) ea_def_seg = SEG_SS;
         end
         if (idx_f != 3'd4) begin
           ea_has_idx = 1'b1;
@@ -69,9 +97,11 @@ module x86_uop_dec #(
         if (!(mod == 2'b00 && rm == 3'd5)) begin
           ea_has_base = 1'b1;
           ea_base     = {1'b0, rm};
+          if (rm == 3'd5) ea_def_seg = SEG_SS;
         end
       end
     end
+    eff_mrm_seg = (seg_ovr != 3'd7) ? seg_ovr : ea_def_seg;
   end
 
   // Helper: map 3-bit reg field to (4-bit arch reg, hi8 flag) for W8/W16/W32
@@ -100,7 +130,9 @@ module x86_uop_dec #(
     case (g)
       3'd0: return UOP_ROL;
       3'd1: return UOP_ROR;
-      3'd4: return UOP_SHL;
+      3'd2: return UOP_RCL;
+      3'd3: return UOP_RCR;
+      3'd4, 3'd6: return UOP_SHL;
       3'd5: return UOP_SHR;
       default: return UOP_SAR;
     endcase
@@ -122,10 +154,12 @@ module x86_uop_dec #(
     x.pred_taken   = pred_taken;
     x.pred_target  = pred_target;
     x.pred_br_tag  = pred_br_tag;
+    x.seg_id       = SEG_FLAT;
+    x.addr16       = 1'b0;
     return x;
   endfunction
 
-  // Build a Load uop into `dst` (integer or FP)
+  // Build a Load uop into `dst` (auto-routes segment & addr16 for ModR/M vs Stack vs String!)
   function automatic dec_uop_t mk_ld(
     input logic [3:0] dst, input width_t w, input logic sext,
     input logic use_ea_reg, input logic [3:0] base_override, input logic [31:0] disp_override
@@ -139,6 +173,16 @@ module x86_uop_dec #(
       x.has_base = 1'b1;
       x.rs1      = base_override;
       x.imm      = disp_override;
+      if ((base_override == REG_ESP) || (base_override == REG_EBP)) begin
+        x.seg_id = SEG_SS;
+        x.addr16 = !ss_b_mode;
+      end else if (base_override == REG_ESI) begin
+        x.seg_id = eff_ds_seg;
+        x.addr16 = addr16;
+      end else begin
+        x.seg_id = eff_mrm_seg;
+        x.addr16 = addr16;
+      end
     end else begin
       x.has_base = ea_has_base;
       x.rs1      = ea_base;
@@ -146,6 +190,8 @@ module x86_uop_dec #(
       x.rs2      = ea_idx;
       x.scale    = ea_scale;
       x.imm      = ea_disp;
+      x.seg_id   = eff_mrm_seg;
+      x.addr16   = addr16;
     end
     return x;
   endfunction
@@ -165,6 +211,16 @@ module x86_uop_dec #(
       x.has_base = 1'b1;
       x.rs1      = base_override;
       x.imm      = disp_override;
+      if (base_override == REG_ESP) begin
+        x.seg_id = SEG_SS;
+        x.addr16 = !ss_b_mode;
+      end else if (base_override == REG_EDI) begin
+        x.seg_id = SEG_ES;
+        x.addr16 = addr16;
+      end else begin
+        x.seg_id = eff_mrm_seg;
+        x.addr16 = addr16;
+      end
     end else if (!ea_has_base && ea_has_idx) begin
       // 1-uop scaled-index store [idx*scale + disp] (sort8111, bits3, huff5000, emu3000!)
       x.has_base = 1'b0;
@@ -172,19 +228,24 @@ module x86_uop_dec #(
       x.rs1      = ea_idx;
       x.scale    = ea_scale;
       x.imm      = ea_disp;
+      x.seg_id   = eff_mrm_seg;
+      x.addr16   = addr16;
     end else begin
       x.has_base = ea_has_base;
       x.rs1      = ea_base;
       x.imm      = ea_disp;
+      x.seg_id   = eff_mrm_seg;
+      x.addr16   = addr16;
     end
     return x;
   endfunction
 
-  // Build LEA into temp reg
+  // Build LEA into temp reg (cc[0]=1 -> 16-bit addr16 zero-extended EA wrap!)
   function automatic dec_uop_t mk_lea(input logic [3:0] dst);
     dec_uop_t x;
     x          = mk_uop(UOP_LEA, FU_ALU);
     x.rd       = dst;
+    x.cc       = {3'd0, addr16};
     x.has_base = ea_has_base;
     x.rs1      = ea_base;
     x.has_idx  = ea_has_idx;
@@ -194,12 +255,33 @@ module x86_uop_dec #(
     return x;
   endfunction
 
-  width_t op_w;
+  width_t op_w, sp_w, addr_w;
   wire    need_lea = ea_has_base && ea_has_idx;
+  wire [31:0] br_tgt_rel = eff_op32 ? (next_pc + imm) : {16'd0, next_pc[15:0] + imm[15:0]};
+  wire [31:0] call_ret_ip = eff_op32 ? next_pc : {16'd0, next_pc[15:0]};
   always_comb begin
+    logic [2:0]  n, d3, s3;
+    logic [3:0]  bcc, r3, msrc, dsrc, tgt;
+    logic [1:0]  fmt;
+    logic [31:0] step_b;
+    logic        bmod, sext, is_cmp, is_carry, is_copy;
+    logic        by_cl, by_1, is_rot, is_rc, imm_nz;
+    logic        sh_r_flg, sh_r_cf, sh_w_flg;
+    width_t      w, sw, cw, xw;
+    uop_op_t     aop, sop, uop_un, uop_id;
+    n = 3'd0; d3 = 3'd0; s3 = 3'd0;
+    bcc = 4'd0; r3 = 4'd0; msrc = 4'd0; dsrc = 4'd0; tgt = 4'd0;
+    fmt = 2'd0; step_b = 32'd0;
+    bmod = 1'b0; sext = 1'b0; is_cmp = 1'b0; is_carry = 1'b0; is_copy = 1'b0;
+    by_cl = 1'b0; by_1 = 1'b0; is_rot = 1'b0; is_rc = 1'b0; imm_nz = 1'b0;
+    sh_r_flg = 1'b0; sh_r_cf = 1'b0; sh_w_flg = 1'b0;
+    w = W32; sw = W32; cw = W32; xw = W32;
+    aop = UOP_NOP; sop = UOP_NOP; uop_un = UOP_NOP; uop_id = UOP_NOP;
     for (int i = 0; i < 7; i++) u[i] = '0;
-    u_cnt = 3'd0;
-    op_w  = pfx_66 ? W16 : W32;
+    u_cnt  = 3'd0;
+    op_w   = eff_op32   ? W32 : W16;
+    sp_w   = ss_b_mode  ? W32 : W16;
+    addr_w = eff_addr32 ? W32 : W16;
 
     if (valid_in) begin
       if (is_0f) begin
@@ -207,6 +289,12 @@ module x86_uop_dec #(
         // 0F xx Two-Byte Opcodes
         // ====================================================================
         casez (op)
+          8'h0B: if (!SIMPLE_ONLY) begin // 0F 0B UD2
+            u[0]     = mk_uop(UOP_FAULT, FU_SYS);
+            u[0].imm = {27'd0, EXC_UD};
+            u_cnt    = 3'd1;
+          end
+
           8'b0100_????: begin // 0F 40..4F CMOVcc r, r/m (reuses predicated UOP_MOV!)
             if (!is_mem) begin
               u[0]             = mk_uop(UOP_MOV, FU_ALU);
@@ -234,12 +322,12 @@ module x86_uop_dec #(
             end
           end
 
-          8'b1000_????: begin // 0F 80..8F Jcc rel32
+          8'b1000_????: begin // 0F 80..8F Jcc rel32/rel16
             u[0]             = mk_uop(UOP_JCC, FU_BR);
             u[0].reads_flags = (op[3:1] != 3'd1);
             u[0].reads_cf    = (op[3:1] == 3'd1) || (op[3:1] == 3'd3);
             u[0].cc          = op[3:0];
-            u[0].imm         = next_pc + imm;
+            u[0].imm         = br_tgt_rel;
             u[0].is_branch   = 1'b1;
             u_cnt            = 3'd1;
           end
@@ -256,7 +344,6 @@ module x86_uop_dec #(
               u[0].rd_hi8      = map_hi8(rm, W8);
               u_cnt            = 3'd1;
             end else if (!SIMPLE_ONLY) begin
-              logic [2:0] n;
               n = 3'd0;
               if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
               u[n]             = mk_uop(UOP_SETCC, FU_ALU);
@@ -273,8 +360,6 @@ module x86_uop_dec #(
           end
 
           8'hA3, 8'hAB, 8'hB3, 8'hBB: begin // BT / BTS / BTR / BTC r/m, r
-            logic [3:0] bcc;
-            logic       bmod;
             bcc  = (op == 8'hA3) ? 4'd4 : (op == 8'hAB) ? 4'd5 : (op == 8'hB3) ? 4'd6 : 4'd7;
             bmod = (op != 8'hA3);
             if (!is_mem) begin
@@ -287,7 +372,6 @@ module x86_uop_dec #(
               u[0].writes_cf = 1'b1;
               u_cnt          = 3'd1;
             end else if (!SIMPLE_ONLY) begin
-              logic [2:0] n;
               n = 3'd0;
               u[n] = mk_lea(REG_T2); n++;
               if (op_w == W16) begin
@@ -317,7 +401,6 @@ module x86_uop_dec #(
           end
 
           8'hA4, 8'hAC: begin // SHLD / SHRD r/m, r, imm8
-            uop_op_t sop;
             sop = (op == 8'hA4) ? UOP_SHL : UOP_SHR;
             if (!is_mem) begin
               u[0]              = mk_uop(sop, FU_ALU);
@@ -333,7 +416,6 @@ module x86_uop_dec #(
               u[0].writes_cf    = 1'b1;
               u_cnt             = 3'd1;
             end else if (!SIMPLE_ONLY) begin
-              logic [2:0] n;
               n = 3'd0;
               if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
               u[n]              = mk_ld(REG_T0, op_w, 1'b0, need_lea, REG_T2, 32'd0); n++;
@@ -344,6 +426,41 @@ module x86_uop_dec #(
               u[n].rs2          = {1'b0, reg_f};
               u[n].rd           = REG_T1;
               u[n].imm          = imm;
+              u[n].reads_flags  = 1'b1;
+              u[n].reads_cf     = 1'b1;
+              u[n].writes_flags = 1'b1;
+              u[n].writes_cf    = 1'b1; n++;
+              u[n]              = mk_st(REG_T1, 1'b0, op_w, need_lea, REG_T2, 32'd0); n++;
+              u_cnt             = n;
+            end
+          end
+
+          8'hA5, 8'hAD: if (!SIMPLE_ONLY) begin // SHLD / SHRD r/m, r, CL (via DIV_PREP + Port 1)
+            sop = (op == 8'hA5) ? UOP_SHLD_CL : UOP_SHRD_CL;
+            if (!is_mem) begin
+              u[0]              = mk_uop(UOP_DIV_PREP, FU_MUL);
+              u[0].rs1          = REG_ECX;
+              u[1]              = mk_uop(sop, FU_MUL);
+              u[1].width        = op_w;
+              u[1].rs1          = {1'b0, rm};
+              u[1].rs2          = {1'b0, reg_f};
+              u[1].rd           = {1'b0, rm};
+              u[1].reads_flags  = 1'b1;
+              u[1].reads_cf     = 1'b1;
+              u[1].writes_flags = 1'b1;
+              u[1].writes_cf    = 1'b1;
+              u_cnt             = 3'd2;
+            end else begin
+              n = 3'd0;
+              if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
+              u[n]              = mk_ld(REG_T0, op_w, 1'b0, need_lea, REG_T2, 32'd0); n++;
+              u[n]              = mk_uop(UOP_DIV_PREP, FU_MUL);
+              u[n].rs1          = REG_ECX; n++;
+              u[n]              = mk_uop(sop, FU_MUL);
+              u[n].width        = op_w;
+              u[n].rs1          = REG_T0;
+              u[n].rs2          = {1'b0, reg_f};
+              u[n].rd           = REG_T1;
               u[n].reads_flags  = 1'b1;
               u[n].reads_cf     = 1'b1;
               u[n].writes_flags = 1'b1;
@@ -379,7 +496,6 @@ module x86_uop_dec #(
           end
 
           8'hB0, 8'hB1: if (!SIMPLE_ONLY) begin // CMPXCHG r/m, r (branchless predicated!)
-            width_t cw;
             cw = op[0] ? op_w : W8;
             if (!is_mem) begin
               u[0]              = mk_uop(UOP_CMP, FU_ALU);
@@ -415,7 +531,6 @@ module x86_uop_dec #(
               u[3].reads_flags  = 1'b1;
               u_cnt             = 3'd4;
             end else begin
-              logic [2:0] n;
               n = 3'd0;
               if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
               u[n]              = mk_ld(REG_T0, cw, 1'b0, need_lea, REG_T2, 32'd0); n++;
@@ -447,18 +562,26 @@ module x86_uop_dec #(
             end
           end
 
-          8'hB6, 8'hB7, 8'hBE, 8'hBF: begin // MOVZX / MOVSX r32, r/m8 or r/m16
-            width_t sw;
-            logic   sext;
+          8'hB6, 8'hB7, 8'hBE, 8'hBF: begin // MOVZX / MOVSX r32/r16, r/m8 or r/m16
             sw   = op[0] ? W16 : W8;
             sext = op[3]; // BE/BF = sign-extend
             if (!is_mem) begin
               u[0]         = mk_uop(sext ? UOP_MOVSX : UOP_MOVZX, FU_ALU);
               u[0].width   = sw;
+              u[0].cc      = {3'd0, (op_w == W16)};
+              u[0].rs1     = (op_w == W16) ? {1'b0, reg_f} : REG_NONE;
               u[0].rs2     = map_reg(rm, sw);
               u[0].rs2_hi8 = map_hi8(rm, sw);
               u[0].rd      = {1'b0, reg_f};
               u_cnt        = 3'd1;
+            end else if (op_w == W16) begin
+              u[0]         = mk_ld(REG_T0, sw, sext, 1'b0, REG_NONE, 32'd0);
+              u[1]         = mk_uop(UOP_MERGE_WORD, FU_ALU);
+              u[1].width   = W16;
+              u[1].rs1     = {1'b0, reg_f};
+              u[1].rs2     = REG_T0;
+              u[1].rd      = {1'b0, reg_f};
+              u_cnt        = 3'd2;
             end else begin
               // Single 1-uop Load directly into 32-bit dest!
               u[0]  = mk_ld({1'b0, reg_f}, sw, sext, 1'b0, REG_NONE, 32'd0);
@@ -467,8 +590,6 @@ module x86_uop_dec #(
           end
 
           8'hBA: begin // Group 8: /4 BT, /5 BTS, /6 BTR, /7 BTC r/m, imm8
-            logic [3:0] bcc;
-            logic       bmod;
             bcc  = {2'b01, reg_f[1:0]}; // 4=BT, 5=BTS, 6=BTR, 7=BTC
             bmod = (reg_f[1:0] != 2'd0);
             if (!is_mem) begin
@@ -482,7 +603,6 @@ module x86_uop_dec #(
               u[0].writes_cf = 1'b1;
               u_cnt          = 3'd1;
             end else if (!SIMPLE_ONLY) begin
-              logic [2:0] n;
               n = 3'd0;
               if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
               u[n]           = mk_ld(REG_T0, op_w, 1'b0, need_lea, REG_T2, 32'd0); n++;
@@ -499,7 +619,6 @@ module x86_uop_dec #(
           end
 
           8'hBC, 8'hBD: begin // BSF / BSR r, r/m
-            logic [3:0] bcc;
             bcc = (op == 8'hBC) ? 4'd1 : 4'd2;
             if (!is_mem) begin
               u[0]              = mk_uop(UOP_CDQ, FU_ALU);
@@ -526,7 +645,6 @@ module x86_uop_dec #(
           end
 
           8'hC0, 8'hC1: if (!SIMPLE_ONLY) begin // XADD r/m, r (dst written LAST so xadd r,r = 2*r!)
-            width_t xw;
             xw = op[0] ? op_w : W8;
             if (!is_mem) begin
               u[0]              = mk_uop(UOP_ADD, FU_ALU);
@@ -555,7 +673,6 @@ module x86_uop_dec #(
               u[2].rd_hi8       = map_hi8(rm, xw);
               u_cnt             = 3'd3;
             end else begin
-              logic [2:0] n;
               n = 3'd0;
               if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
               u[n]              = mk_ld(REG_T0, xw, 1'b0, need_lea, REG_T2, 32'd0); n++;
@@ -603,15 +720,11 @@ module x86_uop_dec #(
           //               20..25 AND, 28..2D SUB, 30..35 XOR, 38..3D CMP
           // ------------------------------------------------------------------
           8'b00??_?0??: begin
-            width_t  w;
-            uop_op_t aop;
-            logic    is_cmp, is_carry;
             w        = !op[0] ? W8 : op_w;
             aop      = grp_alu_op(op[5:3]);
             is_cmp   = (aop == UOP_CMP);
             is_carry = (aop == UOP_ADC) || (aop == UOP_SBB);
             if (!is_mem) begin
-              logic [2:0] d3, s3;
               d3 = op[1] ? reg_f : rm;
               s3 = op[1] ? rm    : reg_f;
               u[0]              = mk_uop(aop, FU_ALU);
@@ -660,7 +773,6 @@ module x86_uop_dec #(
               u_cnt             = 3'd2;
             end else if (!SIMPLE_ONLY) begin
               // RMW: [mem] <- [mem] OP reg (3 uops, or 4 if base+idx SIB)
-              logic [2:0] n;
               n = 3'd0;
               if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
               u[n]              = mk_ld(REG_T0, w, 1'b0, need_lea, REG_T2, 32'd0);
@@ -682,8 +794,6 @@ module x86_uop_dec #(
           end
 
           8'b00??_?10?: begin // ALU AL/AX/EAX, imm
-            width_t  w;
-            uop_op_t aop;
             w                 = !op[0] ? W8 : op_w;
             aop               = grp_alu_op(op[5:3]);
             u[0]              = mk_uop(aop, FU_ALU);
@@ -693,6 +803,20 @@ module x86_uop_dec #(
             u[0].use_imm      = 1'b1;
             u[0].imm          = imm;
             u[0].reads_cf     = (aop == UOP_ADC) || (aop == UOP_SBB);
+            u[0].writes_flags = 1'b1;
+            u[0].writes_cf    = 1'b1;
+            u_cnt             = 3'd1;
+          end
+
+          // DAA (27), DAS (2F), AAA (37), AAS (3F) — ALU2 extended BCD ops
+          8'h27, 8'h2F, 8'h37, 8'h3F: begin
+            u[0]              = mk_uop(UOP_BCD, FU_ALU);
+            u[0].cc           = (op == 8'h27) ? 4'd0 : (op == 8'h2F) ? 4'd1 :
+                                (op == 8'h37) ? 4'd2 : 4'd3;
+            u[0].rs1          = REG_EAX;
+            u[0].rd           = REG_EAX;
+            u[0].reads_flags  = 1'b1;
+            u[0].reads_cf     = 1'b1;
             u[0].writes_flags = 1'b1;
             u[0].writes_cf    = 1'b1;
             u_cnt             = 3'd1;
@@ -708,38 +832,55 @@ module x86_uop_dec #(
             u_cnt             = 3'd1;
           end
 
-          // PUSH r32 (50..57)
+          // PUSH r32/r16 (50..57)
           8'b0101_0???: begin
-            u[0]       = mk_st({1'b0, op[2:0]}, 1'b0, op_w, 1'b1, REG_ESP, pfx_66 ? -32'd2 : -32'd4);
-            u[1]       = mk_uop(UOP_SUB, FU_ALU);
-            u[1].rs1   = REG_ESP; u[1].rd = REG_ESP;
-            u[1].use_imm = 1'b1; u[1].imm = pfx_66 ? 32'd2 : 32'd4;
-            u_cnt      = 3'd2;
+            u[0]         = mk_st({1'b0, op[2:0]}, 1'b0, op_w, 1'b1, REG_ESP, (op_w == W16) ? -32'd2 : -32'd4);
+            u[1]         = mk_uop(UOP_SUB, FU_ALU);
+            u[1].width   = sp_w; u[1].rs1 = REG_ESP; u[1].rd = REG_ESP;
+            u[1].use_imm = 1'b1; u[1].imm = (op_w == W16) ? 32'd2 : 32'd4;
+            u_cnt        = 3'd2;
           end
 
-          // POP r32 (58..5F)
+          // POP r32/r16 (58..5F)
           8'b0101_1???: begin
-            if (op[2:0] == 3'd4) begin
+            if (op_w == W16) begin
+              if (!SIMPLE_ONLY) begin
+                if (op[2:0] == 3'd4) begin
+                  u[0]       = mk_ld(REG_T0, W16, 1'b0, 1'b1, REG_ESP, 32'd0);
+                  u[1]       = mk_uop(UOP_MERGE_WORD, FU_ALU);
+                  u[1].width = W16; u[1].rs1 = REG_ESP; u[1].rs2 = REG_T0; u[1].rd = REG_ESP;
+                  u_cnt      = 3'd2;
+                end else begin
+                  u[0]         = mk_ld(REG_T0, W16, 1'b0, 1'b1, REG_ESP, 32'd0);
+                  u[1]         = mk_uop(UOP_MERGE_WORD, FU_ALU);
+                  u[1].width   = W16; u[1].rs1 = {1'b0, op[2:0]}; u[1].rs2 = REG_T0; u[1].rd = {1'b0, op[2:0]};
+                  u[2]         = mk_uop(UOP_ADD, FU_ALU);
+                  u[2].width   = sp_w; u[2].rs1 = REG_ESP; u[2].rd = REG_ESP;
+                  u[2].use_imm = 1'b1; u[2].imm = 32'd2;
+                  u_cnt        = 3'd3;
+                end
+              end
+            end else if (op[2:0] == 3'd4) begin
               // POP ESP: loaded value replaces ESP directly!
-              u[0]  = mk_ld(REG_ESP, op_w, 1'b0, 1'b1, REG_ESP, 32'd0);
+              u[0]  = mk_ld(REG_ESP, W32, 1'b0, 1'b1, REG_ESP, 32'd0);
               u_cnt = 3'd1;
             end else begin
-              u[0]         = mk_ld({1'b0, op[2:0]}, op_w, 1'b0, 1'b1, REG_ESP, 32'd0);
+              u[0]         = mk_ld({1'b0, op[2:0]}, W32, 1'b0, 1'b1, REG_ESP, 32'd0);
               u[1]         = mk_uop(UOP_ADD, FU_ALU);
-              u[1].rs1     = REG_ESP; u[1].rd = REG_ESP;
-              u[1].use_imm = 1'b1; u[1].imm = pfx_66 ? 32'd2 : 32'd4;
+              u[1].width   = sp_w; u[1].rs1 = REG_ESP; u[1].rd = REG_ESP;
+              u[1].use_imm = 1'b1; u[1].imm = 32'd4;
               u_cnt        = 3'd2;
             end
           end
 
-          // PUSH imm32 / imm8 (68, 6A)
+          // PUSH imm32 / imm16 / imm8 (68, 6A)
           8'h68, 8'h6A: if (!SIMPLE_ONLY) begin
             u[0]         = mk_uop(UOP_MOV, FU_ALU);
             u[0].rd      = REG_T0; u[0].use_imm = 1'b1; u[0].imm = imm;
-            u[1]         = mk_st(REG_T0, 1'b0, op_w, 1'b1, REG_ESP, pfx_66 ? -32'd2 : -32'd4);
+            u[1]         = mk_st(REG_T0, 1'b0, op_w, 1'b1, REG_ESP, (op_w == W16) ? -32'd2 : -32'd4);
             u[2]         = mk_uop(UOP_SUB, FU_ALU);
-            u[2].rs1     = REG_ESP; u[2].rd = REG_ESP;
-            u[2].use_imm = 1'b1; u[2].imm = pfx_66 ? 32'd2 : 32'd4;
+            u[2].width   = sp_w; u[2].rs1 = REG_ESP; u[2].rd = REG_ESP;
+            u[2].use_imm = 1'b1; u[2].imm = (op_w == W16) ? 32'd2 : 32'd4;
             u_cnt        = 3'd3;
           end
 
@@ -747,7 +888,6 @@ module x86_uop_dec #(
           8'h69, 8'h6B: begin
             if (op_w == W16) begin
               if (!SIMPLE_ONLY) begin
-                logic [2:0] n;
                 n = 3'd0;
                 if (is_mem) begin
                   u[n] = mk_ld(REG_T0, W16, 1'b0, 1'b0, REG_NONE, 32'd0); n++;
@@ -802,16 +942,13 @@ module x86_uop_dec #(
             u[0].reads_flags = (op[3:1] != 3'd1);
             u[0].reads_cf    = (op[3:1] == 3'd1) || (op[3:1] == 3'd3);
             u[0].cc          = op[3:0];
-            u[0].imm         = next_pc + imm;
+            u[0].imm         = br_tgt_rel;
             u[0].is_branch   = 1'b1;
             u_cnt            = 3'd1;
           end
 
           // Group 1 Immediate ALU (80..83)
           8'h80, 8'h81, 8'h82, 8'h83: begin
-            width_t  w;
-            uop_op_t aop;
-            logic    is_cmp, is_carry;
             w        = (op == 8'h80 || op == 8'h82) ? W8 : op_w;
             aop      = grp_alu_op(reg_f);
             is_cmp   = (aop == UOP_CMP);
@@ -840,7 +977,6 @@ module x86_uop_dec #(
               u[1].writes_cf    = 1'b1;
               u_cnt             = 3'd2;
             end else if (!SIMPLE_ONLY) begin
-              logic [2:0] n;
               n = 3'd0;
               if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
               u[n]              = mk_ld(REG_T0, w, 1'b0, need_lea, REG_T2, 32'd0);
@@ -863,7 +999,6 @@ module x86_uop_dec #(
 
           // TEST r/m, r (84, 85)
           8'h84, 8'h85: begin
-            width_t w;
             w = !op[0] ? W8 : op_w;
             if (!is_mem) begin
               u[0]              = mk_uop(UOP_TEST, FU_ALU);
@@ -890,7 +1025,6 @@ module x86_uop_dec #(
 
           // XCHG r/m, r (86, 87)
           8'h86, 8'h87: begin
-            width_t w;
             w = !op[0] ? W8 : op_w;
             if (op == 8'h86 && !is_mem && (reg_f[1:0] == rm[1:0]) && (reg_f[2] != rm[2])) begin
               // xchg ah, al (or ch/cl, dh/dl, bh/bl) -> 1 uop!
@@ -904,7 +1038,6 @@ module x86_uop_dec #(
               u[2] = mk_uop(UOP_MOV, FU_ALU); u[2].width = w; u[2].rs1 = (w!=W32)?map_reg(reg_f,w):REG_NONE; u[2].rs2 = REG_T0; u[2].rd = map_reg(reg_f,w); u[2].rd_hi8 = map_hi8(reg_f,w);
               u_cnt = 3'd3;
             end else if (!SIMPLE_ONLY) begin
-              logic [2:0] n;
               n = 3'd0;
               if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
               u[n] = mk_ld(REG_T0, w, 1'b0, need_lea, REG_T2, 32'd0); n++;
@@ -916,10 +1049,8 @@ module x86_uop_dec #(
 
           // MOV r/m, r and r, r/m (88..8B)
           8'h88, 8'h89, 8'h8A, 8'h8B: begin
-            width_t w;
             w = !op[0] ? W8 : op_w;
             if (!is_mem) begin
-              logic [2:0] d3, s3;
               d3 = op[1] ? reg_f : rm;
               s3 = op[1] ? rm    : reg_f;
               u[0]         = mk_uop(UOP_MOV, FU_ALU);
@@ -958,10 +1089,55 @@ module x86_uop_dec #(
             end
           end
 
-          // LEA r32, [mem] (8D)
+          // LEA r32/r16, [mem] (8D)
           8'h8D: begin
-            u[0]  = mk_lea({1'b0, reg_f});
-            u_cnt = 3'd1;
+            if (op_w == W16) begin
+              u[0]       = mk_lea(REG_T0);
+              u[1]       = mk_uop(UOP_MERGE_WORD, FU_ALU);
+              u[1].width = W16; u[1].rs1 = {1'b0, reg_f}; u[1].rs2 = REG_T0; u[1].rd = {1'b0, reg_f};
+              u_cnt      = 3'd2;
+            end else begin
+              u[0]  = mk_lea({1'b0, reg_f});
+              u_cnt = 3'd1;
+            end
+          end
+
+          // POP r/m (8F /0) — Intel SDM: increments ESP BEFORE computing memory EA!
+          8'h8F: if (!SIMPLE_ONLY) begin
+            if (!is_mem) begin
+              if (op_w == W16) begin
+                if (rm == 3'd4) begin
+                  u[0]       = mk_ld(REG_T0, W16, 1'b0, 1'b1, REG_ESP, 32'd0);
+                  u[1]       = mk_uop(UOP_MERGE_WORD, FU_ALU);
+                  u[1].width = W16; u[1].rs1 = REG_ESP; u[1].rs2 = REG_T0; u[1].rd = REG_ESP;
+                  u_cnt      = 3'd2;
+                end else begin
+                  u[0]         = mk_ld(REG_T0, W16, 1'b0, 1'b1, REG_ESP, 32'd0);
+                  u[1]         = mk_uop(UOP_MERGE_WORD, FU_ALU);
+                  u[1].width   = W16; u[1].rs1 = {1'b0, rm}; u[1].rs2 = REG_T0; u[1].rd = {1'b0, rm};
+                  u[2]         = mk_uop(UOP_ADD, FU_ALU);
+                  u[2].width   = sp_w; u[2].rs1 = REG_ESP; u[2].rd = REG_ESP; u[2].use_imm = 1'b1; u[2].imm = 32'd2;
+                  u_cnt        = 3'd3;
+                end
+              end else if (rm == 3'd4) begin
+                u[0]  = mk_ld(REG_ESP, W32, 1'b0, 1'b1, REG_ESP, 32'd0);
+                u_cnt = 3'd1;
+              end else begin
+                u[0]         = mk_ld({1'b0, rm}, W32, 1'b0, 1'b1, REG_ESP, 32'd0);
+                u[1]         = mk_uop(UOP_ADD, FU_ALU);
+                u[1].width   = sp_w; u[1].rs1 = REG_ESP; u[1].rd = REG_ESP; u[1].use_imm = 1'b1; u[1].imm = 32'd4;
+                u_cnt        = 3'd2;
+              end
+            end else begin
+              n = 3'd0;
+              u[n]         = mk_ld(REG_T0, op_w, 1'b0, 1'b1, REG_ESP, 32'd0); n++;
+              u[n]         = mk_uop(UOP_ADD, FU_ALU);
+              u[n].width   = sp_w; u[n].rs1 = REG_ESP; u[n].rd = REG_ESP;
+              u[n].use_imm = 1'b1; u[n].imm = (op_w == W16) ? 32'd2 : 32'd4; n++;
+              if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
+              u[n]         = mk_st(REG_T0, 1'b0, op_w, need_lea, REG_T2, 32'd0); n++;
+              u_cnt        = n;
+            end
           end
 
           // NOP (90)
@@ -972,7 +1148,6 @@ module x86_uop_dec #(
 
           // XCHG EAX, r32 (91..97)
           8'h91, 8'h92, 8'h93, 8'h94, 8'h95, 8'h96, 8'h97: if (!SIMPLE_ONLY) begin
-            logic [3:0] r3;
             r3 = {1'b0, op[2:0]};
             u[0] = mk_uop(UOP_MOV, FU_ALU); u[0].width = op_w; u[0].rs2 = REG_EAX; u[0].rd = REG_T0;
             u[1] = mk_uop(UOP_MOV, FU_ALU); u[1].width = op_w; u[1].rs1 = (op_w!=W32)?REG_EAX:REG_NONE; u[1].rs2 = r3; u[1].rd = REG_EAX;
@@ -980,12 +1155,23 @@ module x86_uop_dec #(
             u_cnt = 3'd3;
           end
 
-          // CWDE (98) / CDQ (99) / SAHF (9E) / LAHF (9F)
+          // CBW/CWDE (98) / CWD/CDQ (99) / SAHF (9E) / LAHF (9F)
           8'h98: begin
-            u[0] = mk_uop(UOP_MOVSX, FU_ALU); u[0].width = W16; u[0].rs2 = REG_EAX; u[0].rd = REG_EAX; u_cnt = 3'd1;
+            u[0]       = mk_uop(UOP_MOVSX, FU_ALU);
+            u[0].width = (op_w == W16) ? W8 : W16;
+            u[0].cc    = {3'd0, (op_w == W16)};
+            u[0].rs1   = (op_w == W16) ? REG_EAX : REG_NONE;
+            u[0].rs2   = REG_EAX;
+            u[0].rd    = REG_EAX;
+            u_cnt      = 3'd1;
           end
           8'h99: begin
-            u[0] = mk_uop(UOP_CDQ, FU_ALU); u[0].rs1 = REG_EAX; u[0].rd = REG_EDX; u_cnt = 3'd1;
+            u[0]       = mk_uop(UOP_CDQ, FU_ALU);
+            u[0].width = op_w;
+            u[0].rs1   = REG_EAX;
+            u[0].rs2   = (op_w == W16) ? REG_EDX : REG_NONE;
+            u[0].rd    = REG_EDX;
+            u_cnt      = 3'd1;
           end
           8'h9E: begin // SAHF: load SF/ZF/AF/PF/CF from AH (preserves OF in SPAZO)
             u[0] = mk_uop(UOP_SAHF, FU_ALU); u[0].rs1 = REG_EAX;
@@ -998,33 +1184,31 @@ module x86_uop_dec #(
 
           // MOV AL/EAX, moffs (A0..A3)
           8'hA0, 8'hA1: begin
-            width_t w;
             w = !op[0] ? W8 : op_w;
             if (w == W32) begin
-              u[0]          = mk_uop(UOP_LD, FU_LD);
-              u[0].width    = W32; u[0].rd = REG_EAX; u[0].imm = imm;
-              u_cnt         = 3'd1;
+              u[0]        = mk_uop(UOP_LD, FU_LD);
+              u[0].width  = W32; u[0].rd = REG_EAX; u[0].imm = imm;
+              u[0].seg_id = eff_ds_seg; u[0].addr16 = addr16;
+              u_cnt       = 3'd1;
             end else begin
-              u[0]          = mk_uop(UOP_LD, FU_LD);
-              u[0].width    = w; u[0].rd = REG_T0; u[0].imm = imm;
-              u[1]          = mk_uop((w==W8)?UOP_MERGE_BYTE:UOP_MERGE_WORD, FU_ALU);
-              u[1].width    = w; u[1].rs1 = REG_EAX; u[1].rs2 = REG_T0; u[1].rd = REG_EAX;
-              u_cnt         = 3'd2;
+              u[0]        = mk_uop(UOP_LD, FU_LD);
+              u[0].width  = w; u[0].rd = REG_T0; u[0].imm = imm;
+              u[0].seg_id = eff_ds_seg; u[0].addr16 = addr16;
+              u[1]        = mk_uop((w==W8)?UOP_MERGE_BYTE:UOP_MERGE_WORD, FU_ALU);
+              u[1].width  = w; u[1].rs1 = REG_EAX; u[1].rs2 = REG_T0; u[1].rd = REG_EAX;
+              u_cnt       = 3'd2;
             end
           end
           8'hA2, 8'hA3: begin
-            width_t w;
             w = !op[0] ? W8 : op_w;
-            u[0]       = mk_uop(UOP_ST, FU_ST);
-            u[0].width = w; u[0].rs2 = REG_EAX; u[0].imm = imm;
-            u_cnt      = 3'd1;
+            u[0]        = mk_uop(UOP_ST, FU_ST);
+            u[0].width  = w; u[0].rs2 = REG_EAX; u[0].imm = imm;
+            u[0].seg_id = eff_ds_seg; u[0].addr16 = addr16;
+            u_cnt       = 3'd1;
           end
 
-          // REP MOVSB/MOVSD/STOSB/STOSD (A4, A5, AA, AB)
+          // REP MOVSB/MOVSW/MOVSD/STOSB/STOSW/STOSD (A4, A5, AA, AB)
           8'hA4, 8'hA5, 8'hAA, 8'hAB: if (!SIMPLE_ONLY) begin
-            width_t w;
-            logic [31:0] step_b;
-            logic is_copy;
             w       = !op[0] ? W8 : op_w;
             step_b  = (w == W8) ? (df_flag ? -32'd1 : 32'd1) :
                       (w == W16)? (df_flag ? -32'd2 : 32'd2) :
@@ -1034,54 +1218,46 @@ module x86_uop_dec #(
               if (is_copy) begin
                 u[0] = mk_ld(REG_T0, w, 1'b0, 1'b1, REG_ESI, 32'd0);
                 u[1] = mk_st(REG_T0, 1'b0, w, 1'b1, REG_EDI, 32'd0);
-                u[2] = mk_uop(UOP_ADD, FU_ALU); u[2].rs1 = REG_ESI; u[2].rd = REG_ESI; u[2].use_imm = 1'b1; u[2].imm = step_b;
-                u[3] = mk_uop(UOP_ADD, FU_ALU); u[3].rs1 = REG_EDI; u[3].rd = REG_EDI; u[3].use_imm = 1'b1; u[3].imm = step_b;
+                u[2] = mk_uop(UOP_ADD, FU_ALU); u[2].width = addr_w; u[2].rs1 = REG_ESI; u[2].rd = REG_ESI; u[2].use_imm = 1'b1; u[2].imm = step_b;
+                u[3] = mk_uop(UOP_ADD, FU_ALU); u[3].width = addr_w; u[3].rs1 = REG_EDI; u[3].rd = REG_EDI; u[3].use_imm = 1'b1; u[3].imm = step_b;
                 u_cnt = 3'd4;
               end else begin
                 u[0] = mk_st(REG_EAX, 1'b0, w, 1'b1, REG_EDI, 32'd0);
-                u[1] = mk_uop(UOP_ADD, FU_ALU); u[1].rs1 = REG_EDI; u[1].rd = REG_EDI; u[1].use_imm = 1'b1; u[1].imm = step_b;
+                u[1] = mk_uop(UOP_ADD, FU_ALU); u[1].width = addr_w; u[1].rs1 = REG_EDI; u[1].rd = REG_EDI; u[1].use_imm = 1'b1; u[1].imm = step_b;
                 u_cnt = 3'd2;
               end
             end else if (is_copy) begin
-              // REP MOVSB / MOVSD: zero-flag-touching OoO streaming loop!
-              // 0: JZ_REG ECX -> next_pc (predicted NOT taken)
+              // REP MOVSB / MOVSW / MOVSD: zero-flag-touching OoO streaming loop!
               u[0]             = mk_uop(UOP_JCC, FU_BR);
-              u[0].has_base    = 1'b1; u[0].rs1 = REG_ECX; u[0].cc = 4'd0;
+              u[0].width       = addr_w; u[0].has_base = 1'b1; u[0].rs1 = REG_ECX; u[0].cc = 4'd0;
               u[0].imm         = next_pc;
               u[0].is_branch   = 1'b1;
               u[0].pred_taken  = 1'b0;
               u[0].pred_target = next_pc;
-              // 1: LD T0, [ESI]
               u[1]             = mk_ld(REG_T0, w, 1'b0, 1'b1, REG_ESI, 32'd0);
-              // 2: ST [EDI], T0
               u[2]             = mk_st(REG_T0, 1'b0, w, 1'b1, REG_EDI, 32'd0);
-              // 3: ADD ESI, step
-              u[3]             = mk_uop(UOP_ADD, FU_ALU); u[3].rs1 = REG_ESI; u[3].rd = REG_ESI; u[3].use_imm = 1'b1; u[3].imm = step_b;
-              // 4: ADD EDI, step
-              u[4]             = mk_uop(UOP_ADD, FU_ALU); u[4].rs1 = REG_EDI; u[4].rd = REG_EDI; u[4].use_imm = 1'b1; u[4].imm = step_b;
-              // 5: SUB ECX, 1
-              u[5]             = mk_uop(UOP_SUB, FU_ALU); u[5].rs1 = REG_ECX; u[5].rd = REG_ECX; u[5].use_imm = 1'b1; u[5].imm = 32'd1;
-              // 6: JNZ_REG ECX -> pc (loop back!)
+              u[3]             = mk_uop(UOP_ADD, FU_ALU); u[3].width = addr_w; u[3].rs1 = REG_ESI; u[3].rd = REG_ESI; u[3].use_imm = 1'b1; u[3].imm = step_b;
+              u[4]             = mk_uop(UOP_ADD, FU_ALU); u[4].width = addr_w; u[4].rs1 = REG_EDI; u[4].rd = REG_EDI; u[4].use_imm = 1'b1; u[4].imm = step_b;
+              u[5]             = mk_uop(UOP_SUB, FU_ALU); u[5].width = addr_w; u[5].rs1 = REG_ECX; u[5].rd = REG_ECX; u[5].use_imm = 1'b1; u[5].imm = 32'd1;
               u[6]             = mk_uop(UOP_JCC, FU_BR);
-              u[6].has_base    = 1'b1; u[6].rs1 = REG_ECX; u[6].cc = 4'd1;
+              u[6].width       = addr_w; u[6].has_base = 1'b1; u[6].rs1 = REG_ECX; u[6].cc = 4'd1;
               u[6].imm         = pc;
               u[6].is_branch   = 1'b1;
               u[6].pred_taken  = pred_taken;
               u[6].pred_target = pred_target;
               u_cnt            = 3'd7;
             end else begin
-              // REP STOSB / STOSD
               u[0]             = mk_uop(UOP_JCC, FU_BR);
-              u[0].has_base    = 1'b1; u[0].rs1 = REG_ECX; u[0].cc = 4'd0;
+              u[0].width       = addr_w; u[0].has_base = 1'b1; u[0].rs1 = REG_ECX; u[0].cc = 4'd0;
               u[0].imm         = next_pc;
               u[0].is_branch   = 1'b1;
               u[0].pred_taken  = 1'b0;
               u[0].pred_target = next_pc;
               u[1]             = mk_st(REG_EAX, 1'b0, w, 1'b1, REG_EDI, 32'd0);
-              u[2]             = mk_uop(UOP_ADD, FU_ALU); u[2].rs1 = REG_EDI; u[2].rd = REG_EDI; u[2].use_imm = 1'b1; u[2].imm = step_b;
-              u[3]             = mk_uop(UOP_SUB, FU_ALU); u[3].rs1 = REG_ECX; u[3].rd = REG_ECX; u[3].use_imm = 1'b1; u[3].imm = 32'd1;
+              u[2]             = mk_uop(UOP_ADD, FU_ALU); u[2].width = addr_w; u[2].rs1 = REG_EDI; u[2].rd = REG_EDI; u[2].use_imm = 1'b1; u[2].imm = step_b;
+              u[3]             = mk_uop(UOP_SUB, FU_ALU); u[3].width = addr_w; u[3].rs1 = REG_ECX; u[3].rd = REG_ECX; u[3].use_imm = 1'b1; u[3].imm = 32'd1;
               u[4]             = mk_uop(UOP_JCC, FU_BR);
-              u[4].has_base    = 1'b1; u[4].rs1 = REG_ECX; u[4].cc = 4'd1;
+              u[4].width       = addr_w; u[4].has_base = 1'b1; u[4].rs1 = REG_ECX; u[4].cc = 4'd1;
               u[4].imm         = pc;
               u[4].is_branch   = 1'b1;
               u[4].pred_taken  = pred_taken;
@@ -1127,20 +1303,17 @@ module x86_uop_dec #(
 
           // Shifts (C0, C1, D0, D1, D2, D3)
           8'hC0, 8'hC1, 8'hD0, 8'hD1, 8'hD2, 8'hD3: begin
-            width_t  w;
-            uop_op_t sop;
-            logic    by_cl, by_1, is_rot, imm_nz;
-            logic    sh_r_flg, sh_r_cf, sh_w_flg;
             w        = !op[0] ? W8 : op_w;
             sop      = grp_sh_op(reg_f);
             by_cl    = (op == 8'hD2 || op == 8'hD3);
             by_1     = (op == 8'hD0 || op == 8'hD1);
-            is_rot   = (sop == UOP_ROL) || (sop == UOP_ROR);
+            is_rc    = (sop == UOP_RCL) || (sop == UOP_RCR);
+            is_rot   = (sop == UOP_ROL) || (sop == UOP_ROR) || is_rc;
             imm_nz   = by_1 || (imm[4:0] != 5'd0);
             // Non-zero immediate SHL/SHR/SAR never reads old flags (huge ILP win!);
-            // imm==0 touches no flags at all; CL shift may be 0 so reads both.
+            // imm==0 touches no flags at all; RCL/RCR always need CF & preserve SPAZO.
             sh_r_flg = by_cl ? 1'b1 : (imm_nz ? is_rot : 1'b0);
-            sh_r_cf  = by_cl;
+            sh_r_cf  = by_cl || (imm_nz && is_rc);
             sh_w_flg = by_cl || imm_nz;
             if (!is_mem) begin
               u[0]              = mk_uop(sop, FU_ALU);
@@ -1158,7 +1331,6 @@ module x86_uop_dec #(
               u[0].writes_cf    = sh_w_flg;
               u_cnt             = 3'd1;
             end else if (!SIMPLE_ONLY) begin
-              logic [2:0] n;
               n = 3'd0;
               if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
               u[n]              = mk_ld(REG_T0, w, 1'b0, need_lea, REG_T2, 32'd0); n++;
@@ -1180,10 +1352,10 @@ module x86_uop_dec #(
 
           // RET / RET imm16 (C2, C3)
           8'hC2, 8'hC3: if (!SIMPLE_ONLY) begin
-            u[0]           = mk_ld(REG_T0, W32, 1'b0, 1'b1, REG_ESP, 32'd0);
+            u[0]           = mk_ld(REG_T0, op_w, 1'b0, 1'b1, REG_ESP, 32'd0);
             u[1]           = mk_uop(UOP_ADD, FU_ALU);
-            u[1].rs1       = REG_ESP; u[1].rd = REG_ESP;
-            u[1].use_imm   = 1'b1; u[1].imm = 32'd4 + ((op == 8'hC2) ? imm : 32'd0);
+            u[1].width     = sp_w; u[1].rs1 = REG_ESP; u[1].rd = REG_ESP;
+            u[1].use_imm   = 1'b1; u[1].imm = ((op_w == W16) ? 32'd2 : 32'd4) + ((op == 8'hC2) ? imm : 32'd0);
             u[2]           = mk_uop(UOP_JMP_IND, FU_BR);
             u[2].rs1       = REG_T0;
             u[2].is_branch = 1'b1;
@@ -1193,7 +1365,6 @@ module x86_uop_dec #(
 
           // MOV r/m, imm (C6, C7)
           8'hC6, 8'hC7: begin
-            width_t w;
             w = !op[0] ? W8 : op_w;
             if (!is_mem) begin
               u[0]         = mk_uop(UOP_MOV, FU_ALU);
@@ -1205,21 +1376,73 @@ module x86_uop_dec #(
               u[0].imm     = imm;
               u_cnt        = 3'd1;
             end else begin
-              logic [2:0] n;
               n = 3'd0;
-              if (!SIMPLE_ONLY && ea_has_idx) begin u[n] = mk_lea(REG_T2); n++; end
+              if (!SIMPLE_ONLY && need_lea) begin u[n] = mk_lea(REG_T2); n++; end
               u[n] = mk_uop(UOP_MOV, FU_ALU); u[n].rd = REG_T0; u[n].use_imm = 1'b1; u[n].imm = imm; n++;
-              u[n] = mk_st(REG_T0, 1'b0, w, (!SIMPLE_ONLY && ea_has_idx), REG_T2, 32'd0); n++;
+              u[n] = mk_st(REG_T0, 1'b0, w, (!SIMPLE_ONLY && need_lea), REG_T2, 32'd0); n++;
               u_cnt = n;
             end
           end
 
-          // LEAVE (C9): ESP = EBP; POP EBP (u[0] reads OLD EBP before u[1] overwrites EBP)
+          // LEAVE (C9): SP/ESP = BP/EBP; POP BP/EBP
           8'hC9: if (!SIMPLE_ONLY) begin
-            u[0]         = mk_uop(UOP_ADD, FU_ALU);
-            u[0].rs1     = REG_EBP; u[0].rd = REG_ESP; u[0].use_imm = 1'b1; u[0].imm = 32'd4;
-            u[1]         = mk_ld(REG_EBP, W32, 1'b0, 1'b1, REG_EBP, 32'd0);
-            u_cnt        = 3'd2;
+            if (eff_op32 && ss_b_mode) begin
+              u[0]         = mk_uop(UOP_ADD, FU_ALU);
+              u[0].rs1     = REG_EBP; u[0].rd = REG_ESP; u[0].use_imm = 1'b1; u[0].imm = 32'd4;
+              u[1]         = mk_ld(REG_EBP, W32, 1'b0, 1'b1, REG_EBP, 32'd0);
+              u_cnt        = 3'd2;
+            end else begin
+              u[0]         = mk_ld(REG_T0, op_w, 1'b0, 1'b1, REG_EBP, 32'd0);
+              u[1]         = mk_uop(UOP_ADD, FU_ALU);
+              u[1].rs1     = REG_EBP; u[1].rd = REG_T1;
+              u[1].use_imm = 1'b1; u[1].imm = (op_w == W16) ? 32'd2 : 32'd4;
+              if (!ss_b_mode) begin
+                u[2] = mk_uop(UOP_MERGE_WORD, FU_ALU);
+                u[2].width = W16; u[2].rs1 = REG_ESP; u[2].rs2 = REG_T1; u[2].rd = REG_ESP;
+              end else begin
+                u[2] = mk_uop(UOP_MOV, FU_ALU); u[2].rs2 = REG_T1; u[2].rd = REG_ESP;
+              end
+              if (op_w == W16) begin
+                u[3] = mk_uop(UOP_MERGE_WORD, FU_ALU);
+                u[3].width = W16; u[3].rs1 = REG_EBP; u[3].rs2 = REG_T0; u[3].rd = REG_EBP;
+              end else begin
+                u[3] = mk_uop(UOP_MOV, FU_ALU); u[3].rs2 = REG_T0; u[3].rd = REG_EBP;
+              end
+              u_cnt = 3'd4;
+            end
+          end
+
+          // AAM imm8 (D4) / AAD imm8 (D5)
+          8'hD4, 8'hD5: if (!SIMPLE_ONLY) begin
+            if ((op == 8'hD4) && (imm[7:0] == 8'd0)) begin
+              u[0]     = mk_uop(UOP_FAULT, FU_SYS);
+              u[0].imm = {27'd0, EXC_DE};
+              u_cnt    = 3'd1;
+            end else begin
+              u[0]              = mk_uop(UOP_BCD, FU_ALU);
+              u[0].cc           = (op == 8'hD4) ? 4'd4 : 4'd5;
+              u[0].rs1          = REG_EAX;
+              u[0].rd           = REG_EAX;
+              u[0].use_imm      = 1'b1;
+              u[0].imm          = imm;
+              u[0].writes_flags = 1'b1;
+              u[0].writes_cf    = 1'b1;
+              u_cnt             = 3'd1;
+            end
+          end
+
+          // XLAT / XLATB (D7): AL = [seg:EBX/BX + zero_ext(AL)]
+          8'hD7: if (!SIMPLE_ONLY) begin
+            u[0]          = mk_uop(UOP_MOVZX, FU_ALU);
+            u[0].width    = W8; u[0].rs2 = REG_EAX; u[0].rd = REG_T0;
+            u[1]          = mk_uop(UOP_LD, FU_LD);
+            u[1].width    = W8; u[1].rd = REG_T1;
+            u[1].has_base = 1'b1; u[1].rs1 = REG_EBX;
+            u[1].has_idx  = 1'b1; u[1].rs2 = REG_T0; u[1].scale = 2'd0;
+            u[1].seg_id   = eff_ds_seg; u[1].addr16 = addr16;
+            u[2]          = mk_uop(UOP_MERGE_BYTE, FU_ALU);
+            u[2].width    = W8; u[2].rs1 = REG_EAX; u[2].rs2 = REG_T1; u[2].rd = REG_EAX;
+            u_cnt         = 3'd3;
           end
 
           // ==================================================================
@@ -1229,7 +1452,6 @@ module x86_uop_dec #(
             if (is_mem) begin
               // Memory-operand x87 arithmetic/compare:
               // D8=fp32 (fmt=0), DC=fp64 (fmt=1), DA=int32 (fmt=2), DE=int16 (fmt=3)
-              logic [1:0] fmt;
               fmt = (op == 8'hD8) ? 2'd0 : (op == 8'hDC) ? 2'd1 : (op == 8'hDA) ? 2'd2 : 2'd3;
               // Uop 0: Load & expand directly into FP_T
               u[0]            = mk_uop(UOP_LD_FP, FU_LD);
@@ -1237,6 +1459,7 @@ module x86_uop_dec #(
               u[0].has_base   = ea_has_base; u[0].rs1 = ea_base;
               u[0].has_idx    = ea_has_idx;  u[0].rs2 = ea_idx; u[0].scale = ea_scale;
               u[0].imm        = ea_disp;
+              u[0].seg_id     = eff_mrm_seg; u[0].addr16 = addr16;
               u[0].fp_dst_en  = 1'b1;
               u[0].fp_dst_tmp = 1'b1;
               // Uop 1: FP operation on ST(0) and FP_T
@@ -1366,21 +1589,21 @@ module x86_uop_dec #(
                   u[0].has_base  = ea_has_base; u[0].rs1 = ea_base;
                   u[0].has_idx   = ea_has_idx;  u[0].rs2 = ea_idx; u[0].scale = ea_scale;
                   u[0].imm       = ea_disp;
+                  u[0].seg_id    = eff_mrm_seg; u[0].addr16 = addr16;
                   u[0].fp_push   = 1'b1;
                   u[0].fp_dst_en = 1'b1; u[0].fp_dst_st = 3'd0;
                   u_cnt          = 3'd1;
                 end
                 3'd2, 3'd3: begin // FST / FSTP m32fp
-                  logic [2:0] n;
                   n = 3'd0;
-                  if (!SIMPLE_ONLY && ea_has_idx) begin u[n] = mk_lea(REG_T2); n++; end
+                  if (!SIMPLE_ONLY && need_lea) begin u[n] = mk_lea(REG_T2); n++; end
                   u[n]            = mk_uop(UOP_FP_PACK, FU_FP);
                   u[n].cc         = 4'd0; // fp32
                   u[n].fp_src1_en = 1'b1; u[n].fp_src1_st = 3'd0;
                   u[n].fp_pop     = reg_f[0] ? 2'd1 : 2'd0;
                   u[n].rd         = REG_T0;
                   n++;
-                  u[n]            = mk_st(REG_T0, 1'b0, W32, (!SIMPLE_ONLY && ea_has_idx), REG_T2, 32'd0);
+                  u[n]            = mk_st(REG_T0, 1'b0, W32, (!SIMPLE_ONLY && need_lea), REG_T2, 32'd0);
                   n++;
                   u_cnt           = n;
                 end
@@ -1391,7 +1614,6 @@ module x86_uop_dec #(
                   u_cnt    = 3'd2;
                 end
                 3'd7: if (!SIMPLE_ONLY) begin // FNSTCW m16 (OoO renamed FPCW on ALU2, UC-cacheable!)
-                  logic [2:0] n;
                   n = 3'd0;
                   if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
                   u[n]    = mk_uop(UOP_FP_FNSTCW, FU_ALU); u[n].rd = REG_T0; n++;
@@ -1413,6 +1635,9 @@ module x86_uop_dec #(
                 u[0].fp_src2_st = rm;
                 u_cnt           = 3'd1;
               end else case (modrm)
+                8'hD0: begin // FNOP
+                  u[0] = mk_uop(UOP_NOP, FU_ALU); u_cnt = 3'd1;
+                end
                 8'hE0: begin // FCHS
                   u[0] = mk_uop(UOP_FP_CHS, FU_FP);
                   u[0].fp_src1_en = 1; u[0].fp_src1_st = 0; u[0].fp_dst_en = 1; u[0].fp_dst_st = 0;
@@ -1428,9 +1653,39 @@ module x86_uop_dec #(
                   u[0].cc = 4'd1; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0; u[0].fp_writes_cc = 1;
                   u_cnt = 3'd1;
                 end
+                8'hE5: begin // FXAM
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd4; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0; u[0].fp_writes_cc = 1;
+                  u_cnt = 3'd1;
+                end
                 8'hE8: begin // FLD1
                   u[0] = mk_uop(UOP_FP_CONST, FU_FP);
                   u[0].cc = 4'd1; u[0].fp_push = 1; u[0].fp_dst_en = 1; u[0].fp_dst_st = 0;
+                  u_cnt = 3'd1;
+                end
+                8'hE9: begin // FLDL2T
+                  u[0] = mk_uop(UOP_FP_CONST, FU_FP);
+                  u[0].cc = 4'd2; u[0].fp_push = 1; u[0].fp_dst_en = 1; u[0].fp_dst_st = 0;
+                  u_cnt = 3'd1;
+                end
+                8'hEA: begin // FLDL2E
+                  u[0] = mk_uop(UOP_FP_CONST, FU_FP);
+                  u[0].cc = 4'd3; u[0].fp_push = 1; u[0].fp_dst_en = 1; u[0].fp_dst_st = 0;
+                  u_cnt = 3'd1;
+                end
+                8'hEB: begin // FLDPI
+                  u[0] = mk_uop(UOP_FP_CONST, FU_FP);
+                  u[0].cc = 4'd4; u[0].fp_push = 1; u[0].fp_dst_en = 1; u[0].fp_dst_st = 0;
+                  u_cnt = 3'd1;
+                end
+                8'hEC: begin // FLDLG2
+                  u[0] = mk_uop(UOP_FP_CONST, FU_FP);
+                  u[0].cc = 4'd5; u[0].fp_push = 1; u[0].fp_dst_en = 1; u[0].fp_dst_st = 0;
+                  u_cnt = 3'd1;
+                end
+                8'hED: begin // FLDLN2
+                  u[0] = mk_uop(UOP_FP_CONST, FU_FP);
+                  u[0].cc = 4'd6; u[0].fp_push = 1; u[0].fp_dst_en = 1; u[0].fp_dst_st = 0;
                   u_cnt = 3'd1;
                 end
                 8'hEE: begin // FLDZ
@@ -1438,9 +1693,112 @@ module x86_uop_dec #(
                   u[0].cc = 4'd0; u[0].fp_push = 1; u[0].fp_dst_en = 1; u[0].fp_dst_st = 0;
                   u_cnt = 3'd1;
                 end
+                8'hF0: if (!SIMPLE_ONLY) begin // F2XM1: ST(0) = 2^ST(0) - 1
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd13; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0; u[0].fp_dst_en = 1; u[0].fp_dst_st = 0;
+                  u_cnt = 3'd1;
+                end
+                8'hF1: if (!SIMPLE_ONLY) begin // FYL2X: ST(1) = ST(1) * log2(ST(0)); pop
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd14; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0; u[0].fp_dst_en = 1; u[0].fp_dst_tmp = 1;
+                  u[1] = mk_uop(UOP_FP_MUL, FU_FP);
+                  u[1].fp_src1_en = 1; u[1].fp_src1_st = 1; u[1].fp_src2_en = 1; u[1].fp_src2_tmp = 1;
+                  u[1].fp_dst_en = 1; u[1].fp_dst_st = 1; u[1].fp_pop = 2'd1;
+                  u_cnt = 3'd2;
+                end
+                8'hF2: if (!SIMPLE_ONLY) begin // FPTAN: ST(0) = tan(ST(0)); push +1.0
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd10; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0; u[0].fp_dst_en = 1; u[0].fp_dst_tmp = 1;
+                  u[1] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[1].cc = 4'd11; u[1].fp_src1_en = 1; u[1].fp_src1_st = 0; u[1].fp_dst_en = 1; u[1].fp_dst_st = 0;
+                  u[1].fp_writes_cc = 1'b1;
+                  u[2] = mk_uop(UOP_FP_DIV, FU_FP);
+                  u[2].fp_src1_en = 1; u[2].fp_src1_tmp = 1; u[2].fp_src2_en = 1; u[2].fp_src2_st = 0;
+                  u[2].fp_dst_en = 1; u[2].fp_dst_st = 0;
+                  u[3] = mk_uop(UOP_FP_CONST, FU_FP);
+                  u[3].cc = 4'd1; u[3].fp_push = 1; u[3].fp_dst_en = 1; u[3].fp_dst_st = 0;
+                  u_cnt = 3'd4;
+                end
+                8'hF3: if (!SIMPLE_ONLY) begin // FPATAN: ST(1) = atan2(ST(1), ST(0)); pop
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd12; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0;
+                  u[0].fp_src2_en = 1; u[0].fp_src2_st = 1;
+                  u[0].fp_dst_en = 1; u[0].fp_dst_st = 1; u[0].fp_pop = 2'd1;
+                  u_cnt = 3'd1;
+                end
+                8'hF4: if (!SIMPLE_ONLY) begin // FXTRACT: ST(0)=sig, ST(1)=exp
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd2; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0; u[0].fp_dst_en = 1; u[0].fp_dst_tmp = 1;
+                  u[1] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[1].cc = 4'd1; u[1].fp_src1_en = 1; u[1].fp_src1_st = 0; u[1].fp_dst_en = 1; u[1].fp_dst_st = 0;
+                  u[2] = mk_uop(UOP_FP_MOV, FU_FP);
+                  u[2].fp_src1_en = 1; u[2].fp_src1_tmp = 1; u[2].fp_push = 1; u[2].fp_dst_en = 1; u[2].fp_dst_st = 0;
+                  u_cnt = 3'd3;
+                end
+                8'hF5: if (!SIMPLE_ONLY) begin // FPREM1: ST(0) = IEEE_rem(ST(0), ST(1))
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd9; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0;
+                  u[0].fp_src2_en = 1; u[0].fp_src2_st = 1;
+                  u[0].fp_dst_en = 1; u[0].fp_dst_st = 0; u[0].fp_writes_cc = 1'b1;
+                  u_cnt = 3'd1;
+                end
+                8'hF6: begin // FDECSTP
+                  u[0] = mk_uop(UOP_NOP, FU_ALU); u[0].fp_push = 1'b1; u_cnt = 3'd1;
+                end
+                8'hF7: begin // FINCSTP
+                  u[0] = mk_uop(UOP_NOP, FU_ALU); u[0].fp_pop = 2'd1; u_cnt = 3'd1;
+                end
+                8'hF8: if (!SIMPLE_ONLY) begin // FPREM: ST(0) = trunc_rem(ST(0), ST(1))
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd8; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0;
+                  u[0].fp_src2_en = 1; u[0].fp_src2_st = 1;
+                  u[0].fp_dst_en = 1; u[0].fp_dst_st = 0; u[0].fp_writes_cc = 1'b1;
+                  u_cnt = 3'd1;
+                end
+                8'hF9: if (!SIMPLE_ONLY) begin // FYL2XP1: ST(1) = ST(1) * log2(ST(0) + 1); pop
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd15; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0; u[0].fp_dst_en = 1; u[0].fp_dst_tmp = 1;
+                  u[1] = mk_uop(UOP_FP_MUL, FU_FP);
+                  u[1].fp_src1_en = 1; u[1].fp_src1_st = 1; u[1].fp_src2_en = 1; u[1].fp_src2_tmp = 1;
+                  u[1].fp_dst_en = 1; u[1].fp_dst_st = 1; u[1].fp_pop = 2'd1;
+                  u_cnt = 3'd2;
+                end
                 8'hFA: begin // FSQRT
                   u[0] = mk_uop(UOP_FP_SQRT, FU_FP);
                   u[0].fp_src1_en = 1; u[0].fp_src1_st = 0; u[0].fp_dst_en = 1; u[0].fp_dst_st = 0;
+                  u_cnt = 3'd1;
+                end
+                8'hFB: if (!SIMPLE_ONLY) begin // FSINCOS: ST(0)=cos, ST(1)=sin
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd11; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0; u[0].fp_dst_en = 1; u[0].fp_dst_tmp = 1;
+                  u[1] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[1].cc = 4'd10; u[1].fp_src1_en = 1; u[1].fp_src1_st = 0; u[1].fp_dst_en = 1; u[1].fp_dst_st = 0;
+                  u[1].fp_writes_cc = 1'b1;
+                  u[2] = mk_uop(UOP_FP_MOV, FU_FP);
+                  u[2].fp_src1_en = 1; u[2].fp_src1_tmp = 1; u[2].fp_push = 1; u[2].fp_dst_en = 1; u[2].fp_dst_st = 0;
+                  u_cnt = 3'd3;
+                end
+                8'hFC: begin // FRNDINT
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd0; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0; u[0].fp_dst_en = 1; u[0].fp_dst_st = 0;
+                  u_cnt = 3'd1;
+                end
+                8'hFD: begin // FSCALE
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd3; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0;
+                  u[0].fp_src2_en = 1; u[0].fp_src2_st = 1; u[0].fp_dst_en = 1; u[0].fp_dst_st = 0;
+                  u_cnt = 3'd1;
+                end
+                8'hFE: if (!SIMPLE_ONLY) begin // FSIN
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd10; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0;
+                  u[0].fp_dst_en = 1; u[0].fp_dst_st = 0; u[0].fp_writes_cc = 1'b1;
+                  u_cnt = 3'd1;
+                end
+                8'hFF: if (!SIMPLE_ONLY) begin // FCOS
+                  u[0] = mk_uop(UOP_FP_MISC, FU_FP);
+                  u[0].cc = 4'd11; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0;
+                  u[0].fp_dst_en = 1; u[0].fp_dst_st = 0; u[0].fp_writes_cc = 1'b1;
                   u_cnt = 3'd1;
                 end
                 default: begin u[0] = mk_uop(UOP_NOP, FU_ALU); u_cnt = 3'd1; end
@@ -1455,17 +1813,48 @@ module x86_uop_dec #(
               u[0].has_base  = ea_has_base; u[0].rs1 = ea_base;
               u[0].has_idx   = ea_has_idx;  u[0].rs2 = ea_idx; u[0].scale = ea_scale;
               u[0].imm       = ea_disp;
+              u[0].seg_id    = eff_mrm_seg; u[0].addr16 = addr16;
               u[0].fp_push   = 1'b1;
               u[0].fp_dst_en = 1'b1; u[0].fp_dst_st = 3'd0;
               u_cnt          = 3'd1;
             end else if (is_mem && (reg_f == 3'd2 || reg_f == 3'd3)) begin // FIST/FISTP m32int
-              logic [2:0] n;
               n = 3'd0;
-              if (!SIMPLE_ONLY && ea_has_idx) begin u[n] = mk_lea(REG_T2); n++; end
+              if (!SIMPLE_ONLY && need_lea) begin u[n] = mk_lea(REG_T2); n++; end
               u[n] = mk_uop(UOP_FP_PACK, FU_FP); u[n].cc = 4'd3;
               u[n].fp_src1_en = 1; u[n].fp_src1_st = 0; u[n].fp_pop = reg_f[0] ? 2'd1 : 2'd0; u[n].rd = REG_T0; n++;
-              u[n] = mk_st(REG_T0, 1'b0, W32, (!SIMPLE_ONLY && ea_has_idx), REG_T2, 32'd0); n++;
+              u[n] = mk_st(REG_T0, 1'b0, W32, (!SIMPLE_ONLY && need_lea), REG_T2, 32'd0); n++;
               u_cnt = n;
+            end else if (!SIMPLE_ONLY && is_mem && reg_f == 3'd5) begin // FLD m80fp (3 LDs + 3 chained FP_MISC!)
+              u[0]            = mk_ld(REG_T0, W32, 1'b0, 1'b0, REG_NONE, 32'd0);
+              u[1]            = mk_ld(REG_T1, W32, 1'b0, 1'b0, REG_NONE, 32'd0); u[1].imm = ea_disp + 32'd4;
+              u[2]            = mk_ld(REG_T3, W16, 1'b0, 1'b0, REG_NONE, 32'd0); u[2].imm = ea_disp + 32'd8;
+              u[3]            = mk_uop(UOP_FP_MISC, FU_FP); u[3].cc = 4'd5; u[3].rs1 = REG_T0;
+              u[3].fp_dst_en  = 1'b1; u[3].fp_dst_tmp = 1'b1;
+              u[4]            = mk_uop(UOP_FP_MISC, FU_FP); u[4].cc = 4'd6; u[4].rs1 = REG_T1;
+              u[4].fp_src1_en = 1'b1; u[4].fp_src1_tmp = 1'b1; u[4].fp_dst_en = 1'b1; u[4].fp_dst_tmp = 1'b1;
+              u[5]            = mk_uop(UOP_FP_MISC, FU_FP); u[5].cc = 4'd7; u[5].rs1 = REG_T3;
+              u[5].fp_src1_en = 1'b1; u[5].fp_src1_tmp = 1'b1; u[5].fp_push = 1'b1;
+              u[5].fp_dst_en  = 1'b1; u[5].fp_dst_st = 3'd0;
+              u_cnt           = 3'd6;
+            end else if (!SIMPLE_ONLY && is_mem && reg_f == 3'd7) begin // FSTP m80fp
+              n = 3'd0;
+              if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
+              u[n]            = mk_uop(UOP_FP_PACK, FU_FP);
+              u[n].cc         = 4'd5; // fp80_lo64 -> T0 (lo32) + T1 (hi32 via is_prd2)
+              u[n].fp_src1_en = 1'b1; u[n].fp_src1_st = 3'd0; u[n].rd = REG_T0; n++;
+              u[n]            = mk_uop(UOP_FP_PACK, FU_FP);
+              u[n].cc         = 4'd6; // fp80_hi16 -> T3 + pop ST(0)
+              u[n].fp_src1_en = 1'b1; u[n].fp_src1_st = 3'd0; u[n].fp_pop = 2'd1; u[n].rd = REG_T3; n++;
+              u[n]            = mk_st(REG_T0, 1'b0, W32, need_lea, REG_T2, 32'd0); n++;
+              u[n]            = mk_st(REG_T1, 1'b0, W32, need_lea, REG_T2, 32'd4);
+              if (!need_lea) u[n].imm = ea_disp + 32'd4; n++;
+              u[n]            = mk_st(REG_T3, 1'b0, W16, need_lea, REG_T2, 32'd8);
+              if (!need_lea) u[n].imm = ea_disp + 32'd8; n++;
+              u_cnt           = n;
+            end else if (!SIMPLE_ONLY && !is_mem && modrm == 8'hE3) begin // FNINIT (reset FPCW=0x037F)
+              u[0]     = mk_uop(UOP_MOV, FU_ALU); u[0].rd = REG_T0; u[0].use_imm = 1'b1; u[0].imm = 32'h0000_037F;
+              u[1]     = mk_uop(UOP_FP_FLDCW, FU_ALU); u[1].rs1 = REG_T0;
+              u_cnt    = 3'd2;
             end else begin
               u[0] = mk_uop(UOP_NOP, FU_ALU); u_cnt = 3'd1;
             end
@@ -1480,12 +1869,12 @@ module x86_uop_dec #(
                   u[0].has_base  = ea_has_base; u[0].rs1 = ea_base;
                   u[0].has_idx   = ea_has_idx;  u[0].rs2 = ea_idx; u[0].scale = ea_scale;
                   u[0].imm       = ea_disp;
+                  u[0].seg_id    = eff_mrm_seg; u[0].addr16 = addr16;
                   u[0].fp_push   = 1'b1;
                   u[0].fp_dst_en = 1'b1; u[0].fp_dst_st = 3'd0;
                   u_cnt          = 3'd1;
                 end
                 3'd2, 3'd3: if (!SIMPLE_ONLY) begin // FST / FSTP m64fp (writes T0=lo, T1=hi!)
-                  logic [2:0] n;
                   n = 3'd0;
                   if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
                   u[n]            = mk_uop(UOP_FP_PACK, FU_FP);
@@ -1499,6 +1888,13 @@ module x86_uop_dec #(
                   if (!need_lea) u[n].imm = ea_disp + 32'd4;
                   n++;
                   u_cnt           = n;
+                end
+                3'd7: if (!SIMPLE_ONLY) begin // FNSTSW m16
+                  n = 3'd0;
+                  if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
+                  u[n] = mk_uop(UOP_FP_FNSTSW, FU_FP); u[n].width = W16; u[n].rd = REG_T0; u[n].fp_reads_cc = 1'b1; n++;
+                  u[n] = mk_st(REG_T0, 1'b0, W16, need_lea, REG_T2, 32'd0); n++;
+                  u_cnt = n;
                 end
                 default: begin u[0] = mk_uop(UOP_NOP, FU_ALU); u_cnt = 3'd1; end
               endcase
@@ -1538,14 +1934,14 @@ module x86_uop_dec #(
               u[0].has_base  = ea_has_base; u[0].rs1 = ea_base;
               u[0].has_idx   = ea_has_idx;  u[0].rs2 = ea_idx; u[0].scale = ea_scale;
               u[0].imm       = ea_disp;
+              u[0].seg_id    = eff_mrm_seg; u[0].addr16 = addr16;
               u[0].fp_push   = 1'b1;
               u[0].fp_dst_en = 1'b1; u[0].fp_dst_st = 3'd0;
               u_cnt          = 3'd1;
             end else if (is_mem && (reg_f == 3'd2 || reg_f == 3'd3)) begin // FIST/FISTP m16int
-              logic [2:0] n;
               n = 3'd0;
               if (!SIMPLE_ONLY && need_lea) begin u[n] = mk_lea(REG_T2); n++; end
-              u[n] = mk_uop(UOP_FP_PACK, FU_FP); u[n].cc = 4'd3;
+              u[n] = mk_uop(UOP_FP_PACK, FU_FP); u[n].cc = 4'd4;
               u[n].fp_src1_en = 1; u[n].fp_src1_st = 0; u[n].fp_pop = reg_f[0] ? 2'd1 : 2'd0; u[n].rd = REG_T0; n++;
               u[n] = mk_st(REG_T0, 1'b0, W16, (!SIMPLE_ONLY && need_lea), REG_T2, 32'd0); n++;
               u_cnt = n;
@@ -1555,11 +1951,11 @@ module x86_uop_dec #(
               u[0].has_base  = ea_has_base; u[0].rs1 = ea_base;
               u[0].has_idx   = ea_has_idx;  u[0].rs2 = ea_idx; u[0].scale = ea_scale;
               u[0].imm       = ea_disp;
+              u[0].seg_id    = eff_mrm_seg; u[0].addr16 = addr16;
               u[0].fp_push   = 1'b1;
               u[0].fp_dst_en = 1'b1; u[0].fp_dst_st = 3'd0;
               u_cnt          = 3'd1;
             end else if (!SIMPLE_ONLY && is_mem && reg_f == 3'd7) begin // FISTP m64int
-              logic [2:0] n;
               n = 3'd0;
               if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
               u[n]            = mk_uop(UOP_FP_PACK, FU_FP);
@@ -1585,6 +1981,27 @@ module x86_uop_dec #(
             end
           end
 
+          // LOOPNE (E0), LOOPE (E1), LOOP (E2), JCXZ/JECXZ (E3)
+          8'hE0, 8'hE1, 8'hE2: begin
+            u[0]             = mk_uop(UOP_SUB, FU_ALU);
+            u[0].width       = addr_w; u[0].rs1 = REG_ECX; u[0].rd = REG_ECX; u[0].use_imm = 1'b1; u[0].imm = 32'd1;
+            u[1]             = mk_uop(UOP_JCC, FU_BR);
+            u[1].width       = addr_w; u[1].has_base = 1'b1; u[1].rs1 = REG_ECX;
+            u[1].cc          = (op == 8'hE2) ? 4'd9 : (op == 8'hE1) ? 4'd10 : 4'd11;
+            u[1].reads_flags = (op != 8'hE2);
+            u[1].imm         = br_tgt_rel;
+            u[1].is_branch   = 1'b1;
+            u_cnt            = 3'd2;
+          end
+          8'hE3: begin
+            u[0]             = mk_uop(UOP_JCC, FU_BR);
+            u[0].width       = addr_w; u[0].has_base = 1'b1; u[0].rs1 = REG_ECX;
+            u[0].cc          = 4'd8;
+            u[0].imm         = br_tgt_rel;
+            u[0].is_branch   = 1'b1;
+            u_cnt            = 3'd1;
+          end
+
           // IN / OUT (E4..E7, EC..EF)
           8'hE4, 8'hE5, 8'hEC, 8'hED: if (!SIMPLE_ONLY) begin
             u[0]         = mk_uop(UOP_IN, FU_SYS);
@@ -1606,37 +2023,39 @@ module x86_uop_dec #(
             u_cnt        = 3'd1;
           end
 
-          // CALL rel32 (E8)
+          // CALL rel32 / rel16 (E8)
           8'hE8: if (!SIMPLE_ONLY) begin
             u[0]           = mk_uop(UOP_MOV, FU_ALU);
-            u[0].rd        = REG_T0; u[0].use_imm = 1'b1; u[0].imm = next_pc;
-            u[1]           = mk_st(REG_T0, 1'b0, W32, 1'b1, REG_ESP, -32'd4);
+            u[0].rd        = REG_T0; u[0].use_imm = 1'b1; u[0].imm = call_ret_ip;
+            u[1]           = mk_st(REG_T0, 1'b0, op_w, 1'b1, REG_ESP, (op_w == W16) ? -32'd2 : -32'd4);
             u[2]           = mk_uop(UOP_SUB, FU_ALU);
-            u[2].rs1       = REG_ESP; u[2].rd = REG_ESP; u[2].use_imm = 1'b1; u[2].imm = 32'd4;
-            // Verify prediction on Port 0 (or zero-cost JMP_REL)
+            u[2].width     = sp_w; u[2].rs1 = REG_ESP; u[2].rd = REG_ESP;
+            u[2].use_imm   = 1'b1; u[2].imm = (op_w == W16) ? 32'd2 : 32'd4;
             u[3]           = mk_uop(UOP_JMP_REL, FU_BR);
-            u[3].imm       = next_pc + imm;
+            u[3].imm       = br_tgt_rel;
             u[3].is_branch = 1'b1;
             u[3].is_call   = 1'b1;
             u_cnt          = 3'd4;
           end
 
-          // JMP rel32 (E9) / JMP rel8 (EB)
+          // JMP rel32/16 (E9) / JMP rel8 (EB)
           8'hE9, 8'hEB: begin
             u[0]           = mk_uop(UOP_JMP_REL, FU_BR);
-            u[0].imm       = next_pc + imm;
+            u[0].imm       = br_tgt_rel;
             u[0].is_branch = 1'b1;
             u_cnt          = 3'd1;
           end
 
-          // HLT (F4), CLD (FC), STD (FD)
+          // HLT (F4), CMC (F5), CLC (F8), STC (F9), CLD (FC), STD (FD)
           8'hF4: if (!SIMPLE_ONLY) begin u[0] = mk_uop(UOP_HLT, FU_SYS); u_cnt = 3'd1; end
+          8'hF5: begin u[0] = mk_uop(UOP_CMC, FU_ALU); u[0].reads_cf = 1'b1; u[0].writes_cf = 1'b1; u_cnt = 3'd1; end
+          8'hF8: begin u[0] = mk_uop(UOP_CLC, FU_ALU); u[0].writes_cf = 1'b1; u_cnt = 3'd1; end
+          8'hF9: begin u[0] = mk_uop(UOP_STC, FU_ALU); u[0].writes_cf = 1'b1; u_cnt = 3'd1; end
           8'hFC: if (!SIMPLE_ONLY) begin u[0] = mk_uop(UOP_CLD, FU_SYS); u_cnt = 3'd1; end
           8'hFD: if (!SIMPLE_ONLY) begin u[0] = mk_uop(UOP_STD, FU_SYS); u_cnt = 3'd1; end
 
           // Group 3 (F6, F7): TEST imm, NOT, NEG, MUL, IMUL, DIV, IDIV
           8'hF6, 8'hF7: begin
-            width_t w;
             w = !op[0] ? W8 : op_w;
             case (reg_f)
               3'd0, 3'd1: begin // TEST r/m, imm
@@ -1660,7 +2079,6 @@ module x86_uop_dec #(
                 end
               end
               3'd2, 3'd3: begin // NOT (/2) / NEG (/3)
-                uop_op_t uop_un;
                 uop_un = (reg_f == 3'd2) ? UOP_NOT : UOP_NEG;
                 if (!is_mem) begin
                   u[0]              = mk_uop(uop_un, FU_ALU);
@@ -1673,7 +2091,6 @@ module x86_uop_dec #(
                   u[0].writes_cf    = (reg_f == 3'd3);
                   u_cnt             = 3'd1;
                 end else if (!SIMPLE_ONLY) begin
-                  logic [2:0] n;
                   n = 3'd0;
                   if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
                   u[n]              = mk_ld(REG_T0, w, 1'b0, need_lea, REG_T2, 32'd0); n++;
@@ -1687,8 +2104,6 @@ module x86_uop_dec #(
                 end
               end
               3'd4, 3'd5: if (!SIMPLE_ONLY) begin // MUL (/4) / IMUL (/5) 1-operand: AX=AL*r/m8 or EDX:EAX=EAX*r/m
-                logic [2:0] n;
-                logic [3:0] msrc;
                 n = 3'd0;
                 if (w == W8) begin
                   if (is_mem) begin
@@ -1727,8 +2142,6 @@ module x86_uop_dec #(
                 end
               end
               default: if (!SIMPLE_ONLY) begin // DIV (/6) / IDIV (/7): AL=Q,AH=R (W8) or EAX=Q,EDX=R (W16/32)
-                logic [2:0] n;
-                logic [3:0] dsrc;
                 n = 3'd0;
                 if (w == W8) begin
                   if (is_mem) begin
@@ -1767,11 +2180,9 @@ module x86_uop_dec #(
 
           // Group 4/5 (FE, FF)
           8'hFE, 8'hFF: begin
-            width_t w;
             w = !op[0] ? W8 : op_w;
             case (reg_f)
               3'd0, 3'd1: begin // INC / DEC r/m
-                uop_op_t uop_id;
                 uop_id = reg_f[0] ? UOP_DEC : UOP_INC;
                 if (!is_mem) begin
                   u[0]              = mk_uop(uop_id, FU_ALU);
@@ -1783,7 +2194,6 @@ module x86_uop_dec #(
                   u[0].writes_flags = 1'b1;
                   u_cnt             = 3'd1;
                 end else if (!SIMPLE_ONLY) begin
-                  logic [2:0] n;
                   n = 3'd0;
                   if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
                   u[n]              = mk_ld(REG_T0, w, 1'b0, need_lea, REG_T2, 32'd0); n++;
@@ -1794,21 +2204,34 @@ module x86_uop_dec #(
                   u_cnt             = n;
                 end
               end
-              3'd2: if (!SIMPLE_ONLY) begin // CALL r/m32
-                logic [2:0] n;
-                logic [3:0] tgt;
+              3'd2: if (!SIMPLE_ONLY) begin // CALL r/m32 or r/m16
                 n = 3'd0;
-                if (is_mem) begin u[n] = mk_ld(REG_T1, W32, 1'b0, 1'b0, REG_NONE, 32'd0); n++; tgt = REG_T1; end
-                else tgt = {1'b0, rm};
-                u[n] = mk_uop(UOP_MOV, FU_ALU); u[n].rd = REG_T0; u[n].use_imm = 1'b1; u[n].imm = next_pc; n++;
-                u[n] = mk_st(REG_T0, 1'b0, W32, 1'b1, REG_ESP, -32'd4); n++;
-                u[n] = mk_uop(UOP_SUB, FU_ALU); u[n].rs1 = REG_ESP; u[n].rd = REG_ESP; u[n].use_imm = 1'b1; u[n].imm = 32'd4; n++;
+                if (is_mem) begin
+                  u[n] = mk_ld(REG_T1, op_w, 1'b0, 1'b0, REG_NONE, 32'd0); n++; tgt = REG_T1;
+                end else if (op_w == W16) begin
+                  u[n] = mk_uop(UOP_MOVZX, FU_ALU); u[n].width = W16; u[n].rs2 = {1'b0, rm}; u[n].rd = REG_T1; n++; tgt = REG_T1;
+                end else if (rm == 3'd4) begin
+                  u[n] = mk_uop(UOP_MOV, FU_ALU); u[n].rs2 = REG_ESP; u[n].rd = REG_T1; n++; tgt = REG_T1;
+                end else begin
+                  tgt = {1'b0, rm};
+                end
+                u[n] = mk_uop(UOP_MOV, FU_ALU); u[n].rd = REG_T0; u[n].use_imm = 1'b1; u[n].imm = call_ret_ip; n++;
+                u[n] = mk_st(REG_T0, 1'b0, op_w, 1'b1, REG_ESP, (op_w == W16) ? -32'd2 : -32'd4); n++;
+                u[n] = mk_uop(UOP_SUB, FU_ALU); u[n].width = sp_w; u[n].rs1 = REG_ESP; u[n].rd = REG_ESP;
+                u[n].use_imm = 1'b1; u[n].imm = (op_w == W16) ? 32'd2 : 32'd4; n++;
                 u[n] = mk_uop(UOP_JMP_IND, FU_BR); u[n].rs1 = tgt; u[n].is_branch = 1'b1; u[n].is_call = 1'b1; n++;
                 u_cnt = n;
               end
-              3'd4: begin // JMP r/m32 (switch tables!)
+              3'd4: begin // JMP r/m32 or r/m16 (switch tables!)
                 if (is_mem) begin
-                  u[0]           = mk_ld(REG_T0, W32, 1'b0, 1'b0, REG_NONE, 32'd0);
+                  u[0]           = mk_ld(REG_T0, op_w, 1'b0, 1'b0, REG_NONE, 32'd0);
+                  u[1]           = mk_uop(UOP_JMP_IND, FU_BR);
+                  u[1].rs1       = REG_T0;
+                  u[1].is_branch = 1'b1;
+                  u_cnt          = 3'd2;
+                end else if (op_w == W16) begin
+                  u[0]           = mk_uop(UOP_MOVZX, FU_ALU);
+                  u[0].width     = W16; u[0].rs2 = {1'b0, rm}; u[0].rd = REG_T0;
                   u[1]           = mk_uop(UOP_JMP_IND, FU_BR);
                   u[1].rs1       = REG_T0;
                   u[1].is_branch = 1'b1;
@@ -1820,19 +2243,19 @@ module x86_uop_dec #(
                   u_cnt          = 3'd1;
                 end
               end
-              3'd6: if (!SIMPLE_ONLY) begin // PUSH r/m32
+              3'd6: if (!SIMPLE_ONLY) begin // PUSH r/m32 or r/m16
                 if (is_mem) begin
                   u[0]         = mk_ld(REG_T0, op_w, 1'b0, 1'b0, REG_NONE, 32'd0);
-                  u[1]         = mk_st(REG_T0, 1'b0, op_w, 1'b1, REG_ESP, pfx_66 ? -32'd2 : -32'd4);
+                  u[1]         = mk_st(REG_T0, 1'b0, op_w, 1'b1, REG_ESP, (op_w == W16) ? -32'd2 : -32'd4);
                   u[2]         = mk_uop(UOP_SUB, FU_ALU);
-                  u[2].rs1     = REG_ESP; u[2].rd = REG_ESP;
-                  u[2].use_imm = 1'b1; u[2].imm = pfx_66 ? 32'd2 : 32'd4;
+                  u[2].width   = sp_w; u[2].rs1 = REG_ESP; u[2].rd = REG_ESP;
+                  u[2].use_imm = 1'b1; u[2].imm = (op_w == W16) ? 32'd2 : 32'd4;
                   u_cnt        = 3'd3;
                 end else begin
-                  u[0]         = mk_st({1'b0, rm}, 1'b0, op_w, 1'b1, REG_ESP, pfx_66 ? -32'd2 : -32'd4);
+                  u[0]         = mk_st({1'b0, rm}, 1'b0, op_w, 1'b1, REG_ESP, (op_w == W16) ? -32'd2 : -32'd4);
                   u[1]         = mk_uop(UOP_SUB, FU_ALU);
-                  u[1].rs1     = REG_ESP; u[1].rd = REG_ESP;
-                  u[1].use_imm = 1'b1; u[1].imm = pfx_66 ? 32'd2 : 32'd4;
+                  u[1].width   = sp_w; u[1].rs1 = REG_ESP; u[1].rd = REG_ESP;
+                  u[1].use_imm = 1'b1; u[1].imm = (op_w == W16) ? 32'd2 : 32'd4;
                   u_cnt        = 3'd2;
                 end
               end

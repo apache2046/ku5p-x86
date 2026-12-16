@@ -14,6 +14,14 @@ module x86_k62_top (
   input  logic         rst,
   input  logic [31:0]  entry_pc,
   input  logic [31:0]  init_esp,
+  input  logic         cfg_cs_d_mode,
+  input  logic         cfg_ss_b_mode,
+  input  logic [31:0]  cfg_es_base,
+  input  logic [31:0]  cfg_cs_base,
+  input  logic [31:0]  cfg_ss_base,
+  input  logic [31:0]  cfg_ds_base,
+  input  logic [31:0]  cfg_fs_base,
+  input  logic [31:0]  cfg_gs_base,
 
   // External Backing Memory (DDR4 / System RAM) 256-bit Cache Line Port
   output logic         mem_req,
@@ -44,7 +52,7 @@ module x86_k62_top (
   output logic [3:0]   dbg_uq_cnt,
   output logic [x86_k62_pkg::ROB_BITS:0] dbg_rob_cnt,
   output logic [31:0]  dbg_rob_head_pc,
-  output logic [5:0]   dbg_rob_head_op,
+  output logic [6:0]   dbg_rob_head_op,
 
   // Performance Counters
   output logic [31:0]  cnt_cycles,
@@ -188,11 +196,12 @@ module x86_k62_top (
   logic [79:0]        fpu0_req_fa, fpu0_req_fb;
   logic [1:0]         fpu0_req_bypa, fpu0_req_bypb;
 
-  logic               fpu1_req_valid, fpu1_req_fprd_en, fpu1_req_prd_en, fpu1_req_prd2_en;
+  logic               fpu1_req_valid, fpu1_req_fprd_en, fpu1_req_fp_writes_cc, fpu1_req_prd_en, fpu1_req_prd2_en;
   uop_op_t            fpu1_req_op;
   logic [3:0]         fpu1_req_cc, fpu1_req_fpcw_mode;
   logic [ROB_BITS-1:0] fpu1_req_rob_idx;
   logic [FPRF_BITS-1:0] fpu1_req_fprd;
+  logic [FPCC_BITS-1:0] fpu1_req_fpcc_dst;
   logic [PRF_BITS-1:0] fpu1_req_prd, fpu1_req_prd2;
   logic [79:0]        fpu1_req_fa, fpu1_req_fb;
   logic [1:0]         fpu1_req_bypa, fpu1_req_bypb;
@@ -361,11 +370,26 @@ module x86_k62_top (
     .cnt_l2_misses(cnt_l2_misses)
   );
 
+  logic [31:0] seg_base_arr [0:5];
+  assign seg_base_arr[SEG_ES] = cfg_es_base;
+  assign seg_base_arr[SEG_CS] = cfg_cs_base;
+  assign seg_base_arr[SEG_SS] = cfg_ss_base;
+  assign seg_base_arr[SEG_DS] = cfg_ds_base;
+  assign seg_base_arr[SEG_FS] = cfg_fs_base;
+  assign seg_base_arr[SEG_GS] = cfg_gs_base;
+  wire seg_is_flat = (cfg_es_base == 32'd0) && (cfg_cs_base == 32'd0) &&
+                     (cfg_ss_base == 32'd0) && (cfg_ds_base == 32'd0) &&
+                     (cfg_fs_base == 32'd0) && (cfg_gs_base == 32'd0);
+
   (* keep_hierarchy = "yes" *)
   fetch_decode u_fe (
     .clk(clk), .rst(rst),
     .entry_pc(entry_pc),
     .df_flag(df_flag),
+    .cs_d_mode(cfg_cs_d_mode),
+    .ss_b_mode(cfg_ss_b_mode),
+    .seg_base_cs(cfg_cs_base),
+    .seg_is_flat(seg_is_flat),
     .redirect_valid(redirect_valid),
     .redirect_pc(redirect_pc),
     .l1i_f1_req(l1i_f1_req),
@@ -414,6 +438,7 @@ module x86_k62_top (
   ooo_backend u_be (
     .clk(clk), .rst(rst),
     .init_esp(init_esp),
+    .seg_base(seg_base_arr),
     .uq_in(uq_uops),
     .uq_meta_in(uq_meta),
     .uq_pop_cnt(uq_pop_cnt),
@@ -514,6 +539,8 @@ module x86_k62_top (
     .fpu1_req_rob_idx(fpu1_req_rob_idx),
     .fpu1_req_fprd(fpu1_req_fprd),
     .fpu1_req_fprd_en(fpu1_req_fprd_en),
+    .fpu1_req_fpcc_dst(fpu1_req_fpcc_dst),
+    .fpu1_req_fp_writes_cc(fpu1_req_fp_writes_cc),
     .fpu1_req_prd(fpu1_req_prd),
     .fpu1_req_prd_en(fpu1_req_prd_en),
     .fpu1_req_prd2(fpu1_req_prd2),
@@ -688,6 +715,8 @@ module x86_k62_top (
     .req1_rob_idx(fpu1_req_rob_idx),
     .req1_fprd(fpu1_req_fprd),
     .req1_fprd_en(fpu1_req_fprd_en),
+    .req1_fpcc_dst(fpu1_req_fpcc_dst),
+    .req1_fp_writes_cc(fpu1_req_fp_writes_cc),
     .req1_prd(fpu1_req_prd),
     .req1_prd_en(fpu1_req_prd_en),
     .req1_prd2(fpu1_req_prd2),

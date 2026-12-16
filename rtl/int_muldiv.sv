@@ -217,10 +217,74 @@ module int_muldiv (
       if (req_valid && !(flush && flush_mask[req_rob_idx])) begin
         if (req_op == UOP_DIV_PREP) begin
           div_hi_latch        <= req_src1;
+          fast_div_wb         <= '0;
           fast_div_wb.valid   <= 1'b1;
           fast_div_wb.rob_idx <= req_rob_idx;
-          fast_div_wb.prd_en  <= 1'b0;
+        end else if (req_op inside {UOP_SHLD_CL, UOP_SHRD_CL}) begin
+          logic [4:0]  sc;
+          logic [31:0] sr, a32, b32;
+          logic        scf, sof, szf, ssf, spf;
+          sc  = div_hi_latch[4:0];
+          a32 = (req_width == W16) ? {16'd0, req_src1[15:0]} : req_src1;
+          b32 = (req_width == W16) ? {16'd0, req_src2[15:0]} : req_src2;
+          sr  = a32;
+          scf = req_old_flags[0];
+          sof = req_old_flags[5];
+          if (sc != 5'd0) begin
+            if (req_op == UOP_SHLD_CL) begin
+              if (req_width == W16) begin
+                if (sc <= 5'd16) begin
+                  sr  = {16'd0, (a32[15:0] << sc) | ((sc == 5'd16) ? b32[15:0] : (b32[15:0] >> (5'd16 - sc)))};
+                  scf = a32[5'd16 - sc];
+                  sof = sr[15] ^ a32[15];
+                end else begin
+                  logic [4:0] c2;
+                  c2  = sc - 5'd16;
+                  sr  = {16'd0, (b32[15:0] << c2) | (a32[15:0] >> (5'd16 - c2))};
+                  scf = b32[5'd16 - c2];
+                  sof = sr[15] ^ a32[15];
+                end
+              end else begin
+                sr  = (a32 << sc) | (b32 >> (6'd32 - {1'b0, sc}));
+                scf = a32[5'(6'd32 - {1'b0, sc})];
+                sof = sr[31] ^ a32[31];
+              end
+            end else begin // UOP_SHRD_CL
+              if (req_width == W16) begin
+                if (sc <= 5'd16) begin
+                  sr  = {16'd0, (a32[15:0] >> sc) | ((sc == 5'd16) ? b32[15:0] : (b32[15:0] << (5'd16 - sc)))};
+                  scf = a32[sc - 5'd1];
+                  sof = sr[15] ^ a32[15];
+                end else begin
+                  logic [4:0] c2;
+                  c2  = sc - 5'd16;
+                  sr  = {16'd0, (b32[15:0] >> c2) | (a32[15:0] << (5'd16 - c2))};
+                  scf = b32[c2 - 5'd1];
+                  sof = sr[15] ^ a32[15];
+                end
+              end else begin
+                sr  = (a32 >> sc) | (b32 << (6'd32 - {1'b0, sc}));
+                scf = a32[sc - 5'd1];
+                sof = sr[31] ^ a32[31];
+              end
+            end
+          end
+          szf = (req_width == W16) ? (sr[15:0] == 16'd0) : (sr == 32'd0);
+          ssf = (req_width == W16) ? sr[15] : sr[31];
+          spf = ~^sr[7:0];
+          fast_div_wb              <= '0;
+          fast_div_wb.valid        <= 1'b1;
+          fast_div_wb.rob_idx      <= req_rob_idx;
+          fast_div_wb.prd          <= req_prd;
+          fast_div_wb.prd_en       <= req_prd_en;
+          fast_div_wb.data         <= (req_width == W16) ? {req_src1[31:16], sr[15:0]} : sr;
+          fast_div_wb.pflg_dst     <= req_pflg_dst;
+          fast_div_wb.writes_flags <= req_writes_flags;
+          fast_div_wb.pcf_dst      <= req_pcf_dst;
+          fast_div_wb.writes_cf    <= req_writes_cf;
+          fast_div_wb.flags        <= (sc == 5'd0) ? req_old_flags : {sof, ssf, szf, 1'b0, spf, scf};
         end else if (req_op inside {UOP_DIV_R, UOP_IDIV_R}) begin
+          fast_div_wb         <= '0;
           fast_div_wb.valid   <= 1'b1;
           fast_div_wb.rob_idx <= req_rob_idx;
           fast_div_wb.prd     <= req_prd;
@@ -228,60 +292,73 @@ module int_muldiv (
           fast_div_wb.data    <= (req_width == W16) ? {req_src1[31:16], div_rem_cache[15:0]}
                                                     : div_rem_cache;
         end else if (req_op inside {UOP_DIV_Q, UOP_IDIV_Q}) begin
-          logic is_s;
+          logic is_s, init_ovf;
           logic num_neg, den_neg;
           logic [63:0] num_mag;
-          logic [31:0] den_mag;
+          logic [31:0] den_mag, init_rem;
           is_s = (req_op == UOP_IDIV_Q);
           if (req_width == W8) begin
             logic [15:0] n16;
             logic [7:0]  d8;
-            n16     = req_src1[15:0];
-            d8      = req_src2[7:0];
-            num_neg = is_s && n16[15];
-            den_neg = is_s && d8[7];
-            num_mag = {48'd0, num_neg ? (-n16) : n16};
-            den_mag = {24'd0, den_neg ? (-d8) : d8};
-            d_rem     <= {24'd0, num_mag[15:8]};
-            d_quot    <= {num_mag[7:0], 24'd0};
-            d_steps   <= 5'd4;
+            n16      = req_src1[15:0];
+            d8       = req_src2[7:0];
+            num_neg  = is_s && n16[15];
+            den_neg  = is_s && d8[7];
+            num_mag  = {48'd0, num_neg ? (-n16) : n16};
+            den_mag  = {24'd0, den_neg ? (-d8) : d8};
+            init_rem = {24'd0, num_mag[15:8]};
+            d_rem    <= init_rem;
+            d_quot   <= {num_mag[7:0], 24'd0};
+            d_steps  <= 5'd4;
           end else if (req_width == W16) begin
             logic [31:0] n32;
             logic [15:0] d16;
-            n32     = {div_hi_latch[15:0], req_src1[15:0]};
-            d16     = req_src2[15:0];
-            num_neg = is_s && n32[31];
-            den_neg = is_s && d16[15];
-            num_mag = {32'd0, num_neg ? (-n32) : n32};
-            den_mag = {16'd0, den_neg ? (-d16) : d16};
-            d_rem     <= {16'd0, num_mag[31:16]};
-            d_quot    <= {num_mag[15:0], 16'd0};
-            d_steps   <= 5'd8;
+            n32      = {div_hi_latch[15:0], req_src1[15:0]};
+            d16      = req_src2[15:0];
+            num_neg  = is_s && n32[31];
+            den_neg  = is_s && d16[15];
+            num_mag  = {32'd0, num_neg ? (-n32) : n32};
+            den_mag  = {16'd0, den_neg ? (-d16) : d16};
+            init_rem = {16'd0, num_mag[31:16]};
+            d_rem    <= init_rem;
+            d_quot   <= {num_mag[15:0], 16'd0};
+            d_steps  <= 5'd8;
           end else begin
             logic [63:0] n64;
-            n64     = {div_hi_latch, req_src1};
-            num_neg = is_s && n64[63];
-            den_neg = is_s && req_src2[31];
-            num_mag = num_neg ? (-n64) : n64;
-            den_mag = den_neg ? (-req_src2) : req_src2;
-            d_rem     <= num_mag[63:32];
-            d_quot    <= num_mag[31:0];
-            d_steps   <= 5'd16;
+            n64      = {div_hi_latch, req_src1};
+            num_neg  = is_s && n64[63];
+            den_neg  = is_s && req_src2[31];
+            num_mag  = num_neg ? (-n64) : n64;
+            den_mag  = den_neg ? (-req_src2) : req_src2;
+            init_rem = num_mag[63:32];
+            d_rem    <= init_rem;
+            d_quot   <= num_mag[31:0];
+            d_steps  <= 5'd16;
           end
-          div_is_signed <= is_s;
-          div_neg_q     <= num_neg ^ den_neg;
-          div_neg_r     <= num_neg;
-          div_w         <= req_width;
-          div_rob_idx   <= req_rob_idx;
-          div_prd       <= req_prd;
-          div_prd_en    <= req_prd_en;
-          div_old_dst   <= req_src1;
-          d_divisor     <= den_mag;
-          d_twice       <= {1'b0, den_mag, 1'b0};
-          d_thrice      <= {1'b0, den_mag, 1'b0} + {2'b0, den_mag};
-          // Pure-FF CLZ Early-Exit for 32-bit dividends with upper 32b == 0 (cuts 16c -> 2..8c!)
-          dstate        <= ((req_width == W32) && (num_mag[63:32] == 32'd0) && (den_mag != 32'd0))
-                           ? D_NORM : D_RUN;
+          init_ovf = (den_mag == 32'd0) || (init_rem >= den_mag);
+          if (init_ovf) begin
+            fast_div_wb           <= '0;
+            fast_div_wb.valid     <= 1'b1;
+            fast_div_wb.rob_idx   <= req_rob_idx;
+            fast_div_wb.exc_valid <= 1'b1;
+            fast_div_wb.exc_vec   <= EXC_DE;
+            dstate                <= D_IDLE;
+          end else begin
+            div_is_signed <= is_s;
+            div_neg_q     <= num_neg ^ den_neg;
+            div_neg_r     <= num_neg;
+            div_w         <= req_width;
+            div_rob_idx   <= req_rob_idx;
+            div_prd       <= req_prd;
+            div_prd_en    <= req_prd_en;
+            div_old_dst   <= req_src1;
+            d_divisor     <= den_mag;
+            d_twice       <= {1'b0, den_mag, 1'b0};
+            d_thrice      <= {1'b0, den_mag, 1'b0} + {2'b0, den_mag};
+            // Pure-FF CLZ Early-Exit for 32-bit dividends with upper 32b == 0 (cuts 16c -> 2..8c!)
+            dstate        <= ((req_width == W32) && (num_mag[63:32] == 32'd0))
+                             ? D_NORM : D_RUN;
+          end
         end
       end
 
@@ -322,15 +399,30 @@ module int_muldiv (
           dstate <= D_IDLE;
           if (!(flush && flush_mask[div_rob_idx])) begin
             logic [31:0] q_final, r_final;
+            logic        signed_ovf;
+            signed_ovf = 1'b0;
+            if (div_is_signed) begin
+              case (div_w)
+                W8:  signed_ovf = div_neg_q ? (d_quot > 32'h0000_0080) : (d_quot > 32'h0000_007F);
+                W16: signed_ovf = div_neg_q ? (d_quot > 32'h0000_8000) : (d_quot > 32'h0000_7FFF);
+                default: signed_ovf = div_neg_q ? (d_quot > 32'h8000_0000) : (d_quot > 32'h7FFF_FFFF);
+              endcase
+            end
             q_final = div_neg_q ? (-d_quot) : d_quot;
             r_final = div_neg_r ? (-d_rem)  : d_rem;
-            div_rem_cache       <= r_final;
+            fast_div_wb         <= '0;
             fast_div_wb.valid   <= 1'b1;
             fast_div_wb.rob_idx <= div_rob_idx;
-            fast_div_wb.prd     <= div_prd;
-            fast_div_wb.prd_en  <= div_prd_en;
-            fast_div_wb.data    <= (div_w == W8)  ? {div_old_dst[31:16], r_final[7:0], q_final[7:0]} :
-                                   (div_w == W16) ? {div_old_dst[31:16], q_final[15:0]} : q_final;
+            if (signed_ovf) begin
+              fast_div_wb.exc_valid <= 1'b1;
+              fast_div_wb.exc_vec   <= EXC_DE;
+            end else begin
+              div_rem_cache       <= r_final;
+              fast_div_wb.prd     <= div_prd;
+              fast_div_wb.prd_en  <= div_prd_en;
+              fast_div_wb.data    <= (div_w == W8)  ? {div_old_dst[31:16], r_final[7:0], q_final[7:0]} :
+                                     (div_w == W16) ? {div_old_dst[31:16], q_final[15:0]} : q_final;
+            end
           end
         end
         default: ;

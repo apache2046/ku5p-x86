@@ -48,6 +48,9 @@ int main(int argc, char** argv) {
   uint32_t load_addr   = 0x00010000;
   uint32_t entry_pc    = 0x00010010;
   uint32_t init_esp    = 0x00090000;
+  uint32_t cs_d_mode   = 1;
+  uint32_t ss_b_mode   = 1;
+  uint32_t seg_base[6] = {0, 0, 0, 0, 0, 0}; // ES, CS, SS, DS, FS, GS
   uint32_t ddr_lat     = 25; // realistic DDR4 miss latency @ 200 MHz (~125 ns)
   uint64_t max_cycles  = 100000000ULL;
   uint64_t trace_limit = 0;
@@ -64,6 +67,23 @@ int main(int argc, char** argv) {
       entry_pc = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 16));
     } else if (a == "--esp" && i + 1 < argc) {
       init_esp = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 16));
+    } else if (a == "--mode16") {
+      cs_d_mode = 0;
+      ss_b_mode = 0;
+    } else if (a == "--ss32") {
+      ss_b_mode = 1;
+    } else if (a == "--es-base" && i + 1 < argc) {
+      seg_base[0] = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 16));
+    } else if (a == "--cs-base" && i + 1 < argc) {
+      seg_base[1] = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 16));
+    } else if (a == "--ss-base" && i + 1 < argc) {
+      seg_base[2] = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 16));
+    } else if (a == "--ds-base" && i + 1 < argc) {
+      seg_base[3] = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 16));
+    } else if (a == "--fs-base" && i + 1 < argc) {
+      seg_base[4] = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 16));
+    } else if (a == "--gs-base" && i + 1 < argc) {
+      seg_base[5] = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 16));
     } else if (a == "--ddr-lat" && i + 1 < argc) {
       ddr_lat = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 10));
       if (ddr_lat < 1) ddr_lat = 1;
@@ -105,9 +125,17 @@ int main(int argc, char** argv) {
   auto* dut = new Vx86_k62_top();
   dut->clk      = 0;
   dut->rst      = 1;
-  dut->entry_pc = entry_pc;
-  dut->init_esp = init_esp;
-  dut->mem_ack  = 0;
+  dut->entry_pc      = entry_pc;
+  dut->init_esp      = init_esp;
+  dut->cfg_cs_d_mode = cs_d_mode;
+  dut->cfg_ss_b_mode = ss_b_mode;
+  dut->cfg_es_base   = seg_base[0];
+  dut->cfg_cs_base   = seg_base[1];
+  dut->cfg_ss_base   = seg_base[2];
+  dut->cfg_ds_base   = seg_base[3];
+  dut->cfg_fs_base   = seg_base[4];
+  dut->cfg_gs_base   = seg_base[5];
+  dut->mem_ack       = 0;
   for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = 0;
 
   // Reset for 4 cycles

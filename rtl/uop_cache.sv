@@ -104,6 +104,8 @@ module uop_cache #(
     logic        is_fused;
     logic        is_pred;
     logic [15:0] fuse_imm;
+    logic [2:0]  seg_id;
+    logic        addr16;
   } uc_uop_t;
 
   typedef struct packed {
@@ -181,6 +183,8 @@ module uop_cache #(
     c.is_fused     = d.is_fused;
     c.is_pred      = d.is_pred;
     c.fuse_imm     = d.fuse_imm;
+    c.seg_id       = d.seg_id;
+    c.addr16       = d.addr16;
     return c;
   endfunction
 
@@ -230,6 +234,8 @@ module uop_cache #(
     d.is_fused     = c.is_fused;
     d.is_pred      = c.is_pred;
     d.fuse_imm     = c.fuse_imm;
+    d.seg_id       = c.seg_id;
+    d.addr16       = c.addr16;
     d.pred_taken   = 1'b0;
     d.pred_target  = c.next_pc;
     d.pred_br_tag  = '0;
