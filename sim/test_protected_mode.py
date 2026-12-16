@@ -48,10 +48,13 @@ def build_case_input(t, max_cyc=20000):
         ram_map[int(a)] = int(v) & 0xFF
     cs_base = int(segs["cs"]["base"])
     eip = int(regs["eip"])
-    for idx, b in enumerate(t.get("bytes", [])):
-        addr = (cs_base + eip + idx) & 0xFFFF_FFFF
-        if addr not in ram_map:
-            ram_map[addr] = int(b) & 0xFF
+    cr0_val = int(init.get("cr0", 1))
+    # Only inject instruction bytes at linear cs_base+eip when paging is OFF (when PG=1, init.ram already has physical bytes!)
+    if not (cr0_val & 0x8000_0000):
+        for idx, b in enumerate(t.get("bytes", [])):
+            addr = (cs_base + eip + idx) & 0xFFFF_FFFF
+            if addr not in ram_map:
+                ram_map[addr] = int(b) & 0xFF
 
     chk_ram = fin.get("ram", [])
     chk_addrs = [int(a) for a, _ in chk_ram]

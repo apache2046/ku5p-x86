@@ -30,6 +30,7 @@ set rtl_files [list \
   ../rtl/uop_cache.sv \
   ../rtl/fetch_decode.sv \
   ../rtl/sys_unit.sv \
+  ../rtl/mmu_tlb.sv \
   ../rtl/ooo_backend.sv \
   ../rtl/x86_k62_top.sv \
 ]

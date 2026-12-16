@@ -159,8 +159,9 @@ package x86_k62_pkg;
   localparam logic [4:0] EXC_SS = 5'd12;  // Stack-Segment Fault
   localparam logic [4:0] EXC_GP = 5'd13;  // General Protection Fault
   localparam logic [4:0] EXC_PF = 5'd14;  // Page Fault
-  localparam logic [4:0] EXC_MF = 5'd16;  // x87 Floating-Point Exception
-  localparam logic [4:0] EXC_AC = 5'd17;  // Alignment Check
+  localparam logic [4:0] EXC_MF       = 5'd16;  // x87 Floating-Point Exception
+  localparam logic [4:0] EXC_AC       = 5'd17;  // Alignment Check
+  localparam logic [4:0] EXC_TLB_WALK = 5'd31;  // Internal ROB-head D-TLB refill / #PF trigger
 
   // System sub-operations multiplexed through UOP_SYS_OP (imm[7:0])
   typedef enum logic [5:0] {

@@ -22,6 +22,16 @@ module fetch_decode (
   input  logic                             sys_mode,    // 1=enforce CS limit faults
   input  logic                             fpu_trap_nm, // CR0.EM || CR0.TS -> #NM on x87 D8..DF
   input  logic                             seg_is_flat, // 1=all segment bases 0 (4x REP fast path)
+  input  logic                             pg_en,       // 1=CR0.PG paging enabled
+
+  // MMU Fetch Fast uTLB & Non-Speculative Walk Interface
+  output logic [31:0]                      mmu_if_vaddr,
+  input  logic                             mmu_if_utlb_hit,
+  input  logic [31:0]                      mmu_if_paddr,
+  output logic                             mmu_if_miss_req,
+  output logic                             fe_if_drained,
+  output logic [31:0]                      fe_pf_eip,
+  output logic                             fe_pf_straddle,
 
   // Backend redirect (EX branch mispredict or ROB-head CLD/STD flush)
   input  logic                             redirect_valid,
@@ -1140,7 +1150,8 @@ module fetch_decode (
                                (uc_b_cnt == 3'd3) ? uc_b_u[2] :
                                (uc_b_cnt == 3'd2) ? uc_b_u[1] : uc_b_u[0];
   wire        uc_b_contig    = uc_b_valid && !uc_b_pend_commit && !uc_b_has_br &&
-                               (d3_start_pc == uc_b_next_pc);
+                               (d3_start_pc == uc_b_next_pc) &&
+                               (!pg_en || (d3_start_pc[31:12] == uc_b_start_pc[31:12]));
   wire        uc_b_can_fuse  = d3_fire && d3_pkt_cache && uc_b_contig &&
                                (d3_n == 3'd1) && (d3_u[0].op == UOP_JCC) &&
                                !d3_u[0].has_base && is_fusable_alu(uc_b_last);
@@ -1155,29 +1166,40 @@ module fetch_decode (
   assign      uc_wr_en       = !rst && !redirect_valid && !smc_inval && !uc_f2_valid && uc_c_valid;
 
   // Mode Switch & F1 Request Gating (UC_MODE vs DEC_MODE; seamless re-entry when pipe already empty!)
+  wire if_tlb_ok      = !pg_en || mmu_if_utlb_hit;
+  wire uc_f1_hit_eff  = uc_f1_hit && if_tlb_ok;
   wire uc_fill_busy   = d3_dec_pend || uc_b_pend_commit || uc_c_valid;
   wire dec_pipe_empty = !f2_meta_valid && (fb_cnt == 3'd0) && (ibuf_cnt == 6'd0) &&
                         !d1_pfx_acc_q.active && !d2_p0.valid && !uc_fill_busy;
-  wire dec_want_uc    = !uc_mode_q && (f1_came_from_taken_q || dec_pipe_empty) && uc_f1_hit;
+  wire dec_want_uc    = !uc_mode_q && (f1_came_from_taken_q || dec_pipe_empty) && uc_f1_hit_eff;
 
   // Decouple UC BRAM read enable from uc_bpu_override & redirect_valid (harmless unused read on override!)
   wire uc_f1_raw_req   = !rst && !redirect_valid && !uc_fill_busy &&
-                         uc_mode_q && uc_f1_hit && (uq_cnt <= 5'd6);
+                         uc_mode_q && uc_f1_hit_eff && (uq_cnt <= 5'd6);
   wire uc_f1_can_req   = uc_f1_raw_req && !uc_bpu_override;
   wire uc_f1_miss      = !rst && !redirect_valid && !uc_bpu_override && !uc_fill_busy &&
-                         uc_mode_q && !uc_f1_hit;
+                         uc_mode_q && !uc_f1_hit_eff;
   assign uc_f1_read_en = uc_f1_raw_req;
 
   // 1-cycle-ahead BRAM TAGE/SC lookup launch from PURE FFs (zero redirect_valid/uc_f1_hit mux!)
   assign bpu_pre_en    = uc_mode_q || !d2_stall;
   assign bpu_pre_pc    = uc_mode_q ? uc_f1_br_pc : (d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc);
 
-  wire f1_uc_miss_req  = uc_f1_miss && !l1i_miss_busy;
+  wire f1_uc_miss_req  = uc_f1_miss && !l1i_miss_busy && if_tlb_ok;
   wire f1_dec_can_req  = !rst && !redirect_valid && !d2_redirect && !uc_bpu_override &&
-                         !uc_mode_q && !dec_want_uc && !l1i_miss_busy &&
+                         !uc_mode_q && !dec_want_uc && !l1i_miss_busy && if_tlb_ok &&
                          (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4);
   assign l1i_f1_req    = f1_uc_miss_req || f1_dec_can_req;
-  assign l1i_f1_addr   = f1_lin_pc;
+  assign l1i_f1_addr   = mmu_if_paddr;
+  assign mmu_if_vaddr  = f1_lin_pc;
+  assign mmu_if_miss_req = pg_en && !rst && !redirect_valid && !d2_redirect && !uc_bpu_override &&
+                           !mmu_if_utlb_hit &&
+                           (uc_mode_q ? !uc_fill_busy :
+                            (!dec_want_uc && !l1i_miss_busy && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4)));
+  assign fe_if_drained   = !f2_meta_valid && (fb_cnt == 3'd0) && !d1_v0 && !d1_peel &&
+                           !d2_p0.valid && (d3_n == 3'd0) && (uq_cnt == 5'd0) && !uc_f2_valid;
+  assign fe_pf_eip       = (ibuf_cnt != 6'd0) ? (d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc) : f1_pc;
+  assign fe_pf_straddle  = (ibuf_cnt != 6'd0);
 
   // Pre-compute all 16 cm/ibuf next states for d1_shift_amt = 0..15 from PURE FFs
   // IN PARALLEL with u_len0/gen_len1 -> collapses 8 LUT levels after d1_shift_amt to 1 MUXF8!
@@ -1270,12 +1292,12 @@ module fetch_decode (
       f1_pc_early_c = d2_nonbr_next_pc_w;
     end else if (uc_mode_q) begin
       if (uc_f1_raw_req)                     f1_pc_early_c = uc_f1_next_pc;
-      else if (!uc_fill_busy && !uc_f1_hit && !l1i_miss_busy)
+      else if (!uc_fill_busy && !uc_f1_hit_eff && !l1i_miss_busy && if_tlb_ok)
                                              f1_pc_early_c = f1_next_pc;
     end else begin
       if (l1i_f2_valid && f2_meta_valid && !l1i_f2_hit)
         f1_pc_early_c = f2_meta_pc;
-      else if (!dec_want_uc && !l1i_miss_busy && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4))
+      else if (!dec_want_uc && !l1i_miss_busy && if_tlb_ok && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4))
         f1_pc_early_c = f1_next_pc;
     end
 
@@ -1462,6 +1484,8 @@ module fetch_decode (
         d3_bpu_tag  <= bpu_d_br_tag;
         d3_from_dec <= 1'b0;
       end else if (!d3_stall) begin
+        logic [31:0] d2_end_m1;
+        d2_end_m1 = (d2_p1.valid ? d2_p1.next_pc : d2_p0.next_pc) - 32'd1;
         for (int k = 0; k < 4; k++) d3_u[k] <= d2_push_u[k];
         d3_n        <= d2_push_n;
         d3_br_valid <= d2_br.br_valid;
@@ -1470,7 +1494,8 @@ module fetch_decode (
         d3_bpu_tag  <= eff_bpu_tag;
         d3_from_dec <= d2_p0.valid;
         d3_cache_ok <= d2_p0.valid && !d2_emit_hi && !d2_needs_hi &&
-                       !d2_is_ucode && !d2_p0.pfx_rep && !d2_p0.pfx_f2 && !d2_br.false_ftb_trunc;
+                       !d2_is_ucode && !d2_p0.pfx_rep && !d2_p0.pfx_f2 && !d2_br.false_ftb_trunc &&
+                       (!pg_en || (d2_p0.pc[31:12] == d2_end_m1[31:12]));
         d3_start_pc <= d2_p0.pc;
         d3_end_pc   <= d2_p1.valid ? d2_p1.next_pc : d2_p0.next_pc;
         d3_br_cond  <= d2_br.is_cond;
@@ -1804,7 +1829,7 @@ module fetch_decode (
           uc_mode_q            <= 1'b1;
           f1_came_from_taken_q <= 1'b0;
         end else if (!(l1i_f2_valid && f2_meta_valid && !l1i_f2_hit)) begin
-          if (!dec_want_uc && !l1i_miss_busy && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4)) begin
+          if (!dec_want_uc && !l1i_miss_busy && if_tlb_ok && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4)) begin
             f2_meta_valid        <= 1'b1;
             f1_came_from_taken_q <= f1_use_ftb;
           end else if (l1i_f2_valid && l1i_f2_hit) begin

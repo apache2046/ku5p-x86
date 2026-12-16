@@ -871,7 +871,8 @@ module lsu (
             end
           end else begin
             logic [31:0] mb_next_w;
-            mb_next_w      = s1_word_addr + 32'd4;
+            mb_next_w      = (s1_word_addr[11:2] == 10'h3FF) ? {lq[s1_lq_idx].addr_hi_p1[27:8], 12'h000}
+                                                             : (s1_word_addr + 32'd4);
             mb_active      <= 1'b1;
             mb_lq_idx      <= s1_lq_idx;
             mb_beat        <= s1_beat + 2'd1;
@@ -954,7 +955,7 @@ module lsu (
       if (l1d_st_req && l1d_st_ack) begin
         if (sq_h_line_cross && !st_split_beat) begin
           st_split_beat <= 1'b1;
-          st_hi_addr_q  <= {sq[sq_h].addr[31:2], 2'b00} + 32'd4;
+          st_hi_addr_q  <= {sq[sq_h].addr_p3[31:2], 2'b00};
         end else begin
           st_split_beat    <= 1'b0;
           sq[sq_h].valid   <= 1'b0;

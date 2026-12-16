@@ -28,7 +28,7 @@ RTL_ORDER = [
     "rtl/l1i_cache.sv", "rtl/l1d_cache.sv", "rtl/l2_uram_cache.sv",
     "rtl/x87_expand.sv", "rtl/x87_divsqrt_rom.sv", "rtl/x87_trans_rom.sv", "rtl/x87_trans.sv", "rtl/x87_fpu.sv",
     "rtl/lsu.sv", "rtl/x86_len_dec.sv", "rtl/x86_uop_dec.sv", "rtl/ucode_seq.sv",
-    "rtl/uop_cache.sv", "rtl/fetch_decode.sv", "rtl/sys_unit.sv", "rtl/ooo_backend.sv",
+    "rtl/uop_cache.sv", "rtl/fetch_decode.sv", "rtl/sys_unit.sv", "rtl/mmu_tlb.sv", "rtl/ooo_backend.sv",
     "rtl/x86_k62_top.sv",
 ]
 
@@ -74,8 +74,9 @@ def main():
     run_step("Tier F1b: 16-Bit Mode, Segments & Prefix Peel (4 cases)", py + ["sim/test_mode16_seg.py"])
     run_step("Tier F1c: x87 Transcendentals, FPREM1 IEEE & INS/OUTS", [sys.executable, "sim/test_x87_trans.py"])
     run_step("Tier F1d: M1.2 Protected-Mode & V86 End-to-End System Suite (8 cases)", [sys.executable, "sim/test_sys_m12.py"])
+    run_step("Tier F1e: M1.3 2-Level Paging MMU End-to-End Suite (6 cases)", [sys.executable, "sim/test_paging_m13.py"])
     if os.path.isdir("/Volumes/ext_data/github/XCKU5P/x86_graphics_reference_library/verification/80386-protected/v1"):
-        run_step("Tier F1e: 86Box 80386 Protected-Mode & V86 Suite (108 files / 5,400 cases)", [sys.executable, "sim/test_protected_mode.py"])
+        run_step("Tier F1f: 86Box 80386 Protected-Mode, V86 & Paging Suite (122 files / 6,100 cases)", [sys.executable, "sim/test_protected_mode.py", "--include-paging"])
 
     if args.mode == "fast":
         run_step(

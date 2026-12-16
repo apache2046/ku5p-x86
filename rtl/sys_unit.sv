@@ -65,13 +65,14 @@ module sys_unit (
   input  logic [4:0]            req_exc_vec,
   input  logic [15:0]           req_exc_err,
   input  logic                  req_exc_has_err,
+  input  logic [31:0]           req_pf_cr2,
   input  logic                  ext_intr,
   input  logic [7:0]            ext_intr_vec,
   input  logic                  ext_nmi,
   input  logic                  ret_insn_pulse, // 1-cycle pulse when a normal insn retires (clears int_shadow)
   output logic                  ext_inta,
 
-  // Coherent Linear Memory Interface (muxed onto u_l1d while ROB/LSU idle!)
+  // Coherent Physical Memory Interface (muxed onto u_l1d while ROB/LSU idle!)
   output logic                  mem_req,
   output logic                  mem_wr,
   output logic [31:0]           mem_addr,
@@ -79,6 +80,20 @@ module sys_unit (
   output logic [3:0]            mem_be,
   input  logic                  mem_ack,
   input  logic [31:0]           mem_rdata,
+
+  // MMU Translation & TLB Flush Interface
+  output logic                  mmu_flush_all,
+  output logic                  mmu_invlpg_en,
+  output logic [31:0]           mmu_invlpg_vaddr,
+  output logic                  mmu_sys_req,
+  output logic [31:0]           mmu_sys_vaddr,
+  output logic                  mmu_sys_wr,
+  output logic                  mmu_sys_user,
+  input  logic                  mmu_sys_ack,
+  input  logic [31:0]           mmu_sys_paddr,
+  input  logic                  mmu_sys_fault,
+  input  logic [31:0]           mmu_sys_pf_cr2,
+  input  logic [15:0]           mmu_sys_pf_err,
 
   // Port I/O Bus (supports wait-states via io_ack)
   output logic                  io_rd,
@@ -164,6 +179,7 @@ module sys_unit (
   wire vm_w   = pe_w && eflags_q[17];
   wire [1:0] iopl_w = eflags_q[13:12];
   wire if_w   = eflags_q[9];
+  wire pg_w   = sys_mode && cr0_q[31];
 
   // Full 32-bit EFLAGS merging architectural SPAZO+CF+DF with system EFLAGS bits
   wire [31:0] cur_eflags = {
@@ -311,7 +327,10 @@ module sys_unit (
     S_FENV_SEQ      = 6'd47, // FSTENV / FLDENV / FSAVE / FRSTOR environment
     S_FREG_SEQ      = 6'd48, // FSAVE / FRSTOR 8x80-bit ST(0)..ST(7) stack
     S_WRITE_ESP     = 6'd49, // Commit updated ESP -> done
-    S_FINISH        = 6'd50
+    S_FINISH        = 6'd50,
+    S_MEM_TR        = 6'd51, // MMU translate low word of S_MEM_GO
+    S_MEM_HI_PRETR  = 6'd52, // MMU pre-translate high page of cross-page write (atomicity!)
+    S_MEM_HI_TR     = 6'd53  // MMU translate high page of cross-page read
   } st_t;
 
   st_t st_q, mem_ret_q, desc_ret_q, stk_ret_q;
@@ -372,6 +391,9 @@ module sys_unit (
   logic        freg_done_q;
   logic [2:0]  fenv_top_q;
   logic [63:0] freg_buf_q;
+  logic        m_supv_q;        // 1 -> current S_MEM_GO access is Supervisor (GDT/LDT/IDT/TSS/Ring0 stack)
+  logic [31:0] m_lo_paddr_q;
+  logic [31:0] m_hi_paddr_q;
 
   assign fp_ridx        = arch_fp_top + freg_idx_q;
 
@@ -527,6 +549,16 @@ module sys_unit (
       freg_done_q    <= 1'b0;
       fenv_top_q     <= 3'd0;
       freg_buf_q     <= 64'd0;
+      m_supv_q       <= 1'b0;
+      m_lo_paddr_q   <= 32'd0;
+      m_hi_paddr_q   <= 32'd0;
+      mmu_flush_all  <= 1'b0;
+      mmu_invlpg_en  <= 1'b0;
+      mmu_invlpg_vaddr <= 32'd0;
+      mmu_sys_req    <= 1'b0;
+      mmu_sys_vaddr  <= 32'd0;
+      mmu_sys_wr     <= 1'b0;
+      mmu_sys_user   <= 1'b0;
       done           <= 1'b0;
       done_redirect  <= 1'b0;
       done_eip       <= 32'd0;
@@ -557,6 +589,8 @@ module sys_unit (
       wb_fpcw_we    <= 1'b0;
       wb_fp_we      <= 1'b0;
       wb_fp_st_we   <= 1'b0;
+      mmu_flush_all <= 1'b0;
+      mmu_invlpg_en <= 1'b0;
       done          <= 1'b0;
       done_redirect <= 1'b0;
       done_inval_uc <= 1'b0;
@@ -622,6 +656,7 @@ module sys_unit (
               is_iret_q      <= 1'b0;
               vec_ext_q      <= 1'b0;
               if (req_subop == SYS_EXC_TRAP) begin
+                if (req_exc_vec == EXC_PF) cr2_q <= req_pf_cr2;
                 vec_num_q  <= {3'd0, req_exc_vec};
                 vec_err_q  <= req_exc_err;
                 push_err_q <= req_exc_has_err || exc_pushes_err(req_exc_vec);
@@ -735,10 +770,10 @@ module sys_unit (
                   st_q <= S_VEC_START;
                 end else begin
                   case (aux_sel_q)
-                    3'd0: begin cr0_q <= (v1_q & 32'hE005_003F) | 32'h0000_0010; fin_inval_q <= 1'b1; fin_redir_q <= 1'b1; end
+                    3'd0: begin cr0_q <= (v1_q & 32'hE005_003F) | 32'h0000_0010; mmu_flush_all <= 1'b1; fin_inval_q <= 1'b1; fin_redir_q <= 1'b1; end
                     3'd2: cr2_q <= v1_q;
-                    3'd3: begin cr3_q <= v1_q & 32'hFFFF_F018; fin_inval_q <= 1'b1; fin_redir_q <= 1'b1; end
-                    3'd4: cr4_q <= v1_q & 32'h0000_001F;
+                    3'd3: begin cr3_q <= v1_q & 32'hFFFF_F018; mmu_flush_all <= 1'b1; fin_inval_q <= 1'b1; fin_redir_q <= 1'b1; end
+                    3'd4: begin cr4_q <= v1_q & 32'h0000_001F; mmu_flush_all <= 1'b1; fin_inval_q <= 1'b1; fin_redir_q <= 1'b1; end
                     default: ;
                   endcase
                   st_q <= S_FINISH;
@@ -1235,7 +1270,7 @@ module sys_unit (
                   end else begin
                     // Read 16-bit iomap_base at tr.base + 0x66
                     m_wr_q <= 1'b0; m_addr_q <= tr_q.base + 32'h66; m_size_q <= 3'd2;
-                    mem_ret_q <= S_IO_IOPB_BASE; st_q <= S_MEM_GO;
+                    m_supv_q <= 1'b1; mem_ret_q <= S_IO_IOPB_BASE; st_q <= S_MEM_GO;
                   end
                 end else if (op_q == SYS_IO_CHK) begin
                   st_q <= S_FINISH;
@@ -1271,6 +1306,10 @@ module sys_unit (
                   last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
+                  if (op_q == SYS_INVLPG) begin
+                    mmu_invlpg_en    <= 1'b1;
+                    mmu_invlpg_vaddr <= seg_q[mseg_q].base + (ma16_q ? {16'd0, v1_q[15:0]} : v1_q);
+                  end
                   fin_inval_q <= (op_q inside {SYS_INVD, SYS_WBINVD, SYS_INVLPG});
                   st_q        <= S_FINISH;
                 end
@@ -1294,15 +1333,88 @@ module sys_unit (
           end
 
           // ==================================================================
-          // Shared Linear Memory Access Subroutine (handles unaligned 1/2/4B!)
+          // Shared Linear Memory Access Subroutine (handles unaligned 1/2/4B + Paging!)
           // ==================================================================
           S_MEM_GO: begin
-            mem_req   <= 1'b1;
-            mem_wr    <= m_wr_q;
-            mem_addr  <= {m_addr_q[31:2], 2'b00};
-            mem_wdata <= m_lo_wd_c;
-            mem_be    <= m_lo_be_c;
-            st_q      <= S_MEM_WAIT;
+            if (!pg_w) begin
+              mem_req   <= 1'b1;
+              mem_wr    <= m_wr_q;
+              mem_addr  <= {m_addr_q[31:2], 2'b00};
+              mem_wdata <= m_lo_wd_c;
+              mem_be    <= m_lo_be_c;
+              st_q      <= S_MEM_WAIT;
+            end else begin
+              mmu_sys_req   <= 1'b1;
+              mmu_sys_vaddr <= m_addr_q;
+              mmu_sys_wr    <= m_wr_q;
+              mmu_sys_user  <= !m_supv_q && (cpl_q == 2'd3);
+              st_q          <= S_MEM_TR;
+            end
+          end
+
+          S_MEM_TR: begin
+            if (mmu_sys_fault) begin
+              mmu_sys_req <= 1'b0;
+              m_supv_q    <= 1'b0;
+              cr2_q       <= mmu_sys_pf_cr2;
+              vec_num_q   <= {3'd0, EXC_PF};
+              vec_err_q   <= mmu_sys_pf_err;
+              push_err_q  <= 1'b1;
+              save_eip_q  <= pc_q;
+              in_fault_q  <= 1'b1;
+              if (!last_faulted_q) begin
+                last_faulted_q <= 1'b1;
+                last_fvec_q    <= EXC_PF;
+                last_ferr_q    <= mmu_sys_pf_err;
+              end
+              st_q        <= S_VEC_START;
+            end else if (mmu_sys_ack) begin
+              mmu_sys_req  <= 1'b0;
+              m_lo_paddr_q <= mmu_sys_paddr;
+              if (m_wr_q && m_cross_c && (m_addr_q[11:2] == 10'h3FF)) begin
+                // Atomic cross-page write: verify high page BEFORE touching low page!
+                mmu_sys_req   <= 1'b1;
+                mmu_sys_vaddr <= {m_addr_q[31:2] + 30'd1, 2'b00};
+                mmu_sys_wr    <= 1'b1;
+                mmu_sys_user  <= !m_supv_q && (cpl_q == 2'd3);
+                st_q          <= S_MEM_HI_PRETR;
+              end else begin
+                mem_req   <= 1'b1;
+                mem_wr    <= m_wr_q;
+                mem_addr  <= {mmu_sys_paddr[31:2], 2'b00};
+                mem_wdata <= m_lo_wd_c;
+                mem_be    <= m_lo_be_c;
+                st_q      <= S_MEM_WAIT;
+              end
+            end
+          end
+
+          S_MEM_HI_PRETR: begin
+            if (mmu_sys_fault) begin
+              mmu_sys_req <= 1'b0;
+              m_supv_q    <= 1'b0;
+              cr2_q       <= mmu_sys_pf_cr2;
+              vec_num_q   <= {3'd0, EXC_PF};
+              vec_err_q   <= mmu_sys_pf_err;
+              push_err_q  <= 1'b1;
+              save_eip_q  <= pc_q;
+              in_fault_q  <= 1'b1;
+              if (!last_faulted_q) begin
+                last_faulted_q <= 1'b1;
+                last_fvec_q    <= EXC_PF;
+                last_ferr_q    <= mmu_sys_pf_err;
+              end
+              st_q        <= S_VEC_START;
+            end else if (mmu_sys_ack) begin
+              mmu_sys_req  <= 1'b0;
+              m_hi_paddr_q <= mmu_sys_paddr;
+              mem_req      <= 1'b1;
+              mem_wr       <= 1'b1;
+              mem_addr     <= {m_lo_paddr_q[31:2], 2'b00};
+              mem_wdata    <= m_lo_wd_c;
+              mem_be       <= m_lo_be_c;
+              st_q         <= S_MEM_WAIT;
+            end
           end
 
           S_MEM_WAIT: begin
@@ -1311,6 +1423,7 @@ module sys_unit (
               if (m_cross_c) begin
                 st_q <= S_MEM_HI_GO;
               end else begin
+                m_supv_q <= 1'b0;
                 if (!m_wr_q)
                   m_rdata_q <= merge_rd(mem_rdata, 32'd0, m_addr_q[1:0], m_size_q);
                 st_q <= mem_ret_q;
@@ -1321,16 +1434,68 @@ module sys_unit (
           end
 
           S_MEM_HI_GO: begin
-            mem_req   <= 1'b1;
-            mem_wr    <= m_wr_q;
-            mem_addr  <= {m_addr_q[31:2] + 30'd1, 2'b00};
-            mem_wdata <= m_hi_wd_c;
-            mem_be    <= m_hi_be_c;
-            st_q      <= S_MEM_HI_WAIT;
+            if (!pg_w) begin
+              mem_req   <= 1'b1;
+              mem_wr    <= m_wr_q;
+              mem_addr  <= {m_addr_q[31:2] + 30'd1, 2'b00};
+              mem_wdata <= m_hi_wd_c;
+              mem_be    <= m_hi_be_c;
+              st_q      <= S_MEM_HI_WAIT;
+            end else if (m_addr_q[11:2] != 10'h3FF) begin
+              // Same 4 KiB page as low word
+              mem_req   <= 1'b1;
+              mem_wr    <= m_wr_q;
+              mem_addr  <= {m_lo_paddr_q[31:2] + 30'd1, 2'b00};
+              mem_wdata <= m_hi_wd_c;
+              mem_be    <= m_hi_be_c;
+              st_q      <= S_MEM_HI_WAIT;
+            end else if (m_wr_q) begin
+              // High page already pre-translated atomically!
+              mem_req   <= 1'b1;
+              mem_wr    <= 1'b1;
+              mem_addr  <= {m_hi_paddr_q[31:2], 2'b00};
+              mem_wdata <= m_hi_wd_c;
+              mem_be    <= m_hi_be_c;
+              st_q      <= S_MEM_HI_WAIT;
+            end else begin
+              mmu_sys_req   <= 1'b1;
+              mmu_sys_vaddr <= {m_addr_q[31:2] + 30'd1, 2'b00};
+              mmu_sys_wr    <= 1'b0;
+              mmu_sys_user  <= !m_supv_q && (cpl_q == 2'd3);
+              st_q          <= S_MEM_HI_TR;
+            end
+          end
+
+          S_MEM_HI_TR: begin
+            if (mmu_sys_fault) begin
+              mmu_sys_req <= 1'b0;
+              m_supv_q    <= 1'b0;
+              cr2_q       <= mmu_sys_pf_cr2;
+              vec_num_q   <= {3'd0, EXC_PF};
+              vec_err_q   <= mmu_sys_pf_err;
+              push_err_q  <= 1'b1;
+              save_eip_q  <= pc_q;
+              in_fault_q  <= 1'b1;
+              if (!last_faulted_q) begin
+                last_faulted_q <= 1'b1;
+                last_fvec_q    <= EXC_PF;
+                last_ferr_q    <= mmu_sys_pf_err;
+              end
+              st_q        <= S_VEC_START;
+            end else if (mmu_sys_ack) begin
+              mmu_sys_req <= 1'b0;
+              mem_req     <= 1'b1;
+              mem_wr      <= 1'b0;
+              mem_addr    <= {mmu_sys_paddr[31:2], 2'b00};
+              mem_wdata   <= m_hi_wd_c;
+              mem_be      <= m_hi_be_c;
+              st_q        <= S_MEM_HI_WAIT;
+            end
           end
 
           S_MEM_HI_WAIT: begin
             if (mem_ack) begin
+              m_supv_q <= 1'b0;
               if (!m_wr_q)
                 m_rdata_q <= merge_rd(m_lo_rdata_q, mem_rdata, m_addr_q[1:0], m_size_q);
               st_q <= mem_ret_q;
@@ -1374,6 +1539,7 @@ module sys_unit (
               m_wr_q    <= 1'b0;
               m_addr_q  <= tbase + idx_b;
               m_size_q  <= 3'd4;
+              m_supv_q  <= 1'b1;
               mem_ret_q <= S_DESC_HI;
               st_q      <= S_MEM_GO;
             end
@@ -1384,6 +1550,7 @@ module sys_unit (
             m_wr_q    <= 1'b0;
             m_addr_q  <= d_addr_q + 32'd4;
             m_size_q  <= 3'd4;
+            m_supv_q  <= 1'b1;
             mem_ret_q <= desc_ret_q;
             st_q      <= S_MEM_GO;
           end
@@ -1394,6 +1561,7 @@ module sys_unit (
             m_addr_q  <= d_addr_q + 32'd5;
             m_wdata_q <= {24'd0, d_hi_q[15:8] | 8'h01};
             m_size_q  <= 3'd1;
+            m_supv_q  <= 1'b1;
             mem_ret_q <= desc_ret_q;
             st_q      <= S_MEM_GO;
           end
@@ -1417,6 +1585,7 @@ module sys_unit (
               m_addr_q  <= stk_seg_q.base + eff_sp;
               m_wdata_q <= stk_val_q;
               m_size_q  <= stk_is32_q ? 3'd4 : 3'd2;
+              m_supv_q  <= (stk_seg_q.flags[10:9] != 2'd3);
               mem_ret_q <= stk_ret_q;
               st_q      <= S_MEM_GO;
             end
@@ -1437,6 +1606,7 @@ module sys_unit (
               m_wr_q    <= 1'b0;
               m_addr_q  <= stk_seg_q.base + eff_sp;
               m_size_q  <= stk_is32_q ? 3'd4 : 3'd2;
+              m_supv_q  <= (stk_seg_q.flags[10:9] != 2'd3);
               mem_ret_q <= stk_ret_q;
               st_q      <= S_MEM_GO;
             end
@@ -1650,6 +1820,7 @@ module sys_unit (
               m_addr_q  <= d_addr_q + 32'd5;
               m_wdata_q <= {24'd0, hi[15:8] | 8'h02};
               m_size_q  <= 3'd1;
+              m_supv_q  <= 1'b1;
               mem_ret_q <= S_LTR_WB_DONE;
               st_q      <= S_MEM_GO;
             end
@@ -1927,6 +2098,7 @@ module sys_unit (
             m_wr_q    <= 1'b0;
             m_addr_q  <= tss_esp_addr_q;
             m_size_q  <= tr_q.flags[15] ? 3'd4 : 3'd2;
+            m_supv_q  <= 1'b1;
             mem_ret_q <= S_FAR_TSS_ESP;
             st_q      <= S_MEM_GO;
           end
@@ -1936,6 +2108,7 @@ module sys_unit (
             m_wr_q    <= 1'b0;
             m_addr_q  <= m_addr_q + (tr_q.flags[15] ? 32'd4 : 32'd2);
             m_size_q  <= 3'd2;
+            m_supv_q  <= 1'b1;
             mem_ret_q <= S_FAR_TSS_SS;
             st_q      <= S_MEM_GO;
           end
@@ -2550,7 +2723,7 @@ module sys_unit (
               st_q <= S_VEC_START;
             end else begin
               m_wr_q <= 1'b0; m_addr_q <= tr_q.base + byte_off; m_size_q <= 3'd2;
-              mem_ret_q <= S_IO_IOPB_RD; st_q <= S_MEM_GO;
+              m_supv_q <= 1'b1; mem_ret_q <= S_IO_IOPB_RD; st_q <= S_MEM_GO;
             end
           end
 
