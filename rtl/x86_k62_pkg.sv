@@ -86,6 +86,64 @@ package x86_k62_pkg;
   localparam logic [2:0] SEG_GS   = 3'd5;
   localparam logic [2:0] SEG_FLAT = 3'd6;
 
+  // Architectural x86-32 Segment Descriptor Cache (84-bit, exact 86Box flags layout!)
+  // flags[15:0] = {type[3:0], S, DPL[1:0], P, D_B, G, A, 5'b0}
+  typedef struct packed {
+    logic [15:0] sel;
+    logic [31:0] base;
+    logic [19:0] limit_raw;
+    logic [15:0] flags;
+  } seg_desc_t;
+
+  function automatic logic [15:0] make_seg_flags(
+    input logic [3:0] tp,
+    input logic       s,
+    input logic [1:0] dpl,
+    input logic       p,
+    input logic       db,
+    input logic       g,
+    input logic       a
+  );
+    return {tp, s, dpl, p, db, g, a, 5'b00000};
+  endfunction
+
+  function automatic logic [31:0] seg_byte_limit(input seg_desc_t s);
+    return s.flags[6] ? {s.limit_raw, 12'hFFF} : {12'h000, s.limit_raw};
+  endfunction
+
+  function automatic logic seg_access_fault(
+    input seg_desc_t   s,
+    input logic [31:0] eff_off,
+    input logic [3:0]  len_m1,
+    input logic        is_write,
+    input logic        pe,
+    input logic        vm
+  );
+    logic        is_code, is_expdn;
+    logic [31:0] lim;
+    logic [32:0] end_off, upper;
+    lim      = seg_byte_limit(s);
+    is_code  = s.flags[15];
+    is_expdn = !is_code && s.flags[14];
+    end_off  = {1'b0, eff_off} + {29'd0, len_m1};
+    upper    = s.flags[7] ? 33'h0_FFFF_FFFF : 33'h0_0000_FFFF;
+    if (pe && !vm) begin
+      if (!s.flags[8] || (s.sel[15:2] == 14'd0)) return 1'b1; // not present or null selector
+      if (is_write) begin
+        if (is_code || !s.flags[13]) return 1'b1;             // code or read-only data
+      end else begin
+        if (is_code && !s.flags[13]) return 1'b1;             // execute-only code
+      end
+      if (is_expdn)
+        return ({1'b0, eff_off} <= {1'b0, lim}) || (end_off > upper);
+      else
+        return (end_off > {1'b0, lim});
+    end else begin
+      // Real Mode / V86 Mode: limit check (supports Unreal 4GB limits too!)
+      return (end_off > {1'b0, lim});
+    end
+  endfunction
+
   // Exception vectors (architectural x86-32)
   localparam logic [4:0] EXC_DE = 5'd0;   // Divide Error
   localparam logic [4:0] EXC_DB = 5'd1;   // Debug
@@ -150,7 +208,19 @@ package x86_k62_pkg;
     SYS_WRMSR      = 6'd41,
     SYS_BOUND_CHK  = 6'd42,
     SYS_INTO_CHK   = 6'd43,
-    SYS_IO_CHK     = 6'd44   // IOPB / IOPL permission check before IN/OUT/INS/OUTS
+    SYS_IO_CHK     = 6'd44,  // IOPB / IOPL permission check before IN/OUT/INS/OUTS
+    SYS_PUSH_SEG   = 6'd45,  // PUSH ES/CS/SS/DS/FS/GS
+    SYS_POP_SEG    = 6'd46,  // POP ES/SS/DS/FS/GS (pops stack only if descriptor valid!)
+    SYS_LOAD_FAR   = 6'd47,  // LES/LDS/LSS/LFS/LGS (writes dst GPR only if descriptor valid!)
+    SYS_FSTENV     = 6'd48,  // FSTENV m14/28byte
+    SYS_FLDENV     = 6'd49,  // FLDENV m14/28byte
+    SYS_FSAVE      = 6'd50,  // FSAVE m94/108byte
+    SYS_FRSTOR     = 6'd51,  // FRSTOR m94/108byte
+    SYS_HLT        = 6'd52,  // HLT (CPL=0 check, wakes on INTR/NMI in sys_mode)
+    SYS_IN_OP      = 6'd53,  // Port IN with IOPL/IOPB check
+    SYS_OUT_OP     = 6'd54,  // Port OUT with IOPL/IOPB check
+    SYS_EXC_TRAP   = 6'd55,  // Architectural exception vectoring (from ROB head)
+    SYS_EXT_INTR   = 6'd56   // External INTR / NMI delivery
   } sys_subop_t;
 
   // Internal RISC86 Micro-Operation Opcodes (7-bit for clean system/x87/ALU2 expansion)

@@ -258,8 +258,8 @@ module x86_len_dec #(
         end
         // MOV r/m16, Sreg (8C), MOV Sreg, r/m16 (8E), POP r/m (8F)
         8'h8C, 8'h8E, 8'h8F: begin is_multi_uop = 1'b1; is_serial = 1'b1; end
-        // LEA (8D): op16 needs LEA + MERGE_WORD (2 uops)
-        8'h8D: begin is_multi_uop = op16; end
+        // LEA (8D): op16 needs LEA + MERGE_WORD (2 uops); mod==11 (#UD) is serial
+        8'h8D: begin is_multi_uop = op16; if (mod == 2'b11) is_serial = 1'b1; end
         // NOP / XCHG EAX, r32 (90..97)
         8'h90: begin end
         8'h91, 8'h92, 8'h93, 8'h94, 8'h95, 8'h96, 8'h97: begin is_serial = 1'b1; end
@@ -383,14 +383,15 @@ module x86_len_dec #(
               is_serial = 1'b1;
           end
         end
-        // Group 4/5 (FE, FF): /0 INC, /1 DEC, /2 CALL r/m, /4 JMP r/m, /6 PUSH r/m
+        // Group 4/5 (FE, FF): /0 INC, /1 DEC, /2 CALL r/m, /3 CALL far, /4 JMP r/m, /5 JMP far, /6 PUSH r/m
         8'hFE, 8'hFF: begin
           if (op == 8'hFF && (reg_f == 3'd4 || reg_f == 3'd2)) begin
             is_branch  = 1'b1;
             br_is_ind  = 1'b1;
             br_is_call = (reg_f == 3'd2);
           end
-          if (mod != 2'b11 || reg_f == 3'd2 || reg_f == 3'd6) begin
+          if (mod != 2'b11 || reg_f == 3'd2 || reg_f == 3'd3 || reg_f == 3'd5 || reg_f == 3'd6 || reg_f == 3'd7 ||
+              (op == 8'hFE && reg_f >= 3'd2)) begin
             is_multi_uop = 1'b1;
             is_serial    = 1'b1;
           end
@@ -399,8 +400,11 @@ module x86_len_dec #(
       endcase
     end
 
-    // SIB & Displacement length (32-bit vs 16-bit addressing; 16-bit gated by ADDR16_EN!)
-    if (ADDR16_EN && addr16) begin
+    // SIB & Displacement length (32-bit vs 16-bit addressing; 0F 20..23 MOV CR/DR ignore mod!)
+    if (is_0f && (op[7:2] == 6'b0010_00)) begin
+      has_sib  = 1'b0;
+      disp_len = 3'd0;
+    end else if (ADDR16_EN && addr16) begin
       has_sib  = 1'b0;
       disp_len = 3'd0;
       if (has_modrm && mod != 2'b11) begin
@@ -453,9 +457,17 @@ module x86_len_dec #(
       end else if (imm_len == 3'd3) begin
         imm = {8'd0, b_op[imm_off+2], b_op[imm_off+1], b_op[imm_off]};
       end else if (imm_len == 3'd4) begin
-        imm = {b_op[imm_off+3], b_op[imm_off+2], b_op[imm_off+1], b_op[imm_off]};
+        if (!is_0f && (op == 8'h9A || op == 8'hEA)) begin
+          // 16-bit CALL/JMP far ptr16:16 -> imm = off16, disp = sel16!
+          imm  = {16'd0, b_op[imm_off+1], b_op[imm_off]};
+          disp = {16'd0, b_op[imm_off+3], b_op[imm_off+2]};
+        end else begin
+          imm = {b_op[imm_off+3], b_op[imm_off+2], b_op[imm_off+1], b_op[imm_off]};
+        end
       end else if (imm_len == 3'd6) begin
-        imm = {b_op[imm_off+3], b_op[imm_off+2], b_op[imm_off+1], b_op[imm_off]};
+        // 32-bit CALL/JMP far ptr16:32 -> imm = off32, disp = sel16!
+        imm  = {b_op[imm_off+3], b_op[imm_off+2], b_op[imm_off+1], b_op[imm_off]};
+        disp = {16'd0, b_op[imm_off+5], b_op[imm_off+4]};
       end
 
       br_rel = (!is_0f && pfx_rep && (op inside {8'hA4, 8'hA5, 8'hAA, 8'hAB}))

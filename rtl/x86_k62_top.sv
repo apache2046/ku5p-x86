@@ -22,6 +22,52 @@ module x86_k62_top (
   input  logic [31:0]  cfg_ds_base,
   input  logic [31:0]  cfg_fs_base,
   input  logic [31:0]  cfg_gs_base,
+  // Protected-Mode / System Mode & External PC Controls (default 0 for flat benchmarks)
+  input  logic         sys_mode,
+  input  logic         ext_intr,
+  input  logic [7:0]   ext_intr_vec,
+  input  logic         ext_nmi,
+  input  logic         ext_a20m,
+  output logic         ext_inta,
+  // External Port I/O Bus (when ext_io_en=1; else internal PIT stub handles port 0x40/0x43)
+  input  logic         ext_io_en,
+  output logic         ext_io_rd,
+  output logic         ext_io_wr,
+  output logic [15:0]  ext_io_port,
+  output logic [1:0]   ext_io_width,
+  output logic [31:0]  ext_io_wdata,
+  input  logic [31:0]  ext_io_rdata,
+  input  logic         ext_io_ack,
+  // Optional 1-cycle Architectural State Injection (for 86Box JSON single-step harness)
+  input  logic         init_we,
+  input  logic         init_gpr_en,
+  input  logic         dbg_step_mode,
+  input  logic [31:0]  init_eax,
+  input  logic [31:0]  init_ecx,
+  input  logic [31:0]  init_edx,
+  input  logic [31:0]  init_ebx,
+  input  logic [31:0]  init_ebp,
+  input  logic [31:0]  init_esi,
+  input  logic [31:0]  init_edi,
+  input  logic [31:0]  init_cr0,
+  input  logic [31:0]  init_cr3,
+  input  logic [31:0]  init_eflags,
+  input  logic [31:0]  init_gdtr_base,
+  input  logic [15:0]  init_gdtr_lim,
+  input  logic [31:0]  init_idtr_base,
+  input  logic [15:0]  init_idtr_lim,
+  input  logic [15:0]  init_seg_sel   [0:5],
+  input  logic [31:0]  init_seg_base  [0:5],
+  input  logic [19:0]  init_seg_lim   [0:5],
+  input  logic [15:0]  init_seg_flags [0:5],
+  input  logic [15:0]  init_ldtr_sel,
+  input  logic [31:0]  init_ldtr_base,
+  input  logic [19:0]  init_ldtr_lim,
+  input  logic [15:0]  init_ldtr_flags,
+  input  logic [15:0]  init_tr_sel,
+  input  logic [31:0]  init_tr_base,
+  input  logic [19:0]  init_tr_lim,
+  input  logic [15:0]  init_tr_flags,
 
   // External Backing Memory (DDR4 / System RAM) 256-bit Cache Line Port
   output logic         mem_req,
@@ -41,12 +87,48 @@ module x86_k62_top (
   output logic [31:0]  arch_ebp,
   output logic [31:0]  arch_esi,
   output logic [31:0]  arch_edi,
+  output logic [31:0]  arch_eflags,
+  output logic [31:0]  arch_cr0,
+  output logic [31:0]  arch_cr2,
+  output logic [31:0]  arch_cr3,
+  output logic [31:0]  arch_cr4,
+  output logic [1:0]   arch_cpl,
+  output logic [15:0]  arch_seg_sel   [0:5],
+  output logic [31:0]  arch_seg_base  [0:5],
+  output logic [19:0]  arch_seg_lim   [0:5],
+  output logic [15:0]  arch_seg_flags [0:5],
+  output logic [15:0]  arch_ldtr_sel,
+  output logic [31:0]  arch_ldtr_base,
+  output logic [19:0]  arch_ldtr_lim,
+  output logic [15:0]  arch_ldtr_flags,
+  output logic [15:0]  arch_tr_sel,
+  output logic [31:0]  arch_tr_base,
+  output logic [19:0]  arch_tr_lim,
+  output logic [15:0]  arch_tr_flags,
+  output logic [31:0]  arch_gdtr_base,
+  output logic [15:0]  arch_gdtr_lim,
+  output logic [31:0]  arch_idtr_base,
+  output logic [15:0]  arch_idtr_lim,
 
-  // Debug / Trace Retire Signals (for lockstep verification)
+  // Debug / Trace Retire Signals (for lockstep & 86Box JSON verification)
   output logic [2:0]   dbg_ret_insn_v,
   output logic [31:0]  dbg_ret_insn_pc0,
   output logic [31:0]  dbg_ret_insn_pc1,
   output logic [31:0]  dbg_ret_insn_pc2,
+  output logic [31:0]  dbg_last_ret_next_pc,
+  output logic         dbg_step_done,
+  output logic         dbg_sq_empty,
+  output logic         dbg_st_commit_v,
+  output logic [31:0]  dbg_st_commit_addr,
+  output logic [31:0]  dbg_st_commit_wdata,
+  output logic [3:0]   dbg_st_commit_be,
+  output logic [31:0]  dbg_st_commit_hi_wdata,
+  output logic [3:0]   dbg_st_commit_hi_be,
+  output logic         dbg_sys_done,
+  output logic         dbg_sys_faulted,
+  output logic [4:0]   dbg_sys_fault_vec,
+  output logic [15:0]  dbg_sys_fault_err,
+  output logic [31:0]  dbg_sys_done_eip,
   output logic [31:0]  dbg_f1_pc,
   output logic [2:0]   dbg_fb_cnt,
   output logic [3:0]   dbg_uq_cnt,
@@ -163,13 +245,61 @@ module x86_k62_top (
   fp_cdb_t            ld_fp_wb;
   logic               sq_empty;
 
-  // LSU <-> L1D
+  // LSU <-> L1D & sys_unit Coherent L1D Bridge
+  logic               lsu_l1d_ld_req, lsu_l1d_st_req;
+  logic [31:0]        lsu_l1d_ld_addr, lsu_l1d_st_addr, lsu_l1d_st_wdata, lsu_l1d_st_hi_wdata;
+  logic [3:0]         lsu_l1d_st_be, lsu_l1d_st_hi_be;
   logic               l1d_ld_req, l1d_ld_resp_valid, l1d_ld_resp_hit;
   logic [31:0]        l1d_ld_addr, l1d_ld_resp_rdata;
   logic [63:0]        l1d_ld_resp_rdata64;
   logic               l1d_st_req, l1d_st_ack, l1d_busy;
   logic [31:0]        l1d_st_addr, l1d_st_wdata, l1d_st_hi_wdata;
   logic [3:0]         l1d_st_be, l1d_st_hi_be;
+
+  // Backend <-> sys_unit (Protected Mode / V86 / Exceptions / Interrupts)
+  logic               sys_req_valid, sys_req_addr16, sys_req_exc_has_err, ret_insn_pulse, sys_unit_hold_l1d;
+  sys_subop_t         sys_req_subop;
+  width_t             sys_req_width;
+  logic [3:0]         sys_req_cc;
+  logic [2:0]         sys_req_seg_id;
+  logic [31:0]        sys_req_v1, sys_req_v2, sys_req_imm, sys_req_pc, sys_req_next_pc;
+  logic [4:0]         sys_req_exc_vec;
+  logic [15:0]        sys_req_exc_err;
+  logic [5:0]         arch_spazo_cf;
+  logic [15:0]        arch_fpcw;
+  logic [3:0]         arch_fpcc;
+  logic [2:0]         arch_fp_top;
+  logic               sys_unit_busy, sys_unit_done, sys_done_redirect, sys_done_inval_uc;
+  logic               sys_done_set_halt, sys_done_faulted, sys_intr_ready;
+  logic [31:0]        sys_done_eip, sys_io_in_data;
+  logic [4:0]         sys_done_fault_vec;
+  logic [15:0]        sys_done_fault_err;
+  logic               sys_int_shadow;
+  logic               sys_wb_gpr_we, sys_wb_flg_we, sys_wb_cf_we, sys_wb_df_we, sys_wb_fpcw_we;
+  logic [2:0]         sys_wb_gpr_idx;
+  logic [31:0]        sys_wb_gpr_data;
+  logic [5:0]         sys_wb_flg_data;
+  logic               sys_wb_df_data;
+  logic [15:0]        sys_wb_fpcw_data;
+  logic               sys_mem_req, sys_mem_wr, sys_mem_ack;
+  logic [31:0]        sys_mem_addr, sys_mem_wdata, sys_mem_rdata;
+  logic [3:0]         sys_mem_be;
+  logic               sys_io_rd, sys_io_wr;
+  logic [15:0]        sys_io_port;
+  logic [1:0]         sys_io_width;
+  logic [31:0]        sys_io_wdata;
+  logic               sys_vm_out, sys_cs_d_out, sys_ss_b_out, sys_seg_is_flat;
+  logic [2:0]         sys_fp_ridx;
+  logic [79:0]        arch_fp_rdata;
+  logic               sys_wb_fp_we, sys_wb_fp_st_we;
+  logic [2:0]         sys_wb_fp_idx, sys_wb_fp_top;
+  logic [79:0]        sys_wb_fp_data;
+  logic [3:0]         sys_wb_fp_cc;
+  seg_desc_t          sys_seg_out [0:5], sys_ldtr_out, sys_tr_out;
+  seg_desc_t          init_segs_arr [0:5], init_ldtr_s, init_tr_s;
+  logic [31:0]        init_gpr_arr [0:7];
+  logic [31:0]        cfg_seg_base_arr [0:5];
+  logic [31:0]        live_seg_base_arr [0:5];
 
   // Backend <-> MulDiv
   logic               muldiv_req_valid, muldiv_req_prd_en, muldiv_req_writes_flags, muldiv_req_writes_cf, muldiv_div_busy;
@@ -214,12 +344,30 @@ module x86_k62_top (
   logic [FPCC_BITS-1:0] fp_wake_cc_dst;
   fp_cdb_t            fp_wb0, fp_wb1;
 
-  // Simple I/O bus (minimal PIT stub)
+  // Port I/O Bus Mux (sys_unit in sys_mode vs fast sys_q in flat mode; external PC SoC vs internal PIT stub)
+  logic               be_io_rd, be_io_wr;
+  logic [15:0]        be_io_port;
+  logic [31:0]        be_io_wdata;
   logic               io_rd, io_wr;
   logic [15:0]        io_port;
-  logic [31:0]        io_wdata, io_rdata;
+  logic [1:0]         io_width;
+  logic [31:0]        io_wdata, io_rdata, pit_rdata;
+  logic               io_ack;
   logic [15:0]        pit_cnt;
   logic               pit_hi;
+
+  assign io_rd    = sys_mode ? sys_io_rd    : be_io_rd;
+  assign io_wr    = sys_mode ? sys_io_wr    : be_io_wr;
+  assign io_port  = sys_mode ? sys_io_port  : be_io_port;
+  assign io_width = sys_mode ? sys_io_width : 2'd0;
+  assign io_wdata = sys_mode ? sys_io_wdata : be_io_wdata;
+  assign ext_io_rd    = ext_io_en ? io_rd    : 1'b0;
+  assign ext_io_wr    = ext_io_en ? io_wr    : 1'b0;
+  assign ext_io_port  = io_port;
+  assign ext_io_width = io_width;
+  assign ext_io_wdata = io_wdata;
+  assign io_rdata     = ext_io_en ? ext_io_rdata : pit_rdata;
+  assign io_ack       = ext_io_en ? ext_io_ack   : 1'b1;
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -227,16 +375,141 @@ module x86_k62_top (
       pit_hi  <= 1'b0;
     end else begin
       pit_cnt <= pit_cnt - 16'd1;
-      if (io_rd && (io_port == 16'h0040)) pit_hi <= ~pit_hi;
-      if (io_wr && (io_port == 16'h0043)) pit_hi <= 1'b0;
+      if (!ext_io_en && io_rd && (io_port == 16'h0040)) pit_hi <= ~pit_hi;
+      if (!ext_io_en && io_wr && (io_port == 16'h0043)) pit_hi <= 1'b0;
     end
   end
 
   always_comb begin
-    io_rdata = 32'd0;
+    pit_rdata = 32'd0;
     if (io_port == 16'h0040)
-      io_rdata = {24'd0, pit_hi ? pit_cnt[15:8] : pit_cnt[7:0]};
+      pit_rdata = {24'd0, pit_hi ? pit_cnt[15:8] : pit_cnt[7:0]};
   end
+
+  // Coherent sys_unit <-> u_l1d Memory Bridge (runs while ROB/LSU idle!)
+  typedef enum logic [1:0] { SM_IDLE = 2'd0, SM_LD_S1 = 2'd1, SM_LD_MISS = 2'd2, SM_ST_WAIT = 2'd3 } sm_st_t;
+  sm_st_t sm_st_q;
+  logic   sys_l1d_ld_req, sys_l1d_st_req;
+  wire    sys_use_l1d = sys_mem_req || (sm_st_q != SM_IDLE);
+  wire [31:0] a20_mask = {11'h7FF, ~ext_a20m, 20'hFFFFF};
+
+  always_comb begin
+    sys_l1d_ld_req = 1'b0;
+    sys_l1d_st_req = 1'b0;
+    sys_mem_ack    = 1'b0;
+    sys_mem_rdata  = l1d_ld_resp_rdata;
+    case (sm_st_q)
+      SM_IDLE: begin
+        if (sys_mem_req && !l1d_busy) begin
+          if (sys_mem_wr) begin
+            sys_l1d_st_req = 1'b1;
+            sys_mem_ack    = l1d_st_ack;
+          end else begin
+            sys_l1d_ld_req = 1'b1;
+          end
+        end
+      end
+      SM_ST_WAIT: begin
+        sys_mem_ack = l1d_st_ack;
+      end
+      SM_LD_S1: begin
+        if (l1d_ld_resp_valid && l1d_ld_resp_hit) begin
+          sys_mem_ack = 1'b1;
+        end
+      end
+      SM_LD_MISS: begin
+        if (!l1d_busy) sys_l1d_ld_req = 1'b1;
+      end
+    endcase
+  end
+
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      sm_st_q <= SM_IDLE;
+    end else begin
+      case (sm_st_q)
+        SM_IDLE: begin
+          if (sys_mem_req && !l1d_busy) begin
+            if (sys_mem_wr) begin
+              if (!l1d_st_ack) sm_st_q <= SM_ST_WAIT;
+            end else begin
+              sm_st_q <= SM_LD_S1;
+            end
+          end
+        end
+        SM_ST_WAIT: begin
+          if (l1d_st_ack) sm_st_q <= SM_IDLE;
+        end
+        SM_LD_S1: begin
+          if (l1d_ld_resp_valid && l1d_ld_resp_hit) sm_st_q <= SM_IDLE;
+          else                                      sm_st_q <= SM_LD_MISS;
+        end
+        SM_LD_MISS: begin
+          if (!l1d_busy) sm_st_q <= SM_LD_S1;
+        end
+      endcase
+    end
+  end
+
+  assign l1d_ld_req      = sys_use_l1d ? sys_l1d_ld_req : lsu_l1d_ld_req;
+  assign l1d_ld_addr     = (sys_use_l1d ? sys_mem_addr : lsu_l1d_ld_addr) & a20_mask;
+  assign l1d_st_req      = sys_use_l1d ? sys_l1d_st_req : lsu_l1d_st_req;
+  assign l1d_st_addr     = (sys_use_l1d ? sys_mem_addr : lsu_l1d_st_addr) & a20_mask;
+  assign l1d_st_wdata    = sys_use_l1d ? sys_mem_wdata : lsu_l1d_st_wdata;
+  assign l1d_st_be       = sys_use_l1d ? sys_mem_be    : lsu_l1d_st_be;
+  assign l1d_st_hi_wdata = sys_use_l1d ? 32'd0         : lsu_l1d_st_hi_wdata;
+  assign l1d_st_hi_be    = sys_use_l1d ? 4'd0          : lsu_l1d_st_hi_be;
+
+  // Pack / Unpack Init & Live Architectural State Arrays
+  assign init_gpr_arr[0] = init_eax;
+  assign init_gpr_arr[1] = init_ecx;
+  assign init_gpr_arr[2] = init_edx;
+  assign init_gpr_arr[3] = init_ebx;
+  assign init_gpr_arr[4] = init_esp;
+  assign init_gpr_arr[5] = init_ebp;
+  assign init_gpr_arr[6] = init_esi;
+  assign init_gpr_arr[7] = init_edi;
+
+  assign cfg_seg_base_arr[SEG_ES] = cfg_es_base;
+  assign cfg_seg_base_arr[SEG_CS] = cfg_cs_base;
+  assign cfg_seg_base_arr[SEG_SS] = cfg_ss_base;
+  assign cfg_seg_base_arr[SEG_DS] = cfg_ds_base;
+  assign cfg_seg_base_arr[SEG_FS] = cfg_fs_base;
+  assign cfg_seg_base_arr[SEG_GS] = cfg_gs_base;
+
+  always_comb begin
+    for (int i = 0; i < 6; i++) begin
+      init_segs_arr[i]  = '{sel: init_seg_sel[i], base: init_seg_base[i],
+                            limit_raw: init_seg_lim[i], flags: init_seg_flags[i]};
+      live_seg_base_arr[i] = sys_seg_out[i].base;
+      arch_seg_sel[i]      = sys_seg_out[i].sel;
+      arch_seg_base[i]     = sys_seg_out[i].base;
+      arch_seg_lim[i]      = sys_seg_out[i].limit_raw;
+      arch_seg_flags[i]    = sys_seg_out[i].flags;
+    end
+    init_ldtr_s = '{sel: init_ldtr_sel, base: init_ldtr_base, limit_raw: init_ldtr_lim, flags: init_ldtr_flags};
+    init_tr_s   = '{sel: init_tr_sel,   base: init_tr_base,   limit_raw: init_tr_lim,   flags: init_tr_flags};
+  end
+  assign arch_ldtr_sel   = sys_ldtr_out.sel;
+  assign arch_ldtr_base  = sys_ldtr_out.base;
+  assign arch_ldtr_lim   = sys_ldtr_out.limit_raw;
+  assign arch_ldtr_flags = sys_ldtr_out.flags;
+  assign arch_tr_sel     = sys_tr_out.sel;
+  assign arch_tr_base    = sys_tr_out.base;
+  assign arch_tr_lim     = sys_tr_out.limit_raw;
+  assign arch_tr_flags   = sys_tr_out.flags;
+  assign dbg_sys_done      = sys_unit_done;
+  assign dbg_sys_faulted   = sys_done_faulted;
+  assign dbg_sys_fault_vec = sys_done_fault_vec;
+  assign dbg_sys_fault_err = sys_done_fault_err;
+  assign dbg_sys_done_eip       = sys_done_eip;
+  assign dbg_sq_empty           = sq_empty && !l1d_busy;
+  assign dbg_st_commit_v        = l1d_st_ack && (l1d_st_req || (sm_st_q == SM_ST_WAIT));
+  assign dbg_st_commit_addr     = l1d_st_addr;
+  assign dbg_st_commit_wdata    = l1d_st_wdata;
+  assign dbg_st_commit_be       = l1d_st_be;
+  assign dbg_st_commit_hi_wdata = l1d_st_hi_wdata;
+  assign dbg_st_commit_hi_be    = l1d_st_hi_be;
 
   logic [31:0] arch_regs [0:7];
   logic [31:0] dbg_ret_pc_arr [0:2];
@@ -294,7 +567,7 @@ module x86_k62_top (
   l1i_cache u_l1i (
     .clk(clk), .rst(rst),
     .f1_req(l1i_f1_req),
-    .f1_addr(l1i_f1_addr),
+    .f1_addr(l1i_f1_addr & a20_mask),
     .f2_valid(l1i_f2_valid),
     .f2_hit(l1i_f2_hit),
     .f2_line(l1i_f2_line),
@@ -370,26 +643,124 @@ module x86_k62_top (
     .cnt_l2_misses(cnt_l2_misses)
   );
 
-  logic [31:0] seg_base_arr [0:5];
-  assign seg_base_arr[SEG_ES] = cfg_es_base;
-  assign seg_base_arr[SEG_CS] = cfg_cs_base;
-  assign seg_base_arr[SEG_SS] = cfg_ss_base;
-  assign seg_base_arr[SEG_DS] = cfg_ds_base;
-  assign seg_base_arr[SEG_FS] = cfg_fs_base;
-  assign seg_base_arr[SEG_GS] = cfg_gs_base;
-  wire seg_is_flat = (cfg_es_base == 32'd0) && (cfg_cs_base == 32'd0) &&
-                     (cfg_ss_base == 32'd0) && (cfg_ds_base == 32'd0) &&
-                     (cfg_fs_base == 32'd0) && (cfg_gs_base == 32'd0);
+  (* keep_hierarchy = "yes" *)
+  sys_unit u_sys (
+    .clk(clk), .rst(rst),
+    .sys_mode(sys_mode),
+    .cfg_cs_d_mode(cfg_cs_d_mode),
+    .cfg_ss_b_mode(cfg_ss_b_mode),
+    .cfg_seg_base(cfg_seg_base_arr),
+    .init_we(init_we),
+    .init_cr0(init_cr0),
+    .init_cr3(init_cr3),
+    .init_eflags(init_eflags),
+    .init_gdtr_base(init_gdtr_base),
+    .init_gdtr_lim(init_gdtr_lim),
+    .init_idtr_base(init_idtr_base),
+    .init_idtr_lim(init_idtr_lim),
+    .init_segs(init_segs_arr),
+    .init_ldtr(init_ldtr_s),
+    .init_tr(init_tr_s),
+    .req_valid(sys_req_valid),
+    .req_subop(sys_req_subop),
+    .req_width(sys_req_width),
+    .req_cc(sys_req_cc),
+    .req_seg_id(sys_req_seg_id),
+    .req_addr16(sys_req_addr16),
+    .req_v1(sys_req_v1),
+    .req_v2(sys_req_v2),
+    .req_imm(sys_req_imm),
+    .req_pc(sys_req_pc),
+    .req_next_pc(sys_req_next_pc),
+    .arch_gpr(arch_regs),
+    .arch_spazo_cf(arch_spazo_cf),
+    .arch_fpcw(arch_fpcw),
+    .arch_fpcc(arch_fpcc),
+    .arch_fp_top(arch_fp_top),
+    .arch_fp_rdata(arch_fp_rdata),
+    .fp_ridx(sys_fp_ridx),
+    .arch_df(df_flag),
+    .req_exc_vec(sys_req_exc_vec),
+    .req_exc_err(sys_req_exc_err),
+    .req_exc_has_err(sys_req_exc_has_err),
+    .ext_intr(ext_intr),
+    .ext_intr_vec(ext_intr_vec),
+    .ext_nmi(ext_nmi),
+    .ret_insn_pulse(ret_insn_pulse),
+    .ext_inta(ext_inta),
+    .mem_req(sys_mem_req),
+    .mem_wr(sys_mem_wr),
+    .mem_addr(sys_mem_addr),
+    .mem_wdata(sys_mem_wdata),
+    .mem_be(sys_mem_be),
+    .mem_ack(sys_mem_ack),
+    .mem_rdata(sys_mem_rdata),
+    .io_rd(sys_io_rd),
+    .io_wr(sys_io_wr),
+    .io_port(sys_io_port),
+    .io_width(sys_io_width),
+    .io_wdata(sys_io_wdata),
+    .io_rdata(io_rdata),
+    .io_ack(io_ack),
+    .io_in_data_out(sys_io_in_data),
+    .wb_gpr_we(sys_wb_gpr_we),
+    .wb_gpr_idx(sys_wb_gpr_idx),
+    .wb_gpr_data(sys_wb_gpr_data),
+    .wb_flg_we(sys_wb_flg_we),
+    .wb_cf_we(sys_wb_cf_we),
+    .wb_flg_data(sys_wb_flg_data),
+    .wb_df_we(sys_wb_df_we),
+    .wb_df_data(sys_wb_df_data),
+    .wb_fpcw_we(sys_wb_fpcw_we),
+    .wb_fpcw_data(sys_wb_fpcw_data),
+    .wb_fp_we(sys_wb_fp_we),
+    .wb_fp_idx(sys_wb_fp_idx),
+    .wb_fp_data(sys_wb_fp_data),
+    .wb_fp_st_we(sys_wb_fp_st_we),
+    .wb_fp_top(sys_wb_fp_top),
+    .wb_fp_cc(sys_wb_fp_cc),
+    .busy(sys_unit_busy),
+    .done(sys_unit_done),
+    .done_redirect(sys_done_redirect),
+    .done_eip(sys_done_eip),
+    .done_inval_uc(sys_done_inval_uc),
+    .done_set_halt(sys_done_set_halt),
+    .done_faulted(sys_done_faulted),
+    .done_fault_vec(sys_done_fault_vec),
+    .done_fault_err(sys_done_fault_err),
+    .int_shadow_out(sys_int_shadow),
+    .intr_ready(sys_intr_ready),
+    .cr0_out(arch_cr0),
+    .cr2_out(arch_cr2),
+    .cr3_out(arch_cr3),
+    .cr4_out(arch_cr4),
+    .eflags_sys_out(arch_eflags),
+    .cpl_out(arch_cpl),
+    .vm_out(sys_vm_out),
+    .cs_d_out(sys_cs_d_out),
+    .ss_b_out(sys_ss_b_out),
+    .seg_is_flat_out(sys_seg_is_flat),
+    .seg_out(sys_seg_out),
+    .ldtr_out(sys_ldtr_out),
+    .tr_out(sys_tr_out),
+    .gdtr_base_out(arch_gdtr_base),
+    .gdtr_lim_out(arch_gdtr_lim),
+    .idtr_base_out(arch_idtr_base),
+    .idtr_lim_out(arch_idtr_lim)
+  );
 
   (* keep_hierarchy = "yes" *)
   fetch_decode u_fe (
     .clk(clk), .rst(rst),
     .entry_pc(entry_pc),
     .df_flag(df_flag),
-    .cs_d_mode(cfg_cs_d_mode),
-    .ss_b_mode(cfg_ss_b_mode),
-    .seg_base_cs(cfg_cs_base),
-    .seg_is_flat(seg_is_flat),
+    .cs_d_mode(sys_cs_d_out),
+    .ss_b_mode(sys_ss_b_out),
+    .seg_base_cs(sys_seg_out[SEG_CS].base),
+    .cs_limit(seg_byte_limit(sys_seg_out[SEG_CS])),
+    .sys_mode(sys_mode),
+    .fpu_trap_nm(sys_mode && (arch_cr0[2] || arch_cr0[3])),
+    .seg_is_flat(sys_seg_is_flat),
     .redirect_valid(redirect_valid),
     .redirect_pc(redirect_pc),
     .l1i_f1_req(l1i_f1_req),
@@ -438,7 +809,16 @@ module x86_k62_top (
   ooo_backend u_be (
     .clk(clk), .rst(rst),
     .init_esp(init_esp),
-    .seg_base(seg_base_arr),
+    .init_gpr_en(init_gpr_en),
+    .init_gpr(init_gpr_arr),
+    .init_we(init_we),
+    .init_entry_pc(entry_pc),
+    .dbg_step_mode(dbg_step_mode),
+    .sys_mode(sys_mode),
+    .cr0_pe(arch_cr0[0]),
+    .vm_mode(sys_vm_out),
+    .seg_desc(sys_seg_out),
+    .seg_base(live_seg_base_arr),
     .uq_in(uq_uops),
     .uq_meta_in(uq_meta),
     .uq_pop_cnt(uq_pop_cnt),
@@ -568,11 +948,58 @@ module x86_k62_top (
     .fp_s1_fprd1(fp_s1_fprd1),
     .fp_wb0(fp_wb0),
     .fp_wb1(fp_wb1),
-    .io_rd(io_rd),
-    .io_wr(io_wr),
-    .io_port(io_port),
-    .io_wdata(io_wdata),
+    .io_rd(be_io_rd),
+    .io_wr(be_io_wr),
+    .io_port(be_io_port),
+    .io_wdata(be_io_wdata),
     .io_rdata(io_rdata),
+    .sys_req_valid(sys_req_valid),
+    .sys_req_subop(sys_req_subop),
+    .sys_req_width(sys_req_width),
+    .sys_req_cc(sys_req_cc),
+    .sys_req_seg_id(sys_req_seg_id),
+    .sys_req_addr16(sys_req_addr16),
+    .sys_req_v1(sys_req_v1),
+    .sys_req_v2(sys_req_v2),
+    .sys_req_imm(sys_req_imm),
+    .sys_req_pc(sys_req_pc),
+    .sys_req_next_pc(sys_req_next_pc),
+    .sys_req_exc_vec(sys_req_exc_vec),
+    .sys_req_exc_err(sys_req_exc_err),
+    .sys_req_exc_has_err(sys_req_exc_has_err),
+    .arch_spazo_cf(arch_spazo_cf),
+    .arch_fpcw(arch_fpcw),
+    .arch_fpcc(arch_fpcc),
+    .arch_fp_top(arch_fp_top),
+    .sys_fp_ridx(sys_fp_ridx),
+    .arch_fp_rdata(arch_fp_rdata),
+    .ret_insn_pulse(ret_insn_pulse),
+    .sys_unit_hold_l1d(sys_unit_hold_l1d),
+    .sys_unit_busy(sys_unit_busy),
+    .sys_unit_done(sys_unit_done),
+    .sys_done_redirect(sys_done_redirect),
+    .sys_done_eip(sys_done_eip),
+    .sys_done_inval_uc(sys_done_inval_uc),
+    .sys_done_set_halt(sys_done_set_halt),
+    .sys_done_faulted(sys_done_faulted),
+    .sys_intr_ready(sys_intr_ready),
+    .sys_io_in_data(sys_io_in_data),
+    .sys_wb_gpr_we(sys_wb_gpr_we),
+    .sys_wb_gpr_idx(sys_wb_gpr_idx),
+    .sys_wb_gpr_data(sys_wb_gpr_data),
+    .sys_wb_flg_we(sys_wb_flg_we),
+    .sys_wb_cf_we(sys_wb_cf_we),
+    .sys_wb_flg_data(sys_wb_flg_data),
+    .sys_wb_df_we(sys_wb_df_we),
+    .sys_wb_df_data(sys_wb_df_data),
+    .sys_wb_fpcw_we(sys_wb_fpcw_we),
+    .sys_wb_fpcw_data(sys_wb_fpcw_data),
+    .sys_wb_fp_we(sys_wb_fp_we),
+    .sys_wb_fp_idx(sys_wb_fp_idx),
+    .sys_wb_fp_data(sys_wb_fp_data),
+    .sys_wb_fp_st_we(sys_wb_fp_st_we),
+    .sys_wb_fp_top(sys_wb_fp_top),
+    .sys_wb_fp_cc(sys_wb_fp_cc),
     .halted(halted),
     .arch_regs(arch_regs),
     .cnt_cycles(cnt_cycles),
@@ -585,7 +1012,9 @@ module x86_k62_top (
     .dbg_ret_insn_pc(dbg_ret_pc_arr),
     .dbg_rob_cnt(dbg_rob_cnt),
     .dbg_rob_head_pc(dbg_rob_head_pc),
-    .dbg_rob_head_op(dbg_rob_head_op)
+    .dbg_rob_head_op(dbg_rob_head_op),
+    .dbg_last_ret_next_pc(dbg_last_ret_next_pc),
+    .dbg_step_done(dbg_step_done)
   );
 
   (* keep_hierarchy = "yes" *)
@@ -638,20 +1067,20 @@ module x86_k62_top (
     .viol_chk_rob(viol_chk_rob),
     .mem_viol_valid(mem_viol_valid),
     .mem_viol_rob(mem_viol_rob),
-    .l1d_ld_req(l1d_ld_req),
-    .l1d_ld_addr(l1d_ld_addr),
-    .l1d_ld_resp_valid(l1d_ld_resp_valid),
+    .l1d_ld_req(lsu_l1d_ld_req),
+    .l1d_ld_addr(lsu_l1d_ld_addr),
+    .l1d_ld_resp_valid(sys_use_l1d ? 1'b0 : l1d_ld_resp_valid),
     .l1d_ld_resp_hit(l1d_ld_resp_hit),
     .l1d_ld_resp_rdata(l1d_ld_resp_rdata),
     .l1d_ld_resp_rdata64(l1d_ld_resp_rdata64),
-    .l1d_st_req(l1d_st_req),
-    .l1d_st_addr(l1d_st_addr),
-    .l1d_st_wdata(l1d_st_wdata),
-    .l1d_st_be(l1d_st_be),
-    .l1d_st_hi_wdata(l1d_st_hi_wdata),
-    .l1d_st_hi_be(l1d_st_hi_be),
-    .l1d_st_ack(l1d_st_ack),
-    .l1d_busy(l1d_busy),
+    .l1d_st_req(lsu_l1d_st_req),
+    .l1d_st_addr(lsu_l1d_st_addr),
+    .l1d_st_wdata(lsu_l1d_st_wdata),
+    .l1d_st_be(lsu_l1d_st_be),
+    .l1d_st_hi_wdata(lsu_l1d_st_hi_wdata),
+    .l1d_st_hi_be(lsu_l1d_st_hi_be),
+    .l1d_st_ack(sys_use_l1d ? 1'b0 : l1d_st_ack),
+    .l1d_busy(l1d_busy || sys_unit_hold_l1d),
     .ld_wake_v(ld_wake_v),
     .ld_wake_prd(ld_wake_prd),
     .ld_s1_will_wb(ld_s1_will_wb),

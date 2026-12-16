@@ -4,7 +4,7 @@ RTL := \
 	rtl/l1i_cache.sv rtl/l1d_cache.sv rtl/l2_uram_cache.sv \
 	rtl/x87_expand.sv rtl/x87_divsqrt_rom.sv rtl/x87_trans_rom.sv rtl/x87_trans.sv rtl/x87_fpu.sv \
 	rtl/lsu.sv rtl/x86_len_dec.sv rtl/x86_uop_dec.sv rtl/ucode_seq.sv \
-	rtl/uop_cache.sv rtl/fetch_decode.sv rtl/ooo_backend.sv \
+	rtl/uop_cache.sv rtl/fetch_decode.sv rtl/sys_unit.sv rtl/ooo_backend.sv \
 	rtl/x86_k62_top.sv
 
 .PHONY: help lint build smoke test fuzz probes bench bench-full clean

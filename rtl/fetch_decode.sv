@@ -18,6 +18,9 @@ module fetch_decode (
   input  logic                             cs_d_mode,   // 1=32-bit CS, 0=16-bit CS
   input  logic                             ss_b_mode,   // 1=32-bit SS, 0=16-bit SS
   input  logic [31:0]                      seg_base_cs, // CS linear base for L1I fetch
+  input  logic [31:0]                      cs_limit,    // CS byte limit (for sys_mode CS limit check)
+  input  logic                             sys_mode,    // 1=enforce CS limit faults
+  input  logic                             fpu_trap_nm, // CR0.EM || CR0.TS -> #NM on x87 D8..DF
   input  logic                             seg_is_flat, // 1=all segment bases 0 (4x REP fast path)
 
   // Backend redirect (EX branch mispredict or ROB-head CLD/STD flush)
@@ -502,7 +505,7 @@ module fetch_decode (
     .has_sib(d2_p0.has_sib), .sib(d2_p0.sib), .disp(d2_p0.disp), .imm(d2_p0.imm),
     .pred_taken(1'b0), .pred_target(d2_p0.next_pc),
     .pred_br_tag('0),
-    .df_flag(df_flag), .u(d2_u0), .u_cnt(d2_n0)
+    .df_flag(df_flag), .fpu_trap_nm(fpu_trap_nm), .u(d2_u0), .u_cnt(d2_n0)
   );
 
   x86_uop_dec #(.SIMPLE_ONLY(1'b1)) u_dec1 (
@@ -515,7 +518,7 @@ module fetch_decode (
     .has_sib(d2_p1.has_sib), .sib(d2_p1.sib), .disp(d2_p1.disp), .imm(d2_p1.imm),
     .pred_taken(1'b0), .pred_target(d2_p1.next_pc),
     .pred_br_tag('0),
-    .df_flag(df_flag), .u(d2_u1), .u_cnt(d2_n1)
+    .df_flag(df_flag), .fpu_trap_nm(fpu_trap_nm), .u(d2_u1), .u_cnt(d2_n1)
   );
 
   dec_uop_t   d2_push_u [0:3];
@@ -540,7 +543,11 @@ module fetch_decode (
     .uc_next_st(uc_next_st), .uc_next_cnt(uc_next_cnt), .uc_done(uc_done)
   );
 
-  wire d2_is_rep       = d2_p0.valid && (d2_p0.pfx_rep || d2_p0.pfx_f2) && !d2_p0.is_0f &&
+  wire d2_p0_cs_flt    = sys_mode && d2_p0.valid &&
+                         ((d2_p0.pc > cs_limit) || ((d2_p0.next_pc - 32'd1) > cs_limit));
+  wire d2_p1_cs_flt    = sys_mode && d2_p1.valid &&
+                         ((d2_p1.pc > cs_limit) || ((d2_p1.next_pc - 32'd1) > cs_limit));
+  wire d2_is_rep       = !d2_p0_cs_flt && d2_p0.valid && (d2_p0.pfx_rep || d2_p0.pfx_f2) && !d2_p0.is_0f &&
                          (d2_p0.op inside {8'hA4, 8'hA5, 8'hAA, 8'hAB});
   wire rep_is_copy     = (d2_p0.op == 8'hA4 || d2_p0.op == 8'hA5);
   wire rep_op32        = cs_d_mode ^ d2_p0.pfx_66;
@@ -585,6 +592,11 @@ module fetch_decode (
 
     if (!d2_p0.valid) begin
       d2_push_n = 3'd0;
+    end else if (d2_p0_cs_flt) begin
+      d2_push_u[0]             = mk_rep_base(UOP_FAULT, FU_SYS, d2_p0.pc, d2_p0.next_pc);
+      d2_push_u[0].imm         = {27'd0, EXC_GP};
+      d2_push_u[0].is_last_uop = 1'b1;
+      d2_push_n                = 3'd1;
     end else if (d2_is_ucode) begin
       for (int k = 0; k < 4; k++) d2_push_u[k] = uc_u[k];
       d2_push_n = uc_n;
@@ -626,7 +638,7 @@ module fetch_decode (
           d2_push_u[0].rs2 = df_flag ? REG_EDI : REG_ESI;
           d2_push_u[0].rd  = REG_T2;
 
-          d2_push_u[1] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[1] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.pc);
           d2_push_u[1].has_base = 1'b1; d2_push_u[1].rs1 = REG_T2; d2_push_u[1].cc = 4'd3;
           d2_push_u[1].imm = d2_p0.pc; d2_push_u[1].is_branch = 1'b1; d2_push_u[1].pred_target = d2_p0.pc;
           d2_push_u[1].is_last_uop = 1'b1;
@@ -719,7 +731,18 @@ module fetch_decode (
         end
       end
     end else begin
-      if (d2_p1.valid && d2_br.is_hammock) begin
+      if (d2_p1.valid && d2_p1_cs_flt) begin
+        // Slot 0 ok, Slot 1 crosses CS limit -> emit Slot 0 uops + #GP(0) at d2_p1.pc!
+        rem_uops     = {1'b0, d2_n0} + 4'd1;
+        d2_push_u[0] = d2_u0[0];
+        d2_push_u[1] = (d2_n0 == 3'd1) ? mk_rep_base(UOP_FAULT, FU_SYS, d2_p1.pc, d2_p1.next_pc) : d2_u0[1];
+        if (d2_n0 == 3'd1) begin
+          d2_push_u[1].imm = {27'd0, EXC_GP}; d2_push_u[1].is_last_uop = 1'b1;
+        end else begin
+          d2_push_u[2] = mk_rep_base(UOP_FAULT, FU_SYS, d2_p1.pc, d2_p1.next_pc);
+          d2_push_u[2].imm = {27'd0, EXC_GP}; d2_push_u[2].is_last_uop = 1'b1;
+        end
+      end else if (d2_p1.valid && d2_br.is_hammock) begin
         // Dynamic 1-Insn Hammock If-Conversion: Jcc +len; 1-uop reg-ALU -> 1 predicated ALU uop!
         ham_u             = d2_u1[0];
         ham_u.is_pred     = 1'b1;
@@ -759,7 +782,7 @@ module fetch_decode (
       end
       d2_push_n = (rem_uops > 4'd4) ? 3'd4 : rem_uops[2:0];
     end
-    d2_stall = d3_stall || d2_needs_hi || d2_is_rep || (d2_is_ucode && !uc_done);
+    d2_stall = d3_stall || d2_needs_hi || d2_is_rep || (!d2_p0_cs_flt && d2_is_ucode && !uc_done);
   end
 
   // D2b: Stamp registered BPU prediction + Intra-bundle backward Dead-Flag Elimination

@@ -30,6 +30,7 @@ module x86_uop_dec #(
   input  logic [31:0]                   pred_target,
   input  logic [x86_k62_pkg::BR_TAG_BITS-1:0] pred_br_tag,
   input  logic                          df_flag,    // architectural DF for REP string ops
+  input  logic                          fpu_trap_nm,// CR0.EM || CR0.TS -> #NM on x87 D8..DF
 
   // Emits up to 7 uops statically; fetch_decode packs up to 3/cycle into UQ!
   output x86_k62_pkg::dec_uop_t         u [0:6],
@@ -255,12 +256,25 @@ module x86_uop_dec #(
     return x;
   endfunction
 
+  // Build ROB-head system uop (subop in imm[5:0], treg in [8:6], aux in [11:9],
+  // is_mem=[12], op32=[13], addr32=[14], flag15=[15], imm16=[31:16])
+  function automatic dec_uop_t mk_sys(
+    input sys_subop_t subop, input logic [2:0] treg, input logic [2:0] aux,
+    input logic mem_flag, input logic [15:0] imm16
+  );
+    dec_uop_t x;
+    x       = mk_uop(UOP_SYS_OP, FU_SYS);
+    x.width = op_w;
+    x.imm   = {imm16, 1'b0, eff_addr32, eff_op32, mem_flag, aux, treg, subop};
+    return x;
+  endfunction
+
   width_t op_w, sp_w, addr_w;
   wire    need_lea = ea_has_base && ea_has_idx;
   wire [31:0] br_tgt_rel = eff_op32 ? (next_pc + imm) : {16'd0, next_pc[15:0] + imm[15:0]};
   wire [31:0] call_ret_ip = eff_op32 ? next_pc : {16'd0, next_pc[15:0]};
   always_comb begin
-    logic [2:0]  n, d3, s3;
+    logic [2:0]  n, d3, s3, lseg;
     logic [3:0]  bcc, r3, msrc, dsrc, tgt;
     logic [1:0]  fmt;
     logic [31:0] step_b;
@@ -269,7 +283,8 @@ module x86_uop_dec #(
     logic        sh_r_flg, sh_r_cf, sh_w_flg;
     width_t      w, sw, cw, xw;
     uop_op_t     aop, sop, uop_un, uop_id;
-    n = 3'd0; d3 = 3'd0; s3 = 3'd0;
+    sys_subop_t  g6_op, g7_op;
+    n = 3'd0; d3 = 3'd0; s3 = 3'd0; lseg = 3'd0;
     bcc = 4'd0; r3 = 4'd0; msrc = 4'd0; dsrc = 4'd0; tgt = 4'd0;
     fmt = 2'd0; step_b = 32'd0;
     bmod = 1'b0; sext = 1'b0; is_cmp = 1'b0; is_carry = 1'b0; is_copy = 1'b0;
@@ -277,6 +292,7 @@ module x86_uop_dec #(
     sh_r_flg = 1'b0; sh_r_cf = 1'b0; sh_w_flg = 1'b0;
     w = W32; sw = W32; cw = W32; xw = W32;
     aop = UOP_NOP; sop = UOP_NOP; uop_un = UOP_NOP; uop_id = UOP_NOP;
+    g6_op = SYS_NOP; g7_op = SYS_NOP;
     for (int i = 0; i < 7; i++) u[i] = '0;
     u_cnt  = 3'd0;
     op_w   = eff_op32   ? W32 : W16;
@@ -289,10 +305,127 @@ module x86_uop_dec #(
         // 0F xx Two-Byte Opcodes
         // ====================================================================
         casez (op)
+          8'h00: if (!SIMPLE_ONLY) begin // 0F 00 Group 6: SLDT/STR/LLDT/LTR/VERR/VERW
+            case (reg_f)
+              3'd0, 3'd1: begin // SLDT (/0), STR (/1)
+                if (is_mem) begin
+                  u[0] = mk_lea(REG_T0);
+                  u[1] = mk_sys((reg_f == 3'd0) ? SYS_SLDT : SYS_STR, 3'd0, 3'd0, 1'b1, 16'd0);
+                  u[1].rs1 = REG_T0; u[1].seg_id = eff_mrm_seg; u[1].addr16 = addr16;
+                  u_cnt = 3'd2;
+                end else begin
+                  u[0]  = mk_sys((reg_f == 3'd0) ? SYS_SLDT : SYS_STR, rm, 3'd0, 1'b0, 16'd0);
+                  u_cnt = 3'd1;
+                end
+              end
+              3'd2, 3'd3, 3'd4, 3'd5: begin // LLDT (/2), LTR (/3), VERR (/4), VERW (/5)
+                g6_op = (reg_f == 3'd2) ? SYS_LLDT : (reg_f == 3'd3) ? SYS_LTR :
+                        (reg_f == 3'd4) ? SYS_VERR : SYS_VERW;
+                if (is_mem) begin
+                  u[0] = mk_ld(REG_T0, W16, 1'b0, 1'b0, REG_NONE, 32'd0);
+                  u[1] = mk_sys(g6_op, 3'd0, 3'd0, 1'b0, 16'd0);
+                  u[1].rs1 = REG_T0;
+                  u_cnt = 3'd2;
+                end else begin
+                  u[0] = mk_sys(g6_op, 3'd0, 3'd0, 1'b0, 16'd0);
+                  u[0].rs1 = {1'b0, rm};
+                  u_cnt = 3'd1;
+                end
+              end
+              default: begin
+                u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+              end
+            endcase
+          end
+
+          8'h01: if (!SIMPLE_ONLY) begin // 0F 01 Group 7: SGDT/SIDT/LGDT/LIDT/SMSW/LMSW/INVLPG
+            case (reg_f)
+              3'd0, 3'd1, 3'd2, 3'd3, 3'd7: begin // SGDT/SIDT/LGDT/LIDT/INVLPG (memory only!)
+                g7_op = (reg_f == 3'd0) ? SYS_SGDT_LIM : (reg_f == 3'd1) ? SYS_SIDT_LIM :
+                        (reg_f == 3'd2) ? SYS_LGDT     : (reg_f == 3'd3) ? SYS_LIDT : SYS_INVLPG;
+                if (!is_mem) begin
+                  u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+                end else begin
+                  u[0] = mk_lea(REG_T0);
+                  u[1] = mk_sys(g7_op, 3'd0, 3'd0, 1'b1, 16'd0);
+                  u[1].rs1 = REG_T0; u[1].seg_id = eff_mrm_seg; u[1].addr16 = addr16;
+                  u_cnt = 3'd2;
+                end
+              end
+              3'd4: begin // SMSW r/m16
+                if (is_mem) begin
+                  u[0] = mk_lea(REG_T0);
+                  u[1] = mk_sys(SYS_SMSW, 3'd0, 3'd0, 1'b1, 16'd0);
+                  u[1].rs1 = REG_T0; u[1].seg_id = eff_mrm_seg; u[1].addr16 = addr16;
+                  u_cnt = 3'd2;
+                end else begin
+                  u[0]  = mk_sys(SYS_SMSW, rm, 3'd0, 1'b0, 16'd0);
+                  u_cnt = 3'd1;
+                end
+              end
+              3'd6: begin // LMSW r/m16
+                if (is_mem) begin
+                  u[0] = mk_ld(REG_T0, W16, 1'b0, 1'b0, REG_NONE, 32'd0);
+                  u[1] = mk_sys(SYS_LMSW, 3'd0, 3'd0, 1'b0, 16'd0);
+                  u[1].rs1 = REG_T0;
+                  u_cnt = 3'd2;
+                end else begin
+                  u[0] = mk_sys(SYS_LMSW, 3'd0, 3'd0, 1'b0, 16'd0);
+                  u[0].rs1 = {1'b0, rm};
+                  u_cnt = 3'd1;
+                end
+              end
+              default: begin
+                u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+              end
+            endcase
+          end
+
+          8'h02, 8'h03: if (!SIMPLE_ONLY) begin // 0F 02 LAR / 0F 03 LSL r, r/m16
+            if (is_mem) begin
+              u[0] = mk_ld(REG_T0, W16, 1'b0, 1'b0, REG_NONE, 32'd0);
+              u[1] = mk_sys((op == 8'h02) ? SYS_LAR : SYS_LSL, reg_f, 3'd0, 1'b0, 16'd0);
+              u[1].rs1 = REG_T0;
+              u_cnt = 3'd2;
+            end else begin
+              u[0] = mk_sys((op == 8'h02) ? SYS_LAR : SYS_LSL, reg_f, 3'd0, 1'b0, 16'd0);
+              u[0].rs1 = {1'b0, rm};
+              u_cnt = 3'd1;
+            end
+          end
+
+          8'h06: if (!SIMPLE_ONLY) begin // 0F 06 CLTS
+            u[0] = mk_sys(SYS_CLTS, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
+          end
+
+          8'h08, 8'h09: if (!SIMPLE_ONLY) begin // 0F 08 INVD / 0F 09 WBINVD
+            u[0] = mk_sys((op == 8'h08) ? SYS_INVD : SYS_WBINVD, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
+          end
+
           8'h0B: if (!SIMPLE_ONLY) begin // 0F 0B UD2
             u[0]     = mk_uop(UOP_FAULT, FU_SYS);
             u[0].imm = {27'd0, EXC_UD};
             u_cnt    = 3'd1;
+          end
+
+          8'h20, 8'h22: if (!SIMPLE_ONLY) begin // 0F 20 MOV r32, CRn / 0F 22 MOV CRn, r32
+            if (!(reg_f inside {3'd0, 3'd2, 3'd3, 3'd4})) begin
+              u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+            end else begin
+              u[0] = mk_sys((op == 8'h20) ? SYS_MOV_FRM_CR : SYS_MOV_TO_CR, rm, reg_f, 1'b0, 16'd0);
+              if (op == 8'h22) u[0].rs1 = {1'b0, rm};
+              u_cnt = 3'd1;
+            end
+          end
+
+          8'h21, 8'h23: if (!SIMPLE_ONLY) begin // 0F 21 MOV r32, DRn / 0F 23 MOV DRn, r32
+            u[0] = mk_sys((op == 8'h21) ? SYS_MOV_FRM_DR : SYS_MOV_TO_DR, rm, reg_f, 1'b0, 16'd0);
+            if (op == 8'h23) u[0].rs1 = {1'b0, rm};
+            u_cnt = 3'd1;
+          end
+
+          8'h31: if (!SIMPLE_ONLY) begin // 0F 31 RDTSC
+            u[0] = mk_sys(SYS_RDTSC, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
           end
 
           8'b0100_????: begin // 0F 40..4F CMOVcc r, r/m (reuses predicated UOP_MOV!)
@@ -357,6 +490,16 @@ module x86_uop_dec #(
               n++;
               u_cnt            = n;
             end
+          end
+
+          8'hA0, 8'hA8: if (!SIMPLE_ONLY) begin // 0F A0 PUSH FS / 0F A8 PUSH GS
+            u[0] = mk_sys(SYS_PUSH_SEG, 3'd0, (op == 8'hA0) ? SEG_FS : SEG_GS, 1'b0, 16'd0); u_cnt = 3'd1;
+          end
+          8'hA1, 8'hA9: if (!SIMPLE_ONLY) begin // 0F A1 POP FS / 0F A9 POP GS
+            u[0] = mk_sys(SYS_POP_SEG, 3'd0, (op == 8'hA1) ? SEG_FS : SEG_GS, 1'b0, 16'd0); u_cnt = 3'd1;
+          end
+          8'hA2: if (!SIMPLE_ONLY) begin // 0F A2 CPUID
+            u[0] = mk_sys(SYS_CPUID, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
           end
 
           8'hA3, 8'hAB, 8'hB3, 8'hBB: begin // BT / BTS / BTR / BTC r/m, r
@@ -559,6 +702,23 @@ module x86_uop_dec #(
               u[n].cc           = 4'd5; // JNE
               u[n].reads_flags  = 1'b1; n++;
               u_cnt             = n;
+            end
+          end
+
+          8'hB2, 8'hB4, 8'hB5: if (!SIMPLE_ONLY) begin // LSS / LFS / LGS r, m16:16/32
+            if (!is_mem) begin
+              u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+            end else begin
+              lseg = (op == 8'hB2) ? SEG_SS : (op == 8'hB4) ? SEG_FS : SEG_GS;
+              n = 3'd0;
+              if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
+              u[n] = mk_ld(REG_T0, op_w, 1'b0, need_lea, REG_T2, 32'd0); n++;
+              u[n] = mk_ld(REG_T1, W16,  1'b0, need_lea, REG_T2, (op_w == W16) ? 32'd2 : 32'd4);
+              if (!need_lea) u[n].imm = ea_disp + ((op_w == W16) ? 32'd2 : 32'd4);
+              n++;
+              u[n] = mk_sys(SYS_LOAD_FAR, reg_f, lseg, 1'b0, 16'd0);
+              u[n].rs1 = REG_T0; u[n].rs2 = REG_T1; n++;
+              u_cnt = n;
             end
           end
 
@@ -808,6 +968,14 @@ module x86_uop_dec #(
             u_cnt             = 3'd1;
           end
 
+          // PUSH / POP Segment Registers (06/07 ES, 0E CS, 16/17 SS, 1E/1F DS)
+          8'h06, 8'h0E, 8'h16, 8'h1E: if (!SIMPLE_ONLY) begin
+            u[0] = mk_sys(SYS_PUSH_SEG, 3'd0, {1'b0, op[4:3]}, 1'b0, 16'd0); u_cnt = 3'd1;
+          end
+          8'h07, 8'h17, 8'h1F: if (!SIMPLE_ONLY) begin
+            u[0] = mk_sys(SYS_POP_SEG, 3'd0, {1'b0, op[4:3]}, 1'b0, 16'd0); u_cnt = 3'd1;
+          end
+
           // DAA (27), DAS (2F), AAA (37), AAS (3F) — ALU2 extended BCD ops
           8'h27, 8'h2F, 8'h37, 8'h3F: begin
             u[0]              = mk_uop(UOP_BCD, FU_ALU);
@@ -870,6 +1038,37 @@ module x86_uop_dec #(
               u[1].width   = sp_w; u[1].rs1 = REG_ESP; u[1].rd = REG_ESP;
               u[1].use_imm = 1'b1; u[1].imm = 32'd4;
               u_cnt        = 3'd2;
+            end
+          end
+
+          // BOUND r, m16&16/m32&32 (62)
+          8'h62: if (!SIMPLE_ONLY) begin
+            if (!is_mem) begin
+              u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+            end else begin
+              n = 3'd0;
+              if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
+              u[n] = mk_ld(REG_T0, op_w, 1'b0, need_lea, REG_T2, 32'd0); n++;
+              u[n] = mk_ld(REG_T1, op_w, 1'b0, need_lea, REG_T2, (op_w == W16) ? 32'd2 : 32'd4);
+              if (!need_lea) u[n].imm = ea_disp + ((op_w == W16) ? 32'd2 : 32'd4);
+              n++;
+              u[n] = mk_sys(SYS_BOUND_CHK, reg_f, 3'd0, 1'b0, 16'd0);
+              u[n].rs1 = REG_T0; u[n].rs2 = REG_T1; n++;
+              u_cnt = n;
+            end
+          end
+
+          // ARPL r/m16, r16 (63)
+          8'h63: if (!SIMPLE_ONLY) begin
+            if (is_mem) begin
+              u[0] = mk_lea(REG_T0);
+              u[1] = mk_sys(SYS_ARPL, 3'd0, 3'd0, 1'b1, 16'd0);
+              u[1].rs1 = REG_T0; u[1].rs2 = {1'b0, reg_f}; u[1].seg_id = eff_mrm_seg; u[1].addr16 = addr16;
+              u_cnt = 3'd2;
+            end else begin
+              u[0] = mk_sys(SYS_ARPL, rm, 3'd0, 1'b0, 16'd0);
+              u[0].rs1 = {1'b0, rm}; u[0].rs2 = {1'b0, reg_f};
+              u_cnt = 3'd1;
             end
           end
 
@@ -1089,9 +1288,27 @@ module x86_uop_dec #(
             end
           end
 
+          // MOV r/m16, Sreg (8C)
+          8'h8C: if (!SIMPLE_ONLY) begin
+            if (reg_f >= 3'd6) begin
+              u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+            end else if (is_mem) begin
+              u[0] = mk_lea(REG_T0);
+              u[1] = mk_sys(SYS_MOV_FM_SEG, 3'd0, reg_f, 1'b1, 16'd0);
+              u[1].rs1 = REG_T0; u[1].seg_id = eff_mrm_seg; u[1].addr16 = addr16;
+              u_cnt = 3'd2;
+            end else begin
+              u[0] = mk_sys(SYS_MOV_FM_SEG, rm, reg_f, 1'b0, 16'd0); u_cnt = 3'd1;
+            end
+          end
+
           // LEA r32/r16, [mem] (8D)
           8'h8D: begin
-            if (op_w == W16) begin
+            if (!is_mem) begin
+              if (!SIMPLE_ONLY) begin
+                u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+              end
+            end else if (op_w == W16) begin
               u[0]       = mk_lea(REG_T0);
               u[1]       = mk_uop(UOP_MERGE_WORD, FU_ALU);
               u[1].width = W16; u[1].rs1 = {1'b0, reg_f}; u[1].rs2 = REG_T0; u[1].rd = {1'b0, reg_f};
@@ -1102,9 +1319,27 @@ module x86_uop_dec #(
             end
           end
 
+          // MOV Sreg, r/m16 (8E)
+          8'h8E: if (!SIMPLE_ONLY) begin
+            if ((reg_f == SEG_CS) || (reg_f >= 3'd6)) begin
+              u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+            end else if (is_mem) begin
+              u[0] = mk_ld(REG_T0, W16, 1'b0, 1'b0, REG_NONE, 32'd0);
+              u[1] = mk_sys(SYS_MOV_TO_SEG, 3'd0, reg_f, 1'b0, 16'd0);
+              u[1].rs1 = REG_T0;
+              u_cnt = 3'd2;
+            end else begin
+              u[0] = mk_sys(SYS_MOV_TO_SEG, 3'd0, reg_f, 1'b0, 16'd0);
+              u[0].rs1 = {1'b0, rm};
+              u_cnt = 3'd1;
+            end
+          end
+
           // POP r/m (8F /0) — Intel SDM: increments ESP BEFORE computing memory EA!
           8'h8F: if (!SIMPLE_ONLY) begin
-            if (!is_mem) begin
+            if (reg_f != 3'd0) begin
+              u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+            end else if (!is_mem) begin
               if (op_w == W16) begin
                 if (rm == 3'd4) begin
                   u[0]       = mk_ld(REG_T0, W16, 1'b0, 1'b1, REG_ESP, 32'd0);
@@ -1172,6 +1407,22 @@ module x86_uop_dec #(
             u[0].rs2   = (op_w == W16) ? REG_EDX : REG_NONE;
             u[0].rd    = REG_EDX;
             u_cnt      = 3'd1;
+          end
+          // CALL ptr16:16/32 (9A), FWAIT (9B), PUSHF/D (9C), POPF/D (9D)
+          8'h9A: if (!SIMPLE_ONLY) begin
+            u[0] = mk_uop(UOP_MOV, FU_ALU); u[0].rd = REG_T0; u[0].use_imm = 1'b1; u[0].imm = imm;
+            u[1] = mk_uop(UOP_MOV, FU_ALU); u[1].rd = REG_T1; u[1].use_imm = 1'b1; u[1].imm = disp;
+            u[2] = mk_sys(SYS_FAR_CALL, 3'd0, 3'd0, 1'b0, 16'd0); u[2].rs1 = REG_T0; u[2].rs2 = REG_T1;
+            u_cnt = 3'd3;
+          end
+          8'h9B: if (!SIMPLE_ONLY) begin
+            u[0] = mk_sys(SYS_FWAIT, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
+          end
+          8'h9C: if (!SIMPLE_ONLY) begin
+            u[0] = mk_sys(SYS_PUSHF, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
+          end
+          8'h9D: if (!SIMPLE_ONLY) begin
+            u[0] = mk_sys(SYS_POPF, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
           end
           8'h9E: begin // SAHF: load SF/ZF/AF/PF/CF from AH (preserves OF in SPAZO)
             u[0] = mk_uop(UOP_SAHF, FU_ALU); u[0].rs1 = REG_EAX;
@@ -1363,6 +1614,23 @@ module x86_uop_dec #(
             u_cnt          = 3'd3;
           end
 
+          // LES / LDS r, m16:16/32 (C4, C5)
+          8'hC4, 8'hC5: if (!SIMPLE_ONLY) begin
+            if (!is_mem) begin
+              u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+            end else begin
+              n = 3'd0;
+              if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
+              u[n] = mk_ld(REG_T0, op_w, 1'b0, need_lea, REG_T2, 32'd0); n++;
+              u[n] = mk_ld(REG_T1, W16,  1'b0, need_lea, REG_T2, (op_w == W16) ? 32'd2 : 32'd4);
+              if (!need_lea) u[n].imm = ea_disp + ((op_w == W16) ? 32'd2 : 32'd4);
+              n++;
+              u[n] = mk_sys(SYS_LOAD_FAR, reg_f, (op == 8'hC4) ? SEG_ES : SEG_DS, 1'b0, 16'd0);
+              u[n].rs1 = REG_T0; u[n].rs2 = REG_T1; n++;
+              u_cnt = n;
+            end
+          end
+
           // MOV r/m, imm (C6, C7)
           8'hC6, 8'hC7: begin
             w = !op[0] ? W8 : op_w;
@@ -1412,6 +1680,29 @@ module x86_uop_dec #(
             end
           end
 
+          // RETF imm16 (CA), RETF (CB), INT3 (CC), INT imm8 (CD), INTO (CE), IRET/D (CF)
+          8'hCA, 8'hCB: if (!SIMPLE_ONLY) begin
+            u[0]  = mk_sys(SYS_FAR_RET, 3'd0, 3'd0, 1'b0, (op == 8'hCA) ? imm[15:0] : 16'd0);
+            u_cnt = 3'd1;
+          end
+          8'hCC: if (!SIMPLE_ONLY) begin
+            u[0]         = mk_sys(SYS_INT_SW, 3'd0, 3'd0, 1'b0, 16'd3);
+            u[0].imm[15] = 1'b1; // INT3 skips V86 IOPL check
+            u_cnt        = 3'd1;
+          end
+          8'hCD: if (!SIMPLE_ONLY) begin
+            u[0]  = mk_sys(SYS_INT_SW, 3'd0, 3'd0, 1'b0, {8'd0, imm[7:0]});
+            u_cnt = 3'd1;
+          end
+          8'hCE: if (!SIMPLE_ONLY) begin
+            u[0]  = mk_sys(SYS_INTO_CHK, 3'd0, 3'd0, 1'b0, 16'd4);
+            u_cnt = 3'd1;
+          end
+          8'hCF: if (!SIMPLE_ONLY) begin
+            u[0]  = mk_sys(SYS_IRET, 3'd0, 3'd0, 1'b0, 16'd0);
+            u_cnt = 3'd1;
+          end
+
           // AAM imm8 (D4) / AAD imm8 (D5)
           8'hD4, 8'hD5: if (!SIMPLE_ONLY) begin
             if ((op == 8'hD4) && (imm[7:0] == 8'd0)) begin
@@ -1449,7 +1740,9 @@ module x86_uop_dec #(
           // x87 FPU Opcodes (D8 .. DF)
           // ==================================================================
           8'hD8, 8'hDA, 8'hDC, 8'hDE: begin
-            if (is_mem) begin
+            if (fpu_trap_nm) begin
+              u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
+            end else if (is_mem) begin
               // Memory-operand x87 arithmetic/compare:
               // D8=fp32 (fmt=0), DC=fp64 (fmt=1), DA=int32 (fmt=2), DE=int16 (fmt=3)
               fmt = (op == 8'hD8) ? 2'd0 : (op == 8'hDC) ? 2'd1 : (op == 8'hDA) ? 2'd2 : 2'd3;
@@ -1581,7 +1874,9 @@ module x86_uop_dec #(
           end
 
           8'hD9: begin
-            if (is_mem) begin
+            if (fpu_trap_nm) begin
+              u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
+            end else if (is_mem) begin
               case (reg_f)
                 3'd0: begin // FLD m32fp (1 uop!)
                   u[0]           = mk_uop(UOP_LD_FP, FU_LD);
@@ -1607,11 +1902,23 @@ module x86_uop_dec #(
                   n++;
                   u_cnt           = n;
                 end
+                3'd4: if (!SIMPLE_ONLY) begin // FLDENV m14/28byte
+                  u[0] = mk_lea(REG_T0);
+                  u[1] = mk_sys(SYS_FLDENV, 3'd0, 3'd0, 1'b1, 16'd0);
+                  u[1].rs1 = REG_T0; u[1].seg_id = eff_mrm_seg; u[1].addr16 = addr16;
+                  u_cnt = 3'd2;
+                end
                 3'd5: if (!SIMPLE_ONLY) begin // FLDCW m16 (OoO renamed FPCW on ALU2, UC-cacheable!)
                   u[0]     = mk_ld(REG_T0, W16, 1'b0, 1'b0, REG_NONE, 32'd0);
                   u[1]     = mk_uop(UOP_FP_FLDCW, FU_ALU);
                   u[1].rs1 = REG_T0;
                   u_cnt    = 3'd2;
+                end
+                3'd6: if (!SIMPLE_ONLY) begin // FNSTENV m14/28byte
+                  u[0] = mk_lea(REG_T0);
+                  u[1] = mk_sys(SYS_FSTENV, 3'd0, 3'd0, 1'b1, 16'd0);
+                  u[1].rs1 = REG_T0; u[1].seg_id = eff_mrm_seg; u[1].addr16 = addr16;
+                  u_cnt = 3'd2;
                 end
                 3'd7: if (!SIMPLE_ONLY) begin // FNSTCW m16 (OoO renamed FPCW on ALU2, UC-cacheable!)
                   n = 3'd0;
@@ -1807,7 +2114,9 @@ module x86_uop_dec #(
           end
 
           8'hDB: begin
-            if (is_mem && reg_f == 3'd0) begin // FILD m32int
+            if (fpu_trap_nm) begin
+              u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
+            end else if (is_mem && reg_f == 3'd0) begin // FILD m32int
               u[0]           = mk_uop(UOP_LD_FP, FU_LD);
               u[0].cc        = 4'd2; // int32
               u[0].has_base  = ea_has_base; u[0].rs1 = ea_base;
@@ -1851,17 +2160,21 @@ module x86_uop_dec #(
               u[n]            = mk_st(REG_T3, 1'b0, W16, need_lea, REG_T2, 32'd8);
               if (!need_lea) u[n].imm = ea_disp + 32'd8; n++;
               u_cnt           = n;
-            end else if (!SIMPLE_ONLY && !is_mem && modrm == 8'hE3) begin // FNINIT (reset FPCW=0x037F)
-              u[0]     = mk_uop(UOP_MOV, FU_ALU); u[0].rd = REG_T0; u[0].use_imm = 1'b1; u[0].imm = 32'h0000_037F;
-              u[1]     = mk_uop(UOP_FP_FLDCW, FU_ALU); u[1].rs1 = REG_T0;
-              u_cnt    = 3'd2;
+            end else if (!SIMPLE_ONLY && !is_mem && modrm == 8'hE2) begin // FNCLEX
+              u[0]  = mk_sys(SYS_FNCLEX, 3'd0, 3'd0, 1'b0, 16'd0);
+              u_cnt = 3'd1;
+            end else if (!SIMPLE_ONLY && !is_mem && modrm == 8'hE3) begin // FNINIT (reset FPCW/TOP/CC via sys_unit)
+              u[0]  = mk_sys(SYS_FNINIT, 3'd0, 3'd0, 1'b0, 16'd0);
+              u_cnt = 3'd1;
             end else begin
               u[0] = mk_uop(UOP_NOP, FU_ALU); u_cnt = 3'd1;
             end
           end
 
           8'hDD: begin
-            if (is_mem) begin
+            if (fpu_trap_nm) begin
+              u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
+            end else if (is_mem) begin
               case (reg_f)
                 3'd0: begin // FLD m64fp (1 uop!)
                   u[0]           = mk_uop(UOP_LD_FP, FU_LD);
@@ -1888,6 +2201,18 @@ module x86_uop_dec #(
                   if (!need_lea) u[n].imm = ea_disp + 32'd4;
                   n++;
                   u_cnt           = n;
+                end
+                3'd4: if (!SIMPLE_ONLY) begin // FRSTOR m94/108byte
+                  u[0] = mk_lea(REG_T0);
+                  u[1] = mk_sys(SYS_FRSTOR, 3'd0, 3'd0, 1'b1, 16'd0);
+                  u[1].rs1 = REG_T0; u[1].seg_id = eff_mrm_seg; u[1].addr16 = addr16;
+                  u_cnt = 3'd2;
+                end
+                3'd6: if (!SIMPLE_ONLY) begin // FNSAVE m94/108byte
+                  u[0] = mk_lea(REG_T0);
+                  u[1] = mk_sys(SYS_FSAVE, 3'd0, 3'd0, 1'b1, 16'd0);
+                  u[1].rs1 = REG_T0; u[1].seg_id = eff_mrm_seg; u[1].addr16 = addr16;
+                  u_cnt = 3'd2;
                 end
                 3'd7: if (!SIMPLE_ONLY) begin // FNSTSW m16
                   n = 3'd0;
@@ -1928,7 +2253,9 @@ module x86_uop_dec #(
           end
 
           8'hDF: begin
-            if (is_mem && reg_f == 3'd0) begin // FILD m16int
+            if (fpu_trap_nm) begin
+              u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
+            end else if (is_mem && reg_f == 3'd0) begin // FILD m16int
               u[0]           = mk_uop(UOP_LD_FP, FU_LD);
               u[0].cc        = 4'd3; // int16
               u[0].has_base  = ea_has_base; u[0].rs1 = ea_base;
@@ -2038,19 +2365,27 @@ module x86_uop_dec #(
             u_cnt          = 3'd4;
           end
 
-          // JMP rel32/16 (E9) / JMP rel8 (EB)
+          // JMP rel32/16 (E9) / JMP rel8 (EB) / JMP ptr16:16/32 (EA)
           8'hE9, 8'hEB: begin
             u[0]           = mk_uop(UOP_JMP_REL, FU_BR);
             u[0].imm       = br_tgt_rel;
             u[0].is_branch = 1'b1;
             u_cnt          = 3'd1;
           end
+          8'hEA: if (!SIMPLE_ONLY) begin
+            u[0] = mk_uop(UOP_MOV, FU_ALU); u[0].rd = REG_T0; u[0].use_imm = 1'b1; u[0].imm = imm;
+            u[1] = mk_uop(UOP_MOV, FU_ALU); u[1].rd = REG_T1; u[1].use_imm = 1'b1; u[1].imm = disp;
+            u[2] = mk_sys(SYS_FAR_JMP, 3'd0, 3'd0, 1'b0, 16'd0); u[2].rs1 = REG_T0; u[2].rs2 = REG_T1;
+            u_cnt = 3'd3;
+          end
 
-          // HLT (F4), CMC (F5), CLC (F8), STC (F9), CLD (FC), STD (FD)
+          // HLT (F4), CMC (F5), CLC (F8), STC (F9), CLI (FA), STI (FB), CLD (FC), STD (FD)
           8'hF4: if (!SIMPLE_ONLY) begin u[0] = mk_uop(UOP_HLT, FU_SYS); u_cnt = 3'd1; end
           8'hF5: begin u[0] = mk_uop(UOP_CMC, FU_ALU); u[0].reads_cf = 1'b1; u[0].writes_cf = 1'b1; u_cnt = 3'd1; end
           8'hF8: begin u[0] = mk_uop(UOP_CLC, FU_ALU); u[0].writes_cf = 1'b1; u_cnt = 3'd1; end
           8'hF9: begin u[0] = mk_uop(UOP_STC, FU_ALU); u[0].writes_cf = 1'b1; u_cnt = 3'd1; end
+          8'hFA: if (!SIMPLE_ONLY) begin u[0] = mk_sys(SYS_CLI, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1; end
+          8'hFB: if (!SIMPLE_ONLY) begin u[0] = mk_sys(SYS_STI, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1; end
           8'hFC: if (!SIMPLE_ONLY) begin u[0] = mk_uop(UOP_CLD, FU_SYS); u_cnt = 3'd1; end
           8'hFD: if (!SIMPLE_ONLY) begin u[0] = mk_uop(UOP_STD, FU_SYS); u_cnt = 3'd1; end
 
@@ -2204,26 +2539,49 @@ module x86_uop_dec #(
                   u_cnt             = n;
                 end
               end
-              3'd2: if (!SIMPLE_ONLY) begin // CALL r/m32 or r/m16
-                n = 3'd0;
-                if (is_mem) begin
-                  u[n] = mk_ld(REG_T1, op_w, 1'b0, 1'b0, REG_NONE, 32'd0); n++; tgt = REG_T1;
-                end else if (op_w == W16) begin
-                  u[n] = mk_uop(UOP_MOVZX, FU_ALU); u[n].width = W16; u[n].rs2 = {1'b0, rm}; u[n].rd = REG_T1; n++; tgt = REG_T1;
-                end else if (rm == 3'd4) begin
-                  u[n] = mk_uop(UOP_MOV, FU_ALU); u[n].rs2 = REG_ESP; u[n].rd = REG_T1; n++; tgt = REG_T1;
+              3'd2: if (!SIMPLE_ONLY) begin // CALL r/m32 or r/m16 (FF only!)
+                if (op == 8'hFE) begin
+                  u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
                 end else begin
-                  tgt = {1'b0, rm};
+                  n = 3'd0;
+                  if (is_mem) begin
+                    u[n] = mk_ld(REG_T1, op_w, 1'b0, 1'b0, REG_NONE, 32'd0); n++; tgt = REG_T1;
+                  end else if (op_w == W16) begin
+                    u[n] = mk_uop(UOP_MOVZX, FU_ALU); u[n].width = W16; u[n].rs2 = {1'b0, rm}; u[n].rd = REG_T1; n++; tgt = REG_T1;
+                  end else if (rm == 3'd4) begin
+                    u[n] = mk_uop(UOP_MOV, FU_ALU); u[n].rs2 = REG_ESP; u[n].rd = REG_T1; n++; tgt = REG_T1;
+                  end else begin
+                    tgt = {1'b0, rm};
+                  end
+                  u[n] = mk_uop(UOP_MOV, FU_ALU); u[n].rd = REG_T0; u[n].use_imm = 1'b1; u[n].imm = call_ret_ip; n++;
+                  u[n] = mk_st(REG_T0, 1'b0, op_w, 1'b1, REG_ESP, (op_w == W16) ? -32'd2 : -32'd4); n++;
+                  u[n] = mk_uop(UOP_SUB, FU_ALU); u[n].width = sp_w; u[n].rs1 = REG_ESP; u[n].rd = REG_ESP;
+                  u[n].use_imm = 1'b1; u[n].imm = (op_w == W16) ? 32'd2 : 32'd4; n++;
+                  u[n] = mk_uop(UOP_JMP_IND, FU_BR); u[n].rs1 = tgt; u[n].is_branch = 1'b1; u[n].is_call = 1'b1; n++;
+                  u_cnt = n;
                 end
-                u[n] = mk_uop(UOP_MOV, FU_ALU); u[n].rd = REG_T0; u[n].use_imm = 1'b1; u[n].imm = call_ret_ip; n++;
-                u[n] = mk_st(REG_T0, 1'b0, op_w, 1'b1, REG_ESP, (op_w == W16) ? -32'd2 : -32'd4); n++;
-                u[n] = mk_uop(UOP_SUB, FU_ALU); u[n].width = sp_w; u[n].rs1 = REG_ESP; u[n].rd = REG_ESP;
-                u[n].use_imm = 1'b1; u[n].imm = (op_w == W16) ? 32'd2 : 32'd4; n++;
-                u[n] = mk_uop(UOP_JMP_IND, FU_BR); u[n].rs1 = tgt; u[n].is_branch = 1'b1; u[n].is_call = 1'b1; n++;
-                u_cnt = n;
               end
-              3'd4: begin // JMP r/m32 or r/m16 (switch tables!)
-                if (is_mem) begin
+              3'd3, 3'd5: if (!SIMPLE_ONLY) begin // CALL/JMP m16:16/32 (FF /3, FF /5)
+                if ((op == 8'hFE) || !is_mem) begin
+                  u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+                end else begin
+                  n = 3'd0;
+                  if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
+                  u[n] = mk_ld(REG_T0, op_w, 1'b0, need_lea, REG_T2, 32'd0); n++;
+                  u[n] = mk_ld(REG_T1, W16,  1'b0, need_lea, REG_T2, (op_w == W16) ? 32'd2 : 32'd4);
+                  if (!need_lea) u[n].imm = ea_disp + ((op_w == W16) ? 32'd2 : 32'd4);
+                  n++;
+                  u[n] = mk_sys((reg_f == 3'd3) ? SYS_FAR_CALL : SYS_FAR_JMP, 3'd0, 3'd0, 1'b0, 16'd0);
+                  u[n].rs1 = REG_T0; u[n].rs2 = REG_T1; n++;
+                  u_cnt = n;
+                end
+              end
+              3'd4: begin // JMP r/m32 or r/m16 (FF only!)
+                if (op == 8'hFE) begin
+                  if (!SIMPLE_ONLY) begin
+                    u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+                  end
+                end else if (is_mem) begin
                   u[0]           = mk_ld(REG_T0, op_w, 1'b0, 1'b0, REG_NONE, 32'd0);
                   u[1]           = mk_uop(UOP_JMP_IND, FU_BR);
                   u[1].rs1       = REG_T0;
@@ -2243,8 +2601,10 @@ module x86_uop_dec #(
                   u_cnt          = 3'd1;
                 end
               end
-              3'd6: if (!SIMPLE_ONLY) begin // PUSH r/m32 or r/m16
-                if (is_mem) begin
+              3'd6: if (!SIMPLE_ONLY) begin // PUSH r/m32 or r/m16 (FF only!)
+                if (op == 8'hFE) begin
+                  u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+                end else if (is_mem) begin
                   u[0]         = mk_ld(REG_T0, op_w, 1'b0, 1'b0, REG_NONE, 32'd0);
                   u[1]         = mk_st(REG_T0, 1'b0, op_w, 1'b1, REG_ESP, (op_w == W16) ? -32'd2 : -32'd4);
                   u[2]         = mk_uop(UOP_SUB, FU_ALU);
@@ -2259,7 +2619,9 @@ module x86_uop_dec #(
                   u_cnt        = 3'd2;
                 end
               end
-              default: begin u[0] = mk_uop(UOP_NOP, FU_ALU); u_cnt = 3'd1; end
+              default: if (!SIMPLE_ONLY) begin
+                u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+              end
             endcase
           end
 

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -41,8 +42,290 @@ static bool load_file_to_mem(std::vector<uint8_t>& mem, const std::string& path,
   return true;
 }
 
+static void zero_sys_inputs(Vx86_k62_top* dut) {
+  dut->sys_mode       = 0;
+  dut->ext_intr       = 0;
+  dut->ext_intr_vec   = 0;
+  dut->ext_nmi        = 0;
+  dut->ext_a20m       = 0;
+  dut->ext_io_en      = 0;
+  dut->ext_io_rdata   = 0xFFFFFFFFu;
+  dut->ext_io_ack     = 1;
+  dut->init_we        = 0;
+  dut->init_gpr_en    = 0;
+  dut->dbg_step_mode  = 0;
+  dut->init_eax       = 0;
+  dut->init_ecx       = 0;
+  dut->init_edx       = 0;
+  dut->init_ebx       = 0;
+  dut->init_ebp       = 0;
+  dut->init_esi       = 0;
+  dut->init_edi       = 0;
+  dut->init_cr0       = 0;
+  dut->init_cr3       = 0;
+  dut->init_eflags    = 2;
+  dut->init_gdtr_base = 0;
+  dut->init_gdtr_lim  = 0;
+  dut->init_idtr_base = 0;
+  dut->init_idtr_lim  = 0;
+  for (int i = 0; i < 6; ++i) {
+    dut->init_seg_sel[i]   = 0;
+    dut->init_seg_base[i]  = 0;
+    dut->init_seg_lim[i]   = 0;
+    dut->init_seg_flags[i] = 0;
+  }
+  dut->init_ldtr_sel   = 0;
+  dut->init_ldtr_base  = 0;
+  dut->init_ldtr_lim   = 0;
+  dut->init_ldtr_flags = 0;
+  dut->init_tr_sel     = 0;
+  dut->init_tr_base    = 0;
+  dut->init_tr_lim     = 0;
+  dut->init_tr_flags   = 0;
+}
+
+static int run_pm_stdin() {
+  constexpr size_t RAM_SZ = 64 * 1024 * 1024;
+  std::vector<uint8_t> mem(RAM_SZ, 0);
+  std::vector<uint8_t> shadow(RAM_SZ, 0);
+  std::vector<uint32_t> dirty_addrs;
+  dirty_addrs.reserve(4096);
+
+  Vx86_k62_top* dut = nullptr;
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (line.empty()) continue;
+    if (line == "QUIT") break;
+    std::istringstream iss(line);
+    std::string tag;
+    iss >> tag;
+    if (tag != "CASE") continue;
+
+    delete dut;
+    dut = new Vx86_k62_top();
+
+    // Clear only bytes touched by previous test case!
+    for (uint32_t a : dirty_addrs) {
+      mem[a]    = 0;
+      shadow[a] = 0;
+    }
+    dirty_addrs.clear();
+
+    zero_sys_inputs(dut);
+    uint32_t entry_eip, cr0, cr3, eflags, gpr[8];
+    uint32_t gdtr_b, gdtr_l, idtr_b, idtr_l;
+    uint32_t ldtr_s, ldtr_b, ldtr_l, ldtr_f;
+    uint32_t tr_s, tr_b, tr_l, tr_f;
+    uint32_t ss[6], sb[6], sl[6], sf[6];
+    uint32_t n_ram_init, n_ram_chk, max_cyc;
+
+    iss >> std::hex >> entry_eip >> cr0 >> cr3 >> eflags;
+    for (int i = 0; i < 8; ++i) iss >> std::hex >> gpr[i];
+    iss >> std::hex >> gdtr_b >> gdtr_l >> idtr_b >> idtr_l;
+    iss >> std::hex >> ldtr_s >> ldtr_b >> ldtr_l >> ldtr_f;
+    iss >> std::hex >> tr_s   >> tr_b   >> tr_l   >> tr_f;
+    for (int i = 0; i < 6; ++i) iss >> std::hex >> ss[i] >> sb[i] >> sl[i] >> sf[i];
+    iss >> std::dec >> n_ram_init >> n_ram_chk >> max_cyc;
+
+    // Read RAM init pairs (on next line)
+    if (n_ram_init > 0) {
+      std::string rline;
+      std::getline(std::cin, rline);
+      std::istringstream riss(rline);
+      for (uint32_t i = 0; i < n_ram_init; ++i) {
+        uint32_t addr, val;
+        riss >> std::hex >> addr >> val;
+        if (addr < RAM_SZ) {
+          mem[addr]    = static_cast<uint8_t>(val & 0xFF);
+          shadow[addr] = static_cast<uint8_t>(val & 0xFF);
+          dirty_addrs.push_back(addr);
+        }
+      }
+    }
+
+    // Read RAM check addresses (on next line)
+    std::vector<uint32_t> chk_addrs(n_ram_chk);
+    if (n_ram_chk > 0) {
+      std::string cline;
+      std::getline(std::cin, cline);
+      std::istringstream ciss(cline);
+      for (uint32_t i = 0; i < n_ram_chk; ++i) ciss >> std::hex >> chk_addrs[i];
+    }
+
+    // Drive DUT reset + architectural state injection
+    dut->clk           = 0;
+    dut->rst           = 1;
+    dut->sys_mode      = 1;
+    dut->ext_io_en     = 1;
+    dut->ext_io_rdata  = 0xFFFFFFFFu;
+    dut->ext_io_ack    = 1;
+    dut->dbg_step_mode = 1;
+    dut->entry_pc      = entry_eip;
+    dut->init_gpr_en   = 1;
+    dut->init_eax      = gpr[0];
+    dut->init_ecx      = gpr[1];
+    dut->init_edx      = gpr[2];
+    dut->init_ebx      = gpr[3];
+    dut->init_esp      = gpr[4];
+    dut->init_ebp      = gpr[5];
+    dut->init_esi      = gpr[6];
+    dut->init_edi      = gpr[7];
+    dut->init_cr0      = cr0;
+    dut->init_cr3      = cr3;
+    dut->init_eflags   = eflags;
+    dut->init_gdtr_base= gdtr_b;
+    dut->init_gdtr_lim = gdtr_l & 0xFFFFu;
+    dut->init_idtr_base= idtr_b;
+    dut->init_idtr_lim = idtr_l & 0xFFFFu;
+    dut->init_ldtr_sel   = ldtr_s & 0xFFFFu;
+    dut->init_ldtr_base  = ldtr_b;
+    dut->init_ldtr_lim   = ldtr_l & 0xFFFFFu;
+    dut->init_ldtr_flags = ldtr_f & 0xFFFFu;
+    dut->init_tr_sel     = tr_s & 0xFFFFu;
+    dut->init_tr_base    = tr_b;
+    dut->init_tr_lim     = tr_l & 0xFFFFFu;
+    dut->init_tr_flags   = tr_f & 0xFFFFu;
+    for (int i = 0; i < 6; ++i) {
+      dut->init_seg_sel[i]   = ss[i] & 0xFFFFu;
+      dut->init_seg_base[i]  = sb[i];
+      dut->init_seg_lim[i]   = sl[i] & 0xFFFFFu;
+      dut->init_seg_flags[i] = sf[i] & 0xFFFFu;
+    }
+    dut->cfg_cs_d_mode = (sf[1] >> 7) & 1u;
+    dut->cfg_ss_b_mode = (sf[2] >> 7) & 1u;
+    dut->mem_ack       = 0;
+    for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = 0;
+
+    for (int i = 0; i < 3; ++i) {
+      dut->clk = 0; dut->eval();
+      dut->clk = 1; dut->eval();
+    }
+    dut->rst     = 0;
+    dut->init_we = 1;
+    dut->clk = 0; dut->eval();
+    dut->clk = 1; dut->eval();
+    dut->init_we = 0;
+
+    bool     mem_busy   = false;
+    bool     mem_is_w   = false;
+    uint32_t mem_line   = 0;
+    uint32_t mem_wbuf[8]= {0};
+    bool     saw_fault  = false;
+    uint32_t fault_vec  = 0;
+    uint32_t fault_err  = 0;
+    bool     done_ok    = false;
+
+    for (uint32_t cyc = 0; cyc < max_cyc; ++cyc) {
+      dut->mem_ack = 0;
+      if (mem_busy) {
+        uint64_t byte_addr = static_cast<uint64_t>(mem_line) << 5;
+        if (byte_addr + 32ULL <= RAM_SZ) {
+          if (mem_is_w) {
+            std::memcpy(mem.data() + byte_addr, mem_wbuf, 32);
+            for (uint32_t b = 0; b < 32; ++b) dirty_addrs.push_back(static_cast<uint32_t>(byte_addr + b));
+          } else {
+            uint32_t rbuf[8];
+            std::memcpy(rbuf, mem.data() + byte_addr, 32);
+            for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = rbuf[w];
+          }
+        } else {
+          for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = 0;
+        }
+        dut->mem_ack = 1;
+      }
+
+      dut->clk = 0;
+      dut->eval();
+
+      bool req_now  = (dut->mem_req != 0);
+      bool wr_now   = (dut->mem_wr != 0);
+      uint32_t addr_now = dut->mem_addr;
+      uint32_t wdata_now[8];
+      for (int w = 0; w < 8; ++w) wdata_now[w] = dut->mem_wdata[w];
+
+      // Capture coherent committed stores directly at L1D store-commit port!
+      bool st_c_v      = (dut->dbg_st_commit_v != 0);
+      uint32_t st_c_a  = dut->dbg_st_commit_addr & ~3u;
+      uint32_t st_c_lo = dut->dbg_st_commit_wdata;
+      uint32_t st_c_be = dut->dbg_st_commit_be;
+      uint32_t st_c_hi = dut->dbg_st_commit_hi_wdata;
+      uint32_t st_c_hb = dut->dbg_st_commit_hi_be;
+
+      dut->clk = 1;
+      dut->eval();
+
+      if (st_c_v) {
+        for (int b = 0; b < 4; ++b) {
+          if ((st_c_be & (1u << b)) && (st_c_a + b < RAM_SZ)) {
+            shadow[st_c_a + b] = static_cast<uint8_t>((st_c_lo >> (b * 8)) & 0xFFu);
+            dirty_addrs.push_back(st_c_a + b);
+          }
+        }
+        uint32_t ha = st_c_a + 4u;
+        for (int b = 0; b < 4; ++b) {
+          if ((st_c_hb & (1u << b)) && (ha + b < RAM_SZ)) {
+            shadow[ha + b] = static_cast<uint8_t>((st_c_hi >> (b * 8)) & 0xFFu);
+            dirty_addrs.push_back(ha + b);
+          }
+        }
+      }
+
+      if (mem_busy) {
+        mem_busy = false;
+      } else if (req_now) {
+        mem_busy = true;
+        mem_is_w = wr_now;
+        mem_line = addr_now;
+        for (int w = 0; w < 8; ++w) mem_wbuf[w] = wdata_now[w];
+      }
+
+      if (dut->dbg_sys_done && dut->dbg_sys_faulted) {
+        saw_fault = true;
+        fault_vec = dut->dbg_sys_fault_vec;
+        fault_err = dut->dbg_sys_fault_err;
+      }
+
+      if (dut->dbg_step_done && dut->dbg_sq_empty) {
+        done_ok = true;
+        break;
+      }
+      if (dut->halted && dut->dbg_sq_empty) {
+        done_ok = true;
+        break;
+      }
+    }
+
+    // Emit single-line result:
+    // RES <ok> <fault> <fvec> <ferr> <eip> <eflags> <eax..edi> <cr0> <cpl> <6x seg sel base lim flags> <tr sel base lim flags> <ldtr sel base lim flags> <chk_bytes...>
+    std::printf("RES %d %d %x %x %x %x %x %x %x %x %x %x %x %x %x %x",
+                done_ok ? 1 : 0, saw_fault ? 1 : 0, fault_vec, fault_err,
+                dut->dbg_last_ret_next_pc, dut->arch_eflags,
+                dut->arch_eax, dut->arch_ecx, dut->arch_edx, dut->arch_ebx,
+                dut->arch_esp, dut->arch_ebp, dut->arch_esi, dut->arch_edi,
+                dut->arch_cr0, dut->arch_cpl);
+    for (int i = 0; i < 6; ++i) {
+      std::printf(" %x %x %x %x", dut->arch_seg_sel[i], dut->arch_seg_base[i],
+                  dut->arch_seg_lim[i], dut->arch_seg_flags[i]);
+    }
+    std::printf(" %x %x %x %x %x %x %x %x",
+                dut->arch_tr_sel, dut->arch_tr_base, dut->arch_tr_lim, dut->arch_tr_flags,
+                dut->arch_ldtr_sel, dut->arch_ldtr_base, dut->arch_ldtr_lim, dut->arch_ldtr_flags);
+    for (uint32_t a : chk_addrs) {
+      std::printf(" %02x", (a < RAM_SZ) ? shadow[a] : 0);
+    }
+    std::printf("\n");
+    std::fflush(stdout);
+  }
+  delete dut;
+  return 0;
+}
+
 int main(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
+
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == "--pm-stdin") return run_pm_stdin();
+  }
 
   std::string bin_path;
   uint32_t load_addr   = 0x00010000;
@@ -54,6 +337,9 @@ int main(int argc, char** argv) {
   uint32_t ddr_lat     = 25; // realistic DDR4 miss latency @ 200 MHz (~125 ns)
   uint64_t max_cycles  = 100000000ULL;
   uint64_t trace_limit = 0;
+  bool     sys_mode_en = false;
+  uint32_t dump_addr   = 0;
+  uint32_t dump_len    = 0;
   std::string trace_file;
   std::vector<ExtraFile> extras;
 
@@ -93,6 +379,15 @@ int main(int argc, char** argv) {
       trace_limit = std::stoull(argv[++i], nullptr, 10);
     } else if (a == "--trace-file" && i + 1 < argc) {
       trace_file = argv[++i];
+    } else if (a == "--sys-mode") {
+      sys_mode_en = true;
+    } else if (a == "--dump-mem" && i + 1 < argc) {
+      std::string s = argv[++i];
+      auto pos = s.find(':');
+      if (pos != std::string::npos) {
+        dump_addr = static_cast<uint32_t>(std::stoul(s.substr(0, pos), nullptr, 16));
+        dump_len  = static_cast<uint32_t>(std::stoul(s.substr(pos + 1), nullptr, 10));
+      }
     } else if (a == "--extra" && i + 1 < argc) {
       std::string s = argv[++i];
       auto pos = s.find(':');
@@ -110,12 +405,14 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // 64 MiB flat physical RAM
+  // 64 MiB flat physical RAM (+ coherent store-commit shadow when dump_len > 0)
   std::vector<uint8_t> mem(64 * 1024 * 1024, 0);
   if (!load_file_to_mem(mem, bin_path, load_addr)) return 1;
   for (const auto& ef : extras) {
     if (!load_file_to_mem(mem, ef.path, ef.addr)) return 1;
   }
+  std::vector<uint8_t> shadow;
+  if (dump_len > 0) shadow = mem;
 
   FILE* tf = nullptr;
   if (trace_limit > 0) {
@@ -123,8 +420,12 @@ int main(int argc, char** argv) {
   }
 
   auto* dut = new Vx86_k62_top();
-  dut->clk      = 0;
-  dut->rst      = 1;
+  zero_sys_inputs(dut);
+  dut->clk           = 0;
+  dut->rst           = 1;
+  dut->sys_mode      = sys_mode_en ? 1 : 0;
+  dut->ext_io_en     = sys_mode_en ? 1 : 0;
+  dut->ext_io_ack    = 1;
   dut->entry_pc      = entry_pc;
   dut->init_esp      = init_esp;
   dut->cfg_cs_d_mode = cs_d_mode;
@@ -144,6 +445,40 @@ int main(int argc, char** argv) {
     dut->clk = 1; dut->eval();
   }
   dut->rst = 0;
+
+  if (sys_mode_en) {
+    // Initialize clean x86 Real-Mode architectural state at configured seg_base[] (instead of 0xFFFF0000 ROM reset)
+    dut->init_we         = 1;
+    dut->init_gpr_en     = 0;
+    dut->init_cr0        = 0x00000010u;
+    dut->init_cr3        = 0;
+    dut->init_eflags     = 0x00000002u;
+    dut->init_gdtr_base  = 0;
+    dut->init_gdtr_lim   = 0xFFFFu;
+    dut->init_idtr_base  = 0;
+    dut->init_idtr_lim   = 0x03FFu;
+    for (int i = 0; i < 6; ++i) {
+      dut->init_seg_sel[i]   = static_cast<uint16_t>((seg_base[i] >> 4) & 0xFFFFu);
+      dut->init_seg_base[i]  = seg_base[i];
+      dut->init_seg_lim[i]   = 0x0FFFFu;
+      dut->init_seg_flags[i] = (i == 1) ? (cs_d_mode ? 0xB9A0u : 0xB920u)
+                                        : (ss_b_mode && i == 2 ? 0x39A0u : 0x3920u);
+    }
+    dut->clk = 0; dut->eval();
+    dut->clk = 1; dut->eval();
+    dut->init_we = 0;
+  }
+
+  // Optional --sys-mode programmable I/O & IRQ/NMI/A20M test harness
+  uint8_t  io_scratch[256] = {0};
+  uint32_t irq_delay_cfg   = 12;
+  uint32_t irq_countdown   = 0;
+  uint8_t  irq_pend_vec    = 0;
+  bool     irq_active      = false;
+  uint32_t nmi_countdown   = 0;
+  uint32_t nmi_pulse_cnt   = 0;
+  bool     a20m_state      = false;
+  bool     sys_exit_req    = false;
 
   // Backing DDR4 latency state machine
   bool     mem_busy = false;
@@ -194,19 +529,95 @@ int main(int argc, char** argv) {
     }
 
     // Rising edge
+    if (sys_mode_en) {
+      dut->ext_intr     = irq_active ? 1 : 0;
+      dut->ext_intr_vec = irq_pend_vec;
+      dut->ext_nmi      = (nmi_pulse_cnt > 0) ? 1 : 0;
+      dut->ext_a20m     = a20m_state ? 1 : 0;
+      dut->ext_io_ack   = 1;
+    }
     dut->clk = 0;
     dut->eval();
 
-    // Latch new external memory request observed before posedge
+    if (sys_mode_en) {
+      if (dut->ext_io_rd) {
+        uint16_t p = dut->ext_io_port;
+        uint32_t v = 0xFFFFFFFFu;
+        if (p >= 0x80 && p <= 0x8F) {
+          uint32_t b0 = io_scratch[(p + 0) & 0xFF];
+          uint32_t b1 = io_scratch[(p + 1) & 0xFF];
+          uint32_t b2 = io_scratch[(p + 2) & 0xFF];
+          uint32_t b3 = io_scratch[(p + 3) & 0xFF];
+          v = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        } else if (p == 0xF2) {
+          v = a20m_state ? 1u : 0u;
+        }
+        dut->ext_io_rdata = v;
+        dut->eval();
+      }
+    }
+
+    // Latch new external memory request & coherent store-commit observed before posedge
     bool req_now = (dut->mem_req != 0);
     bool wr_now  = (dut->mem_wr != 0);
     uint32_t addr_now = dut->mem_addr;
     uint32_t wdata_now[8];
     for (int w = 0; w < 8; ++w) wdata_now[w] = dut->mem_wdata[w];
+    bool     io_wr_now    = sys_mode_en && (dut->ext_io_wr != 0);
+    uint16_t io_port_now  = dut->ext_io_port;
+    uint8_t  io_width_now = dut->ext_io_width;
+    uint32_t io_wdata_now = dut->ext_io_wdata;
+    bool     st_c_v       = (dump_len > 0) && (dut->dbg_st_commit_v != 0);
+    uint32_t st_c_a       = dut->dbg_st_commit_addr & ~3u;
+    uint32_t st_c_lo      = dut->dbg_st_commit_wdata;
+    uint32_t st_c_be      = dut->dbg_st_commit_be;
+    uint32_t st_c_hi      = dut->dbg_st_commit_hi_wdata;
+    uint32_t st_c_hb      = dut->dbg_st_commit_hi_be;
 
     dut->clk = 1;
     dut->eval();
     total_cycles++;
+
+    if (st_c_v) {
+      for (int b = 0; b < 4; ++b) {
+        if ((st_c_be & (1u << b)) && (st_c_a + b < shadow.size()))
+          shadow[st_c_a + b] = static_cast<uint8_t>((st_c_lo >> (b * 8)) & 0xFFu);
+      }
+      uint32_t ha = st_c_a + 4u;
+      for (int b = 0; b < 4; ++b) {
+        if ((st_c_hb & (1u << b)) && (ha + b < shadow.size()))
+          shadow[ha + b] = static_cast<uint8_t>((st_c_hi >> (b * 8)) & 0xFFu);
+      }
+    }
+
+    if (sys_mode_en) {
+      if (dut->ext_inta) irq_active = false;
+      if (irq_countdown > 0) {
+        if (--irq_countdown == 0) irq_active = true;
+      }
+      if (nmi_pulse_cnt > 0) nmi_pulse_cnt--;
+      if (nmi_countdown > 0) {
+        if (--nmi_countdown == 0) nmi_pulse_cnt = 2;
+      }
+      if (io_wr_now) {
+        if (io_port_now >= 0x80 && io_port_now <= 0x8F) {
+          int nb = (io_width_now == 0) ? 1 : (io_width_now == 1) ? 2 : 4;
+          for (int b = 0; b < nb; ++b)
+            io_scratch[(io_port_now + b) & 0xFF] = static_cast<uint8_t>((io_wdata_now >> (b * 8)) & 0xFFu);
+        } else if (io_port_now == 0xF0) {
+          irq_pend_vec  = static_cast<uint8_t>(io_wdata_now & 0xFFu);
+          irq_countdown = (irq_delay_cfg == 0) ? 1 : irq_delay_cfg;
+        } else if (io_port_now == 0xF1) {
+          nmi_countdown = (irq_delay_cfg == 0) ? 1 : irq_delay_cfg;
+        } else if (io_port_now == 0xF2) {
+          a20m_state = ((io_wdata_now & 1u) != 0);
+        } else if (io_port_now == 0xF3) {
+          irq_delay_cfg = io_wdata_now & 0xFFu;
+        } else if (io_port_now == 0xF4) {
+          sys_exit_req = true;
+        }
+      }
+    }
 
     // Advance backing RAM FSM
     if (mem_busy) {
@@ -275,7 +686,7 @@ int main(int argc, char** argv) {
       break;
     }
 
-    if (dut->halted) break;
+    if (dut->halted || (sys_exit_req && dut->dbg_sq_empty)) break;
   }
 
   if (tf && !trace_file.empty()) std::fclose(tf);
@@ -292,12 +703,27 @@ int main(int argc, char** argv) {
                 dut->dbg_f1_pc, dut->dbg_fb_cnt, dut->dbg_uq_cnt,
                 dut->dbg_rob_cnt, dut->dbg_rob_head_pc, dut->dbg_rob_head_op);
   }
+  bool clean_halt = (dut->halted != 0) || sys_exit_req;
   std::printf("STATUS=%s CYCLES=%u INSNS=%u UOPS=%u IPC=%.4f UPC=%.4f\n",
-              dut->halted ? "HALT" : (deadlock ? "DEADLOCK" : "TIMEOUT"),
+              clean_halt ? "HALT" : (deadlock ? "DEADLOCK" : "TIMEOUT"),
               cyc, insns, uops, ipc, upc);
   std::printf("REGS eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x\n",
               dut->arch_eax, dut->arch_ecx, dut->arch_edx, dut->arch_ebx,
               dut->arch_esp, dut->arch_ebp, dut->arch_esi, dut->arch_edi);
+  if (sys_mode_en) {
+    std::printf("SYS cr0=%08x eflags=%08x cpl=%u gdtr=%08x:%04x idtr=%08x:%04x\n",
+                dut->arch_cr0, dut->arch_eflags, dut->arch_cpl,
+                dut->arch_gdtr_base, dut->arch_gdtr_lim,
+                dut->arch_idtr_base, dut->arch_idtr_lim);
+  }
+  if (dump_len > 0) {
+    std::printf("MEM %08x:", dump_addr);
+    for (uint32_t i = 0; i < dump_len; ++i) {
+      uint32_t a = dump_addr + i;
+      std::printf(" %02x", (a < shadow.size()) ? shadow[a] : 0);
+    }
+    std::printf("\n");
+  }
   std::printf("BRANCHES=%u MISP=%u (%.2f%%) FP_OPS=%u SQ_FWD=%u\n",
               dut->cnt_branches, dut->cnt_mispredicts, misp_pct,
               dut->cnt_fp_ops, dut->cnt_sq_forwards);
@@ -320,7 +746,7 @@ int main(int argc, char** argv) {
                 k_end_l1dm - k_start_l1dm, k_end_l2h - k_start_l2h, k_end_l2m - k_start_l2m);
   }
 
-  int rc = dut->halted ? 0 : 2;
+  int rc = clean_halt ? 0 : 2;
   delete dut;
   return rc;
 }
