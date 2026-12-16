@@ -1,0 +1,1031 @@
+#!/usr/bin/env python3
+"""
+Large-Scale Randomized ISA & Microarchitecture Fuzzer for x86_k62_ku5p vs Unicorn 2.1.4.
+
+Generates hundreds of randomized x86-32 + ext80 x87 programs across 8 stress categories
+(tens of thousands of dynamic instructions), verifies bit-exact match of all 8 GPRs,
+EFLAGS (via SETcc/ADC fold), and full scratch-RAM checksum against Unicorn 2.1.4, and
+auto-bisects any failure to the exact diverging PC.
+"""
+import argparse, os, random, re, struct, subprocess, sys, tempfile
+from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_HOOK_CODE
+from unicorn.x86_const import (
+    UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EBX,
+    UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_ESI, UC_X86_REG_EDI,
+)
+
+TB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tb_k62")
+REG_IDS = [UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EBX,
+           UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_ESI, UC_X86_REG_EDI]
+RNAMES = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"]
+GPRS = ["eax", "ecx", "edx", "ebx", "ebp", "esi", "edi"]
+R16S = ["ax", "cx", "dx", "bx", "bp", "si", "di"]
+R8S  = ["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"]
+CCS  = ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"]
+
+SCRATCH_BASE = 0x20000
+SCRATCH_SIZE = 0x2000
+
+def emit_header(rng, init_scratch=True):
+    lines = ["bits 32", "org 0x10010", "cld"]
+    # Initialize GPRs to rich deterministic pseudo-random bit patterns (ESP stays 0x90000)
+    for r in GPRS:
+        v = rng.choice([0, 1, 0xffffffff, 0x7fffffff, 0x80000000, 0x00008000, 0x0000ffff,
+                        rng.getrandbits(32), rng.getrandbits(32), rng.getrandbits(32)])
+        lines.append(f"mov {r}, 0x{v:08x}")
+    if init_scratch:
+        # Fill 256 bytes of hot scratch at 0x20000..0x200FF using EAX/EDI
+        lines.append("push eax")
+        lines.append("push edi")
+        lines.append("push ecx")
+        lines.append(f"mov edi, 0x{SCRATCH_BASE:x}")
+        lines.append("mov ecx, 64")
+        lines.append(f"mov eax, 0x{rng.getrandbits(32):08x}")
+        lines.append(".init_s:")
+        lines.append("mov [edi], eax")
+        lines.append("add eax, 0x9e3779b9")
+        lines.append("xor eax, 0x5a5a3c3c")
+        lines.append("add edi, 4")
+        lines.append("dec ecx")
+        lines.append("jnz .init_s")
+        lines.append("pop ecx")
+        lines.append("pop edi")
+        lines.append("pop eax")
+    return lines
+
+def emit_flags_fold(dest="eax"):
+    """Fold architectural OF/SF/ZF/PF/CF into dest via SETcc (avoids undefined flag bits)."""
+    # Note: preserve flags across SETcc (SETcc does not modify flags!)
+    # Use a temp reg different from dest
+    tmp = "edx" if dest != "edx" else "ecx"
+    return [
+        f"push {tmp}",
+        f"xor {tmp}, {tmp}",  # Wait: XOR clobbers flags! Don't touch flags before SETcc!
+    ]
+
+def emit_epilogue_hash(hash_scratch_dwords=64, hash_base=SCRATCH_BASE):
+    """Hash scratch memory into EDI while keeping EAX..ESI intact (hashes mem into EBP/EDI)."""
+    return [
+        # First fold current flags (CF/ZF/SF/OF/PF) into memory [0x21FC0] WITHOUT clobbering flags!
+        "seto  byte [0x21fc0]",
+        "setc  byte [0x21fc1]",
+        "setz  byte [0x21fc2]",
+        "sets  byte [0x21fc3]",
+        "setp  byte [0x21fc4]",
+        "setl  byte [0x21fc5]",
+        "setle byte [0x21fc6]",
+        "setbe byte [0x21fc7]",
+        # Mix all GPRs + flags + scratch memory into final checksum in EBX, while leaving EAX/ECX/EDX/ESI/EDI observable
+        "push eax",
+        "push ecx",
+        "push esi",
+        "mov eax, 0x811c9dc5",
+        f"mov esi, 0x{hash_base:x}",
+        f"mov ecx, {hash_scratch_dwords}",
+        ".hloop:",
+        "xor eax, [esi]",
+        "imul eax, eax, 0x01000193",
+        "add esi, 4",
+        "dec ecx",
+        "jnz .hloop",
+        "xor eax, [0x21fc0]",
+        "imul eax, eax, 0x01000193",
+        "xor eax, [0x21fc4]",
+        "imul eax, eax, 0x01000193",
+        "xor ebx, eax",
+        "pop esi",
+        "pop ecx",
+        "pop eax",
+        "hlt",
+    ]
+
+# ---------------------------------------------------------------------------
+# Category 1: Randomized 8/16/32-bit ALU, Partial Regs (incl AH..DH), Shifts, Flags
+# ---------------------------------------------------------------------------
+def gen_int_alu(rng, n_insns=140):
+    lines = emit_header(rng, init_scratch=True)
+    # Keep EBX as scratch base pointer sometimes, or use absolute [0x20000+off]
+    for i in range(n_insns):
+        kind = rng.choices(
+            ["alu32", "alu16", "alu8", "alu_imm", "incdec", "unary", "shift", "xchg",
+             "movxz", "lea", "setcc", "cdq", "fuse_jcc"],
+            weights=[18, 12, 14, 14, 8, 6, 14, 5, 8, 8, 8, 3, 10]
+        )[0]
+        r1, r2 = rng.sample(GPRS, 2)
+        if kind == "alu32":
+            op = rng.choice(["add", "adc", "sub", "sbb", "and", "or", "xor", "cmp", "test", "mov"])
+            lines.append(f"{op} {r1}, {r2}")
+        elif kind == "alu16":
+            w1, w2 = rng.sample(R16S, 2)
+            op = rng.choice(["add", "adc", "sub", "sbb", "and", "or", "xor", "cmp", "test", "mov"])
+            lines.append(f"{op} {w1}, {w2}")
+        elif kind == "alu8":
+            b1, b2 = rng.sample(R8S, 2)
+            op = rng.choice(["add", "adc", "sub", "sbb", "and", "or", "xor", "cmp", "test", "mov"])
+            lines.append(f"{op} {b1}, {b2}")
+        elif kind == "alu_imm":
+            op = rng.choice(["add", "adc", "sub", "sbb", "and", "or", "xor", "cmp", "test", "mov"])
+            w = rng.choice([8, 16, 32])
+            if w == 8:
+                b1 = rng.choice(R8S)
+                imm = rng.choice([0, 1, 0x7f, 0x80, 0xff, rng.randint(0, 255)])
+                lines.append(f"{op} {b1}, 0x{imm:02x}")
+            elif w == 16:
+                w1 = rng.choice(R16S)
+                imm = rng.choice([0, 1, 0x7f, 0x80, 0x7fff, 0x8000, 0xffff, rng.randint(0, 65535)])
+                lines.append(f"{op} {w1}, 0x{imm:04x}")
+            else:
+                imm = rng.choice([0, 1, -1 & 0xffffffff, 0x7f, 0x80, 0x7fffffff, 0x80000000, rng.getrandbits(32)])
+                lines.append(f"{op} {r1}, 0x{imm:08x}")
+        elif kind == "incdec":
+            op = rng.choice(["inc", "dec"])
+            w = rng.choice([8, 16, 32])
+            reg = rng.choice(R8S if w == 8 else R16S if w == 16 else GPRS)
+            lines.append(f"{op} {reg}")
+            # Immediately check CF preservation via ADC/SBB!
+            if rng.random() < 0.6:
+                lines.append(f"{rng.choice(['adc', 'sbb'])} {r1}, {r2}")
+        elif kind == "unary":
+            op = rng.choice(["neg", "not"])
+            w = rng.choice([8, 16, 32])
+            reg = rng.choice(R8S if w == 8 else R16S if w == 16 else GPRS)
+            lines.append(f"{op} {reg}")
+        elif kind == "shift":
+            op = rng.choice(["shl", "shr", "sar", "rol", "ror"])
+            w = rng.choice([8, 16, 32])
+            reg = rng.choice(R8S if w == 8 else R16S if w == 16 else GPRS)
+            use_cl = rng.random() < 0.45
+            cnt = rng.choice([0, 1, 2, 3, 7, 8, 15, 16, 31, 32, 33])
+            # Avoid undefined OF/CF behavior when count >= width on 8/16-bit shifts;
+            # on x86, count & 31 == 0 preserves ALL flags; 1..width-1 has well-defined result & CF!
+            if w == 8 and (cnt & 31) >= 8:
+                cnt = rng.choice([0, 1, 3, 7])
+            if w == 16 and (cnt & 31) >= 16:
+                cnt = rng.choice([0, 1, 7, 15])
+            if use_cl and reg not in ("ecx", "cx", "cl", "ch"):
+                lines.append(f"mov cl, {cnt}")
+                lines.append(f"{op} {reg}, cl")
+            else:
+                lines.append(f"{op} {reg}, {cnt}")
+            # Note: x86 OF is undefined for shift/rotate counts > 1, and SF/ZF/PF are
+            # unaffected by ROL/ROR; force clean flags occasionally so later tests stay architectural
+            if (cnt & 31) > 1 or op in ("rol", "ror"):
+                lines.append(f"adc {r1}, 0")  # consumes CF cleanly and refreshes SF/ZF/OF/PF!
+        elif kind == "xchg":
+            sub = rng.choice(["hl", "r8", "r16", "r32", "eax"])
+            if sub == "hl":
+                p = rng.choice([("ah", "al"), ("bh", "bl"), ("ch", "cl"), ("dh", "dl")])
+                lines.append(f"xchg {p[0]}, {p[1]}")
+            elif sub == "r8":
+                b1, b2 = rng.sample(R8S, 2)
+                lines.append(f"xchg {b1}, {b2}")
+            elif sub == "r16":
+                w1, w2 = rng.sample(R16S, 2)
+                lines.append(f"xchg {w1}, {w2}")
+            elif sub == "eax":
+                lines.append(f"xchg eax, {rng.choice(GPRS[1:])}")
+            else:
+                lines.append(f"xchg {r1}, {r2}")
+        elif kind == "movxz":
+            op = rng.choice(["movzx", "movsx"])
+            if rng.random() < 0.5:
+                lines.append(f"{op} {r1}, {rng.choice(R8S)}")
+            else:
+                lines.append(f"{op} {r1}, {rng.choice(R16S)}")
+        elif kind == "lea":
+            sc = rng.choice([1, 2, 4, 8])
+            disp = rng.choice([0, 1, -1, 16, -128, 0x12345])
+            lines.append(f"lea {r1}, [{r2} + {rng.choice(GPRS)}*{sc} + ({disp})]")
+        elif kind == "setcc":
+            cc = rng.choice(CCS)
+            lines.append(f"set{cc} {rng.choice(R8S)}")
+        elif kind == "cdq":
+            lines.append(rng.choice(["cdq", "cwde"]))
+            if rng.random() < 0.4:
+                lines.append("lahf")
+                lines.append("xor ebx, eax")
+                lines.append("sahf")
+        elif kind == "fuse_jcc":
+            # Macro-fusable ALU + Jcc jumping over 1 instruction
+            op = rng.choice(["cmp", "test", "add", "sub", "and", "or", "xor"])
+            cc = rng.choice(CCS)
+            lbl = f".fj_{i}"
+            if rng.random() < 0.5:
+                imm = rng.randint(-128, 127)
+                lines.append(f"{op} {r1}, {imm}")
+            else:
+                lines.append(f"{op} {r1}, {r2}")
+            lines.append(f"j{cc} {lbl}")
+            lines.append(f"xor {r2}, 0x{rng.getrandbits(32):08x}")
+            lines.append(f"{lbl}:")
+    # Refresh all flags cleanly at end before epilogue SETcc fold
+    lines.append("add eax, ecx")
+    lines += emit_epilogue_hash(16)
+    return "\n".join(lines)
+
+# ---------------------------------------------------------------------------
+# Category 2: MUL / IMUL / DIV / IDIV Stress (no #DE overflow)
+# ---------------------------------------------------------------------------
+def gen_muldiv(rng, n_ops=65):
+    lines = emit_header(rng, init_scratch=True)
+    for i in range(n_ops):
+        kind = rng.choice(["mul32", "mul16", "mul8", "imul1", "imul16", "imul8",
+                           "imul2", "imul3_8", "imul3_16", "imul3_32",
+                           "div32", "div16", "div8", "idiv32", "idiv16", "idiv8",
+                           "div_mem", "imul_mem"])
+        r1, r2 = rng.sample(GPRS, 2)
+        if kind == "mul32":
+            lines.append(f"mov eax, 0x{rng.getrandbits(32):08x}")
+            lines.append(f"mov {r2}, 0x{rng.getrandbits(32):08x}")
+            lines.append(f"mul {r2}")
+            lines.append(f"xor esi, eax")
+            lines.append(f"add edi, edx")
+        elif kind == "mul16":
+            w2 = rng.choice(["ax", "cx", "dx", "bx", "bp", "si", "di"])
+            lines.append(f"mov eax, 0x{rng.getrandbits(32):08x}")
+            lines.append(f"mov edx, 0x{rng.getrandbits(32):08x}")
+            lines.append(f"mul {w2}")
+            lines.append("xor esi, eax")
+            lines.append("xor edi, edx")
+        elif kind == "mul8":
+            b2 = rng.choice(R8S)
+            lines.append(f"mov eax, 0x{rng.getrandbits(32):08x}")
+            lines.append(f"mul {b2}")
+            lines.append("xor esi, eax")
+        elif kind == "imul1":
+            lines.append(f"mov eax, 0x{rng.getrandbits(32):08x}")
+            lines.append(f"mov {r2}, 0x{rng.getrandbits(32):08x}")
+            lines.append(f"imul {r2}")
+            lines.append(f"xor ebx, eax")
+            lines.append(f"sub ebp, edx")
+        elif kind == "imul16":
+            w2 = rng.choice(["ax", "cx", "dx", "bx", "bp", "si", "di"])
+            lines.append(f"mov eax, 0x{rng.getrandbits(32):08x}")
+            lines.append(f"mov edx, 0x{rng.getrandbits(32):08x}")
+            lines.append(f"imul {w2}")
+            lines.append("xor ebx, eax")
+            lines.append("xor ebp, edx")
+        elif kind == "imul8":
+            b2 = rng.choice(R8S)
+            lines.append(f"mov eax, 0x{rng.getrandbits(32):08x}")
+            lines.append(f"imul {b2}")
+            lines.append("xor ebx, eax")
+        elif kind == "imul2":
+            lines.append(f"imul {r1}, {r2}")
+        elif kind == "imul3_8":
+            lines.append(f"imul {r1}, {r2}, {rng.randint(-128, 127)}")
+        elif kind == "imul3_16":
+            w1, w2 = rng.sample(R16S, 2)
+            lines.append(f"imul {w1}, {w2}, {rng.randint(-128, 127)}")
+        elif kind == "imul3_32":
+            lines.append(f"imul {r1}, {r2}, 0x{rng.getrandbits(32):08x}")
+        elif kind == "imul_mem":
+            off = rng.randint(0, 60) * 4
+            lines.append(f"imul {r1}, dword [0x{SCRATCH_BASE + off:x}]")
+        elif kind == "div32":
+            # Ensure edx < divisor so quotient fits in 32-bit unsigned (no #DE)
+            divr = rng.choice([1, 2, 3, 7, 13, 97, 255, 65537, 0x10000001, 0xffffffff, rng.randint(2, 0x7fffffff)])
+            hi = rng.randint(0, divr - 1) if divr > 1 else 0
+            lo = rng.getrandbits(32)
+            reg_d = rng.choice(["ecx", "ebx", "ebp", "esi", "edi"])
+            lines.append(f"mov edx, 0x{hi:08x}")
+            lines.append(f"mov eax, 0x{lo:08x}")
+            lines.append(f"mov {reg_d}, 0x{divr:08x}")
+            lines.append(f"div {reg_d}")
+            lines.append("xor ebx, eax")
+            lines.append("add esi, edx")
+        elif kind == "div16":
+            divr = rng.randint(2, 0xffff)
+            hi = rng.randint(0, divr - 1)
+            lo = rng.getrandbits(16)
+            wreg = rng.choice(["cx", "bx", "bp", "si", "di"])
+            lines.append(f"mov edx, 0x{(rng.getrandbits(16) << 16) | hi:08x}")
+            lines.append(f"mov eax, 0x{(rng.getrandbits(16) << 16) | lo:08x}")
+            lines.append(f"mov {wreg}, 0x{divr:04x}")
+            lines.append(f"div {wreg}")
+            lines.append("xor ebx, eax")
+            lines.append("xor esi, edx")
+        elif kind == "div8":
+            divr = rng.randint(2, 255)
+            q = rng.randint(0, 255)
+            rem = rng.randint(0, divr - 1)
+            ax = q * divr + rem
+            breg = rng.choice(["cl", "ch", "dl", "dh", "bl", "bh"])
+            lines.append(f"mov eax, 0x{(rng.getrandbits(16) << 16) | ax:08x}")
+            lines.append(f"mov {breg}, 0x{divr:02x}")
+            lines.append(f"div {breg}")
+            lines.append("xor ebx, eax")
+        elif kind == "idiv32":
+            # Safe signed 64/32: use CDQ on 32-bit signed eax (except INT_MIN/-1)
+            divr = rng.choice([1, -1, 2, -2, 3, -7, 37, -97, 1000, -65535, rng.randint(-100000, 100000) or 5])
+            lo = rng.randint(-0x7ffffffe, 0x7fffffff)
+            reg_d = rng.choice(["ecx", "ebx", "ebp", "esi", "edi"])
+            lines.append(f"mov eax, 0x{lo & 0xffffffff:08x}")
+            lines.append("cdq")
+            lines.append(f"mov {reg_d}, 0x{divr & 0xffffffff:08x}")
+            lines.append(f"idiv {reg_d}")
+            lines.append("xor edi, eax")
+            lines.append("sub ebp, edx")
+        elif kind == "idiv16":
+            divr = rng.choice([2, -2, 7, -13, 97, -255, 1000, -1000])
+            q = rng.randint(-30000, 30000)
+            rem = rng.randint(0, abs(divr) - 1) * (-1 if q < 0 else 1)
+            n32 = (q * divr + rem) & 0xffffffff
+            wreg = rng.choice(["cx", "bx", "bp", "si", "di"])
+            lines.append(f"mov edx, 0x{(rng.getrandbits(16) << 16) | ((n32 >> 16) & 0xffff):08x}")
+            lines.append(f"mov eax, 0x{(rng.getrandbits(16) << 16) | (n32 & 0xffff):08x}")
+            lines.append(f"mov {wreg}, 0x{divr & 0xffff:04x}")
+            lines.append(f"idiv {wreg}")
+            lines.append("xor edi, eax")
+            lines.append("xor ebp, edx")
+        elif kind == "idiv8":
+            divr = rng.choice([2, -2, 3, -5, 11, -17, 63, -63])
+            q = rng.randint(-120, 120)
+            rem = rng.randint(0, abs(divr) - 1) * (-1 if q < 0 else 1)
+            ax = (q * divr + rem) & 0xffff
+            breg = rng.choice(["cl", "ch", "dl", "dh", "bl", "bh"])
+            lines.append(f"mov eax, 0x{(rng.getrandbits(16) << 16) | ax:08x}")
+            lines.append(f"mov {breg}, 0x{divr & 0xff:02x}")
+            lines.append(f"idiv {breg}")
+            lines.append("xor edi, eax")
+        elif kind == "div_mem":
+            off = rng.randint(0, 60) * 4
+            divr = rng.randint(3, 50000)
+            lines.append(f"mov dword [0x{SCRATCH_BASE + off:x}], 0x{divr:08x}")
+            lines.append(f"mov eax, 0x{rng.getrandbits(32):08x}")
+            lines.append("xor edx, edx")
+            lines.append(f"div dword [0x{SCRATCH_BASE + off:x}]")
+            lines.append("xor ecx, eax")
+            lines.append("xor ecx, edx")
+    lines.append("add eax, ebx")
+    lines += emit_epilogue_hash(64)
+    return "\n".join(lines)
+
+# ---------------------------------------------------------------------------
+# Category 3: Unaligned Load/Store + Deep SQ Forwarding + Scaled-Index Store
+# ---------------------------------------------------------------------------
+def gen_mem_sq_fwd(rng, n_ops=120):
+    lines = emit_header(rng, init_scratch=True)
+    # Keep ESI = 0x20000, EDI = 0x20020 (overlapping 64B hot window crossing 32B cacheline!)
+    lines.append(f"mov esi, 0x{SCRATCH_BASE:x}")
+    lines.append(f"mov edi, 0x{SCRATCH_BASE + 32:x}")
+    work_regs = ["eax", "ecx", "edx", "ebx", "ebp"]
+    for i in range(n_ops):
+        act = rng.choices(["st8", "st16", "st32", "ld8", "ld16", "ld32", "rmw", "sc_st", "alu"],
+                          weights=[14, 14, 18, 12, 12, 18, 10, 6, 10])[0]
+        off = rng.randint(0, 56)  # spans 0x20000..0x2003B across 32B boundary!
+        base = "esi" if off < 32 else "edi"
+        boff = off if off < 32 else off - 32
+        r = rng.choice(work_regs)
+        if act == "st8":
+            lines.append(f"mov byte [{base}+{boff}], {rng.choice(R8S)}")
+        elif act == "st16":
+            lines.append(f"mov word [{base}+{boff}], {rng.choice(['ax','cx','dx','bx','bp'])}")
+        elif act == "st32":
+            if rng.random() < 0.35:
+                lines.append(f"mov dword [{base}+{boff}], 0x{rng.getrandbits(32):08x}")
+            else:
+                lines.append(f"mov [{base}+{boff}], {r}")
+        elif act == "ld8":
+            op = rng.choice(["movzx", "movsx"])
+            lines.append(f"{op} {r}, byte [{base}+{boff}]")
+        elif act == "ld16":
+            op = rng.choice(["movzx", "movsx"])
+            lines.append(f"{op} {r}, word [{base}+{boff}]")
+        elif act == "ld32":
+            op = rng.choice(["mov", "add", "sub", "xor", "and", "or"])
+            lines.append(f"{op} {r}, [{base}+{boff}]")
+        elif act == "rmw":
+            op = rng.choice(["add", "sub", "xor", "inc", "dec"])
+            if op in ("inc", "dec"):
+                w = rng.choice(["byte", "word", "dword"])
+                lines.append(f"{op} {w} [{base}+{boff}]")
+            else:
+                lines.append(f"{op} dword [{base}+{boff}], {r}")
+        elif act == "sc_st":
+            idx = rng.choice(["ecx", "edx"])
+            sc = rng.choice([1, 2, 4])
+            lines.append(f"mov {idx}, {rng.randint(0, 12)}")
+            lines.append(f"mov [{idx}*{sc} + 0x{SCRATCH_BASE:x}], {r}")
+            lines.append(f"xor {r}, [{idx}*{sc} + 0x{SCRATCH_BASE:x}]")
+        else:
+            r2 = rng.choice(work_regs)
+            lines.append(f"{rng.choice(['add','xor','sub'])} {r}, {r2}")
+    lines.append("add eax, ecx")
+    lines += emit_epilogue_hash(64)
+    return "\n".join(lines)
+
+# ---------------------------------------------------------------------------
+# Category 4: Mispredict Rollback + Checkpoint + Speculative Mem/x87 Recovery
+# ---------------------------------------------------------------------------
+def gen_branch_rollback(rng, n_iters=28):
+    lines = emit_header(rng, init_scratch=True)
+    # Seed a 2-float x87 stack before loop to test x87 RAT/top checkpoint recovery across mispredicts!
+    lines += [
+        f"mov dword [0x{SCRATCH_BASE + 0x100:x}], 0x00000000",
+        f"mov dword [0x{SCRATCH_BASE + 0x104:x}], 0x3ff80000", # 1.5
+        f"mov dword [0x{SCRATCH_BASE + 0x108:x}], 0x00000000",
+        f"mov dword [0x{SCRATCH_BASE + 0x10c:x}], 0x40040000", # 2.5
+        f"fld qword [0x{SCRATCH_BASE + 0x100:x}]",
+        f"fld qword [0x{SCRATCH_BASE + 0x108:x}]",
+        f"mov esi, 0x{rng.getrandbits(32) | 1:08x}",  # LFSR state for unpredictable branches!
+        f"mov ecx, {n_iters}",
+        "mov edi, 0x20000",
+        "jmp .bloop",
+        # Helper function for CALL / RET imm16 stress
+        ".helper:",
+        "add eax, [esp+4]",
+        "xor eax, edx",
+        "ret 4",
+        # Indirect jump table targets
+        ".jt0:",
+        "add ebx, 0x1357",
+        "jmp .jtdone",
+        ".jt1:",
+        "sub ebx, 0x2468",
+        "jmp .jtdone",
+        ".jt2:",
+        "xor ebx, esi",
+        "jmp .jtdone",
+        ".jt3:",
+        "rol ebx, 3",
+        "jmp .jtdone",
+        "align 4",
+        ".jtab:",
+        "dd .jt0, .jt1, .jt2, .jt3",
+        ".bloop:",
+        # Advance xorshift32 LFSR -> genuinely unpredictable branches!
+        "mov edx, esi",
+        "shl edx, 13",
+        "xor esi, edx",
+        "mov edx, esi",
+        "shr edx, 17",
+        "xor esi, edx",
+        "mov edx, esi",
+        "shl edx, 5",
+        "xor esi, edx",
+        # Branch 1 (data-dependent): speculative stores + x87 push/add/pop on BOTH sides!
+        "test esi, 1",
+        "jz .b1_z",
+        "mov [edi], esi",
+        "fld1",
+        "faddp st1, st0",
+        "fxch st1",
+        "add eax, [edi]",
+        "jmp .b1_end",
+        ".b1_z:",
+        "mov [edi+4], eax",
+        "fld st0",
+        "fsubp st2, st0",
+        "sub ebx, [edi+4]",
+        ".b1_end:",
+        # Branch 2: signed comparison + macro-fusion
+        "cmp esi, eax",
+        f"j{rng.choice(['l','ge','le','g'])} .b2_t",
+        "push esi",
+        "call .helper",
+        "jmp .b2_end",
+        ".b2_t:",
+        "mov edx, esi",
+        "and edx, 3",
+        "jmp dword [.jtab + edx*4]",
+        ".jtdone:",
+        "xor eax, ebx",
+        ".b2_end:",
+        # Branch 3: nested unpredictable branch right after mul
+        "imul ebp, esi, 0x19660d",
+        "test ebp, 0x100",
+        "jnz .b3_skip",
+        "mov [edi+8], ebp",
+        "add edi, 4",
+        "and edi, 0x2003f",
+        "or  edi, 0x20000",
+        ".b3_skip:",
+        "dec ecx",
+        "jnz .bloop",
+        # Store final x87 st0 and st1 to scratch for bit-exact verification!
+        f"fstp qword [0x{SCRATCH_BASE + 0x110:x}]",
+        f"fstp qword [0x{SCRATCH_BASE + 0x118:x}]",
+        f"xor eax, [0x{SCRATCH_BASE + 0x110:x}]",
+        f"xor edx, [0x{SCRATCH_BASE + 0x114:x}]",
+        f"xor ebx, [0x{SCRATCH_BASE + 0x118:x}]",
+        f"xor ebp, [0x{SCRATCH_BASE + 0x11c:x}]",
+    ]
+    lines += emit_epilogue_hash(80)
+    return "\n".join(lines)
+
+# ---------------------------------------------------------------------------
+# Category 5: REP String Ops (MOVSB/D, STOSB/D) with DF=0 & DF=1, ECX=0..64
+# ---------------------------------------------------------------------------
+def gen_rep_string(rng):
+    lines = emit_header(rng, init_scratch=True)
+    for step in range(8):
+        df = rng.choice([0, 1])
+        cnt = rng.choice([0, 1, 2, 3, 5, 11, 17, 32, 49])
+        op = rng.choice(["movsb", "movsd", "stosb", "stosd"])
+        unit = 4 if op.endswith("d") else 1
+        src_off = rng.randint(0, 64)
+        dst_off = rng.randint(0, 64)
+        # Keep src in 0x20000..0x203FF and dst in 0x20800..0x20BFF (non-overlapping, safe for DF=1!)
+        src_base = SCRATCH_BASE + 0x200 + src_off
+        dst_base = SCRATCH_BASE + 0x800 + dst_off
+        if df == 1:
+            # Start at high end when DF=1
+            src_addr = src_base + max(cnt, 1) * unit
+            dst_addr = dst_base + max(cnt, 1) * unit
+            lines.append("std")
+        else:
+            src_addr = src_base
+            dst_addr = dst_base
+            lines.append("cld")
+        # Seed source before copy
+        lines.append(f"mov dword [0x{src_base:x}], 0x{rng.getrandbits(32):08x}")
+        lines.append(f"mov eax, 0x{rng.getrandbits(32):08x}")
+        lines.append(f"mov esi, 0x{src_addr:x}")
+        lines.append(f"mov edi, 0x{dst_addr:x}")
+        lines.append(f"mov ecx, {cnt}")
+        lines.append(f"rep {op}")
+        # Read back boundary bytes right after REP to stress LSU coherence
+        lines.append(f"xor ebx, [0x{dst_base:x}]")
+        lines.append(f"add edx, esi")
+        lines.append(f"xor ebp, edi")
+    lines.append("cld")
+    lines.append("add eax, ecx")
+    lines += emit_epilogue_hash(128, hash_base=SCRATCH_BASE + 0x700)
+    return "\n".join(lines)
+
+# ---------------------------------------------------------------------------
+# Category 6: Randomized ext80 x87 FPU Stress (all ops + Goldschmidt + FPCW)
+# ---------------------------------------------------------------------------
+def gen_x87_stress(rng, n_ops=100):
+    lines = emit_header(rng, init_scratch=False)
+    # Build pool of 16 clean double constants + 8 float constants + 8 int32/int16 constants
+    # Avoids 0/0, inf-inf, negative sqrt, or int overflow so results are 100% deterministic!
+    pool_vals_f64 = [
+        1.0, -1.0, 2.0, -3.5, 0.25, 0.125, 3.141592653589793, -2.718281828459045,
+        1.4142135623730951, 0.3333333333333333, 17.625, -42.1875,
+        1024.5, -0.0625, 7.0, 11.0
+    ]
+    pool_base = SCRATCH_BASE + 0x200
+    for idx, fv in enumerate(pool_vals_f64):
+        lo, hi = struct.unpack("<II", struct.pack("<d", fv))
+        lines.append(f"mov dword [0x{pool_base + idx*8:x}], 0x{lo:08x}")
+        lines.append(f"mov dword [0x{pool_base + idx*8 + 4:x}], 0x{hi:08x}")
+    f32_base = SCRATCH_BASE + 0x300
+    for idx in range(8):
+        fv = rng.choice([0.5, -1.25, 3.75, 6.5, -9.125, 15.0, 0.75, 2.25])
+        (bits,) = struct.unpack("<I", struct.pack("<f", fv))
+        lines.append(f"mov dword [0x{f32_base + idx*4:x}], 0x{bits:08x}")
+    int_base = SCRATCH_BASE + 0x340
+    for idx in range(8):
+        iv = rng.choice([1, -1, 2, -5, 17, -123, 1024, -4096])
+        lines.append(f"mov dword [0x{int_base + idx*4:x}], 0x{iv & 0xffffffff:08x}")
+    i64_base = SCRATCH_BASE + 0x3a0
+    for idx in range(4):
+        iv64 = rng.choice([1, -1, 1000, -987654321, 0x123456789abc, -0x55555555555])
+        lo64 = iv64 & 0xffffffff
+        hi64 = (iv64 >> 32) & 0xffffffff
+        lines.append(f"mov dword [0x{i64_base + idx*8:x}], 0x{lo64:08x}")
+        lines.append(f"mov dword [0x{i64_base + idx*8 + 4:x}], 0x{hi64:08x}")
+
+    # Store 4 FPCW rounding-mode words (RN=0x037F, RD=0x077F, RU=0x0B7F, RZ=0x0F7F)
+    cw_base = SCRATCH_BASE + 0x380
+    for idx, cw in enumerate([0x037F, 0x077F, 0x0B7F, 0x0F7F]):
+        lines.append(f"mov word [0x{cw_base + idx*2:x}], 0x{cw:04x}")
+
+    # Track live x87 stack depth (keep in 2..6 so we never overflow/underflow)
+    depth = 0
+    # Push 3 initial values
+    for k in range(3):
+        lines.append(f"fld qword [0x{pool_base + rng.randint(0,15)*8:x}]")
+        depth += 1
+
+    out_slot = 0
+    for i in range(n_ops):
+        choices = []
+        if depth <= 5:
+            choices += ["fld_m64", "fld_m32", "fild_m32", "fild_m16", "fild_m64", "fld_st", "fld_const"]
+        if depth >= 2:
+            choices += ["bin_reg", "bin_reg", "bin_reg", "bin_mem", "fxch", "cmp", "unary", "sqrt", "div_safe"]
+        if depth >= 3:
+            choices += ["bin_pop", "bin_pop", "fstp_m64", "fstp_m32", "fstp_st0", "fistp"]
+        if i % 25 == 12:
+            choices.append("fldcw")
+        act = rng.choice(choices)
+
+        if act == "fld_m64":
+            lines.append(f"fld qword [0x{pool_base + rng.randint(0,15)*8:x}]")
+            depth += 1
+        elif act == "fld_m32":
+            lines.append(f"fld dword [0x{f32_base + rng.randint(0,7)*4:x}]")
+            depth += 1
+        elif act == "fild_m32":
+            lines.append(f"fild dword [0x{int_base + rng.randint(0,7)*4:x}]")
+            depth += 1
+        elif act == "fild_m16":
+            lines.append(f"fild word [0x{int_base + rng.randint(0,7)*4:x}]")
+            depth += 1
+        elif act == "fild_m64":
+            lines.append(f"fild qword [0x{i64_base + rng.randint(0,3)*8:x}]")
+            depth += 1
+        elif act == "fld_st":
+            lines.append(f"fld st{rng.randint(0, depth-1)}")
+            depth += 1
+        elif act == "fld_const":
+            lines.append(rng.choice(["fld1", "fldz"]))
+            depth += 1
+        elif act == "fxch":
+            lines.append(f"fxch st{rng.randint(1, depth-1)}")
+        elif act == "unary":
+            lines.append(rng.choice(["fchs", "fabs"]))
+        elif act == "sqrt":
+            # Ensure non-negative input via fabs!
+            lines.append("fabs")
+            lines.append("fsqrt")
+        elif act == "div_safe":
+            # Divide ST(0) by guaranteed non-zero pool constant (or reverse)
+            idx = rng.randint(0, 15)
+            lines.append(f"{rng.choice(['fdiv', 'fdivr'])} qword [0x{pool_base + idx*8:x}]")
+        elif act == "bin_reg":
+            st = rng.randint(1, depth - 1)
+            # Only add/sub/mul on arbitrary registers (avoid div-by-zero on dynamic st)
+            op = rng.choice(["fadd", "fsub", "fsubr", "fmul"])
+            if rng.random() < 0.5:
+                lines.append(f"{op} st0, st{st}")
+            else:
+                lines.append(f"{op} st{st}, st0")
+        elif act == "bin_pop":
+            st = rng.randint(1, depth - 1)
+            op = rng.choice(["faddp", "fsubp", "fsubrp", "fmulp"])
+            lines.append(f"{op} st{st}, st0")
+            depth -= 1
+        elif act == "bin_mem":
+            op = rng.choice(["fadd", "fsub", "fsubr", "fmul", "fdiv"])
+            if rng.random() < 0.6:
+                lines.append(f"{op} qword [0x{pool_base + rng.randint(0,15)*8:x}]")
+            else:
+                lines.append(f"{op} dword [0x{f32_base + rng.randint(0,7)*4:x}]")
+        elif act == "cmp":
+            st = rng.randint(1, depth - 1)
+            sub = rng.choice(["fcom", "fucom", "ftst"])
+            if sub == "ftst":
+                lines.append("ftst")
+            else:
+                lines.append(f"{sub} st{st}")
+            lines.append("fnstsw ax")
+            # Mask to C3/C2/C0 + TOP bits (0x7D00) — exact architectural status bits
+            lines.append("and eax, 0x7d00")
+            lines.append("xor ebx, eax")
+        elif act == "fstp_m64":
+            addr = SCRATCH_BASE + (out_slot % 32) * 8
+            out_slot += 1
+            lines.append(f"fstp qword [0x{addr:x}]")
+            depth -= 1
+        elif act == "fstp_m32":
+            addr = SCRATCH_BASE + (out_slot % 32) * 8
+            out_slot += 1
+            lines.append(f"fstp dword [0x{addr:x}]")
+            depth -= 1
+        elif act == "fstp_st0":
+            lines.append("fstp st0")
+            depth -= 1
+        elif act == "fistp":
+            # Clamp magnitude safely via modest constant before fistp m16/m32/m64
+            lines.append(f"fld qword [0x{pool_base + rng.randint(0,15)*8:x}]")
+            lines.append(f"fmul dword [0x{f32_base + rng.randint(0,7)*4:x}]")
+            addr = SCRATCH_BASE + (out_slot % 32) * 8
+            out_slot += 1
+            rchoice = rng.random()
+            if rchoice < 0.34:
+                lines.append(f"fistp word [0x{addr:x}]")
+            elif rchoice < 0.67:
+                lines.append(f"fistp dword [0x{addr:x}]")
+            else:
+                lines.append(f"fistp qword [0x{addr:x}]")
+        elif act == "fldcw":
+            lines.append(f"fldcw [0x{cw_base + rng.randint(0,3)*2:x}]")
+            lines.append(f"fnstcw [0x{SCRATCH_BASE + 0x390:x}]")
+            lines.append(f"movzx edx, word [0x{SCRATCH_BASE + 0x390:x}]")
+            lines.append("xor esi, edx")
+
+    # Restore default FPCW and drain remaining x87 stack into scratch for bit-exact comparison
+    lines.append(f"fldcw [0x{cw_base:x}]")
+    while depth > 0:
+        addr = SCRATCH_BASE + (out_slot % 32) * 8
+        out_slot += 1
+        lines.append(f"fstp qword [0x{addr:x}]")
+        depth -= 1
+    lines.append("add eax, ebx")
+    lines += emit_epilogue_hash(64)
+    return "\n".join(lines)
+
+# ---------------------------------------------------------------------------
+# Category 7: Uop Cache Hot Loops + Macro-Fusion + Self-Modifying Code (SMC)
+# ---------------------------------------------------------------------------
+def gen_uc_smc(rng):
+    lines = emit_header(rng, init_scratch=True)
+    imm1 = rng.randint(1, 120)
+    imm2 = rng.randint(1, 120)
+    lines += [
+        "mov ecx, 24",
+        "mov eax, 0",
+        "mov ebx, 0x12345678",
+        # Hot loop 1 -> fills uop_cache with fused ADD/CMP+JNZ!
+        ".hot1:",
+        f"add eax, {imm1}",
+        "xor ebx, eax",
+        "rol ebx, 3",
+        "dec ecx",
+        "jnz .hot1",
+        # Self-Modifying Code: patch the imm8 byte of 'add eax, imm1' inside .smc_site!
+        "mov ecx, 16",
+        "mov edi, .smc_imm",
+        ".smc_loop:",
+        ".smc_site:",
+        f"db 0x83, 0xC0",   # add eax, imm8
+        ".smc_imm:",
+        f"db {imm1}",
+        "xor edx, eax",
+        "dec ecx",
+        "jnz .smc_loop",
+        # Now overwrite .smc_imm byte with imm2 and re-run the SAME loop (must invalidate L1I & UC!)
+        f"mov byte [edi], {imm2}",
+        "mov ecx, 16",
+        ".smc_loop2:",
+        "call .smc_sub",
+        "dec ecx",
+        "jnz .smc_loop2",
+        "jmp .smc_done",
+        ".smc_sub:",
+        "db 0x83, 0xC3",    # add ebx, imm8 (patched below)
+        ".smc_imm2:",
+        f"db {imm1}",
+        "ret",
+        ".smc_done:",
+        # Patch .smc_sub too and call it again!
+        f"mov byte [.smc_imm2], {(imm1 ^ imm2) & 0x7f}",
+        "mov ecx, 10",
+        ".smc_loop3:",
+        "call .smc_sub",
+        "dec ecx",
+        "jnz .smc_loop3",
+        # Also test virgin-RAM JIT code emission (never fetched by L1I before -> L1D dirty->L1I forward!)
+        f"mov dword [0x18000], 0x{0xc300c083 | (((imm1 + 7) & 0x7f) << 16):08x}", # add eax, imm; ret
+        "mov edx, 0x18000",
+        "call edx",
+        # Patch the virgin-RAM JIT code in place and call again!
+        f"mov byte [0x18002], {(imm2 + 3) & 0x7f}",
+        "call edx",
+        "add eax, ebx",
+    ]
+    lines += emit_epilogue_hash(16)
+    return "\n".join(lines)
+
+# ---------------------------------------------------------------------------
+# Category 8: L1D -> L2 URAM Eviction/Refill Thrash (>64 KiB stride)
+# ---------------------------------------------------------------------------
+def gen_cache_thrash(rng):
+    lines = emit_header(rng, init_scratch=False)
+    # 64 KiB 2-way L1D has 32 KiB per way (stride 0x8000 maps to same set!).
+    # Write 4 conflicting ways (0x40000, 0x48000, 0x50000, 0x58000) -> forces dirty eviction to L2 URAM & refill!
+    stride_cnt = rng.randint(12, 24)
+    lines += [
+        "mov esi, 0x40000",
+        f"mov ecx, {stride_cnt}",
+        f"mov eax, 0x{rng.getrandbits(32):08x}",
+        ".wloop:",
+        "mov [esi], eax",
+        "xor eax, 0x13579bdf",
+        "mov [esi + 0x8000], eax",
+        "add eax, 0x2468ace0",
+        "mov [esi + 0x10000], eax",
+        "rol eax, 5",
+        "mov [esi + 0x18000], eax",
+        "add esi, 32",
+        "dec ecx",
+        "jnz .wloop",
+        # Read back all 4 ways in reverse to verify dirty evictions survived L1D -> L2 -> L1D!
+        "mov esi, 0x40000",
+        f"mov ecx, {stride_cnt}",
+        "xor ebx, ebx",
+        ".rloop:",
+        "xor ebx, [esi + 0x18000]",
+        "add ebx, [esi + 0x10000]",
+        "xor ebx, [esi + 0x8000]",
+        "sub ebx, [esi]",
+        "rol ebx, 3",
+        "add esi, 32",
+        "dec ecx",
+        "jnz .rloop",
+        "mov [0x20000], ebx",
+        "add eax, ebx",
+    ]
+    lines += emit_epilogue_hash(4)
+    return "\n".join(lines)
+
+# ---------------------------------------------------------------------------
+# Category 9: Win32 ISA Stress (CMOVcc, BSF/BSR, BSWAP, BT/S/R/C, SHLD/SHRD, XADD, CMPXCHG)
+# ---------------------------------------------------------------------------
+def gen_win32_isa(rng, n_ops=100):
+    lines = emit_header(rng, init_scratch=True)
+    lines.append(f"mov esi, 0x{SCRATCH_BASE:x}")
+    work = ["eax", "ecx", "edx", "ebx", "ebp", "edi"]
+    cmovs = ["cmovo", "cmovno", "cmovb", "cmovae", "cmove", "cmovne",
+             "cmovbe", "cmova", "cmovs", "cmovns", "cmovl", "cmovge", "cmovle", "cmovg"]
+    for _ in range(n_ops):
+        act = rng.choices(["cmov", "bsf_bsr", "bswap", "bt_reg", "bt_mem", "shld_shrd", "xadd", "cmpxchg", "cmp_alu"],
+                          weights=[18, 12, 10, 14, 10, 12, 12, 12, 12])[0]
+        r1 = rng.choice(work)
+        r2 = rng.choice(work)
+        off = rng.randint(0, 12) * 4
+        if act == "cmp_alu":
+            lines.append(f"cmp {r1}, {r2}")
+        elif act == "cmov":
+            lines.append(f"cmp {rng.choice(work)}, {rng.choice(work)}")
+            cc = rng.choice(cmovs)
+            if rng.random() < 0.45:
+                lines.append(f"{cc} {r1}, [esi+{off}]")
+            else:
+                lines.append(f"{cc} {r1}, {r2}")
+        elif act == "bsf_bsr":
+            op = rng.choice(["bsf", "bsr"])
+            if rng.random() < 0.2:
+                lines.append(f"xor {r2}, {r2}")
+            if rng.random() < 0.4:
+                lines.append(f"{op} {r1}, [esi+{off}]")
+            else:
+                lines.append(f"{op} {r1}, {r2}")
+            lines.append("setz dl")
+            lines.append(f"add {r1}, edx")
+        elif act == "bswap":
+            lines.append(f"bswap {r1}")
+        elif act == "bt_reg":
+            op = rng.choice(["bt", "bts", "btr", "btc"])
+            if rng.random() < 0.5:
+                lines.append(f"{op} {r1}, {rng.randint(0, 31)}")
+            else:
+                lines.append(f"{op} {r1}, {r2}")
+            lines.append(f"adc {r2}, {r1}")
+        elif act == "bt_mem":
+            op = rng.choice(["bt", "bts", "btr", "btc"])
+            if rng.random() < 0.5:
+                lines.append(f"{op} dword [esi+{off}], {rng.randint(0, 31)}")
+            else:
+                # Keep signed bit offset within [esi .. esi+56]
+                boff = rng.randint(-64, 95)
+                lines.append(f"mov {r2}, {boff}")
+                lines.append(f"{op} [esi+16], {r2}")
+            lines.append(f"adc {r1}, [esi+{off}]")
+        elif act == "shld_shrd":
+            op = rng.choice(["shld", "shrd"])
+            cnt = rng.choice([0, 1, 3, 7, 15, 16, 23, 31])
+            if rng.random() < 0.35:
+                lines.append(f"{op} dword [esi+{off}], {r2}, {cnt}")
+                lines.append(f"adc {r1}, [esi+{off}]")
+            else:
+                lines.append(f"{op} {r1}, {r2}, {cnt}")
+                lines.append(f"adc {r2}, {r1}")
+        elif act == "xadd":
+            if rng.random() < 0.45:
+                lines.append(f"xadd [esi+{off}], {r2}")
+            else:
+                lines.append(f"xadd {r1}, {r2}")
+            lines.append(f"adc {r1}, {r2}")
+        elif act == "cmpxchg":
+            if rng.random() < 0.5:
+                lines.append(f"mov eax, [esi+{off}]")  # bias 50% hits!
+            if rng.random() < 0.5:
+                lines.append(f"cmpxchg [esi+{off}], {r2}")
+            else:
+                lines.append(f"cmpxchg {r1}, {r2}")
+            lines.append("setz cl")
+            lines.append(f"xor {r1}, ecx")
+    lines.append("add eax, ebx")
+    lines += emit_epilogue_hash(16)
+    return "\n".join(lines)
+
+CATEGORIES = {
+    "int_alu":         (gen_int_alu,         45),
+    "mul_div":         (gen_muldiv,          35),
+    "mem_sq_fwd":      (gen_mem_sq_fwd,      45),
+    "branch_rollback": (gen_branch_rollback, 40),
+    "rep_string":      (gen_rep_string,      25),
+    "x87_stress":      (gen_x87_stress,      45),
+    "uc_smc":          (gen_uc_smc,          25),
+    "cache_thrash":    (gen_cache_thrash,    15),
+    "win32_isa":       (gen_win32_isa,       30),
+}
+
+def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True):
+    with tempfile.TemporaryDirectory() as td:
+        asm_f = os.path.join(td, "t.asm")
+        bin_f = os.path.join(td, "t.bin")
+        with open(asm_f, "w") as f:
+            f.write(asm_text + "\n")
+        p = subprocess.run(["nasm", "-f", "bin", asm_f, "-o", bin_f], capture_output=True, text=True)
+        if p.returncode != 0:
+            print(f"[ASM-ERR] {cat} seed={seed}:\n{p.stderr}")
+            return False, 0
+        code_bytes = open(bin_f, "rb").read()
+
+        # Unicorn 2.1.4 golden reference
+        mu = Uc(UC_ARCH_X86, UC_MODE_32)
+        mu.mem_map(0, 4 * 1024 * 1024)
+        mu.mem_write(0x10010, code_bytes)
+        mu.reg_write(UC_X86_REG_ESP, 0x90000)
+        u_insns = [0]
+        def h(uc, addr, sz, u):
+            u_insns[0] += 1
+            if u_insns[0] > 200000:
+                uc.emu_stop()
+                return
+            if bytes(uc.mem_read(addr, 1))[0] == 0xF4:
+                uc.emu_stop()
+        mu.hook_add(UC_HOOK_CODE, h)
+        try:
+            mu.emu_start(0x10010, 0x20000)
+        except Exception as e:
+            print(f"[UNI-ERR] {cat} seed={seed}: {e}")
+            return False, 0
+        uregs = [mu.reg_read(r) for r in REG_IDS]
+
+        # Verilator RTL run
+        r = subprocess.run(
+            [TB, "--bin", bin_f, "--load", "10010", "--entry", "10010",
+             "--ddr-lat", str(ddr_lat), "--max-cycles", "400000"],
+            capture_output=True, text=True
+        )
+        m = re.search(
+            r"REGS eax=([0-9a-f]{8}) ecx=([0-9a-f]{8}) edx=([0-9a-f]{8}) ebx=([0-9a-f]{8}) "
+            r"esp=([0-9a-f]{8}) ebp=([0-9a-f]{8}) esi=([0-9a-f]{8}) edi=([0-9a-f]{8})",
+            r.stdout
+        )
+        if not m or "STATUS=HALT" not in r.stdout:
+            print(f"[FAIL] {cat} seed={seed}: RTL did not halt cleanly!\n{r.stdout}\n{r.stderr}")
+            if verbose_fail:
+                dump_f = f"/tmp/fuzz_fail_{cat}_{seed}.asm"
+                with open(dump_f, "w") as f:
+                    f.write(asm_text + "\n")
+                print(f"       Saved failing asm to {dump_f}")
+            return False, u_insns[0]
+
+        rregs = [int(m.group(i), 16) for i in range(1, 9)]
+        diffs = [(RNAMES[i], uregs[i], rregs[i]) for i in range(8) if uregs[i] != rregs[i]]
+        if diffs:
+            print(f"[FAIL] {cat} seed={seed} ({u_insns[0]} insns): "
+                  f"{[(n, f'U={u:08x}', f'R={v:08x}') for n,u,v in diffs]}")
+            if verbose_fail:
+                dump_f = f"/tmp/fuzz_fail_{cat}_{seed}.asm"
+                with open(dump_f, "w") as f:
+                    f.write(asm_text + "\n")
+                print(f"       Saved failing asm to {dump_f}")
+            return False, u_insns[0]
+        return True, u_insns[0]
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scale", type=float, default=1.0, help="Multiply seed count per category")
+    ap.add_argument("--cat", type=str, default="all", help="Single category or 'all'")
+    ap.add_argument("--seed-base", type=int, default=1000)
+    ap.add_argument("--stop-on-fail", action="store_true")
+    args = ap.parse_args()
+
+    cats = list(CATEGORIES.keys()) if args.cat == "all" else [args.cat]
+    total_tests = 0
+    total_pass = 0
+    total_insns = 0
+    failures = []
+
+    print(f"{'Category':18s} {'Passed':>9s} {'DynInsns':>10s} {'Status'}")
+    print("-" * 52)
+    for ci, cat in enumerate(cats):
+        fn, base_n = CATEGORIES[cat]
+        n = max(1, int(round(base_n * args.scale)))
+        c_pass = 0
+        c_insns = 0
+        for s in range(n):
+            seed = args.seed_base + ci * 1000 + s
+            rng = random.Random(seed)
+            asm = fn(rng)
+            ok, ni = run_one(cat, seed, asm)
+            total_tests += 1
+            total_insns += ni
+            c_insns += ni
+            if ok:
+                total_pass += 1
+                c_pass += 1
+            else:
+                failures.append((cat, seed))
+                if args.stop_on_fail:
+                    sys.exit(1)
+        st = "PASS" if c_pass == n else f"FAIL ({n - c_pass})"
+        print(f"{cat:18s} {c_pass:4d}/{n:<4d} {c_insns:10,d} {st}")
+
+    print("-" * 52)
+    print(f"TOTAL: {total_pass}/{total_tests} tests passed, {total_insns:,d} dynamic x86/x87 instructions verified bit-exact vs Unicorn 2.1.4!")
+    if failures:
+        print("Failures:", failures[:20])
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()

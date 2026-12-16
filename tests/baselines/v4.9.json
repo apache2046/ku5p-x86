@@ -1,0 +1,311 @@
+{
+  "version": "v4.9",
+  "ddr_lat": 25,
+  "fmax_mhz": 187.90,
+  "probes": {
+    "u_alu_dep": {
+      "kcyc": 2087,
+      "kinsns": 3015,
+      "ipc": 1.4447,
+      "misp": 0.4,
+      "val": 1.0435,
+      "unit": "cyc/op"
+    },
+    "u_alu_ilp": {
+      "kcyc": 1361,
+      "kinsns": 4020,
+      "ipc": 2.9537,
+      "misp": 0.25,
+      "val": 0.4253125,
+      "unit": "ops/cyc_inv"
+    },
+    "u_inc_cf_loop": {
+      "kcyc": 4293,
+      "kinsns": 4017,
+      "ipc": 0.9357,
+      "misp": 0.6,
+      "val": 8.586,
+      "unit": "cyc/iter"
+    },
+    "u_ld_use_l1": {
+      "kcyc": 3139,
+      "kinsns": 1523,
+      "ipc": 0.4852,
+      "misp": 0.4,
+      "val": 3.139,
+      "unit": "cyc/ld"
+    },
+    "u_ld_bw": {
+      "kcyc": 2656,
+      "kinsns": 2514,
+      "ipc": 0.9465,
+      "misp": 0.4,
+      "val": 1.328,
+      "unit": "cyc/ld"
+    },
+    "u_st_ld_fwd": {
+      "kcyc": 2109,
+      "kinsns": 2516,
+      "ipc": 1.193,
+      "misp": 0.4,
+      "val": 4.218,
+      "unit": "cyc/fwd"
+    },
+    "u_fadd_lat": {
+      "kcyc": 4887,
+      "kinsns": 1218,
+      "ipc": 0.2492,
+      "misp": 0.49,
+      "val": 6.10875,
+      "unit": "cyc/fadd"
+    },
+    "u_fmul_lat": {
+      "kcyc": 4887,
+      "kinsns": 1218,
+      "ipc": 0.2492,
+      "misp": 0.49,
+      "val": 6.10875,
+      "unit": "cyc/fmul"
+    },
+    "u_fld_fmul_fadd": {
+      "kcyc": 4910,
+      "kinsns": 1223,
+      "ipc": 0.2491,
+      "misp": 0.49,
+      "val": 12.275,
+      "unit": "cyc/horner"
+    },
+    "u_fdiv_lat": {
+      "kcyc": 1627,
+      "kinsns": 320,
+      "ipc": 0.1967,
+      "misp": 3.64,
+      "val": 16.27,
+      "unit": "cyc/fdiv"
+    },
+    "u_fldcw_burst": {
+      "kcyc": 7008,
+      "kinsns": 2219,
+      "ipc": 0.3166,
+      "misp": 0.5,
+      "val": 35.04,
+      "unit": "cyc/cast"
+    },
+    "u_br_misp_lat": {
+      "kcyc": 2661,
+      "kinsns": 2849,
+      "ipc": 1.0707,
+      "misp": 20.04,
+      "val": 10.39453125,
+      "unit": "cyc/iter"
+    },
+    "u_rep_movsd_48b": {
+      "kcyc": 9044,
+      "kinsns": 3415,
+      "ipc": 0.3776,
+      "misp": 0.19,
+      "val": 45.22,
+      "unit": "cyc/copy48"
+    },
+    "u_rep_movsd_4k": {
+      "kcyc": 11363,
+      "kinsns": 1041,
+      "ipc": 0.0916,
+      "misp": 0.1,
+      "val": 11.0966796875,
+      "unit": "cyc/dword"
+    }
+  },
+  "macro": {
+    "alu4": {
+      "pass": true,
+      "ebx": "0c535de4",
+      "kcyc": 196690,
+      "kinsns": 655391,
+      "ipc": 3.3321,
+      "misp_pct": 0.0,
+      "l2h": 0,
+      "l2m": 2
+    },
+    "byte-copy": {
+      "pass": true,
+      "ebx": "59d78fc5",
+      "kcyc": 161896,
+      "kinsns": 196623,
+      "ipc": 1.2145,
+      "misp_pct": 0.0,
+      "l2h": 17,
+      "l2m": 1025
+    },
+    "byte-flags": {
+      "pass": true,
+      "ebx": "59d78fc5",
+      "kcyc": 161910,
+      "kinsns": 196623,
+      "ipc": 1.2144,
+      "misp_pct": 0.0,
+      "l2h": 17,
+      "l2m": 1025
+    },
+    "byte-table": {
+      "pass": true,
+      "ebx": "4d3d67c5",
+      "kcyc": 261225,
+      "kinsns": 229382,
+      "ipc": 0.8781,
+      "misp_pct": 0.0,
+      "l2h": 17,
+      "l2m": 1026
+    },
+    "copy8": {
+      "pass": true,
+      "ebx": "5e0ace18",
+      "kcyc": 667653,
+      "kinsns": 76810,
+      "ipc": 0.115,
+      "misp_pct": 0.0,
+      "l2h": 20227,
+      "l2m": 9603
+    },
+    "bits3": {
+      "pass": true,
+      "ebx": "580cfd6d",
+      "kcyc": 1277633,
+      "kinsns": 1288110,
+      "ipc": 1.0082,
+      "misp_pct": 0.0,
+      "l2h": 1104,
+      "l2m": 5
+    },
+    "sort8111": {
+      "pass": true,
+      "ebx": "a093e03d",
+      "kcyc": 1382984,
+      "kinsns": 2216624,
+      "ipc": 1.6028,
+      "misp_pct": 11.38,
+      "l2h": 0,
+      "l2m": 393
+    },
+    "idea4000": {
+      "pass": true,
+      "ebx": "cdc18ec4",
+      "kcyc": 480770,
+      "kinsns": 679001,
+      "ipc": 1.4123,
+      "misp_pct": 0.03,
+      "l2h": 0,
+      "l2m": 18
+    },
+    "huff5000": {
+      "pass": true,
+      "ebx": "f212b3c3",
+      "kcyc": 942578,
+      "kinsns": 1303128,
+      "ipc": 1.3825,
+      "misp_pct": 5.46,
+      "l2h": 0,
+      "l2m": 28
+    },
+    "emu3000": {
+      "pass": true,
+      "ebx": "6a8cfb8d",
+      "kcyc": 16608117,
+      "kinsns": 23835518,
+      "ipc": 1.4352,
+      "misp_pct": 7.71,
+      "l2h": 14759,
+      "l2m": 2374
+    },
+    "ray96": {
+      "pass": true,
+      "ebx": "0ad27b16",
+      "kcyc": 781255,
+      "kinsns": 414612,
+      "ipc": 0.5307,
+      "misp_pct": 1.47,
+      "l2h": 0,
+      "l2m": 228
+    },
+    "nb_strsort": {
+      "pass": true,
+      "ebx": "ebbc7b8e",
+      "kcyc": 31119111,
+      "kinsns": 37764159,
+      "ipc": 1.2135,
+      "misp_pct": 0.27,
+      "l2h": 0,
+      "l2m": 59
+    },
+    "nb_bitfield": {
+      "pass": true,
+      "ebx": "c3d630d6",
+      "kcyc": 18332537,
+      "kinsns": 18892967,
+      "ipc": 1.0306,
+      "misp_pct": 0.0,
+      "l2h": 1998,
+      "l2m": 6
+    },
+    "nb_assign": {
+      "pass": true,
+      "ebx": "8b8b7039",
+      "kcyc": 74313666,
+      "kinsns": 118121678,
+      "ipc": 1.5895,
+      "misp_pct": 1.79,
+      "l2h": 15512,
+      "l2m": 731
+    },
+    "nb_fourier": {
+      "pass": true,
+      "ebx": "7c5f0c71",
+      "kcyc": 28208937,
+      "kinsns": 11175213,
+      "ipc": 0.3962,
+      "misp_pct": 0.81,
+      "l2h": 0,
+      "l2m": 80
+    },
+    "nb_nnet": {
+      "pass": true,
+      "ebx": "bc86f5b9",
+      "kcyc": 236673079,
+      "kinsns": 89041567,
+      "ipc": 0.3762,
+      "misp_pct": 0.45,
+      "l2h": 0,
+      "l2m": 334
+    },
+    "nb_lu": {
+      "pass": true,
+      "ebx": "e88131de",
+      "kcyc": 3164946,
+      "kinsns": 3021940,
+      "ipc": 0.9548,
+      "misp_pct": 1.39,
+      "l2h": 9818,
+      "l2m": 72
+    },
+    "dhrystone": {
+      "pass": true,
+      "ebx": "081bb5b6",
+      "kcyc": 2339356,
+      "kinsns": 2575363,
+      "ipc": 1.1009,
+      "misp_pct": 0.0,
+      "l2h": 0,
+      "l2m": 41
+    },
+    "coremark_algo": {
+      "pass": true,
+      "ebx": "19c02f24",
+      "kcyc": 558182,
+      "kinsns": 1004242,
+      "ipc": 1.7991,
+      "misp_pct": 2.34,
+      "l2h": 0,
+      "l2m": 141
+    }
+  }
+}

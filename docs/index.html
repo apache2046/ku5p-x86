@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ku5p-x86 — 3-Wide OoO x86-32 + Dual-Issue ext80 x87 Core for XCKU5P</title>
+  <meta name="description" content="Clean-slate 3-wide superscalar out-of-order x86-32 + dual-issue 80-bit x87 softcore in SystemVerilog for AMD/Xilinx XCKU5P FPGA: 192.20 MHz post-route, TAGE-SC-L, 1024-uop cache, 1 MiB URAM L2, 459/459 Unicorn verified." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <span class="brand-chip">x86</span>
+        <span>ku5p-x86</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#arch" data-i18n="nav_arch">Architecture</a>
+        <a href="#benchmarks" data-i18n="nav_bench">Benchmarks</a>
+        <a href="#fpga" data-i18n="nav_fpga">XCKU5P &amp; Timing</a>
+        <a href="#era" data-i18n="nav_era">Iso-Freq Era</a>
+        <a href="#verify" data-i18n="nav_verify">Verification</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="langToggle" class="btn btn-lang" type="button">中文</button>
+        <a class="btn btn-primary" href="https://github.com/apache2046/ku5p-x86" target="_blank" rel="noopener">GitHub ↗</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="eyebrow" data-i18n="eyebrow">v5.6 · XCKU5P-2 · 192.20 MHz Post-Route · 459/459 Unicorn Bit-Exact</div>
+        <h1 data-i18n="hero_title">Clean-Slate 3-Wide Out-of-Order x86-32 + Dual-Issue ext80 x87 Core for FPGA</h1>
+        <p class="hero-sub" data-i18n="hero_sub">17 SystemVerilog modules (18,785 lines) engineered from scratch for AMD/Xilinx Kintex UltraScale+ (XCKU5P)...</p>
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="#arch" data-i18n="cta_arch">Explore Microarchitecture</a>
+          <a class="btn" href="#benchmarks" data-i18n="cta_bench">19-Benchmark Explorer</a>
+          <a class="btn" href="https://github.com/apache2046/ku5p-x86" target="_blank" rel="noopener" data-i18n="cta_repo">View on GitHub</a>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-label" data-i18n="kpi_fmax_lbl">Post-Route Fmax</div>
+            <div class="kpi-value c-emerald">192.20 MHz</div>
+            <div class="kpi-sub" data-i18n="kpi_fmax_sub">Vivado 2025.2 OOC · 0 Hold / 0 PW</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label" data-i18n="kpi_int_lbl">nbench INT Index</div>
+            <div class="kpi-value c-cyan">1.960</div>
+            <div class="kpi-sub" data-i18n="kpi_int_sub">10.20 / GHz · 2.38× K6-2/MHz</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label" data-i18n="kpi_fp_lbl">nbench FP (ext80)</div>
+            <div class="kpi-value c-rose">2.343</div>
+            <div class="kpi-sub" data-i18n="kpi_fp_sub">12.19 / GHz · 2.84× K6-2/MHz</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label" data-i18n="kpi_dhry_lbl">Dhrystone 2.1</div>
+            <div class="kpi-value c-purple">1.986 /MHz</div>
+            <div class="kpi-sub" data-i18n="kpi_dhry_sub">381.8 DMIPS @ 192.20 MHz</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label" data-i18n="kpi_lut_lbl">XCKU5P CLB LUTs</div>
+            <div class="kpi-value c-amber">61.15%</div>
+            <div class="kpi-sub" data-i18n="kpi_lut_sub">132,667 / 216,960 · 0 Latches</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label" data-i18n="kpi_fuzz_lbl">Unicorn 2.1.4 Fuzz</div>
+            <div class="kpi-value c-teal">459 / 459</div>
+            <div class="kpi-sub" data-i18n="kpi_fuzz_sub">419,114 dynamic insns bit-exact</div>
+          </div>
+        </div>
+
+        <div class="notice" data-i18n-html="notice_html"></div>
+      </div>
+    </section>
+
+    <!-- 01. Architecture -->
+    <section id="arch">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-tag" data-i18n="arch_tag">01 / Microarchitecture</div>
+          <h2 data-i18n="arch_h2">3-Wide Superscalar OoO Pipeline + Dual-Issue True 80-Bit x87</h2>
+          <p data-i18n="arch_p"></p>
+        </div>
+
+        <div class="figure-card">
+          <img class="zoomable" src="assets/microarchitecture.svg" alt="ku5p-x86 v5.6 Microarchitecture Block Diagram" />
+          <div class="figure-cap">
+            <span data-i18n="cap_uarch"></span>
+            <span data-i18n="zoom_hint"></span>
+          </div>
+        </div>
+
+        <div id="subsysTabs" class="subsys-tabs"></div>
+        <div id="subsysPanel" class="subsys-panel"></div>
+      </div>
+    </section>
+
+    <!-- 02. Benchmarks -->
+    <section id="benchmarks">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-tag" data-i18n="bench_tag">02 / Benchmarks</div>
+          <h2 data-i18n="bench_h2">19-Workload Performance Progression (v4.9 → v5.6)</h2>
+          <p data-i18n="bench_p"></p>
+        </div>
+
+        <div class="figure-card">
+          <img class="zoomable" src="assets/benchmarks_comparison.svg" alt="Benchmarks and Iso-Frequency Era Comparison" />
+          <div class="figure-cap">
+            <span data-i18n="cap_bench"></span>
+            <span data-i18n="zoom_hint"></span>
+          </div>
+        </div>
+
+        <div class="controls">
+          <div class="pill-group">
+            <button class="pill active" data-cat="all" data-i18n="f_all">All 19</button>
+            <button class="pill" data-cat="int" data-i18n="f_int">nbench INT</button>
+            <button class="pill" data-cat="mem" data-i18n="f_mem">nbench MEM</button>
+            <button class="pill" data-cat="fp" data-i18n="f_fp">nbench FP</button>
+            <button class="pill" data-cat="std" data-i18n="f_std">Dhry / CM / C-Ray</button>
+          </div>
+          <div class="pill-group">
+            <button class="pill active" data-metric="real" data-i18n="m_real">Real Speedup (@Fmax)</button>
+            <button class="pill" data-metric="ipc" data-i18n="m_ipc">v5.6 IPC</button>
+            <button class="pill" data-metric="cyc" data-i18n="m_cyc">Cycle Speedup</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="th_bench">Benchmark</th>
+                <th data-i18n="th_cat">Category</th>
+                <th class="num" data-i18n="th_v49">v4.9 Cyc</th>
+                <th class="num" data-i18n="th_v56">v5.6 Cyc</th>
+                <th class="num" data-i18n="th_ipc">v5.6 IPC</th>
+                <th class="num" data-i18n="th_misp">Misp%</th>
+                <th class="num" data-i18n="th_real">Real Gain</th>
+                <th data-i18n="th_vis">Visual</th>
+              </tr>
+            </thead>
+            <tbody id="benchTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03. FPGA Floorplan & Timing -->
+    <section id="fpga">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-tag" data-i18n="fpga_tag">03 / Physical Implementation</div>
+          <h2 data-i18n="fpga_h2">XCKU5P 8-Pblock Die Floorplan &amp; Vivado 2025.2 Timing Closure</h2>
+          <p data-i18n="fpga_p"></p>
+        </div>
+
+        <div class="figure-card">
+          <img class="zoomable" src="assets/ku5p_floorplan.svg" alt="XCKU5P 4x4 Clock Region 8-Pblock Floorplan" />
+          <div class="figure-cap">
+            <span data-i18n="cap_floor"></span>
+            <span data-i18n="zoom_hint"></span>
+          </div>
+        </div>
+
+        <div class="figure-card">
+          <img class="zoomable" src="assets/timing_convergence.svg" alt="Vivado 2025.2 Timing Closure Convergence" />
+          <div class="figure-cap">
+            <span data-i18n="cap_conv"></span>
+            <span data-i18n="zoom_hint"></span>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3 class="c-cyan" data-i18n="lesson1_t"></h3>
+            <p data-i18n="lesson1_p"></p>
+          </div>
+          <div class="card">
+            <h3 class="c-emerald" data-i18n="lesson2_t"></h3>
+            <p data-i18n="lesson2_p"></p>
+          </div>
+          <div class="card">
+            <h3 class="c-purple" data-i18n="lesson3_t"></h3>
+            <p data-i18n="lesson3_p"></p>
+          </div>
+          <div class="card">
+            <h3 class="c-amber" data-i18n="lesson4_t"></h3>
+            <p data-i18n="lesson4_p"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 04. Iso-Frequency Comparison -->
+    <section id="era">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-tag" data-i18n="era_tag">04 / Iso-Frequency Context</div>
+          <h2 data-i18n="era_h2">How Does ku5p-x86 Compare Per-MHz Against Intel &amp; AMD CPUs?</h2>
+          <p data-i18n="era_p"></p>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <h3 class="c-emerald" data-i18n="era_c1_t"></h3>
+            <p data-i18n="era_c1_p"></p>
+          </div>
+          <div class="card">
+            <h3 class="c-cyan" data-i18n="era_c2_t"></h3>
+            <p data-i18n="era_c2_p"></p>
+          </div>
+          <div class="card">
+            <h3 class="c-rose" data-i18n="era_c3_t"></h3>
+            <p data-i18n="era_c3_p"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 05. Verification & Quick Start -->
+    <section id="verify">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-tag" data-i18n="ver_tag">05 / Scientific Verification &amp; Quick Start</div>
+          <h2 data-i18n="ver_h2">Dual-Suite Regression Gate &amp; One-Command Reproduction</h2>
+          <p data-i18n="ver_p"></p>
+        </div>
+
+        <div class="grid-4" style="margin-bottom: 22px;">
+          <div class="card">
+            <h3 class="c-emerald" data-i18n="v1_t"></h3>
+            <p data-i18n="v1_p"></p>
+          </div>
+          <div class="card">
+            <h3 class="c-cyan" data-i18n="v2_t"></h3>
+            <p data-i18n="v2_p"></p>
+          </div>
+          <div class="card">
+            <h3 class="c-purple" data-i18n="v3_t"></h3>
+            <p data-i18n="v3_p"></p>
+          </div>
+          <div class="card">
+            <h3 class="c-amber" data-i18n="v4_t"></h3>
+            <p data-i18n="v4_p"></p>
+          </div>
+        </div>
+
+        <div class="code-block">
+          <button id="copyCmdBtn" class="btn copy-btn" type="button" data-i18n="copy">Copy</button>
+          <pre id="quickCmd" style="margin:0;">git clone https://github.com/apache2046/ku5p-x86.git
+cd ku5p-x86
+
+# 1. Verilator -Wall (0 warnings) + 5 unit tests + 33 conformance runs (~15s)
+make smoke
+
+# 2. Full Unicorn 2.1.4 bit-exact fuzz gate (459 tests / 419,114 dynamic insns)
+make fuzz
+
+# 3. 14 microarchitectural single-factor probes &amp; full 19-benchmark suite vs v5.6
+make probes
+make bench-full
+
+# 4. Vivado 2025.2 XCKU5P OOC synthesis + 8-Pblock P&amp;R (~1h 01m)
+cd synth &amp;&amp; vivado -mode batch -nojournal -nolog -source build_ku5p.tcl</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <span data-i18n="footer_l"></span>
+      <span data-i18n="footer_r"></span>
+    </div>
+  </footer>
+
+  <div id="lightbox" class="lightbox" role="dialog" aria-label="Zoomed diagram">
+    <img id="lightboxImg" src="" alt="" />
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,169 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070d19"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="680" rx="16" fill="url(#bg2)"/>
+  <rect x="1" y="1" width="1198" height="678" rx="15" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="42" fill="#f8fafc" font-size="21" font-weight="700">XCKU5P 4×4 Clock-Region Physical Floorplan (k62_ku5p_pblocks.xdc)</text>
+  <text x="36" y="65" fill="#94a3b8" font-size="13">Device: xcku5p-ffvb676-2-i  |  All 16 Clock Regions Active · Zero CR &gt; 65% LUT Utilization · 7 Top-Level Pblocks + Nested X1Y2 ALU0 Pblock</text>
+
+  <!-- Die Frame (Left side: x=54..794, y=94..634 -> 4 cols x 180px, 4 rows x 126px) -->
+  <rect x="46" y="88" width="756" height="552" rx="12" fill="#09101f" stroke="#334155" stroke-width="2"/>
+
+  <!-- Column headers X0..X3 -->
+  <g font-size="12" font-weight="700" fill="#64748b" text-anchor="middle">
+    <text x="152" y="109">CLOCKREGION X0</text>
+    <text x="336" y="109">CLOCKREGION X1</text>
+    <text x="520" y="109">CLOCKREGION X2 (URAM)</text>
+    <text x="704" y="109">CLOCKREGION X3 (DSP)</text>
+  </g>
+  <!-- Row headers Y3..Y0 -->
+  <g font-size="12" font-weight="700" fill="#64748b" text-anchor="middle">
+    <text x="62" y="176" transform="rotate(-90 62 176)">Y3</text>
+    <text x="62" y="302" transform="rotate(-90 62 302)">Y2</text>
+    <text x="62" y="428" transform="rotate(-90 62 428)">Y1</text>
+    <text x="62" y="554" transform="rotate(-90 62 554)">Y0</text>
+  </g>
+
+  <!-- 16 Base Grid Cells (x0=76, colW=176, gap=6 -> cols at 76, 258, 440, 622; rows at 120, 246, 372, 498, h=118) -->
+  <g fill="#0f172a" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4">
+    <!-- Row Y3 -->
+    <rect x="76" y="120" width="176" height="118" rx="6"/><rect x="258" y="120" width="176" height="118" rx="6"/>
+    <rect x="440" y="120" width="176" height="118" rx="6"/><rect x="622" y="120" width="170" height="118" rx="6"/>
+    <!-- Row Y2 -->
+    <rect x="76" y="246" width="176" height="118" rx="6"/><rect x="258" y="246" width="176" height="118" rx="6"/>
+    <rect x="440" y="246" width="176" height="118" rx="6"/><rect x="622" y="246" width="170" height="118" rx="6"/>
+    <!-- Row Y1 -->
+    <rect x="76" y="372" width="176" height="118" rx="6"/><rect x="258" y="372" width="176" height="118" rx="6"/>
+    <rect x="440" y="372" width="176" height="118" rx="6"/><rect x="622" y="372" width="170" height="118" rx="6"/>
+    <!-- Row Y0 -->
+    <rect x="76" y="498" width="176" height="118" rx="6"/><rect x="258" y="498" width="176" height="118" rx="6"/>
+    <rect x="440" y="498" width="176" height="118" rx="6"/><rect x="622" y="498" width="170" height="118" rx="6"/>
+  </g>
+
+  <!-- PBLOCK 7: pblock_be (X0Y2:X2Y3 + X3Y3) — L-polygon -->
+  <path d="M 80 124 L 788 124 L 788 234 L 612 234 L 612 360 L 80 360 Z" fill="#581c87" fill-opacity="0.38" stroke="#a855f7" stroke-width="2.2" stroke-linejoin="round"/>
+  <text x="94" y="149" fill="#e9d5ff" font-size="15" font-weight="700">pblock_be  (u_be: 3-Wide OoO Backend)</text>
+  <text x="94" y="169" fill="#d8b4fe" font-size="12">7 CRs (X0Y2:X2Y3 + X3Y3) · 55,334 LUTs · 4,700 LUTRAM · 13,950 FFs</text>
+  <text x="94" y="188" fill="#cbd5e1" font-size="11.5">64 ROB · 16 Ckpt · 3-Cluster LVT PRF · 7 Split IQs · Post-Route: 192.2 MHz (-0.652 ns)</text>
+
+  <!-- PBLOCK 8: Nested pblock_alu0 inside X1Y2 -->
+  <rect x="266" y="254" width="160" height="98" rx="8" fill="#065f46" fill-opacity="0.65" stroke="#34d399" stroke-width="2"/>
+  <text x="346" y="278" fill="#6ee7b7" font-size="13" font-weight="700" text-anchor="middle">pblock_alu0 (Nested)</text>
+  <text x="346" y="296" fill="#d1fae5" font-size="11" text-anchor="middle">X1Y2 · Abuts u_bpu &amp; u_fe</text>
+  <text x="346" y="314" fill="#a7f3d0" font-size="10.5" text-anchor="middle">u_alu0 + redirect_pc_q</text>
+  <text x="346" y="330" fill="#a7f3d0" font-size="10.5" text-anchor="middle">Kills 1.15 ns cross-CR wire</text>
+
+  <!-- PBLOCK 6: pblock_muldiv inside X2Y2 -->
+  <rect x="448" y="254" width="156" height="98" rx="8" fill="#0f766e" fill-opacity="0.55" stroke="#2dd4bf" stroke-width="1.8"/>
+  <text x="526" y="278" fill="#99f6e4" font-size="13" font-weight="700" text-anchor="middle">pblock_muldiv</text>
+  <text x="526" y="296" fill="#ccfbf1" font-size="11" text-anchor="middle">X2Y2 · 4×DSP48E2</text>
+  <text x="526" y="314" fill="#cbd5e1" font-size="10.5" text-anchor="middle">1,326 LUTs · 491 FFs</text>
+  <text x="526" y="332" fill="#5eead4" font-size="11" font-weight="700" text-anchor="middle">208.1 MHz</text>
+
+  <!-- PBLOCK 5: pblock_fpu (X3Y1:X3Y2) -->
+  <rect x="626" y="250" width="162" height="236" rx="8" fill="#881337" fill-opacity="0.48" stroke="#fb7185" stroke-width="2.2"/>
+  <text x="707" y="278" fill="#fecdd3" font-size="14" font-weight="700" text-anchor="middle">pblock_fpu</text>
+  <text x="707" y="298" fill="#fda4af" font-size="11.5" text-anchor="middle">u_fpu (Dual ext80 x87)</text>
+  <text x="707" y="324" fill="#ffe4e6" font-size="11" text-anchor="middle">X3Y1 : X3Y2</text>
+  <text x="707" y="346" fill="#ffe4e6" font-size="11" text-anchor="middle">10,969 LUTs · 5,390 FFs</text>
+  <text x="707" y="368" fill="#fda4af" font-size="11.5" font-weight="700" text-anchor="middle">49 DSP48E2 + 8 RAMB36</text>
+  <text x="707" y="394" fill="#cbd5e1" font-size="10.5" text-anchor="middle">Abuts u_be (Y2/Y3)</text>
+  <text x="707" y="410" fill="#cbd5e1" font-size="10.5" text-anchor="middle">&amp; u_lsu (X3Y0/X2Y1)</text>
+  <text x="707" y="458" fill="#fb7185" font-size="13" font-weight="700" text-anchor="middle">194.3 MHz</text>
+
+  <!-- PBLOCK 2: pblock_fe (X0Y0:X1Y1) -->
+  <rect x="80" y="376" width="350" height="236" rx="8" fill="#1e3a8a" fill-opacity="0.42" stroke="#3b82f6" stroke-width="2.2"/>
+  <text x="94" y="402" fill="#bfdbfe" font-size="14" font-weight="700">pblock_fe  (u_fe + u_l1i)</text>
+  <text x="94" y="422" fill="#93c5fd" font-size="11.5">X0Y0:X1Y1 · 1024-UC + 32K L1I</text>
+  <text x="94" y="534" fill="#e2e8f0" font-size="11.5">37,974 LUTs · 3,440 LUTRAM · 11,609 FFs</text>
+  <text x="94" y="554" fill="#93c5fd" font-size="11.5">29 RAMB36 (21 UC + 8 L1I)</text>
+  <text x="94" y="582" fill="#60a5fa" font-size="12.5" font-weight="700">u_fe: 192.2 MHz  |  u_l1i: 201.5 MHz</text>
+
+  <!-- PBLOCK 1: pblock_bpu inside X1Y1 -->
+  <rect x="266" y="384" width="156" height="100" rx="8" fill="#155e75" fill-opacity="0.68" stroke="#22d3ee" stroke-width="2"/>
+  <text x="344" y="408" fill="#67e8f9" font-size="13" font-weight="700" text-anchor="middle">pblock_bpu (u_bpu)</text>
+  <text x="344" y="426" fill="#cffafe" font-size="10.5" text-anchor="middle">X1Y1 · 6-Table TAGE-SC-L</text>
+  <text x="344" y="444" fill="#e2e8f0" font-size="10.5" text-anchor="middle">6,562 LUT · 6 R36 + 4 R18</text>
+  <text x="344" y="466" fill="#22d3ee" font-size="12" font-weight="700" text-anchor="middle">195.5 MHz</text>
+
+  <!-- PBLOCK 4: pblock_lsu (X2Y0:X3Y0 + X2Y1) -->
+  <path d="M 444 376 L 612 376 L 612 502 L 788 502 L 788 612 L 444 612 Z" fill="#92400e" fill-opacity="0.38" stroke="#f59e0b" stroke-width="2.2" stroke-linejoin="round"/>
+  <text x="458" y="528" fill="#fde68a" font-size="14" font-weight="700">pblock_lsu  (u_lsu + u_l1d)</text>
+  <text x="458" y="548" fill="#fef3c7" font-size="11.5">16,924 LUTs · 1,920 LUTRAM · 8,167 FFs</text>
+  <text x="458" y="566" fill="#fcd34d" font-size="11.5">32 RAMB36 + 4 RAMB18 (64K 4-Bank L1D)</text>
+  <text x="458" y="592" fill="#fbbf24" font-size="12" font-weight="700">u_lsu &amp; u_l1d: 192.2 MHz</text>
+
+  <!-- PBLOCK 3: pblock_l2 (X2Y0:X2Y1 URAM column) -->
+  <rect x="452" y="384" width="152" height="112" rx="8" fill="#713f12" fill-opacity="0.72" stroke="#eab308" stroke-width="2"/>
+  <text x="528" y="407" fill="#fef08a" font-size="13" font-weight="700" text-anchor="middle">pblock_l2 (u_l2)</text>
+  <text x="528" y="425" fill="#fef9c3" font-size="10.5" text-anchor="middle">X2Y0:X2Y1 URAM Col</text>
+  <text x="528" y="443" fill="#fde047" font-size="11" font-weight="700" text-anchor="middle">32 URAM288 (1 MiB)</text>
+  <text x="528" y="460" fill="#e2e8f0" font-size="10.5" text-anchor="middle">3,408 LUT · 16 R36</text>
+  <text x="528" y="481" fill="#fde047" font-size="12" font-weight="700" text-anchor="middle">230.8 MHz (+0.22 ns)</text>
+
+  <!-- Right Panel: Die Utilization & Closure Summary (x=822..1168) -->
+  <rect x="820" y="88" width="346" height="552" rx="12" fill="#0d1526" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="840" y="118" fill="#f8fafc" font-size="15" font-weight="700">Post-Route Sign-Off (out_v56)</text>
+  <text x="840" y="138" fill="#94a3b8" font-size="12">Vivado 2025.2 · OOC · Build time: 1h 01m</text>
+
+  <!-- Key Timing Card -->
+  <rect x="840" y="152" width="306" height="96" rx="8" fill="#071326" stroke="#38bdf8" stroke-width="1.3"/>
+  <text x="856" y="176" fill="#7dd3fc" font-size="12" font-weight="700">POST-ROUTE FREQUENCY</text>
+  <text x="856" y="210" fill="#f8fafc" font-size="28" font-weight="800">192.20 MHz</text>
+  <text x="856" y="232" fill="#cbd5e1" font-size="11.5">WNS -0.653 ns (@4.550 ns) · TNS -4,637 ns</text>
+  <text x="1032" y="176" fill="#34d399" font-size="11.5" font-weight="700">0 Hold · 0 PW</text>
+  <text x="1032" y="194" fill="#34d399" font-size="11.5" font-weight="700">0 Latches</text>
+
+  <!-- Resource Bars -->
+  <text x="840" y="276" fill="#e2e8f0" font-size="13" font-weight="700">XCKU5P Resource Utilization</text>
+
+  <!-- Bar 1: CLB LUTs -->
+  <text x="840" y="302" fill="#cbd5e1" font-size="11.5">CLB LUTs</text>
+  <text x="1146" y="302" fill="#f8fafc" font-size="11.5" font-weight="700" text-anchor="end">132,667 / 216,960 (61.2%)</text>
+  <rect x="840" y="310" width="306" height="12" rx="6" fill="#1e293b"/>
+  <rect x="840" y="310" width="187" height="12" rx="6" fill="#38bdf8"/>
+
+  <!-- Bar 2: URAM288 -->
+  <text x="840" y="344" fill="#cbd5e1" font-size="11.5">UltraRAM (URAM288)</text>
+  <text x="1146" y="344" fill="#f8fafc" font-size="11.5" font-weight="700" text-anchor="end">32 / 64 (50.0%)</text>
+  <rect x="840" y="352" width="306" height="12" rx="6" fill="#1e293b"/>
+  <rect x="840" y="352" width="153" height="12" rx="6" fill="#eab308"/>
+
+  <!-- Bar 3: Block RAM -->
+  <text x="840" y="386" fill="#cbd5e1" font-size="11.5">Block RAM (RAMB36 eq.)</text>
+  <text x="1146" y="386" fill="#f8fafc" font-size="11.5" font-weight="700" text-anchor="end">95 / 480 (19.8%)</text>
+  <rect x="840" y="394" width="306" height="12" rx="6" fill="#1e293b"/>
+  <rect x="840" y="394" width="61" height="12" rx="6" fill="#a855f7"/>
+
+  <!-- Bar 4: LUTRAM -->
+  <text x="840" y="428" fill="#cbd5e1" font-size="11.5">Distributed LUTRAM</text>
+  <text x="1146" y="428" fill="#f8fafc" font-size="11.5" font-weight="700" text-anchor="end">11,440 / 99,840 (11.5%)</text>
+  <rect x="840" y="436" width="306" height="12" rx="6" fill="#1e293b"/>
+  <rect x="840" y="436" width="35" height="12" rx="6" fill="#22d3ee"/>
+
+  <!-- Bar 5: FFs -->
+  <text x="840" y="470" fill="#cbd5e1" font-size="11.5">CLB Registers (FFs)</text>
+  <text x="1146" y="470" fill="#f8fafc" font-size="11.5" font-weight="700" text-anchor="end">47,797 / 433,920 (11.0%)</text>
+  <rect x="840" y="478" width="306" height="12" rx="6" fill="#1e293b"/>
+  <rect x="840" y="478" width="34" height="12" rx="6" fill="#34d399"/>
+
+  <!-- Bar 6: DSP48E2 -->
+  <text x="840" y="512" fill="#cbd5e1" font-size="11.5">DSP48E2 Slices</text>
+  <text x="1146" y="512" fill="#f8fafc" font-size="11.5" font-weight="700" text-anchor="end">53 / 1,824 (2.9%)</text>
+  <rect x="840" y="520" width="306" height="12" rx="6" fill="#1e293b"/>
+  <rect x="840" y="520" width="12" height="12" rx="6" fill="#fb7185"/>
+
+  <!-- Design Note -->
+  <rect x="840" y="550" width="306" height="74" rx="8" fill="#111827" stroke="#334155" stroke-width="1"/>
+  <text x="852" y="570" fill="#e2e8f0" font-size="11.5" font-weight="700">Why This Floorplan Works</text>
+  <text x="852" y="588" fill="#94a3b8" font-size="10.5">• Top-level (* keep_hierarchy *) prevents leakage</text>
+  <text x="852" y="604" fill="#94a3b8" font-size="10.5">• Nested X1Y2 pblock_alu0 abuts u_bpu &amp; u_fe</text>
+  <text x="852" y="620" fill="#94a3b8" font-size="10.5">• 4 core units balanced within 1 ps (192.2 MHz)</text>
+</svg>

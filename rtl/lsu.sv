@@ -1,0 +1,1078 @@
+// ============================================================================
+// lsu.sv — Non-Blocking Out-of-Order Load/Store Unit for x86_k62_ku5p (v3.3)
+// - 8-entry Load Queue (LQ) + 8-entry Store Queue (SQ)
+// - v3.3 High-Fmax Pipelining (targets 220+ MHz post-route on XCKU5P):
+//     * S0: Fast 3-LUT LQ pick -> L1D BRAM address launch (ZERO SQ compare in S0!)
+//     * S1: 8-entry parallel SQ forwarding tree (+1-entry last_st_q for concurrent
+//           sq_head drain) runs IN PARALLEL with L1D BRAM read -> merges into
+//           registered S2 integer writeback (`s2_ld_wb_q`) or x87_expand Stage 0!
+//     * S2: Pure FF `s2_ld_wb_q` drives `ld_int_wb` cleanly into `u_be`.
+//     * Zero-adder / zero-shifter L1D store commit port (pre-shifted at AGU write!).
+// ============================================================================
+module lsu (
+  input  logic                             clk,
+  input  logic                             rst,
+  input  logic                             flush,
+  input  logic                             smc_full_flush,
+  input  logic [x86_k62_pkg::ROB_SIZE-1:0] flush_mask,
+  input  logic [x86_k62_pkg::LQ_BITS:0]    ckpt_lq_tail,
+  input  logic [x86_k62_pkg::SQ_BITS:0]    ckpt_sq_tail,
+  // L1I confirmed F2 hit tracking for 0-false-positive Self-Modifying Code (SMC) detection
+  input  logic                             l1i_f1_req_in,
+  input  logic [31:0]                      l1i_f1_hash_in,
+
+  // Allocation from Rename/Dispatch (up to 3 uops/cycle)
+  input  logic [2:0]                       alloc_ld_en,
+  input  logic [x86_k62_pkg::ROB_BITS-1:0] alloc_ld_rob  [0:2],
+  input  logic [7:0]                       alloc_ld_pc_hash [0:2],
+  input  x86_k62_pkg::uop_op_t             alloc_ld_op   [0:2],
+  input  x86_k62_pkg::width_t              alloc_ld_w    [0:2],
+  input  logic [3:0]                       alloc_ld_cc   [0:2], // int: [0]=sext; fp: [1:0]=fmt
+  input  logic [x86_k62_pkg::PRF_BITS-1:0] alloc_ld_prd  [0:2],
+  input  logic                             alloc_ld_prd_en[0:2],
+  input  logic [x86_k62_pkg::FPRF_BITS-1:0]alloc_ld_fprd [0:2],
+  input  logic                             alloc_ld_fprd_en[0:2],
+  output logic [x86_k62_pkg::LQ_BITS-1:0]  alloc_lq_idx  [0:2],
+  output logic [x86_k62_pkg::LQ_BITS:0]    cur_lq_tail,
+  output logic [x86_k62_pkg::LQ_BITS:0]    lq_free_cnt,
+
+  input  logic [2:0]                       alloc_st_en,
+  input  logic [x86_k62_pkg::ROB_BITS-1:0] alloc_st_rob  [0:2],
+  input  x86_k62_pkg::width_t              alloc_st_w    [0:2],
+  output logic [x86_k62_pkg::SQ_BITS-1:0]  alloc_sq_idx  [0:2],
+  output logic [x86_k62_pkg::SQ_BITS:0]    cur_sq_tail,
+  output logic [x86_k62_pkg::SQ_BITS:0]    sq_free_cnt,
+
+  // Dual AGU Issue from IQ_LD & IQ_ST (1 Load + 1 Store in parallel per cycle!)
+  input  logic                             agu_ld_valid,
+  input  logic [x86_k62_pkg::LQ_BITS-1:0]  agu_ld_lq_idx,
+  input  logic [31:0]                      agu_ld_addr,
+  input  logic [27:0]                      agu_ld_addr_hi_p1,
+
+  input  logic                             agu_st_valid,
+  input  logic [x86_k62_pkg::SQ_BITS-1:0]  agu_st_sq_idx,
+  input  logic [31:0]                      agu_st_addr,
+  input  logic [31:0]                      agu_st_addr_p3,
+  input  logic [31:0]                      agu_st_wdata,
+
+  // Store Retirement from ROB (up to 3 stores committed per cycle)
+  input  logic [1:0]                       ret_st_cnt,
+  // Load Retirement from ROB (frees LQ head entries in order)
+  input  logic [1:0]                       ret_ld_cnt,
+
+  // Store completion notification to ROB (store address & data ready -> ROB can commit!)
+  output logic                             st_ready_valid,
+  output logic [x86_k62_pkg::ROB_BITS-1:0] st_ready_rob,
+  output logic                             st_ready_smc,
+  // Speculative load memory-ordering violation notification to ROB (1-cycle pure-FF pipelined!)
+  output logic                             viol_chk_busy,
+  output logic [x86_k62_pkg::ROB_BITS-1:0] viol_chk_rob,
+  output logic                             mem_viol_valid,
+  output logic [x86_k62_pkg::ROB_BITS-1:0] mem_viol_rob,
+
+  // L1D Cache Interface
+  output logic                             l1d_ld_req,
+  output logic [31:0]                      l1d_ld_addr,
+  input  logic                             l1d_ld_resp_valid,
+  input  logic                             l1d_ld_resp_hit,
+  input  logic [31:0]                      l1d_ld_resp_rdata,
+  input  logic [63:0]                      l1d_ld_resp_rdata64,
+
+  output logic                             l1d_st_req,
+  output logic [31:0]                      l1d_st_addr,
+  output logic [31:0]                      l1d_st_wdata,
+  output logic [3:0]                       l1d_st_be,
+  output logic [31:0]                      l1d_st_hi_wdata,
+  output logic [3:0]                       l1d_st_hi_be,
+  input  logic                             l1d_st_ack,
+  input  logic                             l1d_busy,
+
+  // Speculative S0 Wakeup + Pure-FF S1 Confirmation/Cancel + Registered S2 WB
+  output logic                             ld_wake_v,
+  output logic [x86_k62_pkg::PRF_BITS-1:0] ld_wake_prd,
+  output logic                             ld_s1_will_wb,
+  output logic [x86_k62_pkg::PRF_BITS-1:0] ld_s1_prd,
+  output logic                             ld_s1_cancel,
+  output x86_k62_pkg::cdb_t                ld_int_wb,
+  output x86_k62_pkg::fp_cdb_t             ld_fp_wb,
+
+  // Counters & Status
+  output logic                             sq_empty,
+  output logic [31:0]                      cnt_sq_forwards
+);
+  import x86_k62_pkg::*;
+
+  // --------------------------------------------------------------------------
+  // Load Queue (8 entries)
+  // --------------------------------------------------------------------------
+  typedef struct packed {
+    logic                 valid;
+    logic                 addr_ready;
+    logic                 issued;    // 1 once launched into S0 (used for exact store-alias violation check!)
+    logic                 done;
+    logic                 must_wait; // 1 from 256-bit Store-Set Wait Table (predicts alias -> wait dep_zero)
+    logic [7:0]           pc_hash;   // load PC hash to train Store-Set Wait Table on violation
+    logic                 is_fp;
+    logic [ROB_BITS-1:0]  rob_idx;
+    width_t               width;
+    logic [3:0]           cc;       // int: cc[0]=sext; fp: cc[1:0]=fmt (0=f32,1=f64,2=i32,3=i16)
+    logic [PRF_BITS-1:0]  prd;
+    logic                 prd_en;
+    logic [FPRF_BITS-1:0] fprd;
+    logic                 fprd_en;
+    logic [31:0]          addr;
+    logic [27:0]          addr_hi_p1; // pre-added addr[31:4] + 1 (kills 2x CARRY8 in S0 pre-match!)
+    logic                 is_q64;     // pre-computed at AGU write (kills byte_size in S0!)
+    logic [1:0]           max_beat;   // pre-computed at AGU write (kills end_off in S0!)
+    logic                 int_1beat;  // pre-computed (!is_fp && prd_en && max_beat==0) for fast ld_wake_v!
+    logic [SQ_SIZE-1:0]   sq_older;   // 1-bit mask of ALL older valid SQ entries (kills s1_sq_snap math!)
+    logic [SQ_SIZE-1:0]   sq_dep;     // 1-bit mask of older unresolved SQ entries
+    logic                 dep_zero;   // pre-computed 1-bit FF == (sq_dep == '0) (kills 16-NOR in S0!)
+  } lq_entry_t;
+
+  lq_entry_t lq [0:LQ_SIZE-1];
+  logic [LQ_BITS:0] lq_head, lq_tail;
+  // 256-bit Store-Set Wait Table (0=speculate no-alias, 1=wait for older unresolved stores)
+  logic [255:0]     ssit;
+  logic [16:0]      ssit_clr_cnt;
+
+  // --------------------------------------------------------------------------
+  // Store Queue (8 entries, with pre-shifted commit words to kill L1D adder/shifter!)
+  // --------------------------------------------------------------------------
+  typedef struct packed {
+    logic                 valid;
+    logic                 addr_ready;
+    logic                 committed;
+    logic [ROB_BITS-1:0]  rob_idx;
+    width_t               width;
+    logic [31:0]          addr;
+    logic [31:0]          addr_p3;  // pre-added agu_addr + 3 (eliminates 32b subtractor in S1!)
+    logic [31:0]          wdata;
+    logic [31:0]          lo_data;
+    logic [31:0]          hi_data;
+    logic [3:0]           lo_be;
+    logic [3:0]           hi_be;
+    logic [3:0]           raw_m;    // pre-decoded 4-bit store width mask (0 LUTs in S1 fwd!)
+    logic                 crosses;
+  } sq_entry_t;
+
+  sq_entry_t sq [0:SQ_SIZE-1];
+  logic [SQ_BITS:0] sq_head, sq_tail, sq_commit_ptr;
+
+  // 1-entry shadow of store drained from sq_head on edge S0->S1 + S0 pre-matched SQ hit/dlo!
+  logic                 last_st_v;
+  logic [SQ_BITS-1:0]   last_sq_h_q;
+  logic [31:0]          last_st_wdata;
+  logic [7:0]       s1_sq_hit_q [0:SQ_SIZE-1];
+  logic [3:0]       s1_sq_dlo_q [0:SQ_SIZE-1];
+  logic [7:0]       s1_last_hit_q;
+  logic [3:0]       s1_last_dlo_q;
+  // 4-hash (4KB-page x 256B-block x dual orthogonal 32B-line) Bloom filter SMC detector
+  logic             l1i_f1_req_q;
+  logic [31:0]      l1i_f1_hash_q;
+  logic [255:0]     code_blk_bf;
+  logic [255:0]     code_line_bf;
+  logic [255:0]     code_tag_bf;
+  logic [255:0]     code_mix_bf;
+
+  assign cur_lq_tail = lq_tail;
+  assign cur_sq_tail = sq_tail;
+
+  // Single-subtractor free counts: SIZE - (tail - head) = (head ^ SIZE) - tail (1 CARRY8!)
+  assign lq_free_cnt = {~lq_head[LQ_BITS], lq_head[LQ_BITS-1:0]} - lq_tail;
+  assign sq_free_cnt = {~sq_head[SQ_BITS], sq_head[SQ_BITS-1:0]} - sq_tail;
+  assign sq_empty    = (sq_head == sq_commit_ptr);
+
+  // Forward declarations for SQ head drain (used by sq_older initialization & clear)
+  logic        st_split_beat;
+  logic [31:0] st_hi_addr_q;
+  wire [SQ_BITS-1:0] sq_h            = sq_head[SQ_BITS-1:0];
+  wire               sq_h_same_line  = sq[sq_h].crosses && (sq[sq_h].addr[4:2] != 3'b111);
+  wire               sq_h_line_cross = sq[sq_h].crosses && (sq[sq_h].addr[4:2] == 3'b111);
+  wire               sq_drain_fin    = l1d_st_req && l1d_st_ack && (!sq_h_line_cross || st_split_beat);
+
+  // Allocation slot index assignment, initial sq_older/sq_dep bitmasks & 1-LUT dep_zero!
+  logic [SQ_SIZE-1:0] ld_sq_older_c [0:2];
+  logic [SQ_SIZE-1:0] ld_sq_dep_c   [0:2];
+  logic [2:0]         ld_dep_zero_c;
+  always_comb begin
+    logic [LQ_BITS:0]   lt;
+    logic [SQ_BITS:0]   st;
+    logic [SQ_SIZE-1:0] cur_dep, cur_older;
+    logic               cur_dep_z;
+    lt = lq_tail;
+    st = sq_tail;
+    for (int s = 0; s < SQ_SIZE; s++) begin
+      cur_older[s] = sq[s].valid;
+      cur_dep[s]   = sq[s].valid && !sq[s].addr_ready &&
+                     !(agu_st_valid && (agu_st_sq_idx == SQ_BITS'(s)));
+    end
+    cur_dep_z        = (cur_dep == '0);
+    ld_dep_zero_c[0] = cur_dep_z;
+    ld_dep_zero_c[1] = cur_dep_z && !alloc_st_en[0];
+    ld_dep_zero_c[2] = cur_dep_z && !alloc_st_en[0] && !alloc_st_en[1];
+    for (int i = 0; i < 3; i++) begin
+      alloc_lq_idx[i]  = lt[LQ_BITS-1:0];
+      alloc_sq_idx[i]  = st[SQ_BITS-1:0];
+      ld_sq_older_c[i] = cur_older;
+      ld_sq_dep_c[i]   = cur_dep;
+      if (alloc_ld_en[i]) lt = lt + 1'b1;
+      if (alloc_st_en[i]) begin
+        cur_older[st[SQ_BITS-1:0]] = 1'b1;
+        cur_dep[st[SQ_BITS-1:0]]   = 1'b1;
+        st = st + 1'b1;
+      end
+    end
+  end
+
+  // Helper: size in bytes for a load or store
+  function automatic logic [3:0] byte_size(input width_t w, input logic is_fp, input logic [2:0] fp_fmt);
+    if (is_fp) begin
+      case (fp_fmt)
+        3'd1, 3'd4: return 4'd8; // fp64, int64
+        3'd3:       return 4'd2; // int16
+        default:    return 4'd4; // fp32, int32
+      endcase
+    end else begin
+      case (w)
+        W8:  return 4'd1;
+        W16: return 4'd2;
+        W64: return 4'd8;
+        default: return 4'd4;
+      endcase
+    end
+  endfunction
+
+  // --------------------------------------------------------------------------
+  // Load Execution Pipeline: S0 (Pick & L1D Req) -> S1 (SQ Fwd + Merge) -> S2 (WB)
+  // --------------------------------------------------------------------------
+  logic [LQ_SIZE-1:0] lq_can_issue;
+  logic               pick_valid;
+  logic [LQ_BITS-1:0] pick_idx;
+
+  // Multi-beat unaligned / FP64 load state
+  logic               mb_active;
+  logic [LQ_BITS-1:0] mb_lq_idx;
+  logic [1:0]         mb_beat;     // 0, 1, 2
+  logic [1:0]         mb_max_beat; // 0 for 1-beat, 1 for 2-beat, 2 for 3-beat
+  logic [31:0]        mb_word_addr_q; // pre-computed aligned beat address (0 CARRY8s in S0!)
+  logic [27:0]        mb_hi_p1_q;     // pre-computed word_addr[31:4]+1 (0 CARRY8s in S0!)
+  logic [95:0]        mb_accum;    // holds up to 3 aligned dwords (12 bytes)
+
+  // S1 pipeline register (pure FFs — in sync with L1D 1-cycle BRAM read!)
+  logic                 s1_valid;
+  logic [LQ_SIZE-1:0]   s1_lq_oh_q; // 1-hot FF -> 1-LUT6 lq_can_issue[i]!
+  logic [LQ_BITS-1:0]   s1_lq_idx;
+  logic [31:0]          s1_word_addr;
+  logic [1:0]           s1_byte_off;
+  logic                 s1_is_q64;
+  logic [1:0]           s1_beat;
+  logic [1:0]           s1_max_beat;
+  logic [SQ_SIZE-1:0]   s1_sq_older_q;   // pure-FF 16-bit older SQ mask (kills s1_sq_snap math!)
+  logic                 s1_last_older_q; // pure-FF 1-bit older check for concurrent sq_head drain!
+  logic                 s1_is_fp;
+  width_t               s1_width;
+  logic [3:0]           s1_cc;
+  logic [ROB_BITS-1:0]  s1_rob_idx;
+  logic [PRF_BITS-1:0]  s1_prd;
+  logic                 s1_prd_en;
+  logic                 s1_int_last_q; // pre-latched (beat==max_beat)&&!is_fp&&prd_en (kills s1_max_beat->IQ!)
+  logic                 s1_aligned0_q; // pre-latched (addr[1:0]==0)&&(is_q64||beat==0) -> bypasses 96->64 shift in u_expand!
+  logic [FPRF_BITS-1:0] s1_fprd;
+
+  // S2 registered integer load writeback (pure FF -> breaks u_l1d/u_lsu -> u_be!)
+  cdb_t               s2_ld_wb_q;
+
+  // Exact 100% Oldest-First 16-entry LQ Picker (1-LUT6 lq_can_issue + 2-LUT circular head picker!)
+  always_comb begin
+    logic [3:0] g_v, hm_raw, hm_hi;
+    logic [1:0] g_i [0:3];
+    logic [1:0] hg, g_sel, g_lo_hi;
+    logic       hi_v;
+    for (int i = 0; i < LQ_SIZE; i++) begin
+      lq_can_issue[i] = lq[i].valid && lq[i].addr_ready && !lq[i].done &&
+                        (!lq[i].must_wait || lq[i].dep_zero) && !s1_lq_oh_q[i];
+    end
+    for (int g = 0; g < 4; g++) begin
+      logic [3:0] m;
+      m      = lq_can_issue[g*4 +: 4];
+      g_v[g] = |m;
+      if      (m[0]) g_i[g] = 2'd0;
+      else if (m[1]) g_i[g] = 2'd1;
+      else if (m[2]) g_i[g] = 2'd2;
+      else           g_i[g] = 2'd3;
+    end
+    hg = lq_head[3:2];
+    case (hg)
+      2'd0:    hm_raw = lq_can_issue[3:0];
+      2'd1:    hm_raw = lq_can_issue[7:4];
+      2'd2:    hm_raw = lq_can_issue[11:8];
+      default: hm_raw = lq_can_issue[15:12];
+    endcase
+    hm_hi = hm_raw & (4'hF << lq_head[1:0]);
+    hi_v  = |hm_hi;
+    if      (hm_hi[0]) g_lo_hi = 2'd0;
+    else if (hm_hi[1]) g_lo_hi = 2'd1;
+    else if (hm_hi[2]) g_lo_hi = 2'd2;
+    else               g_lo_hi = 2'd3;
+
+    g_sel      = hg;
+    pick_valid = |g_v;
+    if (hi_v) begin
+      pick_idx = {hg, g_lo_hi};
+    end else begin
+      if      (g_v[hg + 2'd1]) g_sel = hg + 2'd1;
+      else if (g_v[hg + 2'd2]) g_sel = hg + 2'd2;
+      else if (g_v[hg + 2'd3]) g_sel = hg + 2'd3;
+      else                     g_sel = hg;
+      pick_idx = {g_sel, g_i[g_sel]};
+    end
+  end
+
+  // S0: Determine load beat to issue to L1D (uses pre-computed is_q64/max_beat/int_1beat!)
+  logic               s0_issue;
+  logic [LQ_BITS-1:0] s0_lq_idx;
+  logic [31:0]        s0_word_addr;
+  logic               s0_is_q64;
+  logic [1:0]         s0_beat, s0_max_beat;
+
+  // Pause S0 when L1D is busy, or when x87_expand slow-path is draining (rare FILD/subnorm)
+  logic exp_busy;
+  always_comb begin
+    s0_issue     = 1'b0;
+    s0_lq_idx    = mb_active ? mb_lq_idx : pick_idx;
+    s0_is_q64    = mb_active ? 1'b0 : lq[pick_idx].is_q64;
+    s0_max_beat  = mb_active ? mb_max_beat : lq[pick_idx].max_beat;
+    s0_beat      = mb_active ? mb_beat : 2'd0;
+    s0_word_addr = mb_active ? mb_word_addr_q : {lq[pick_idx].addr[31:2], 2'b00};
+
+    // Pause S0 only when L1D is busy or an FP load would collide with x87_expand slow-path!
+    if (!l1d_busy && !(exp_busy && lq[s0_lq_idx].is_fp)) begin
+      if (mb_active) begin
+        if (!s1_valid) s0_issue = 1'b1;
+      end else if (pick_valid) begin
+        s0_issue = 1'b1;
+      end
+    end
+  end
+
+  assign l1d_ld_req  = s0_issue;
+  assign l1d_ld_addr = s0_word_addr;
+
+  // S0 Speculative Load Wakeup (0 byte_size, 0 flush_mask[rob_idx] mux -> cuts 2.4 ns off u_lsu->u_be!)
+  // Suppressing on rare flush cycle is 100% safe: surviving load still wakes via ld_s1_will_wb / ld_int_wb!
+  assign ld_wake_v   = s0_issue && !flush &&
+                       (mb_active ? ((mb_beat == mb_max_beat) && !lq[mb_lq_idx].is_fp && lq[mb_lq_idx].prd_en)
+                                  : lq[pick_idx].int_1beat);
+  assign ld_wake_prd = lq[s0_lq_idx].prd;
+
+  // S1 BRAM-Tag Hit Confirmation (gated by l1d_ld_resp_valid so concurrent st_miss cancels cleanly!)
+  wire s1_l1d_hit      = l1d_ld_resp_valid && l1d_ld_resp_hit;
+  wire s1_int_last     = s1_valid && s1_int_last_q;
+  assign ld_s1_will_wb = s1_int_last && s1_l1d_hit && !(flush && flush_mask[s1_rob_idx]);
+  assign ld_s1_prd     = s1_prd;
+  assign ld_s1_cancel  = s1_int_last && !s1_l1d_hit;
+
+  // S0 Pre-Match: Pure address overlap compare (ZERO is_older_sq / sq_drain_fin in S0!)
+  // Uses pre-added lq[pick_idx].addr_hi_p1 (ZERO 28b CARRY8 adder after pick_idx!) and direct sq_h
+  // compare for s0_last_hit (age/valid/drain gating deferred to S1 where timing has huge slack!).
+  logic [7:0] s0_raw_hit [0:SQ_SIZE-1];
+  logic [3:0] s0_raw_dlo [0:SQ_SIZE-1];
+  logic [7:0] s0_last_hit;
+  logic [3:0] s0_last_dlo;
+  wire [27:0] s0_hi_p1 = mb_active ? mb_hi_p1_q : lq[pick_idx].addr_hi_p1;
+  always_comb begin
+    logic [2:0] d_hi2;
+    logic [3:0] d_lo;
+    logic [10:0] sh_m;
+    sq_entry_t   sq_he;
+    d_hi2 = 3'd0; d_lo = 4'd0; sh_m = 11'd0;
+    for (int s = 0; s < SQ_SIZE; s++) begin
+      s0_raw_hit[s] = 8'd0;
+      d_hi2         = {1'b0, sq[s].addr_p3[3:2]} - {1'b0, s0_word_addr[3:2]};
+      d_lo          = {d_hi2[1:0], sq[s].addr_p3[1:0]};
+      s0_raw_dlo[s] = d_lo;
+      if (sq[s].valid && sq[s].addr_ready &&
+          (sq[s].addr_p3[31:4] == (d_hi2[2] ? s0_hi_p1 : s0_word_addr[31:4])) &&
+          (d_lo <= 4'd10)) begin
+        sh_m          = {7'd0, sq[s].raw_m} << d_lo;
+        s0_raw_hit[s] = s0_is_q64 ? sh_m[10:3] : {4'd0, sh_m[6:3]};
+      end
+    end
+    // Dedicated parallel compare against sq[sq_head] for s1_last_hit_q (0-mux!)
+    sq_he       = sq[sq_head[SQ_BITS-1:0]];
+    s0_last_hit = 8'd0;
+    d_hi2       = {1'b0, sq_he.addr_p3[3:2]} - {1'b0, s0_word_addr[3:2]};
+    d_lo        = {d_hi2[1:0], sq_he.addr_p3[1:0]};
+    s0_last_dlo = d_lo;
+    if (sq_he.valid && sq_he.addr_ready &&
+        (sq_he.addr_p3[31:4] == (d_hi2[2] ? s0_hi_p1 : s0_word_addr[31:4])) &&
+        (d_lo <= 4'd10)) begin
+      sh_m        = {7'd0, sq_he.raw_m} << d_lo;
+      s0_last_hit = s0_is_q64 ? sh_m[10:3] : {4'd0, sh_m[6:3]};
+    end
+  end
+
+  // --------------------------------------------------------------------------
+  // S1: Zero-Rotator Split-MSB 16-Entry SQ Forwarding Tree (-2,700 LUTs!)
+  //     Fixed-index binary tree with 1-bit wrap-half priority (s < sq_head wins
+  //     over s >= sq_head; within each half larger index s is strictly younger!)
+  // --------------------------------------------------------------------------
+  logic [7:0]  s1_fwd_mask;
+  logic [63:0] s1_fwd_data;
+  always_comb begin
+    logic [7:0]  st_hit  [0:SQ_SIZE-1], st_wrap [0:SQ_SIZE-1];
+    logic [63:0] st_dat  [0:SQ_SIZE-1];
+    logic [7:0]  l1_hit  [0:7], l1_wrap [0:7];
+    logic [7:0]  p_hit   [0:3], p_wrap  [0:3];
+    logic [7:0]  q_hit   [0:1], q_wrap  [0:1];
+    logic [63:0] l1_dat  [0:7], p_dat   [0:3], q_dat [0:1];
+    logic [7:0]  tree_hit, last_hit;
+    logic [63:0] tree_dat, last_dat;
+    logic [SQ_BITS-1:0] sq_h_lo;
+    logic [87:0]        sh_d;
+    logic               en_s, w_s, pr;
+
+    sq_h_lo = sq_head[SQ_BITS-1:0];
+    en_s    = 1'b0;
+    w_s     = 1'b0;
+    pr      = 1'b0;
+    sh_d    = 88'd0;
+
+    // 1. Fixed-index per-slot byte shift + pure-FF 1-bit older gate (ZERO s1_sq_snap subtractors!)
+    for (int s = 0; s < SQ_SIZE; s++) begin
+      sh_d       = {56'd0, sq[s].wdata} << {s1_sq_dlo_q[s], 3'b000};
+      st_dat[s]  = sh_d[87:24];
+      en_s       = s1_sq_older_q[s] && sq[s].valid && sq[s].addr_ready;
+      w_s        = (SQ_BITS'(s) < sq_h_lo);
+      st_hit[s]  = en_s ? s1_sq_hit_q[s] : 8'd0;
+      st_wrap[s] = {8{w_s}};
+    end
+
+    // 2. Shadow of store that drained from sq_head on edge S0->S1 (pre-matched in S0!)
+    last_hit = (last_st_v && s1_last_older_q) ? s1_last_hit_q : 8'd0;
+    sh_d     = {56'd0, last_st_wdata} << {s1_last_dlo_q, 3'b000};
+    last_dat = sh_d[87:24];
+
+    // 3. Fixed-Index 4-Level Split-MSB Reduction Tree (16 -> 8 -> 4 -> 2 -> 1)
+    for (int j = 0; j < 8; j++) begin
+      l1_hit[j] = st_hit[2*j] | st_hit[2*j+1];
+      for (int b = 0; b < 8; b++) begin
+        pr = st_hit[2*j+1][b] && !(st_hit[2*j][b] && st_wrap[2*j][b] && !st_wrap[2*j+1][b]);
+        l1_wrap[j][b]       = pr ? st_wrap[2*j+1][b]       : st_wrap[2*j][b];
+        l1_dat[j][b*8 +: 8] = pr ? st_dat[2*j+1][b*8 +: 8] : st_dat[2*j][b*8 +: 8];
+      end
+    end
+    for (int j = 0; j < 4; j++) begin
+      p_hit[j] = l1_hit[2*j] | l1_hit[2*j+1];
+      for (int b = 0; b < 8; b++) begin
+        pr = l1_hit[2*j+1][b] && !(l1_hit[2*j][b] && l1_wrap[2*j][b] && !l1_wrap[2*j+1][b]);
+        p_wrap[j][b]       = pr ? l1_wrap[2*j+1][b]       : l1_wrap[2*j][b];
+        p_dat[j][b*8 +: 8] = pr ? l1_dat[2*j+1][b*8 +: 8] : l1_dat[2*j][b*8 +: 8];
+      end
+    end
+    for (int j = 0; j < 2; j++) begin
+      q_hit[j] = p_hit[2*j] | p_hit[2*j+1];
+      for (int b = 0; b < 8; b++) begin
+        pr = p_hit[2*j+1][b] && !(p_hit[2*j][b] && p_wrap[2*j][b] && !p_wrap[2*j+1][b]);
+        q_wrap[j][b]       = pr ? p_wrap[2*j+1][b]       : p_wrap[2*j][b];
+        q_dat[j][b*8 +: 8] = pr ? p_dat[2*j+1][b*8 +: 8] : p_dat[2*j][b*8 +: 8];
+      end
+    end
+    tree_hit = q_hit[0] | q_hit[1];
+    for (int b = 0; b < 8; b++) begin
+      pr = q_hit[1][b] && !(q_hit[0][b] && q_wrap[0][b] && !q_wrap[1][b]);
+      tree_dat[b*8 +: 8] = pr ? q_dat[1][b*8 +: 8] : q_dat[0][b*8 +: 8];
+    end
+
+    // Live SQ overrides last_st_q (oldest layer)
+    s1_fwd_mask = tree_hit | last_hit;
+    for (int b = 0; b < 8; b++)
+      s1_fwd_data[b*8 +: 8] = tree_hit[b] ? tree_dat[b*8 +: 8] : last_dat[b*8 +: 8];
+  end
+
+  // Merge L1D response with SQ forwarded bytes in S1
+  logic        s1_full_fwd;
+  logic        s1_can_complete;
+  logic [63:0] s1_merged64;
+  logic [95:0] s1_final_raw;
+  logic [63:0] s1_extracted64;
+
+  always_comb begin
+    s1_full_fwd     = s1_is_q64 ? (&s1_fwd_mask) : (&s1_fwd_mask[3:0]);
+    s1_can_complete = s1_valid && (s1_full_fwd || (l1d_ld_resp_valid && l1d_ld_resp_hit));
+
+    // l1d_ld_resp_rdata == l1d_ld_resp_rdata64[31:0], and !s1_is_q64 never reads upper 32b -> saves 1 LUT!
+    s1_merged64 = l1d_ld_resp_rdata64;
+    for (int b = 0; b < 8; b++) begin
+      if (s1_fwd_mask[b])
+        s1_merged64[b*8 +: 8] = s1_fwd_data[b*8 +: 8];
+    end
+
+    s1_final_raw = mb_accum;
+    if (s1_is_q64) begin
+      s1_final_raw[63:0] = s1_merged64;
+    end else begin
+      case (s1_beat)
+        2'd0: s1_final_raw[31:0]  = s1_merged64[31:0];
+        2'd1: s1_final_raw[63:32] = s1_merged64[31:0];
+        default: s1_final_raw[95:64] = s1_merged64[31:0];
+      endcase
+    end
+
+    s1_extracted64 = 64'(s1_final_raw >> {s1_byte_off, 3'b000});
+  end
+
+  // Sign/zero extend integer load result in S1 -> latched into s2_ld_wb_q!
+  logic [31:0] s1_int_val;
+  always_comb begin
+    case (s1_width)
+      W8:  s1_int_val = s1_cc[0] ? {{24{s1_extracted64[7]}},  s1_extracted64[7:0]}
+                                 : {24'd0,                    s1_extracted64[7:0]};
+      W16: s1_int_val = s1_cc[0] ? {{16{s1_extracted64[15]}}, s1_extracted64[15:0]}
+                                 : {16'd0,                    s1_extracted64[15:0]};
+      default: s1_int_val = s1_extracted64[31:0];
+    endcase
+  end
+
+  wire s1_finishes_load = s1_can_complete && (s1_beat == s1_max_beat) &&
+                          !(flush && flush_mask[s1_rob_idx]);
+
+  // Registered S2 Integer Load Writeback (pure FF output with 1-LUT flush kill!)
+  always_comb begin
+    ld_int_wb = s2_ld_wb_q;
+    if (flush && flush_mask[s2_ld_wb_q.rob_idx]) ld_int_wb.valid = 1'b0;
+  end
+
+  // 2-Cycle Pipelined x87 Load Expander (for UOP_LD_FP; Stage 0 already registered!)
+  logic                 exp_out_valid;
+  logic [79:0]          exp_out_ext80;
+  logic [ROB_BITS-1:0]  exp_out_rob;
+  logic [FPRF_BITS-1:0] exp_out_fprd;
+
+  x87_expand u_expand (
+    .clk         (clk),
+    .rst         (rst),
+    .flush       (flush),
+    .flush_mask  (flush_mask),
+    .in_valid    (s1_finishes_load && s1_is_fp),
+    .in_aligned0 (s1_aligned0_q),
+    .in_fmt      (s1_cc[2:0]),
+    .in_fast_data(s1_merged64),
+    .in_data     (s1_extracted64),
+    .in_rob      (s1_rob_idx),
+    .in_fprd     (s1_fprd),
+    .busy        (exp_busy),
+    .out_valid   (exp_out_valid),
+    .out_ext80   (exp_out_ext80),
+    .out_rob     (exp_out_rob),
+    .out_fprd    (exp_out_fprd)
+  );
+
+  always_comb begin
+    ld_fp_wb         = '0;
+    ld_fp_wb.valid   = exp_out_valid && !(flush && flush_mask[exp_out_rob]);
+    ld_fp_wb.rob_idx = exp_out_rob;
+    ld_fp_wb.fprd    = exp_out_fprd;
+    ld_fp_wb.fprd_en = 1'b1;
+    ld_fp_wb.fdata   = exp_out_ext80;
+  end
+
+  // --------------------------------------------------------------------------
+  // Committed Store Drain from SQ Head -> L1D Port B (ZERO adder/shifter!)
+  // --------------------------------------------------------------------------
+  assign l1d_st_req      = sq[sq_h].valid && sq[sq_h].committed && sq[sq_h].addr_ready;
+  assign l1d_st_addr     = st_split_beat ? st_hi_addr_q : {sq[sq_h].addr[31:2], 2'b00};
+  assign l1d_st_wdata    = st_split_beat ? sq[sq_h].hi_data : sq[sq_h].lo_data;
+  assign l1d_st_be       = st_split_beat ? sq[sq_h].hi_be   : sq[sq_h].lo_be;
+  assign l1d_st_hi_wdata = sq[sq_h].hi_data;
+  assign l1d_st_hi_be    = (!st_split_beat && sq_h_same_line) ? sq[sq_h].hi_be : 4'd0;
+
+  // Pre-compute Load beat geometry at Load AGU write time (off S0 critical path!)
+  logic [3:0] agu_ld_sz, agu_ld_end;
+  logic       agu_ld_is_q64;
+  logic [1:0] agu_ld_max_beat;
+  always_comb begin
+    agu_ld_sz       = byte_size(lq[agu_ld_lq_idx].width, lq[agu_ld_lq_idx].is_fp, lq[agu_ld_lq_idx].cc[2:0]);
+    agu_ld_is_q64   = (agu_ld_addr[4:2] != 3'b111) &&
+                      ((agu_ld_sz == 4'd8 && agu_ld_addr[1:0] == 2'd0) ||
+                       (agu_ld_sz <= 4'd4 && (({2'b0, agu_ld_addr[1:0]} + agu_ld_sz) > 4'd4)));
+    agu_ld_end      = {2'b0, agu_ld_addr[1:0]} + agu_ld_sz - 4'd1;
+    agu_ld_max_beat = agu_ld_is_q64 ? 2'd0 : agu_ld_end[3:2];
+  end
+
+  // Pre-compute shifted store commit data/be at Store AGU write time (off L1D critical path!)
+  logic [3:0]  agu_asz;
+  logic [31:0] agu_lo_data, agu_hi_data;
+  logic [3:0]  agu_lo_be, agu_hi_be, agu_raw_m;
+  logic        agu_crosses;
+  always_comb begin
+    logic [7:0]  rbe;
+    logic [63:0] rdat;
+    agu_asz     = byte_size(sq[agu_st_sq_idx].width, 1'b0, 3'd0);
+    agu_raw_m   = (agu_asz == 4'd1) ? 4'b0001 : (agu_asz == 4'd2) ? 4'b0011 : 4'b1111;
+    rbe         = ((8'd1 << agu_asz) - 8'd1) << agu_st_addr[1:0];
+    rdat        = {32'd0, agu_st_wdata} << {agu_st_addr[1:0], 3'b000};
+    agu_lo_be   = rbe[3:0];
+    agu_hi_be   = rbe[7:4];
+    agu_lo_data = rdat[31:0];
+    agu_hi_data = rdat[63:32];
+    agu_crosses = (agu_hi_be != 4'd0);
+  end
+
+  // 2-Stage Pure-FF Pipelined Speculative Load Memory-Ordering Violation Check + SMC Bloom Filter!
+  // - Stage 1 (T+1): 16x 28b addr compare -> viol_vec_q[15:0] AND 4x256b SMC Bloom -> st_ready_valid/smc!
+  //   (Breaks BOTH u_be/agu_st_addr_p3 -> st_ready_smc (-3.18 ns!) AND addr_cmp -> prio_enc -> mem_viol_rob!)
+  // - Stage 2 (T+2): Pure-FF circular oldest-first priority encoder -> mem_viol_valid/rob/pc_hash!
+  logic                viol_chk_v_q;
+  logic [ROB_BITS-1:0] viol_chk_rob_q;
+  logic [31:0]         viol_chk_addr_q;
+  logic [31:0]         viol_chk_addr_p3_q;
+  logic [3:0]          viol_chk_lomin_q;
+  logic [LQ_SIZE-1:0]  viol_chk_dep_q;
+  logic                viol_vec_v_q;
+  logic [ROB_BITS-1:0] viol_vec_rob_q;
+  logic [LQ_SIZE-1:0]  viol_vec_q;
+  logic [7:0]          viol_pc_hash_q;
+
+  assign viol_chk_busy = viol_vec_v_q;
+  assign viol_chk_rob  = viol_vec_rob_q;
+
+  // Stage 1 comb: parallel 16-entry LQ address overlap + pure-FF 4-hash SMC Bloom lookup!
+  logic [LQ_SIZE-1:0]  viol_vec_c;
+  logic                st_smc_hit_c;
+  always_comb begin
+    logic [3:0]  lsz, lo_max;
+    logic [4:0]  d_lo;
+    logic        hi_eq, st_ok;
+    st_ok      = viol_chk_v_q && !(flush && flush_mask[viol_chk_rob_q]);
+    lsz        = 4'd0; lo_max = 4'd0; d_lo = 5'd0; hi_eq = 1'b0;
+    viol_vec_c = '0;
+    for (int i = 0; i < LQ_SIZE; i++) begin
+      lsz    = byte_size(lq[i].width, lq[i].is_fp, lq[i].cc[2:0]);
+      lo_max = 4'd2 + lsz;
+      d_lo   = {1'b0, viol_chk_addr_p3_q[3:0]} - {1'b0, lq[i].addr[3:0]};
+      hi_eq  = (viol_chk_addr_p3_q[31:4] == (d_lo[4] ? lq[i].addr_hi_p1 : lq[i].addr[31:4]));
+      viol_vec_c[i] = st_ok && lq[i].valid && lq[i].addr_ready && lq[i].issued &&
+                      viol_chk_dep_q[i] && !(flush && flush_mask[lq[i].rob_idx]) &&
+                      hi_eq && (d_lo[3:0] >= viol_chk_lomin_q) && (d_lo[3:0] <= lo_max);
+    end
+    st_smc_hit_c = (code_blk_bf[viol_chk_addr_q[19:12] ^ viol_chk_addr_q[27:20]] ||
+                    code_blk_bf[viol_chk_addr_p3_q[19:12] ^ viol_chk_addr_p3_q[27:20]]) &&
+                   (code_line_bf[viol_chk_addr_q[15:8] ^ viol_chk_addr_q[23:16]] ||
+                    code_line_bf[viol_chk_addr_p3_q[15:8] ^ viol_chk_addr_p3_q[23:16]]) &&
+                   (code_tag_bf[viol_chk_addr_q[12:5] ^ viol_chk_addr_q[20:13]] ||
+                    code_tag_bf[viol_chk_addr_p3_q[12:5] ^ viol_chk_addr_p3_q[20:13]]) &&
+                   (code_mix_bf[{viol_chk_addr_q[10:5], viol_chk_addr_q[17:16]} ^ viol_chk_addr_q[24:17]] ||
+                    code_mix_bf[{viol_chk_addr_p3_q[10:5], viol_chk_addr_p3_q[17:16]} ^ viol_chk_addr_p3_q[24:17]]);
+  end
+
+  // Stage 2 comb: circular oldest-first priority encoder from PURE FF viol_vec_q!
+  logic                viol_hit_c;
+  logic [ROB_BITS-1:0] viol_rob_c;
+  logic [7:0]          viol_pc_hash_c;
+  always_comb begin
+    logic [LQ_SIZE-1:0]  viol_eff, hi_mask, v_hi, pick_v;
+    logic [3:0]          g_any, g_bits;
+    logic [1:0]          v_hi2, v_lo2;
+    logic [LQ_BITS-1:0]  v_idx;
+    logic                s2_ok;
+    s2_ok    = viol_vec_v_q && !(flush && flush_mask[viol_vec_rob_q]);
+    for (int i = 0; i < LQ_SIZE; i++) begin
+      viol_eff[i] = s2_ok && viol_vec_q[i] && lq[i].valid &&
+                    !(flush && flush_mask[lq[i].rob_idx]);
+    end
+    hi_mask    = 16'hFFFF << lq_head[LQ_BITS-1:0];
+    v_hi       = viol_eff & hi_mask;
+    pick_v     = (|v_hi) ? v_hi : viol_eff;
+    g_any[0]   = |pick_v[3:0];
+    g_any[1]   = |pick_v[7:4];
+    g_any[2]   = |pick_v[11:8];
+    g_any[3]   = |pick_v[15:12];
+    viol_hit_c = |g_any;
+    if      (g_any[0]) begin v_hi2 = 2'd0; g_bits = pick_v[3:0];   end
+    else if (g_any[1]) begin v_hi2 = 2'd1; g_bits = pick_v[7:4];   end
+    else if (g_any[2]) begin v_hi2 = 2'd2; g_bits = pick_v[11:8];  end
+    else               begin v_hi2 = 2'd3; g_bits = pick_v[15:12]; end
+    v_lo2          = g_bits[0] ? 2'd0 : g_bits[1] ? 2'd1 : g_bits[2] ? 2'd2 : 2'd3;
+    v_idx          = {v_hi2, v_lo2};
+    viol_rob_c     = lq[v_idx].rob_idx;
+    viol_pc_hash_c = lq[v_idx].pc_hash;
+  end
+
+  // --------------------------------------------------------------------------
+  // Sequential State Updates
+  // --------------------------------------------------------------------------
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      lq_head         <= '0;
+      lq_tail         <= '0;
+      sq_head         <= '0;
+      sq_tail         <= '0;
+      sq_commit_ptr   <= '0;
+      s1_valid        <= 1'b0;
+      s1_lq_oh_q      <= '0;
+      s1_sq_older_q   <= '0;
+      s1_last_older_q <= 1'b0;
+      s1_int_last_q   <= 1'b0;
+      s1_aligned0_q   <= 1'b0;
+      s2_ld_wb_q      <= '0;
+      mb_active       <= 1'b0;
+      mb_word_addr_q  <= 32'd0;
+      mb_hi_p1_q      <= 28'd0;
+      st_split_beat   <= 1'b0;
+      st_hi_addr_q    <= 32'd0;
+      st_ready_valid  <= 1'b0;
+      st_ready_rob    <= '0;
+      st_ready_smc    <= 1'b0;
+      viol_chk_v_q       <= 1'b0;
+      viol_chk_rob_q     <= '0;
+      viol_chk_addr_q    <= 32'd0;
+      viol_chk_addr_p3_q <= 32'd0;
+      viol_chk_lomin_q   <= 4'd0;
+      viol_chk_dep_q     <= '0;
+      viol_vec_v_q       <= 1'b0;
+      viol_vec_rob_q     <= '0;
+      viol_vec_q         <= '0;
+      viol_pc_hash_q     <= 8'd0;
+      mem_viol_valid     <= 1'b0;
+      mem_viol_rob       <= '0;
+      ssit            <= 256'd0;
+      ssit_clr_cnt    <= 17'd0;
+      l1i_f1_req_q    <= 1'b0;
+      l1i_f1_hash_q   <= 32'd0;
+      code_blk_bf     <= 256'd0;
+      code_line_bf    <= 256'd0;
+      code_tag_bf     <= 256'd0;
+      code_mix_bf     <= 256'd0;
+      last_st_v       <= 1'b0;
+      last_sq_h_q     <= '0;
+      last_st_wdata   <= 32'd0;
+      for (int s = 0; s < SQ_SIZE; s++) begin
+        s1_sq_hit_q[s] <= 8'd0;
+        s1_sq_dlo_q[s] <= 4'd0;
+      end
+      s1_last_hit_q   <= 8'd0;
+      s1_last_dlo_q   <= 4'd0;
+      cnt_sq_forwards <= 32'd0;
+      for (int i = 0; i < LQ_SIZE; i++) lq[i].valid <= 1'b0;
+      for (int i = 0; i < SQ_SIZE; i++) sq[i].valid <= 1'b0;
+    end else begin
+      // Stage 0 -> Stage 1 (capture store AGU inputs into pure FFs)
+      viol_chk_v_q       <= agu_st_valid && sq[agu_st_sq_idx].valid &&
+                            !(flush && flush_mask[sq[agu_st_sq_idx].rob_idx]);
+      viol_chk_rob_q     <= sq[agu_st_sq_idx].rob_idx;
+      viol_chk_addr_q    <= agu_st_addr;
+      viol_chk_addr_p3_q <= agu_st_addr_p3;
+      viol_chk_lomin_q   <= 4'd4 - agu_asz;
+      for (int i = 0; i < LQ_SIZE; i++)
+        viol_chk_dep_q[i] <= lq[i].sq_dep[agu_st_sq_idx];
+      // Stage 1 -> Stage 2 (pure-FF SMC Bloom -> st_ready_valid/smc AND addr-cmp -> viol_vec_q!)
+      st_ready_valid <= viol_chk_v_q && !(flush && flush_mask[viol_chk_rob_q]);
+      st_ready_rob   <= viol_chk_rob_q;
+      st_ready_smc   <= st_smc_hit_c;
+      viol_vec_v_q   <= viol_chk_v_q && !(flush && flush_mask[viol_chk_rob_q]);
+      viol_vec_rob_q <= viol_chk_rob_q;
+      viol_vec_q     <= viol_vec_c;
+      // Stage 2 -> Output (pure-FF circular oldest-first priority encoder -> mem_viol_valid/rob!)
+      mem_viol_valid <= viol_hit_c;
+      mem_viol_rob   <= viol_rob_c;
+      viol_pc_hash_q <= viol_pc_hash_c;
+      ssit_clr_cnt   <= ssit_clr_cnt + 17'd1;
+      if (ssit_clr_cnt == 17'h1FFFF) begin
+        ssit <= 256'd0;
+      end else if (mem_viol_valid) begin
+        ssit[viol_pc_hash_q] <= 1'b1;
+      end
+      last_st_v      <= 1'b0;
+      l1i_f1_req_q   <= l1i_f1_req_in && !flush;
+      l1i_f1_hash_q  <= l1i_f1_hash_in;
+      if (l1i_f1_req_q && !flush) begin
+        code_blk_bf[l1i_f1_hash_q[31:24]]  <= 1'b1;
+        code_line_bf[l1i_f1_hash_q[23:16]] <= 1'b1;
+        code_tag_bf[l1i_f1_hash_q[15:8]]   <= 1'b1;
+        code_mix_bf[l1i_f1_hash_q[7:0]]    <= 1'b1;
+      end
+
+      // Keep lq[i].sq_dep/dep_zero & lq[i].sq_older 100% synchronized across agu_st_valid, drain & flush!
+      // Use pure-FF 1-cycle-deferred last_st_v/last_sq_h_q + 0-CE update to break u_l1d/st_ack -> lq[*].sq_older/CE!
+      begin
+        logic [SQ_SIZE-1:0] clr_m, old_clr_m;
+        clr_m     = '0;
+        old_clr_m = '0;
+        if (agu_st_valid) clr_m[agu_st_sq_idx]   = 1'b1;
+        if (last_st_v)    old_clr_m[last_sq_h_q] = 1'b1;
+        if (flush) begin
+          for (int s = 0; s < SQ_SIZE; s++) begin
+            if (sq[s].valid && !sq[s].committed && flush_mask[sq[s].rob_idx]) begin
+              clr_m[s]     = 1'b1;
+              old_clr_m[s] = 1'b1;
+            end
+          end
+        end
+        if (|clr_m) begin
+          for (int i = 0; i < LQ_SIZE; i++) begin
+            logic [SQ_SIZE-1:0] nd;
+            nd             = lq[i].sq_dep & ~clr_m;
+            lq[i].sq_dep   <= nd;
+            lq[i].dep_zero <= (nd == '0);
+          end
+        end
+        for (int i = 0; i < LQ_SIZE; i++) begin
+          lq[i].sq_older <= lq[i].sq_older & ~old_clr_m;
+        end
+      end
+
+      // 1. Register Dual AGU results (1 Load + 1 Store in parallel!)
+      if (agu_st_valid) begin
+        if (sq[agu_st_sq_idx].valid && !(flush && flush_mask[sq[agu_st_sq_idx].rob_idx])) begin
+          sq[agu_st_sq_idx].addr_ready <= 1'b1;
+          sq[agu_st_sq_idx].addr       <= agu_st_addr;
+          sq[agu_st_sq_idx].addr_p3    <= agu_st_addr_p3;
+          sq[agu_st_sq_idx].wdata      <= agu_st_wdata;
+          sq[agu_st_sq_idx].lo_data    <= agu_lo_data;
+          sq[agu_st_sq_idx].hi_data    <= agu_hi_data;
+          sq[agu_st_sq_idx].lo_be      <= agu_lo_be;
+          sq[agu_st_sq_idx].hi_be      <= agu_hi_be;
+          sq[agu_st_sq_idx].raw_m      <= agu_raw_m;
+          sq[agu_st_sq_idx].crosses    <= agu_crosses;
+        end
+      end
+      if (agu_ld_valid) begin
+        if (lq[agu_ld_lq_idx].valid && !(flush && flush_mask[lq[agu_ld_lq_idx].rob_idx])) begin
+          lq[agu_ld_lq_idx].addr_ready <= 1'b1;
+          lq[agu_ld_lq_idx].addr       <= agu_ld_addr;
+          lq[agu_ld_lq_idx].addr_hi_p1 <= agu_ld_addr_hi_p1;
+          lq[agu_ld_lq_idx].must_wait  <= ssit[lq[agu_ld_lq_idx].pc_hash];
+          lq[agu_ld_lq_idx].is_q64     <= agu_ld_is_q64;
+          lq[agu_ld_lq_idx].max_beat   <= agu_ld_max_beat;
+          lq[agu_ld_lq_idx].int_1beat  <= !lq[agu_ld_lq_idx].is_fp && lq[agu_ld_lq_idx].prd_en &&
+                                          (agu_ld_max_beat == 2'd0);
+        end
+      end
+
+      // 2. Complete S1 Load -> Latch S2 Integer WB (only reset 1-bit valid -> kills /R fanout!)
+      s2_ld_wb_q.valid <= 1'b0;
+      if (s1_valid) begin
+        if (flush && flush_mask[s1_rob_idx]) begin
+          mb_active <= 1'b0;
+        end else if (s1_can_complete) begin
+          if (|s1_fwd_mask) cnt_sq_forwards <= cnt_sq_forwards + 32'd1;
+          if (s1_beat == s1_max_beat) begin
+            lq[s1_lq_idx].done <= 1'b1;
+            mb_active          <= 1'b0;
+            if (!s1_is_fp) begin
+              s2_ld_wb_q.valid        <= 1'b1;
+              s2_ld_wb_q.rob_idx      <= s1_rob_idx;
+              s2_ld_wb_q.prd          <= s1_prd;
+              s2_ld_wb_q.prd_en       <= s1_prd_en;
+              s2_ld_wb_q.data         <= s1_int_val;
+              s2_ld_wb_q.writes_flags <= 1'b0;
+            end
+          end else begin
+            logic [31:0] mb_next_w;
+            mb_next_w      = s1_word_addr + 32'd4;
+            mb_active      <= 1'b1;
+            mb_lq_idx      <= s1_lq_idx;
+            mb_beat        <= s1_beat + 2'd1;
+            mb_max_beat    <= s1_max_beat;
+            mb_word_addr_q <= mb_next_w;
+            mb_hi_p1_q     <= mb_next_w[31:4] + 28'd1;
+            mb_accum       <= s1_final_raw;
+          end
+        end
+      end
+      // Clear multi-beat load state on branch/SMC flush even when s1_valid == 0
+      // (e.g., while beat 0/1 is waiting on L1D refill or between beats)!
+      if (flush && mb_active && flush_mask[lq[mb_lq_idx].rob_idx]) begin
+        mb_active <= 1'b0;
+      end
+
+      // 3. Latch S0 -> S1 Load Stage + 0-CE S0 Pre-Matched SQ Hit/Offset Masks!
+      //    Unconditional payload capture removes s0_issue/flush_mask/sq_drain_fin from 204+ FFs!
+      s1_lq_idx       <= s0_lq_idx;
+      s1_word_addr    <= s0_word_addr;
+      s1_byte_off     <= lq[s0_lq_idx].addr[1:0];
+      s1_is_q64       <= s0_is_q64;
+      s1_beat         <= s0_beat;
+      s1_max_beat     <= s0_max_beat;
+      s1_sq_older_q   <= lq[s0_lq_idx].sq_older;
+      s1_last_older_q <= lq[s0_lq_idx].sq_older[sq_h];
+      s1_is_fp        <= lq[s0_lq_idx].is_fp;
+      s1_width        <= lq[s0_lq_idx].width;
+      s1_cc           <= lq[s0_lq_idx].cc;
+      s1_rob_idx      <= lq[s0_lq_idx].rob_idx;
+      s1_prd          <= lq[s0_lq_idx].prd;
+      s1_prd_en       <= lq[s0_lq_idx].prd_en;
+      s1_int_last_q   <= (s0_beat == s0_max_beat) && !lq[s0_lq_idx].is_fp && lq[s0_lq_idx].prd_en;
+      s1_aligned0_q   <= (lq[s0_lq_idx].addr[1:0] == 2'd0) && (s0_is_q64 || (s0_beat == 2'd0));
+      s1_fprd         <= lq[s0_lq_idx].fprd;
+      for (int s = 0; s < SQ_SIZE; s++) begin
+        s1_sq_hit_q[s] <= s0_raw_hit[s];
+        s1_sq_dlo_q[s] <= s0_raw_dlo[s];
+      end
+      s1_last_hit_q <= s0_last_hit;
+      s1_last_dlo_q <= s0_last_dlo;
+      s1_lq_oh_q    <= '0;
+      if (s0_issue && !(flush && flush_mask[lq[s0_lq_idx].rob_idx])) begin
+        s1_valid               <= 1'b1;
+        s1_lq_oh_q[s0_lq_idx]  <= 1'b1;
+        lq[s0_lq_idx].issued   <= 1'b1;
+        if (s0_beat == 2'd0 && s0_max_beat != 2'd0) begin
+          mb_active      <= 1'b1;
+          mb_lq_idx      <= s0_lq_idx;
+          mb_beat        <= 2'd0;
+          mb_max_beat    <= s0_max_beat;
+          mb_word_addr_q <= {lq[s0_lq_idx].addr[31:2], 2'b00};
+          mb_hi_p1_q     <= lq[s0_lq_idx].addr_hi_p1;
+        end
+      end else begin
+        s1_valid <= 1'b0;
+      end
+
+      // 4. ROB Store Commit (mark oldest uncommitted SQ entries committed)
+      if (ret_st_cnt != 2'd0) begin
+        for (int k = 0; k < 3; k++) begin
+          if (2'(k) < ret_st_cnt) begin
+            sq[SQ_BITS'(sq_commit_ptr + (SQ_BITS+1)'(k))].committed <= 1'b1;
+          end
+        end
+        sq_commit_ptr <= sq_commit_ptr + (SQ_BITS+1)'(ret_st_cnt);
+      end
+
+      // 5. ROB Load Retire (free LQ head entries)
+      if (ret_ld_cnt != 2'd0) begin
+        for (int k = 0; k < 3; k++) begin
+          if (2'(k) < ret_ld_cnt) begin
+            lq[LQ_BITS'(lq_head + (LQ_BITS+1)'(k))].valid <= 1'b0;
+          end
+        end
+        lq_head <= lq_head + (LQ_BITS+1)'(ret_ld_cnt);
+      end
+
+      // 6. Drain Committed Store from SQ Head into L1D Port B
+      if (l1d_st_req && l1d_st_ack) begin
+        if (sq_h_line_cross && !st_split_beat) begin
+          st_split_beat <= 1'b1;
+          st_hi_addr_q  <= {sq[sq_h].addr[31:2], 2'b00} + 32'd4;
+        end else begin
+          st_split_beat    <= 1'b0;
+          sq[sq_h].valid   <= 1'b0;
+          sq_head          <= sq_head + 1'b1;
+          // Shadow drained store for 1 cycle so concurrent S0->S1 load sees it + clears sq_older from pure FF!
+          last_st_v        <= 1'b1;
+          last_sq_h_q      <= sq_h;
+          last_st_wdata    <= sq[sq_h].wdata;
+        end
+      end
+
+      // 7. Allocation or Mispredict Flush Rollback
+      // Pre-decoded 1-LUT6 per-slot allocation enables (alloc_ld_en/alloc_st_en are 0 during flush!)
+      begin
+        logic [LQ_BITS-1:0] lt_p0, lt_p1, lt_p2;
+        logic [SQ_BITS-1:0] st_p0, st_p1, st_p2;
+        lt_p0 = lq_tail[LQ_BITS-1:0];
+        lt_p1 = lt_p0 + LQ_BITS'(1);
+        lt_p2 = lt_p0 + LQ_BITS'(2);
+        st_p0 = sq_tail[SQ_BITS-1:0];
+        st_p1 = st_p0 + SQ_BITS'(1);
+        st_p2 = st_p0 + SQ_BITS'(2);
+
+        for (int s = 0; s < LQ_SIZE; s++) begin
+          logic h0, h1, h2, w0, w1, w2;
+          logic [1:0] sel;
+          h0 = (lt_p0 == LQ_BITS'(s));
+          h1 = (lt_p1 == LQ_BITS'(s));
+          h2 = (lt_p2 == LQ_BITS'(s));
+          w0 = alloc_ld_en[0] && h0;
+          w1 = alloc_ld_en[1] && (alloc_ld_en[0] ? h1 : h0);
+          w2 = alloc_ld_en[2] && ((alloc_ld_en[0] && alloc_ld_en[1]) ? h2 :
+                                  (alloc_ld_en[0] || alloc_ld_en[1]) ? h1 : h0);
+          if (w0 || w1 || w2) begin
+            sel = w0 ? 2'd0 : w1 ? 2'd1 : 2'd2;
+            lq[s].is_fp      <= (alloc_ld_op[sel] == UOP_LD_FP);
+            lq[s].rob_idx    <= alloc_ld_rob[sel];
+            lq[s].pc_hash    <= alloc_ld_pc_hash[sel];
+            lq[s].width      <= alloc_ld_w[sel];
+            lq[s].cc         <= alloc_ld_cc[sel];
+            lq[s].prd        <= alloc_ld_prd[sel];
+            lq[s].prd_en     <= alloc_ld_prd_en[sel];
+            lq[s].fprd       <= alloc_ld_fprd[sel];
+            lq[s].fprd_en    <= alloc_ld_fprd_en[sel];
+            lq[s].addr_ready <= 1'b0;
+            lq[s].issued     <= 1'b0;
+            lq[s].done       <= 1'b0;
+          end
+        end
+
+        for (int s = 0; s < SQ_SIZE; s++) begin
+          logic h0, h1, h2, w0, w1, w2;
+          logic [1:0] sel;
+          h0 = (st_p0 == SQ_BITS'(s));
+          h1 = (st_p1 == SQ_BITS'(s));
+          h2 = (st_p2 == SQ_BITS'(s));
+          w0 = alloc_st_en[0] && h0;
+          w1 = alloc_st_en[1] && (alloc_st_en[0] ? h1 : h0);
+          w2 = alloc_st_en[2] && ((alloc_st_en[0] && alloc_st_en[1]) ? h2 :
+                                  (alloc_st_en[0] || alloc_st_en[1]) ? h1 : h0);
+          if (w0 || w1 || w2) begin
+            sel = w0 ? 2'd0 : w1 ? 2'd1 : 2'd2;
+            sq[s].addr_ready <= 1'b0;
+            sq[s].committed  <= 1'b0;
+            sq[s].rob_idx    <= alloc_st_rob[sel];
+            sq[s].width      <= alloc_st_w[sel];
+          end
+        end
+
+        if (flush) begin
+          for (int i = 0; i < LQ_SIZE; i++) begin
+            if (lq[i].valid && flush_mask[lq[i].rob_idx]) lq[i].valid <= 1'b0;
+          end
+          for (int i = 0; i < SQ_SIZE; i++) begin
+            if (sq[i].valid && !sq[i].committed && flush_mask[sq[i].rob_idx]) sq[i].valid <= 1'b0;
+          end
+          lq_tail <= smc_full_flush ? lq_head : ckpt_lq_tail;
+          sq_tail <= smc_full_flush ? sq_commit_ptr : ckpt_sq_tail;
+        end else begin
+          logic [1:0] n_ld, n_st;
+          n_ld = {1'b0, alloc_ld_en[0]} + {1'b0, alloc_ld_en[1]} + {1'b0, alloc_ld_en[2]};
+          n_st = {1'b0, alloc_st_en[0]} + {1'b0, alloc_st_en[1]} + {1'b0, alloc_st_en[2]};
+          for (int s = 0; s < LQ_SIZE; s++) begin
+            logic h0, h1, h2, w0, w1, w2;
+            logic [1:0] sel;
+            h0 = (lt_p0 == LQ_BITS'(s));
+            h1 = (lt_p1 == LQ_BITS'(s));
+            h2 = (lt_p2 == LQ_BITS'(s));
+            w0 = alloc_ld_en[0] && h0;
+            w1 = alloc_ld_en[1] && (alloc_ld_en[0] ? h1 : h0);
+            w2 = alloc_ld_en[2] && ((alloc_ld_en[0] && alloc_ld_en[1]) ? h2 :
+                                    (alloc_ld_en[0] || alloc_ld_en[1]) ? h1 : h0);
+            if (w0 || w1 || w2) begin
+              sel = w0 ? 2'd0 : w1 ? 2'd1 : 2'd2;
+              lq[s].valid    <= 1'b1;
+              lq[s].sq_older <= ld_sq_older_c[sel];
+              lq[s].sq_dep   <= ld_sq_dep_c[sel];
+              lq[s].dep_zero <= ld_dep_zero_c[sel];
+            end
+          end
+          for (int s = 0; s < SQ_SIZE; s++) begin
+            logic h0, h1, h2, w0, w1, w2;
+            h0 = (st_p0 == SQ_BITS'(s));
+            h1 = (st_p1 == SQ_BITS'(s));
+            h2 = (st_p2 == SQ_BITS'(s));
+            w0 = alloc_st_en[0] && h0;
+            w1 = alloc_st_en[1] && (alloc_st_en[0] ? h1 : h0);
+            w2 = alloc_st_en[2] && ((alloc_st_en[0] && alloc_st_en[1]) ? h2 :
+                                    (alloc_st_en[0] || alloc_st_en[1]) ? h1 : h0);
+            if (w0 || w1 || w2) begin
+              sq[s].valid <= 1'b1;
+            end
+          end
+          lq_tail <= lq_tail + (LQ_BITS+1)'(n_ld);
+          sq_tail <= sq_tail + (SQ_BITS+1)'(n_st);
+        end
+      end
+    end
+  end
+
+endmodule

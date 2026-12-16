@@ -1,0 +1,233 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 780" width="1280" height="780" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070d19"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="feGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#172554"/>
+      <stop offset="100%" stop-color="#0f1b3d"/>
+    </linearGradient>
+    <linearGradient id="bpuGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#164e63"/>
+      <stop offset="100%" stop-color="#0c3442"/>
+    </linearGradient>
+    <linearGradient id="renGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3b1d5e"/>
+      <stop offset="100%" stop-color="#25113d"/>
+    </linearGradient>
+    <linearGradient id="aluGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#064e3b"/>
+      <stop offset="100%" stop-color="#033126"/>
+    </linearGradient>
+    <linearGradient id="memGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#78350f"/>
+      <stop offset="100%" stop-color="#471f08"/>
+    </linearGradient>
+    <linearGradient id="fpuGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#7f1d1d"/>
+      <stop offset="100%" stop-color="#4a1111"/>
+    </linearGradient>
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrRose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb7185"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect width="1280" height="780" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1278" height="778" rx="15" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="42" fill="#f8fafc" font-size="22" font-weight="700" letter-spacing="0.3">ku5p-x86 (v5.6) — 3-Wide Superscalar Out-of-Order x86-32 + Dual-Issue ext80 x87 Microarchitecture</text>
+  <text x="36" y="65" fill="#94a3b8" font-size="13">Target: AMD/Xilinx Kintex UltraScale+ xcku5p-ffvb676-2-i  |  192.20 MHz Post-Route (Vivado 2025.2 OOC)  |  132,667 LUTs (61.2%) · 47,797 FFs · 95 BRAM · 32 URAM · 53 DSP</text>
+
+  <!-- Stage Labels on Left -->
+  <g font-size="11" font-weight="700" fill="#64748b" letter-spacing="1.2">
+    <text x="20" y="138" transform="rotate(-90 20 138)" text-anchor="middle">FETCH</text>
+    <text x="20" y="254" transform="rotate(-90 20 254)" text-anchor="middle">DECODE</text>
+    <text x="20" y="382" transform="rotate(-90 20 382)" text-anchor="middle">RENAME</text>
+    <text x="20" y="492" transform="rotate(-90 20 492)" text-anchor="middle">ISSUE</text>
+    <text x="20" y="622" transform="rotate(-90 20 622)" text-anchor="middle">EXECUTE</text>
+  </g>
+
+  <!-- ROW 1: FETCH & BPU (y=86..182) -->
+  <!-- Uop Cache -->
+  <rect x="44" y="86" width="380" height="92" rx="10" fill="url(#feGrad)" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="60" y="110" fill="#93c5fd" font-size="14" font-weight="700">4-Wide BRAM Micro-Op Cache (uop_cache)</text>
+  <text x="60" y="130" fill="#e2e8f0" font-size="12">1,024 entries (4-way) · 21 RAMB36 + LUTRAM tags</text>
+  <text x="60" y="148" fill="#cbd5e1" font-size="11.5">Up to 4 uops/cyc · Zero-idle redirect launch</text>
+  <text x="60" y="166" fill="#7dd3fc" font-size="11">Bypasses x86 variable-length decode on hot loops</text>
+
+  <!-- L1I Cache -->
+  <rect x="444" y="86" width="320" height="92" rx="10" fill="url(#feGrad)" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="460" y="110" fill="#93c5fd" font-size="14" font-weight="700">32 KiB 2-Way L1I Cache (l1i_cache)</text>
+  <text x="460" y="130" fill="#e2e8f0" font-size="12">8 RAMB36 · 32B lines · 201.5 MHz post-route</text>
+  <text x="460" y="148" fill="#cbd5e1" font-size="11.5">F1 pre-computed hit ways (r_hit0/1_q)</text>
+  <text x="460" y="166" fill="#7dd3fc" font-size="11">Hardware SMC snoop &amp; line invalidation</text>
+
+  <!-- TAGE-SC-L BPU -->
+  <rect x="784" y="86" width="460" height="92" rx="10" fill="url(#bpuGrad)" stroke="#06b6d4" stroke-width="1.5"/>
+  <text x="800" y="110" fill="#67e8f9" font-size="14" font-weight="700">6-Table BRAM TAGE-SC-L Branch Predictor (bpu)</text>
+  <text x="800" y="130" fill="#e2e8f0" font-size="12">6x RAMB36 TAGE (up to 64b GHR) + Statistical Corrector (SC)</text>
+  <text x="800" y="148" fill="#cbd5e1" font-size="11.5">16-entry LHT · 256-FTB · 16-RAS · 3-level RAM64M ITTAGE</text>
+  <text x="800" y="166" fill="#a5f3fc" font-size="11">195.5 MHz post-route · emu3000 misp: 3.70% · huff5000: 4.57%</text>
+
+  <!-- Arrows Row 1 -> Row 2 -->
+  <line x1="234" y1="178" x2="234" y2="206" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrCyan)"/>
+  <line x1="604" y1="178" x2="604" y2="206" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrCyan)"/>
+  <line x1="784" y1="132" x2="764" y2="132" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+  <path d="M 960 178 L 960 194 L 680 194 L 680 206" fill="none" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+
+  <!-- ROW 2: DECODE & UOP QUEUE (y=210..294) -->
+  <!-- Pre-aligned ibuf + 2-wide decode -->
+  <rect x="44" y="210" width="720" height="84" rx="10" fill="url(#feGrad)" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="60" y="234" fill="#bfdbfe" font-size="14" font-weight="700">Pre-Aligned 32B Fetch Buffer + 2-Wide Variable-Length x86/x87 Decoder + Macro-Fusion (fetch_decode)</text>
+  <text x="60" y="255" fill="#e2e8f0" font-size="12">D1: u_len0 + 4x speculative u_len1 (pruned 7→4, -1.5K LUTs)   →   D2: Dual x86_uop_dec (Full + SIMPLE_ONLY)</text>
+  <text x="60" y="275" fill="#cbd5e1" font-size="11.5">Macro-Fusion: CMP/TEST/ALU/INC/DEC + JCC (9b fused imm) · Win32 ISA: CMOVcc, BSF/BSR, BSWAP, BT*, SHLD/SHRD, XADD/CMPXCHG</text>
+
+  <!-- 16-entry UQ -->
+  <rect x="784" y="210" width="460" height="84" rx="10" fill="url(#feGrad)" stroke="#818cf8" stroke-width="1.5"/>
+  <text x="800" y="234" fill="#c7d2fe" font-size="14" font-weight="700">16-Entry Decoupled Uop Queue (uq[0:15])</text>
+  <text x="800" y="255" fill="#e2e8f0" font-size="12">Accepts up to 4 uops/cyc from Uop Cache or 2/cyc from Decode</text>
+  <text x="800" y="275" fill="#cbd5e1" font-size="11.5">Feeds 3 uops/cyc to Rename · Absorbs frontend/backend bubbles</text>
+
+  <line x1="764" y1="252" x2="782" y2="252" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrCyan)"/>
+  <path d="M 1014 294 L 1014 310 L 640 310 L 640 320" fill="none" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrCyan)"/>
+
+  <!-- ROW 3: 3-WIDE PARALLEL-PREFIX RENAME & OOO STRUCTURES (y=324..432) -->
+  <rect x="44" y="324" width="1200" height="106" rx="10" fill="url(#renGrad)" stroke="#a855f7" stroke-width="1.5"/>
+  <text x="60" y="348" fill="#e9d5ff" font-size="14" font-weight="700">3-Wide Parallel-Prefix Rename, Register Allocation &amp; Balanced Dispatch (ooo_backend — 192.2 MHz)</text>
+
+  <!-- 4 Inner boxes inside Rename -->
+  <rect x="60" y="358" width="275" height="60" rx="7" fill="#1e1033" stroke="#7e22ce" stroke-width="1"/>
+  <text x="72" y="376" fill="#d8b4fe" font-size="12" font-weight="700">64-Entry ROB &amp; 16 Checkpoints</text>
+  <text x="72" y="393" fill="#e2e8f0" font-size="11">4-Bank RAM32M16 · 1-cyc br recovery</text>
+  <text x="72" y="408" fill="#cbd5e1" font-size="10.5">3-wide in-order retire · Single-sub rob_free</text>
+
+  <rect x="348" y="358" width="286" height="60" rx="7" fill="#1e1033" stroke="#7e22ce" stroke-width="1"/>
+  <text x="360" y="376" fill="#d8b4fe" font-size="12" font-weight="700">3-Cluster 5-Bank LVT Int PRF</text>
+  <text x="360" y="393" fill="#e2e8f0" font-size="11">64×32b RAM64M8 · Split Carry Flag (CF) RF</text>
+  <text x="360" y="408" fill="#cbd5e1" font-size="10.5">Zero-latency Move &amp; Zero-Idiom elimination</text>
+
+  <rect x="647" y="358" width="286" height="60" rx="7" fill="#1e1033" stroke="#7e22ce" stroke-width="1"/>
+  <text x="659" y="376" fill="#d8b4fe" font-size="12" font-weight="700">Rolling 3-Wide x87 Stack Rename</text>
+  <text x="659" y="393" fill="#e2e8f0" font-size="11">64×80b 3-Bank LVT FP PRF · 0-cyc FXCH</text>
+  <text x="659" y="408" fill="#cbd5e1" font-size="10.5">Out-of-order FLDCW control-word renaming</text>
+
+  <rect x="946" y="358" width="282" height="60" rx="7" fill="#1e1033" stroke="#7e22ce" stroke-width="1"/>
+  <text x="958" y="376" fill="#d8b4fe" font-size="12" font-weight="700">Balanced Tree &amp; Static IQ Match</text>
+  <text x="958" y="393" fill="#e2e8f0" font-size="11">(* keep *) ok_g0/1/2 → lane_ok → disp_accept</text>
+  <text x="958" y="408" fill="#cbd5e1" font-size="10.5">Static slot sel decoupled from disp_accept</text>
+
+  <!-- ROW 4: 7 SPLIT ISSUE QUEUES (y=456..518) -->
+  <!-- Arrows down into 7 IQs -->
+  <g stroke="#a855f7" stroke-width="1.6" marker-end="url(#arrCyan)">
+    <line x1="126" y1="430" x2="126" y2="454"/>
+    <line x1="296" y1="430" x2="296" y2="454"/>
+    <line x1="466" y1="430" x2="466" y2="454"/>
+    <line x1="636" y1="430" x2="636" y2="454"/>
+    <line x1="806" y1="430" x2="806" y2="454"/>
+    <line x1="976" y1="430" x2="976" y2="454"/>
+    <line x1="1152" y1="430" x2="1152" y2="454"/>
+  </g>
+
+  <g font-size="12" font-weight="700" text-anchor="middle">
+    <rect x="44"  y="456" width="160" height="58" rx="8" fill="#0f2922" stroke="#10b981" stroke-width="1.4"/>
+    <text x="124" y="479" fill="#6ee7b7">IQ_ALU0 (8)</text>
+    <text x="124" y="497" fill="#a7f3d0" font-size="10.5" font-weight="400">ALU0 + Fused Branch</text>
+
+    <rect x="214" y="456" width="160" height="58" rx="8" fill="#0f2922" stroke="#10b981" stroke-width="1.4"/>
+    <text x="294" y="479" fill="#6ee7b7">IQ_ALU1 (8)</text>
+    <text x="294" y="497" fill="#a7f3d0" font-size="10.5" font-weight="400">ALU1 + Mul / Div</text>
+
+    <rect x="384" y="456" width="160" height="58" rx="8" fill="#0f2922" stroke="#10b981" stroke-width="1.4"/>
+    <text x="464" y="479" fill="#6ee7b7">IQ_ALU2 (8)</text>
+    <text x="464" y="497" fill="#a7f3d0" font-size="10.5" font-weight="400">3rd Parallel ALU</text>
+
+    <rect x="554" y="456" width="160" height="58" rx="8" fill="#2d1a08" stroke="#f59e0b" stroke-width="1.4"/>
+    <text x="634" y="479" fill="#fcd34d">IQ_LD (8)</text>
+    <text x="634" y="497" fill="#fde68a" font-size="10.5" font-weight="400">Load AGU · 3c Spec</text>
+
+    <rect x="724" y="456" width="160" height="58" rx="8" fill="#2d1a08" stroke="#f59e0b" stroke-width="1.4"/>
+    <text x="804" y="479" fill="#fcd34d">IQ_ST (8)</text>
+    <text x="804" y="497" fill="#fde68a" font-size="10.5" font-weight="400">Store AGU + Data</text>
+
+    <rect x="894" y="456" width="165" height="58" rx="8" fill="#310d12" stroke="#f43f5e" stroke-width="1.4"/>
+    <text x="976" y="479" fill="#fda4af">IQ_FP0 (8)</text>
+    <text x="976" y="497" fill="#fecdd3" font-size="10.5" font-weight="400">FADD / FCOM / MISC</text>
+
+    <rect x="1069" y="456" width="175" height="58" rx="8" fill="#310d12" stroke="#f43f5e" stroke-width="1.4"/>
+    <text x="1156" y="479" fill="#fda4af">IQ_FP1 (8)</text>
+    <text x="1156" y="497" fill="#fecdd3" font-size="10.5" font-weight="400">FMUL / FDIV / FSQRT</text>
+  </g>
+
+  <!-- Wakeup note strip -->
+  <rect x="44" y="520" width="1200" height="22" rx="5" fill="#111827" stroke="#334155" stroke-width="1"/>
+  <text x="644" y="535" fill="#94a3b8" font-size="11" text-anchor="middle">2-Cycle Speculative Wakeup Cancel (ld_s2_cancel_q + g2_* tags): preserves 1-cycle back-to-back Load→ALU→ALU wakeup while decoupling all 7 IQs from L1D tag miss</text>
+
+  <!-- ROW 5: EXECUTION CLUSTERS (y=554..750) -->
+  <!-- Integer Cluster -->
+  <rect x="44" y="554" width="500" height="196" rx="10" fill="url(#aluGrad)" stroke="#10b981" stroke-width="1.5"/>
+  <text x="60" y="578" fill="#6ee7b7" font-size="14" font-weight="700">3-Wide Integer Execution Cluster (EX→EX 1-Cycle Bypass)</text>
+
+  <rect x="60" y="590" width="150" height="144" rx="7" fill="#022c22" stroke="#059669" stroke-width="1"/>
+  <text x="135" y="610" fill="#a7f3d0" font-size="12.5" font-weight="700" text-anchor="middle">ALU0 + Branch</text>
+  <text x="70" y="630" fill="#d1fae5" font-size="11">• 1c 8/16/32b ALU</text>
+  <text x="70" y="648" fill="#d1fae5" font-size="11">• Fused CMP+JCC</text>
+  <text x="70" y="666" fill="#d1fae5" font-size="11">• Nested X1Y2 Pblock</text>
+  <text x="70" y="684" fill="#d1fae5" font-size="11">• 1-LUT redirect_pc</text>
+  <text x="70" y="704" fill="#34d399" font-size="10.5">IS/RR pre-muxed v2</text>
+
+  <rect x="220" y="590" width="155" height="144" rx="7" fill="#022c22" stroke="#059669" stroke-width="1"/>
+  <text x="297" y="610" fill="#a7f3d0" font-size="12.5" font-weight="700" text-anchor="middle">ALU1 + Mul/Div</text>
+  <text x="230" y="630" fill="#d1fae5" font-size="11">• 1c 8/16/32b ALU</text>
+  <text x="230" y="648" fill="#d1fae5" font-size="11">• 4×DSP48E2 3c Mul</text>
+  <text x="230" y="666" fill="#d1fae5" font-size="11">• Radix-4 Int Div</text>
+  <text x="230" y="684" fill="#d1fae5" font-size="11">• 208.1 MHz post-rt</text>
+  <text x="230" y="704" fill="#34d399" font-size="10.5">Stage-3 mul_wb_q</text>
+
+  <rect x="385" y="590" width="145" height="144" rx="7" fill="#022c22" stroke="#059669" stroke-width="1"/>
+  <text x="457" y="610" fill="#a7f3d0" font-size="12.5" font-weight="700" text-anchor="middle">ALU2 + BitOps</text>
+  <text x="395" y="630" fill="#d1fae5" font-size="11">• 3rd 1c Int ALU</text>
+  <text x="395" y="648" fill="#d1fae5" font-size="11">• CMOV / SETcc</text>
+  <text x="395" y="666" fill="#d1fae5" font-size="11">• BSF / BSR / BT*</text>
+  <text x="395" y="684" fill="#d1fae5" font-size="11">• SHLD/SHRD/BSWAP</text>
+  <text x="395" y="704" fill="#34d399" font-size="10.5">Peak 3.33 IPC (alu4)</text>
+
+  <!-- Memory Hierarchy Cluster -->
+  <rect x="556" y="554" width="330" height="196" rx="10" fill="url(#memGrad)" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="572" y="578" fill="#fde68a" font-size="14" font-weight="700">OoO LSU, 4-Bank L1D &amp; 1 MiB URAM L2</text>
+
+  <rect x="572" y="590" width="298" height="44" rx="6" fill="#3b1806" stroke="#d97706" stroke-width="1"/>
+  <text x="582" y="608" fill="#fcd34d" font-size="11.5" font-weight="700">Dual LD/ST AGU · 16 LQ / 16 SQ (lsu + x87_expand)</text>
+  <text x="582" y="625" fill="#fef3c7" font-size="10.5">3c Load-to-Use · 2-stg viol_vec · SMC Bloom · Fast REP MOVSD</text>
+
+  <rect x="572" y="642" width="298" height="44" rx="6" fill="#3b1806" stroke="#d97706" stroke-width="1"/>
+  <text x="582" y="660" fill="#fcd34d" font-size="11.5" font-weight="700">64 KiB 4-Way 4-Bank L1D Cache (l1d_cache)</text>
+  <text x="582" y="677" fill="#fef3c7" font-size="10.5">32 RAMB36 + 4 RAMB18 · Unaligned cross-32B 1c read · 16×64B WC</text>
+
+  <rect x="572" y="694" width="298" height="44" rx="6" fill="#3b1806" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="582" y="712" fill="#fde047" font-size="11.5" font-weight="700">1 MiB 4-Way URAM288 L2 Cache (l2_uram_cache)</text>
+  <text x="582" y="729" fill="#fef3c7" font-size="10.5">32 URAM288 (50%) + 16 RAMB36 · Stream Prefetch · 230.8 MHz</text>
+
+  <!-- Dual-Issue ext80 x87 FPU Cluster -->
+  <rect x="898" y="554" width="346" height="196" rx="10" fill="url(#fpuGrad)" stroke="#f43f5e" stroke-width="1.5"/>
+  <text x="914" y="578" fill="#fecdd3" font-size="14" font-weight="700">Dual-Issue True 80-Bit x87 FPU (x87_fpu)</text>
+
+  <rect x="914" y="590" width="314" height="64" rx="6" fill="#3b0a0f" stroke="#e11d48" stroke-width="1"/>
+  <text x="924" y="609" fill="#fda4af" font-size="12" font-weight="700">Pipe 0: 3-Cycle FADD / FSUB / FCOM / MISC</text>
+  <text x="924" y="626" fill="#ffe4e6" font-size="11">Full 64-bit significand + 15-bit exponent (ext80)</text>
+  <text x="924" y="642" fill="#fecdd3" font-size="10.5">All 4 IEEE-754 rounding modes + 24/53/64-bit PC</text>
+
+  <rect x="914" y="664" width="314" height="74" rx="6" fill="#3b0a0f" stroke="#e11d48" stroke-width="1"/>
+  <text x="924" y="683" fill="#fda4af" font-size="12" font-weight="700">Pipe 1: 3c FMUL · 9c FDIV · 12c FSQRT</text>
+  <text x="924" y="700" fill="#ffe4e6" font-size="11">49 DSP48E2 + 8 RAMB36 initial-approx ROM</text>
+  <text x="924" y="716" fill="#fecdd3" font-size="10.5">Parallel round_ext80 · 194.3 MHz post-route</text>
+  <text x="924" y="731" fill="#fb7185" font-size="10.5" font-weight="700">nbench FP Index: 2.343 (12.19 / GHz · 2.84× K6-2/MHz)</text>
+</svg>

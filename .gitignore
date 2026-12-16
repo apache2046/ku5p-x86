@@ -1,0 +1,28 @@
+# Verilator & C++ build outputs
+sim/obj_dir/
+sim/tb_k62
+*.o
+*.d
+*.pe
+*.elf
+*.map
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# Vivado outputs & checkpoints
+synth/out_*/
+synth/.Xil/
+synth/*.jou
+synth/*.log
+synth/*.str
+synth/clockInfo.txt
+synth/cong/
+*.dcp
+*.bit
+
+# OS junk
+.DS_Store
+Thumbs.db

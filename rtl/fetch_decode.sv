@@ -1,0 +1,1709 @@
+// ============================================================================
+// fetch_decode.sv — High-Fmax Superscalar 2-Wide x86-32 + x87 Frontend (v3.3)
+// Pipeline: F1 -> F2 (prefix predecode) -> Circular fb_q[0:3]
+//           -> Pre-aligned 32B ibuf[0:31] (D1: ZERO barrel shift before decode!)
+//           -> D2a (u_dec0/1 || u_bpu) -> D2b (d3_u/d3_bpu) -> UQ[0:11]
+// Key v3.3 Physical-Timing Optimizations (~13-14 LUT levels -> 220+ MHz XCKU5P):
+//   - Pre-aligned ibuf[0:31] feeds u_len0 & gen_len1[1..7] directly from FFs!
+//   - Parallel merged[0:47] splices fb_q[fb_head] at ibuf_cnt in parallel with u_len!
+//   - 0-bubble predicted-taken target load directly through merged[i + d1_consumed]!
+//   - Circular fb_q[0:3] never shifts 800 bytes on pop; small 4-entry cm[0:3] tracks FTB!
+//   - D2b register (`d3_u`/`d3_bpu`) completely decouples u_bpu & u_dec0 from uq[0:11]!
+// ============================================================================
+module fetch_decode (
+  input  logic                             clk,
+  input  logic                             rst,
+  input  logic [31:0]                      entry_pc,
+  input  logic                             df_flag,
+
+  // Backend redirect (EX branch mispredict or ROB-head CLD/STD flush)
+  input  logic                             redirect_valid,
+  input  logic [31:0]                      redirect_pc,
+
+  // L1I Cache Interface
+  output logic                             l1i_f1_req,
+  output logic [31:0]                      l1i_f1_addr,
+  input  logic                             l1i_f2_valid,
+  input  logic                             l1i_f2_hit,
+  input  logic [255:0]                     l1i_f2_line,
+  input  logic [31:0]                      l1i_f2_addr,
+  input  logic                             l1i_miss_busy,
+  input  logic                             smc_inval,
+
+  // Branch Predictor Interface
+  output logic [31:0]                      bpu_f1_pc,
+  input  logic                             bpu_f1_ftb_hit,
+  input  logic                             bpu_f1_pred_taken,
+  input  logic [31:0]                      bpu_f1_pred_target,
+  input  logic [3:0]                       bpu_f1_pred_end_off,
+
+  output logic                             bpu_pre_en,
+  output logic [31:0]                      bpu_pre_pc,
+  output logic                             bpu_d_br_valid,
+  output logic                             bpu_d_snap_req,
+  output logic                             bpu_d_ftb_ok,
+  output logic                             bpu_d_ftb_clear,
+  output logic [31:0]                      bpu_d_br_pc,
+  output logic [31:0]                      bpu_d_fetch_pc,
+  output logic [3:0]                       bpu_d_br_end_off,
+  output logic                             bpu_d_is_cond,
+  output logic                             bpu_d_is_call,
+  output logic                             bpu_d_is_ret,
+  output logic                             bpu_d_is_ind,
+  output logic [31:0]                      bpu_d_direct_target,
+  output logic [31:0]                      bpu_d_next_pc,
+  output logic                             bpu_d_f1_pred_taken,
+  output logic [31:0]                      bpu_d_f1_pred_target,
+  input  logic                             bpu_d_pred_taken,
+  input  logic [31:0]                      bpu_d_pred_target,
+  input  logic                             bpu_d_override,
+  input  logic [x86_k62_pkg::BR_TAG_BITS-1:0] bpu_d_br_tag,
+
+  // Uop Queue -> Rename/Dispatch (3 uops/cycle + pre-decoded static dispatch metadata!)
+  output x86_k62_pkg::dec_uop_t            uq_out [0:2],
+  output x86_k62_pkg::uq_meta_t            uq_meta_out [0:2],
+  input  logic [1:0]                       uq_pop_cnt,
+  output logic [31:0]                      dbg_f1_pc,
+  output logic [2:0]                       dbg_fb_cnt,
+  output logic [3:0]                       dbg_uq_cnt
+);
+  import x86_k62_pkg::*;
+
+  // --------------------------------------------------------------------------
+  // 1. Circular 4-Entry Fetch Packet Queue (NEVER shifts 800 FFs on pop!)
+  // --------------------------------------------------------------------------
+  typedef struct packed {
+    logic [15:0][7:0] bytes;
+    logic [15:0]      pfx_any;
+    logic [15:0]      pfx_66;
+    logic [15:0]      pfx_f3;
+    logic [15:0]      is_0f;
+    logic [15:0]      mrm_1b;
+    logic [4:0]       len;          // 1..16 valid bytes
+    logic [31:0]      pc;           // PC of bytes[0]
+    logic [31:0]      fetch_pc;     // F1 chunk PC for FTB training
+    logic             pred_taken;
+    logic [31:0]      pred_target;
+  } fb_entry_t;
+
+  fb_entry_t  fb_q [0:3];
+  logic [1:0] fb_head, fb_tail;
+  logic [2:0] fb_cnt;
+
+  // --------------------------------------------------------------------------
+  // 2. Pre-Aligned 32-Byte Instruction Buffer `ibuf` + Circular 4-Entry `cm`
+  //    Byte 0 is ALWAYS Slot 0; circular cm[0:3] NEVER shifts pred_target/pc!
+  // --------------------------------------------------------------------------
+  typedef struct packed {
+    logic [4:0]  len;         // original F1 chunk length (1..16)
+    logic [31:0] fetch_pc;
+    logic        pred_taken;
+    logic [31:0] pred_target;
+  } cm_store_t;
+
+  typedef struct packed {
+    logic [4:0]  rem;         // remaining unconsumed bytes in ibuf (1..16)
+    logic [3:0]  off;         // offset within original F1 chunk
+    logic [4:0]  len;         // original F1 chunk length (1..16)
+    logic [31:0] fetch_pc;
+    logic        pred_taken;
+    logic [31:0] pred_target;
+  } cm_entry_t;
+
+  logic [31:0][7:0] ibuf_b;
+  logic [31:0]      ibuf_pa, ibuf_p66, ibuf_pf3, ibuf_0f, ibuf_mrm;
+  logic [5:0]       ibuf_cnt;      // 0..32 valid contiguous bytes in ibuf[0..ibuf_cnt-1]
+  logic [31:0]      ibuf_pc;       // PC of ibuf_b[0]
+  logic             ibuf_has_taken;// 1 -> last chunk in ibuf had pred_taken=1
+  cm_store_t        cm [0:3];
+  logic [1:0]       cm_head, cm_tail;
+  logic [2:0]       cm_cnt;
+  logic [4:0]       cm_rem0_q;
+  logic [3:0]       cm_off0_q;
+
+  // F1/F2 State + 2-Way 1024-Entry BRAM Micro-Op Cache Mode State
+  localparam int UC_BITS = 10; // 512 sets x 2 ways = 1024 entries x 4 uops = 4096 uops (~20 RAMB36E2!)
+  logic [31:0] f1_pc;
+  logic        f2_meta_valid;
+  logic [31:0] f2_meta_pc;
+  logic [4:0]  f2_meta_len;
+  logic        f2_meta_pred_taken;
+  logic [31:0] f2_meta_pred_target;
+  logic        uc_mode_q;            // 1 = streaming 3-wide from BRAM uop_cache; 0 = legacy DEC
+  logic        f1_came_from_taken_q; // 1 = DEC f1_pc is a clean FTB taken target -> safe UC re-entry
+  logic        uc_f2_valid;
+  logic [UC_BITS-1:0] uc_f2_idx;
+  logic        uc_f2_pred_tkn;
+  logic [31:0] uc_f2_pred_tgt;
+  logic [31:0] uc_f2_fall_pc;
+  logic        uc_f2_has_br, uc_f2_br_is_cond, uc_f2_br_is_call, uc_f2_br_is_ret, uc_f2_br_is_ind;
+  logic [31:0] uc_f2_br_pc, uc_f2_br_imm;
+
+  // Forward declarations for uop_cache lookup & builder
+  logic        uc_f1_read_en, uc_f1_hit, uc_f1_pred_tkn;
+  logic [31:0] uc_f1_next_pc, uc_f1_pred_tgt, uc_f1_fall_pc;
+  logic [UC_BITS-1:0] uc_f1_idx;
+  logic        uc_f1_has_br, uc_f1_br_is_cond, uc_f1_br_is_call, uc_f1_br_is_ret, uc_f1_br_is_ind;
+  logic [31:0] uc_f1_br_pc;
+  dec_uop_t    uc_f2_u [0:3];
+  logic [2:0]  uc_f2_cnt;
+  logic        uc_pred_upd_en, uc_pred_upd_tkn;
+  logic [UC_BITS-1:0] uc_pred_upd_idx;
+  logic [31:0] uc_pred_upd_tgt;
+  logic        uc_upd_en_q;
+  logic [UC_BITS-1:0] uc_upd_idx_q;
+  logic        uc_wr_en;
+  logic        uc_b_valid, uc_b_pend_commit;
+  logic [31:0] uc_b_start_pc, uc_b_next_pc, uc_b_pred_tgt;
+  logic [2:0]  uc_b_cnt;
+  dec_uop_t    uc_b_u [0:3];
+  logic        uc_b_has_br, uc_b_br_cond, uc_b_br_call, uc_b_br_ret, uc_b_br_ind, uc_b_pred_tkn;
+  // 1-cycle pure-FF commit stage between uc_b_* and u_uc write port (0-LUT u_uc WE!)
+  logic        uc_c_valid;
+  logic [31:0] uc_c_start_pc, uc_c_next_pc, uc_c_pred_tgt;
+  logic [2:0]  uc_c_cnt;
+  dec_uop_t    uc_c_u [0:3];
+  logic        uc_c_has_br, uc_c_br_cond, uc_c_br_call, uc_c_br_ret, uc_c_br_ind, uc_c_pred_tkn;
+
+  // Pure-FF F1 PC (cuts u_be/redirect_pc_q -> u_uc -> u_bpu/u_scl2 & shaves -0.65 ns off f1_pc -> u_uc!)
+  wire  [31:0] eff_f1_pc = f1_pc;
+
+  uop_cache #(.UC_BITS(UC_BITS)) u_uc (
+    .clk           (clk),
+    .rst           (rst),
+    .smc_inval     (smc_inval),
+    .f1_read_en    (uc_f1_read_en),
+    .f1_pc         (eff_f1_pc),
+    .f1_hit        (uc_f1_hit),
+    .f1_next_pc    (uc_f1_next_pc),
+    .f1_pred_tkn   (uc_f1_pred_tkn),
+    .f1_pred_tgt   (uc_f1_pred_tgt),
+    .f1_fall_pc    (uc_f1_fall_pc),
+    .f1_idx        (uc_f1_idx),
+    .f1_has_br     (uc_f1_has_br),
+    .f1_br_is_cond (uc_f1_br_is_cond),
+    .f1_br_is_call (uc_f1_br_is_call),
+    .f1_br_is_ret  (uc_f1_br_is_ret),
+    .f1_br_is_ind  (uc_f1_br_is_ind),
+    .f1_br_pc      (uc_f1_br_pc),
+    .f2_u          (uc_f2_u),
+    .f2_cnt        (uc_f2_cnt),
+    .f2_br_imm     (uc_f2_br_imm),
+    .pred_upd_en   (uc_pred_upd_en),
+    .pred_upd_idx  (uc_pred_upd_idx),
+    .pred_upd_tkn  (uc_pred_upd_tkn),
+    .pred_upd_tgt  (uc_pred_upd_tgt),
+    .wr_en         (uc_wr_en),
+    .wr_start_pc   (uc_c_start_pc),
+    .wr_fall_pc    (uc_c_next_pc),
+    .wr_cnt        (uc_c_cnt),
+    .wr_u          (uc_c_u),
+    .wr_has_br     (uc_c_has_br),
+    .wr_br_is_cond (uc_c_br_cond),
+    .wr_br_is_call (uc_c_br_call),
+    .wr_br_is_ret  (uc_c_br_ret),
+    .wr_br_is_ind  (uc_c_br_ind),
+    .wr_pred_tkn   (uc_c_pred_tkn),
+    .wr_pred_tgt   (uc_c_pred_tgt)
+  );
+  logic [5:0]  f1_to_line_end;
+  logic [4:0]  f1_raw_bytes;
+  logic        f1_use_ftb;
+  logic [4:0]  f1_chunk_len;
+  logic [31:0] f1_next_pc;
+
+  always_comb begin
+    f1_to_line_end = 6'd32 - {1'b0, eff_f1_pc[4:0]};
+    if (f1_to_line_end > 6'd26)
+      f1_raw_bytes = 5'd16;
+    else if (f1_to_line_end > 6'd16)
+      f1_raw_bytes = f1_to_line_end[4:0] - 5'd11;
+    else
+      f1_raw_bytes = f1_to_line_end[4:0];
+
+    f1_use_ftb   = bpu_f1_ftb_hit && bpu_f1_pred_taken &&
+                   ({1'b0, bpu_f1_pred_end_off} < f1_raw_bytes);
+    f1_chunk_len = f1_use_ftb ? ({1'b0, bpu_f1_pred_end_off} + 5'd1) : f1_raw_bytes;
+    f1_next_pc   = f1_use_ftb ? bpu_f1_pred_target : (eff_f1_pc + {27'd0, f1_raw_bytes});
+  end
+
+  assign bpu_f1_pc  = eff_f1_pc;
+  assign dbg_f1_pc  = f1_pc;
+  assign dbg_fb_cnt = fb_cnt;
+
+  function automatic logic is_pfx_byte(input logic [7:0] x);
+    return (x == 8'h66) || (x == 8'hF3) || (x == 8'hF2) ||
+           (x == 8'h2E) || (x == 8'h3E) || (x == 8'h26) ||
+           (x == 8'h36) || (x == 8'h64) || (x == 8'h65) || (x == 8'hF0);
+  endfunction
+
+  function automatic logic byte_has_modrm_1b(input logic [7:0] x);
+    casez (x)
+      8'b00??_?0??, 8'h69, 8'h6B,
+      8'h80, 8'h81, 8'h82, 8'h83, 8'h84, 8'h85, 8'h86, 8'h87, 8'h88, 8'h89, 8'h8A, 8'h8B, 8'h8D,
+      8'hC0, 8'hC1, 8'hC6, 8'hC7,
+      8'hD0, 8'hD1, 8'hD2, 8'hD3, 8'b1101_1???,
+      8'hF6, 8'hF7, 8'hFE, 8'hFF: return 1'b1;
+      default: return 1'b0;
+    endcase
+  endfunction
+
+  // F2: Extract 16 bytes from 32-byte L1I line & pre-decode prefix/0F/ModR/M bitvectors
+  fb_entry_t f2_new;
+  always_comb begin
+    logic [4:0] off, bi;
+    logic [7:0] bt;
+    off    = l1i_f2_addr[4:0];
+    bi     = 5'd0;
+    bt     = 8'd0;
+    f2_new = '0;
+    for (int i = 0; i < 16; i++) begin
+      bi = off + 5'(i);
+      bt = l1i_f2_line[{bi, 3'b000} +: 8];
+      f2_new.bytes[i]   = bt;
+      f2_new.pfx_any[i] = is_pfx_byte(bt);
+      f2_new.pfx_66[i]  = (bt == 8'h66);
+      f2_new.pfx_f3[i]  = (bt == 8'hF3);
+      f2_new.is_0f[i]   = (bt == 8'h0F);
+      f2_new.mrm_1b[i]  = byte_has_modrm_1b(bt);
+    end
+    f2_new.len         = f2_meta_len;
+    f2_new.pc          = f2_meta_pc;
+    f2_new.fetch_pc    = f2_meta_pc;
+    f2_new.pred_taken  = f2_meta_pred_taken;
+    f2_new.pred_target = f2_meta_pred_target;
+  end
+
+  // --------------------------------------------------------------------------
+  // 3. D2a -> D2b (`d3_u`/`d3_bpu`) -> Uop Queue (`uq[0:11]`)
+  // --------------------------------------------------------------------------
+  typedef struct packed {
+    logic        valid;
+    logic [31:0] pc;
+    logic [31:0] next_pc;
+    logic        pfx_66;
+    logic        pfx_rep;
+    logic        is_0f;
+    logic [7:0]  op;
+    logic        has_modrm;
+    logic [7:0]  modrm;
+    logic        has_sib;
+    logic [7:0]  sib;
+    logic [31:0] disp;
+    logic [31:0] imm;
+    logic        pred_taken;
+    logic [31:0] pred_target;
+    logic [BR_TAG_BITS-1:0] pred_br_tag;
+  } d2_pkt_t;
+
+  typedef struct packed {
+    logic        bpu_done;
+    logic        valid_pkt;
+    logic        br_valid;
+    logic        is_hammock;
+    logic        false_ftb_trunc;
+    logic [4:0]  consumed;
+    cm_entry_t   c0;
+    cm_entry_t   c1;
+    cm_entry_t   c2;
+    logic [31:0] trunc_pc;
+    logic [31:0] trunc_fpc;
+    logic [31:0] br_rel;
+    logic        is_cond;
+    logic        is_call;
+    logic        is_ret;
+    logic        is_ind;
+  } d2_br_t;
+
+  (* max_fanout = 64 *) d2_pkt_t d2_p0;
+  (* max_fanout = 64 *) d2_pkt_t d2_p1;
+  d2_br_t  d2_br;
+  logic    d2_emit_hi;
+  // Hardware D2a 4x-Unrolled REP MOVS/STOS Micro-Loop Engine (0 L1I fetches inside loop!)
+  logic [1:0]  rep_st_q;
+  logic        rep_single_q;
+  logic        rep_last_v_q;
+  logic [31:0] rep_last_pc_q;
+
+  // D2b Pipeline Register (completely breaks u_bpu & u_dec0 -> uq[0:15] & uc_b paths!)
+  dec_uop_t            d3_u [0:3];
+  logic [2:0]          d3_n;
+  logic                d3_br_valid;
+  logic                d3_bpu_tkn;
+  logic [31:0]         d3_bpu_tgt;
+  logic [BR_TAG_BITS-1:0] d3_bpu_tag;
+  logic                d3_from_dec, d3_cache_ok;
+  logic [31:0]         d3_start_pc, d3_end_pc;
+  logic                d3_br_cond, d3_br_call, d3_br_ret, d3_br_ind;
+
+  localparam int UQ_SIZE = 16; // 16-entry power-of-2 UQ (guarantees 0-skid UC_F2 -> d3_u!)
+  dec_uop_t   uq      [0:UQ_SIZE-1];
+  uq_meta_t   uq_meta [0:UQ_SIZE-1];
+  (* max_fanout = 32 *) logic [3:0] uq_head;
+  logic [3:0] uq_tail;
+  logic [4:0] uq_cnt;
+  wire  [4:0] uq_free = 5'(UQ_SIZE) - uq_cnt;
+  assign dbg_uq_cnt = uq_cnt[3:0];
+
+  // D2b -> UQ stall (pure 2-LUT FF compare!)
+  wire d3_stall = (d3_n != 3'd0) && ({2'b0, d3_n} > uq_free);
+
+  // D2a End-Chunk & BPU Drive (handles up to 3 chunks spanned by a single packet!)
+  logic        d2_bpu_active;
+  logic        d2_end_pred, d2_end_at_end, d2_false_ftb_nonbr;
+  logic [31:0] d2_end_fpc, d2_end_ptgt;
+  logic [3:0]  d2_end_off;
+  logic [31:0] d2_br_pc_w, d2_br_next_pc_w, d2_nonbr_next_pc_w;
+
+  always_comb begin
+    logic [5:0] c01_rem, c012_rem, pos_in_c;
+    d2_bpu_active = !redirect_valid && !d2_br.bpu_done;
+    c01_rem       = {1'b0, d2_br.c0.rem} + {1'b0, d2_br.c1.rem};
+    c012_rem      = c01_rem + {1'b0, d2_br.c2.rem};
+    pos_in_c      = 6'd0;
+
+    if (d2_br.false_ftb_trunc) begin
+      d2_end_fpc    = d2_br.trunc_fpc;
+      d2_end_pred   = 1'b1;
+      d2_end_ptgt   = 32'd0;
+      d2_end_off    = 4'd0;
+      d2_end_at_end = 1'b0;
+    end else if (d2_br.consumed <= d2_br.c0.rem) begin
+      pos_in_c      = {2'b0, d2_br.c0.off} + {1'b0, d2_br.consumed};
+      d2_end_fpc    = d2_br.c0.fetch_pc;
+      d2_end_pred   = d2_br.c0.pred_taken;
+      d2_end_ptgt   = d2_br.c0.pred_target;
+      d2_end_off    = 4'(pos_in_c - 6'd1);
+      d2_end_at_end = (d2_br.consumed == d2_br.c0.rem);
+    end else if ({1'b0, d2_br.consumed} <= c01_rem) begin
+      pos_in_c      = {2'b0, d2_br.c1.off} + ({1'b0, d2_br.consumed} - {1'b0, d2_br.c0.rem});
+      d2_end_fpc    = d2_br.c1.fetch_pc;
+      d2_end_pred   = d2_br.c1.pred_taken;
+      d2_end_ptgt   = d2_br.c1.pred_target;
+      d2_end_off    = 4'(pos_in_c - 6'd1);
+      d2_end_at_end = ({1'b0, d2_br.consumed} == c01_rem);
+    end else begin
+      pos_in_c      = {2'b0, d2_br.c2.off} + ({1'b0, d2_br.consumed} - c01_rem);
+      d2_end_fpc    = d2_br.c2.fetch_pc;
+      d2_end_pred   = d2_br.c2.pred_taken;
+      d2_end_ptgt   = d2_br.c2.pred_target;
+      d2_end_off    = 4'(pos_in_c - 6'd1);
+      d2_end_at_end = ({1'b0, d2_br.consumed} == c012_rem);
+    end
+
+    d2_false_ftb_nonbr = d2_br.valid_pkt && d2_end_pred && d2_end_at_end && !d2_br.br_valid;
+    d2_br_pc_w         = d2_p0.pc;
+    d2_br_next_pc_w    = d2_p0.next_pc;
+    d2_nonbr_next_pc_w = d2_br.false_ftb_trunc ? d2_br.trunc_pc :
+                         (d2_p1.valid ? d2_p1.next_pc : d2_p0.next_pc);
+  end
+
+  // Shared BPU Decode Port: 0-LUT FF-driven from uc_f2_br_* (zero BRAM DOUT on BPU path!)
+  assign bpu_d_br_valid       = uc_f2_valid ? (!redirect_valid && uc_f2_has_br)
+                                            : (d2_bpu_active && d2_br.br_valid);
+  assign bpu_d_snap_req       = uc_f2_valid ? (!redirect_valid && uc_f2_has_br)
+                                            : (d2_bpu_active && (d2_br.br_valid || (d2_p0.valid && d2_p0.pfx_rep)));
+  assign bpu_d_ftb_ok         = uc_f2_valid ? 1'b0 : (d2_br.consumed != 5'd0);
+  assign bpu_d_ftb_clear      = uc_f2_valid ? 1'b0 : (d2_bpu_active && (d2_br.false_ftb_trunc || d2_false_ftb_nonbr));
+  assign bpu_d_br_pc          = uc_f2_valid ? uc_f2_br_pc          : d2_br_pc_w;
+  assign bpu_d_fetch_pc       = uc_f2_valid ? 32'd0                : d2_end_fpc;
+  assign bpu_d_br_end_off     = uc_f2_valid ? 4'd0                 : d2_end_off;
+  assign bpu_d_is_cond        = uc_f2_valid ? uc_f2_br_is_cond     : d2_br.is_cond;
+  assign bpu_d_is_call        = uc_f2_valid ? uc_f2_br_is_call     : d2_br.is_call;
+  assign bpu_d_is_ret         = uc_f2_valid ? uc_f2_br_is_ret      : d2_br.is_ret;
+  assign bpu_d_is_ind         = uc_f2_valid ? uc_f2_br_is_ind      : d2_br.is_ind;
+  assign bpu_d_direct_target  = uc_f2_valid ? uc_f2_br_imm         : (d2_br_next_pc_w + d2_br.br_rel);
+  assign bpu_d_next_pc        = uc_f2_valid ? uc_f2_fall_pc        : d2_br_next_pc_w;
+  assign bpu_d_f1_pred_taken  = uc_f2_valid ? uc_f2_pred_tkn       : (d2_end_pred && d2_end_at_end);
+  assign bpu_d_f1_pred_target = uc_f2_valid ? uc_f2_pred_tgt       : d2_end_ptgt;
+
+  wire        uc_bpu_override = !redirect_valid && uc_f2_valid && uc_f2_has_br && bpu_d_override;
+  wire [31:0] uc_override_pc  = bpu_d_pred_taken ? bpu_d_pred_target : uc_f2_fall_pc;
+
+  // 1-cycle registered UC prediction update from pure FFs (cuts u_bpu/u_scl1 -> u_uc LUTRAM!)
+  assign uc_pred_upd_en  = uc_upd_en_q && !uc_wr_en && !smc_inval && !redirect_valid;
+  assign uc_pred_upd_idx = uc_upd_idx_q;
+  assign uc_pred_upd_tkn = d3_bpu_tkn;
+  assign uc_pred_upd_tgt = d3_bpu_tgt;
+
+  logic        d2_redirect;
+
+  always_comb begin
+    if (uc_f2_valid) begin
+      d2_redirect = 1'b0;
+    end else if (d2_bpu_active && (d2_br.false_ftb_trunc || d2_false_ftb_nonbr)) begin
+      d2_redirect = 1'b1;
+    end else if (bpu_d_br_valid && bpu_d_override) begin
+      d2_redirect = 1'b1;
+    end else begin
+      d2_redirect = 1'b0;
+    end
+  end
+
+  // Effective BPU metadata for D2a -> D2b latch (ZERO path through u_dec0/u_dec1!)
+  wire                   eff_bpu_tkn = d2_br.bpu_done ? d2_p0.pred_taken  : bpu_d_pred_taken;
+  wire [31:0]            eff_bpu_tgt = d2_br.bpu_done ? d2_p0.pred_target : bpu_d_pred_target;
+  wire [BR_TAG_BITS-1:0] eff_bpu_tag = d2_br.bpu_done ? d2_p0.pred_br_tag : bpu_d_br_tag;
+
+  dec_uop_t   d2_u0 [0:6], d2_u1 [0:6];
+  logic [2:0] d2_n0, d2_n1;
+
+  // u_dec0 / u_dec1 run completely independent of u_bpu (pred_* stamped in D2b!)
+  x86_uop_dec #(.SIMPLE_ONLY(1'b0)) u_dec0 (
+    .valid_in(d2_p0.valid), .pc(d2_p0.pc), .next_pc(d2_p0.next_pc),
+    .pfx_66(d2_p0.pfx_66), .pfx_rep(d2_p0.pfx_rep), .is_0f(d2_p0.is_0f),
+    .op(d2_p0.op), .has_modrm(d2_p0.has_modrm), .modrm(d2_p0.modrm),
+    .has_sib(d2_p0.has_sib), .sib(d2_p0.sib), .disp(d2_p0.disp), .imm(d2_p0.imm),
+    .pred_taken(1'b0), .pred_target(d2_p0.next_pc),
+    .pred_br_tag('0),
+    .df_flag(df_flag), .u(d2_u0), .u_cnt(d2_n0)
+  );
+
+  x86_uop_dec #(.SIMPLE_ONLY(1'b1)) u_dec1 (
+    .valid_in(d2_p1.valid), .pc(d2_p1.pc), .next_pc(d2_p1.next_pc),
+    .pfx_66(d2_p1.pfx_66), .pfx_rep(d2_p1.pfx_rep), .is_0f(d2_p1.is_0f),
+    .op(d2_p1.op), .has_modrm(d2_p1.has_modrm), .modrm(d2_p1.modrm),
+    .has_sib(d2_p1.has_sib), .sib(d2_p1.sib), .disp(d2_p1.disp), .imm(d2_p1.imm),
+    .pred_taken(1'b0), .pred_target(d2_p1.next_pc),
+    .pred_br_tag('0),
+    .df_flag(df_flag), .u(d2_u1), .u_cnt(d2_n1)
+  );
+
+  dec_uop_t   d2_push_u [0:3];
+  logic [2:0] d2_push_n;
+  logic       d2_needs_hi;
+  logic       d2_stall;
+
+  wire d2_is_rep    = d2_p0.valid && d2_p0.pfx_rep && !d2_p0.is_0f &&
+                      (d2_p0.op inside {8'hA4, 8'hA5, 8'hAA, 8'hAB});
+  wire rep_is_copy  = (d2_p0.op == 8'hA4 || d2_p0.op == 8'hA5);
+  wire width_t rep_w = !d2_p0.op[0] ? W8 : (d2_p0.pfx_66 ? W16 : W32);
+  wire rep_use_4x   = (rep_w == W32) && !rep_single_q;
+
+  function automatic dec_uop_t mk_rep_base(input uop_op_t op_i, input fu_t fu_i, input logic [31:0] p_i, input logic [31:0] np_i);
+    dec_uop_t x;
+    x         = '0;
+    x.valid   = 1'b1;
+    x.op      = op_i;
+    x.fu      = fu_i;
+    x.width   = W32;
+    x.rs1     = REG_NONE;
+    x.rs2     = REG_NONE;
+    x.rd      = REG_NONE;
+    x.pc      = p_i;
+    x.next_pc = np_i;
+    return x;
+  endfunction
+
+  always_comb begin
+    logic [3:0] rem_uops;
+    dec_uop_t   ham_u;
+    logic [31:0] r_step1, r_step4, r_off1, r_off2, r_off3;
+    for (int k = 0; k < 4; k++) d2_push_u[k] = '0;
+    rem_uops       = 4'd0;
+    d2_needs_hi    = 1'b0;
+    ham_u          = '0;
+    r_step1        = (rep_w == W8)  ? (df_flag ? -32'd1 : 32'd1) :
+                     (rep_w == W16) ? (df_flag ? -32'd2 : 32'd2) :
+                                      (df_flag ? -32'd4 : 32'd4);
+    r_step4        = df_flag ? -32'd16 : 32'd16;
+    r_off1         = df_flag ? -32'd4  : 32'd4;
+    r_off2         = df_flag ? -32'd8  : 32'd8;
+    r_off3         = df_flag ? -32'd12 : 32'd12;
+
+    if (!d2_p0.valid) begin
+      d2_push_n = 3'd0;
+    end else if (d2_is_rep) begin
+      // Hardware D2a Micro-Loop Engine: 4x unrolled W32 (1.0c/dword!), 1x W8/W16/tail (0 L1I fetches!)
+      if (rep_use_4x && !rep_is_copy) begin
+        // Mode 1: REP STOSD 4x (7 uops / 4 dwords: st 0 -> 1 -> 0)
+        if (rep_st_q == 2'd0) begin
+          d2_push_u[0] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_ECX; d2_push_u[0].cc = 4'd2;
+          d2_push_u[0].imm = d2_p0.pc; d2_push_u[0].is_branch = 1'b1; d2_push_u[0].pred_target = d2_p0.pc;
+
+          d2_push_u[1] = mk_rep_base(UOP_ST, FU_ST, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[1].has_base = 1'b1; d2_push_u[1].rs1 = REG_EDI; d2_push_u[1].rs2 = REG_EAX; d2_push_u[1].imm = 32'd0;
+
+          d2_push_u[2] = mk_rep_base(UOP_ST, FU_ST, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[2].has_base = 1'b1; d2_push_u[2].rs1 = REG_EDI; d2_push_u[2].rs2 = REG_EAX; d2_push_u[2].imm = r_off1;
+
+          d2_push_u[3] = mk_rep_base(UOP_ST, FU_ST, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[3].has_base = 1'b1; d2_push_u[3].rs1 = REG_EDI; d2_push_u[3].rs2 = REG_EAX; d2_push_u[3].imm = r_off2;
+          d2_push_n = 3'd4;
+        end else begin
+          d2_push_u[0] = mk_rep_base(UOP_ST, FU_ST, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_EDI; d2_push_u[0].rs2 = REG_EAX; d2_push_u[0].imm = r_off3;
+
+          d2_push_u[1] = mk_rep_base(UOP_ADD, FU_ALU, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[1].rs1 = REG_EDI; d2_push_u[1].rd = REG_EDI; d2_push_u[1].use_imm = 1'b1; d2_push_u[1].imm = r_step4;
+
+          d2_push_u[2] = mk_rep_base(UOP_SUB, FU_ALU, d2_p0.pc, d2_p0.pc);
+          d2_push_u[2].rs1 = REG_ECX; d2_push_u[2].rd = REG_ECX; d2_push_u[2].use_imm = 1'b1; d2_push_u[2].imm = 32'd4;
+          d2_push_u[2].is_last_uop = 1'b1;
+          d2_push_n = 3'd3;
+        end
+      end else if (rep_use_4x && rep_is_copy) begin
+        // Mode 2: REP MOVSD 4x (st 0 entry overlap guard -> loop st 1 -> 2 -> 3 -> 1, 12 uops / 4 dwords!)
+        if (rep_st_q == 2'd0) begin
+          d2_push_u[0] = mk_rep_base(UOP_SUB, FU_ALU, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[0].rs1 = df_flag ? REG_ESI : REG_EDI;
+          d2_push_u[0].rs2 = df_flag ? REG_EDI : REG_ESI;
+          d2_push_u[0].rd  = REG_T2;
+
+          d2_push_u[1] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[1].has_base = 1'b1; d2_push_u[1].rs1 = REG_T2; d2_push_u[1].cc = 4'd3;
+          d2_push_u[1].imm = d2_p0.pc; d2_push_u[1].is_branch = 1'b1; d2_push_u[1].pred_target = d2_p0.pc;
+          d2_push_u[1].is_last_uop = 1'b1;
+          d2_push_n = 3'd2;
+        end else if (rep_st_q == 2'd1) begin
+          d2_push_u[0] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_ECX; d2_push_u[0].cc = 4'd2;
+          d2_push_u[0].imm = d2_p0.pc; d2_push_u[0].is_branch = 1'b1; d2_push_u[0].pred_target = d2_p0.pc;
+
+          d2_push_u[1] = mk_rep_base(UOP_LD, FU_LD, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[1].has_base = 1'b1; d2_push_u[1].rs1 = REG_ESI; d2_push_u[1].rd = REG_T0; d2_push_u[1].imm = 32'd0;
+
+          d2_push_u[2] = mk_rep_base(UOP_LD, FU_LD, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[2].has_base = 1'b1; d2_push_u[2].rs1 = REG_ESI; d2_push_u[2].rd = REG_T1; d2_push_u[2].imm = r_off1;
+
+          d2_push_u[3] = mk_rep_base(UOP_LD, FU_LD, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[3].has_base = 1'b1; d2_push_u[3].rs1 = REG_ESI; d2_push_u[3].rd = REG_T2; d2_push_u[3].imm = r_off2;
+          d2_push_n = 3'd4;
+        end else if (rep_st_q == 2'd2) begin
+          d2_push_u[0] = mk_rep_base(UOP_LD, FU_LD, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_ESI; d2_push_u[0].rd = REG_T3; d2_push_u[0].imm = r_off3;
+
+          d2_push_u[1] = mk_rep_base(UOP_ST, FU_ST, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[1].has_base = 1'b1; d2_push_u[1].rs1 = REG_EDI; d2_push_u[1].rs2 = REG_T0; d2_push_u[1].imm = 32'd0;
+
+          d2_push_u[2] = mk_rep_base(UOP_ST, FU_ST, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[2].has_base = 1'b1; d2_push_u[2].rs1 = REG_EDI; d2_push_u[2].rs2 = REG_T1; d2_push_u[2].imm = r_off1;
+
+          d2_push_u[3] = mk_rep_base(UOP_ST, FU_ST, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[3].has_base = 1'b1; d2_push_u[3].rs1 = REG_EDI; d2_push_u[3].rs2 = REG_T2; d2_push_u[3].imm = r_off2;
+          d2_push_n = 3'd4;
+        end else begin
+          d2_push_u[0] = mk_rep_base(UOP_ST, FU_ST, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_EDI; d2_push_u[0].rs2 = REG_T3; d2_push_u[0].imm = r_off3;
+
+          d2_push_u[1] = mk_rep_base(UOP_ADD, FU_ALU, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[1].rs1 = REG_ESI; d2_push_u[1].rd = REG_ESI; d2_push_u[1].use_imm = 1'b1; d2_push_u[1].imm = r_step4;
+
+          d2_push_u[2] = mk_rep_base(UOP_ADD, FU_ALU, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[2].rs1 = REG_EDI; d2_push_u[2].rd = REG_EDI; d2_push_u[2].use_imm = 1'b1; d2_push_u[2].imm = r_step4;
+
+          d2_push_u[3] = mk_rep_base(UOP_SUB, FU_ALU, d2_p0.pc, d2_p0.pc);
+          d2_push_u[3].rs1 = REG_ECX; d2_push_u[3].rd = REG_ECX; d2_push_u[3].use_imm = 1'b1; d2_push_u[3].imm = 32'd4;
+          d2_push_u[3].is_last_uop = 1'b1;
+          d2_push_n = 3'd4;
+        end
+      end else if (!rep_is_copy) begin
+        // Mode 3: REP STOS 1x (W8/W16 or W32 tail: 4 uops / iter, 0 L1I fetches!)
+        d2_push_u[0] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.next_pc);
+        d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_ECX; d2_push_u[0].cc = 4'd0;
+        d2_push_u[0].imm = d2_p0.next_pc; d2_push_u[0].is_branch = 1'b1; d2_push_u[0].pred_target = d2_p0.next_pc;
+
+        d2_push_u[1] = mk_rep_base(UOP_ST, FU_ST, d2_p0.pc, d2_p0.next_pc);
+        d2_push_u[1].width = rep_w; d2_push_u[1].has_base = 1'b1; d2_push_u[1].rs1 = REG_EDI; d2_push_u[1].rs2 = REG_EAX;
+
+        d2_push_u[2] = mk_rep_base(UOP_ADD, FU_ALU, d2_p0.pc, d2_p0.next_pc);
+        d2_push_u[2].rs1 = REG_EDI; d2_push_u[2].rd = REG_EDI; d2_push_u[2].use_imm = 1'b1; d2_push_u[2].imm = r_step1;
+
+        d2_push_u[3] = mk_rep_base(UOP_SUB, FU_ALU, d2_p0.pc, d2_p0.pc);
+        d2_push_u[3].rs1 = REG_ECX; d2_push_u[3].rd = REG_ECX; d2_push_u[3].use_imm = 1'b1; d2_push_u[3].imm = 32'd1;
+        d2_push_u[3].is_last_uop = 1'b1;
+        d2_push_n = 3'd4;
+      end else begin
+        // Mode 4: REP MOVS 1x (W8/W16, overlapping W32, or W32 tail: 6 uops / iter, st 0 -> 1 -> 0)
+        if (rep_st_q == 2'd0) begin
+          d2_push_u[0] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_ECX; d2_push_u[0].cc = 4'd0;
+          d2_push_u[0].imm = d2_p0.next_pc; d2_push_u[0].is_branch = 1'b1; d2_push_u[0].pred_target = d2_p0.next_pc;
+
+          d2_push_u[1] = mk_rep_base(UOP_LD, FU_LD, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[1].width = rep_w; d2_push_u[1].has_base = 1'b1; d2_push_u[1].rs1 = REG_ESI; d2_push_u[1].rd = REG_T0;
+
+          d2_push_u[2] = mk_rep_base(UOP_ST, FU_ST, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[2].width = rep_w; d2_push_u[2].has_base = 1'b1; d2_push_u[2].rs1 = REG_EDI; d2_push_u[2].rs2 = REG_T0;
+
+          d2_push_u[3] = mk_rep_base(UOP_ADD, FU_ALU, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[3].rs1 = REG_ESI; d2_push_u[3].rd = REG_ESI; d2_push_u[3].use_imm = 1'b1; d2_push_u[3].imm = r_step1;
+          d2_push_n = 3'd4;
+        end else begin
+          d2_push_u[0] = mk_rep_base(UOP_ADD, FU_ALU, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[0].rs1 = REG_EDI; d2_push_u[0].rd = REG_EDI; d2_push_u[0].use_imm = 1'b1; d2_push_u[0].imm = r_step1;
+
+          d2_push_u[1] = mk_rep_base(UOP_SUB, FU_ALU, d2_p0.pc, d2_p0.pc);
+          d2_push_u[1].rs1 = REG_ECX; d2_push_u[1].rd = REG_ECX; d2_push_u[1].use_imm = 1'b1; d2_push_u[1].imm = 32'd1;
+          d2_push_u[1].is_last_uop = 1'b1;
+          d2_push_n = 3'd2;
+        end
+      end
+    end else begin
+      if (d2_p1.valid && d2_br.is_hammock) begin
+        // Dynamic 1-Insn Hammock If-Conversion: Jcc +len; 1-uop reg-ALU -> 1 predicated ALU uop!
+        ham_u             = d2_u1[0];
+        ham_u.is_pred     = 1'b1;
+        ham_u.cc          = d2_u0[0].cc ^ 4'd1;
+        ham_u.pc          = d2_p0.pc;
+        ham_u.next_pc     = d2_p1.next_pc;
+        ham_u.is_last_uop = 1'b1;
+        if ((ham_u.rd != REG_NONE) && (ham_u.rs1 == REG_NONE)) begin
+          ham_u.rs1     = ham_u.rd;
+          ham_u.rs1_hi8 = ham_u.rd_hi8;
+        end
+        ham_u.reads_flags = ham_u.reads_flags || ham_u.writes_flags || (ham_u.cc[3:1] != 3'd1);
+        ham_u.reads_cf    = ham_u.reads_cf    || ham_u.writes_cf    ||
+                            (ham_u.cc[3:1] == 3'd1) || (ham_u.cc[3:1] == 3'd3);
+        d2_push_u[0]      = ham_u;
+        rem_uops          = 4'd1;
+      end else if (d2_p1.valid) begin
+        // Branches are deferred out of Slot 1 -> cross-cycle CMP+Jcc macro-fusion happens in D2b uc_b_can_fuse!
+        rem_uops     = {1'b0, d2_n0} + {1'b0, d2_n1};
+        d2_push_u[0] = d2_u0[0];
+        d2_push_u[1] = (d2_n0 == 3'd1) ? d2_u1[0] : d2_u0[1];
+        d2_push_u[2] = (d2_n0 == 3'd1) ? d2_u1[1] : d2_u1[0];
+        d2_push_u[3] = d2_u1[1];
+      end else if (!d2_emit_hi) begin
+        rem_uops     = {1'b0, d2_n0};
+        d2_push_u[0] = d2_u0[0];
+        d2_push_u[1] = d2_u0[1];
+        d2_push_u[2] = d2_u0[2];
+        d2_push_u[3] = d2_u0[3];
+        d2_needs_hi  = (d2_n0 > 3'd4);
+      end else begin
+        rem_uops     = ({1'b0, d2_n0} > 4'd4) ? ({1'b0, d2_n0} - 4'd4) : 4'd0;
+        d2_push_u[0] = d2_u0[4];
+        d2_push_u[1] = d2_u0[5];
+        d2_push_u[2] = d2_u0[6];
+        d2_push_u[3] = '0;
+      end
+      d2_push_n = (rem_uops > 4'd4) ? 3'd4 : rem_uops[2:0];
+    end
+    d2_stall = d3_stall || d2_needs_hi || d2_is_rep;
+  end
+
+  // D2b: Stamp registered BPU prediction + Intra-bundle backward Dead-Flag Elimination
+  //      (Moved DFE from D2a -> pure-FF D2b: cuts ~8 LUT levels / ~1.5 ns off u_fe critical path!)
+  dec_uop_t d3_push_u [0:3];
+  always_comb begin
+    logic dfe_spazo_dead, dfe_cf_dead, dfe_bar, dfe_krf, dfe_krc;
+    dfe_spazo_dead = 1'b0;
+    dfe_cf_dead    = 1'b0;
+    dfe_bar        = 1'b0;
+    dfe_krf        = 1'b0;
+    dfe_krc        = 1'b0;
+    for (int k = 0; k < 4; k++) begin
+      d3_push_u[k] = d3_u[k];
+      if (d3_u[k].is_branch) begin
+        d3_push_u[k].pred_br_tag = d3_bpu_tag;
+        if (d3_u[k].is_last_uop && d3_br_valid) begin
+          d3_push_u[k].pred_taken  = d3_bpu_tkn;
+          d3_push_u[k].pred_target = d3_bpu_tgt;
+        end
+      end
+    end
+    if (d3_from_dec) begin
+      for (int k = 3; k >= 0; k--) begin
+        if (3'(k) < d3_n) begin
+          dfe_bar = d3_push_u[k].is_branch || (d3_push_u[k].fu == FU_SYS);
+          if (!dfe_bar) begin
+            if (dfe_spazo_dead && d3_push_u[k].writes_flags) d3_push_u[k].writes_flags = 1'b0;
+            if (dfe_cf_dead    && d3_push_u[k].writes_cf)    d3_push_u[k].writes_cf    = 1'b0;
+            dfe_krf = !d3_push_u[k].is_pred &&
+                      (d3_push_u[k].op inside {UOP_SHL, UOP_SHR, UOP_SAR, UOP_ROL, UOP_ROR,
+                                               UOP_IMUL, UOP_MUL_LO, UOP_SAHF});
+            dfe_krc = !d3_push_u[k].is_pred &&
+                      (d3_push_u[k].op inside {UOP_SHL, UOP_SHR, UOP_SAR, UOP_ROL, UOP_ROR});
+            if (dfe_krf && !d3_push_u[k].writes_flags) d3_push_u[k].reads_flags = 1'b0;
+            if (dfe_krc && !d3_push_u[k].writes_cf)    d3_push_u[k].reads_cf    = 1'b0;
+          end else begin
+            dfe_spazo_dead = 1'b0;
+            dfe_cf_dead    = 1'b0;
+          end
+          if (d3_push_u[k].fu == FU_SYS) begin
+            dfe_spazo_dead = 1'b0;
+            dfe_cf_dead    = 1'b0;
+          end else begin
+            if (d3_push_u[k].reads_flags)       dfe_spazo_dead = 1'b0;
+            else if (d3_push_u[k].writes_flags) dfe_spazo_dead = 1'b1;
+            if (d3_push_u[k].reads_cf)          dfe_cf_dead    = 1'b0;
+            else if (d3_push_u[k].writes_cf)    dfe_cf_dead    = 1'b1;
+          end
+        end
+      end
+    end
+  end
+
+  // --------------------------------------------------------------------------
+  // 4. D1 Stage: Direct FF Read from Pre-Aligned `ibuf_b[0:31]` (0-LUT align!)
+  // --------------------------------------------------------------------------
+  logic [3:0]  s0_len, s0_ad_nc, s0_ai_nc;
+  logic [2:0]  s0_dl_nc, s0_il_nc;
+  logic        s0_p66, s0_prep, s0_0f, s0_hmrm, s0_hsib;
+  logic        s0_br, s0_brc, s0_brcall, s0_brret, s0_brind, s0_multi, s0_ser;
+  logic [1:0]  s0_plen;
+  logic [7:0]  s0_op, s0_mrm, s0_sib;
+  logic [31:0] s0_disp, s0_imm, s0_brel;
+
+  x86_len_dec #(.LIGHT_ONLY(1'b0)) u_len0 (
+    .b(ibuf_b[11:0]),
+    .in_pfx_any(ibuf_pa[1:0]), .in_pfx_66(ibuf_p66[1:0]), .in_pfx_f3(ibuf_pf3[1:0]),
+    .in_is_0f(ibuf_0f[2:0]), .in_mrm_1b(ibuf_mrm[2:0]),
+    .len(s0_len), .pfx_66(s0_p66), .pfx_rep(s0_prep), .pfx_len(s0_plen),
+    .is_0f(s0_0f), .op(s0_op), .has_modrm(s0_hmrm), .modrm(s0_mrm),
+    .has_sib(s0_hsib), .sib(s0_sib),
+    .abs_disp_off(s0_ad_nc), .disp_len_out(s0_dl_nc),
+    .abs_imm_off(s0_ai_nc),  .imm_len_out(s0_il_nc),
+    .disp(s0_disp), .imm(s0_imm),
+    .is_branch(s0_br), .br_is_cond(s0_brc), .br_is_call(s0_brcall),
+    .br_is_ret(s0_brret), .br_is_ind(s0_brind), .br_rel(s0_brel),
+    .is_multi_uop(s0_multi), .is_serial(s0_ser)
+  );
+
+  // 4 lightweight speculative Slot 1 predecoders (g=1..4 -> 4:1 single-LUT6 mux, -1500 LUTs, -0.55 ns!)
+  // (Hot loops run 95%+ out of BRAM uop_cache where D1/ibuf are completely bypassed!)
+  logic [3:0]  s1_len_a [1:4], s1_ado_a [1:4], s1_aio_a [1:4];
+  logic [2:0]  s1_dlen_a [1:4], s1_ilen_a [1:4];
+  logic        s1_p66_a [1:4], s1_prep_a [1:4], s1_0f_a [1:4], s1_hmrm_a [1:4], s1_hsib_a [1:4];
+  logic        s1_br_a [1:4], s1_brc_a [1:4], s1_brcall_a [1:4], s1_brret_a [1:4], s1_brind_a [1:4];
+  logic        s1_multi_a [1:4], s1_ser_a [1:4];
+  logic [1:0]  s1_plen_a [1:4];
+  logic [7:0]  s1_op_a [1:4], s1_mrm_a [1:4], s1_sib_a [1:4];
+  logic [31:0] s1_d_nc [1:4], s1_i_nc [1:4], s1_r_nc [1:4];
+  logic [4:1]  s1_pair_ok;
+  logic [4:0]  s1_tot_a [1:4], s1_eff_a [1:4];
+  logic [3:0]  s1_dpos_a [1:4], s1_ipos_a [1:4];
+
+  genvar g;
+  generate
+    for (g = 1; g <= 4; g = g + 1) begin : gen_len1
+      wire [11:0][7:0] b_slice = {48'd0, ibuf_b[g+5 : g]};
+      x86_len_dec #(.LIGHT_ONLY(1'b1)) u_len1 (
+        .b(b_slice),
+        .in_pfx_any(ibuf_pa[g+1 : g]), .in_pfx_66(ibuf_p66[g+1 : g]), .in_pfx_f3(ibuf_pf3[g+1 : g]),
+        .in_is_0f(ibuf_0f[g+2 : g]), .in_mrm_1b(ibuf_mrm[g+2 : g]),
+        .len(s1_len_a[g]), .pfx_66(s1_p66_a[g]), .pfx_rep(s1_prep_a[g]), .pfx_len(s1_plen_a[g]),
+        .is_0f(s1_0f_a[g]), .op(s1_op_a[g]), .has_modrm(s1_hmrm_a[g]), .modrm(s1_mrm_a[g]),
+        .has_sib(s1_hsib_a[g]), .sib(s1_sib_a[g]),
+        .abs_disp_off(s1_ado_a[g]), .disp_len_out(s1_dlen_a[g]),
+        .abs_imm_off(s1_aio_a[g]),  .imm_len_out(s1_ilen_a[g]),
+        .disp(s1_d_nc[g]), .imm(s1_i_nc[g]),
+        .is_branch(s1_br_a[g]), .br_is_cond(s1_brc_a[g]), .br_is_call(s1_brcall_a[g]),
+        .br_is_ret(s1_brret_a[g]), .br_is_ind(s1_brind_a[g]), .br_rel(s1_r_nc[g]),
+        .is_multi_uop(s1_multi_a[g]), .is_serial(s1_ser_a[g])
+      );
+      assign s1_tot_a[g]   = 5'(g) + {1'b0, s1_len_a[g]};
+      // Pre-add constant g in parallel with s0_len (when pair_ok, tot<=15 so dpos/ipos<=14 -> 4-bit!)
+      assign s1_dpos_a[g]  = 4'(g) + s1_ado_a[g];
+      assign s1_ipos_a[g]  = 4'(g) + s1_aio_a[g];
+      // Defer ALL branches out of Slot 1 in cold DEC_MODE so bpu_pre_pc = pure FF ibuf_pc!
+      // (Hot loops run 98%+ in uop_cache where uc_b_can_fuse macro-fuses CMP+Jcc across cycles!)
+      assign s1_pair_ok[g] = !s1_ser_a[g] && !s1_br_a[g] && (s1_tot_a[g] <= 5'd15) &&
+                             (ibuf_cnt >= {1'b0, s1_tot_a[g]});
+      assign s1_eff_a[g]   = s1_pair_ok[g] ? s1_tot_a[g] : 5'(g);
+    end
+  endgenerate
+
+  // Mux selected Slot 1 fields + 0-adder 16:1 disp/imm extractor directly from FF ibuf_b!
+  logic [3:0]  s1_dpos, s1_ipos;
+  logic [2:0]  s1_dlen, s1_ilen;
+  logic        s1_p66, s1_prep, s1_0f, s1_hmrm, s1_hsib, s1_br, s1_brc, s1_brcall, s1_brret, s1_brind;
+  logic        s1_ok_sel;
+  logic [4:0]  s1_tot_sel, s1_eff_sel;
+  logic [7:0]  s1_op, s1_mrm, s1_sib;
+  logic [31:0] s1_disp, s1_imm;
+
+  // Shifted 16-byte views of ibuf_b[0..18] -> pure 4-bit F7/F8 mux, ZERO +1/+2/+3 adders!
+  wire [15:0][7:0] ib_v0 = ibuf_b[15:0];
+  wire [15:0][7:0] ib_v1 = ibuf_b[16:1];
+  wire [15:0][7:0] ib_v2 = ibuf_b[17:2];
+  wire [15:0][7:0] ib_v3 = ibuf_b[18:3];
+
+  always_comb begin
+    logic [7:0] d_b0, i_b0;
+    s1_dpos = 4'd0; s1_ipos = 4'd0; s1_dlen = 3'd0; s1_ilen = 3'd0;
+    s1_p66 = 1'b0; s1_prep = 1'b0; s1_0f = 1'b0;
+    s1_hmrm = 1'b0; s1_hsib = 1'b0; s1_br = 1'b0; s1_brc = 1'b0;
+    s1_brcall = 1'b0; s1_brret = 1'b0; s1_brind = 1'b0;
+    s1_ok_sel = 1'b0; s1_tot_sel = {1'b0, s0_len}; s1_eff_sel = {1'b0, s0_len};
+    s1_op = 8'h90; s1_mrm = 8'd0; s1_sib = 8'd0;
+
+    case (s0_len)
+      4'd1: begin s1_ok_sel=s1_pair_ok[1]; s1_tot_sel=s1_tot_a[1]; s1_eff_sel=s1_eff_a[1]; s1_dpos=s1_dpos_a[1]; s1_ipos=s1_ipos_a[1]; s1_dlen=s1_dlen_a[1]; s1_ilen=s1_ilen_a[1]; s1_p66=s1_p66_a[1]; s1_prep=s1_prep_a[1]; s1_0f=s1_0f_a[1]; s1_hmrm=s1_hmrm_a[1]; s1_hsib=s1_hsib_a[1]; s1_br=s1_br_a[1]; s1_brc=s1_brc_a[1]; s1_brcall=s1_brcall_a[1]; s1_brret=s1_brret_a[1]; s1_brind=s1_brind_a[1]; s1_op=s1_op_a[1]; s1_mrm=s1_mrm_a[1]; s1_sib=s1_sib_a[1]; end
+      4'd2: begin s1_ok_sel=s1_pair_ok[2]; s1_tot_sel=s1_tot_a[2]; s1_eff_sel=s1_eff_a[2]; s1_dpos=s1_dpos_a[2]; s1_ipos=s1_ipos_a[2]; s1_dlen=s1_dlen_a[2]; s1_ilen=s1_ilen_a[2]; s1_p66=s1_p66_a[2]; s1_prep=s1_prep_a[2]; s1_0f=s1_0f_a[2]; s1_hmrm=s1_hmrm_a[2]; s1_hsib=s1_hsib_a[2]; s1_br=s1_br_a[2]; s1_brc=s1_brc_a[2]; s1_brcall=s1_brcall_a[2]; s1_brret=s1_brret_a[2]; s1_brind=s1_brind_a[2]; s1_op=s1_op_a[2]; s1_mrm=s1_mrm_a[2]; s1_sib=s1_sib_a[2]; end
+      4'd3: begin s1_ok_sel=s1_pair_ok[3]; s1_tot_sel=s1_tot_a[3]; s1_eff_sel=s1_eff_a[3]; s1_dpos=s1_dpos_a[3]; s1_ipos=s1_ipos_a[3]; s1_dlen=s1_dlen_a[3]; s1_ilen=s1_ilen_a[3]; s1_p66=s1_p66_a[3]; s1_prep=s1_prep_a[3]; s1_0f=s1_0f_a[3]; s1_hmrm=s1_hmrm_a[3]; s1_hsib=s1_hsib_a[3]; s1_br=s1_br_a[3]; s1_brc=s1_brc_a[3]; s1_brcall=s1_brcall_a[3]; s1_brret=s1_brret_a[3]; s1_brind=s1_brind_a[3]; s1_op=s1_op_a[3]; s1_mrm=s1_mrm_a[3]; s1_sib=s1_sib_a[3]; end
+      4'd4: begin s1_ok_sel=s1_pair_ok[4]; s1_tot_sel=s1_tot_a[4]; s1_eff_sel=s1_eff_a[4]; s1_dpos=s1_dpos_a[4]; s1_ipos=s1_ipos_a[4]; s1_dlen=s1_dlen_a[4]; s1_ilen=s1_ilen_a[4]; s1_p66=s1_p66_a[4]; s1_prep=s1_prep_a[4]; s1_0f=s1_0f_a[4]; s1_hmrm=s1_hmrm_a[4]; s1_hsib=s1_hsib_a[4]; s1_br=s1_br_a[4]; s1_brc=s1_brc_a[4]; s1_brcall=s1_brcall_a[4]; s1_brret=s1_brret_a[4]; s1_brind=s1_brind_a[4]; s1_op=s1_op_a[4]; s1_mrm=s1_mrm_a[4]; s1_sib=s1_sib_a[4]; end
+      default: ;
+    endcase
+
+    d_b0    = ib_v0[s1_dpos];
+    i_b0    = ib_v0[s1_ipos];
+    s1_disp = 32'd0;
+    if (s1_dlen == 3'd1)
+      s1_disp = {{24{d_b0[7]}}, d_b0};
+    else if (s1_dlen == 3'd4)
+      s1_disp = {ib_v3[s1_dpos], ib_v2[s1_dpos], ib_v1[s1_dpos], d_b0};
+
+    s1_imm = 32'd0;
+    if (s1_ilen == 3'd1) begin
+      if (!s1_0f && (s1_op == 8'h83 || s1_op == 8'h6A || s1_op == 8'h6B ||
+                     s1_op[7:4] == 4'h7 || s1_op == 8'hEB))
+        s1_imm = {{24{i_b0[7]}}, i_b0};
+      else
+        s1_imm = {24'd0, i_b0};
+    end else if (s1_ilen == 3'd2) begin
+      s1_imm = {16'd0, ib_v1[s1_ipos], i_b0};
+    end else if (s1_ilen == 3'd4) begin
+      s1_imm = {ib_v3[s1_ipos], ib_v2[s1_ipos], ib_v1[s1_ipos], i_b0};
+    end
+  end
+
+  // Dynamic 1-Instruction Hammock Pre-Check (pure FF ibuf_b[0..1] + gen_len1[2] — 0 path on s0_len!)
+  function automatic logic is_hammock_op(input logic i0f, input logic [7:0] op_b, input logic [7:0] mrm_b);
+    logic m11;
+    logic [2:0] rf;
+    m11 = (mrm_b[7:6] == 2'b11);
+    rf  = mrm_b[5:3];
+    if (i0f) begin
+      return m11 && (op_b inside {8'hB6, 8'hB7, 8'hBE, 8'hBF});
+    end else begin
+      casez (op_b)
+        8'b00??_?0??: return m11;
+        8'b00??_?10?: return 1'b1;
+        8'b0100_????: return 1'b1;
+        8'h80, 8'h81, 8'h82, 8'h83, 8'h84, 8'h85,
+        8'h88, 8'h89, 8'h8A, 8'h8B,
+        8'hC0, 8'hC1, 8'hC6, 8'hC7,
+        8'hD0, 8'hD1, 8'hD2, 8'hD3: return m11;
+        8'hA8, 8'hA9: return 1'b1;
+        8'b1011_????: return 1'b1;
+        8'hF6, 8'hF7: return m11 && (rf <= 3'd3);
+        default:      return 1'b0;
+      endcase
+    end
+  endfunction
+
+  wire        s0_is_jcc2         = !ibuf_pa[0] && (ibuf_b[0][7:4] == 4'h7);
+  wire        s1_ham_ok2         = s1_pair_ok[2] && !s1_br_a[2] && !s1_multi_a[2] && !s1_prep_a[2] &&
+                                   !(s1_0f_a[2] && s1_p66_a[2]) &&
+                                   is_hammock_op(s1_0f_a[2], s1_op_a[2], s1_mrm_a[2]) &&
+                                   (ibuf_b[1][7:4] == 4'd0) && (ibuf_b[1][3:0] == s1_len_a[2]);
+
+  // Ultra-lean D1 Issue Decision (pure FF ibuf_cnt!)
+  wire        d1_v0              = (ibuf_cnt >= {2'b0, s0_len});
+  wire        d1_hammock         = d1_v0 && s0_is_jcc2 && s1_ham_ok2;
+  wire        d1_v1              = (d1_v0 && !s0_ser && !s0_br && s1_ok_sel) || d1_hammock;
+  wire [4:0]  d1_consumed        = !d1_v0 ? 5'd0 :
+                                   d1_hammock ? s1_tot_a[2] :
+                                   (!s0_ser && !s0_br) ? s1_eff_sel : {1'b0, s0_len};
+  wire        d1_false_ftb_trunc = ibuf_has_taken && (ibuf_cnt != 6'd0) && !d1_v0;
+  // Split 5-bit low + pre-incremented 27-bit high PC adder (1 CARRY8 instead of 3!)
+  wire [26:0] ibuf_pc_hi_p1      = ibuf_pc[31:5] + 27'd1;
+  wire [5:0]  d1_pc0_lo          = {1'b0, ibuf_pc[4:0]} + {2'b0, s0_len};
+  wire [5:0]  d1_pc1_lo          = {1'b0, ibuf_pc[4:0]} + {1'b0, s1_tot_sel};
+  wire [31:0] d1_pc0_next        = {d1_pc0_lo[5] ? ibuf_pc_hi_p1 : ibuf_pc[31:5], d1_pc0_lo[4:0]};
+  wire [31:0] d1_pc1_next        = {d1_pc1_lo[5] ? ibuf_pc_hi_p1 : ibuf_pc[31:5], d1_pc1_lo[4:0]};
+
+  // Pre-splice up to 2 chunks (fb_q[fb_head] & fb_q[fb_head+1]) into merged[0:47]
+  // IN PARALLEL with u_len0/gen_len1! (Eliminates 1-cycle stall on short line-end stubs!)
+  fb_entry_t fh, fh1;
+  assign fh  = fb_q[fb_head];
+  assign fh1 = fb_q[fb_head + 2'd1];
+
+  wire [5:0] splice2_base   = ibuf_cnt + {1'b0, fh.len};
+  wire       ibuf_can_sp1   = (fb_cnt >= 3'd1) && (ibuf_cnt <= 6'd16);
+  wire       ibuf_can_sp2   = ibuf_can_sp1 && !fh.pred_taken && (fb_cnt >= 3'd2);
+
+  logic [47:0][7:0] merged_b;
+  logic [47:0]      merged_pa, merged_p66, merged_pf3, merged_0f, merged_mrm;
+  always_comb begin
+    logic [3:0] fi;
+    fi = 4'd0;
+    for (int i = 0; i < 48; i++) begin
+      if (ibuf_can_sp1 && (6'(i) >= ibuf_cnt) && (6'(i) < splice2_base)) begin
+        fi            = 4'(6'(i) - ibuf_cnt);
+        merged_b[i]   = fh.bytes[fi];
+        merged_pa[i]  = fh.pfx_any[fi];
+        merged_p66[i] = fh.pfx_66[fi];
+        merged_pf3[i] = fh.pfx_f3[fi];
+        merged_0f[i]  = fh.is_0f[fi];
+        merged_mrm[i] = fh.mrm_1b[fi];
+      end else if (ibuf_can_sp2 && (6'(i) >= splice2_base) && (6'(i) < (splice2_base + 6'd16))) begin
+        fi            = 4'(6'(i) - splice2_base);
+        merged_b[i]   = fh1.bytes[fi];
+        merged_pa[i]  = fh1.pfx_any[fi];
+        merged_p66[i] = fh1.pfx_66[fi];
+        merged_pf3[i] = fh1.pfx_f3[fi];
+        merged_0f[i]  = fh1.is_0f[fi];
+        merged_mrm[i] = fh1.mrm_1b[fi];
+      end else if (i < 32) begin
+        merged_b[i]   = ibuf_b[i];
+        merged_pa[i]  = ibuf_pa[i];
+        merged_p66[i] = ibuf_p66[i];
+        merged_pf3[i] = ibuf_pf3[i];
+        merged_0f[i]  = ibuf_0f[i];
+        merged_mrm[i] = ibuf_mrm[i];
+      end else begin
+        merged_b[i]   = 8'd0;
+        merged_pa[i]  = 1'b0;
+        merged_p66[i] = 1'b0;
+        merged_pf3[i] = 1'b0;
+        merged_0f[i]  = 1'b0;
+        merged_mrm[i] = 1'b0;
+      end
+    end
+  end
+
+  // Single 16:1 shift left by d1_shift_amt[3:0] AFTER u_len0/1! (limit fanout to cut fo=350 wire!)
+  wire        d1_adv           = !d2_stall && d1_v0;
+  (* max_fanout = 48 *) wire [3:0] d1_shift_amt = d1_adv ? d1_consumed[3:0] : 4'd0;
+  wire        d1_hit_taken_end = ibuf_has_taken && d1_adv && ({1'b0, d1_consumed} == ibuf_cnt);
+  // Pure-FF fb_q -> ibuf pop + pre-added ibuf_base_cnt (cuts 5 LUT levels from ibuf_cnt/D!)
+  wire        norm_pop1        = !ibuf_has_taken && ibuf_can_sp1 && (cm_cnt < 3'd4);
+  wire        norm_pop2        = norm_pop1 && ibuf_can_sp2 && (splice2_base <= 6'd16) && (cm_cnt < 3'd3);
+  wire [1:0]  ibuf_pop_cnt     = norm_pop2 ? 2'd2 : norm_pop1 ? 2'd1 : 2'd0;
+  wire [5:0]  ibuf_base_cnt    = (ibuf_pop_cnt == 2'd2) ? (splice2_base + {1'b0, fh1.len}) :
+                                 (ibuf_pop_cnt == 2'd1) ? splice2_base : ibuf_cnt;
+
+  logic [31:0][7:0] ibuf_next_b;
+  logic [31:0]      ibuf_next_pa, ibuf_next_p66, ibuf_next_pf3, ibuf_next_0f, ibuf_next_mrm;
+  always_comb begin
+    logic [5:0] mi;
+    mi = 6'd0;
+    for (int i = 0; i < 32; i++) begin
+      mi = 6'(i) + {2'b0, d1_shift_amt};
+      ibuf_next_b[i]   = merged_b[mi];
+      ibuf_next_pa[i]  = merged_pa[mi];
+      ibuf_next_p66[i] = merged_p66[mi];
+      ibuf_next_pf3[i] = merged_pf3[mi];
+      ibuf_next_0f[i]  = merged_0f[mi];
+      ibuf_next_mrm[i] = merged_mrm[mi];
+    end
+  end
+
+  // Last chunk fetch_pc (for false_ftb_trunc clear) from circular cm_tail
+  wire [31:0] last_cm_fpc = cm[cm_tail - 2'd1].fetch_pc;
+
+  // Helper for cross-cycle macro-fusion in uop_cache line builder (16-bit fuse_imm!)
+  function automatic logic is_fusable_alu(input dec_uop_t x);
+    logic imm_ok;
+    imm_ok = !x.use_imm || (x.imm[31:15] == 17'h00000) || (x.imm[31:15] == 17'h1FFFF);
+    return x.writes_flags && !x.is_branch && !x.is_pred && !x.has_base && x.is_last_uop && imm_ok &&
+           (x.op inside {UOP_CMP, UOP_TEST, UOP_ADD, UOP_SUB,
+                         UOP_AND, UOP_OR, UOP_XOR, UOP_INC, UOP_DEC});
+  endfunction
+
+  // Uop Cache Line Builder running in D2b on 100% pure FFs d3_u[0:3] (ZERO u_dec0 path!)
+  wire        d3_dec_pend    = d3_from_dec && (d3_n != 3'd0);
+  wire        d3_fire        = !rst && !redirect_valid && !uc_f2_valid && !d3_stall && d3_dec_pend;
+  wire        d3_has_sys     = ((d3_n >= 3'd1) && (d3_u[0].fu == FU_SYS)) ||
+                               ((d3_n >= 3'd2) && (d3_u[1].fu == FU_SYS)) ||
+                               ((d3_n >= 3'd3) && (d3_u[2].fu == FU_SYS)) ||
+                               ((d3_n >= 3'd4) && (d3_u[3].fu == FU_SYS));
+  wire        d3_pkt_cache   = d3_cache_ok && !d3_has_sys && (d3_n >= 3'd1) && (d3_n <= 3'd4);
+  dec_uop_t   uc_b_last;
+  assign      uc_b_last      = (uc_b_cnt == 3'd4) ? uc_b_u[3] :
+                               (uc_b_cnt == 3'd3) ? uc_b_u[2] :
+                               (uc_b_cnt == 3'd2) ? uc_b_u[1] : uc_b_u[0];
+  wire        uc_b_contig    = uc_b_valid && !uc_b_pend_commit && !uc_b_has_br &&
+                               (d3_start_pc == uc_b_next_pc);
+  wire        uc_b_can_fuse  = d3_fire && d3_pkt_cache && uc_b_contig &&
+                               (d3_n == 3'd1) && (d3_u[0].op == UOP_JCC) &&
+                               !d3_u[0].has_base && is_fusable_alu(uc_b_last);
+  // Zero-Uop JMP rel Folding: absorb trailing unconditional JMP rel into uc_b_next_pc (0 uops, 0 BR!)
+  wire        uc_b_can_jmp   = d3_fire && d3_pkt_cache && uc_b_contig &&
+                               (d3_n == 3'd1) && (d3_u[0].op == UOP_JMP_REL);
+  wire        uc_b_can_app   = d3_fire && d3_pkt_cache && uc_b_contig && !uc_b_can_fuse && !uc_b_can_jmp &&
+                               ({1'b0, uc_b_cnt} + {1'b0, d3_n} <= 4'd4);
+  wire        uc_b_do_commit = !rst && !redirect_valid && !smc_inval && !uc_f2_valid && uc_b_valid &&
+                               (uc_b_pend_commit || (d3_fire && !uc_b_can_fuse && !uc_b_can_jmp && !uc_b_can_app));
+  // 1-cycle pure-FF commit stage -> 1-LUT u_uc write enable!
+  assign      uc_wr_en       = !rst && !redirect_valid && !smc_inval && !uc_f2_valid && uc_c_valid;
+
+  // Mode Switch & F1 Request Gating (UC_MODE vs DEC_MODE; seamless re-entry when pipe already empty!)
+  wire uc_fill_busy   = d3_dec_pend || uc_b_pend_commit || uc_c_valid;
+  wire dec_pipe_empty = !f2_meta_valid && (fb_cnt == 3'd0) && (ibuf_cnt == 6'd0) &&
+                        !d2_p0.valid && !uc_fill_busy;
+  wire dec_want_uc    = !uc_mode_q && (f1_came_from_taken_q || dec_pipe_empty) && uc_f1_hit;
+
+  // Decouple UC BRAM read enable from uc_bpu_override & redirect_valid (harmless unused read on override!)
+  wire uc_f1_raw_req   = !rst && !redirect_valid && !uc_fill_busy &&
+                         uc_mode_q && uc_f1_hit && (uq_cnt <= 5'd6);
+  wire uc_f1_can_req   = uc_f1_raw_req && !uc_bpu_override;
+  wire uc_f1_miss      = !rst && !redirect_valid && !uc_bpu_override && !uc_fill_busy &&
+                         uc_mode_q && !uc_f1_hit;
+  assign uc_f1_read_en = uc_f1_raw_req;
+
+  // 1-cycle-ahead BRAM TAGE/SC lookup launch from PURE FFs (zero redirect_valid/uc_f1_hit mux!)
+  assign bpu_pre_en    = uc_mode_q || !d2_stall;
+  assign bpu_pre_pc    = uc_mode_q ? uc_f1_br_pc : ibuf_pc;
+
+  wire f1_uc_miss_req  = uc_f1_miss && !l1i_miss_busy;
+  wire f1_dec_can_req  = !rst && !redirect_valid && !d2_redirect && !uc_bpu_override &&
+                         !uc_mode_q && !dec_want_uc && !l1i_miss_busy &&
+                         (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4);
+  assign l1i_f1_req    = f1_uc_miss_req || f1_dec_can_req;
+  assign l1i_f1_addr   = eff_f1_pc;
+
+  // Pre-compute all 16 cm/ibuf next states for d1_shift_amt = 0..15 from PURE FFs
+  // IN PARALLEL with u_len0/gen_len1 -> collapses 8 LUT levels after d1_shift_amt to 1 MUXF8!
+  logic [1:0] cm_head_lut  [0:15];
+  logic [2:0] cm_cnt_lut   [0:15];
+  logic [4:0] cm_rem0_lut  [0:15];
+  logic [3:0] cm_off0_lut  [0:15];
+  logic [5:0] ibuf_cnt_lut [0:15];
+  logic       ibuf_ht_lut  [0:15];
+
+  always_comb begin
+    logic [4:0] c1_l, c2_l;
+    logic [5:0] r01, r012;
+    logic       next_ht_norm;
+    c1_l         = cm[cm_head + 2'd1].len;
+    c2_l         = cm[cm_head + 2'd2].len;
+    r01          = {1'b0, cm_rem0_q} + {1'b0, c1_l};
+    r012         = r01 + {1'b0, c2_l};
+    next_ht_norm = (ibuf_pop_cnt == 2'd2) ? fh1.pred_taken :
+                   (ibuf_pop_cnt == 2'd1) ? fh.pred_taken  : ibuf_has_taken;
+
+    for (int k = 0; k < 16; k++) begin
+      logic [1:0] kp;
+      logic [4:0] kr;
+      logic [3:0] ko;
+      logic       ht_end;
+      ht_end = ibuf_has_taken && (k != 0) && (6'(k) == ibuf_cnt);
+      if (ht_end) begin
+        cm_head_lut[k]  = cm_tail;
+        cm_cnt_lut[k]   = 3'd0;
+        cm_rem0_lut[k]  = 5'd0;
+        cm_off0_lut[k]  = 4'd0;
+        ibuf_cnt_lut[k] = 6'd0;
+        ibuf_ht_lut[k]  = 1'b0;
+      end else begin
+        if (k == 0) begin
+          kp = 2'd0;
+          kr = (cm_cnt == 3'd0 && ibuf_pop_cnt != 2'd0) ? fh.len : cm_rem0_q;
+          ko = (cm_cnt == 3'd0) ? 4'd0 : cm_off0_q;
+        end else if (5'(k) < cm_rem0_q) begin
+          kp = 2'd0;
+          kr = cm_rem0_q - 5'(k);
+          ko = cm_off0_q + 4'(k);
+        end else if (5'(k) == cm_rem0_q) begin
+          kp = 2'd1;
+          kr = (cm_cnt >= 3'd2) ? c1_l : ((ibuf_pop_cnt != 2'd0) ? fh.len : 5'd0);
+          ko = 4'd0;
+        end else if (6'(k) < r01) begin
+          kp = 2'd1;
+          kr = 5'(r01 - 6'(k));
+          ko = 4'(5'(k) - cm_rem0_q);
+        end else if (6'(k) == r01) begin
+          kp = 2'd2;
+          kr = (cm_cnt >= 3'd3) ? c2_l : ((ibuf_pop_cnt != 2'd0) ? fh.len : 5'd0);
+          ko = 4'd0;
+        end else begin
+          kp = 2'd2;
+          kr = 5'(r012 - 6'(k));
+          ko = 4'(6'(k) - r01);
+        end
+        cm_head_lut[k]  = cm_head + kp;
+        cm_cnt_lut[k]   = cm_cnt - {1'b0, kp} + {1'b0, ibuf_pop_cnt};
+        cm_rem0_lut[k]  = kr;
+        cm_off0_lut[k]  = ko;
+        ibuf_cnt_lut[k] = ibuf_base_cnt - 6'(k);
+        ibuf_ht_lut[k]  = next_ht_norm;
+      end
+    end
+  end
+
+  // Pre-compute non-BPU next f1_pc & ibuf_pc so late bpu_d_pred_target hits ONLY 1 final LUT5!
+  wire        d2_false_redir_c = !uc_f2_valid && d2_bpu_active &&
+                                 (d2_br.false_ftb_trunc || d2_false_ftb_nonbr);
+  wire        d2_bpu_redir_c   = !redirect_valid && !uc_f2_valid && !d2_false_redir_c &&
+                                 bpu_d_br_valid && bpu_d_override;
+  wire        f1_bpu_ovr_c     = !redirect_valid &&
+                                 (uc_bpu_override || (!d2_false_redir_c && !uc_f2_valid && bpu_d_br_valid && bpu_d_override));
+  wire [31:0] f1_bpu_fall_c    = uc_f2_valid ? uc_f2_fall_pc : d2_br_next_pc_w;
+  wire [5:0]  ibuf_pc_adv_lo   = {1'b0, ibuf_pc[4:0]} + {2'b0, d1_shift_amt};
+  wire [31:0] ibuf_pc_adv_c    = {ibuf_pc_adv_lo[5] ? ibuf_pc_hi_p1 : ibuf_pc[31:5], ibuf_pc_adv_lo[4:0]};
+  wire        fb_push_c        = l1i_f2_valid && f2_meta_valid && l1i_f2_hit;
+  wire        f2_byp_ibuf_c    = fb_push_c && (fb_cnt == 3'd0) && (ibuf_cnt == 6'd0);
+
+  logic [31:0] f1_pc_early_c, ibuf_pc_early_c;
+  always_comb begin
+    f1_pc_early_c = f1_pc;
+    if (redirect_valid) begin
+      f1_pc_early_c = redirect_pc;
+    end else if (d2_false_redir_c) begin
+      f1_pc_early_c = d2_nonbr_next_pc_w;
+    end else if (uc_mode_q) begin
+      if (uc_f1_raw_req)                     f1_pc_early_c = uc_f1_next_pc;
+      else if (!uc_fill_busy && !uc_f1_hit && !l1i_miss_busy)
+                                             f1_pc_early_c = f1_next_pc;
+    end else begin
+      if (l1i_f2_valid && f2_meta_valid && !l1i_f2_hit)
+        f1_pc_early_c = f2_meta_pc;
+      else if (!dec_want_uc && !l1i_miss_busy && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4))
+        f1_pc_early_c = f1_next_pc;
+    end
+
+    ibuf_pc_early_c = ibuf_pc;
+    if (redirect_valid) begin
+      ibuf_pc_early_c = redirect_pc;
+    end else if (d2_false_redir_c) begin
+      ibuf_pc_early_c = d2_nonbr_next_pc_w;
+    end else if (!uc_f2_valid && !uc_mode_q) begin
+      if (f2_byp_ibuf_c)
+        ibuf_pc_early_c = f2_new.pc;
+      else if (!d1_hit_taken_end)
+        ibuf_pc_early_c = ((ibuf_pop_cnt != 2'd0) && (ibuf_cnt == 6'd0)) ? fh.pc : ibuf_pc_adv_c;
+    end
+  end
+
+  // UQ outputs (up to 3 uops/cycle to Rename; 0-LUT 4-bit wrap on UQ_SIZE=16!)
+  // Only gate the 1-bit valid with uq_cnt — keeps 229 data bits 100% off the uq_cnt path!
+  always_comb begin
+    for (int i = 0; i < 3; i++) begin
+      uq_out[i]       = uq[uq_head + 4'(i)];
+      uq_out[i].valid = (5'(i) < uq_cnt) && uq[uq_head + 4'(i)].valid;
+      uq_meta_out[i]  = uq_meta[uq_head + 4'(i)];
+    end
+  end
+
+  // --------------------------------------------------------------------------
+  // 5. Sequential Pipeline State Updates
+  // --------------------------------------------------------------------------
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      f1_pc                <= entry_pc;
+      f2_meta_valid        <= 1'b0;
+      f2_meta_pc           <= 32'd0;
+      f2_meta_len          <= 5'd0;
+      f2_meta_pred_taken   <= 1'b0;
+      f2_meta_pred_target  <= 32'd0;
+      uc_mode_q            <= 1'b1;
+      f1_came_from_taken_q <= 1'b0;
+      uc_f2_valid          <= 1'b0;
+      uc_f2_idx            <= '0;
+      uc_f2_pred_tkn       <= 1'b0;
+      uc_f2_pred_tgt       <= 32'd0;
+      uc_f2_fall_pc        <= 32'd0;
+      uc_f2_has_br         <= 1'b0;
+      uc_f2_br_is_cond     <= 1'b0;
+      uc_f2_br_is_call     <= 1'b0;
+      uc_f2_br_is_ret      <= 1'b0;
+      uc_f2_br_is_ind      <= 1'b0;
+      uc_f2_br_pc          <= 32'd0;
+      uc_upd_en_q          <= 1'b0;
+      uc_upd_idx_q         <= '0;
+      uc_b_valid           <= 1'b0;
+      uc_b_pend_commit     <= 1'b0;
+      uc_b_start_pc        <= 32'd0;
+      uc_b_next_pc         <= 32'd0;
+      uc_b_pred_tgt        <= 32'd0;
+      uc_b_cnt             <= 3'd0;
+      for (int k = 0; k < 4; k++) uc_b_u[k] <= '0;
+      uc_b_has_br          <= 1'b0;
+      uc_b_br_cond         <= 1'b0;
+      uc_b_br_call         <= 1'b0;
+      uc_b_br_ret          <= 1'b0;
+      uc_b_br_ind          <= 1'b0;
+      uc_b_pred_tkn        <= 1'b0;
+      uc_c_valid           <= 1'b0;
+      uc_c_start_pc        <= 32'd0;
+      uc_c_next_pc         <= 32'd0;
+      uc_c_pred_tgt        <= 32'd0;
+      uc_c_cnt             <= 3'd0;
+      for (int k = 0; k < 4; k++) uc_c_u[k] <= '0;
+      uc_c_has_br          <= 1'b0;
+      uc_c_br_cond         <= 1'b0;
+      uc_c_br_call         <= 1'b0;
+      uc_c_br_ret          <= 1'b0;
+      uc_c_br_ind          <= 1'b0;
+      uc_c_pred_tkn        <= 1'b0;
+      fb_head              <= 2'd0;
+      fb_tail              <= 2'd0;
+      fb_cnt               <= 3'd0;
+      ibuf_cnt             <= 6'd0;
+      ibuf_pc              <= entry_pc;
+      ibuf_has_taken       <= 1'b0;
+      cm_head              <= 2'd0;
+      cm_tail              <= 2'd0;
+      cm_cnt               <= 3'd0;
+      cm_rem0_q            <= 5'd0;
+      cm_off0_q            <= 4'd0;
+      d2_p0                <= '0;
+      d2_p1                <= '0;
+      d2_br                <= '0;
+      d2_emit_hi           <= 1'b0;
+      rep_st_q             <= 2'd0;
+      rep_single_q         <= 1'b0;
+      rep_last_v_q         <= 1'b0;
+      rep_last_pc_q        <= 32'd0;
+      for (int k = 0; k < 4; k++) d3_u[k] <= '0;
+      d3_n                 <= 3'd0;
+      d3_br_valid          <= 1'b0;
+      d3_bpu_tkn           <= 1'b0;
+      d3_bpu_tgt           <= 32'd0;
+      d3_bpu_tag           <= '0;
+      d3_from_dec          <= 1'b0;
+      d3_cache_ok          <= 1'b0;
+      d3_start_pc          <= 32'd0;
+      d3_end_pc            <= 32'd0;
+      d3_br_cond           <= 1'b0;
+      d3_br_call           <= 1'b0;
+      d3_br_ret            <= 1'b0;
+      d3_br_ind            <= 1'b0;
+      uq_head              <= 4'd0;
+      uq_tail              <= 4'd0;
+      uq_cnt               <= 5'd0;
+    end else if (redirect_valid) begin
+      uc_mode_q            <= 1'b1;
+      uc_f2_valid          <= 1'b0;
+      f2_meta_valid        <= 1'b0;
+      f1_came_from_taken_q <= 1'b0;
+      uc_b_valid       <= 1'b0;
+      uc_b_pend_commit <= 1'b0;
+      uc_c_valid       <= 1'b0;
+      uc_upd_en_q      <= 1'b0;
+      fb_head          <= 2'd0;
+      fb_tail          <= 2'd0;
+      fb_cnt           <= 3'd0;
+      ibuf_cnt         <= 6'd0;
+      ibuf_has_taken   <= 1'b0;
+      cm_head          <= 2'd0;
+      cm_tail          <= 2'd0;
+      cm_cnt           <= 3'd0;
+      cm_rem0_q        <= 5'd0;
+      cm_off0_q        <= 4'd0;
+      d2_p0            <= '0;
+      d2_p1            <= '0;
+      d2_br            <= '0;
+      d2_emit_hi       <= 1'b0;
+      rep_st_q         <= 2'd0;
+      rep_single_q     <= rep_last_v_q && (redirect_pc == rep_last_pc_q);
+      rep_last_v_q     <= 1'b0;
+      d3_n             <= 3'd0;
+      d3_br_valid      <= 1'b0;
+      d3_from_dec      <= 1'b0;
+      uq_head          <= 4'd0;
+      uq_tail          <= 4'd0;
+      uq_cnt           <= 5'd0;
+    end else begin
+      // ---- 1. D2b -> Uop Queue (power-of-2 4-bit wrap, pop by Rename + push from d3_u!) ----
+      begin
+        logic [3:0] nt;
+        logic [4:0] nc;
+        logic [2:0] push_now;
+        push_now = d3_stall ? 3'd0 : d3_n;
+        nt = uq_tail;
+        for (int k = 0; k < 4; k++) begin
+          if (3'(k) < push_now) begin
+            uq[nt]      <= d3_push_u[k];
+            uq_meta[nt] <= calc_uq_meta(d3_push_u[k]);
+            nt = nt + 4'd1;
+          end
+        end
+        nc = uq_cnt - {3'b0, uq_pop_cnt} + {2'b0, push_now};
+        uq_head <= uq_head + {2'b0, uq_pop_cnt};
+        uq_tail <= nt;
+        uq_cnt  <= nc;
+      end
+
+      // 1-cycle registered UC prediction update capture (pure FF -> zero u_bpu -> u_uc path!)
+      uc_upd_en_q  <= !smc_inval && uc_f2_valid && uc_f2_has_br;
+      uc_upd_idx_q <= uc_f2_idx;
+
+      // ---- 2. UC_F2 / D2a -> D2b Latch (`uc_f2_valid` and `d2_p0.valid` mutually exclusive!) ----
+      if (uc_f2_valid) begin
+        for (int k = 0; k < 4; k++) d3_u[k] <= uc_f2_u[k];
+        d3_n        <= uc_f2_cnt;
+        d3_br_valid <= uc_f2_has_br;
+        d3_bpu_tkn  <= bpu_d_pred_taken;
+        d3_bpu_tgt  <= bpu_d_pred_target;
+        d3_bpu_tag  <= bpu_d_br_tag;
+        d3_from_dec <= 1'b0;
+      end else if (!d3_stall) begin
+        for (int k = 0; k < 4; k++) d3_u[k] <= d2_push_u[k];
+        d3_n        <= d2_push_n;
+        d3_br_valid <= d2_br.br_valid;
+        d3_bpu_tkn  <= eff_bpu_tkn;
+        d3_bpu_tgt  <= eff_bpu_tgt;
+        d3_bpu_tag  <= eff_bpu_tag;
+        d3_from_dec <= d2_p0.valid;
+        d3_cache_ok <= d2_p0.valid && !d2_emit_hi && !d2_needs_hi &&
+                       !d2_p0.pfx_rep && !d2_br.false_ftb_trunc;
+        d3_start_pc <= d2_p0.pc;
+        d3_end_pc   <= d2_p1.valid ? d2_p1.next_pc : d2_p0.next_pc;
+        d3_br_cond  <= d2_br.is_cond;
+        d3_br_call  <= d2_br.is_call;
+        d3_br_ret   <= d2_br.is_ret;
+        d3_br_ind   <= d2_br.is_ind;
+      end
+
+      // ---- 2b. Micro-Op Cache Line Builder (D2b pure-FF -> 1-cycle uc_c_* commit stage!) ----
+      if (uc_b_do_commit) begin
+        logic     uc_spazo_dead, uc_cf_dead, uc_bar, uc_krf, uc_krc;
+        dec_uop_t uc_dfe [0:3];
+        for (int k = 0; k < 4; k++) uc_dfe[k] = uc_b_u[k];
+        uc_spazo_dead = 1'b0;
+        uc_cf_dead    = 1'b0;
+        for (int k = 3; k >= 0; k--) begin
+          if (3'(k) < uc_b_cnt) begin
+            uc_bar = uc_dfe[k].is_branch || (uc_dfe[k].fu == FU_SYS);
+            if (!uc_bar) begin
+              if (uc_spazo_dead && uc_dfe[k].writes_flags) uc_dfe[k].writes_flags = 1'b0;
+              if (uc_cf_dead    && uc_dfe[k].writes_cf)    uc_dfe[k].writes_cf    = 1'b0;
+              uc_krf = !uc_dfe[k].is_pred &&
+                       (uc_dfe[k].op inside {UOP_SHL, UOP_SHR, UOP_SAR, UOP_ROL, UOP_ROR,
+                                             UOP_IMUL, UOP_MUL_LO, UOP_SAHF});
+              uc_krc = !uc_dfe[k].is_pred &&
+                       (uc_dfe[k].op inside {UOP_SHL, UOP_SHR, UOP_SAR, UOP_ROL, UOP_ROR});
+              if (uc_krf && !uc_dfe[k].writes_flags) uc_dfe[k].reads_flags = 1'b0;
+              if (uc_krc && !uc_dfe[k].writes_cf)    uc_dfe[k].reads_cf    = 1'b0;
+            end else begin
+              uc_spazo_dead = 1'b0;
+              uc_cf_dead    = 1'b0;
+            end
+            if (uc_dfe[k].fu == FU_SYS) begin
+              uc_spazo_dead = 1'b0;
+              uc_cf_dead    = 1'b0;
+            end else begin
+              if (uc_dfe[k].reads_flags)       uc_spazo_dead = 1'b0;
+              else if (uc_dfe[k].writes_flags) uc_spazo_dead = 1'b1;
+              if (uc_dfe[k].reads_cf)          uc_cf_dead    = 1'b0;
+              else if (uc_dfe[k].writes_cf)    uc_cf_dead    = 1'b1;
+            end
+          end
+        end
+        uc_c_valid    <= 1'b1;
+        uc_c_start_pc <= uc_b_start_pc;
+        uc_c_next_pc  <= uc_b_next_pc;
+        uc_c_pred_tgt <= uc_b_pred_tgt;
+        uc_c_cnt      <= uc_b_cnt;
+        for (int k = 0; k < 4; k++) uc_c_u[k] <= uc_dfe[k];
+        uc_c_has_br   <= uc_b_has_br;
+        uc_c_br_cond  <= uc_b_br_cond;
+        uc_c_br_call  <= uc_b_br_call;
+        uc_c_br_ret   <= uc_b_br_ret;
+        uc_c_br_ind   <= uc_b_br_ind;
+        uc_c_pred_tkn <= uc_b_pred_tkn;
+      end else begin
+        uc_c_valid <= 1'b0;
+      end
+
+      if (smc_inval || uc_f2_valid || uc_bpu_override || (dec_want_uc && dec_pipe_empty)) begin
+        uc_b_valid       <= 1'b0;
+        uc_b_pend_commit <= 1'b0;
+      end else if (d3_fire) begin
+        if (!d3_pkt_cache) begin
+          uc_b_valid       <= 1'b0;
+          uc_b_pend_commit <= 1'b0;
+        end else if (uc_b_can_fuse) begin
+          uc_b_next_pc     <= d3_end_pc;
+          uc_b_has_br      <= 1'b1;
+          uc_b_br_cond     <= 1'b1;
+          uc_b_br_call     <= 1'b0;
+          uc_b_br_ret      <= 1'b0;
+          uc_b_br_ind      <= 1'b0;
+          uc_b_pred_tkn    <= d3_bpu_tkn;
+          uc_b_pred_tgt    <= d3_bpu_tgt;
+          uc_b_pend_commit <= 1'b1;
+        end else if (uc_b_can_jmp) begin
+          // Zero-uop JMP rel folding: redirect fall_pc straight to static JMP target!
+          uc_b_next_pc     <= d3_u[0].imm;
+          uc_b_has_br      <= 1'b0;
+          uc_b_pend_commit <= 1'b1;
+        end else if (uc_b_can_app) begin
+          logic [2:0] nc_b;
+          dec_uop_t   last_u;
+          nc_b   = uc_b_cnt + d3_n;
+          last_u = (d3_n == 3'd3) ? d3_u[2] :
+                   (d3_n == 3'd2) ? d3_u[1] : d3_u[0];
+          uc_b_cnt         <= nc_b;
+          uc_b_next_pc     <= d3_end_pc;
+          uc_b_has_br      <= d3_br_valid;
+          uc_b_br_cond     <= d3_br_cond;
+          uc_b_br_call     <= d3_br_call;
+          uc_b_br_ret      <= d3_br_ret;
+          uc_b_br_ind      <= d3_br_ind;
+          uc_b_pred_tkn    <= d3_bpu_tkn;
+          uc_b_pred_tgt    <= d3_bpu_tgt;
+          uc_b_pend_commit <= d3_br_valid || ((nc_b == 3'd4) && !is_fusable_alu(last_u));
+        end else begin
+          dec_uop_t last_u;
+          last_u           = (d3_n == 3'd4) ? d3_u[3] :
+                             (d3_n == 3'd3) ? d3_u[2] :
+                             (d3_n == 3'd2) ? d3_u[1] : d3_u[0];
+          uc_b_valid       <= 1'b1;
+          uc_b_start_pc    <= d3_start_pc;
+          uc_b_next_pc     <= d3_end_pc;
+          uc_b_cnt         <= d3_n;
+          uc_b_has_br      <= d3_br_valid;
+          uc_b_br_cond     <= d3_br_cond;
+          uc_b_br_call     <= d3_br_call;
+          uc_b_br_ret      <= d3_br_ret;
+          uc_b_br_ind      <= d3_br_ind;
+          uc_b_pred_tkn    <= d3_bpu_tkn;
+          uc_b_pred_tgt    <= d3_bpu_tgt;
+          uc_b_pend_commit <= d3_br_valid || ((d3_n == 3'd4) && !is_fusable_alu(last_u));
+        end
+      end else if (uc_b_valid && uc_b_pend_commit) begin
+        uc_b_valid       <= 1'b0;
+        uc_b_pend_commit <= 1'b0;
+      end
+
+      // Separate pure-FF data payload update for uc_b_u[0:3] (ZERO dependency on dec_want_uc / uc_f1_hit!)
+      if (d3_fire && d3_pkt_cache) begin
+        if (uc_b_can_fuse) begin
+          dec_uop_t fu;
+          fu             = uc_b_last;
+          fu.fu          = FU_BR;
+          fu.is_branch   = 1'b1;
+          fu.is_fused    = 1'b1;
+          fu.is_last_uop = 1'b1;
+          fu.reads_flags = 1'b0;
+          fu.reads_cf    = (uc_b_last.op inside {UOP_INC, UOP_DEC}) && d3_u[0].reads_cf;
+          fu.cc          = d3_u[0].cc;
+          fu.imm         = d3_u[0].imm;
+          fu.fuse_imm    = uc_b_last.imm[15:0];
+          fu.pc          = d3_u[0].pc;
+          fu.next_pc     = d3_u[0].next_pc;
+          if (uc_b_cnt == 3'd4)      uc_b_u[3] <= fu;
+          else if (uc_b_cnt == 3'd3) uc_b_u[2] <= fu;
+          else if (uc_b_cnt == 3'd2) uc_b_u[1] <= fu;
+          else                       uc_b_u[0] <= fu;
+        end else if (uc_b_can_jmp) begin
+          // Keep uc_b_u[0..3] untouched — trailing JMP rel folded into uc_b_next_pc!
+        end else if (uc_b_can_app) begin
+          for (int k = 0; k < 3; k++) begin
+            if (3'(k) < d3_n) uc_b_u[2'(uc_b_cnt + 3'(k))] <= d3_u[k];
+          end
+        end else begin
+          for (int k = 0; k < 4; k++) uc_b_u[k] <= d3_u[k];
+        end
+      end
+
+      // ---- 3. D1 -> D2a Advance / Multi-Cycle Emit ----
+      // Keep d2_redirect / uc_bpu_override ONLY on 1-bit valid flags (cuts ~700-FF CE/R load!)
+      if (!d2_stall) begin
+        d2_emit_hi            <= 1'b0;
+        rep_st_q              <= 2'd0;
+        d2_br.bpu_done        <= 1'b0;
+        d2_br.valid_pkt       <= !d2_redirect && d1_v0;
+        d2_br.br_valid        <= !d2_redirect && d1_v0 && s0_br && !d1_hammock;
+        d2_br.is_hammock      <= !d2_redirect && d1_hammock;
+        d2_br.false_ftb_trunc <= !d2_redirect && d1_false_ftb_trunc;
+        d2_br.consumed        <= d1_consumed;
+        d2_br.c0              <= '{rem: cm_rem0_q, off: cm_off0_q, len: cm[cm_head].len,
+                                   fetch_pc: cm[cm_head].fetch_pc,
+                                   pred_taken: cm[cm_head].pred_taken,
+                                   pred_target: cm[cm_head].pred_target};
+        d2_br.c1              <= '{rem: cm[cm_head + 2'd1].len, off: 4'd0, len: cm[cm_head + 2'd1].len,
+                                   fetch_pc: cm[cm_head + 2'd1].fetch_pc,
+                                   pred_taken: cm[cm_head + 2'd1].pred_taken,
+                                   pred_target: cm[cm_head + 2'd1].pred_target};
+        d2_br.c2              <= '{rem: cm[cm_head + 2'd2].len, off: 4'd0, len: cm[cm_head + 2'd2].len,
+                                   fetch_pc: cm[cm_head + 2'd2].fetch_pc,
+                                   pred_taken: cm[cm_head + 2'd2].pred_taken,
+                                   pred_target: cm[cm_head + 2'd2].pred_target};
+        d2_br.trunc_pc        <= ibuf_pc;
+        d2_br.trunc_fpc       <= last_cm_fpc;
+        d2_br.br_rel          <= s0_brel;
+        d2_br.is_cond         <= s0_brc;
+        d2_br.is_call         <= s0_brcall;
+        d2_br.is_ret          <= s0_brret;
+        d2_br.is_ind          <= s0_brind;
+
+        d2_p0.valid        <= !d2_redirect && d1_v0;
+        d2_p0.pc           <= ibuf_pc;
+        d2_p0.next_pc      <= d1_pc0_next;
+        d2_p0.pfx_66       <= s0_p66;
+        d2_p0.pfx_rep      <= s0_prep;
+        d2_p0.is_0f        <= s0_0f;
+        d2_p0.op           <= s0_op;
+        d2_p0.has_modrm    <= s0_hmrm;
+        d2_p0.modrm        <= s0_mrm;
+        d2_p0.has_sib      <= s0_hsib;
+        d2_p0.sib          <= s0_sib;
+        d2_p0.disp         <= s0_disp;
+        d2_p0.imm          <= s0_imm;
+        d2_p0.pred_taken   <= 1'b0;
+        d2_p0.pred_target  <= d1_pc0_next;
+        d2_p0.pred_br_tag  <= '0;
+
+        d2_p1.valid        <= !d2_redirect && d1_v1;
+        d2_p1.pc           <= d1_pc0_next;
+        d2_p1.next_pc      <= d1_pc1_next;
+        d2_p1.pfx_66       <= s1_p66;
+        d2_p1.pfx_rep      <= s1_prep;
+        d2_p1.is_0f        <= s1_0f;
+        d2_p1.op           <= s1_op;
+        d2_p1.has_modrm    <= s1_hmrm;
+        d2_p1.modrm        <= s1_mrm;
+        d2_p1.has_sib      <= s1_hsib;
+        d2_p1.sib          <= s1_sib;
+        d2_p1.disp         <= s1_disp;
+        d2_p1.imm          <= s1_imm;
+        d2_p1.pred_taken   <= 1'b0;
+        d2_p1.pred_target  <= d1_pc1_next;
+        d2_p1.pred_br_tag  <= '0;
+      end else begin
+        // D2a held (either d3_stall or multi-cycle emit needs_hi)
+        if (!d2_br.bpu_done) begin
+          d2_br.bpu_done     <= 1'b1;
+          d2_p0.pred_taken   <= eff_bpu_tkn;
+          d2_p0.pred_target  <= eff_bpu_tgt;
+          d2_p0.pred_br_tag  <= eff_bpu_tag;
+        end
+        if (!d3_stall && d2_needs_hi) begin
+          d2_emit_hi <= 1'b1;
+        end
+        if (d2_is_rep) begin
+          if (rep_use_4x) begin
+            rep_last_v_q  <= 1'b1;
+            rep_last_pc_q <= d2_p0.pc;
+          end
+          if (!d3_stall) begin
+            if (rep_use_4x && !rep_is_copy)      rep_st_q <= (rep_st_q == 2'd0) ? 2'd1 : 2'd0;
+            else if (rep_use_4x && rep_is_copy)  rep_st_q <= (rep_st_q == 2'd3) ? 2'd1 : (rep_st_q + 2'd1);
+            else if (!rep_is_copy)               rep_st_q <= 2'd0;
+            else                                 rep_st_q <= (rep_st_q == 2'd0) ? 2'd1 : 2'd0;
+          end
+        end
+      end
+
+      // ---- 4. Pre-Aligned `ibuf` + Circular `cm` + Circular `fb_q` + F1/F2 + UC Mode ----
+      // In UC_MODE (uc_bpu_override), legacy dec pipe is already empty -> cut 50+ FF reset fanout!
+      if (uc_bpu_override) begin
+        uc_f2_valid <= 1'b0;
+      end else if (d2_redirect) begin
+        uc_mode_q            <= 1'b1;
+        uc_f2_valid          <= 1'b0;
+        f2_meta_valid        <= 1'b0;
+        f1_came_from_taken_q <= 1'b0;
+        fb_head              <= 2'd0;
+        fb_tail              <= 2'd0;
+        fb_cnt               <= 3'd0;
+        ibuf_cnt             <= 6'd0;
+        ibuf_has_taken       <= 1'b0;
+        cm_head              <= 2'd0;
+        cm_tail              <= 2'd0;
+        cm_cnt               <= 3'd0;
+      end else if (uc_mode_q) begin
+        // UC_MODE: 3-wide BRAM uop_cache streaming (legacy pipeline is guaranteed empty!)
+        if (uc_f1_can_req) begin
+          uc_f2_valid <= 1'b1;
+        end else if (uc_f1_miss) begin
+          uc_mode_q   <= 1'b0;
+          uc_f2_valid <= 1'b0;
+          if (f1_uc_miss_req) begin
+            f2_meta_valid        <= 1'b1;
+            f1_came_from_taken_q <= f1_use_ftb;
+          end else begin
+            f2_meta_valid        <= 1'b0;
+            f1_came_from_taken_q <= 1'b0;
+          end
+        end else begin
+          uc_f2_valid <= 1'b0;
+        end
+      end else begin
+        uc_f2_valid <= 1'b0;
+
+        if (f2_byp_ibuf_c) begin
+          ibuf_cnt       <= {1'b0, f2_new.len};
+          ibuf_has_taken <= f2_new.pred_taken;
+          cm_head        <= cm_tail;
+          cm_tail        <= cm_tail + 2'd1;
+          cm_cnt         <= 3'd1;
+        end else begin
+          // Single 16:1 MUX from pure-FF parallel table (cm_rem0_q/cm_off0_q moved to pure-FF block below!)
+          cm_head        <= cm_head_lut[d1_shift_amt];
+          cm_tail        <= cm_tail + ibuf_pop_cnt;
+          cm_cnt         <= cm_cnt_lut[d1_shift_amt];
+          ibuf_cnt       <= ibuf_cnt_lut[d1_shift_amt];
+          ibuf_has_taken <= ibuf_ht_lut[d1_shift_amt];
+        end
+
+        // fb_q[fb_tail] data payload written below outside redirect tree (kills 980-FF CE path!)
+        if (fb_push_c && !f2_byp_ibuf_c) begin
+          fb_tail <= fb_tail + 2'd1;
+        end else if (l1i_f2_valid && f2_meta_valid && !l1i_f2_hit) begin
+          f2_meta_valid        <= 1'b0;
+          f1_came_from_taken_q <= 1'b0;
+        end
+        fb_head <= fb_head + ibuf_pop_cnt;
+        fb_cnt  <= fb_cnt + {2'b0, (fb_push_c && !f2_byp_ibuf_c)} - {1'b0, ibuf_pop_cnt};
+
+        // F1 advance (or clean switch back to UC_MODE on taken target!)
+        // Note: d2_redirect & uc_bpu_override already handled in outer if/else -> ZERO BPU path here!
+        if (dec_want_uc && dec_pipe_empty) begin
+          uc_mode_q            <= 1'b1;
+          f1_came_from_taken_q <= 1'b0;
+        end else if (!(l1i_f2_valid && f2_meta_valid && !l1i_f2_hit)) begin
+          if (!dec_want_uc && !l1i_miss_busy && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4)) begin
+            f2_meta_valid        <= 1'b1;
+            f1_came_from_taken_q <= f1_use_ftb;
+          end else if (l1i_f2_valid && l1i_f2_hit) begin
+            f2_meta_valid        <= 1'b0;
+          end
+        end
+      end
+
+      // Pure-FF-gated fb_q / cm / ibuf payload writes (ZERO path from bpu_d_override / d2_redirect!)
+      // On redirect, fb_cnt/cm_cnt/ibuf_cnt reset to 0 so overwriting stale entries is harmless.
+      if (!uc_mode_q) begin
+        logic f2_byp_p;
+        f2_byp_p = l1i_f2_valid && f2_meta_valid && l1i_f2_hit && (fb_cnt == 3'd0) && (ibuf_cnt == 6'd0);
+        if (fb_cnt != 3'd4) fb_q[fb_tail] <= f2_new;
+        if (f2_byp_p) begin
+          ibuf_b[15:0]   <= f2_new.bytes;
+          ibuf_pa[15:0]  <= f2_new.pfx_any;
+          ibuf_p66[15:0] <= f2_new.pfx_66;
+          ibuf_pf3[15:0] <= f2_new.pfx_f3;
+          ibuf_0f[15:0]  <= f2_new.is_0f;
+          ibuf_mrm[15:0] <= f2_new.mrm_1b;
+          cm[cm_tail]    <= '{len: f2_new.len, fetch_pc: f2_new.fetch_pc,
+                              pred_taken: f2_new.pred_taken, pred_target: f2_new.pred_target};
+          cm_rem0_q      <= f2_new.len;
+          cm_off0_q      <= 4'd0;
+        end else begin
+          ibuf_b   <= ibuf_next_b;
+          ibuf_pa  <= ibuf_next_pa;
+          ibuf_p66 <= ibuf_next_p66;
+          ibuf_pf3 <= ibuf_next_pf3;
+          ibuf_0f  <= ibuf_next_0f;
+          ibuf_mrm <= ibuf_next_mrm;
+          cm_rem0_q <= cm_rem0_lut[d1_shift_amt];
+          cm_off0_q <= cm_off0_lut[d1_shift_amt];
+          if (cm_cnt < 3'd4)
+            cm[cm_tail]        <= '{len: fh.len, fetch_pc: fh.fetch_pc,
+                                    pred_taken: fh.pred_taken, pred_target: fh.pred_target};
+          if (cm_cnt < 3'd3)
+            cm[cm_tail + 2'd1] <= '{len: fh1.len, fetch_pc: fh1.fetch_pc,
+                                    pred_taken: fh1.pred_taken, pred_target: fh1.pred_target};
+        end
+      end
+    end
+    // Dedicated flat 0-CE payload updates + 1-LUT5 f1_pc/ibuf_pc update (kills all bpu_d_override -> CE paths!)
+    if (!rst) begin
+      f1_pc               <= f1_bpu_ovr_c ? (bpu_d_pred_taken ? bpu_d_pred_target : f1_bpu_fall_c) : f1_pc_early_c;
+      ibuf_pc             <= d2_bpu_redir_c ? (bpu_d_pred_taken ? bpu_d_pred_target : d2_br_next_pc_w) : ibuf_pc_early_c;
+      f2_meta_pc          <= eff_f1_pc;
+      f2_meta_len         <= f1_chunk_len;
+      f2_meta_pred_taken  <= f1_use_ftb;
+      f2_meta_pred_target <= bpu_f1_pred_target;
+      uc_f2_idx           <= uc_f1_idx;
+      uc_f2_pred_tkn      <= uc_f1_pred_tkn;
+      uc_f2_pred_tgt      <= uc_f1_pred_tgt;
+      uc_f2_fall_pc       <= uc_f1_fall_pc;
+      uc_f2_has_br        <= uc_f1_has_br;
+      uc_f2_br_is_cond    <= uc_f1_br_is_cond;
+      uc_f2_br_is_call    <= uc_f1_br_is_call;
+      uc_f2_br_is_ret     <= uc_f1_br_is_ret;
+      uc_f2_br_is_ind     <= uc_f1_br_is_ind;
+      uc_f2_br_pc         <= uc_f1_br_pc;
+    end
+  end
+
+endmodule

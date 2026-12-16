@@ -1,0 +1,75 @@
+Copyright 1986-2022 Xilinx, Inc. All Rights Reserved. Copyright 2022-2025 Advanced Micro Devices, Inc. All Rights Reserved.
+---------------------------------------------------------------------------------------------------------------------------------------------
+| Tool Version : Vivado v.2025.2 (lin64) Build 6299465 Fri Nov 14 12:34:56 MST 2025
+| Date         : Wed Dec 16 08:14:15 2026
+| Host         : 06d374c01106 running 64-bit Ubuntu 22.04.5 LTS
+| Command      : report_utilization -hierarchical -hierarchical_depth 3 -file out_v56/route_hier.rpt
+| Design       : x86_k62_top
+| Device       : xcku5p-ffvb676-2-i
+| Speed File   : -2
+| Design State : Physopt postRoute
+---------------------------------------------------------------------------------------------------------------------------------------------
+
+Utilization Design Information
+
+Table of Contents
+-----------------
+1. Utilization by Hierarchy
+
+1. Utilization by Hierarchy
+---------------------------
+
++-----------------------+---------------------------------+------------+------------+---------+------+-------+--------+--------+------+------------+
+|        Instance       |              Module             | Total LUTs | Logic LUTs | LUTRAMs | SRLs |  FFs  | RAMB36 | RAMB18 | URAM | DSP Blocks |
++-----------------------+---------------------------------+------------+------------+---------+------+-------+--------+--------+------+------------+
+| x86_k62_top           |                           (top) |     132667 |     121227 |   11440 |    0 | 47797 |     91 |      8 |   32 |         53 |
+|   (x86_k62_top)       |                           (top) |        176 |        176 |       0 |    0 |    17 |      0 |      0 |    0 |          0 |
+|   u_be                |                     ooo_backend |      55334 |      50634 |    4700 |    0 | 13950 |      0 |      0 |    0 |          0 |
+|     (u_be)            |                     ooo_backend |      52888 |      48188 |    4700 |    0 | 13950 |      0 |      0 |    0 |          0 |
+|     u_alu0            |                         int_alu |       2449 |       2449 |       0 |    0 |     0 |      0 |      0 |    0 |          0 |
+|   u_bpu               |                             bpu |       6562 |       5694 |     868 |    0 |  5534 |      6 |      4 |    0 |          0 |
+|     (u_bpu)           |                             bpu |       2882 |       2014 |     868 |    0 |  5534 |      0 |      0 |    0 |          0 |
+|     u_scl1            | tdp_bram_bpu__parameterized1_18 |       1185 |       1185 |       0 |    0 |     0 |      0 |      1 |    0 |          0 |
+|     u_scl2            | tdp_bram_bpu__parameterized1_19 |         82 |         82 |       0 |    0 |     0 |      0 |      1 |    0 |          0 |
+|     u_t1              |    tdp_bram_bpu__parameterized0 |         66 |         66 |       0 |    0 |     0 |      1 |      0 |    0 |          0 |
+|     u_t2              | tdp_bram_bpu__parameterized0_20 |         63 |         63 |       0 |    0 |     0 |      1 |      0 |    0 |          0 |
+|     u_t3              | tdp_bram_bpu__parameterized0_21 |         65 |         65 |       0 |    0 |     0 |      1 |      0 |    0 |          0 |
+|     u_t4              | tdp_bram_bpu__parameterized0_22 |        155 |        155 |       0 |    0 |     0 |      1 |      0 |    0 |          0 |
+|     u_t5              | tdp_bram_bpu__parameterized0_23 |        106 |        106 |       0 |    0 |     0 |      1 |      0 |    0 |          0 |
+|     u_t6              | tdp_bram_bpu__parameterized0_24 |       1912 |       1912 |       0 |    0 |     0 |      1 |      0 |    0 |          0 |
+|   u_fe                |                    fetch_decode |      36765 |      34109 |    2656 |    0 | 11142 |     21 |      0 |    0 |          0 |
+|     (u_fe)            |                    fetch_decode |      18659 |      18659 |       0 |    0 |  9606 |      0 |      0 |    0 |          0 |
+|     u_uc              |                       uop_cache |      18112 |      15456 |    2656 |    0 |  1536 |     21 |      0 |    0 |          0 |
+|   u_fpu               |                         x87_fpu |      10969 |      10969 |       0 |    0 |  5390 |      8 |      0 |    0 |         49 |
+|     (u_fpu)           |                         x87_fpu |      10098 |      10098 |       0 |    0 |  5072 |      0 |      0 |    0 |         49 |
+|     u_ds_rom          |                 x87_divsqrt_rom |        873 |        873 |       0 |    0 |   318 |      8 |      0 |    0 |          0 |
+|   u_l1d               |                       l1d_cache |       5175 |       3255 |    1920 |    0 |   947 |     32 |      4 |    0 |          0 |
+|     (u_l1d)           |                       l1d_cache |       2308 |        388 |    1920 |    0 |   947 |      0 |      0 |    0 |          0 |
+|     gen_banks[0].u_w0 |                  sdp_bram_64_be |         98 |         98 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[0].u_w1 |                sdp_bram_64_be_0 |         94 |         94 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[0].u_w2 |                sdp_bram_64_be_1 |         51 |         51 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[0].u_w3 |                sdp_bram_64_be_2 |        200 |        200 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[1].u_w0 |                sdp_bram_64_be_3 |         82 |         82 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[1].u_w1 |                sdp_bram_64_be_4 |        156 |        156 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[1].u_w2 |                sdp_bram_64_be_5 |        115 |        115 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[1].u_w3 |                sdp_bram_64_be_6 |        249 |        249 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[2].u_w1 |                sdp_bram_64_be_8 |         94 |         94 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[2].u_w2 |                sdp_bram_64_be_9 |         51 |         51 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[2].u_w3 |               sdp_bram_64_be_10 |        168 |        168 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[3].u_w0 |               sdp_bram_64_be_11 |         82 |         82 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[3].u_w1 |               sdp_bram_64_be_12 |        236 |        236 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[3].u_w2 |               sdp_bram_64_be_13 |        195 |        195 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     gen_banks[3].u_w3 |               sdp_bram_64_be_14 |        362 |        362 |       0 |    0 |     0 |      2 |      0 |    0 |          0 |
+|     u_mld0            |                     sdp_bram_18 |        150 |        150 |       0 |    0 |     0 |      0 |      1 |    0 |          0 |
+|     u_mld2            |                  sdp_bram_18_16 |         72 |         72 |       0 |    0 |     0 |      0 |      1 |    0 |          0 |
+|     u_mld3            |                  sdp_bram_18_17 |        398 |        398 |       0 |    0 |     0 |      0 |      1 |    0 |          0 |
+|   u_l1i               |                       l1i_cache |       1209 |        425 |     784 |    0 |   467 |      8 |      0 |    0 |          0 |
+|   u_l2                |                   l2_uram_cache |       3408 |       2896 |     512 |    0 |  2639 |     16 |      0 |   32 |          0 |
+|   u_lsu               |                             lsu |      11749 |      11749 |       0 |    0 |  7220 |      0 |      0 |    0 |          0 |
+|     (u_lsu)           |                             lsu |       8349 |       8349 |       0 |    0 |  7041 |      0 |      0 |    0 |          0 |
+|     u_expand          |                      x87_expand |       3401 |       3401 |       0 |    0 |   179 |      0 |      0 |    0 |          0 |
+|   u_muldiv            |                      int_muldiv |       1326 |       1326 |       0 |    0 |   491 |      0 |      0 |    0 |          4 |
++-----------------------+---------------------------------+------------+------------+---------+------+-------+--------+--------+------+------------+
+* Note: The sum of lower-level cells may be larger than their parent cells total, due to cross-hierarchy LUT combining
+
+
