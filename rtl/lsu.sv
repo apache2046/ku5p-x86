@@ -87,6 +87,18 @@ module lsu (
   input  logic                             l1d_st_ack,
   input  logic                             l1d_busy,
 
+  // Uncached Non-Speculative MMIO Bus (VGA 0xA0000-BFFFF & PCI/S3 >= 0xC000_0000; 0 overhead when ext_mmio_en==0)
+  input  logic                             ext_mmio_en,
+  input  logic [x86_k62_pkg::ROB_BITS-1:0] mmio_rob_head,
+  input  logic                             mmio_rob_head_v,
+  output logic                             mmio_req,
+  output logic                             mmio_wr,
+  output logic [31:0]                      mmio_addr,
+  output logic [31:0]                      mmio_wdata,
+  output logic [3:0]                       mmio_be,
+  input  logic                             mmio_ack,
+  input  logic [31:0]                      mmio_rdata,
+
   // Speculative S0 Wakeup + Pure-FF S1 Confirmation/Cancel + Registered S2 WB
   output logic                             ld_wake_v,
   output logic [x86_k62_pkg::PRF_BITS-1:0] ld_wake_prd,
@@ -123,6 +135,7 @@ module lsu (
     logic [31:0]          addr;
     logic [27:0]          addr_hi_p1; // pre-added addr[31:4] + 1 (kills 2x CARRY8 in S0 pre-match!)
     logic                 is_q64;     // pre-computed at AGU write (kills byte_size in S0!)
+    logic                 is_mmio;    // 1 -> uncached non-speculative MMIO load
     logic [1:0]           max_beat;   // pre-computed at AGU write (kills end_off in S0!)
     logic                 int_1beat;  // pre-computed (!is_fp && prd_en && max_beat==0) for fast ld_wake_v!
     logic [SQ_SIZE-1:0]   sq_older;   // 1-bit mask of ALL older valid SQ entries (kills s1_sq_snap math!)
@@ -154,6 +167,7 @@ module lsu (
     logic [3:0]           hi_be;
     logic [3:0]           raw_m;    // pre-decoded 4-bit store width mask (0 LUTs in S1 fwd!)
     logic                 crosses;
+    logic                 is_mmio;  // 1 -> uncached MMIO store (drains to mmio_* instead of L1D!)
   } sq_entry_t;
 
   sq_entry_t sq [0:SQ_SIZE-1];
@@ -186,10 +200,20 @@ module lsu (
   // Forward declarations for SQ head drain (used by sq_older initialization & clear)
   logic        st_split_beat;
   logic [31:0] st_hi_addr_q;
+  logic        mmio_ld_busy_q;
+  logic [LQ_BITS-1:0] mmio_ld_lq_q;
+  logic [31:0] mmio_ld_addr_q, mmio_ld_rdata_q;
+  logic [1:0]  mmio_ld_beat_q, mmio_ld_max_beat_q;
+  logic [3:0]  mmio_ld_be_q;
+  logic        s1_is_mmio_q;
   wire [SQ_BITS-1:0] sq_h            = sq_head[SQ_BITS-1:0];
-  wire               sq_h_same_line  = sq[sq_h].crosses && (sq[sq_h].addr[4:2] != 3'b111);
-  wire               sq_h_line_cross = sq[sq_h].crosses && (sq[sq_h].addr[4:2] == 3'b111);
-  wire               sq_drain_fin    = l1d_st_req && l1d_st_ack && (!sq_h_line_cross || st_split_beat);
+  wire               sq_h_req        = sq[sq_h].valid && sq[sq_h].committed && sq[sq_h].addr_ready;
+  wire               sq_h_is_mmio    = sq[sq_h].is_mmio;
+  wire               sq_h_same_line  = !sq_h_is_mmio && sq[sq_h].crosses && (sq[sq_h].addr[4:2] != 3'b111);
+  wire               sq_h_line_cross = sq[sq_h].crosses && (sq_h_is_mmio || (sq[sq_h].addr[4:2] == 3'b111));
+  wire               mmio_st_go      = sq_h_req && sq_h_is_mmio && !mmio_ld_busy_q;
+  wire               sq_drain_step   = sq_h_is_mmio ? (mmio_st_go && mmio_ack) : (l1d_st_req && l1d_st_ack);
+  wire               sq_drain_fin    = sq_drain_step && (!sq_h_line_cross || st_split_beat);
 
   // Allocation slot index assignment, initial sq_older/sq_dep bitmasks & 1-LUT dep_zero!
   logic [SQ_SIZE-1:0] ld_sq_older_c [0:2];
@@ -290,8 +314,12 @@ module lsu (
     logic [1:0] hg, g_sel, g_lo_hi;
     logic       hi_v;
     for (int i = 0; i < LQ_SIZE; i++) begin
+      logic mmio_ok;
+      mmio_ok = !lq[i].is_mmio ||
+                (sq_empty && !mmio_ld_busy_q && !s1_valid && !mb_active &&
+                 mmio_rob_head_v && (lq[i].rob_idx == mmio_rob_head));
       lq_can_issue[i] = lq[i].valid && lq[i].addr_ready && !lq[i].done &&
-                        (!lq[i].must_wait || lq[i].dep_zero) && !s1_lq_oh_q[i];
+                        (!lq[i].must_wait || lq[i].dep_zero) && !s1_lq_oh_q[i] && mmio_ok;
     end
     for (int g = 0; g < 4; g++) begin
       logic [3:0] m;
@@ -346,8 +374,8 @@ module lsu (
     s0_beat      = mb_active ? mb_beat : 2'd0;
     s0_word_addr = mb_active ? mb_word_addr_q : {lq[pick_idx].addr[31:2], 2'b00};
 
-    // Pause S0 only when L1D is busy or an FP load would collide with x87_expand slow-path!
-    if (!l1d_busy && !(exp_busy && lq[s0_lq_idx].is_fp)) begin
+    // Pause S0 when L1D is busy, MMIO load is in flight, or FP load would collide with x87_expand slow-path!
+    if (!mmio_ld_busy_q && (!l1d_busy || lq[s0_lq_idx].is_mmio) && !(exp_busy && lq[s0_lq_idx].is_fp)) begin
       if (mb_active) begin
         if (!s1_valid) s0_issue = 1'b1;
       end else if (pick_valid) begin
@@ -356,12 +384,28 @@ module lsu (
     end
   end
 
-  assign l1d_ld_req  = s0_issue;
+  wire s0_is_mmio    = lq[s0_lq_idx].is_mmio;
+  logic [3:0] s0_mmio_be;
+  always_comb begin
+    logic [3:0] lsz;
+    logic [7:0] rlbe, slbe;
+    lsz  = byte_size(lq[s0_lq_idx].width, lq[s0_lq_idx].is_fp, lq[s0_lq_idx].cc[2:0]);
+    rlbe = (lsz == 4'd1) ? 8'h01 : (lsz == 4'd2) ? 8'h03 : 8'h0F;
+    slbe = rlbe << lq[s0_lq_idx].addr[1:0];
+    if (s0_beat == 2'd0)
+      s0_mmio_be = (lsz == 4'd8) ? (4'hF << lq[s0_lq_idx].addr[1:0]) : slbe[3:0];
+    else if (s0_beat == 2'd1)
+      s0_mmio_be = (lsz == 4'd8) ? 4'hF : slbe[7:4];
+    else
+      s0_mmio_be = (4'h1 << lq[s0_lq_idx].addr[1:0]) - 4'h1;
+  end
+
+  assign l1d_ld_req  = s0_issue && !s0_is_mmio;
   assign l1d_ld_addr = s0_word_addr;
 
   // S0 Speculative Load Wakeup (0 byte_size, 0 flush_mask[rob_idx] mux -> cuts 2.4 ns off u_lsu->u_be!)
   // Suppressing on rare flush cycle is 100% safe: surviving load still wakes via ld_s1_will_wb / ld_int_wb!
-  assign ld_wake_v   = s0_issue && !flush &&
+  assign ld_wake_v   = s0_issue && !s0_is_mmio && !flush &&
                        (mb_active ? ((mb_beat == mb_max_beat) && !lq[mb_lq_idx].is_fp && lq[mb_lq_idx].prd_en)
                                   : lq[pick_idx].int_1beat);
   assign ld_wake_prd = lq[s0_lq_idx].prd;
@@ -500,12 +544,12 @@ module lsu (
 
   always_comb begin
     s1_full_fwd     = s1_is_q64 ? (&s1_fwd_mask) : (&s1_fwd_mask[3:0]);
-    s1_can_complete = s1_valid && (s1_full_fwd || (l1d_ld_resp_valid && l1d_ld_resp_hit));
+    s1_can_complete = s1_valid && (s1_is_mmio_q || s1_full_fwd || (l1d_ld_resp_valid && l1d_ld_resp_hit));
 
     // l1d_ld_resp_rdata == l1d_ld_resp_rdata64[31:0], and !s1_is_q64 never reads upper 32b -> saves 1 LUT!
-    s1_merged64 = l1d_ld_resp_rdata64;
+    s1_merged64 = s1_is_mmio_q ? {32'd0, mmio_ld_rdata_q} : l1d_ld_resp_rdata64;
     for (int b = 0; b < 8; b++) begin
-      if (s1_fwd_mask[b])
+      if (!s1_is_mmio_q && s1_fwd_mask[b])
         s1_merged64[b*8 +: 8] = s1_fwd_data[b*8 +: 8];
     end
 
@@ -579,14 +623,23 @@ module lsu (
   end
 
   // --------------------------------------------------------------------------
-  // Committed Store Drain from SQ Head -> L1D Port B (ZERO adder/shifter!)
+  // Committed Store Drain from SQ Head -> L1D Port B OR Uncached MMIO Bus
   // --------------------------------------------------------------------------
-  assign l1d_st_req      = sq[sq_h].valid && sq[sq_h].committed && sq[sq_h].addr_ready;
+  assign l1d_st_req      = sq_h_req && !sq_h_is_mmio;
   assign l1d_st_addr     = st_split_beat ? st_hi_addr_q : {sq[sq_h].addr[31:2], 2'b00};
   assign l1d_st_wdata    = st_split_beat ? sq[sq_h].hi_data : sq[sq_h].lo_data;
   assign l1d_st_be       = st_split_beat ? sq[sq_h].hi_be   : sq[sq_h].lo_be;
   assign l1d_st_hi_wdata = sq[sq_h].hi_data;
   assign l1d_st_hi_be    = (!st_split_beat && sq_h_same_line) ? sq[sq_h].hi_be : 4'd0;
+
+  assign mmio_req        = mmio_ld_busy_q || mmio_st_go;
+  assign mmio_wr         = !mmio_ld_busy_q && mmio_st_go;
+  assign mmio_addr       = mmio_ld_busy_q ? mmio_ld_addr_q : (st_split_beat ? st_hi_addr_q : {sq[sq_h].addr[31:2], 2'b00});
+  assign mmio_wdata      = st_split_beat ? sq[sq_h].hi_data : sq[sq_h].lo_data;
+  assign mmio_be         = mmio_ld_busy_q ? mmio_ld_be_q : (st_split_beat ? sq[sq_h].hi_be : sq[sq_h].lo_be);
+
+  wire agu_ld_is_mmio    = ext_mmio_en && ((agu_ld_addr[31:17] == 15'h0005) || (agu_ld_addr[31:30] == 2'b11));
+  wire agu_st_is_mmio    = ext_mmio_en && ((agu_st_addr[31:17] == 15'h0005) || (agu_st_addr[31:30] == 2'b11));
 
   // Pre-compute Load beat geometry at Load AGU write time (off S0 critical path!)
   logic [3:0] agu_ld_sz, agu_ld_end;
@@ -722,6 +775,14 @@ module lsu (
       mb_hi_p1_q      <= 28'd0;
       st_split_beat   <= 1'b0;
       st_hi_addr_q    <= 32'd0;
+      mmio_ld_busy_q  <= 1'b0;
+      mmio_ld_lq_q    <= '0;
+      mmio_ld_addr_q  <= 32'd0;
+      mmio_ld_rdata_q <= 32'd0;
+      mmio_ld_beat_q  <= 2'd0;
+      mmio_ld_max_beat_q <= 2'd0;
+      mmio_ld_be_q    <= 4'd0;
+      s1_is_mmio_q    <= 1'b0;
       st_ready_valid  <= 1'b0;
       st_ready_rob    <= '0;
       st_ready_smc    <= 1'b0;
@@ -810,15 +871,11 @@ module lsu (
             end
           end
         end
-        if (|clr_m) begin
-          for (int i = 0; i < LQ_SIZE; i++) begin
-            logic [SQ_SIZE-1:0] nd;
-            nd             = lq[i].sq_dep & ~clr_m;
-            lq[i].sq_dep   <= nd;
-            lq[i].dep_zero <= (nd == '0);
-          end
-        end
         for (int i = 0; i < LQ_SIZE; i++) begin
+          logic [SQ_SIZE-1:0] nd;
+          nd             = lq[i].sq_dep & ~clr_m;
+          lq[i].sq_dep   <= nd;
+          lq[i].dep_zero <= (nd == '0);
           lq[i].sq_older <= lq[i].sq_older & ~old_clr_m;
         end
       end
@@ -836,6 +893,7 @@ module lsu (
           sq[agu_st_sq_idx].hi_be      <= agu_hi_be;
           sq[agu_st_sq_idx].raw_m      <= agu_raw_m;
           sq[agu_st_sq_idx].crosses    <= agu_crosses;
+          sq[agu_st_sq_idx].is_mmio    <= agu_st_is_mmio;
         end
       end
       if (agu_ld_valid) begin
@@ -844,10 +902,11 @@ module lsu (
           lq[agu_ld_lq_idx].addr       <= agu_ld_addr;
           lq[agu_ld_lq_idx].addr_hi_p1 <= agu_ld_addr_hi_p1;
           lq[agu_ld_lq_idx].must_wait  <= ssit[lq[agu_ld_lq_idx].pc_hash];
-          lq[agu_ld_lq_idx].is_q64     <= agu_ld_is_q64;
-          lq[agu_ld_lq_idx].max_beat   <= agu_ld_max_beat;
+          lq[agu_ld_lq_idx].is_q64     <= agu_ld_is_q64 && !agu_ld_is_mmio;
+          lq[agu_ld_lq_idx].is_mmio    <= agu_ld_is_mmio;
+          lq[agu_ld_lq_idx].max_beat   <= (agu_ld_is_q64 && agu_ld_is_mmio) ? 2'd1 : agu_ld_max_beat;
           lq[agu_ld_lq_idx].int_1beat  <= !lq[agu_ld_lq_idx].is_fp && lq[agu_ld_lq_idx].prd_en &&
-                                          (agu_ld_max_beat == 2'd0);
+                                          (agu_ld_max_beat == 2'd0) && !agu_ld_is_mmio;
         end
       end
 
@@ -915,17 +974,58 @@ module lsu (
       s1_last_hit_q <= s0_last_hit;
       s1_last_dlo_q <= s0_last_dlo;
       s1_lq_oh_q    <= '0;
-      if (s0_issue && !(flush && flush_mask[lq[s0_lq_idx].rob_idx])) begin
-        s1_valid               <= 1'b1;
-        s1_lq_oh_q[s0_lq_idx]  <= 1'b1;
-        lq[s0_lq_idx].issued   <= 1'b1;
-        if (s0_beat == 2'd0 && s0_max_beat != 2'd0) begin
-          mb_active      <= 1'b1;
-          mb_lq_idx      <= s0_lq_idx;
-          mb_beat        <= 2'd0;
-          mb_max_beat    <= s0_max_beat;
-          mb_word_addr_q <= {lq[s0_lq_idx].addr[31:2], 2'b00};
-          mb_hi_p1_q     <= lq[s0_lq_idx].addr_hi_p1;
+      s1_is_mmio_q  <= 1'b0;
+      if (mmio_ld_busy_q) begin
+        if (mmio_ack) begin
+          mmio_ld_busy_q  <= 1'b0;
+          mmio_ld_rdata_q <= mmio_rdata;
+          if (!(flush && flush_mask[lq[mmio_ld_lq_q].rob_idx])) begin
+            s1_valid               <= 1'b1;
+            s1_is_mmio_q           <= 1'b1;
+            s1_lq_oh_q[mmio_ld_lq_q] <= 1'b1;
+            s1_lq_idx              <= mmio_ld_lq_q;
+            s1_word_addr           <= mmio_ld_addr_q;
+            s1_byte_off            <= lq[mmio_ld_lq_q].addr[1:0];
+            s1_is_q64              <= 1'b0;
+            s1_beat                <= mmio_ld_beat_q;
+            s1_max_beat            <= mmio_ld_max_beat_q;
+            s1_is_fp               <= lq[mmio_ld_lq_q].is_fp;
+            s1_width               <= lq[mmio_ld_lq_q].width;
+            s1_cc                  <= lq[mmio_ld_lq_q].cc;
+            s1_rob_idx             <= lq[mmio_ld_lq_q].rob_idx;
+            s1_prd                 <= lq[mmio_ld_lq_q].prd;
+            s1_prd_en              <= lq[mmio_ld_lq_q].prd_en;
+            s1_int_last_q          <= 1'b0; // MMIO wakes cleanly via registered S2 WB
+            s1_aligned0_q          <= (lq[mmio_ld_lq_q].addr[1:0] == 2'd0) && (mmio_ld_beat_q == 2'd0);
+            s1_fprd                <= lq[mmio_ld_lq_q].fprd;
+          end else begin
+            s1_valid <= 1'b0;
+          end
+        end else begin
+          s1_valid <= 1'b0;
+        end
+      end else if (s0_issue && !(flush && flush_mask[lq[s0_lq_idx].rob_idx])) begin
+        if (s0_is_mmio) begin
+          s1_valid           <= 1'b0;
+          mmio_ld_busy_q     <= 1'b1;
+          mmio_ld_lq_q       <= s0_lq_idx;
+          mmio_ld_addr_q     <= s0_word_addr;
+          mmio_ld_beat_q     <= s0_beat;
+          mmio_ld_max_beat_q <= s0_max_beat;
+          mmio_ld_be_q       <= s0_mmio_be;
+          lq[s0_lq_idx].issued <= 1'b1;
+        end else begin
+          s1_valid               <= 1'b1;
+          s1_lq_oh_q[s0_lq_idx]  <= 1'b1;
+          lq[s0_lq_idx].issued   <= 1'b1;
+          if (s0_beat == 2'd0 && s0_max_beat != 2'd0) begin
+            mb_active      <= 1'b1;
+            mb_lq_idx      <= s0_lq_idx;
+            mb_beat        <= 2'd0;
+            mb_max_beat    <= s0_max_beat;
+            mb_word_addr_q <= {lq[s0_lq_idx].addr[31:2], 2'b00};
+            mb_hi_p1_q     <= lq[s0_lq_idx].addr_hi_p1;
+          end
         end
       end else begin
         s1_valid <= 1'b0;
@@ -951,8 +1051,8 @@ module lsu (
         lq_head <= lq_head + (LQ_BITS+1)'(ret_ld_cnt);
       end
 
-      // 6. Drain Committed Store from SQ Head into L1D Port B
-      if (l1d_st_req && l1d_st_ack) begin
+      // 6. Drain Committed Store from SQ Head into L1D Port B OR Uncached MMIO Bus
+      if (sq_drain_step) begin
         if (sq_h_line_cross && !st_split_beat) begin
           st_split_beat <= 1'b1;
           st_hi_addr_q  <= {sq[sq_h].addr_p3[31:2], 2'b00};

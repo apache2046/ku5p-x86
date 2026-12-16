@@ -1630,7 +1630,10 @@ module fetch_decode (
           fu.cc          = d3_u[0].cc;
           fu.imm         = d3_u[0].imm;
           fu.fuse_imm    = uc_b_last.imm[15:0];
-          fu.pc          = d3_u[0].pc;
+          // Keep architectural start PC of the fused ALU+Jcc pair (uc_b_last.pc, NOT d3_u[0].pc!)
+          // so any ROB-head precise flush/IRQ (SMC, mem_viol, INTR) restarts AT the ALU op
+          // rather than jumping mid-pair and skipping CMP/TEST/ADD/SUB!
+          fu.pc          = uc_b_last.pc;
           fu.next_pc     = d3_u[0].next_pc;
           if (uc_b_cnt == 3'd4)      uc_b_u[3] <= fu;
           else if (uc_b_cnt == 3'd3) uc_b_u[2] <= fu;

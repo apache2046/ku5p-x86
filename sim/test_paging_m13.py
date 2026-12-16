@@ -528,6 +528,154 @@ STD_GDT_DATA
     assert regs["edi"] == 2, f"Expected 2 fetch #PFs, got {regs['edi']}"
 
 
+def test_p7_consecutive_multiuop_atomic_pf():
+    """Regression for OoO in_atomic_ret_q leak across back-to-back multi-uop instructions."""
+    asm = PG_HELPERS + r"""
+start:
+    ENTER_PM32_AND_INIT_PT
+    SET_IDT 14, isr_pf
+
+    ; PT3 @ 0x43000 -> VA 0x00C00000 present -> PA 0x70000; VA 0x00C01000 NOT present!
+    mov dword [0x40000 + 3*4], 0x00043003
+    mov dword [0x43000 + 0*4], 0x00070003
+    mov dword [0x43000 + 1*4], 0x00000000
+
+    ENABLE_PAGING
+
+    ; Seed source bytes at 0x70000..0x7000F
+    mov dword [0x70000], 0x11223344
+    mov dword [0x70004], 0x55667788
+    mov dword [0x70008], 0x99AABBCC
+    mov dword [0x7000C], 0xDDEEFF00
+
+    ; Back-to-back multi-uop instructions:
+    ;   1. REP MOVSB (4 bytes valid)
+    ;   2. Immediately followed by MOVSD whose destination crosses into unmapped 0xC01000!
+    ;   If in_atomic_ret_q leaked across the 1st multi-uop boundary, #PF would NOT be atomic
+    ;   and ESI/EDI would advance or corrupt!
+    cld
+    mov esi, 0x00C00000
+    mov edi, 0x00C00FFC
+    mov ecx, 4
+    rep movsb                       ; finishes at ESI=0xC00004, EDI=0xC01000, ECX=0!
+    movsd                           ; MUST #PF atomically at EDI=0xC01000 with ESI=0xC00004 untouched!
+    mov eax, 0xBAD00007
+    EXIT_OK
+
+isr_pf:
+    mov eax, cr2                    ; MUST be 0x00C01000
+    mov ebx, [0x70FFC]              ; MUST be 0x11223344 (from REP MOVSB!)
+    ; Verify ESI == 0xC00004, EDI == 0xC01000, ECX == 0 (MOVSD rolled back atomically!)
+    mov edx, [esp + 4]              ; faulting EIP
+    EXIT_OK
+STD_GDT_DATA
+"""
+    regs, _, _ = assemble_and_run("p7_consec_multiuop_pf", asm)
+    assert regs["eax"] == 0x00C01000, f"CR2 mismatch: 0x{regs['eax']:08x}"
+    assert regs["ebx"] == 0x11223344, f"Prior REP MOVSB data mismatch: 0x{regs['ebx']:08x}"
+    assert regs["esi"] == 0x00C00004, f"ESI corrupted (non-atomic MOVSD): 0x{regs['esi']:08x}"
+    assert regs["edi"] == 0x00C01000, f"EDI corrupted (non-atomic MOVSD): 0x{regs['edi']:08x}"
+    assert regs["ecx"] == 0, f"ECX mismatch: {regs['ecx']}"
+
+
+def test_p8_rep_ins_cross_page_dtlb_miss():
+    """Verify REP INSW across a 4 KiB page boundary (both cold DTLB miss & RO->RW #PF!) never drops an I/O FIFO word!"""
+    asm = PG_HELPERS + r"""
+start:
+    ENTER_PM32_AND_INIT_PT
+    SET_IDT 14, isr_pf
+
+    ; Map VA 0x00D00000 -> PA 0x00080000 (P|RW), VA 0x00D01000 -> PA 0x00081000 (P|RW, cold DTLB!),
+    ; and VA 0x00D02000 -> PA 0x00082000 (P ONLY = read-only, will #PF with CR0.WP=1 -> handler makes writable!)
+    mov dword [0x40000 + 3*4], 0x45003
+    mov edi, 0x45000
+    xor eax, eax
+    mov ecx, 1024
+    cld
+    rep stosd
+    mov dword [0x45000 + 0x100*4], 0x00080003   ; VA 0xD00000 RW
+    mov dword [0x45000 + 0x101*4], 0x00081003   ; VA 0xD01000 RW (cold DTLB!)
+    mov dword [0x45000 + 0x102*4], 0x00082001   ; VA 0xD02000 RO (triggers #PF on write!)
+
+    mov eax, 0x40000
+    mov cr3, eax
+    mov eax, cr0
+    or eax, 0x80010000                          ; CR0.PG=1, CR0.WP=1
+    mov cr0, eax
+    jmp short .pg_on
+.pg_on:
+
+    ; Part 1: REP INSW 8 words across VA 0xD00FF8..0xD01007 (crosses page boundary into cold DTLB 0xD01000!)
+    mov dx, 0x0094
+    xor eax, eax
+    out dx, ax                                  ; reset FIFO counter to 0 (reads 0x1000, 0x1001, ..., 0x1007)
+    mov edi, 0x00D00FF8
+    mov ecx, 8
+    cld
+    rep insw                                    ; MUST NOT drop word #4 on 0xD01000 DTLB miss!
+
+    ; Part 2: REP INSW 6 words across VA 0xD01FFC..0xD02007 (crosses into RO page 0xD02000 -> #PF!)
+    ; #PF handler flips PTE RW=1, INVLPG, IRETD -> resumes REP INSW at VA 0xD02000 with ZERO dropped words!
+    mov edi, 0x00D01FFC
+    mov ecx, 6
+    rep insw                                    ; reads 0x1008..0x100D (0x100A hits #PF before IN!)
+
+    ; Verify every single word 0x1000..0x100D landed intact with 0 gaps!
+    mov esi, 0x00D00FF8
+    mov ebx, 0x1000
+    mov ecx, 8
+.chk1:
+    movzx eax, word [esi]
+    cmp eax, ebx
+    jne .fail
+    add esi, 2
+    inc ebx
+    dec ecx
+    jnz .chk1
+
+    mov esi, 0x00D01FFC
+    mov ecx, 6
+.chk2:
+    movzx eax, word [esi]
+    cmp eax, ebx
+    jne .fail
+    add esi, 2
+    inc ebx
+    dec ecx
+    jnz .chk2
+
+    mov eax, [pf_cnt]                           ; MUST be 1
+    mov edx, 0xAAAA0008
+    EXIT_OK
+.fail:
+    mov edx, 0xBAD00008
+    EXIT_OK
+
+isr_pf:
+    push eax
+    mov eax, cr2
+    cmp eax, 0x00D02000
+    jne .pf_bad
+    or dword [0x45000 + 0x102*4], 2             ; make VA 0xD02000 writable!
+    invlpg [0x00D02000]
+    inc dword [pf_cnt]
+    pop eax
+    add esp, 4                                  ; drop #PF error code
+    iretd
+.pf_bad:
+    mov edx, 0xBAD000EE
+    EXIT_OK
+
+pf_cnt: dd 0
+STD_GDT_DATA
+"""
+    regs, _, _ = assemble_and_run("p8_rep_ins_cross_page", asm)
+    assert regs["edx"] == 0xAAAA0008, (
+        f"REP INSW cross-page DTLB/#PF failed: edx=0x{regs['edx']:08x} eax=0x{regs['eax']:08x} ebx=0x{regs['ebx']:08x}"
+    )
+    assert regs["eax"] == 1, f"Expected 1 #PF on RO page, got {regs['eax']}"
+
+
 TESTS = [
     ("P1_enable_pg_remap_invlpg_alias", test_p1_enable_pg_remap_invlpg_alias),
     ("P2_demand_paging_pf_and_cr2",     test_p2_demand_paging_pf_and_cr2),
@@ -535,6 +683,8 @@ TESTS = [
     ("P4_cross_page_noncontig_atomic",  test_p4_cross_page_noncontig_atomic),
     ("P5_cr4_pse_4mb_superpage",        test_p5_cr4_pse_4mb_superpage),
     ("P6_fetch_pf_and_straddle_fetch",  test_p6_fetch_pf_and_straddle_fetch),
+    ("P7_consecutive_multiuop_atomic_pf", test_p7_consecutive_multiuop_atomic_pf),
+    ("P8_rep_ins_cross_page_dtlb_miss", test_p8_rep_ins_cross_page_dtlb_miss),
 ]
 
 

@@ -122,7 +122,7 @@ module x86_len_dec #(
         8'h00, 8'h01, 8'h02, 8'h03, 8'h06, 8'h08, 8'h09, 8'h0B,
         8'h20, 8'h21, 8'h22, 8'h23, 8'h30, 8'h31, 8'h32,
         8'hA0, 8'hA1, 8'hA2, 8'hA8, 8'hA9, 8'hAA,
-        8'hB2, 8'hB4, 8'hB5: begin // System / Segment / CPUID / RDTSC / UD2
+        8'hB2, 8'hB4, 8'hB5, 8'hC7: begin // System / Segment / CPUID / RDTSC / MSR / CMPXCHG8B / UD2
           is_multi_uop = 1'b1;
           is_serial    = 1'b1;
         end

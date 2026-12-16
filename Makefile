@@ -7,19 +7,24 @@ RTL := \
 	rtl/uop_cache.sv rtl/fetch_decode.sv rtl/sys_unit.sv rtl/mmu_tlb.sv rtl/ooo_backend.sv \
 	rtl/x86_k62_top.sv
 
-.PHONY: help lint build smoke test fuzz probes bench bench-full clean
+.PHONY: help lint build smoke test fuzz test-sys test-paging test-soc perf-sys probes bench bench-full soc-build clean
 
 help:
 	@echo "Targets:"
-	@echo "  make lint       - Verilator -Wall zero-warning lint"
-	@echo "  make build      - Compile Verilator simulator (sim/tb_k62)"
-	@echo "  make smoke      - Rebuild + Tier F0 unit (5) + F1 conformance (33)"
-	@echo "  make test       - Rebuild + F0 + F1 + F2 fast Unicorn fuzz (151)"
-	@echo "  make fuzz       - Rebuild + F0 + F1 + F2 FULL Unicorn fuzz (459)"
-	@echo "  make probes     - Run 14 single-factor microarchitectural probes"
-	@echo "  make bench      - Run fast macro benchmark suite (12 workloads)"
-	@echo "  make bench-full - Run ALL 19 macro benchmarks vs v5.6 baseline"
-	@echo "  make clean      - Remove Verilator build artifacts"
+	@echo "  make lint        - Verilator -Wall zero-warning lint"
+	@echo "  make build       - Compile Verilator simulator (sim/tb_k62)"
+	@echo "  make soc-build   - Compile standalone PC SoC Verilator simulator (soc/sim/tb_pc_soc)"
+	@echo "  make smoke       - Rebuild + Tier F0 unit (5) + F1 conformance (33)"
+	@echo "  make test        - Rebuild + F0 + F1 + F2 fast Unicorn fuzz (151)"
+	@echo "  make fuzz        - Rebuild + F0 + F1 + F2 FULL Unicorn fuzz (459)"
+	@echo "  make test-sys    - M1.2 Protected Mode / IRQ / HLT / IOPB / OoO race suite (10)"
+	@echo "  make test-paging - M1.3 PIPT 2-Level Paging MMU / PSE / Atomic #PF suite (7)"
+	@echo "  make test-soc    - M2/M3 Standalone PC SoC + HDMI 720p60 A/V + GbE UDP suite"
+	@echo "  make perf-sys    - System/Paging/OS Context-Switch microbenchmarks (5)"
+	@echo "  make probes      - Run 14 single-factor microarchitectural probes"
+	@echo "  make bench       - Run fast macro benchmark suite (12 workloads)"
+	@echo "  make bench-full  - Run ALL 19 macro benchmarks vs v5.6 baseline"
+	@echo "  make clean       - Remove Verilator build artifacts"
 
 lint:
 	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-DECLFILENAME \
@@ -31,6 +36,15 @@ build:
 		-DSIMULATION --top-module x86_k62_top -Mdir sim/obj_dir \
 		-o ../tb_k62 $(RTL) sim/tb_k62.cpp
 
+soc-build:
+	verilator --cc --exe --build -j 0 -O3 -CFLAGS "-O3 -march=native" --x-assign 0 --x-initial 0 \
+		--timescale-override 1ns/1ps \
+		-Wno-lint -Wno-GENUNNAMED -Wno-PROCASSINIT -Wno-MULTIDRIVEN \
+		-Wno-UNOPTFLAT -Wno-ASCRANGE -Wno-REALCVT -Wno-DECLFILENAME \
+		-Wno-PINCONNECTEMPTY -Wno-TIMESCALEMOD \
+		-DSIMULATION $(SOC_VFLAGS) --top-module pc_soc_top -Mdir soc/sim/obj_dir \
+		-o ../tb_pc_soc -f soc/soc_files.f soc/sim/tb_pc_soc.cpp
+
 smoke:
 	python3 sim/run_func_suite.py --rebuild --mode smoke
 
@@ -39,6 +53,19 @@ test:
 
 fuzz:
 	python3 sim/run_func_suite.py --rebuild --mode full
+
+test-sys: build
+	python3 sim/test_sys_m12.py
+
+test-paging: build
+	python3 sim/test_paging_m13.py
+
+test-soc: soc-build
+	python3 sim/test_soc_m2.py
+	python3 sim/test_udp_server.py
+
+perf-sys: build
+	python3 sim/perf_sys_probes.py
 
 probes: build
 	python3 sim/run_perf_suite.py --mode probes --ddr-lat 25 --fmax 192.20 --compare tests/baselines/v5.6.json

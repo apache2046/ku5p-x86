@@ -12,7 +12,7 @@
 // ============================================================================
 module mmu_tlb #(
   parameter int ITLB_ENTRIES = 16,
-  parameter int DTLB_ENTRIES = 32
+  parameter int DTLB_ENTRIES = 16
 ) (
   input  logic        clk,
   input  logic        rst,
@@ -127,85 +127,82 @@ module mmu_tlb #(
   wire is_cpl3 = (cpl == 2'd3);
 
   // --------------------------------------------------------------------------
-  // 1. Fetch Fast uTLB (0-cycle) & 16-entry I-TLB Hit Check
+  // 1. Fetch Fast uTLB (0-cycle) & Registered-VA 1-Hot I-TLB Lookup
   // --------------------------------------------------------------------------
   wire if_utlb_match_w = tlb_match(if_utlb_q, if_vaddr[31:12]) && (!is_cpl3 || if_utlb_q.u);
   assign if_utlb_hit   = !pg_en || if_utlb_match_w;
   assign if_paddr      = !pg_en ? if_vaddr : {tlb_pfn_eff(if_utlb_q, if_vaddr[31:12]), if_vaddr[11:0]};
 
+  // Speculative 1-cycle registered I-TLB probe address (breaks u_bpu -> u_mmu CAM path!)
+  logic        if_chk_v_q;
+  logic [31:0] if_chk_va_q;
+  logic [31:0] itlb_va_w;
+
+  logic [ITLB_ENTRIES-1:0] itlb_m_vec;
   logic       itlb_hit_c;
   tlb_entry_t itlb_hit_e_c;
   always_comb begin
-    itlb_hit_c   = 1'b0;
+    itlb_m_vec   = '0;
     itlb_hit_e_c = '0;
     for (int i = 0; i < ITLB_ENTRIES; i++) begin
-      if (tlb_match(itlb[i], if_vaddr[31:12]) && (!is_cpl3 || itlb[i].u)) begin
-        itlb_hit_c   = 1'b1;
-        itlb_hit_e_c = itlb[i];
-      end
+      itlb_m_vec[i] = tlb_match(itlb[i], itlb_va_w[31:12]) && (!is_cpl3 || itlb[i].u);
+      if (itlb_m_vec[i]) itlb_hit_e_c |= itlb[i];
     end
+    itlb_hit_c = |itlb_m_vec;
   end
 
   // --------------------------------------------------------------------------
-  // 2. Dual-Port 32-Entry D-TLB Combinational Lookup (EXM Load & Store)
+  // 2. Dual-Port 16-Entry 1-Hot D-TLB Parallel Lookup (EXM Load & Store)
+  //    (sys_unit lookup shares registered w_vaddr_q in PW_SYS_CHK -> breaks u_sys -> u_mmu!)
   // --------------------------------------------------------------------------
-  logic        ld_hit_c, ld_u_c, ld_cross_ok_c;
+  logic [DTLB_ENTRIES-1:0] ld_ok_vec, st_ok_vec, sys_ok_vec;
   logic [19:0] ld_pfn_c, ld_pfn1_c;
-  logic        st_hit_c, st_u_c, st_rw_c, st_d_c, st_cross_ok_c;
   logic [19:0] st_pfn_c, st_pfn1_c;
-  // Also lookup sys_tr_vaddr in D-TLB (0-cycle fast path for GDT/IDT/stack!)
-  logic        sys_hit_c, sys_u_c, sys_rw_c, sys_d_c;
   logic [19:0] sys_pfn_c;
+  logic        ld_cross_ok_c, st_cross_ok_c;
+  logic [31:0] w_vaddr_q;
+  logic        w_wr_q;
+  logic        w_user_q;
 
   always_comb begin
-    ld_hit_c      = 1'b0; ld_u_c = 1'b0; ld_pfn_c = 20'd0;
-    ld_cross_ok_c = 1'b0; ld_pfn1_c = 20'd0;
-    st_hit_c      = 1'b0; st_u_c = 1'b0; st_rw_c = 1'b0; st_d_c = 1'b0; st_pfn_c = 20'd0;
-    st_cross_ok_c = 1'b0; st_pfn1_c = 20'd0;
-    sys_hit_c     = 1'b0; sys_u_c = 1'b0; sys_rw_c = 1'b0; sys_d_c = 1'b0; sys_pfn_c = 20'd0;
+    ld_ok_vec     = '0; ld_pfn_c  = 20'd0; ld_cross_ok_c = 1'b0; ld_pfn1_c = 20'd0;
+    st_ok_vec     = '0; st_pfn_c  = 20'd0; st_cross_ok_c = 1'b0; st_pfn1_c = 20'd0;
+    sys_ok_vec    = '0; sys_pfn_c = 20'd0;
 
     for (int i = 0; i < DTLB_ENTRIES; i++) begin
-      if (tlb_match(dtlb[i], d_ld_vaddr[31:12])) begin
-        ld_hit_c = 1'b1;
-        ld_u_c   = dtlb[i].u;
-        ld_pfn_c = tlb_pfn_eff(dtlb[i], d_ld_vaddr[31:12]);
-      end
-      if (tlb_match(dtlb[i], d_st_vaddr[31:12])) begin
-        st_hit_c = 1'b1;
-        st_u_c   = dtlb[i].u;
-        st_rw_c  = dtlb[i].rw;
-        st_d_c   = dtlb[i].d;
-        st_pfn_c = tlb_pfn_eff(dtlb[i], d_st_vaddr[31:12]);
-      end
-      if (tlb_match(dtlb[i], sys_tr_vaddr[31:12])) begin
-        sys_hit_c = 1'b1;
-        sys_u_c   = dtlb[i].u;
-        sys_rw_c  = dtlb[i].rw;
-        sys_d_c   = dtlb[i].d;
-        sys_pfn_c = tlb_pfn_eff(dtlb[i], sys_tr_vaddr[31:12]);
-      end
+      logic lm, sm, ym;
+      lm = tlb_match(dtlb[i], d_ld_vaddr[31:12]) && (!is_cpl3 || dtlb[i].u);
+      sm = tlb_match(dtlb[i], d_st_vaddr[31:12]) && (!is_cpl3 || dtlb[i].u) &&
+           (dtlb[i].rw || (!is_cpl3 && !cr0_wp)) && dtlb[i].d;
+      ym = tlb_match(dtlb[i], w_vaddr_q[31:12]) && (!w_user_q || dtlb[i].u) &&
+           (!w_wr_q || ((dtlb[i].rw || (!w_user_q && !cr0_wp)) && dtlb[i].d));
+      ld_ok_vec[i]  = lm;
+      st_ok_vec[i]  = sm;
+      sys_ok_vec[i] = ym;
+      if (lm) ld_pfn_c  |= tlb_pfn_eff(dtlb[i], d_ld_vaddr[31:12]);
+      if (sm) st_pfn_c  |= tlb_pfn_eff(dtlb[i], d_st_vaddr[31:12]);
+      if (ym) sys_pfn_c |= tlb_pfn_eff(dtlb[i], w_vaddr_q[31:12]);
     end
 
     for (int c = 0; c < 2; c++) begin
       if (cross_q[c].valid && (cross_q[c].vpn0 == d_ld_vaddr[31:12]) &&
           (!is_cpl3 || cross_q[c].u1)) begin
         ld_cross_ok_c = 1'b1;
-        ld_pfn1_c     = cross_q[c].pfn1;
+        ld_pfn1_c    |= cross_q[c].pfn1;
       end
       if (cross_q[c].valid && (cross_q[c].vpn0 == d_st_vaddr[31:12]) &&
           (!is_cpl3 || cross_q[c].u1) &&
           (cross_q[c].rw1 || (!is_cpl3 && !cr0_wp)) &&
           cross_q[c].d1) begin
         st_cross_ok_c = 1'b1;
-        st_pfn1_c     = cross_q[c].pfn1;
+        st_pfn1_c    |= cross_q[c].pfn1;
       end
     end
   end
 
-  wire ld_perm_ok_w  = ld_hit_c && (!is_cpl3 || ld_u_c);
-  wire st_perm_ok_w  = st_hit_c && (!is_cpl3 || st_u_c) && (st_rw_c || (!is_cpl3 && !cr0_wp)) && st_d_c;
-  wire sys_perm_ok_w = sys_hit_c && (!sys_tr_user || sys_u_c) &&
-                       (!sys_tr_wr || ((sys_rw_c || (!sys_tr_user && !cr0_wp)) && sys_d_c));
+  wire ld_perm_ok_w  = |ld_ok_vec;
+  wire st_perm_ok_w  = |st_ok_vec;
+  wire sys_perm_ok_w = |sys_ok_vec;
 
   assign d_ld_ok    = !pg_en || (ld_perm_ok_w && (!d_ld_cross || ld_cross_ok_c));
   assign d_ld_paddr = !pg_en ? d_ld_vaddr : {ld_pfn_c, d_ld_vaddr[11:0]};
@@ -227,7 +224,9 @@ module mmu_tlb #(
     PW_P2_PDE_RD = 4'd5, // Cross-page 2nd page check (before A/D commit of page 0 on writes!)
     PW_P2_PTE_RD = 4'd6,
     PW_P2_PDE_WB = 4'd7,
-    PW_P2_PTE_WB = 4'd8
+    PW_P2_PTE_WB = 4'd8,
+    PW_SYS_CHK   = 4'd9, // 1-cycle registered sys_unit D-TLB hit check (breaks u_sys -> u_mmu)
+    PW_IF_CHK    = 4'd10 // 1-cycle registered non-speculative I-TLB check (breaks u_fe -> u_mmu)
   } pw_st_t;
 
   typedef enum logic [1:0] {
@@ -239,10 +238,9 @@ module mmu_tlb #(
 
   pw_st_t      pw_q;
   cli_t        cli_q;
-  logic [31:0] w_vaddr_q;
-  logic        w_wr_q;
-  logic        w_user_q;
   logic        w_cross_q;
+
+  assign itlb_va_w = (pw_q == PW_IF_CHK) ? w_vaddr_q : if_chk_va_q;
 
   // Page 0 walked descriptors & physical addresses
   logic [31:0] p0_pde_pa_q, p0_pde_q;
@@ -261,7 +259,7 @@ module mmu_tlb #(
   logic        p1_need_pde_wb_q, p1_need_pte_wb_q;
 
   assign dw_busy      = (pw_q != PW_IDLE) && (cli_q == CLI_DW);
-  assign mmu_hold_l1d = (pw_q != PW_IDLE);
+  assign mmu_hold_l1d = (pw_q != PW_IDLE) && (pw_q != PW_SYS_CHK) && (pw_q != PW_IF_CHK);
 
   // Task-like combinational helpers for existing VPN slot search (prevent duplicate TLB entries!)
   logic                          itlb_exist_c, dtlb_exist0_c, dtlb_exist1_c, cross_exist_c;
@@ -304,6 +302,8 @@ module mmu_tlb #(
   always_ff @(posedge clk) begin
     if (rst) begin
       if_utlb_q     <= '0;
+      if_chk_v_q    <= 1'b0;
+      if_chk_va_q   <= 32'd0;
       for (int i = 0; i < ITLB_ENTRIES; i++) itlb[i] <= '0;
       for (int i = 0; i < DTLB_ENTRIES; i++) dtlb[i] <= '0;
       itlb_rr_q     <= '0;
@@ -342,6 +342,7 @@ module mmu_tlb #(
       // Global TLB Flush (CR3 / CR0.PG,WP / CR4.PSE / init_we)
       if (flush_all) begin
         if_utlb_q  <= '0;
+        if_chk_v_q <= 1'b0;
         for (int i = 0; i < ITLB_ENTRIES; i++) itlb[i].valid <= 1'b0;
         for (int i = 0; i < DTLB_ENTRIES; i++) dtlb[i].valid <= 1'b0;
         cross_q[0].valid <= 1'b0;
@@ -349,6 +350,7 @@ module mmu_tlb #(
         pw_q       <= PW_IDLE;
         cli_q      <= CLI_NONE;
       end else if (invlpg_en) begin
+        if_chk_v_q <= 1'b0;
         if (tlb_match(if_utlb_q, invlpg_vaddr[31:12])) if_utlb_q.valid <= 1'b0;
         for (int i = 0; i < ITLB_ENTRIES; i++) begin
           if (tlb_match(itlb[i], invlpg_vaddr[31:12])) itlb[i].valid <= 1'b0;
@@ -363,8 +365,10 @@ module mmu_tlb #(
             cross_q[c].valid <= 1'b0;
         end
       end else begin
-        // 1-cycle Fast I-TLB -> Fetch uTLB refill (even while ROB active!)
-        if (pg_en && if_miss_req && itlb_hit_c && (pw_q == PW_IDLE)) begin
+        // 1-cycle registered speculative I-TLB -> Fetch uTLB refill (breaks u_fe/u_bpu -> u_mmu!)
+        if_chk_v_q  <= pg_en && if_miss_req && !if_pipe_drained && (pw_q == PW_IDLE);
+        if_chk_va_q <= if_vaddr;
+        if (pg_en && if_chk_v_q && itlb_hit_c && (pw_q == PW_IDLE)) begin
           if_utlb_q <= itlb_hit_e_c;
         end
 
@@ -375,20 +379,13 @@ module mmu_tlb #(
               if (!pg_en) begin
                 sys_tr_ack   <= 1'b1;
                 sys_tr_paddr <= sys_tr_vaddr;
-              end else if (sys_perm_ok_w) begin
-                sys_tr_ack   <= 1'b1;
-                sys_tr_paddr <= {sys_pfn_c, sys_tr_vaddr[11:0]};
               end else begin
                 cli_q        <= CLI_SYS;
                 w_vaddr_q    <= sys_tr_vaddr;
                 w_wr_q       <= sys_tr_wr;
                 w_user_q     <= sys_tr_user;
                 w_cross_q    <= 1'b0;
-                p0_pde_pa_q  <= {cr3[31:12], sys_tr_vaddr[31:22], 2'b00};
-                ptw_mem_req  <= 1'b1;
-                ptw_mem_wr   <= 1'b0;
-                ptw_mem_addr <= {cr3[31:12], sys_tr_vaddr[31:22], 2'b00};
-                pw_q         <= PW_PDE_RD;
+                pw_q         <= PW_SYS_CHK;
               end
             end else if (dw_req && pg_en) begin
               // Priority 2: ROB-head D-TLB miss / clean-store / cross-page walk
@@ -402,17 +399,44 @@ module mmu_tlb #(
               ptw_mem_wr   <= 1'b0;
               ptw_mem_addr <= {cr3[31:12], dw_vaddr[31:22], 2'b00};
               pw_q         <= PW_PDE_RD;
-            end else if (pg_en && if_miss_req && !itlb_hit_c && if_pipe_drained) begin
-              // Priority 3: Non-speculative Fetch I-TLB miss walk (pipeline 100% drained!)
+            end else if (pg_en && if_miss_req && if_pipe_drained) begin
+              // Priority 3: Non-speculative Fetch I-TLB check / miss walk (pipeline 100% drained!)
               cli_q        <= CLI_IF;
               w_vaddr_q    <= if_vaddr;
               w_wr_q       <= 1'b0;
               w_user_q     <= is_cpl3;
               w_cross_q    <= 1'b0;
-              p0_pde_pa_q  <= {cr3[31:12], if_vaddr[31:22], 2'b00};
+              pw_q         <= PW_IF_CHK;
+            end
+          end
+
+          // ---- Registered 1-cycle sys_unit D-TLB lookup -> PTW ----
+          PW_SYS_CHK: begin
+            if (sys_perm_ok_w) begin
+              sys_tr_ack   <= 1'b1;
+              sys_tr_paddr <= {sys_pfn_c, w_vaddr_q[11:0]};
+              pw_q         <= PW_IDLE;
+              cli_q        <= CLI_NONE;
+            end else begin
+              p0_pde_pa_q  <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
               ptw_mem_req  <= 1'b1;
               ptw_mem_wr   <= 1'b0;
-              ptw_mem_addr <= {cr3[31:12], if_vaddr[31:22], 2'b00};
+              ptw_mem_addr <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
+              pw_q         <= PW_PDE_RD;
+            end
+          end
+
+          // ---- Registered 1-cycle Fetch I-TLB lookup -> uTLB refill or PTW ----
+          PW_IF_CHK: begin
+            if (itlb_hit_c) begin
+              if_utlb_q <= itlb_hit_e_c;
+              pw_q      <= PW_IDLE;
+              cli_q     <= CLI_NONE;
+            end else begin
+              p0_pde_pa_q  <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
+              ptw_mem_req  <= 1'b1;
+              ptw_mem_wr   <= 1'b0;
+              ptw_mem_addr <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
               pw_q         <= PW_PDE_RD;
             end
           end

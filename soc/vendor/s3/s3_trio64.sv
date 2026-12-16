@@ -1,0 +1,443 @@
+// The S3 Trio64V+ (86C765) as a PCI card (docs/M7.md): its VGA core (with
+// the S3's extended registers) is rtl/video/ega with S3 = 1, 1 MB of video
+// memory; here its PCI function, its decode of memory, the CPU's accesses
+// a doubleword at a time.
+//
+// Configuration space (as 86Box's s3_pci_read/write for the Trio64V+):
+// 5333:8811, revision 40h, class 030000h (a VGA); the command register's
+// I/O, memory and palette snoop bits; BAR0 64 MB of memory, its top byte
+// CR59 (one register: writes of either set both); the expansion ROM BAR,
+// 64K (the machine's option ROM answers it: rom_hit); interrupt pin A.
+//
+// The memory it decodes (with the command register's memory bit):
+//   A0000-BFFFF  the VGA's window (as the graphics controller maps it;
+//                not while the linear framebuffer is on at more than 64K)
+//   BAR0         the linear framebuffer (CR58 bit 4; its size CR58 bits
+//                0-1: 64K (none: the window), 1, 2, 4 MB; 1 MB of memory
+//                repeats in it), at the BAR's base
+// A cycle (req until done) is up to four bytes (be), each through the
+// VGA's graphics controller in turn; its I/O ports (3B0-3DF, with the I/O
+// bit) are the board's byte sub-cycles, as for the ISA VGA.
+`default_nettype none
+
+module s3_trio64 #(
+    parameter real CLK_HZ = 57.272727e6,
+    parameter int S3_MB = 1             // 4: the memory past 1 MB in DDR (vr_*)
+) (
+    input  wire         clk,
+    input  wire         rst,
+    input  wire         dce25,
+    input  wire         dce28,
+
+    // I/O: the board's byte sub-cycles (3B0-3DF)
+    input  wire         io_wr,
+    input  wire         io_rd,
+    input  wire   [9:0] io_a,
+    input  wire   [7:0] io_wdata,
+    output logic  [7:0] io_rdata,
+    output logic        io_sel,
+
+    // Configuration space: the chipset's accesses of this function, a byte
+    // each (cfg_wr a pulse)
+    input  wire         cfg_wr,
+    input  wire   [7:0] cfg_a,
+    input  wire   [7:0] cfg_wdata,
+    output logic  [7:0] cfg_q,
+
+    // Memory or I/O (is_io: the engine's ports): the cycle's address
+    // (mem_hit: the card's), the access
+    input  wire         is_io,
+    input  wire  [31:0] mem_addr,
+    output logic        mem_hit,
+    output logic        rom_hit,        // the expansion ROM's
+    input  wire         req,            // held until done
+    input  wire         we,
+    input  wire   [3:0] be,
+    input  wire  [31:0] wdata,
+    output logic        done,
+    output logic [31:0] rdata,
+
+    output logic        irq,
+
+    // Every write of video memory, for the DDR's copy (s3_vram_mirror):
+    // nothing that writes starts without vm_room
+    output logic        vm_go,
+    output logic [18:0] vm_row,
+    output logic  [7:0] vm_be,
+    output logic [63:0] vm_wd,
+    input  wire         vm_room,
+    // A read past 1 MB, by row, the CPU's or the engine's (vr_req until
+    // vr_done, after the writes before it)
+    output logic        vr_req,
+    output logic [18:0] vr_row,
+    input  wire  [63:0] vr_q,
+    input  wire         vr_done,
+    // S3: the display past 1 MB (s3_scanout)
+    output logic        sc_go,
+    output logic        sc_cur,
+    output logic [21:4] sc_cur_line,
+    output logic [21:4] sc_line,
+    output logic  [8:0] sc_beats,
+    output logic        sc_bank,
+    output logic        sc_start,
+    input  wire         sc_wr,
+    input  wire   [8:0] sc_a,
+    input  wire         sc_cur_wr,
+    input  wire [127:0] sc_d,
+
+    // The raster
+    output logic        ce,
+    output logic        hs,
+    output logic        vs,
+    output logic        blank, active,
+    output logic [23:0] rgb,
+
+    input  wire   [7:0] dbg_a,
+    output logic  [7:0] dbg_q
+);
+    // ---------------------------------------------------------------------
+    // Configuration space
+
+    logic  [7:0] cmd;                   // command: I/O, memory, palette snoop
+    logic [31:0] rom_bar;               // bit 0 enable, 31:16 the address
+    logic  [7:0] int_line;
+    logic [31:0] s3_map;                // CR59, CR5A, CR58, CR53
+    wire   [7:0] cr59 = s3_map[31:24];
+
+    always_comb
+        case (cfg_a)
+        8'h00: cfg_q = 8'h33;
+        8'h01: cfg_q = 8'h53;
+        8'h02: cfg_q = 8'h11;
+        8'h03: cfg_q = 8'h88;
+        8'h04: cfg_q = cmd;
+        8'h06: cfg_q = 8'h00;
+        8'h07: cfg_q = 8'h02;           // medium DEVSEL timing
+        8'h08: cfg_q = 8'h40;
+        8'h0b: cfg_q = 8'h03;           // display controller, VGA
+        8'h13: cfg_q = cr59 & 8'hfc;    // BAR0: 64 MB, memory
+        8'h30: cfg_q = {7'd0, rom_bar[0]};
+        8'h32: cfg_q = rom_bar[23:16];
+        8'h33: cfg_q = rom_bar[31:24];
+        8'h3c: cfg_q = int_line;
+        8'h3d: cfg_q = 8'h01;           // INTA#
+        default: cfg_q = 8'h00;
+        endcase
+
+    always_ff @(posedge clk)
+        if (rst) begin
+            cmd <= 8'h00;
+            rom_bar <= 0;
+            int_line <= 0;
+        end else if (cfg_wr)
+            case (cfg_a)
+            8'h04: cmd <= cfg_wdata & 8'h27;
+            8'h30: rom_bar[0] <= cfg_wdata[0];
+            8'h32: rom_bar[23:16] <= cfg_wdata;
+            8'h33: rom_bar[31:24] <= cfg_wdata;
+            8'h3c: int_line <= cfg_wdata;
+            default: ;
+            endcase
+
+    // ---------------------------------------------------------------------
+    // Decode
+
+    wire  [7:0] cr58 = s3_map[15:8];
+    wire        io_on = cmd[0];
+    wire        mem_on = cmd[1];
+    // The linear framebuffer: on at more than 64K, at the BAR's base
+    wire        lfb_on = cr58[4] && cr58[1:0] != 0;
+    logic [31:20] lfb_mask;
+    always_comb
+        case (cr58[1:0])
+        2'd1:    lfb_mask = 12'hfff;    // 1 MB
+        2'd2:    lfb_mask = 12'hffe;    // 2 MB
+        default: lfb_mask = 12'hffc;    // 4 MB
+        endcase
+    wire        lfb_hit = mem_on && lfb_on && cr59[7:2] != 0 &&
+                          (mem_addr[31:20] & lfb_mask) == {cr59[7:2], 6'd0};
+    // The engine's MMIO: CR53 bit 4 at A0000 (64K; bit 5: B8000, 32K), CR53
+    // bit 3 (the new MMIO) at the BAR's base + 16 MB (128K); the offsets
+    // below 8000h its pixel transfer, from 8000h its registers by port
+    wire  [7:0] cr53 = s3_map[7:0];
+    wire        old_mmio = mem_on && cr53[4] &&
+                           (cr53[5] ? mem_addr[31:15] == 17'h00017 : mem_addr[31:16] == 16'h000a);
+    wire        new_mmio = mem_on && cr53[3] && cr59[7:2] != 0 &&
+                           mem_addr[31:17] == {cr59[7:2], 9'h080};
+    wire        mmio_hit = !is_io && (old_mmio || new_mmio && !mem_addr[16]);
+    // With the new MMIO, the VGA's ports at 83B0h-83DFh (the DirectDraw
+    // driver waits for the retrace at 83DAh, and writes 83C4h and 83D4h)
+    wire        vio_hit = mmio_hit && cr53[3] && mem_addr[15:8] == 8'h83 &&
+                          (mem_addr[7:4] == 4'hb || mem_addr[7:4] == 4'hc || mem_addr[7:4] == 4'hd);
+    logic       win_sel;                // the VGA decodes the window's address
+    wire        win_hit = mem_on && !lfb_on && !(cr53[4] && !cr53[5]) && mem_addr[31:20] == 0 && win_sel;
+    // Its ports: 82E8h-FEEBh (CR40 bit 0 on), 42E8h, 4AE8h
+    logic [7:0] cr40;
+    wire        eng_io = is_io && io_on &&
+                         (mem_addr[15] && mem_addr[9:2] == 8'hba && cr40[0] ||
+                          mem_addr[15:2] == 14'(16'h42e8 >> 2) || mem_addr[15:2] == 14'(16'h4ae8 >> 2));
+    assign mem_hit = !is_io && (lfb_hit || win_hit) || mmio_hit || eng_io;
+    assign rom_hit = !is_io && mem_on && rom_bar[0] && mem_addr[31:16] == rom_bar[31:16];
+
+    // ---------------------------------------------------------------------
+    // The graphics engine (rtl/video/s3/s3_accel.sv)
+
+    logic [31:0] s3_cfg;                // CR50, CR40, CR31, CR3A
+    logic  [7:0] v_dbg, e_dbg;          // the VGA's debug peek, the engine's
+    logic        e_wvalid, e_wready, e_wpix, e_rready, e_rdone;
+    logic [15:0] e_port;
+    logic  [3:0] e_be;
+    logic [31:0] e_wdata, e_rq;
+    logic        em_req, em_we, em_ack, e_busy, e_bus32;
+    logic [21:0] em_a;
+    wire  [21:0] em_m = S3_MB > 1 ? em_a : {2'd0, em_a[19:0]};
+    logic [63:0] em_rd;
+    logic  [7:0] em_be;
+    logic [63:0] em_wd;
+    s3_accel accel (
+        .clk(clk), .rst(rst),
+        .cr50(s3_cfg[31:24]), .cr31_b1(s3_cfg[9]), .cr53_b3(cr53[3]), .enh(s3_cfg[4]),
+        .w_valid(e_wvalid), .w_ready(e_wready), .w_pix(e_wpix), .w_port(e_port), .w_be(e_be),
+        .w_data(e_wdata),
+        .r_port(e_port), .r_ready(e_rready), .r_q(e_rq), .r_done(e_rdone),
+        .m_req(em_req), .m_we(em_we), .m_a(em_a), .m_be(em_be), .m_wd(em_wd), .m_ack(em_ack), .m_rd(em_rd),
+        .busy(e_busy), .bus32(e_bus32), .dbg_a(dbg_a[4:0]), .dbg_q(e_dbg)
+    );
+    assign cr40 = s3_cfg[23:16];
+
+    // ---------------------------------------------------------------------
+    // The access: to the VGA a byte at a time (a write a clock; a read held
+    // three clocks, the VGA's latency, then a clock off); to the engine
+    // whole (a write into its FIFO when it has room, a read when ready)
+
+    typedef enum logic [2:0] { S_IDLE, S_BYTE, S_READ, S_DONE, S_ENG, S_VIO, S_VRD } state_t;
+    state_t     st;
+    logic [1:0] lane;
+    logic [3:0] left;                   // the bytes still to do
+    logic       c_we, c_lin;
+    assign e_rdone = st == S_ENG && !c_we && e_rready;
+    logic [31:0] c_wdata;
+    logic [19:2] c_a;
+    logic [1:0] c_ah;                   // (linear: bits 21-20)
+    logic [2:0] rd_cnt;
+    logic       v_wr, v_rd;
+    logic       p_wr, p_rd;             // the VGA's ports through the MMIO
+    logic [9:0] p_a;
+    logic [7:0] p_wdata;
+    logic       v_io_sel;
+    logic [7:0] v_q;
+    // The engine's video memory accesses (between the CPU's): em_st 1 the
+    // RAM's read or write, 2 the data, 3 a clock off
+    logic [1:0] em_st;
+    logic       eng_go;
+    logic [63:0] eng_q;
+    logic [21:0] em_a_r;
+    logic        em_vr;                 // a read past 1 MB
+    logic        v_vr_req, v_wait;
+    logic [18:0] v_vr_row;
+    assign vr_req = em_vr || v_vr_req;
+    assign vr_row = em_vr ? em_a_r[21:3] : v_vr_row;
+    // A doubleword pixel transfer through the 16-bit I/O port: its low
+    // half kept for its high one (on the engine's 32-bit bus)
+    logic        pt_half;
+    logic [15:0] pt_lo;
+
+    always_ff @(posedge clk) begin
+        done <= 0;
+        v_wr <= 0;
+        p_wr <= 0;
+        em_ack <= 0;
+        eng_go <= 0;
+        e_wvalid <= 0;
+        if (rst) begin
+            st <= S_IDLE;
+            v_rd <= 0;
+            p_rd <= 0;
+            em_st <= 0;
+            em_vr <= 0;
+            pt_half <= 0;
+        end else begin
+            case (st)
+            S_IDLE:
+                // (the VGA's memory when the engine is not in an access of
+                // its own, it waiting meanwhile; the engine's registers any
+                // time)
+                if (req && !done && (mmio_hit || eng_io || em_st == 0 && !eng_go && (!we || vm_room))) begin
+                    c_we <= we;
+                    c_lin <= lfb_hit;
+                    c_wdata <= wdata;
+                    c_a <= mem_addr[19:2];
+                    c_ah <= mem_addr[21:20];
+                    left <= be;
+                    if (vio_hit)
+                        st <= be == 0 ? S_DONE : S_VIO;
+                    else if (mmio_hit || eng_io) begin
+                        // The engine: its port (MMIO: the offset), a pixel
+                        // transfer below 8000h or at E2E8h-E2EBh
+                        logic [15:0] port;
+                        logic        pix;
+                        port = {mem_addr[15:2], 2'b00};
+                        pix = (mmio_hit && !port[15]) || port[15:2] == 14'(16'he2e8 >> 2);
+                        e_port <= port;
+                        e_be <= be;
+                        e_wpix <= pix;
+                        e_wdata <= wdata;
+                        if (we && pix && eng_io && e_bus32 && be == 4'b0011) begin
+                            // (an I/O doubleword's low half: kept)
+                            pt_lo <= wdata[15:0];
+                            pt_half <= 1;
+                            st <= S_DONE;
+                        end else begin
+                            if (we && pix && eng_io && be == 4'b1100 && pt_half) begin
+                                e_be <= 4'hf;
+                                e_wdata <= {wdata[31:16], pt_lo};
+                            end
+                            pt_half <= 0;
+                            st <= S_ENG;
+                        end
+                    end else
+                        st <= be == 0 ? S_DONE : S_BYTE;
+                end
+            S_ENG:
+                if (c_we) begin
+                    if (e_wvalid && e_wready) begin
+                        done <= 1;
+                        st <= S_IDLE;
+                    end else
+                        e_wvalid <= 1;
+                end else if (e_rready) begin
+                    rdata <= e_rq;
+                    done <= 1;
+                    st <= S_IDLE;
+                end
+            S_BYTE: begin
+                // The lowest byte left
+                logic [1:0] l;
+                l = left[0] ? 2'd0 : left[1] ? 2'd1 : left[2] ? 2'd2 : 2'd3;
+                lane <= l;
+                left[l] <= 0;
+                if (c_we) begin
+                    v_wr <= 1;
+                    if ((left & ~(4'b0001 << l)) == 0)
+                        st <= S_DONE;
+                end else begin
+                    v_rd <= 1;
+                    rd_cnt <= 0;
+                    st <= S_READ;
+                end
+            end
+            // The VGA's ports, the lowest byte first: a write a clock (the
+            // index, then its data), a read held as the board's, then a
+            // clock off (its side effects are on its first clock)
+            S_VIO: begin
+                logic [1:0] l;
+                l = left[0] ? 2'd0 : left[1] ? 2'd1 : left[2] ? 2'd2 : 2'd3;
+                lane <= l;
+                left[l] <= 0;
+                p_a <= {c_a[9:2], l};
+                p_wdata <= c_wdata[8 * l +: 8];
+                rd_cnt <= 0;
+                if (c_we) begin
+                    p_wr <= 1;
+                    if ((left & ~(4'b0001 << l)) == 0)
+                        st <= S_DONE;
+                end else begin
+                    p_rd <= 1;
+                    st <= S_VRD;
+                end
+            end
+            S_VRD: begin
+                rd_cnt <= rd_cnt + 1'b1;
+                if (rd_cnt == 3'd4) begin
+                    rdata[8 * lane +: 8] <= v_io_sel ? io_rdata : 8'hff;
+                    p_rd <= 0;
+                    st <= left == 0 ? S_DONE : S_VIO;
+                end
+            end
+            S_READ: begin
+                if (!v_wait)
+                    rd_cnt <= rd_cnt + 1'b1;
+                if (rd_cnt == 3'd3 && !v_wait) begin
+                    rdata[8 * lane +: 8] <= v_q;
+                    v_rd <= 0;
+                    st <= left == 0 ? S_DONE : S_BYTE;
+                end
+            end
+            default: begin
+                done <= 1;
+                st <= S_IDLE;
+            end
+            endcase
+
+            // The engine's memory: while the CPU's accesses are not at the
+            // VGA (idle, or at the engine itself)
+            case (em_st)
+            2'd0:
+                if (em_req && (!em_we || vm_room) && (st == S_ENG || st == S_IDLE && !(req && !done && !mmio_hit && !eng_io))) begin
+                    em_a_r <= em_m;
+                    if (!em_we && em_m[21:20] != 0) begin
+                        em_vr <= 1;
+                        em_st <= 2'd1;
+                    end else if (em_we) begin
+                        eng_go <= 1;
+                        em_ack <= 1;
+                        em_st  <= 2'd3;
+                    end else begin
+                        eng_go <= 1;
+                        em_st  <= 2'd1;
+                    end
+                end
+            2'd1:                       // (the RAM's row out)
+                if (!em_vr) begin
+                    if (em_we) begin
+                        em_ack <= 1;
+                        em_st <= 2'd3;
+                    end else
+                        em_st <= 2'd2;
+                end else if (vr_done) begin
+                    em_vr <= 0;
+                    em_rd <= vr_q;
+                    em_ack <= 1;
+                    em_st <= 2'd3;
+                end
+            2'd2: begin
+                em_rd <= eng_q;
+                em_ack <= 1;
+                em_st <= 2'd3;
+            end
+            default: em_st <= 2'd0;     // (the engine's request down)
+            endcase
+        end
+    end
+    // The engine's access as the RAM's row: a write's bytes (the engine's
+    // gathered pixels), none for a read
+    wire [7:0]  eng_be = em_we ? em_be : 8'h00;
+
+    assign io_sel = v_io_sel && io_on;
+
+    // The VGA's address: the cycle's while idle (its decode), then the byte's
+    wire [19:0] v_a = st == S_IDLE ? mem_addr[19:0] : {c_a, lane};
+
+    ega #(.VGA(1), .S3(1), .S3_MB(S3_MB), .CLK_HZ(CLK_HZ)) vga (
+        .clk(clk), .rst(rst), .dce14(1'b0), .dce16(1'b0), .dce25(dce25), .dce28(dce28),
+        .io_wr(io_wr && io_on || p_wr), .io_rd(io_rd && io_on || p_rd),
+        .io_a(p_wr || p_rd ? p_a : io_a), .io_wdata(p_wr ? p_wdata : io_wdata),
+        .io_rdata(io_rdata), .io_sel(v_io_sel), .vse46_wr(1'b0),
+        .mem_wr(v_wr), .mem_rd(v_rd), .mem_lin(st == S_IDLE ? 1'b0 : c_lin), .mem_a(v_a), .mem_a_hi(c_lin ? c_ah : 2'd0),
+        .mem_wdata(c_wdata[8 * lane +: 8]), .mem_rdata(v_q), .mem_sel(win_sel),
+        .irq(), .s3_map(s3_map), .s3_cfg(s3_cfg), .s3_bar_wr(cfg_wr && cfg_a == 8'h13), .s3_bar_d(cfg_wdata),
+        .eng_go(eng_go), .eng_row(em_a_r[21:3]), .eng_be(eng_be), .eng_wd(em_wd), .eng_q(eng_q),
+        .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd),
+        .vr_req(v_vr_req), .vr_row(v_vr_row), .vr_q(vr_q), .vr_done(vr_done), .vr_wait(v_wait),
+        .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats),
+        .sc_bank(sc_bank), .sc_start(sc_start), .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
+        .ce(ce), .hs(hs), .vs(vs), .blank(blank), .active(active), .rgb(rgb),
+        .test_en(1'b0), .test_a(16'd0), .test_q(),
+        .dbg_a(dbg_a), .dbg_q(v_dbg)
+    );
+    // (the debug peek: E0h-FFh the engine's)
+    assign dbg_q = dbg_a[7:5] == 3'b111 ? e_dbg : v_dbg;
+    assign irq = 0;
+endmodule
+
+`default_nettype wire

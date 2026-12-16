@@ -51,6 +51,14 @@ static void zero_sys_inputs(Vx86_k62_top* dut) {
   dut->ext_io_en      = 0;
   dut->ext_io_rdata   = 0xFFFFFFFFu;
   dut->ext_io_ack     = 1;
+  dut->ext_mmio_en    = 0;
+  dut->ext_mmio_ack   = 1;
+  dut->ext_mmio_rdata = 0xFFFFFFFFu;
+  dut->dma_req        = 0;
+  dut->dma_wr         = 0;
+  dut->dma_addr       = 0;
+  dut->dma_wdata      = 0;
+  dut->dma_be         = 0;
   dut->init_we        = 0;
   dut->init_gpr_en    = 0;
   dut->dbg_step_mode  = 0;
@@ -471,6 +479,7 @@ int main(int argc, char** argv) {
 
   // Optional --sys-mode programmable I/O & IRQ/NMI/A20M test harness
   uint8_t  io_scratch[256] = {0};
+  uint32_t io_fifo_cnt     = 0;
   uint32_t irq_delay_cfg   = 12;
   uint32_t irq_countdown   = 0;
   uint8_t  irq_pend_vec    = 0;
@@ -549,6 +558,8 @@ int main(int argc, char** argv) {
           uint32_t b2 = io_scratch[(p + 2) & 0xFF];
           uint32_t b3 = io_scratch[(p + 3) & 0xFF];
           v = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        } else if (p == 0x94) {
+          v = 0x1000u + io_fifo_cnt;
         } else if (p == 0xF2) {
           v = a20m_state ? 1u : 0u;
         }
@@ -563,6 +574,7 @@ int main(int argc, char** argv) {
     uint32_t addr_now = dut->mem_addr;
     uint32_t wdata_now[8];
     for (int w = 0; w < 8; ++w) wdata_now[w] = dut->mem_wdata[w];
+    bool     io_rd_now    = sys_mode_en && (dut->ext_io_rd != 0);
     bool     io_wr_now    = sys_mode_en && (dut->ext_io_wr != 0);
     uint16_t io_port_now  = dut->ext_io_port;
     uint8_t  io_width_now = dut->ext_io_width;
@@ -599,8 +611,13 @@ int main(int argc, char** argv) {
       if (nmi_countdown > 0) {
         if (--nmi_countdown == 0) nmi_pulse_cnt = 2;
       }
+      if (io_rd_now && io_port_now == 0x94) {
+        io_fifo_cnt++;
+      }
       if (io_wr_now) {
-        if (io_port_now >= 0x80 && io_port_now <= 0x8F) {
+        if (io_port_now == 0x94) {
+          io_fifo_cnt = io_wdata_now & 0xFFFFu;
+        } else if (io_port_now >= 0x80 && io_port_now <= 0x8F) {
           int nb = (io_width_now == 0) ? 1 : (io_width_now == 1) ? 2 : 4;
           for (int b = 0; b < nb; ++b)
             io_scratch[(io_port_now + b) & 0xFF] = static_cast<uint8_t>((io_wdata_now >> (b * 8)) & 0xFFu);

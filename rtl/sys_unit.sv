@@ -330,7 +330,14 @@ module sys_unit (
     S_FINISH        = 6'd50,
     S_MEM_TR        = 6'd51, // MMU translate low word of S_MEM_GO
     S_MEM_HI_PRETR  = 6'd52, // MMU pre-translate high page of cross-page write (atomicity!)
-    S_MEM_HI_TR     = 6'd53  // MMU translate high page of cross-page read
+    S_MEM_HI_TR     = 6'd53, // MMU translate high page of cross-page read
+    S_AAM_DIV       = 6'd54, // 8-cycle restoring 8-bit unsigned division for AAM imm8
+    S_RDMSR_SEQ     = 6'd55, // 2-cycle RDMSR (EAX, EDX)
+    S_CX8_RD_LO     = 6'd56, // CMPXCHG8B read low dword
+    S_CX8_RD_HI     = 6'd57, // CMPXCHG8B read high dword & compare EDX:EAX
+    S_CX8_WR_LO     = 6'd58, // CMPXCHG8B write low dword (EBX)
+    S_CX8_WR_HI     = 6'd59, // CMPXCHG8B write high dword (ECX) & set ZF=1
+    S_CX8_MIS_HI    = 6'd60  // CMPXCHG8B mismatch write EDX & set ZF=0
   } st_t;
 
   st_t st_q, mem_ret_q, desc_ret_q, stk_ret_q;
@@ -394,6 +401,8 @@ module sys_unit (
   logic        m_supv_q;        // 1 -> current S_MEM_GO access is Supervisor (GDT/LDT/IDT/TSS/Ring0 stack)
   logic [31:0] m_lo_paddr_q;
   logic [31:0] m_hi_paddr_q;
+  logic [7:0]  aam_q_q, aam_r_q, aam_n_q;
+  logic [3:0]  aam_cnt_q;
 
   assign fp_ridx        = arch_fp_top + freg_idx_q;
 
@@ -1328,6 +1337,63 @@ module sys_unit (
                 end
               end
 
+              // ---- AAM imm8 (8-cycle restoring division: AH = AL / imm8, AL = AL % imm8) ----
+              SYS_AAM: begin
+                if (imm16_q[7:0] == 8'd0) begin
+                  vec_num_q <= {3'd0, EXC_DE}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
+                  save_eip_q <= pc_q; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
+                  last_fvec_q <= EXC_DE; last_ferr_q <= 16'd0;
+                  st_q <= S_VEC_START;
+                end else begin
+                  aam_q_q   <= 8'd0;
+                  aam_r_q   <= 8'd0;
+                  aam_n_q   <= arch_gpr[0][7:0];
+                  aam_cnt_q <= 4'd8;
+                  st_q      <= S_AAM_DIV;
+                end
+              end
+
+              // ---- RDMSR (0F 32) / WRMSR (0F 30) ----
+              SYS_RDMSR: begin
+                if (pe_w && (cpl_q != 2'd0)) begin
+                  vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
+                  save_eip_q <= pc_q; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
+                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
+                  st_q <= S_VEC_START;
+                end else begin
+                  seq_step_q <= 5'd0;
+                  st_q       <= S_RDMSR_SEQ;
+                end
+              end
+
+              SYS_WRMSR: begin
+                if (pe_w && (cpl_q != 2'd0)) begin
+                  vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
+                  save_eip_q <= pc_q; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
+                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
+                  st_q <= S_VEC_START;
+                end else begin
+                  if (arch_gpr[1] == 32'h0000_0010)
+                    tsc_q <= {arch_gpr[2], arch_gpr[0]};
+                  st_q <= S_FINISH;
+                end
+              end
+
+              // ---- CMPXCHG8B m64 (0F C7 /1) ----
+              SYS_CMPXCHG8B: begin
+                logic [31:0] ea;
+                ea = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
+                if (seg_access_fault(seg_q[mseg_q], ea, 4'd7, 1'b1, pe_w, vm_w)) begin
+                  vec_num_q <= {3'd0, (mseg_q == SEG_SS) ? EXC_SS : EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
+                  save_eip_q <= pc_q; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
+                  last_fvec_q <= (mseg_q == SEG_SS) ? EXC_SS : EXC_GP; last_ferr_q <= 16'd0;
+                  st_q <= S_VEC_START;
+                end else begin
+                  m_wr_q <= 1'b0; m_addr_q <= seg_q[mseg_q].base + ea; m_size_q <= 3'd4;
+                  mem_ret_q <= S_CX8_RD_LO; st_q <= S_MEM_GO;
+                end
+              end
+
               default: st_q <= S_FINISH;
             endcase
           end
@@ -1850,8 +1916,10 @@ module sys_unit (
                 res_v = op32_q ? (hi & 32'h00FF_FF00) : {arch_gpr[treg_q][31:16], hi[15:8], 8'd0};
               end
               SYS_LSL: begin
+                logic [31:0] lim_v;
+                lim_v = seg_byte_limit(tmp_d);
                 ok    = priv_ok && (s_bit || (tp inside {4'd1, 4'd2, 4'd3, 4'd9, 4'd11}));
-                res_v = op32_q ? seg_byte_limit(tmp_d) : {arch_gpr[treg_q][31:16], seg_byte_limit(tmp_d)[15:0]};
+                res_v = op32_q ? lim_v : {arch_gpr[treg_q][31:16], lim_v[15:0]};
               end
               SYS_VERR: begin
                 ok = s_bit && (!tp[3] || tp[1]) && priv_ok;
@@ -1929,6 +1997,76 @@ module sys_unit (
               wb_gpr_data <= tsc_q[63:32];
               st_q        <= S_FINISH;
             end
+          end
+
+          // ---- RDMSR (2 cycles writing EAX, EDX; MSR 0x10 = TSC, others 0) ----
+          S_RDMSR_SEQ: begin
+            wb_gpr_we <= 1'b1;
+            if (seq_step_q == 5'd0) begin
+              wb_gpr_idx  <= 3'd0;
+              wb_gpr_data <= (arch_gpr[1] == 32'h0000_0010) ? tsc_q[31:0] : 32'd0;
+              seq_step_q  <= 5'd1;
+            end else begin
+              wb_gpr_idx  <= 3'd2;
+              wb_gpr_data <= (arch_gpr[1] == 32'h0000_0010) ? tsc_q[63:32] : 32'd0;
+              st_q        <= S_FINISH;
+            end
+          end
+
+          // ---- CMPXCHG8B m64 (0F C7 /1) ----
+          S_CX8_RD_LO: begin
+            logic [31:0] ea;
+            ea = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
+            gdt_lo_tmp_q <= m_rdata_q;
+            m_wr_q       <= 1'b0;
+            m_addr_q     <= seg_q[mseg_q].base + ea + 32'd4;
+            m_size_q     <= 3'd4;
+            mem_ret_q    <= S_CX8_RD_HI;
+            st_q         <= S_MEM_GO;
+          end
+
+          S_CX8_RD_HI: begin
+            logic [31:0] ea;
+            ea = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
+            if ((gdt_lo_tmp_q == arch_gpr[0]) && (m_rdata_q == arch_gpr[2])) begin
+              m_wr_q    <= 1'b1;
+              m_addr_q  <= seg_q[mseg_q].base + ea;
+              m_wdata_q <= arch_gpr[3]; // EBX -> low dword
+              m_size_q  <= 3'd4;
+              mem_ret_q <= S_CX8_WR_LO;
+              st_q      <= S_MEM_GO;
+            end else begin
+              wb_gpr_we   <= 1'b1;
+              wb_gpr_idx  <= 3'd0; // EAX <= mem[31:0]
+              wb_gpr_data <= gdt_lo_tmp_q;
+              st_q        <= S_CX8_MIS_HI;
+            end
+          end
+
+          S_CX8_WR_LO: begin
+            logic [31:0] ea;
+            ea = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
+            m_wr_q    <= 1'b1;
+            m_addr_q  <= seg_q[mseg_q].base + ea + 32'd4;
+            m_wdata_q <= arch_gpr[1]; // ECX -> high dword
+            m_size_q  <= 3'd4;
+            mem_ret_q <= S_CX8_WR_HI;
+            st_q      <= S_MEM_GO;
+          end
+
+          S_CX8_WR_HI: begin
+            wb_flg_we   <= 1'b1;
+            wb_flg_data <= {arch_spazo_cf[5:4], 1'b1, arch_spazo_cf[2:0]}; // ZF=1
+            st_q        <= S_FINISH;
+          end
+
+          S_CX8_MIS_HI: begin
+            wb_gpr_we   <= 1'b1;
+            wb_gpr_idx  <= 3'd2; // EDX <= mem[63:32]
+            wb_gpr_data <= m_rdata_q;
+            wb_flg_we   <= 1'b1;
+            wb_flg_data <= {arch_spazo_cf[5:4], 1'b0, arch_spazo_cf[2:0]}; // ZF=0
+            st_q        <= S_FINISH;
           end
 
           // ==================================================================
@@ -2519,6 +2657,16 @@ module sys_unit (
           // Exception / Software INT / External Interrupt Vectoring Engine
           // ==================================================================
           S_VEC_START: begin
+`ifdef TRACE_PM_EXC
+            if (cr0_q[31] && (in_fault_q || (vec_num_q < 8'd32 && !is_sw_int_q))) begin
+              if (vec_num_q != 8'd14 || (vec_err_q[0] && cpl_q == 2'd0)) begin
+                $display("[EXC] vec=0x%02x err=0x%04x flt=%0d fcnt=%0d cpl=%0d vm=%0d CS=%04x(base=%08x D=%0d) EIP=%08x CR2=%08x EAX=%08x EBX=%08x ECX=%08x EDX=%08x ESP=%08x",
+                         vec_num_q, vec_err_q, in_fault_q, fault_cnt_q, cpl_q, vm_w,
+                         seg_q[SEG_CS].sel, seg_q[SEG_CS].base, seg_q[SEG_CS].flags[7],
+                         save_eip_q, cr2_q, arch_gpr[0], arch_gpr[3], arch_gpr[1], arch_gpr[2], cur_esp_q);
+              end
+            end
+`endif
             is_far_call_q <= 1'b0;
             old_cs_sel_q  <= seg_q[SEG_CS].sel;
             old_ss_sel_q  <= seg_q[SEG_SS].sel;
@@ -2954,6 +3102,35 @@ module sys_unit (
             wb_gpr_idx  <= 3'd4; // ESP
             wb_gpr_data <= cur_esp_q;
             st_q        <= S_FINISH;
+          end
+
+          S_AAM_DIV: begin
+            logic [8:0] tr;
+            logic [7:0] r_next, q_next;
+            logic       q_bit;
+            tr = {aam_r_q, aam_n_q[7]};
+            if (tr >= {1'b0, imm16_q[7:0]}) begin
+              r_next = 8'(tr - {1'b0, imm16_q[7:0]});
+              q_bit  = 1'b1;
+            end else begin
+              r_next = tr[7:0];
+              q_bit  = 1'b0;
+            end
+            q_next  = {aam_q_q[6:0], q_bit};
+            aam_r_q <= r_next;
+            aam_q_q <= q_next;
+            aam_n_q <= {aam_n_q[6:0], 1'b0};
+            if (aam_cnt_q == 4'd1) begin
+              wb_gpr_we   <= 1'b1;
+              wb_gpr_idx  <= 3'd0; // EAX
+              wb_gpr_data <= {arch_gpr[0][31:16], q_next, r_next};
+              wb_flg_we   <= 1'b1;
+              wb_cf_we    <= 1'b1;
+              wb_flg_data <= {1'b0, r_next[7], (r_next == 8'd0), 1'b0, ~^r_next, 1'b0};
+              st_q        <= S_FINISH;
+            end else begin
+              aam_cnt_q <= aam_cnt_q - 4'd1;
+            end
           end
 
           S_FINISH: begin

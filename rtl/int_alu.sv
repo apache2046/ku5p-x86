@@ -354,9 +354,9 @@ module int_alu #(
   logic [31:0] bcd_res;
   logic [5:0]  bcd_flg;
   always_comb begin
-    logic [7:0]  al0, ah0, al1, ah1, base8, q8, r8;
+    logic [7:0]  al0, ah0, al1, ah1, base8;
     logic [15:0] ax1, prod16;
-    logic [8:0]  sum9, tr;
+    logic [8:0]  sum9;
     logic        cf0, af0, cf1, af1;
     bcd_res = src1_full;
     bcd_flg = old_flags;
@@ -371,9 +371,6 @@ module int_alu #(
     sum9    = 9'd0;
     cf1     = cf0;
     af1     = af0;
-    q8      = 8'd0;
-    r8      = 8'd0;
-    tr      = 9'd0;
     prod16  = 16'd0;
     if (EXT_ALU && (op == UOP_BCD)) begin
       case (cc[2:0])
@@ -435,22 +432,7 @@ module int_alu #(
           bcd_res = {src1_full[31:16], ah1, al1};
           bcd_flg = {old_flags[5:3], af1, old_flags[1], cf1};
         end
-        3'd4: begin // AAM imm8 (restoring 8b unsigned div; base8==0 handled by decoder/sys)
-          if (base8 != 8'd0) begin
-            for (int i = 7; i >= 0; i--) begin
-              tr = {r8, al0[i]};
-              if (tr >= {1'b0, base8}) begin
-                r8    = 8'(tr - {1'b0, base8});
-                q8[i] = 1'b1;
-              end else begin
-                r8    = tr[7:0];
-              end
-            end
-          end
-          bcd_res = {src1_full[31:16], q8, r8};
-          bcd_flg = {1'b0, r8[7], (r8 == 8'd0), 1'b0, ~^r8, 1'b0};
-        end
-        default: begin // AAD imm8
+        default: begin // AAD imm8 (AAM runs sequentially in sys_unit to keep ALU2 <=8 LUT levels!)
           prod16  = {8'd0, ah0} * {8'd0, base8};
           al1     = al0 + prod16[7:0];
           bcd_res = {src1_full[31:16], 8'd0, al1};

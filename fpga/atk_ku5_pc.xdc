@@ -1,0 +1,149 @@
+# ==============================================================================
+# ALIENTEK ATK-KU5 (XCKU5P-FFVB676-2-I) Standalone ku5p-x86 PC SoC Constraints
+# Pinouts verified against official ATK-KU5 demos & board-tested reference builds:
+#   - 100 MHz diff clock + 2 GB DDR4 + UART/LED/KEY/FAN + YT8531 GbE RGMII
+#   - Bank 65 1.8V LVDS HDMI OUT (J7, jumper J5 = 1-2)
+#   - Bank 87 LVCMOS33 J16 PS/2 Open-Drain Dual-Mux (J11/J10 KBD, J9/H9 MSE)
+# ==============================================================================
+
+# ── 100 MHz Differential System Clock (-> ddr4_0 MIG) ──
+create_clock -period 10.000 -name sys_clk_p [get_ports sys_clk_p]
+set_property PACKAGE_PIN J23 [get_ports sys_clk_p]
+set_property IOSTANDARD DIFF_HSTL_I_12 [get_ports sys_clk_p]
+set_property IOSTANDARD DIFF_HSTL_I_12 [get_ports sys_clk_n]
+
+# ── Reset, LEDs, CH340E UART, Quiet Fan PWM (Bank 66 LVCMOS12) & Keys (Bank 65 = 1.8V w/ J5=1-2 HDMI!) ──
+set_property -dict {PACKAGE_PIN L23  IOSTANDARD LVCMOS12} [get_ports sys_rst_n]
+set_property -dict {PACKAGE_PIN N22  IOSTANDARD LVCMOS18} [get_ports {key[0]}]
+set_property -dict {PACKAGE_PIN N21  IOSTANDARD LVCMOS18} [get_ports {key[1]}]
+set_property -dict {PACKAGE_PIN G26  IOSTANDARD LVCMOS12} [get_ports {led[0]}]
+set_property -dict {PACKAGE_PIN G25  IOSTANDARD LVCMOS12} [get_ports {led[1]}]
+set_property -dict {PACKAGE_PIN F15  IOSTANDARD LVCMOS12} [get_ports uart_txd]
+set_property -dict {PACKAGE_PIN B16  IOSTANDARD LVCMOS12} [get_ports uart_rxd]
+set_property -dict {PACKAGE_PIN AE18 IOSTANDARD LVCMOS12} [get_ports fan_pwm]
+
+# ── HDMI OUT (J7, Bank 65 1.8V LVDS; jumper J5 MUST be 1-2 = 1.8V!) ──
+set_property -dict {PACKAGE_PIN R20 IOSTANDARD LVDS} [get_ports {tmds_data_p[2]}]
+set_property -dict {PACKAGE_PIN N23 IOSTANDARD LVDS} [get_ports {tmds_data_p[1]}]
+set_property -dict {PACKAGE_PIN R22 IOSTANDARD LVDS} [get_ports {tmds_data_p[0]}]
+set_property -dict {PACKAGE_PIN P20 IOSTANDARD LVDS} [get_ports tmds_clk_p]
+
+# ── Physical J16 PS/2 Open-Drain Bus (Bank 87 LVCMOS33, wired-AND w/ UDP HID) ──
+set_property -dict {PACKAGE_PIN J11 IOSTANDARD LVCMOS33 DRIVE 4 SLEW SLOW PULLTYPE PULLUP} [get_ports {ps2_bus[0]}]
+set_property -dict {PACKAGE_PIN J10 IOSTANDARD LVCMOS33 DRIVE 4 SLEW SLOW PULLTYPE PULLUP} [get_ports {ps2_bus[1]}]
+set_property -dict {PACKAGE_PIN J9  IOSTANDARD LVCMOS33 DRIVE 4 SLEW SLOW PULLTYPE PULLUP} [get_ports {ps2_bus[2]}]
+set_property -dict {PACKAGE_PIN H9  IOSTANDARD LVCMOS33 DRIVE 4 SLEW SLOW PULLTYPE PULLUP} [get_ports {ps2_bus[3]}]
+
+# ── YT8531 Gigabit Ethernet RGMII (Bank 87 LVCMOS33) ──
+create_clock -period 8.000 -name eth_rxc [get_ports eth_rxc]
+set_property -dict {PACKAGE_PIN G12 IOSTANDARD LVCMOS33} [get_ports eth_rxc]
+set_property -dict {PACKAGE_PIN F12 IOSTANDARD LVCMOS33} [get_ports eth_rx_ctl]
+set_property -dict {PACKAGE_PIN F14 IOSTANDARD LVCMOS33} [get_ports {eth_rxd[0]}]
+set_property -dict {PACKAGE_PIN F13 IOSTANDARD LVCMOS33} [get_ports {eth_rxd[1]}]
+set_property -dict {PACKAGE_PIN H14 IOSTANDARD LVCMOS33} [get_ports {eth_rxd[2]}]
+set_property -dict {PACKAGE_PIN G14 IOSTANDARD LVCMOS33} [get_ports {eth_rxd[3]}]
+set_property -dict {PACKAGE_PIN H12 IOSTANDARD LVCMOS33} [get_ports eth_txc]
+set_property -dict {PACKAGE_PIN J12 IOSTANDARD LVCMOS33} [get_ports eth_tx_ctl]
+set_property -dict {PACKAGE_PIN H13 IOSTANDARD LVCMOS33} [get_ports {eth_txd[0]}]
+set_property -dict {PACKAGE_PIN J13 IOSTANDARD LVCMOS33} [get_ports {eth_txd[1]}]
+set_property -dict {PACKAGE_PIN J14 IOSTANDARD LVCMOS33} [get_ports {eth_txd[2]}]
+set_property -dict {PACKAGE_PIN J15 IOSTANDARD LVCMOS33} [get_ports {eth_txd[3]}]
+set_property -dict {PACKAGE_PIN D14 IOSTANDARD LVCMOS33} [get_ports eth_rst_n]
+set_property -dict {PACKAGE_PIN E12 IOSTANDARD LVCMOS33} [get_ports eth_mdc]
+set_property -dict {PACKAGE_PIN E13 IOSTANDARD LVCMOS33} [get_ports eth_mdio]
+set_property CLOCK_DEDICATED_ROUTE FALSE [get_nets -hier -filter {NAME =~ *eth_rxc*IBUF*}]
+
+# ── 2 GB 32-bit DDR4 Pins (Bank 66 / Bank 67, ATK-KU5 18_top_ddr4_rw.xdc) ──
+set_property PACKAGE_PIN D25 [get_ports c0_ddr4_act_n]
+set_property PACKAGE_PIN H22 [get_ports {c0_ddr4_adr[0]}]
+set_property PACKAGE_PIN C26 [get_ports {c0_ddr4_adr[1]}]
+set_property PACKAGE_PIN F23 [get_ports {c0_ddr4_adr[2]}]
+set_property PACKAGE_PIN F25 [get_ports {c0_ddr4_adr[3]}]
+set_property PACKAGE_PIN E26 [get_ports {c0_ddr4_adr[4]}]
+set_property PACKAGE_PIN J25 [get_ports {c0_ddr4_adr[5]}]
+set_property PACKAGE_PIN D26 [get_ports {c0_ddr4_adr[6]}]
+set_property PACKAGE_PIN K23 [get_ports {c0_ddr4_adr[7]}]
+set_property PACKAGE_PIN B25 [get_ports {c0_ddr4_adr[8]}]
+set_property PACKAGE_PIN G24 [get_ports {c0_ddr4_adr[9]}]
+set_property PACKAGE_PIN E25 [get_ports {c0_ddr4_adr[10]}]
+set_property PACKAGE_PIN B26 [get_ports {c0_ddr4_adr[11]}]
+set_property PACKAGE_PIN H23 [get_ports {c0_ddr4_adr[12]}]
+set_property PACKAGE_PIN L25 [get_ports {c0_ddr4_adr[13]}]
+set_property PACKAGE_PIN K26 [get_ports {c0_ddr4_adr[14]}]
+set_property PACKAGE_PIN M25 [get_ports {c0_ddr4_adr[15]}]
+set_property PACKAGE_PIN M26 [get_ports {c0_ddr4_adr[16]}]
+set_property PACKAGE_PIN H21 [get_ports {c0_ddr4_ba[0]}]
+set_property PACKAGE_PIN L24 [get_ports {c0_ddr4_ba[1]}]
+set_property PACKAGE_PIN F24 [get_ports {c0_ddr4_bg[0]}]
+set_property PACKAGE_PIN H24 [get_ports {c0_ddr4_cke[0]}]
+set_property PACKAGE_PIN H26 [get_ports {c0_ddr4_odt[0]}]
+set_property PACKAGE_PIN D24 [get_ports {c0_ddr4_cs_n[0]}]
+set_property PACKAGE_PIN D23 [get_ports {c0_ddr4_ck_t[0]}]
+set_property PACKAGE_PIN J26 [get_ports c0_ddr4_reset_n]
+set_property PACKAGE_PIN G15 [get_ports {c0_ddr4_dm_dbi_n[0]}]
+set_property PACKAGE_PIN H18 [get_ports {c0_ddr4_dm_dbi_n[1]}]
+set_property PACKAGE_PIN C18 [get_ports {c0_ddr4_dm_dbi_n[2]}]
+set_property PACKAGE_PIN A22 [get_ports {c0_ddr4_dm_dbi_n[3]}]
+set_property PACKAGE_PIN G17 [get_ports {c0_ddr4_dq[0]}]
+set_property PACKAGE_PIN H17 [get_ports {c0_ddr4_dq[1]}]
+set_property PACKAGE_PIN D15 [get_ports {c0_ddr4_dq[2]}]
+set_property PACKAGE_PIN E15 [get_ports {c0_ddr4_dq[3]}]
+set_property PACKAGE_PIN G16 [get_ports {c0_ddr4_dq[4]}]
+set_property PACKAGE_PIN H16 [get_ports {c0_ddr4_dq[5]}]
+set_property PACKAGE_PIN C16 [get_ports {c0_ddr4_dq[6]}]
+set_property PACKAGE_PIN D16 [get_ports {c0_ddr4_dq[7]}]
+set_property PACKAGE_PIN F19 [get_ports {c0_ddr4_dq[8]}]
+set_property PACKAGE_PIN F18 [get_ports {c0_ddr4_dq[9]}]
+set_property PACKAGE_PIN G21 [get_ports {c0_ddr4_dq[10]}]
+set_property PACKAGE_PIN G20 [get_ports {c0_ddr4_dq[11]}]
+set_property PACKAGE_PIN D18 [get_ports {c0_ddr4_dq[12]}]
+set_property PACKAGE_PIN E18 [get_ports {c0_ddr4_dq[13]}]
+set_property PACKAGE_PIN D20 [get_ports {c0_ddr4_dq[14]}]
+set_property PACKAGE_PIN D19 [get_ports {c0_ddr4_dq[15]}]
+set_property PACKAGE_PIN B20 [get_ports {c0_ddr4_dq[16]}]
+set_property PACKAGE_PIN B19 [get_ports {c0_ddr4_dq[17]}]
+set_property PACKAGE_PIN B17 [get_ports {c0_ddr4_dq[18]}]
+set_property PACKAGE_PIN C17 [get_ports {c0_ddr4_dq[19]}]
+set_property PACKAGE_PIN A15 [get_ports {c0_ddr4_dq[20]}]
+set_property PACKAGE_PIN B15 [get_ports {c0_ddr4_dq[21]}]
+set_property PACKAGE_PIN A20 [get_ports {c0_ddr4_dq[22]}]
+set_property PACKAGE_PIN A19 [get_ports {c0_ddr4_dq[23]}]
+set_property PACKAGE_PIN D21 [get_ports {c0_ddr4_dq[24]}]
+set_property PACKAGE_PIN E21 [get_ports {c0_ddr4_dq[25]}]
+set_property PACKAGE_PIN B24 [get_ports {c0_ddr4_dq[26]}]
+set_property PACKAGE_PIN C23 [get_ports {c0_ddr4_dq[27]}]
+set_property PACKAGE_PIN A25 [get_ports {c0_ddr4_dq[28]}]
+set_property PACKAGE_PIN A24 [get_ports {c0_ddr4_dq[29]}]
+set_property PACKAGE_PIN B22 [get_ports {c0_ddr4_dq[30]}]
+set_property PACKAGE_PIN C22 [get_ports {c0_ddr4_dq[31]}]
+set_property PACKAGE_PIN E16 [get_ports {c0_ddr4_dqs_t[0]}]
+set_property PACKAGE_PIN F20 [get_ports {c0_ddr4_dqs_t[1]}]
+set_property PACKAGE_PIN A17 [get_ports {c0_ddr4_dqs_t[2]}]
+set_property PACKAGE_PIN C21 [get_ports {c0_ddr4_dqs_t[3]}]
+
+# ── Asynchronous Clock Groups (DDR4 UI / 50M / SoC / OPL3 Audio / HDMI pix+5x+2.5x / RGMII) ──
+# NOTE: u_hdmi_mmcm CLKOUT0 (74.22 MHz pix), CLKOUT1 (371.09 MHz 5x), and u_bufg_25x (185.55 MHz 2.5x)
+# are synchronous inside OSERDESE3 (serializer_10_to_1) and MUST stay in the same clock group!
+set_clock_groups -asynchronous \
+    -group [get_clocks -of_objects [get_pins u_ddr4_0/c0_ddr4_ui_clk]] \
+    -group [get_clocks -of_objects [get_pins u_ddr4_0/addn_ui_clkout1]] \
+    -group [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT0]] \
+    -group [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT1]] \
+    -group [get_clocks -of_objects [get_pins {u_hdmi_mmcm/CLKOUT0 u_hdmi_mmcm/CLKOUT1 u_bufg_25x/O}]] \
+    -group [get_clocks eth_rxc]
+
+# ── Place HDMI MMCM & 5x/2.5x BUFGCE_DIV right inside Bank 65 (Clock Region X0Y1) ──
+# Eliminates inter-region clock skew on OSERDESE3 CLK (5x) vs CLKDIV (2.5x) (UG949).
+set_property LOC MMCM_X0Y1       [get_cells u_hdmi_mmcm]
+set_property LOC BUFGCE_DIV_X0Y4 [get_cells u_bufg_5x]
+set_property LOC BUFGCE_DIV_X0Y5 [get_cells u_bufg_25x]
+set_property CLOCK_DELAY_GROUP hdmi_ser_grp [get_nets -of_objects [get_pins {u_bufg_5x/O u_bufg_25x/O}]]
+set_property USER_CLOCK_ROOT X0Y1           [get_nets -of_objects [get_pins {u_bufg_5x/O u_bufg_25x/O}]]
+
+# ── Allow DDR4 50 MHz addn_ui_clkout1 to drive both u_hdmi_mmcm & u_soc_mmcm via dedicated clock backbone ──
+set_property CLOCK_DEDICATED_ROUTE BACKBONE [get_nets -hier -filter {NAME =~ *u_ddr4_infrastructure/addn_ui_clkout1*}]
+
+# ── Configuration & Bitstream Compression ──
+set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]
+set_property CONFIG_VOLTAGE 1.8 [current_design]
+set_property CFGBVS GND [current_design]

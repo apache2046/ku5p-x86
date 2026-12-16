@@ -1,0 +1,174 @@
+// Dual-port RAM of any size
+module dpram
+ #(  parameter ADRW = 8, // address width (therefore total size is 2**ADRW)
+     parameter DATW = 8, // data width
+     parameter FILE = "", // initialization hex file, optional
+     parameter SSRAM = 0
+  )( input                 clock    , // clock
+     input                 wren_a , // write enable for port A
+     input                 wren_b , // write enable for port B
+     input      [ADRW-1:0] address_a , // address      for port A
+     input      [ADRW-1:0] address_b , // address      for port B
+     input      [DATW-1:0] data_a, // write data   for port A
+     input      [DATW-1:0] data_b, // write data   for port B
+     output reg [DATW-1:0] q_a, // read  data   for port A
+     output reg [DATW-1:0] q_b  // read  data   for port B
+  );
+
+    localparam MEMD = 1 << ADRW;
+
+    // initialize RAM, with zeros if ZERO or file if FILE.
+    integer i;
+
+    reg [DATW-1:0] mem [0:MEMD-1]; // memory array
+    initial
+        if (FILE != "") $readmemh(FILE, mem);
+
+    // PORT A
+    always @(posedge clock) 
+        if (wren_a)
+            mem[address_a] <= data_a;
+
+    always @(posedge clock) 
+        if (!wren_a)
+            q_a <= mem[address_a]; 
+
+    // PORT B
+    always @(posedge clock) 
+        if (wren_b) 
+            mem[address_b] <= data_b;
+
+    always @(posedge clock)
+        if (!wren_b)
+            q_b <= mem[address_b];
+
+endmodule
+
+// Dual-port RAM of any size, with different clocks for each port
+/* verilator lint_off MULTIDRIVEN */
+module dpram_difclk
+ #(  parameter ADRW = 8, // address width (therefore total size is 2**ADRW)
+     parameter DATW = 8, // data width
+     parameter FILE = ""  // initialization hex file, optional
+  )( input                 clk_a,
+     input                 clk_b,
+
+     input      [ADRW-1:0] address_a , // address      for port A
+     input      [DATW-1:0] data_a, // write data   for port A
+     input                 wren_a , // write enable for port A
+     input                 enable_a, // clock enable for port A
+     output     [DATW-1:0] q_a, // read  data   for port A
+
+     input      [ADRW-1:0] address_b , // address      for port B
+     input      [DATW-1:0] data_b, // write data   for port B
+     input                 wren_b , // write enable for port B
+     input                 enable_b, // clock enable for port B
+     output     [DATW-1:0] q_b  // read  data   for port B
+  );
+
+    // Some ao486 blocks leave enable_a/data_b/wren_b unconnected and rely on
+    // the primitive defaults. Treat floating/unknown enables as enabled and
+    // floating/unknown write-enables as deasserted so the simulation model
+    // matches the intended Cyclone V altsyncram behavior more closely.
+    wire enable_a_i = (enable_a == 1'b0) ? 1'b0 : 1'b1;
+    wire enable_b_i = (enable_b == 1'b0) ? 1'b0 : 1'b1;
+    wire wren_a_i   = (wren_a   == 1'b1);
+    wire wren_b_i   = (wren_b   == 1'b1);
+
+`ifdef Z86_XILINX
+    // Xilinx synthesis does not recognize the mixed registered-address /
+    // asynchronous-data template below as a dual-clock RAM. XPM expresses the
+    // same one-clock read latency and no-change-on-write behavior explicitly.
+    xpm_memory_tdpram #(
+        .ADDR_WIDTH_A(ADRW),
+        .ADDR_WIDTH_B(ADRW),
+        .AUTO_SLEEP_TIME(0),
+        .BYTE_WRITE_WIDTH_A(DATW),
+        .BYTE_WRITE_WIDTH_B(DATW),
+        .CLOCKING_MODE("independent_clock"),
+        .ECC_MODE("no_ecc"),
+        .MEMORY_INIT_FILE(FILE == "" ? "none" : FILE),
+        .MEMORY_INIT_PARAM(""),
+        .MEMORY_OPTIMIZATION("true"),
+        .MEMORY_PRIMITIVE("auto"),
+        .MEMORY_SIZE(DATW * (1 << ADRW)),
+        .MESSAGE_CONTROL(0),
+        .READ_DATA_WIDTH_A(DATW),
+        .READ_DATA_WIDTH_B(DATW),
+        .READ_LATENCY_A(1),
+        .READ_LATENCY_B(1),
+        .READ_RESET_VALUE_A("0"),
+        .READ_RESET_VALUE_B("0"),
+        .RST_MODE_A("SYNC"),
+        .RST_MODE_B("SYNC"),
+        .SIM_ASSERT_CHK(0),
+        .USE_EMBEDDED_CONSTRAINT(0),
+        .USE_MEM_INIT(1),
+        .WAKEUP_TIME("disable_sleep"),
+        .WRITE_DATA_WIDTH_A(DATW),
+        .WRITE_DATA_WIDTH_B(DATW),
+        .WRITE_MODE_A("no_change"),
+        .WRITE_MODE_B("no_change")
+    ) ram (
+        .clka(clk_a),
+        .ena(enable_a_i),
+        .wea(wren_a_i),
+        .addra(address_a),
+        .dina(data_a),
+        .douta(q_a),
+        .regcea(1'b1),
+        .rsta(1'b0),
+        .clkb(clk_b),
+        .enb(enable_b_i),
+        .web(wren_b_i),
+        .addrb(address_b),
+        .dinb(data_b),
+        .doutb(q_b),
+        .regceb(1'b1),
+        .rstb(1'b0),
+        .sleep(1'b0),
+        .injectsbiterra(1'b0),
+        .injectdbiterra(1'b0),
+        .injectsbiterrb(1'b0),
+        .injectdbiterrb(1'b0),
+        .sbiterra(),
+        .dbiterra(),
+        .sbiterrb(),
+        .dbiterrb()
+    );
+`else
+    localparam MEMD = 1 << ADRW;
+
+    // initialize RAM, with zeros if ZERO or file if FILE.
+    integer i;
+
+    reg [DATW-1:0] q_a_r;
+    reg [ADRW-1:0] address_b_r;
+    assign q_a = q_a_r;
+    assign q_b = mem[address_b_r];
+
+    reg [DATW-1:0] mem [0:MEMD-1]; // memory array
+    initial
+        if (FILE != "") $readmemh(FILE, mem);
+
+    // PORT A
+    always @(posedge clk_a) 
+        if (wren_a_i)
+            mem[address_a] <= data_a;
+
+    always @(posedge clk_a) 
+        if (enable_a_i && !wren_a_i)
+            q_a_r <= mem[address_a]; 
+
+    // PORT B
+    always @(posedge clk_b) 
+        if (wren_b_i) 
+            mem[address_b] <= data_b;
+
+    always @(posedge clk_b)
+        if (enable_b_i)
+            address_b_r <= address_b;
+`endif
+
+endmodule
+/* verilator lint_on MULTIDRIVEN */

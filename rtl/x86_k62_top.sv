@@ -38,6 +38,23 @@ module x86_k62_top (
   output logic [31:0]  ext_io_wdata,
   input  logic [31:0]  ext_io_rdata,
   input  logic         ext_io_ack,
+  // External Uncached MMIO Bus (when ext_mmio_en=1: VGA 0xA0000-BFFFF & PCI/S3 >= 0xC000_0000)
+  input  logic         ext_mmio_en,
+  output logic         ext_mmio_req,
+  output logic         ext_mmio_wr,
+  output logic [31:0]  ext_mmio_addr,
+  output logic [31:0]  ext_mmio_wdata,
+  output logic [3:0]   ext_mmio_be,
+  input  logic         ext_mmio_ack,
+  input  logic [31:0]  ext_mmio_rdata,
+  // Coherent DMA Snoop Port (for SB16 8237 DMA / Floppy DMA -> coherent L1D/L2!)
+  input  logic         dma_req,
+  input  logic         dma_wr,
+  input  logic [31:0]  dma_addr,
+  input  logic [31:0]  dma_wdata,
+  input  logic [3:0]   dma_be,
+  output logic         dma_ack,
+  output logic [31:0]  dma_rdata,
   // Optional 1-cycle Architectural State Injection (for 86Box JSON single-step harness)
   input  logic         init_we,
   input  logic         init_gpr_en,
@@ -314,6 +331,12 @@ module x86_k62_top (
   logic [15:0]        mmu_dw_pf_err;
   logic               mmu_ptw_req, mmu_ptw_wr, mmu_ptw_ack, mmu_hold_l1d;
   logic [31:0]        mmu_ptw_addr, mmu_ptw_wdata, mmu_ptw_rdata;
+  logic [ROB_BITS-1:0] mmio_rob_head;
+  logic               mmio_rob_head_v;
+  logic               lsu_mmio_req, lsu_mmio_wr;
+  logic [31:0]        lsu_mmio_addr, lsu_mmio_wdata;
+  logic [3:0]         lsu_mmio_be;
+  logic               dma_grant_q;
   seg_desc_t          sys_seg_out [0:5], sys_ldtr_out, sys_tr_out;
   seg_desc_t          init_segs_arr [0:5], init_ldtr_s, init_tr_s;
   logic [31:0]        init_gpr_arr [0:7];
@@ -405,25 +428,37 @@ module x86_k62_top (
       pit_rdata = {24'd0, pit_hi ? pit_cnt[15:8] : pit_cnt[7:0]};
   end
 
-  // Shared Coherent u_mmu PTW / u_sys <-> u_l1d Memory Bridge (mutually exclusive; ROB/LSU idle!)
+  // Shared Coherent u_mmu PTW / u_sys / Coherent DMA <-> u_l1d Memory Bridge
   typedef enum logic [1:0] { SM_IDLE = 2'd0, SM_LD_S1 = 2'd1, SM_LD_MISS = 2'd2, SM_ST_WAIT = 2'd3 } sm_st_t;
   sm_st_t sm_st_q;
   logic   sys_l1d_ld_req, sys_l1d_st_req, br_ack;
+  wire        sys_is_mmio_w = ext_mmio_en && ((sys_mem_addr[31:17] == 15'h0005) || (sys_mem_addr[31:30] == 2'b11));
+  wire        sys_mem_ram_req = sys_mem_req && !sys_is_mmio_w;
+  wire        sys_mem_mmio_req = sys_mem_req && sys_is_mmio_w;
   wire        br_is_ptw  = mmu_hold_l1d;
-  wire        br_req     = br_is_ptw ? mmu_ptw_req   : sys_mem_req;
-  wire        br_wr      = br_is_ptw ? mmu_ptw_wr    : sys_mem_wr;
-  wire [31:0] br_addr    = br_is_ptw ? mmu_ptw_addr  : sys_mem_addr;
-  wire [31:0] br_wdata   = br_is_ptw ? mmu_ptw_wdata : sys_mem_wdata;
-  wire [3:0]  br_be      = br_is_ptw ? 4'b1111       : sys_mem_be;
+  wire        br_is_dma  = !br_is_ptw && dma_grant_q;
+  wire        br_req     = br_is_ptw ? mmu_ptw_req   : br_is_dma ? dma_req   : sys_mem_ram_req;
+  wire        br_wr      = br_is_ptw ? mmu_ptw_wr    : br_is_dma ? dma_wr    : sys_mem_wr;
+  wire [31:0] br_addr    = br_is_ptw ? mmu_ptw_addr  : br_is_dma ? dma_addr  : sys_mem_addr;
+  wire [31:0] br_wdata   = br_is_ptw ? mmu_ptw_wdata : br_is_dma ? dma_wdata : sys_mem_wdata;
+  wire [3:0]  br_be      = br_is_ptw ? 4'b1111       : br_is_dma ? dma_be    : sys_mem_be;
   wire        sys_use_l1d = br_req || (sm_st_q != SM_IDLE);
   wire [31:0] a20_mask = {11'h7FF, ~ext_a20m, 20'hFFFFF};
+
+  // Mux LSU & sys_unit onto External MMIO Bus (mutually exclusive: sys_unit only runs when LSU drained!)
+  assign ext_mmio_req   = sys_mem_mmio_req ? 1'b1          : lsu_mmio_req;
+  assign ext_mmio_wr    = sys_mem_mmio_req ? sys_mem_wr    : lsu_mmio_wr;
+  assign ext_mmio_addr  = sys_mem_mmio_req ? sys_mem_addr  : lsu_mmio_addr;
+  assign ext_mmio_wdata = sys_mem_mmio_req ? sys_mem_wdata : lsu_mmio_wdata;
+  assign ext_mmio_be    = sys_mem_mmio_req ? sys_mem_be    : lsu_mmio_be;
 
   always_comb begin
     sys_l1d_ld_req = 1'b0;
     sys_l1d_st_req = 1'b0;
     br_ack         = 1'b0;
-    sys_mem_rdata  = l1d_ld_resp_rdata;
+    sys_mem_rdata  = sys_mem_mmio_req ? ext_mmio_rdata : l1d_ld_resp_rdata;
     mmu_ptw_rdata  = l1d_ld_resp_rdata;
+    dma_rdata      = l1d_ld_resp_rdata;
     case (sm_st_q)
       SM_IDLE: begin
         if (br_req && !l1d_busy) begin
@@ -448,13 +483,23 @@ module x86_k62_top (
       end
     endcase
   end
-  assign sys_mem_ack = !br_is_ptw && br_ack;
+  assign sys_mem_ack = sys_mem_mmio_req ? ext_mmio_ack : (!br_is_ptw && !br_is_dma && br_ack);
   assign mmu_ptw_ack =  br_is_ptw && br_ack;
+  assign dma_ack     =  br_is_dma && br_ack;
 
   always_ff @(posedge clk) begin
     if (rst) begin
-      sm_st_q <= SM_IDLE;
+      sm_st_q     <= SM_IDLE;
+      dma_grant_q <= 1'b0;
     end else begin
+      if (!dma_grant_q) begin
+        if (dma_req && !sys_unit_hold_l1d && !mmu_hold_l1d && !l1d_busy &&
+            !lsu_l1d_ld_req && !lsu_l1d_st_req && (sm_st_q == SM_IDLE))
+          dma_grant_q <= 1'b1;
+      end else if (dma_ack || !dma_req) begin
+        dma_grant_q <= 1'b0;
+      end
+
       case (sm_st_q)
         SM_IDLE: begin
           if (br_req && !l1d_busy) begin
@@ -1099,6 +1144,8 @@ module x86_k62_top (
     .fe_pf_eip(fe_pf_eip),
     .fe_pf_straddle(fe_pf_straddle),
     .be_if_drained(be_if_drained),
+    .mmio_rob_head(mmio_rob_head),
+    .mmio_rob_head_v(mmio_rob_head_v),
     .arch_spazo_cf(arch_spazo_cf),
     .arch_fpcw(arch_fpcw),
     .arch_fpcc(arch_fpcc),
@@ -1212,7 +1259,17 @@ module x86_k62_top (
     .l1d_st_hi_wdata(lsu_l1d_st_hi_wdata),
     .l1d_st_hi_be(lsu_l1d_st_hi_be),
     .l1d_st_ack(sys_use_l1d ? 1'b0 : l1d_st_ack),
-    .l1d_busy(l1d_busy || sys_unit_hold_l1d || mmu_hold_l1d),
+    .l1d_busy(l1d_busy || sys_unit_hold_l1d || mmu_hold_l1d || dma_req || dma_grant_q),
+    .ext_mmio_en(ext_mmio_en),
+    .mmio_rob_head(mmio_rob_head),
+    .mmio_rob_head_v(mmio_rob_head_v),
+    .mmio_req(lsu_mmio_req),
+    .mmio_wr(lsu_mmio_wr),
+    .mmio_addr(lsu_mmio_addr),
+    .mmio_wdata(lsu_mmio_wdata),
+    .mmio_be(lsu_mmio_be),
+    .mmio_ack(sys_mem_mmio_req ? 1'b0 : ext_mmio_ack),
+    .mmio_rdata(ext_mmio_rdata),
     .ld_wake_v(ld_wake_v),
     .ld_wake_prd(ld_wake_prd),
     .ld_s1_will_wb(ld_s1_will_wb),

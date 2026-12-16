@@ -580,27 +580,16 @@ module ucode_seq (
 
         // ------------------------------------------------------------------
         // 6C / 6D: INSB / INSW / INSD (single & REP)
+        // Always pre-probe [ES:EDI] write permission & DTLB (UOP_ST cc=4'd15, no SQ write)
+        // BEFORE UOP_IN so a cross-page DTLB miss or #PF/#GP faults/walks BEFORE popping
+        // a word from a side-effecting I/O FIFO port (e.g. IDE 0x1F0)!
         // ------------------------------------------------------------------
         8'h6C, 8'h6D: begin
           if (!has_rep) begin
-            uc_u[0]       = mk_u(UOP_IN, FU_SYS);
-            uc_u[0].width = str_w; uc_u[0].rs2 = REG_EDX; uc_u[0].rd = REG_T0;
-
-            uc_u[1]          = mk_u(UOP_ST, FU_ST);
-            uc_u[1].width    = str_w; uc_u[1].has_base = 1'b1; uc_u[1].rs1 = REG_EDI;
-            uc_u[1].rs2      = REG_T0; uc_u[1].seg_id = SEG_ES; uc_u[1].addr16 = a16;
-
-            uc_u[2]             = mk_u(UOP_ADD, FU_ALU);
-            uc_u[2].width       = addr_w; uc_u[2].rs1 = REG_EDI; uc_u[2].rd = REG_EDI;
-            uc_u[2].use_imm     = 1'b1; uc_u[2].imm = step;
-            uc_u[2].is_last_uop = 1'b1;
-
-            uc_n       = 3'd3;
-            uc_next_st = 3'd0;
-            uc_done    = 1'b1;
-          end else begin
             if (st == 3'd0) begin
-              uc_u[0]       = mk_jcx_exit();
+              uc_u[0]          = mk_u(UOP_ST, FU_ST);
+              uc_u[0].width    = str_w; uc_u[0].has_base = 1'b1; uc_u[0].rs1 = REG_EDI;
+              uc_u[0].rs2      = REG_NONE; uc_u[0].cc = 4'd15; uc_u[0].seg_id = SEG_ES; uc_u[0].addr16 = a16;
 
               uc_u[1]       = mk_u(UOP_IN, FU_SYS);
               uc_u[1].width = str_w; uc_u[1].rs2 = REG_EDX; uc_u[1].rd = REG_T0;
@@ -613,17 +602,45 @@ module ucode_seq (
               uc_next_st = 3'd1;
               uc_done    = 1'b0;
             end else begin
-              uc_u[0]         = mk_u(UOP_ADD, FU_ALU);
-              uc_u[0].width   = addr_w; uc_u[0].rs1 = REG_EDI; uc_u[0].rd = REG_EDI;
-              uc_u[0].use_imm = 1'b1; uc_u[0].imm = step;
+              uc_u[0]             = mk_u(UOP_ADD, FU_ALU);
+              uc_u[0].width       = addr_w; uc_u[0].rs1 = REG_EDI; uc_u[0].rd = REG_EDI;
+              uc_u[0].use_imm     = 1'b1; uc_u[0].imm = step;
+              uc_u[0].is_last_uop = 1'b1;
 
-              uc_u[1]             = mk_u(UOP_SUB, FU_ALU);
-              uc_u[1].width       = addr_w; uc_u[1].rs1 = REG_ECX; uc_u[1].rd = REG_ECX;
-              uc_u[1].use_imm     = 1'b1; uc_u[1].imm = 32'd1;
-              uc_u[1].next_pc     = pc;
-              uc_u[1].is_last_uop = 1'b1;
+              uc_n       = 3'd1;
+              uc_next_st = 3'd0;
+              uc_done    = 1'b1;
+            end
+          end else begin
+            if (st == 3'd0) begin
+              uc_u[0]       = mk_jcx_exit();
 
-              uc_n       = 3'd2;
+              uc_u[1]          = mk_u(UOP_ST, FU_ST);
+              uc_u[1].width    = str_w; uc_u[1].has_base = 1'b1; uc_u[1].rs1 = REG_EDI;
+              uc_u[1].rs2      = REG_NONE; uc_u[1].cc = 4'd15; uc_u[1].seg_id = SEG_ES; uc_u[1].addr16 = a16;
+
+              uc_u[2]       = mk_u(UOP_IN, FU_SYS);
+              uc_u[2].width = str_w; uc_u[2].rs2 = REG_EDX; uc_u[2].rd = REG_T0;
+
+              uc_n       = 3'd3;
+              uc_next_st = 3'd1;
+              uc_done    = 1'b0;
+            end else begin
+              uc_u[0]          = mk_u(UOP_ST, FU_ST);
+              uc_u[0].width    = str_w; uc_u[0].has_base = 1'b1; uc_u[0].rs1 = REG_EDI;
+              uc_u[0].rs2      = REG_T0; uc_u[0].seg_id = SEG_ES; uc_u[0].addr16 = a16;
+
+              uc_u[1]         = mk_u(UOP_ADD, FU_ALU);
+              uc_u[1].width   = addr_w; uc_u[1].rs1 = REG_EDI; uc_u[1].rd = REG_EDI;
+              uc_u[1].use_imm = 1'b1; uc_u[1].imm = step;
+
+              uc_u[2]             = mk_u(UOP_SUB, FU_ALU);
+              uc_u[2].width       = addr_w; uc_u[2].rs1 = REG_ECX; uc_u[2].rd = REG_ECX;
+              uc_u[2].use_imm     = 1'b1; uc_u[2].imm = 32'd1;
+              uc_u[2].next_pc     = pc;
+              uc_u[2].is_last_uop = 1'b1;
+
+              uc_n       = 3'd3;
               uc_next_st = 3'd0;
               uc_done    = 1'b0;
             end

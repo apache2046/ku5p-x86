@@ -648,6 +648,430 @@ STD_GDT_DATA
     assert sys_st.get("cpl") == "0", f"Should be back at CPL=0: {sys_st}"
 
 
+def test_9_cld_std_ins_irq_race():
+    """Regression for OoO sys_wb_pending_q / UOP_CLD / UOP_STD / INSD + async IRQ arrival race."""
+    asm = PM_GDT_IDT_HELPERS + r"""
+start:
+    ENTER_PM32
+    SET_IDT 0x24, isr_race
+
+    ; Seed scratch IO port 0x80..0x83 with 0xA55A1234
+    mov dx, 0x0080
+    mov eax, 0xA55A1234
+    out dx, eax
+
+    ; Sweep IRQ delay = 1..24 cycles across STD -> CLD -> INSD (catches every cycle phase!)
+    mov ebx, 1
+    sti
+.loop:
+    mov al, bl
+    out 0xF3, al            ; arm IRQ 0x24 in BL cycles
+    mov al, 0x24
+    out 0xF0, al
+    std                     ; UOP_STD (sys_flush!)
+    cld                     ; UOP_CLD (sys_flush!)
+    mov edi, 0x31000
+    mov dword [edi], 0
+    mov dx, 0x0080
+    insd                    ; non-REP INSD (UOP_IN -> REG_T0 + UOP_ST + UOP_ADD EDI)
+    ; Wait until IRQ 0x24 has definitely arrived
+    mov ecx, 32
+.wait:
+    nop
+    dec ecx
+    jnz .wait
+
+    ; Verify INSD wrote exact value & EDI advanced by +4 (DF==0 after CLD!)
+    cmp dword [0x31000], 0xA55A1234
+    jne .fail
+    cmp edi, 0x31004
+    jne .fail
+
+    inc ebx
+    cmp ebx, 25
+    jbe .loop
+
+    mov eax, [irq_cnt]      ; MUST be 25
+    mov edx, 0x99990001
+    EXIT_OK
+
+.fail:
+    mov eax, [irq_cnt]
+    mov edx, 0xBAD00009
+    EXIT_OK
+
+isr_race:
+    ; Verify ISR sees clean stack and can safely modify flags; IRETD restores exact DF!
+    push eax
+    inc dword [irq_cnt]
+    cld
+    pop eax
+    iretd
+
+irq_cnt: dd 0
+STD_GDT_DATA
+"""
+    regs, _, _, _ = assemble_and_run("t9_cld_std_ins_irq_race", asm)
+    assert regs["edx"] == 0x99990001, f"CLD/STD/INSD+IRQ race failed: edx=0x{regs['edx']:08x}, eax={regs['eax']}, ebx={regs['ebx']}"
+    assert regs["eax"] == 25, f"Expected 25 IRQs, got {regs['eax']}"
+
+
+def test_10_les_mem_viol_race():
+    """Regression for mid_insn_q && mem_viol_pend_q deadlock on multi-uop LES/LDS + younger aliasing LD/ST."""
+    asm = PM_GDT_IDT_HELPERS + r"""
+start:
+    ENTER_PM32
+    ; Prepare far pointer [0x32000] = {offset=0x12345678, seg=0x0010}
+    mov dword [0x32000], 0x12345678
+    mov word  [0x32004], 0x0010
+    mov dword [0x32010], 0x11111111
+
+    mov ecx, 64
+.loop:
+    ; Multi-uop LES ends in UOP_SYS_OP (mid_insn_q=1 when ROB head reaches UOP_SYS_OP!)
+    ; Immediately followed by slow-address store + fast-address load to SAME address (triggers mem_viol!)
+    mov ebx, 0x32010
+    les eax, [0x32000]
+    ; Slow dependency chain for store address:
+    mov edx, ebx
+    add edx, 0
+    imul edx, edx, 1
+    mov [edx], ecx          ; slow store to [0x32010]
+    mov esi, [0x32010]      ; fast speculative load from [0x32010] -> mem_viol!
+    cmp eax, 0x12345678
+    jne .fail
+    cmp esi, ecx
+    jne .fail
+    dec ecx
+    jnz .loop
+
+    mov eax, 0xAAAA0010
+    EXIT_OK
+.fail:
+    mov eax, 0xBAD00010
+    EXIT_OK
+STD_GDT_DATA
+"""
+    regs, _, _, _ = assemble_and_run("t10_les_mem_viol_race", asm)
+    assert regs["eax"] == 0xAAAA0010, f"LES+mem_viol race failed: eax=0x{regs['eax']:08x}"
+
+
+def test_11_usys_smc_same_cacheline_stack():
+    """Regression for u_sys stack write hitting L1I-cached code line (DOS CS==SS PUSH Sreg double-exec!)."""
+    asm = r"""
+BITS 16
+ORG 0x1000
+start:
+    ; Real-mode code at CS=0x0000:0x1000..0x107F with SS=0x0000 and SP pointing
+    ; right into the JUST-FETCHED code cache line 0x1000..0x101F (identical to Win98 IO.SYS 0x1C70!).
+    cli
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, 0x1018              ; INSIDE the 32-byte L1I line 0x1000..0x101F just executed!
+    jmp short .run
+    times (0x20 - ($ - $$)) nop
+.run:
+    ; Verify SP is exactly 0x1018 before PUSH CS (u_sys writes [0x1016] -> hits L1I line 0x1000!)
+    mov bx, sp
+    push cs                     ; MUST decrement SP ONCE (0x1018 -> 0x1016), NOT twice!
+    mov cx, sp
+    pop es                      ; SP -> 0x1018
+    mov dx, sp
+    pushf                       ; u_sys writes [0x1016] -> hits L1I line again! SP -> 0x1016
+    mov si, sp
+    popf                        ; SP -> 0x1018
+    mov di, sp
+
+    ; Check all SP snapshots + ES == 0x0000
+    cmp bx, 0x1018
+    jne .fail
+    cmp cx, 0x1016
+    jne .fail
+    cmp dx, 0x1018
+    jne .fail
+    cmp si, 0x1016
+    jne .fail
+    cmp di, 0x1018
+    jne .fail
+    mov ax, es
+    test ax, ax
+    jnz .fail
+
+    mov eax, 0xAAAA0011
+    mov dx, 0xF4
+    out dx, al
+    hlt
+.fail:
+    mov eax, 0xBAD00011
+    mov dx, 0xF4
+    out dx, al
+    hlt
+"""
+    regs, _, _, _ = assemble_and_run("t11_usys_smc_same_cacheline_stack", asm, entry=0x1000)
+    assert regs["eax"] == 0xAAAA0011, (
+        f"u_sys SMC same-cacheline stack failed: eax=0x{regs['eax']:08x} "
+        f"bx=0x{regs['ebx']:04x} cx=0x{regs['ecx']:04x} dx=0x{regs['edx']:04x} "
+        f"si=0x{regs['esi']:04x} di=0x{regs['edi']:04x}"
+    )
+
+
+def test_12_fused_alu_jcc_smc_and_irq():
+    """Regression for macro-fused ALU+Jcc ROB-head precise redirect on SMC & async IRQ (Win98 IO.SYS IsSlash bug!)."""
+    # Part A: Exact Win98 IO.SYS IsSlash race — CALL writes into an L1I-cached code/stack line
+    # right before a uop-cache-hit macro-fused `cmp al, 0x2f; jna .chk_eq`.
+    # If fu.pc pointed to `jna` instead of `cmp`, SMC refetch skips `cmp` and jumps on stale ZF=1!
+    asm_a = r"""
+BITS 16
+ORG 0x1000
+start:
+    cli
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, 0x1018              ; INSIDE the L1I-cached line 0x1000..0x101F!
+    jmp short .run
+    times (0x20 - ($ - $$)) nop
+.run:
+    mov cx, 8
+.loop:
+    mov ax, 0x495c              ; AL='\' (0x5c), AH='I' (0x49)
+    call is_slash               ; 1st call: sets ZF=1, fills uop_cache with fused (cmp+jna)
+    jnz .fail
+    xchg ah, al                 ; AL='I' (0x49), AH='\' (0x5c); ZF is STILL 1!
+    call is_slash               ; 2nd call: CALL pushes into L1I line 0x1016 (SMC!) right before fused (cmp+jna)!
+    jz .fail                    ; MUST be ZF=0!
+    cmp al, 0x49                ; MUST still be 'I' (0x49), NOT overwritten with '\' (0x5c)!
+    jne .fail
+    dec cx
+    jnz .loop
+
+    mov eax, 0xAAAA0012
+    mov dx, 0xF4
+    out dx, al
+    hlt
+.fail:
+    mov eax, 0xBAD00012
+    mov dx, 0xF4
+    out dx, al
+    hlt
+
+align 16
+is_slash:
+    cmp al, 0x2f
+    jna .chk_eq
+    cmp al, 0x5c
+    ret
+.set_bs:
+    mov al, 0x5c
+    ret
+.chk_eq:
+    jz .set_bs
+    ret
+"""
+    regs_a, _, _, _ = assemble_and_run("t12a_fused_smc", asm_a, entry=0x1000)
+    assert regs_a["eax"] == 0xAAAA0012, (
+        f"Macro-fused ALU+Jcc SMC race failed: eax=0x{regs_a['eax']:08x}"
+    )
+
+    # Part B: Async IRQ arriving during a tight macro-fused `cmp edx, 0; je .spin` loop!
+    # Verifies: (1) zero IRQ starvation on a pure macro-fused loop, (2) IRET restarts at CMP (not Jcc).
+    asm_b = PM_GDT_IDT_HELPERS + r"""
+start:
+    ENTER_PM32
+    SET_IDT 0x25, isr_wake
+
+    ; Sweep IRQ arrival phase across a tight fused poll loop + back-to-back fused CMP+Jcc!
+    mov ebx, 1
+    sti
+.outer:
+    xor edx, edx                ; edx = 0 (ISR will set edx = 1)
+    mov al, bl
+    out 0xF3, al                ; arm IRQ 0x25 in BL cycles
+    mov al, 0x25
+    out 0xF0, al
+.spin:
+    cmp edx, 0                  ; macro-fused with `je .spin` in uop_cache!
+    je .spin
+
+    ; Also verify flag re-execution when IRQ hits a non-loop fused CMP+Jcc:
+    ; Set ZF=1 right before fused `cmp eax, 0x2f; jbe .bad` with eax=0x49!
+    mov eax, 0x49
+    xor ecx, ecx                ; sets ZF=1!
+    cmp eax, 0x2f
+    jbe .fail
+    jz .fail
+
+    inc ebx
+    cmp ebx, 16
+    jbe .outer
+
+    mov eax, [wake_cnt]         ; MUST be 16
+    mov edx, 0xAAAA12B0
+    EXIT_OK
+.fail:
+    mov eax, [wake_cnt]
+    mov edx, 0xBAD012B0
+    EXIT_OK
+
+isr_wake:
+    push eax
+    mov edx, 1
+    inc dword [wake_cnt]
+    xor eax, eax                ; clobber flags in ISR (IRETD must restore!)
+    pop eax
+    iretd
+
+wake_cnt: dd 0
+STD_GDT_DATA
+"""
+    regs_b, _, _, _ = assemble_and_run("t12b_fused_irq", asm_b)
+    assert regs_b["edx"] == 0xAAAA12B0 and regs_b["eax"] == 16, (
+        f"Macro-fused ALU+Jcc IRQ test failed: edx=0x{regs_b['edx']:08x} wake_cnt={regs_b['eax']}"
+    )
+
+
+def test_13_cmpxchg8b_rdmsr_wrmsr():
+    """Regression for Win98 CONFIGMG/VMM32 CMPXCHG8B (0F C7 /1), RDMSR (0F 32), WRMSR (0F 30)."""
+    asm = PM_GDT_IDT_HELPERS + r"""
+start:
+    ENTER_PM32
+    SET_IDT 6,  isr_ud
+    SET_IDT 13, isr_gp
+
+    ; --- 1. CMPXCHG8B MATCH (ZF=1, preserves CF=1, updates [mem64] = ECX:EBX) ---
+    mov dword [mem64 + 0], 0x55667788
+    mov dword [mem64 + 4], 0x11223344
+    mov eax, 0x55667788
+    mov edx, 0x11223344
+    mov ebx, 0xEEFF0011
+    mov ecx, 0xAABBCCDD
+    stc                             ; CF=1, ZF=0 before CMPXCHG8B
+    cmpxchg8b [mem64]
+    jnz fail1                       ; MUST set ZF=1
+    jnc fail1                       ; MUST preserve CF=1
+    cmp dword [mem64 + 0], 0xEEFF0011
+    jne fail1
+    cmp dword [mem64 + 4], 0xAABBCCDD
+    jne fail1
+    cmp eax, 0x55667788
+    jne fail1
+    cmp edx, 0x11223344
+    jne fail1
+
+    ; --- 2. CMPXCHG8B MISMATCH (ZF=0, preserves CF=1, loads EDX:EAX = [mem64], mem unchanged) ---
+    mov eax, 0x11111111
+    mov edx, 0x22222222
+    mov ebx, 0x88888888
+    mov ecx, 0x99999999
+    xor esi, esi                    ; sets ZF=1 before CMPXCHG8B
+    stc                             ; sets CF=1
+    cmpxchg8b [mem64]
+    jz  fail2                       ; MUST clear ZF=0
+    jnc fail2                       ; MUST preserve CF=1
+    cmp eax, 0xEEFF0011
+    jne fail2
+    cmp edx, 0xAABBCCDD
+    jne fail2
+    cmp dword [mem64 + 0], 0xEEFF0011
+    jne fail2
+    cmp dword [mem64 + 4], 0xAABBCCDD
+    jne fail2
+
+    ; --- 3. Register form 0F C7 C8 (mod=11, reg=1) MUST raise #UD ---
+    mov dword [ud_seen], 0
+    db 0x0F, 0xC7, 0xC8             ; 3-byte invalid CMPXCHG8B reg -> #UD
+    cmp dword [ud_seen], 1
+    jne fail3
+
+    ; --- 4. Ring 0 WRMSR + RDMSR on TSC (MSR 0x10) and benign MSR 0x8B ---
+    mov ecx, 0x10
+    mov eax, 0x12340000
+    mov edx, 0x00000005
+    wrmsr
+    xor eax, eax
+    xor edx, edx
+    rdmsr
+    cmp edx, 0x00000005
+    jne fail4
+    cmp eax, 0x12340000
+    jb  fail4
+    cmp eax, 0x12348000
+    ja  fail4
+
+    mov ecx, 0x8B
+    mov eax, 0x12345678
+    mov edx, 0x9ABCDEF0
+    wrmsr
+    rdmsr
+    or  eax, edx
+    jnz fail4                       ; benign MSR returns 0:0
+
+    ; --- 5. Ring 3 RDMSR MUST raise #GP(0) ---
+    mov edi, 0x21000
+    mov ecx, 0x68/4
+    xor eax, eax
+    rep stosd
+    mov dword [0x21000 + 4], 0x00027000  ; ESP0
+    mov word  [0x21000 + 8], 0x0010      ; SS0
+    mov word  [0x21000 + 0x66], 0x0068   ; iomap_base
+    mov ax, 0x0028
+    ltr ax
+
+    push dword 0x0023               ; Ring 3 SS
+    push dword 0x0002B000           ; Ring 3 ESP
+    push dword 0x00000002           ; EFLAGS
+    push dword 0x001B               ; Ring 3 CS
+    push dword ring3_rdmsr          ; EIP
+    iretd
+
+ring3_rdmsr:
+    mov ecx, 0x10
+    rdmsr                           ; MUST raise #GP(0) from CPL=3!
+    jmp $
+
+isr_ud:
+    inc dword [ud_seen]
+    add dword [esp], 3              ; skip 3-byte 0F C7 C8
+    iretd
+
+isr_gp:
+    mov ax, 0x0010                  ; reload kernel DS (IRETD to Ring 3 nulled DPL=0 DS!)
+    mov ds, ax
+    mov eax, 0xCAFE1300
+    mov ebx, [esp]                  ; errcode == 0
+    mov ecx, [esp + 8]              ; saved CS == 0x1B
+    mov edx, [ud_seen]              ; == 1
+    EXIT_OK
+
+fail1:
+    mov eax, 0xBAD00001
+    EXIT_OK
+fail2:
+    mov eax, 0xBAD00002
+    EXIT_OK
+fail3:
+    mov eax, 0xBAD00003
+    EXIT_OK
+fail4:
+    mov eax, 0xBAD00004
+    EXIT_OK
+
+align 8
+mem64:   dq 0
+ud_seen: dd 0
+STD_GDT_DATA
+"""
+    regs, sys_st, _, _ = assemble_and_run("t13_cx8_msr", asm)
+    assert regs["eax"] == 0xCAFE1300, f"T13 failed at stage: eax=0x{regs['eax']:08x} regs={regs}"
+    assert regs["ebx"] == 0, f"Ring 3 RDMSR #GP error code mismatch: 0x{regs['ebx']:x}"
+    assert (regs["ecx"] & 0xFFFF) == 0x001B, f"Saved Ring 3 CS mismatch: 0x{regs['ecx']:x}"
+    assert regs["edx"] == 1, f"#UD count mismatch: {regs['edx']}"
+    assert sys_st.get("cpl") == "0", f"Should be back at CPL=0: {sys_st}"
+
+
 TESTS = [
     ("T1_real_to_pm32_and_tables", test_1_real_to_pm32_and_tables),
     ("T2_exc_de_ud_atomic", test_2_exc_de_ud_atomic),
@@ -657,6 +1081,11 @@ TESTS = [
     ("T6_sti_and_mov_ss_shadow", test_6_sti_and_mov_ss_shadow),
     ("T7_a20m_masking", test_7_a20m_masking),
     ("T8_ring3_iopb_ins_outs", test_8_ring3_iopb_ins_outs),
+    ("T9_cld_std_ins_irq_race", test_9_cld_std_ins_irq_race),
+    ("T10_les_mem_viol_race", test_10_les_mem_viol_race),
+    ("T11_usys_smc_same_cacheline_stack", test_11_usys_smc_same_cacheline_stack),
+    ("T12_fused_alu_jcc_smc_and_irq", test_12_fused_alu_jcc_smc_and_irq),
+    ("T13_cmpxchg8b_rdmsr_wrmsr", test_13_cmpxchg8b_rdmsr_wrmsr),
 ]
 
 

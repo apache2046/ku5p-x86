@@ -1,6 +1,11 @@
 # Verilator & C++ build outputs
 sim/obj_dir/
+sim/obj_*/
 sim/tb_k62
+sim/tb_udp_client
+sim/tb_hdmi_av
+soc/sim/obj_dir/
+soc/sim/tb_pc_soc
 *.o
 *.d
 *.pe
@@ -20,8 +25,20 @@ synth/*.log
 synth/*.str
 synth/clockInfo.txt
 synth/cong/
+fpga/out_*/
+fpga/.Xil/
+fpga/.tmpCRC/
+fpga/*.jou
+fpga/*.log
+fpga/*.str
+fpga/clockInfo.txt
+fpga/cong/
+fpga/iter_*_CongestedCLBsAndNets.txt
+fpga/tight_setup_hold_pins.txt
+fpga/ip/
 *.dcp
 *.bit
+*.ltx
 
 # OS junk
 .DS_Store

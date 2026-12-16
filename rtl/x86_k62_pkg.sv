@@ -221,7 +221,9 @@ package x86_k62_pkg;
     SYS_IN_OP      = 6'd53,  // Port IN with IOPL/IOPB check
     SYS_OUT_OP     = 6'd54,  // Port OUT with IOPL/IOPB check
     SYS_EXC_TRAP   = 6'd55,  // Architectural exception vectoring (from ROB head)
-    SYS_EXT_INTR   = 6'd56   // External INTR / NMI delivery
+    SYS_EXT_INTR   = 6'd56,  // External INTR / NMI delivery
+    SYS_AAM        = 6'd57,  // AAM imm8 (8-cycle sequential div in sys_unit -> 0 critical path in ALU2!)
+    SYS_CMPXCHG8B  = 6'd58   // 0F C7 /1 CMPXCHG8B m64 (required by Win98 VMM32/NTKERN when CPUID.CX8=1!)
   } sys_subop_t;
 
   // Internal RISC86 Micro-Operation Opcodes (7-bit for clean system/x87/ALU2 expansion)

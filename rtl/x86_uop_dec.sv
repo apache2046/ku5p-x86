@@ -424,8 +424,16 @@ module x86_uop_dec #(
             u_cnt = 3'd1;
           end
 
+          8'h30: if (!SIMPLE_ONLY) begin // 0F 30 WRMSR
+            u[0] = mk_sys(SYS_WRMSR, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
+          end
+
           8'h31: if (!SIMPLE_ONLY) begin // 0F 31 RDTSC
             u[0] = mk_sys(SYS_RDTSC, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
+          end
+
+          8'h32: if (!SIMPLE_ONLY) begin // 0F 32 RDMSR
+            u[0] = mk_sys(SYS_RDMSR, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
           end
 
           8'b0100_????: begin // 0F 40..4F CMOVcc r, r/m (reuses predicated UOP_MOV!)
@@ -853,6 +861,21 @@ module x86_uop_dec #(
               u[n].rd           = map_reg(reg_f, xw);
               u[n].rd_hi8       = map_hi8(reg_f, xw); n++;
               u_cnt             = n;
+            end
+          end
+
+          8'hC7: if (!SIMPLE_ONLY) begin // 0F C7 /1 CMPXCHG8B m64
+            if (is_mem && (reg_f == 3'd1)) begin
+              u[0]        = mk_lea(REG_T2);
+              u[1]        = mk_sys(SYS_CMPXCHG8B, 3'd0, 3'd0, 1'b1, 16'd0);
+              u[1].rs1    = REG_T2;
+              u[1].seg_id = eff_mrm_seg;
+              u[1].addr16 = addr16;
+              u_cnt       = 3'd2;
+            end else begin
+              u[0]     = mk_uop(UOP_FAULT, FU_SYS);
+              u[0].imm = {27'd0, EXC_UD};
+              u_cnt    = 3'd1;
             end
           end
 
@@ -1703,15 +1726,18 @@ module x86_uop_dec #(
             u_cnt = 3'd1;
           end
 
-          // AAM imm8 (D4) / AAD imm8 (D5)
+          // AAM imm8 (D4 -> sequential SYS_AAM in sys_unit) / AAD imm8 (D5 -> ALU2 UOP_BCD)
           8'hD4, 8'hD5: if (!SIMPLE_ONLY) begin
             if ((op == 8'hD4) && (imm[7:0] == 8'd0)) begin
               u[0]     = mk_uop(UOP_FAULT, FU_SYS);
               u[0].imm = {27'd0, EXC_DE};
               u_cnt    = 3'd1;
+            end else if (op == 8'hD4) begin
+              u[0]     = mk_sys(SYS_AAM, 3'd0, 3'd0, 1'b0, {8'd0, imm[7:0]});
+              u_cnt    = 3'd1;
             end else begin
               u[0]              = mk_uop(UOP_BCD, FU_ALU);
-              u[0].cc           = (op == 8'hD4) ? 4'd4 : 4'd5;
+              u[0].cc           = 4'd5;
               u[0].rs1          = REG_EAX;
               u[0].rd           = REG_EAX;
               u[0].use_imm      = 1'b1;

@@ -191,8 +191,13 @@ module x87_trans (
     ST_ATAN_QUAD  = 5'd14, // Reconstruct FPATAN quadrant
     ST_F2XM1_PRE  = 5'd15, // Capture |a|*ln2 -> small-arg F2XM1 Horner
     ST_LOG2P1_PRE = 5'd16, // Capture |a|*log2e -> small-arg FLOG2P1 Horner
-    ST_NORM       = 5'd17, // 96-bit normalize + subnormal/exp check
-    ST_ROUND      = 5'd18  // Final ext80 rounding -> done=1
+    ST_NORM        = 5'd17, // 96-bit normalize + subnormal/exp check
+    ST_ROUND       = 5'd18, // Final ext80 rounding -> done=1
+    ST_UNPACK      = 5'd19, // 1-cycle pre-normalize pipeline stage (cuts 36-level ST_PREP path!)
+    ST_LOG2P1_NORM = 5'd20, // Reuse shared clz96/shift for FLOG2P1 -10 <= ea <= -1
+    ST_PH_ABS      = 5'd21, // Payne-Hanek 208-bit 2's complement abs (breaks 36-level ST_PH_ALIGN)
+    ST_PH_CLZ      = 5'd22, // Payne-Hanek clz208 + zero check
+    ST_PH_NORM     = 5'd23  // Payne-Hanek 208-bit normalize shift -> ST_MUL_PREP
   } st_t;
 
   st_t st_q, mul_ret_q, div_ret_q;
@@ -417,21 +422,27 @@ module x87_trans (
               fa_q       <= fa;
               fb_q       <= fb;
               fin_fpcc_q <= 4'd0;
-              st_q       <= ST_PREP;
+              st_q       <= ST_UNPACK;
             end
           end
 
           // ------------------------------------------------------------------
-          // ST_PREP: Special cases + input normalization + algorithm launch
+          // ST_UNPACK: Register 64-bit CLZ + normalized mantissas/exponents
           // ------------------------------------------------------------------
-          ST_PREP: begin
+          ST_UNPACK: begin
             sa_q <= fa_q[79];
             sb_q <= fb_q[79];
             ma_q <= prep_ma;
             mb_q <= prep_mb;
             ea_q <= prep_ea;
             eb_q <= prep_eb;
+            st_q <= ST_PREP;
+          end
 
+          // ------------------------------------------------------------------
+          // ST_PREP: Special cases + algorithm launch (uses registered ma_q/ea_q!)
+          // ------------------------------------------------------------------
+          ST_PREP: begin
             case (op_q)
               // ---- FPREM (0) & FPREM1 (1) ----
               3'd0, 3'd1: begin
@@ -443,13 +454,13 @@ module x87_trans (
                   res <= fa_q; fpcc_out <= 4'd0; done <= 1'b1; st_q <= ST_IDLE;
                 end else begin
                   logic signed [17:0] ed;
-                  ed = prep_ea - prep_eb;
+                  ed = ea_q - eb_q;
                   if (ed < 18'sd0) begin
-                    if ((op_q == 3'd1) && (ed == -18'sd1) && (prep_ma > prep_mb)) begin
+                    if ((op_q == 3'd1) && (ed == -18'sd1) && (ma_q > mb_q)) begin
                       // FPREM1: |b|/2 < |a| < |b| -> Q = 1, rem = -sgn(a)*(|b| - |a|)
                       fin_sgn_q  <= ~fa_q[79];
-                      fin_exp_q  <= prep_eb;
-                      fin_mag_q  <= {15'd0, prep_mb - (prep_ma >> 1), 17'd0};
+                      fin_exp_q  <= eb_q;
+                      fin_mag_q  <= {15'd0, mb_q - (ma_q >> 1), 17'd0};
                       fin_fpcc_q <= 4'b0010; // Q=1 -> C3=0, C2=0, C1=1, C0=0
                       st_q       <= ST_NORM;
                     end else begin
@@ -457,20 +468,20 @@ module x87_trans (
                     end
                   end else if (ed >= 18'sd64) begin
                     // Partial reduction: N = 63 shifts (64 iterations)
-                    rem_r_q       <= {1'b0, prep_ma};
-                    rem_b_q       <= prep_mb;
+                    rem_r_q       <= {1'b0, ma_q};
+                    rem_b_q       <= mb_q;
                     rem_cnt_q     <= 7'd64;
                     rem_q3_q      <= 3'd0;
                     rem_partial_q <= 1'b1;
-                    rem_exp_q     <= prep_ea - 18'sd63;
+                    rem_exp_q     <= ea_q - 18'sd63;
                     st_q          <= ST_FPREM_LOOP;
                   end else begin
-                    rem_r_q       <= {1'b0, prep_ma};
-                    rem_b_q       <= prep_mb;
+                    rem_r_q       <= {1'b0, ma_q};
+                    rem_b_q       <= mb_q;
                     rem_cnt_q     <= 7'(ed[5:0]) + 7'd1;
                     rem_q3_q      <= 3'd0;
                     rem_partial_q <= 1'b0;
-                    rem_exp_q     <= prep_eb;
+                    rem_exp_q     <= eb_q;
                     st_q          <= ST_FPREM_LOOP;
                   end
                 end
@@ -484,38 +495,38 @@ module x87_trans (
                   res <= EXT80_QNAN; fpcc_out <= 4'd0; done <= 1'b1; st_q <= ST_IDLE;
                 end else if (is_zero(fa_q)) begin
                   res <= (op_q == 3'd3) ? EXT80_ONE : fa_q; fpcc_out <= 4'd0; done <= 1'b1; st_q <= ST_IDLE;
-                end else if (prep_ea >= 18'sd63) begin
+                end else if (ea_q >= 18'sd63) begin
                   // Out of range (|x| >= 2^63): set C2=1 and leave ST(0) unchanged!
                   res <= fa_q; fpcc_out <= 4'b0100; done <= 1'b1; st_q <= ST_IDLE;
-                end else if (prep_ea <= -18'sd11) begin
+                end else if (ea_q <= -18'sd11) begin
                   // Fast small-arg path (|x| < 2^-10)
                   quad_q     <= 2'd0;
                   r_sgn_q    <= 1'b0;
                   need_cos_q <= (op_q == 3'd3);
                   fin_sgn_q  <= (op_q == 3'd2) ? fa_q[79] : 1'b0;
                   fin_fpcc_q <= 4'd0;
-                  if (prep_ea <= -18'sd40) begin
+                  if (ea_q <= -18'sd40) begin
                     if (op_q == 3'd3) begin
                       res <= EXT80_ONE; fpcc_out <= 4'd0; done <= 1'b1; st_q <= ST_IDLE;
                     end else begin
                       res <= fa_q; fpcc_out <= 4'd0; done <= 1'b1; st_q <= ST_IDLE;
                     end
                   end else begin
-                    // Compute r^2 via shared mul: prep_ma * prep_ma (32 steps)
-                    horn_base_q <= {3'd0, prep_ma, 17'd0};
-                    horn_exp_q  <= prep_ea;
+                    // Compute r^2 via shared mul: ma_q * ma_q (32 steps)
+                    horn_base_q <= {3'd0, ma_q, 17'd0};
+                    horn_exp_q  <= ea_q;
                     horn_kind_q <= (op_q == 3'd3) ? 3'd1 : 3'd0;
                     horn_sub_q  <= 1'b1;
-                    mul_lo_q    <= {20'd0, prep_ma};
-                    mul_b_q     <= {80'd0, prep_ma};
+                    mul_lo_q    <= {20'd0, ma_q};
+                    mul_b_q     <= {80'd0, ma_q};
                     mul_cnt_q   <= 6'd32;
                     mul_ret_q   <= ST_HORN_R2;
                     st_q        <= ST_MUL_PREP;
                   end
-                end else if (prep_ea <= -18'sd2) begin
+                end else if (ea_q <= -18'sd2) begin
                   // Medium path (2^-10 <= |x| < 0.5 < pi/4): direct CORDIC (quad=0, no Payne-Hanek!)
                   logic [4:0] sh;
-                  sh = 5'(-prep_ea);
+                  sh = 5'(-ea_q);
                   quad_q     <= 2'd0;
                   r_sgn_q    <= 1'b0;
                   need_cos_q <= (op_q == 3'd3);
@@ -523,11 +534,11 @@ module x87_trans (
                   cd_idx_q   <= 7'd0;
                   cx_q       <= $signed(Q80_K_INV);
                   cy_q       <= 84'sd0;
-                  cz_q       <= $signed({3'd0, prep_ma, 17'd0} >> sh);
+                  cz_q       <= $signed({3'd0, ma_q, 17'd0} >> sh);
                   st_q       <= ST_CORDIC;
                 end else begin
                   // Large path (0.5 <= |x| < 2^63): Payne-Hanek |x| * INV_PI2_144 (32 steps!)
-                  mul_lo_q  <= {20'd0, prep_ma};
+                  mul_lo_q  <= {20'd0, ma_q};
                   mul_b_q   <= INV_PI2_144;
                   mul_cnt_q <= 6'd32;
                   mul_ret_q <= ST_PH_ALIGN;
@@ -557,10 +568,10 @@ module x87_trans (
                   logic               swp;
                   logic signed [17:0] ed;
                   logic [63:0]        mbig, msm;
-                  swp = (prep_eb > prep_ea) || ((prep_eb == prep_ea) && (prep_mb > prep_ma));
-                  ed  = swp ? (prep_eb - prep_ea) : (prep_ea - prep_eb);
-                  mbig = swp ? prep_mb : prep_ma;
-                  msm  = swp ? prep_ma : prep_mb;
+                  swp = (eb_q > ea_q) || ((eb_q == ea_q) && (mb_q > ma_q));
+                  ed  = swp ? (eb_q - ea_q) : (ea_q - eb_q);
+                  mbig = swp ? mb_q : ma_q;
+                  msm  = swp ? ma_q : mb_q;
                   atan_swap_q <= swp;
                   fin_sgn_q   <= fb_q[79];
                   if (ed >= 18'sd11) begin
@@ -595,15 +606,15 @@ module x87_trans (
                   res <= fa_q; done <= 1'b1; st_q <= ST_IDLE;
                 end else if (is_inf(fa_q)) begin
                   res <= fa_q[79] ? {1'b1, EXT80_ONE[78:0]} : fa_q; done <= 1'b1; st_q <= ST_IDLE;
-                end else if ((prep_ea == 18'sd0) && (prep_ma == 64'h8000_0000_0000_0000)) begin
+                end else if ((ea_q == 18'sd0) && (ma_q == 64'h8000_0000_0000_0000)) begin
                   res <= fa_q[79] ? EXT80_MHALF : EXT80_ONE; done <= 1'b1; st_q <= ST_IDLE;
-                end else if (prep_ea <= -18'sd11) begin
+                end else if (ea_q <= -18'sd11) begin
                   // Small-arg F2XM1: first compute u = |a| * ln2!
                   fin_sgn_q   <= fa_q[79];
-                  horn_exp_q  <= prep_ea;
+                  horn_exp_q  <= ea_q;
                   horn_kind_q <= 3'd3;
                   horn_sub_q  <= fa_q[79]; // sa==1 -> subtract odd terms, sa==0 -> add!
-                  mul_lo_q    <= {3'd0, prep_ma, 17'd0};
+                  mul_lo_q    <= {3'd0, ma_q, 17'd0};
                   mul_b_q     <= {60'd0, Q80_LN2};
                   mul_cnt_q   <= 6'd42;
                   mul_ret_q   <= ST_F2XM1_PRE;
@@ -611,12 +622,12 @@ module x87_trans (
                 end else begin
                   // BKM E-mode (2^-10 <= |a| <= 1.0)
                   logic [4:0] sh;
-                  sh = (prep_ea >= 18'sd0) ? 5'd0 : 5'(-prep_ea);
+                  sh = (ea_q >= 18'sd0) ? 5'd0 : 5'(-ea_q);
                   cd_mode_q <= 2'd2; // BKM_E
                   cd_idx_q  <= 7'd0;
                   cx_q      <= $signed(Q80_ONE);
                   cy_q      <= 84'sd0;
-                  cz_q      <= $signed({3'd0, prep_ma, 17'd0} >> sh);
+                  cz_q      <= $signed({3'd0, ma_q, 17'd0} >> sh);
                   st_q      <= ST_CORDIC;
                 end
               end
@@ -631,18 +642,18 @@ module x87_trans (
                   res <= EXT80_QNAN; done <= 1'b1; st_q <= ST_IDLE;
                 end else if (is_inf(fa_q)) begin
                   res <= fa_q; done <= 1'b1; st_q <= ST_IDLE;
-                end else if ((prep_ea == 18'sd0) && (prep_ma == 64'h8000_0000_0000_0000)) begin
+                end else if ((ea_q == 18'sd0) && (ma_q == 64'h8000_0000_0000_0000)) begin
                   res <= 80'd0; done <= 1'b1; st_q <= ST_IDLE;
-                end else if ((prep_ea == 18'sd0) && (prep_ma[62:53] == 10'd0)) begin
+                end else if ((ea_q == 18'sd0) && (ma_q[62:53] == 10'd0)) begin
                   // a = 1 + eps (0 < eps < 2^-10) -> redirect to FLOG2P1 small-arg Horner!
                   logic [63:0] eps_raw, eps_m;
                   logic [5:0]  eps_lz;
-                  eps_raw = {1'b0, prep_ma[62:0]};
+                  eps_raw = {1'b0, ma_q[62:0]};
                   eps_lz  = clz64(eps_raw);
                   eps_m   = eps_raw << eps_lz;
                   fin_sgn_q   <= 1'b0;
                   horn_exp_q  <= -$signed({12'd0, eps_lz});
-                  horn_x_q    <= {3'd0, eps_m, 17'd0} >> eps_lz;
+                  horn_x_q    <= {3'd0, eps_raw, 17'd0};
                   horn_kind_q <= 3'd4;
                   horn_sub_q  <= 1'b1; // positive eps -> alternating signs
                   mul_lo_q    <= {3'd0, eps_m, 17'd0};
@@ -650,16 +661,16 @@ module x87_trans (
                   mul_cnt_q   <= 6'd42;
                   mul_ret_q   <= ST_LOG2P1_PRE;
                   st_q        <= ST_MUL_PREP;
-                end else if ((prep_ea == -18'sd1) && (prep_ma[62:53] == 10'h3FF)) begin
+                end else if ((ea_q == -18'sd1) && (ma_q[62:53] == 10'h3FF)) begin
                   // a = 1 - eps (0 < eps < 2^-10) -> redirect to FLOG2P1 small-arg Horner with -eps!
                   logic [63:0] eps_raw, eps_m;
                   logic [5:0]  eps_lz;
-                  eps_raw = 64'd0 - prep_ma; // (2^64 - prep_ma) in (0, 2^53) -> eps = eps_raw * 2^-64!
+                  eps_raw = 64'd0 - ma_q; // (2^64 - ma_q) in (0, 2^53) -> eps = eps_raw * 2^-64!
                   eps_lz  = clz64(eps_raw);
                   eps_m   = eps_raw << eps_lz;
                   fin_sgn_q   <= 1'b1;
                   horn_exp_q  <= -18'sd1 - $signed({12'd0, eps_lz});
-                  horn_x_q    <= {3'd0, eps_m, 17'd0} >> (6'd1 + eps_lz);
+                  horn_x_q    <= {4'd0, eps_raw, 16'd0};
                   horn_kind_q <= 3'd4;
                   horn_sub_q  <= 1'b0; // negative eps -> all '+' signs!
                   mul_lo_q    <= {3'd0, eps_m, 17'd0};
@@ -668,11 +679,11 @@ module x87_trans (
                   mul_ret_q   <= ST_LOG2P1_PRE;
                   st_q        <= ST_MUL_PREP;
                 end else begin
-                  // General FLOG2: BKM L-mode on m in [1, 2) + unbiased exponent prep_ea!
-                  log_e_q   <= prep_ea;
+                  // General FLOG2: BKM L-mode on m in [1, 2) + unbiased exponent ea_q!
+                  log_e_q   <= ea_q;
                   cd_mode_q <= 2'd3; // BKM_L
                   cd_idx_q  <= 7'd0;
-                  cx_q      <= $signed({3'd0, prep_ma, 17'd0});
+                  cx_q      <= $signed({3'd0, ma_q, 17'd0});
                   cy_q      <= 84'sd0;
                   cz_q      <= $signed(Q80_ONE);
                   st_q      <= ST_CORDIC;
@@ -687,42 +698,42 @@ module x87_trans (
                   res <= fa_q; done <= 1'b1; st_q <= ST_IDLE;
                 end else if (is_inf(fa_q)) begin
                   res <= fa_q[79] ? EXT80_QNAN : fa_q; done <= 1'b1; st_q <= ST_IDLE;
-                end else if (fa_q[79] && ((prep_ea > 18'sd0) || ((prep_ea == 18'sd0) && (prep_ma > 64'h8000_0000_0000_0000)))) begin
+                end else if (fa_q[79] && ((ea_q > 18'sd0) || ((ea_q == 18'sd0) && (ma_q > 64'h8000_0000_0000_0000)))) begin
                   res <= EXT80_QNAN; done <= 1'b1; st_q <= ST_IDLE;
-                end else if (fa_q[79] && (prep_ea == 18'sd0) && (prep_ma == 64'h8000_0000_0000_0000)) begin
+                end else if (fa_q[79] && (ea_q == 18'sd0) && (ma_q == 64'h8000_0000_0000_0000)) begin
                   res <= {1'b1, 15'h7FFF, 64'h8000_0000_0000_0000}; done <= 1'b1; st_q <= ST_IDLE;
-                end else if (prep_ea <= -18'sd11) begin
+                end else if (ea_q <= -18'sd11) begin
                   // Small-arg FLOG2P1 (|a| < 2^-10)
                   logic [17:0] neg_ea;
-                  neg_ea      = -prep_ea;
+                  neg_ea      = -ea_q;
                   fin_sgn_q   <= fa_q[79];
-                  horn_exp_q  <= prep_ea;
-                  horn_x_q    <= (neg_ea >= 18'd82) ? 84'd0 : ({3'd0, prep_ma, 17'd0} >> neg_ea[6:0]);
+                  horn_exp_q  <= ea_q;
+                  horn_x_q    <= (neg_ea >= 18'd82) ? 84'd0 : ({3'd0, ma_q, 17'd0} >> neg_ea[6:0]);
                   horn_kind_q <= 3'd4;
                   horn_sub_q  <= !fa_q[79]; // +a -> alternating (-), -a -> all (+)
-                  mul_lo_q    <= {3'd0, prep_ma, 17'd0};
+                  mul_lo_q    <= {3'd0, ma_q, 17'd0};
                   mul_b_q     <= {60'd0, Q80_LOG2E};
                   mul_cnt_q   <= 6'd42;
                   mul_ret_q   <= ST_LOG2P1_PRE;
                   st_q        <= ST_MUL_PREP;
-                end else if (prep_ea >= 18'sd64) begin
+                end else if (ea_q >= 18'sd64) begin
                   // a >= 2^64 (guaranteed positive): 1 + a == a to >64 bits
-                  log_e_q   <= prep_ea;
+                  log_e_q   <= ea_q;
                   cd_mode_q <= 2'd3;
                   cd_idx_q  <= 7'd0;
-                  cx_q      <= $signed({3'd0, prep_ma, 17'd0});
+                  cx_q      <= $signed({3'd0, ma_q, 17'd0});
                   cy_q      <= 84'sd0;
                   cz_q      <= $signed(Q80_ONE);
                   st_q      <= ST_CORDIC;
-                end else if (prep_ea >= 18'sd0) begin
+                end else if (ea_q >= 18'sd0) begin
                   // 1 <= a < 2^64 (guaranteed positive): v = 1 + a
                   logic [83:0] v_sum;
-                  v_sum = {3'd0, prep_ma, 17'd0} + (Q80_ONE >> prep_ea[5:0]);
+                  v_sum = {3'd0, ma_q, 17'd0} + (Q80_ONE >> ea_q[5:0]);
                   if (v_sum[81]) begin
-                    log_e_q <= prep_ea + 18'sd1;
+                    log_e_q <= ea_q + 18'sd1;
                     cx_q    <= $signed({1'b0, v_sum[83:1]});
                   end else begin
-                    log_e_q <= prep_ea;
+                    log_e_q <= ea_q;
                     cx_q    <= $signed(v_sum);
                   end
                   cd_mode_q <= 2'd3;
@@ -731,25 +742,28 @@ module x87_trans (
                   cz_q      <= $signed(Q80_ONE);
                   st_q      <= ST_CORDIC;
                 end else begin
-                  // -10 <= prep_ea <= -1: compute exact v = 1 + a in Q4.80, normalize -> BKM L-mode!
+                  // -10 <= ea_q <= -1: compute exact v = 1 + a in Q4.80, defer clz96+shift to ST_LOG2P1_NORM!
                   logic [83:0] a_q, v_q;
-                  logic [6:0]  vlz;
-                  logic [95:0] v_pad, v_norm;
-                  a_q = {3'd0, prep_ma, 17'd0} >> 4'(-prep_ea);
+                  a_q = {3'd0, ma_q, 17'd0} >> 4'(-ea_q);
                   v_q = fa_q[79] ? (Q80_ONE - a_q) : (Q80_ONE + a_q);
-                  v_pad  = {12'd0, v_q};
-                  vlz    = clz96(v_pad);
-                  v_norm = v_pad << vlz; // MSB at bit 95
-                  log_e_q   <= 18'sd15 - $signed({11'd0, vlz});
-                  cx_q      <= $signed({3'd0, v_norm[95:15]}); // bit 80 = 2^0 ([1, 2) in Q4.80!)
+                  fin_mag_q <= {12'd0, v_q};
                   cd_mode_q <= 2'd3;
                   cd_idx_q  <= 7'd0;
                   cy_q      <= 84'sd0;
                   cz_q      <= $signed(Q80_ONE);
-                  st_q      <= ST_CORDIC;
+                  st_q      <= ST_LOG2P1_NORM;
                 end
               end
             endcase
+          end
+
+          // ------------------------------------------------------------------
+          // ST_LOG2P1_NORM: Shared clz96 + shift for FLOG2P1 (-10 <= ea <= -1)
+          // ------------------------------------------------------------------
+          ST_LOG2P1_NORM: begin
+            log_e_q <= 18'sd15 - $signed({11'd0, norm_lz});
+            cx_q    <= $signed({3'd0, norm_sh[95:15]});
+            st_q    <= ST_CORDIC;
           end
 
           // ------------------------------------------------------------------
@@ -926,52 +940,65 @@ module x87_trans (
           end
 
           // ------------------------------------------------------------------
-          // Payne-Hanek Alignment & |r| = F_norm * (pi/2)
+          // Payne-Hanek Alignment & |r| = F_norm * (pi/2) (4-cycle pipelined)
+          // Reuses {mul_hi_q[143:0], mul_lo_q[83:20]} (208 bits) to avoid extra FFs!
           // ------------------------------------------------------------------
           ST_PH_ALIGN: begin
             logic [207:0] p208;
             logic [209:0] p_sh;
             logic [5:0]   sh;
-            logic [1:0]   q_raw, q_eff;
-            logic [207:0] f_raw, f_abs, f_norm;
-            logic [7:0]   lz;
-            logic         rs;
-            p208  = {mul_hi_q, mul_lo_q[83:20]};
-            sh    = 6'(ea_q + 18'sd1);
-            p_sh  = {2'b0, p208} << sh;
-            q_raw = p_sh[209:208];
-            f_raw = p_sh[207:0];
+            p208    = {mul_hi_q, mul_lo_q[83:20]};
+            sh      = 6'(ea_q + 18'sd1);
+            p_sh    = {2'b0, p208} << sh;
+            quad_q           <= p_sh[209:208];
+            mul_hi_q         <= p_sh[207:64];
+            mul_lo_q[83:20]  <= p_sh[63:0];
+            st_q             <= ST_PH_ABS;
+          end
+
+          ST_PH_ABS: begin
+            logic [207:0] f_raw, f_abs;
+            f_raw = {mul_hi_q, mul_lo_q[83:20]};
             if (f_raw[207]) begin
-              q_eff = q_raw + 2'd1;
-              rs    = 1'b1;
-              f_abs = 208'd0 - f_raw;
+              quad_q  <= quad_q + 2'd1;
+              r_sgn_q <= 1'b1;
+              f_abs    = 208'd0 - f_raw;
             end else begin
-              q_eff = q_raw;
-              rs    = 1'b0;
-              f_abs = f_raw;
+              r_sgn_q <= 1'b0;
+              f_abs    = f_raw;
             end
-            quad_q  <= q_eff;
-            r_sgn_q <= rs;
+            mul_hi_q        <= f_abs[207:64];
+            mul_lo_q[83:20] <= f_abs[63:0];
+            st_q            <= ST_PH_CLZ;
+          end
+
+          ST_PH_CLZ: begin
+            logic [207:0] f_abs;
+            f_abs = {mul_hi_q, mul_lo_q[83:20]};
             if (f_abs == 208'd0) begin
               // Exact multiple of pi/2 (unlikely for finite float, handle cleanly)
               logic nc, sgn_out;
-              nc      = (op_q == 3'd3) ? ~q_eff[0] : q_eff[0];
-              sgn_out = (op_q == 3'd3) ? (q_eff[0] ? (~q_eff[1] ^ rs) : q_eff[1])
-                                       : (sa_q ^ q_eff[1] ^ (q_eff[0] ? 1'b0 : rs));
+              nc      = (op_q == 3'd3) ? ~quad_q[0] : quad_q[0];
+              sgn_out = (op_q == 3'd3) ? (quad_q[0] ? (~quad_q[1] ^ r_sgn_q) : quad_q[1])
+                                       : (sa_q ^ quad_q[1] ^ (quad_q[0] ? 1'b0 : r_sgn_q));
               res      <= nc ? {sgn_out, EXT80_ONE[78:0]} : {sgn_out, 79'd0};
               fpcc_out <= 4'd0;
               done     <= 1'b1;
               st_q     <= ST_IDLE;
             end else begin
-              lz     = clz208(f_abs);
-              f_norm = f_abs << lz;
-              ph_lz_q   <= lz;
-              mul_lo_q  <= {4'd0, f_norm[207:128]}; // 80-bit normalized F in [0.5, 1.0)*2^80
-              mul_b_q   <= {60'd0, Q80_PI_2};       // (pi/2) * 2^80
-              mul_cnt_q <= 6'd42;
-              mul_ret_q <= ST_PH_POST;
-              st_q      <= ST_MUL_PREP;
+              ph_lz_q <= clz208(f_abs);
+              st_q    <= ST_PH_NORM;
             end
+          end
+
+          ST_PH_NORM: begin
+            logic [207:0] f_norm;
+            f_norm    = {mul_hi_q, mul_lo_q[83:20]} << ph_lz_q;
+            mul_lo_q  <= {4'd0, f_norm[207:128]}; // 80-bit normalized F in [0.5, 1.0)*2^80
+            mul_b_q   <= {60'd0, Q80_PI_2};       // (pi/2) * 2^80
+            mul_cnt_q <= 6'd42;
+            mul_ret_q <= ST_PH_POST;
+            st_q      <= ST_MUL_PREP;
           end
 
           ST_PH_POST: begin

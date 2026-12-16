@@ -1,0 +1,10 @@
+`verilator_config
+lint_off -file "*soc/vendor*"
+lint_off -rule ASCRANGE     -file "*soc/vendor*"
+lint_off -rule GENUNNAMED   -file "*soc/vendor*"
+lint_off -rule MULTIDRIVEN  -file "*soc/vendor*"
+lint_off -rule PROCASSINIT  -file "*soc/vendor*"
+lint_off -rule REALCVT      -file "*soc/vendor*"
+lint_off -rule UNOPTFLAT    -file "*soc/vendor*"
+lint_off -rule WIDTHEXPAND  -file "*soc/vendor*"
+lint_off -rule WIDTHTRUNC   -file "*soc/vendor*"

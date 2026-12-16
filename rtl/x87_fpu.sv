@@ -571,6 +571,8 @@ module x87_fpu (
 
   typedef enum logic [4:0] {
     DS_IDLE,
+    DS_MISC_UNP,
+    DS_MISC_FRND,
     DS_MISC,
     DS_TRANS,
     DS_SUBNORM, DS_SUB_ROM,
@@ -590,6 +592,10 @@ module x87_fpu (
   logic                  ds_fp_writes_cc_q;
   logic                  ds_is_sqrt, ds_sgn, ds_odd;
   logic [79:0]           ds_misc_a, ds_misc_b;
+  logic [63:0]           ds_misc_ma_q;
+  logic signed [17:0]    ds_misc_ea_q;
+  logic [64:0]           ds_misc_imp_q;
+  logic [5:0]            ds_misc_fb_q;
   logic [1:0]            ds_misc_cc;
   wire                   is_p1_misc_req  = req1_valid && (req1_op == UOP_FP_MISC) && !req1_cc[3] && !req1_cc[2];
   wire                   is_p1_trans_req = req1_valid && (req1_op == UOP_FP_MISC) && req1_cc[3];
@@ -812,7 +818,7 @@ module x87_fpu (
             ds_misc_a       <= f1_fa;
             ds_misc_b       <= f1_fb;
             ds_misc_cc      <= req1_cc[1:0];
-            ds_st           <= DS_MISC;
+            ds_st           <= DS_MISC_UNP;
           end else if ((is_div_req || is_sqrt_req) && !(flush && flush_mask[req1_rob_idx])) begin
             ds_meta.valid   <= 1'b1;
             ds_meta.rob_idx <= req1_rob_idx;
@@ -905,19 +911,51 @@ module x87_fpu (
           end
         end
 
+        DS_MISC_UNP: begin
+          if (flush && flush_mask[ds_meta.rob_idx]) begin
+            ds_st <= DS_IDLE;
+          end else begin
+            logic [5:0] lza;
+            lza = clz64(ds_misc_a[63:0]);
+            ds_misc_ma_q <= ds_misc_a[63:0] << lza;
+            ds_misc_ea_q <= $signed({3'b0, (ds_misc_a[78:64] == 15'd0) ? 15'd1 : ds_misc_a[78:64]})
+                            - 18'sd16383 - $signed({12'd0, lza});
+            ds_st <= (ds_misc_cc == 2'd0) ? DS_MISC_FRND : DS_MISC;
+          end
+        end
+
+        DS_MISC_FRND: begin
+          if (flush && flush_mask[ds_meta.rob_idx]) begin
+            ds_st <= DS_IDLE;
+          end else begin
+            logic [5:0]  fb;
+            logic [63:0] im;
+            logic        sa, odd, g, st, inc;
+            sa  = ds_misc_a[79];
+            fb  = 6'd63 - ds_misc_ea_q[5:0];
+            im  = ds_misc_ma_q >> fb;
+            odd = im[0];
+            g   = ds_misc_ma_q[fb - 6'd1];
+            st  = (fb == 6'd1) ? 1'b0 : |(ds_misc_ma_q << (7'd65 - {1'b0, fb}));
+            inc = (ds_meta.rc == 2'd0) ? (g & (odd | st)) :
+                  (ds_meta.rc == 2'd1) ? (sa & (g | st)) :
+                  (ds_meta.rc == 2'd2) ? (~sa & (g | st)) : 1'b0;
+            ds_misc_fb_q  <= fb;
+            ds_misc_imp_q <= {1'b0, im} + {64'd0, inc};
+            ds_st         <= DS_MISC;
+          end
+        end
+
         DS_MISC: begin
           ds_st <= DS_IDLE;
           if (!(flush && flush_mask[ds_meta.rob_idx])) begin
             logic [79:0] mres;
             logic        sa;
-            logic [5:0]  lza;
             logic [63:0] ma_norm;
             logic signed [17:0] ea_unb;
             sa      = ds_misc_a[79];
-            lza     = clz64(ds_misc_a[63:0]);
-            ma_norm = ds_misc_a[63:0] << lza;
-            ea_unb  = $signed({3'b0, (ds_misc_a[78:64] == 15'd0) ? 15'd1 : ds_misc_a[78:64]})
-                      - 18'sd16383 - $signed({12'd0, lza});
+            ma_norm = ds_misc_ma_q;
+            ea_unb  = ds_misc_ea_q;
             mres    = ds_misc_a;
             case (ds_misc_cc)
               2'd0: begin // FRNDINT (respecting ds_meta.rc)
@@ -934,23 +972,12 @@ module x87_fpu (
                         (ds_meta.rc == 2'd2) ? (~sa & (g | st)) : 1'b0;
                   mres = inc ? {sa, 15'h3FFF, 64'h8000_0000_0000_0000} : {sa, 79'd0};
                 end else begin
-                  logic [5:0]  fb;
-                  logic [63:0] im;
-                  logic [64:0] im_p;
-                  logic        odd, g, st, inc;
-                  fb  = 6'd63 - ea_unb[5:0];
-                  im  = ma_norm >> fb;
-                  odd = im[0];
-                  g   = ma_norm[fb - 6'd1];
-                  st  = (fb == 6'd1) ? 1'b0 : |(ma_norm << (7'd65 - {1'b0, fb}));
-                  inc = (ds_meta.rc == 2'd0) ? (g & (odd | st)) :
-                        (ds_meta.rc == 2'd1) ? (sa & (g | st)) :
-                        (ds_meta.rc == 2'd2) ? (~sa & (g | st)) : 1'b0;
-                  im_p = {1'b0, im} + {64'd0, inc};
-                  if (im_p[64] || ((im_p[63:0] << fb) == 64'd0))
+                  logic [63:0] im_sh;
+                  im_sh = ds_misc_imp_q[63:0] << ds_misc_fb_q;
+                  if (ds_misc_imp_q[64] || (im_sh == 64'd0))
                     mres = {sa, 15'(ea_unb + 18'sd16384), 64'h8000_0000_0000_0000};
                   else
-                    mres = {sa, 15'(ea_unb + 18'sd16383), im_p[63:0] << fb};
+                    mres = {sa, 15'(ea_unb + 18'sd16383), im_sh};
                 end
               end
               2'd1: begin // FXTRACT_EXP -> unbiased exponent as ext80
