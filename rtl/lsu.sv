@@ -17,9 +17,12 @@ module lsu (
   input  logic [x86_k62_pkg::ROB_SIZE-1:0] flush_mask,
   input  logic [x86_k62_pkg::LQ_BITS:0]    ckpt_lq_tail,
   input  logic [x86_k62_pkg::SQ_BITS:0]    ckpt_sq_tail,
-  // L1I confirmed F2 hit tracking for 0-false-positive Self-Modifying Code (SMC) detection
+  // L1I confirmed F2 hit / miss-line tracking for 0-blind-spot Self-Modifying Code (SMC) detection
   input  logic                             l1i_f1_req_in,
   input  logic [31:0]                      l1i_f1_hash_in,
+  input  logic [31:5]                      l1i_f1_line_in,
+  output logic                             sq_smc_inval_out,
+  output logic [x86_k62_pkg::ROB_SIZE-1:0] sq_smc_rob_mask,
 
   // Allocation from Rename/Dispatch (up to 3 uops/cycle)
   input  logic [2:0]                       alloc_ld_en,
@@ -48,11 +51,15 @@ module lsu (
   input  logic [x86_k62_pkg::LQ_BITS-1:0]  agu_ld_lq_idx,
   input  logic [31:0]                      agu_ld_addr,
   input  logic [27:0]                      agu_ld_addr_hi_p1,
+  input  logic                             agu_ld_cross,
+  input  logic [19:0]                      agu_ld_pfn1,
 
   input  logic                             agu_st_valid,
   input  logic [x86_k62_pkg::SQ_BITS-1:0]  agu_st_sq_idx,
   input  logic [31:0]                      agu_st_addr,
   input  logic [31:0]                      agu_st_addr_p3,
+  input  logic                             agu_st_cross,
+  input  logic [19:0]                      agu_st_pfn1,
   input  logic [31:0]                      agu_st_wdata,
 
   // Store Retirement from ROB (up to 3 stores committed per cycle)
@@ -110,6 +117,7 @@ module lsu (
 
   // Counters & Status
   output logic                             sq_empty,
+  output logic                             mmio_busy,
   output logic [31:0]                      cnt_sq_forwards
 );
   import x86_k62_pkg::*;
@@ -133,7 +141,9 @@ module lsu (
     logic [FPRF_BITS-1:0] fprd;
     logic                 fprd_en;
     logic [31:0]          addr;
-    logic [27:0]          addr_hi_p1; // pre-added addr[31:4] + 1 (kills 2x CARRY8 in S0 pre-match!)
+    logic [27:0]          addr_hi_p1; // pre-added addr[31:4] + 1 (pure contiguous PA0 math!)
+    logic                 page_cross; // 1 -> load straddles 4 KiB page boundary (PFN0->pfn1)
+    logic [19:0]          pfn1;       // translated next-page PFN for 4 KiB cross-page loads!
     logic                 is_q64;     // pre-computed at AGU write (kills byte_size in S0!)
     logic                 is_mmio;    // 1 -> uncached non-speculative MMIO load
     logic [1:0]           max_beat;   // pre-computed at AGU write (kills end_off in S0!)
@@ -141,6 +151,8 @@ module lsu (
     logic [SQ_SIZE-1:0]   sq_older;   // 1-bit mask of ALL older valid SQ entries (kills s1_sq_snap math!)
     logic [SQ_SIZE-1:0]   sq_dep;     // 1-bit mask of older unresolved SQ entries
     logic                 dep_zero;   // pre-computed 1-bit FF == (sq_dep == '0) (kills 16-NOR in S0!)
+    logic [SQ_SIZE-1:0]   sq_xpage;   // 1-bit mask of older active cross-page SQ entries (wait drain!)
+    logic                 xpage_zero; // pre-computed 1-bit FF == (sq_xpage == '0) (0 LUTs in S0!)
   } lq_entry_t;
 
   lq_entry_t lq [0:LQ_SIZE-1];
@@ -167,6 +179,8 @@ module lsu (
     logic [3:0]           hi_be;
     logic [3:0]           raw_m;    // pre-decoded 4-bit store width mask (0 LUTs in S1 fwd!)
     logic                 crosses;
+    logic                 page_cross; // 1 -> store straddles non-contiguous 4 KiB page boundary (PFN0->pfn1)
+    logic [19:0]          pfn1;       // translated next-page PFN for Beat 1 drain!
     logic                 is_mmio;  // 1 -> uncached MMIO store (drains to mmio_* instead of L1D!)
   } sq_entry_t;
 
@@ -181,9 +195,10 @@ module lsu (
   logic [3:0]       s1_sq_dlo_q [0:SQ_SIZE-1];
   logic [7:0]       s1_last_hit_q;
   logic [3:0]       s1_last_dlo_q;
-  // 4-hash (4KB-page x 256B-block x dual orthogonal 32B-line) Bloom filter SMC detector
+  // 4-hash (4KB-page x 256B-block x dual orthogonal 32B-line) Bloom filter + SQ-line SMC detector
   logic             l1i_f1_req_q;
   logic [31:0]      l1i_f1_hash_q;
+  logic [31:5]      l1i_f1_line_q;
   logic [255:0]     code_blk_bf;
   logic [255:0]     code_line_bf;
   logic [255:0]     code_tag_bf;
@@ -215,31 +230,40 @@ module lsu (
   wire               sq_drain_step   = sq_h_is_mmio ? (mmio_st_go && mmio_ack) : (l1d_st_req && l1d_st_ack);
   wire               sq_drain_fin    = sq_drain_step && (!sq_h_line_cross || st_split_beat);
 
-  // Allocation slot index assignment, initial sq_older/sq_dep bitmasks & 1-LUT dep_zero!
+  // Allocation slot index assignment, initial sq_older/sq_dep/sq_xpage bitmasks & 1-LUT dep_zero!
   logic [SQ_SIZE-1:0] ld_sq_older_c [0:2];
   logic [SQ_SIZE-1:0] ld_sq_dep_c   [0:2];
+  logic [SQ_SIZE-1:0] ld_sq_xpage_c [0:2];
   logic [2:0]         ld_dep_zero_c;
+  logic [2:0]         ld_xpage_zero_c;
   always_comb begin
     logic [LQ_BITS:0]   lt;
     logic [SQ_BITS:0]   st;
-    logic [SQ_SIZE-1:0] cur_dep, cur_older;
-    logic               cur_dep_z;
+    logic [SQ_SIZE-1:0] cur_dep, cur_older, cur_xpage;
+    logic               cur_dep_z, cur_xp_z;
     lt = lq_tail;
     st = sq_tail;
     for (int s = 0; s < SQ_SIZE; s++) begin
       cur_older[s] = sq[s].valid;
       cur_dep[s]   = sq[s].valid && !sq[s].addr_ready &&
                      !(agu_st_valid && (agu_st_sq_idx == SQ_BITS'(s)));
+      cur_xpage[s] = (sq[s].valid && sq[s].page_cross) ||
+                     (agu_st_valid && agu_st_cross && sq[s].valid && (agu_st_sq_idx == SQ_BITS'(s)));
     end
-    cur_dep_z        = (cur_dep == '0);
-    ld_dep_zero_c[0] = cur_dep_z;
-    ld_dep_zero_c[1] = cur_dep_z && !alloc_st_en[0];
-    ld_dep_zero_c[2] = cur_dep_z && !alloc_st_en[0] && !alloc_st_en[1];
+    cur_dep_z          = (cur_dep == '0);
+    cur_xp_z           = (cur_xpage == '0);
+    ld_dep_zero_c[0]   = cur_dep_z;
+    ld_dep_zero_c[1]   = cur_dep_z && !alloc_st_en[0];
+    ld_dep_zero_c[2]   = cur_dep_z && !alloc_st_en[0] && !alloc_st_en[1];
+    ld_xpage_zero_c[0] = cur_xp_z;
+    ld_xpage_zero_c[1] = cur_xp_z;
+    ld_xpage_zero_c[2] = cur_xp_z;
     for (int i = 0; i < 3; i++) begin
       alloc_lq_idx[i]  = lt[LQ_BITS-1:0];
       alloc_sq_idx[i]  = st[SQ_BITS-1:0];
       ld_sq_older_c[i] = cur_older;
       ld_sq_dep_c[i]   = cur_dep;
+      ld_sq_xpage_c[i] = cur_xpage;
       if (alloc_ld_en[i]) lt = lt + 1'b1;
       if (alloc_st_en[i]) begin
         cur_older[st[SQ_BITS-1:0]] = 1'b1;
@@ -319,7 +343,8 @@ module lsu (
                 (sq_empty && !mmio_ld_busy_q && !s1_valid && !mb_active &&
                  mmio_rob_head_v && (lq[i].rob_idx == mmio_rob_head));
       lq_can_issue[i] = lq[i].valid && lq[i].addr_ready && !lq[i].done &&
-                        (!lq[i].must_wait || lq[i].dep_zero) && !s1_lq_oh_q[i] && mmio_ok;
+                        (!lq[i].must_wait || lq[i].dep_zero) && lq[i].xpage_zero &&
+                        !s1_lq_oh_q[i] && mmio_ok;
     end
     for (int g = 0; g < 4; g++) begin
       logic [3:0] m;
@@ -377,7 +402,8 @@ module lsu (
     // Pause S0 when L1D is busy, MMIO load is in flight, or FP load would collide with x87_expand slow-path!
     if (!mmio_ld_busy_q && (!l1d_busy || lq[s0_lq_idx].is_mmio) && !(exp_busy && lq[s0_lq_idx].is_fp)) begin
       if (mb_active) begin
-        if (!s1_valid) s0_issue = 1'b1;
+        // Wait for older cross-page stores to drain before issuing Beat 1/2 too!
+        if (!s1_valid && lq[mb_lq_idx].xpage_zero) s0_issue = 1'b1;
       end else if (pick_valid) begin
         s0_issue = 1'b1;
       end
@@ -436,7 +462,7 @@ module lsu (
       d_hi2         = {1'b0, sq[s].addr_p3[3:2]} - {1'b0, s0_word_addr[3:2]};
       d_lo          = {d_hi2[1:0], sq[s].addr_p3[1:0]};
       s0_raw_dlo[s] = d_lo;
-      if (sq[s].valid && sq[s].addr_ready &&
+      if (sq[s].valid && sq[s].addr_ready && !sq[s].page_cross &&
           (sq[s].addr_p3[31:4] == (d_hi2[2] ? s0_hi_p1 : s0_word_addr[31:4])) &&
           (d_lo <= 4'd10)) begin
         sh_m          = {7'd0, sq[s].raw_m} << d_lo;
@@ -449,7 +475,7 @@ module lsu (
     d_hi2       = {1'b0, sq_he.addr_p3[3:2]} - {1'b0, s0_word_addr[3:2]};
     d_lo        = {d_hi2[1:0], sq_he.addr_p3[1:0]};
     s0_last_dlo = d_lo;
-    if (sq_he.valid && sq_he.addr_ready &&
+    if (sq_he.valid && sq_he.addr_ready && !sq_he.page_cross &&
         (sq_he.addr_p3[31:4] == (d_hi2[2] ? s0_hi_p1 : s0_word_addr[31:4])) &&
         (d_lo <= 4'd10)) begin
       sh_m        = {7'd0, sq_he.raw_m} << d_lo;
@@ -633,6 +659,7 @@ module lsu (
   assign l1d_st_hi_be    = (!st_split_beat && sq_h_same_line) ? sq[sq_h].hi_be : 4'd0;
 
   assign mmio_req        = mmio_ld_busy_q || mmio_st_go;
+  assign mmio_busy       = mmio_ld_busy_q || (mb_active && lq[mb_lq_idx].is_mmio) || (s1_valid && s1_is_mmio_q);
   assign mmio_wr         = !mmio_ld_busy_q && mmio_st_go;
   assign mmio_addr       = mmio_ld_busy_q ? mmio_ld_addr_q : (st_split_beat ? st_hi_addr_q : {sq[sq_h].addr[31:2], 2'b00});
   assign mmio_wdata      = st_split_beat ? sq[sq_h].hi_data : sq[sq_h].lo_data;
@@ -681,7 +708,10 @@ module lsu (
   logic [ROB_BITS-1:0] viol_chk_rob_q;
   logic [31:0]         viol_chk_addr_q;
   logic [31:0]         viol_chk_addr_p3_q;
+  logic                viol_chk_cross_q;
+  logic [19:0]         viol_chk_pfn1_q;
   logic [3:0]          viol_chk_lomin_q;
+  logic                viol_chk_mmio_q;
   logic [LQ_SIZE-1:0]  viol_chk_dep_q;
   logic                viol_vec_v_q;
   logic [ROB_BITS-1:0] viol_vec_rob_q;
@@ -697,27 +727,38 @@ module lsu (
   always_comb begin
     logic [3:0]  lsz, lo_max;
     logic [4:0]  d_lo;
-    logic        hi_eq, st_ok;
+    logic        hi_eq, st_ok, cross_ov;
+    logic [31:0] smc_hi_a;
     st_ok      = viol_chk_v_q && !(flush && flush_mask[viol_chk_rob_q]);
-    lsz        = 4'd0; lo_max = 4'd0; d_lo = 5'd0; hi_eq = 1'b0;
+    lsz        = 4'd0; lo_max = 4'd0; d_lo = 5'd0; hi_eq = 1'b0; cross_ov = 1'b0;
     viol_vec_c = '0;
     for (int i = 0; i < LQ_SIZE; i++) begin
-      lsz    = byte_size(lq[i].width, lq[i].is_fp, lq[i].cc[2:0]);
-      lo_max = 4'd2 + lsz;
-      d_lo   = {1'b0, viol_chk_addr_p3_q[3:0]} - {1'b0, lq[i].addr[3:0]};
-      hi_eq  = (viol_chk_addr_p3_q[31:4] == (d_lo[4] ? lq[i].addr_hi_p1 : lq[i].addr[31:4]));
+      lsz      = byte_size(lq[i].width, lq[i].is_fp, lq[i].cc[2:0]);
+      lo_max   = 4'd2 + lsz;
+      d_lo     = {1'b0, viol_chk_addr_p3_q[3:0]} - {1'b0, lq[i].addr[3:0]};
+      // Check BOTH contiguous PA0+1 (handles 1-3B stores at PFN0:0xFFD..FFF whose addr+3 wraps)
+      // AND translated PFN1 (handles non-cross-page stores at PFN1:0x000..006 vs cross-page loads!)
+      hi_eq    = (viol_chk_addr_p3_q[31:4] == (d_lo[4] ? lq[i].addr_hi_p1 : lq[i].addr[31:4])) ||
+                 (lq[i].page_cross && d_lo[4] && (viol_chk_addr_p3_q[31:4] == {lq[i].pfn1, 8'h00}));
+      cross_ov = viol_chk_cross_q &&
+                 ((lq[i].addr[31:12] == viol_chk_addr_q[31:12]) ||
+                  (lq[i].addr[31:12] == viol_chk_pfn1_q) ||
+                  (lq[i].page_cross && ((lq[i].pfn1 == viol_chk_addr_q[31:12]) ||
+                                        (lq[i].pfn1 == viol_chk_pfn1_q))));
       viol_vec_c[i] = st_ok && lq[i].valid && lq[i].addr_ready && lq[i].issued &&
                       viol_chk_dep_q[i] && !(flush && flush_mask[lq[i].rob_idx]) &&
-                      hi_eq && (d_lo[3:0] >= viol_chk_lomin_q) && (d_lo[3:0] <= lo_max);
+                      (cross_ov || (hi_eq && (d_lo[3:0] >= viol_chk_lomin_q) && (d_lo[3:0] <= lo_max)));
     end
-    st_smc_hit_c = (code_blk_bf[viol_chk_addr_q[19:12] ^ viol_chk_addr_q[27:20]] ||
-                    code_blk_bf[viol_chk_addr_p3_q[19:12] ^ viol_chk_addr_p3_q[27:20]]) &&
+    smc_hi_a = viol_chk_cross_q ? {viol_chk_pfn1_q, 12'h000} : viol_chk_addr_p3_q;
+    st_smc_hit_c = !viol_chk_mmio_q &&
+                   (code_blk_bf[viol_chk_addr_q[19:12] ^ viol_chk_addr_q[27:20]] ||
+                    code_blk_bf[smc_hi_a[19:12] ^ smc_hi_a[27:20]]) &&
                    (code_line_bf[viol_chk_addr_q[15:8] ^ viol_chk_addr_q[23:16]] ||
-                    code_line_bf[viol_chk_addr_p3_q[15:8] ^ viol_chk_addr_p3_q[23:16]]) &&
+                    code_line_bf[smc_hi_a[15:8] ^ smc_hi_a[23:16]]) &&
                    (code_tag_bf[viol_chk_addr_q[12:5] ^ viol_chk_addr_q[20:13]] ||
-                    code_tag_bf[viol_chk_addr_p3_q[12:5] ^ viol_chk_addr_p3_q[20:13]]) &&
+                    code_tag_bf[smc_hi_a[12:5] ^ smc_hi_a[20:13]]) &&
                    (code_mix_bf[{viol_chk_addr_q[10:5], viol_chk_addr_q[17:16]} ^ viol_chk_addr_q[24:17]] ||
-                    code_mix_bf[{viol_chk_addr_p3_q[10:5], viol_chk_addr_p3_q[17:16]} ^ viol_chk_addr_p3_q[24:17]]);
+                    code_mix_bf[{smc_hi_a[10:5], smc_hi_a[17:16]} ^ smc_hi_a[24:17]]);
   end
 
   // Stage 2 comb: circular oldest-first priority encoder from PURE FF viol_vec_q!
@@ -790,7 +831,10 @@ module lsu (
       viol_chk_rob_q     <= '0;
       viol_chk_addr_q    <= 32'd0;
       viol_chk_addr_p3_q <= 32'd0;
+      viol_chk_cross_q   <= 1'b0;
+      viol_chk_pfn1_q    <= 20'd0;
       viol_chk_lomin_q   <= 4'd0;
+      viol_chk_mmio_q    <= 1'b0;
       viol_chk_dep_q     <= '0;
       viol_vec_v_q       <= 1'b0;
       viol_vec_rob_q     <= '0;
@@ -800,9 +844,12 @@ module lsu (
       mem_viol_rob       <= '0;
       ssit            <= 256'd0;
       ssit_clr_cnt    <= 17'd0;
-      l1i_f1_req_q    <= 1'b0;
-      l1i_f1_hash_q   <= 32'd0;
-      code_blk_bf     <= 256'd0;
+      l1i_f1_req_q     <= 1'b0;
+      l1i_f1_hash_q    <= 32'd0;
+      l1i_f1_line_q    <= 27'd0;
+      sq_smc_inval_out <= 1'b0;
+      sq_smc_rob_mask  <= '0;
+      code_blk_bf      <= 256'd0;
       code_line_bf    <= 256'd0;
       code_tag_bf     <= 256'd0;
       code_mix_bf     <= 256'd0;
@@ -816,8 +863,15 @@ module lsu (
       s1_last_hit_q   <= 8'd0;
       s1_last_dlo_q   <= 4'd0;
       cnt_sq_forwards <= 32'd0;
-      for (int i = 0; i < LQ_SIZE; i++) lq[i].valid <= 1'b0;
-      for (int i = 0; i < SQ_SIZE; i++) sq[i].valid <= 1'b0;
+      for (int i = 0; i < LQ_SIZE; i++) begin
+        lq[i].valid      <= 1'b0;
+        lq[i].sq_xpage   <= '0;
+        lq[i].xpage_zero <= 1'b1;
+      end
+      for (int i = 0; i < SQ_SIZE; i++) begin
+        sq[i].valid      <= 1'b0;
+        sq[i].page_cross <= 1'b0;
+      end
     end else begin
       // Stage 0 -> Stage 1 (capture store AGU inputs into pure FFs)
       viol_chk_v_q       <= agu_st_valid && sq[agu_st_sq_idx].valid &&
@@ -825,7 +879,10 @@ module lsu (
       viol_chk_rob_q     <= sq[agu_st_sq_idx].rob_idx;
       viol_chk_addr_q    <= agu_st_addr;
       viol_chk_addr_p3_q <= agu_st_addr_p3;
+      viol_chk_cross_q   <= agu_st_cross;
+      viol_chk_pfn1_q    <= agu_st_pfn1;
       viol_chk_lomin_q   <= 4'd4 - agu_asz;
+      viol_chk_mmio_q    <= agu_st_is_mmio;
       for (int i = 0; i < LQ_SIZE; i++)
         viol_chk_dep_q[i] <= lq[i].sq_dep[agu_st_sq_idx];
       // Stage 1 -> Stage 2 (pure-FF SMC Bloom -> st_ready_valid/smc AND addr-cmp -> viol_vec_q!)
@@ -845,14 +902,29 @@ module lsu (
       end else if (mem_viol_valid) begin
         ssit[viol_pc_hash_q] <= 1'b1;
       end
-      last_st_v      <= 1'b0;
-      l1i_f1_req_q   <= l1i_f1_req_in && !flush;
-      l1i_f1_hash_q  <= l1i_f1_hash_in;
-      if (l1i_f1_req_q && !flush) begin
+      last_st_v        <= 1'b0;
+      // Never drop Bloom filter insert on !flush: any line fetched into L1I stays valid across flushes!
+      l1i_f1_req_q     <= l1i_f1_req_in;
+      l1i_f1_hash_q    <= l1i_f1_hash_in;
+      l1i_f1_line_q    <= l1i_f1_line_in;
+      sq_smc_inval_out <= 1'b0;
+      sq_smc_rob_mask  <= '0;
+      if (l1i_f1_req_q) begin
         code_blk_bf[l1i_f1_hash_q[31:24]]  <= 1'b1;
         code_line_bf[l1i_f1_hash_q[23:16]] <= 1'b1;
         code_tag_bf[l1i_f1_hash_q[15:8]]   <= 1'b1;
         code_mix_bf[l1i_f1_hash_q[7:0]]    <= 1'b1;
+        // Catch cold-page SMC: L1I fetching/refilling a line that matches ANY in-flight SQ store!
+        // Committed SQ match -> async SMC drain; uncommitted SQ match -> mark rob_smc_v (0 livelock!).
+        for (int s = 0; s < SQ_SIZE; s++) begin
+          if (sq[s].valid && sq[s].addr_ready && !sq[s].is_mmio &&
+              ((sq[s].addr[31:5] == l1i_f1_line_q) ||
+               (sq[s].crosses && ((sq[s].page_cross ? {sq[s].pfn1, 7'd0}
+                                                    : (sq[s].addr[31:5] + 27'd1)) == l1i_f1_line_q)))) begin
+            if (sq[s].committed) sq_smc_inval_out              <= 1'b1;
+            else                 sq_smc_rob_mask[sq[s].rob_idx] <= 1'b1;
+          end
+        end
       end
 
       // Keep lq[i].sq_dep/dep_zero & lq[i].sq_older 100% synchronized across agu_st_valid, drain & flush!
@@ -872,11 +944,17 @@ module lsu (
           end
         end
         for (int i = 0; i < LQ_SIZE; i++) begin
-          logic [SQ_SIZE-1:0] nd;
-          nd             = lq[i].sq_dep & ~clr_m;
-          lq[i].sq_dep   <= nd;
-          lq[i].dep_zero <= (nd == '0);
-          lq[i].sq_older <= lq[i].sq_older & ~old_clr_m;
+          logic [SQ_SIZE-1:0] nd, nx;
+          nd               = lq[i].sq_dep & ~clr_m;
+          nx               = lq[i].sq_xpage & ~old_clr_m;
+          if (agu_st_valid && agu_st_cross && lq[i].sq_older[agu_st_sq_idx] &&
+              sq[agu_st_sq_idx].valid && !(flush && flush_mask[sq[agu_st_sq_idx].rob_idx]))
+            nx[agu_st_sq_idx] = 1'b1;
+          lq[i].sq_dep     <= nd;
+          lq[i].dep_zero   <= (nd == '0);
+          lq[i].sq_older   <= lq[i].sq_older & ~old_clr_m;
+          lq[i].sq_xpage   <= nx;
+          lq[i].xpage_zero <= (nx == '0);
         end
       end
 
@@ -886,6 +964,8 @@ module lsu (
           sq[agu_st_sq_idx].addr_ready <= 1'b1;
           sq[agu_st_sq_idx].addr       <= agu_st_addr;
           sq[agu_st_sq_idx].addr_p3    <= agu_st_addr_p3;
+          sq[agu_st_sq_idx].page_cross <= agu_st_cross;
+          sq[agu_st_sq_idx].pfn1       <= agu_st_pfn1;
           sq[agu_st_sq_idx].wdata      <= agu_st_wdata;
           sq[agu_st_sq_idx].lo_data    <= agu_lo_data;
           sq[agu_st_sq_idx].hi_data    <= agu_hi_data;
@@ -901,6 +981,8 @@ module lsu (
           lq[agu_ld_lq_idx].addr_ready <= 1'b1;
           lq[agu_ld_lq_idx].addr       <= agu_ld_addr;
           lq[agu_ld_lq_idx].addr_hi_p1 <= agu_ld_addr_hi_p1;
+          lq[agu_ld_lq_idx].page_cross <= agu_ld_cross;
+          lq[agu_ld_lq_idx].pfn1       <= agu_ld_pfn1;
           lq[agu_ld_lq_idx].must_wait  <= ssit[lq[agu_ld_lq_idx].pc_hash];
           lq[agu_ld_lq_idx].is_q64     <= agu_ld_is_q64 && !agu_ld_is_mmio;
           lq[agu_ld_lq_idx].is_mmio    <= agu_ld_is_mmio;
@@ -930,7 +1012,7 @@ module lsu (
             end
           end else begin
             logic [31:0] mb_next_w;
-            mb_next_w      = (s1_word_addr[11:2] == 10'h3FF) ? {lq[s1_lq_idx].addr_hi_p1[27:8], 12'h000}
+            mb_next_w      = (s1_word_addr[11:2] == 10'h3FF) ? {lq[s1_lq_idx].pfn1, 12'h000}
                                                              : (s1_word_addr + 32'd4);
             mb_active      <= 1'b1;
             mb_lq_idx      <= s1_lq_idx;
@@ -1055,7 +1137,7 @@ module lsu (
       if (sq_drain_step) begin
         if (sq_h_line_cross && !st_split_beat) begin
           st_split_beat <= 1'b1;
-          st_hi_addr_q  <= {sq[sq_h].addr_p3[31:2], 2'b00};
+          st_hi_addr_q  <= sq[sq_h].page_cross ? {sq[sq_h].pfn1, 12'h000} : {sq[sq_h].addr_p3[31:2], 2'b00};
         end else begin
           st_split_beat    <= 1'b0;
           sq[sq_h].valid   <= 1'b0;
@@ -1120,6 +1202,7 @@ module lsu (
             sel = w0 ? 2'd0 : w1 ? 2'd1 : 2'd2;
             sq[s].addr_ready <= 1'b0;
             sq[s].committed  <= 1'b0;
+            sq[s].page_cross <= 1'b0;
             sq[s].rob_idx    <= alloc_st_rob[sel];
             sq[s].width      <= alloc_st_w[sel];
           end
@@ -1132,8 +1215,8 @@ module lsu (
           for (int i = 0; i < SQ_SIZE; i++) begin
             if (sq[i].valid && !sq[i].committed && flush_mask[sq[i].rob_idx]) sq[i].valid <= 1'b0;
           end
-          lq_tail <= smc_full_flush ? lq_head : ckpt_lq_tail;
-          sq_tail <= smc_full_flush ? sq_commit_ptr : ckpt_sq_tail;
+          lq_tail <= smc_full_flush ? (lq_head + (LQ_BITS+1)'(ret_ld_cnt)) : ckpt_lq_tail;
+          sq_tail <= smc_full_flush ? (sq_commit_ptr + (SQ_BITS+1)'(ret_st_cnt)) : ckpt_sq_tail;
         end else begin
           logic [1:0] n_ld, n_st;
           n_ld = {1'b0, alloc_ld_en[0]} + {1'b0, alloc_ld_en[1]} + {1'b0, alloc_ld_en[2]};
@@ -1150,10 +1233,12 @@ module lsu (
                                     (alloc_ld_en[0] || alloc_ld_en[1]) ? h1 : h0);
             if (w0 || w1 || w2) begin
               sel = w0 ? 2'd0 : w1 ? 2'd1 : 2'd2;
-              lq[s].valid    <= 1'b1;
-              lq[s].sq_older <= ld_sq_older_c[sel];
-              lq[s].sq_dep   <= ld_sq_dep_c[sel];
-              lq[s].dep_zero <= ld_dep_zero_c[sel];
+              lq[s].valid      <= 1'b1;
+              lq[s].sq_older   <= ld_sq_older_c[sel];
+              lq[s].sq_dep     <= ld_sq_dep_c[sel];
+              lq[s].dep_zero   <= ld_dep_zero_c[sel];
+              lq[s].sq_xpage   <= ld_sq_xpage_c[sel];
+              lq[s].xpage_zero <= ld_xpage_zero_c[sel];
             end
           end
           for (int s = 0; s < SQ_SIZE; s++) begin

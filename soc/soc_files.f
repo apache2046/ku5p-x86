@@ -78,6 +78,7 @@ soc/vendor/s3/s3_trio64.sv
 
 // ku5p-x86 Standalone PC SoC modules
 soc/pc_ata_ide.sv
+soc/pc_floppy.sv
 soc/pc_s3_pci_bridge.sv
 soc/pc_audio_mixer.sv
 soc/pc_video_scaler_720p.sv

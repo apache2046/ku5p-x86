@@ -5,6 +5,7 @@
 //   [H2] 3-FF Toggle CDC 48 kHz Stereo PCM -> HDMI 1.4b Audio Sample Packets
 //   [H3] Adaptive ACR (N=6144) CTS accuracy (~74219 @ 74.21875 MHz, 0 overflow)
 //   [H4] Non-zero L/R audio payload signatures + active TMDS video symbols
+//   [H5] Pre-video diagnostic status panel shown when S3 is black, auto-hides on first S3 pixel
 // ============================================================================
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +29,7 @@ int main(int argc, char **argv) {
     dut->aud_sample_r     = 0;
     dut->pix_clk          = 0;
     dut->pix_rst          = 1;
+    dut->diag_status      = 0x07; // calib_done=1, eth_clk_alive=1, 1000M=1, waiting UDP
     dut->eval();
 
     // Exact fractional clock stepping:
@@ -46,10 +48,13 @@ int main(int argc, char **argv) {
     int aud_phase = 0;
 
     uint64_t active_tmds_changes = 0;
+    uint64_t splash_tmds_changes = 0;
     uint32_t last_sym = 0;
 
-    // Simulate ~1.4M pix_clk cycles (~18.8 ms = >1 full 720p60 frame + ~900 audio samples!)
-    const uint64_t TARGET_PIX = 1400000;
+    // Phase A (first 650k pix_cyc): S3 outputs pure black -> verify pre-video status splash is visibly active!
+    // Phase B (next 1.4M pix_cyc):  S3 outputs 320x200 color raster -> verify splash auto-hides + full 720p60+48kHz audio!
+    const uint64_t SPLASH_PIX = 650000;
+    const uint64_t TARGET_PIX = SPLASH_PIX + 1400000;
 
     while (pix_cyc < TARGET_PIX) {
         if (next_src <= next_pix) {
@@ -68,7 +73,7 @@ int main(int argc, char **argv) {
                     bool vs = (sy >= 210) && (sy < 214);
                     dut->src_de = de ? 1 : 0;
                     dut->src_vs = vs ? 1 : 0;
-                    if (de) {
+                    if (de && pix_cyc >= SPLASH_PIX) {
                         uint8_t r = (uint8_t)((sx * 255) / 320);
                         uint8_t g = (uint8_t)((sy * 255) / 200);
                         uint8_t b = (uint8_t)((sx ^ sy) & 0xFF);
@@ -107,7 +112,10 @@ int main(int argc, char **argv) {
                 dut->pix_rst = (pix_cyc < 20) ? 1 : 0;
                 if (!dut->pix_rst) {
                     uint32_t sym = dut->symbols;
-                    if (sym != last_sym) active_tmds_changes++;
+                    if (sym != last_sym) {
+                        if (pix_cyc < SPLASH_PIX) splash_tmds_changes++;
+                        else                      active_tmds_changes++;
+                    }
                     last_sym = sym;
                 }
             }
@@ -132,8 +140,9 @@ int main(int argc, char **argv) {
                 (unsigned long long)pix_cyc, t_ps / 1e9);
     std::printf("  audio_packets=%u  clock_packets=%u  overflow=%u  last_cts=%u\n",
                 audio_pkts, clock_pkts, overflow, last_cts);
-    std::printf("  nonzero_L=%u (sig=0x%08x)  nonzero_R=%u (sig=0x%08x)  tmds_transitions=%llu\n",
-                nz_l, sig_l, nz_r, sig_r, (unsigned long long)active_tmds_changes);
+    std::printf("  nonzero_L=%u (sig=0x%08x)  nonzero_R=%u (sig=0x%08x)  splash_tmds=%llu  active_tmds=%llu\n",
+                nz_l, sig_l, nz_r, sig_r,
+                (unsigned long long)splash_tmds_changes, (unsigned long long)active_tmds_changes);
 
     bool ok = true;
     if (audio_pkts < 150) { std::fprintf(stderr, "FAIL: too few audio packets (%u)\n", audio_pkts); ok = false; }
@@ -147,12 +156,16 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: missing stereo audio payload samples!\n");
         ok = false;
     }
+    if (splash_tmds_changes < 50000) {
+        std::fprintf(stderr, "FAIL: pre-video status splash inactive (%llu)!\n", (unsigned long long)splash_tmds_changes);
+        ok = false;
+    }
     if (active_tmds_changes < 100000) {
         std::fprintf(stderr, "FAIL: TMDS video output inactive!\n");
         ok = false;
     }
 
     if (!ok) return 1;
-    std::printf("=== ALL 4/4 HDMI 720p60 VIDEO + 48 kHz STEREO AUDIO TESTS PASSED ===\n");
+    std::printf("=== ALL 5/5 HDMI 720p60 VIDEO + SPLASH + 48 kHz STEREO AUDIO TESTS PASSED ===\n");
     return 0;
 }

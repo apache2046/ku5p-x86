@@ -34,6 +34,10 @@ set_property -dict {PACKAGE_PIN J10 IOSTANDARD LVCMOS33 DRIVE 4 SLEW SLOW PULLTY
 set_property -dict {PACKAGE_PIN J9  IOSTANDARD LVCMOS33 DRIVE 4 SLEW SLOW PULLTYPE PULLUP} [get_ports {ps2_bus[2]}]
 set_property -dict {PACKAGE_PIN H9  IOSTANDARD LVCMOS33 DRIVE 4 SLEW SLOW PULLTYPE PULLUP} [get_ports {ps2_bus[3]}]
 
+# ── Onboard Battery-Backed PCF8563 Hardware RTC I2C (Bank 84 LVCMOS33, ku5_pin.xdc) ──
+set_property -dict {PACKAGE_PIN AC13 IOSTANDARD LVCMOS33 DRIVE 4 SLEW SLOW PULLTYPE PULLUP} [get_ports iic_scl]
+set_property -dict {PACKAGE_PIN AC14 IOSTANDARD LVCMOS33 DRIVE 4 SLEW SLOW PULLTYPE PULLUP} [get_ports iic_sda]
+
 # ── YT8531 Gigabit Ethernet RGMII (Bank 87 LVCMOS33) ──
 create_clock -period 8.000 -name eth_rxc [get_ports eth_rxc]
 set_property -dict {PACKAGE_PIN G12 IOSTANDARD LVCMOS33} [get_ports eth_rxc]
@@ -52,6 +56,10 @@ set_property -dict {PACKAGE_PIN D14 IOSTANDARD LVCMOS33} [get_ports eth_rst_n]
 set_property -dict {PACKAGE_PIN E12 IOSTANDARD LVCMOS33} [get_ports eth_mdc]
 set_property -dict {PACKAGE_PIN E13 IOSTANDARD LVCMOS33} [get_ports eth_mdio]
 set_property CLOCK_DEDICATED_ROUTE FALSE [get_nets -hier -filter {NAME =~ *eth_rxc*IBUF*}]
+# Pin eth_rxc BUFGCE_HDIO to X1Y5 (avoids DDR4 c0_riu_clk routing conflict on X1Y6/X1Y7)
+# and clock root to X1Y2 so HDIO IDDRE1 clock delay stays center-aligned (0 CRC errors!)
+set_property LOC BUFGCE_HDIO_X1Y5 [get_cells u_rgmii_phy/u_bufg_eth_rxc]
+set_property USER_CLOCK_ROOT X1Y2 [get_nets -of_objects [get_pins u_rgmii_phy/u_bufg_eth_rxc/O]]
 
 # ── 2 GB 32-bit DDR4 Pins (Bank 66 / Bank 67, ATK-KU5 18_top_ddr4_rw.xdc) ──
 set_property PACKAGE_PIN D25 [get_ports c0_ddr4_act_n]
@@ -121,16 +129,18 @@ set_property PACKAGE_PIN F20 [get_ports {c0_ddr4_dqs_t[1]}]
 set_property PACKAGE_PIN A17 [get_ports {c0_ddr4_dqs_t[2]}]
 set_property PACKAGE_PIN C21 [get_ports {c0_ddr4_dqs_t[3]}]
 
-# ── Asynchronous Clock Groups (DDR4 UI / 50M / SoC / OPL3 Audio / HDMI pix+5x+2.5x / RGMII) ──
+# ── Asynchronous Clock Groups (DDR4 UI / 50M / SoC / OPL3 Audio / HDMI pix+5x+2.5x / RGMII / JTAG USER4) ──
 # NOTE: u_hdmi_mmcm CLKOUT0 (74.22 MHz pix), CLKOUT1 (371.09 MHz 5x), and u_bufg_25x (185.55 MHz 2.5x)
 # are synchronous inside OSERDESE3 (serializer_10_to_1) and MUST stay in the same clock group!
+create_clock -period 100.000 -name jtag_bscan_tck [get_pins u_bscan4/TCK]
 set_clock_groups -asynchronous \
     -group [get_clocks -of_objects [get_pins u_ddr4_0/c0_ddr4_ui_clk]] \
     -group [get_clocks -of_objects [get_pins u_ddr4_0/addn_ui_clkout1]] \
     -group [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT0]] \
     -group [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT1]] \
     -group [get_clocks -of_objects [get_pins {u_hdmi_mmcm/CLKOUT0 u_hdmi_mmcm/CLKOUT1 u_bufg_25x/O}]] \
-    -group [get_clocks eth_rxc]
+    -group [get_clocks eth_rxc] \
+    -group [get_clocks jtag_bscan_tck]
 
 # ── Place HDMI MMCM & 5x/2.5x BUFGCE_DIV right inside Bank 65 (Clock Region X0Y1) ──
 # Eliminates inter-region clock skew on OSERDESE3 CLK (5x) vs CLKDIV (2.5x) (UG949).

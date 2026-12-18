@@ -55,6 +55,7 @@ module pc_ata_ide (
   logic        st_drq;
   logic        st_err;
   logic        irq_q;
+  logic        irq_rearm_q;
 
   wire         slave_sel = reg_dev_head[4];
   wire [7:0]   status_byte = slave_sel ? 8'h00 :
@@ -209,9 +210,15 @@ module pc_ata_ide (
   endfunction
 
   // Write port from Block Backend or CPU PIO into 512B distributed LUTRAM buffer
-  wire is_alt_ctrl = (io_port == 16'h03F6);
-  wire [2:0] reg_idx = io_port[2:0];
-  wire cpu_fire = io_req && !io_ack;
+  wire is_alt_ctrl    = (io_port == 16'h03F6);
+  wire [2:0] reg_idx  = io_port[2:0];
+  // Hardware IOCHRDY wait-state on Data Port 0x1F0 while backend fetches/flushes a sector!
+  // Essential for ATA READ/WRITE MULTIPLE (0xC4/0xC5) REP INSW/OUTSW crossing 512B sector
+  // boundaries when the Gigabit UDP disk backend takes >100 cycles (4 KiB hit or LAN miss).
+  wire ide_data_stall = !is_alt_ctrl && (reg_idx == 3'd0) &&
+                        ((!io_wr && (st_q == IDE_RD_WAIT)) ||
+                         ( io_wr && (st_q == IDE_WR_WAIT)));
+  wire cpu_fire       = io_req && !io_ack && !ide_data_stall;
 
   always_comb begin
     sec_wr_be   = 4'b0000;
@@ -256,6 +263,7 @@ module pc_ata_ide (
       st_drq        <= 1'b0;
       st_err        <= 1'b0;
       irq_q         <= 1'b0;
+      irq_rearm_q   <= 1'b0;
       blk_rd_req    <= 1'b0;
       blk_wr_req    <= 1'b0;
       buf_byte_q    <= 9'd0;
@@ -267,6 +275,11 @@ module pc_ata_ide (
       io_rdata      <= 32'd0;
     end else begin
       // (Backend & PIO sector buffer writes handled in dedicated reset-free LUTRAM block)
+      // Complete 1-cycle low-to-high IRQ14 re-arm edge for edge-triggered 8259 PIC
+      if (irq_rearm_q) begin
+        irq_q       <= 1'b1;
+        irq_rearm_q <= 1'b0;
+      end
 
       // Backend completion handling
       if (st_q == IDE_RD_WAIT && blk_done) begin
@@ -412,7 +425,11 @@ module pc_ata_ide (
               3'd6: io_rdata <= {24'd0, reg_dev_head};
               3'd7: begin
                 io_rdata <= {24'd0, status_byte};
-                irq_q    <= 1'b0;  // Reading Status clears IRQ14
+                // Do not swallow an IRQ14 asserted by blk_done on the exact same cycle!
+                if (!((st_q == IDE_RD_WAIT || st_q == IDE_WR_WAIT) && blk_done)) begin
+                  irq_q       <= 1'b0;  // Reading Status clears IRQ14
+                  irq_rearm_q <= 1'b0;
+                end
               end
             endcase
           end
@@ -427,9 +444,10 @@ module pc_ata_ide (
               // Assert software reset
               st_bsy     <= 1'b1;
               st_drq     <= 1'b0;
-              st_err     <= 1'b0;
-              irq_q      <= 1'b0;
-              blk_rd_req <= 1'b0;
+              st_err      <= 1'b0;
+              irq_q       <= 1'b0;
+              irq_rearm_q <= 1'b0;
+              blk_rd_req  <= 1'b0;
               blk_wr_req <= 1'b0;
               st_q       <= IDE_IDLE;
             end else if (prev_srst && !io_wdata[2]) begin
@@ -471,8 +489,11 @@ module pc_ata_ide (
               3'd5: reg_cyl_hi   <= io_wdata[7:0];
               3'd6: reg_dev_head <= io_wdata[7:0];
               3'd7: begin
-                // 0x1F7: Command Register
-                irq_q <= 1'b0;
+                // 0x1F7: Command Register — force 1-cycle 0->1 edge if immediate cmd fires while irq_q==1
+                logic prev_irq;
+                prev_irq    = irq_q;
+                irq_q       <= 1'b0;
+                irq_rearm_q <= 1'b0;
                 if (!slave_sel) begin
                   st_err    <= 1'b0;
                   reg_error <= 8'h00;
@@ -482,7 +503,7 @@ module pc_ata_ide (
                       st_drdy    <= 1'b1;
                       st_drq     <= 1'b1;
                       buf_byte_q <= 9'd0;
-                      irq_q      <= 1'b1;
+                      if (prev_irq) irq_rearm_q <= 1'b1; else irq_q <= 1'b1;
                       st_q       <= IDE_IDENT_RD;
                     end
                     8'h20, 8'h21, 8'hC4: begin // READ SECTORS / READ MULTIPLE
@@ -510,11 +531,11 @@ module pc_ata_ide (
                       if (reg_sec_cnt <= 8'd16) begin
                         mult_cur_q <= (reg_sec_cnt == 8'd0) ? 8'd1 : reg_sec_cnt;
                         st_drdy    <= 1'b1;
-                        irq_q      <= 1'b1;
+                        if (prev_irq) irq_rearm_q <= 1'b1; else irq_q <= 1'b1;
                       end else begin
                         st_err    <= 1'b1;
                         reg_error <= 8'h04; // ABRT
-                        irq_q     <= 1'b1;
+                        if (prev_irq) irq_rearm_q <= 1'b1; else irq_q <= 1'b1;
                       end
                     end
                     8'h90: begin // EXECUTE DEVICE DIAGNOSTIC
@@ -522,21 +543,21 @@ module pc_ata_ide (
                       st_bsy    <= 1'b0;
                       st_drdy   <= 1'b1;
                       st_drq    <= 1'b0;
-                      irq_q     <= 1'b1;
+                      if (prev_irq) irq_rearm_q <= 1'b1; else irq_q <= 1'b1;
                     end
                     8'h10, 8'h40, 8'h41, 8'h70, 8'h91, 8'hE0, 8'hE1, 8'hE7, 8'hEF: begin
                       // RECALIBRATE, VERIFY, SEEK, INIT DEV PARAMS, STANDBY/IDLE, FLUSH, SET FEATURES
                       st_bsy  <= 1'b0;
                       st_drdy <= 1'b1;
                       st_drq  <= 1'b0;
-                      irq_q   <= 1'b1;
+                      if (prev_irq) irq_rearm_q <= 1'b1; else irq_q <= 1'b1;
                     end
                     8'hE5: begin // CHECK POWER MODE -> Active (0xFF)
                       reg_sec_cnt <= 8'hFF;
                       st_bsy      <= 1'b0;
                       st_drdy     <= 1'b1;
                       st_drq      <= 1'b0;
-                      irq_q       <= 1'b1;
+                      if (prev_irq) irq_rearm_q <= 1'b1; else irq_q <= 1'b1;
                     end
                     default: begin
                       // Abort unsupported command cleanly (e.g. ATAPI 0xA1 IDENTIFY PACKET!)
@@ -545,7 +566,7 @@ module pc_ata_ide (
                       st_drq    <= 1'b0;
                       st_err    <= 1'b1;
                       reg_error <= 8'h04; // ABRT
-                      irq_q     <= 1'b1;
+                      if (prev_irq) irq_rearm_q <= 1'b1; else irq_q <= 1'b1;
                     end
                   endcase
                 end

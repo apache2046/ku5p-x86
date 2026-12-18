@@ -78,6 +78,7 @@ module l1d_cache (
   // Registered SMC snoop to L1I + L1I-miss dirty-line coherence probe
   output logic         snoop_valid,
   output logic [31:5]  snoop_line_addr,
+  input  logic         sq_empty_in,     // 1 -> all committed SQ stores drained to L1D before IC probe
   input  logic         ic_snoop_req,
   input  logic [31:5]  ic_snoop_addr,
   output logic         ic_snoop_checked,
@@ -384,7 +385,9 @@ module l1d_cache (
   assign ld_resp_valid    = ld_s1_valid && (state == DC_IDLE);
   assign ld_resp_hit      = ld_s1_any_hit;
   assign st_ack           = (st_hit && !ld_s1_miss) || ((state == DC_REFILL_WR) && miss_is_st);
-  assign busy             = (state != DC_IDLE) || ld_s1_miss || (ic_snoop_req && !ic_checked_q);
+  // Only gate busy on ic_snoop_req once SQ is drained (sq_empty_in), preventing ABBA deadlock
+  // where DMA/PTW holds sys_use_l1d=1 (masking SQ drain) while waiting in SM_IDLE for !l1d_busy!
+  assign busy             = (state != DC_IDLE) || ld_s1_miss || (ic_snoop_req && !ic_checked_q && sq_empty_in);
   assign ic_snoop_checked = ic_checked_q;
   assign ic_snoop_hit_ack = (state == DC_IC_READ) || (state == DC_IC_WB_HIT);
   assign ic_snoop_rdata   = (state == DC_IC_WB_HIT) ? wb_data_q : miss_line_sel;
@@ -593,8 +596,8 @@ module l1d_cache (
             end else begin
               state           <= need_evict ? DC_EVICT_RD : DC_REFILL_REQ;
             end
-          end else if (ic_snoop_req && !ic_checked_q) begin
-            // L1I missed: check Victim WB buffer & all 4 L1D ways so any dirty SMC line forwards!
+          end else if (ic_snoop_req && !ic_checked_q && !st_req && sq_empty_in) begin
+            // L1I missed: wait until committed SQ drained, then probe Victim WB & all 4 L1D ways!
             ld_s1_valid <= 1'b0;
             if (wb_v_q && (wb_addr_q == ic_snoop_addr))
               state <= DC_IC_WB_HIT;

@@ -73,11 +73,15 @@ module ooo_backend (
   output logic [x86_k62_pkg::LQ_BITS-1:0]  agu_ld_lq_idx,
   output logic [31:0]                      agu_ld_addr,
   output logic [27:0]                      agu_ld_addr_hi_p1,
+  output logic                             agu_ld_cross_out,
+  output logic [19:0]                      agu_ld_pfn1,
 
   output logic                             agu_st_valid,
   output logic [x86_k62_pkg::SQ_BITS-1:0]  agu_st_sq_idx,
   output logic [31:0]                      agu_st_addr,
   output logic [31:0]                      agu_st_addr_p3,
+  output logic                             agu_st_cross_out,
+  output logic [19:0]                      agu_st_pfn1,
   output logic [31:0]                      agu_st_wdata,
 
   output logic [1:0]                       ret_st_cnt,
@@ -85,6 +89,7 @@ module ooo_backend (
   input  logic                             st_ready_valid,
   input  logic [x86_k62_pkg::ROB_BITS-1:0] st_ready_rob,
   input  logic                             st_ready_smc,
+  input  logic [x86_k62_pkg::ROB_SIZE-1:0] sq_smc_rob_mask,
   input  logic                             viol_chk_busy,
   input  logic [x86_k62_pkg::ROB_BITS-1:0] viol_chk_rob,
   input  logic                             mem_viol_valid,
@@ -728,9 +733,10 @@ module ooo_backend (
   logic [31:0]          flush_target;
   logic [ROB_SIZE-1:0]  flush_mask;
 
-  // Suppress combinational bypass on rare do_flush cycle (pushed into aux_q w/ flush_mask!) -> kills u_muldiv->flush_mask->flg_spec_ready!
-  wire muldiv_byp_v = (aux_cnt == 5'd0) && !do_flush && muldiv_wb.valid;
-  wire fp0_byp_v    = (aux_cnt == 5'd0) && !do_flush && !muldiv_wb.valid && fp_wb0.valid && fp_wb0.prd_en;
+  // Suppress combinational bypass on rare do_flush or sys_wb Bank-4 collision (pushed into aux_q!)
+  wire sys_wb_any   = sys_wb_gpr_we || sys_wb_flg_we || sys_wb_cf_we;
+  wire muldiv_byp_v = (aux_cnt == 5'd0) && !do_flush && !sys_wb_any && muldiv_wb.valid;
+  wire fp0_byp_v    = (aux_cnt == 5'd0) && !do_flush && !sys_wb_any && !muldiv_wb.valid && fp_wb0.valid && fp_wb0.prd_en;
   aux_wb_t wb_aux_q;
   always_comb begin
     if (aux_cnt != 5'd0) begin
@@ -813,6 +819,7 @@ module ooo_backend (
   logic [31:0] sys_u_pc_q;
   width_t      sys_u_width_q;
   logic        sys_u_req_v_q;
+  logic        sys_quiesce_q;
   sys_subop_t  sys_u_req_subop_q;
   width_t      sys_u_req_width_q;
   logic [3:0]  sys_u_req_cc_q;
@@ -838,14 +845,10 @@ module ooo_backend (
   assign sys_req_exc_has_err = sys_u_req_ehas_q;
   assign sys_unit_hold_l1d   = sys_u_req_v_q || sys_u_active_q || sys_unit_busy ||
                                mmu_dw_req_q || mmu_dw_busy;
-  wire   mmio_h0_undone  = (rob_cnt != '0) && rob_valid_v[rob_head[ROB_BITS-1:0]] && !rob_done_v[rob_head[ROB_BITS-1:0]];
-  assign mmio_rob_head   = (!sys_mode || mmio_h0_undone) ? rob_head[ROB_BITS-1:0] : scan_undone_idx_q;
-  assign mmio_rob_head_v = !sys_mode ? ((rob_cnt != '0) && rob_valid_v[rob_head[ROB_BITS-1:0]])
-                                     : (mmio_h0_undone || scan_undone_v_q);
   assign be_if_drained       = !halted && !do_flush && !init_we && !(dbg_step_mode && step_done_q) &&
                                (smc_st == SMC_IDLE) && (rob_cnt == '0) && sq_empty && !l1d_busy_in &&
                                (aux_cnt == 5'd0) && !sys_q.valid && !sys_wb_pending_q &&
-                               !sys_u_active_q && !sys_u_req_v_q && !sys_unit_busy && !sys_unit_done &&
+                               !sys_quiesce_q && !sys_u_active_q && !sys_u_req_v_q && !sys_unit_busy && !sys_unit_done &&
                                !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !mmu_if_pf_pulse &&
                                !ret_q[0].valid && !ret_q[1].valid && !ret_q[2].valid;
   // Registered branch & sys-flush flops (breaks ALU0 & ROB-head sys_fire -> do_flush paths!)
@@ -886,9 +889,9 @@ module ooo_backend (
   wire w1_v   = wb1_q.valid && !(do_flush && flush_mask[wb1_q.rob_idx]);
   wire w4_v   = wb2_q.valid && !(do_flush && flush_mask[wb2_q.rob_idx]);
   wire w2_v   = ld_int_wb.valid && !(do_flush && flush_mask[ld_int_wb.rob_idx]);
-  wire w3_v   = (aux_cnt != 5'd0)
+  wire w3_v   = !sys_wb_any && ((aux_cnt != 5'd0)
                 ? (aux_q[aux_head].valid && !(!aux_q[aux_head].is_sys && do_flush && flush_mask[aux_q[aux_head].rob_idx]))
-                : (muldiv_byp_v || fp0_byp_v);
+                : (muldiv_byp_v || fp0_byp_v));
 
   wire w0_en  = w0_v && wb0_q.prd_en;
   wire w1_en  = w1_v && wb1_q.prd_en;
@@ -1228,8 +1231,10 @@ module ooo_backend (
                              !(do_flush && flush_mask[exm_ld_q.u.rob_idx]);
   assign agu_ld_lq_idx     = exm_ld_q.u.lq_idx;
   assign agu_ld_addr       = pg_en ? mmu_d_ld_paddr : agu_ld_lin_w;
-  assign agu_ld_addr_hi_p1 = pg_en ? (agu_ld_cross ? {mmu_d_ld_pfn1, 8'h00} : (mmu_d_ld_paddr[31:4] + 28'd1))
-                                   : agu_ld_p16_eff;
+  assign agu_ld_addr_hi_p1 = pg_en ? (mmu_d_ld_paddr[31:4] + 28'd1) : agu_ld_p16_eff;
+  assign agu_ld_cross_out  = pg_en && agu_ld_cross;
+  assign agu_ld_pfn1       = pg_en ? (agu_ld_cross ? mmu_d_ld_pfn1 : (mmu_d_ld_paddr[31:12] + 20'd1))
+                                   : (agu_ld_lin_w[31:12] + 20'd1);
 
   // Port 2B: Store AGU + Data -> LSU (runs in parallel with Load AGU + parallel imm+3 adder!)
   // Supports 1-uop scaled-index stores [idx*scale + disp] when !has_base && has_idx!
@@ -1261,10 +1266,12 @@ module ooo_backend (
   assign agu_st_valid   = exm_st_q.valid && !agu_st_is_probe && !agu_st_fault && !agu_st_tlb_miss &&
                           !(do_flush && flush_mask[exm_st_q.u.rob_idx]);
   assign agu_st_sq_idx  = exm_st_q.u.sq_idx;
-  assign agu_st_addr    = pg_en ? mmu_d_st_paddr : agu_st_lin_w;
-  assign agu_st_addr_p3 = pg_en ? (agu_st_cross ? {mmu_d_st_pfn1, 8'h00, agu_st_p3_eff[3:0]} : (mmu_d_st_paddr + 32'd3))
-                                : agu_st_p3_eff;
-  assign agu_st_wdata   = exm_st_q.u.rs2_hi8 ? {24'd0, exm_st_b[15:8]} : exm_st_b;
+  assign agu_st_addr      = pg_en ? mmu_d_st_paddr : agu_st_lin_w;
+  assign agu_st_addr_p3   = pg_en ? (mmu_d_st_paddr + 32'd3) : agu_st_p3_eff;
+  assign agu_st_cross_out = agu_st_cross;
+  assign agu_st_pfn1      = pg_en ? (agu_st_cross ? mmu_d_st_pfn1 : (mmu_d_st_paddr[31:12] + 20'd1))
+                                  : (agu_st_lin_w[31:12] + 20'd1);
+  assign agu_st_wdata     = exm_st_q.u.rs2_hi8 ? {24'd0, exm_st_b[15:8]} : exm_st_b;
 
   // Port 3A: x87 FPU Pipe 0 (ADD/SUB/MISC/CMP/FNSTSW)
   wire [31:0] exf0_int_val = sel_byp_int(exf0_q.byp_int, exf0_q.vint);
@@ -1384,15 +1391,8 @@ module ooo_backend (
     end
   end
 
-  // ROB-Head u_sys & u_mmu Launch Conditions (strictly after ret_q, SQ, L1D, and aux_q are drained!)
+  // ROB-Head u_sys & u_mmu Launch Conditions (strictly after pure-FF quiesce, ex0/ld/st, ret_q, SQ, L1D, MMIO, aux_q!)
   wire sys_u_in_flight = sys_u_active_q || sys_u_req_v_q || sys_unit_busy || sys_unit_done;
-  wire sys_drain_rdy = !halted && !do_flush && !init_we && !(dbg_step_mode && step_done_q) && (smc_st == SMC_IDLE) &&
-                       (!smc_inval_pend_q || mid_insn_q) && (!smc_inval_in || mid_insn_q) &&
-                       (!(mem_viol_pend_q || mem_viol_valid) || mid_insn_q) && !sys_q.valid && !sys_wb_pending_q &&
-                       !sys_u_in_flight &&
-                       !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !mmu_if_pf_pulse &&
-                       sq_empty && !l1d_busy_in && (aux_cnt == 5'd0) &&
-                       !ret_q[0].valid && !ret_q[1].valid && !ret_q[2].valid;
   wire [4:0]          eff_exc_vec     = rob_h0_exc ? rob_exc_vec[rob_head[ROB_BITS-1:0]] : scan_exc_vec_q;
   wire [ROB_BITS-1:0] eff_exc_rob     = rob_h0_exc ? rob_head[ROB_BITS-1:0]              : scan_exc_rob_q;
   wire                eff_is_tlb_walk = (eff_exc_vec == EXC_TLB_WALK);
@@ -1402,6 +1402,26 @@ module ooo_backend (
                          (sys_mode && (rob_h0.op inside {UOP_FAULT, UOP_HLT, UOP_IN, UOP_OUT}));
   wire sys_h0_committed_se = (rob_cnt != '0) && rob_h0_valid && rob_h0_done &&
                              rob_sys_v[rob_head[ROB_BITS-1:0]];
+  // Pure-FF quiesce stage: freeze all 7 IQs + dispatch via sys_quiesce_q BEFORE launching u_sys/u_mmu!
+  // Cuts the 40-level u_alu0/br_taken -> pipe_freeze_sys -> ex0_q path down to 1 LUT AND guarantees
+  // ex0_q/exm_ld_q/exm_st_q drain completely (so br_res_c.valid == 0) before u_sys/u_mmu starts!
+  wire sys_u_want_quiesce = !halted && !do_flush && !init_we && !(dbg_step_mode && step_done_q) &&
+                            (smc_st == SMC_IDLE) && !sys_u_in_flight &&
+                            !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !mmu_if_pf_pulse &&
+                            (rob_cnt != '0) && rob_h0_valid &&
+                            ((sys_mode && sys_intr_ready && !mid_insn_q && !in_atomic_ret_q && !sys_h0_committed_se) ||
+                             (sys_mode && (rob_h0_exc || scan_exc_q) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) ||
+                             (sys_mode && !rob_h0_done && (rob_h0.op == UOP_FAULT) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) ||
+                             (rob_h0.is_sys && !rob_h0_done && sys_h0_is_u_sys && sys_h0_srdy && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))));
+  wire sys_drain_rdy = sys_quiesce_q && !ex0_q.valid && !exm_ld_q.valid && !exm_st_q.valid &&
+                       !halted && !do_flush && !init_we &&
+                       !(dbg_step_mode && step_done_q) && (smc_st == SMC_IDLE) &&
+                       (!smc_inval_pend_q || mid_insn_q) && (!smc_inval_in || mid_insn_q) &&
+                       (!(mem_viol_pend_q || mem_viol_valid) || mid_insn_q) && !sys_q.valid && !sys_wb_pending_q &&
+                       !sys_u_in_flight &&
+                       !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !mmu_if_pf_pulse &&
+                       sq_empty && !l1d_busy_in && (aux_cnt == 5'd0) &&
+                       !ret_q[0].valid && !ret_q[1].valid && !ret_q[2].valid;
   wire sys_u_launch_intr  = sys_drain_rdy && sys_mode && sys_intr_ready &&
                             !mid_insn_q && !in_atomic_ret_q && !sys_h0_committed_se &&
                             (rob_cnt != '0) && rob_h0_valid;
@@ -1420,6 +1440,19 @@ module ooo_backend (
                             sys_h0_is_u_sys && sys_h0_srdy &&
                             !(dbg_step_mode && (rob_h0.pc != init_entry_pc));
   wire sys_u_launch_any   = sys_u_launch_intr || sys_u_launch_exc || sys_u_launch_fault || sys_u_launch_op;
+  wire pipe_freeze_sys    = sys_quiesce_q || sys_u_in_flight || mmu_dw_req_q || mmu_dw_busy || mmu_dw_done;
+  wire mmio_h0_undone     = (rob_cnt != '0) && rob_valid_v[rob_head[ROB_BITS-1:0]] && !rob_done_v[rob_head[ROB_BITS-1:0]];
+  assign mmio_rob_head    = (!sys_mode || mmio_h0_undone) ? rob_head[ROB_BITS-1:0] : scan_undone_idx_q;
+  assign mmio_rob_head_v  = !do_flush && !init_we && (smc_st == SMC_IDLE) &&
+                            !(smc_inval_pend_q && !mid_insn_q) && !(smc_inval_in && !mid_insn_q) &&
+                            !((mem_viol_pend_q || mem_viol_valid) && !mid_insn_q) &&
+                            !sys_q.valid && !sys_quiesce_q && !sys_u_in_flight &&
+                            !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !mmu_if_pf_pulse &&
+                            (!sys_mode
+                              ? ((rob_cnt != '0) && rob_valid_v[rob_head[ROB_BITS-1:0]])
+                              : ((mmio_h0_undone || scan_undone_v_q) &&
+                                 !(sys_intr_ready && !mid_insn_q && !in_atomic_ret_q && !sys_h0_committed_se) &&
+                                 !(rob_h0_exc || scan_exc_q)));
   wire mmu_retry_flush    = mmu_dw_done && !mmu_dw_fault;
 
   wire sys_u_temp_in_fire = sys_unit_done && !sys_done_faulted && sys_u_is_temp_in_q;
@@ -1430,9 +1463,10 @@ module ooo_backend (
   // Stage 1: Launch fast ROB-head FU_SYS op (CLD/STD, and !sys_mode IN/OUT/HLT/FAULT) into pure-FF sys_q
   always_comb begin
     sys_launch = 1'b0;
-    if (!halted && !do_flush && !init_we && !(dbg_step_mode && step_done_q) && (!mem_viol_pend_q || mid_insn_q) && !sys_wb_pending_q && !sys_q.valid &&
+    if (!halted && !do_flush && !init_we && (smc_st == SMC_IDLE) && !(dbg_step_mode && step_done_q) && (!mem_viol_pend_q || mid_insn_q) && !sys_wb_pending_q && !sys_q.valid &&
         !(sys_mode && sys_intr_ready && !mid_insn_q && !in_atomic_ret_q) &&
         !sys_u_active_q && !sys_u_req_v_q && !sys_unit_busy && !sys_unit_done &&
+        !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !(br_res_c.valid && br_res_c.mispredict) &&
         (rob_cnt != '0) && rob_h0_valid && rob_h0.is_sys && !rob_h0_done && !sys_h0_is_u_sys && sys_h0_srdy &&
         !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) begin
       case (rob_h0.op)
@@ -1482,9 +1516,12 @@ module ooo_backend (
   end
 
   // Precise ROB-head Memory Ordering Violation / u_sys / Init Flush (reuses Commit RAT rollback!)
+  // Do NOT gate on !rob_h0.is_fused (causes 3-way circular deadlock with sys_intr_ready + mem_viol_pend_q!);
+  // instead guard !sys_h0_committed_se so committed I/O side effects retire before flushing!
   wire mem_viol_flush_fire  = !halted && !do_flush && !init_we && (smc_st == SMC_IDLE) &&
                               !sys_u_active_q && !sys_u_req_v_q && !sys_unit_busy && !sys_unit_done &&
-                              mem_viol_pend_q && !mid_insn_q && !rob_h0.is_fused &&
+                              !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done &&
+                              mem_viol_pend_q && !mid_insn_q && !sys_h0_committed_se &&
                               (rob_cnt != '0) && !sys_q.valid && !sys_wb_pending_q &&
                               !ret_q[0].valid && !ret_q[1].valid && !ret_q[2].valid;
   wire full_arch_flush_fire = smc_flush_fire || mem_viol_flush_fire || mmu_retry_flush || sys_u_flush_fire || init_we;
@@ -1508,7 +1545,7 @@ module ooo_backend (
 
   // Unified Flush Signal (100% 0-LUT pure FFs: do_flush_q, redirect_valid_q, lsu_flush_q, flush_mask_q!)
   wire next_do_flush_c = full_arch_flush_fire ||
-                         ((smc_st == SMC_IDLE) &&
+                         ((smc_st == SMC_IDLE) && !sys_u_in_flight && !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done &&
                           ((sys_fire && sys_flush) ||
                            (br_res_c.valid && br_res_c.mispredict && !(do_flush && flush_mask[br_res_c.rob_idx]))));
 
@@ -1589,7 +1626,7 @@ module ooo_backend (
     logic [7:0] cand;
     logic [3:0] res;
     for (int i = 0; i < 8; i++) begin
-      cand[i] = !do_flush && iq_alu0[i].valid && iq_alu0[i].rdy1 &&
+      cand[i] = !do_flush && !pipe_freeze_sys && iq_alu0[i].valid && iq_alu0[i].rdy1 &&
                 iq_alu0[i].rdy2 && iq_alu0[i].rdy_flg && iq_alu0[i].rdy_cf &&
                 !(ld_s2_cancel_q && (iq_alu0[i].g2_1 || iq_alu0[i].g2_2 || iq_alu0[i].g2_flg || iq_alu0[i].g2_cf));
     end
@@ -1609,7 +1646,7 @@ module ooo_backend (
                 (!div_in_flight &&
                  (sys_mode ? (scan_undone_v_q && (iq_alu1[i].u.rob_idx == scan_undone_idx_q))
                            : (iq_alu1[i].u.rob_idx == rob_head_iq1_q)));
-      cand[i] = !do_flush && iq_alu1[i].valid && iq_alu1[i].rdy1 &&
+      cand[i] = !do_flush && !pipe_freeze_sys && iq_alu1[i].valid && iq_alu1[i].rdy1 &&
                 iq_alu1[i].rdy2 && iq_alu1[i].rdy_flg && iq_alu1[i].rdy_cf && div_ok &&
                 !((iq_alu1[i].u.fu == FU_MUL) && aux_hi_q) &&
                 !(ld_s2_cancel_q && (iq_alu1[i].g2_1 || iq_alu1[i].g2_2 || iq_alu1[i].g2_flg || iq_alu1[i].g2_cf));
@@ -1624,7 +1661,7 @@ module ooo_backend (
     logic [7:0] cand;
     logic [3:0] res;
     for (int i = 0; i < 8; i++) begin
-      cand[i] = !do_flush && iq_alu2[i].valid && iq_alu2[i].rdy1 &&
+      cand[i] = !do_flush && !pipe_freeze_sys && iq_alu2[i].valid && iq_alu2[i].rdy1 &&
                 iq_alu2[i].rdy2 && iq_alu2[i].rdy_flg && iq_alu2[i].rdy_cf && iq_alu2[i].rdy_cw &&
                 !(ld_s2_cancel_q && (iq_alu2[i].g2_1 || iq_alu2[i].g2_2 || iq_alu2[i].g2_flg || iq_alu2[i].g2_cf));
     end
@@ -1679,7 +1716,7 @@ module ooo_backend (
     logic [7:0] cand;
     logic [3:0] res;
     for (int i = 0; i < 8; i++) begin
-      cand[i] = !do_flush && iq_ld[i].valid && iq_ld[i].rdy1 && iq_ld[i].rdy2 &&
+      cand[i] = !do_flush && !pipe_freeze_sys && iq_ld[i].valid && iq_ld[i].rdy1 && iq_ld[i].rdy2 &&
                 !(ld_s2_cancel_q && (iq_ld[i].g2_1 || iq_ld[i].g2_2));
     end
     res      = pick_rr8(cand, iq_rr_ptr);
@@ -1692,7 +1729,7 @@ module ooo_backend (
     logic [7:0] cand;
     logic [3:0] res;
     for (int i = 0; i < 8; i++) begin
-      cand[i] = !do_flush && iq_st[i].valid && iq_st[i].rdy1 && iq_st[i].rdy2 &&
+      cand[i] = !do_flush && !pipe_freeze_sys && iq_st[i].valid && iq_st[i].rdy1 && iq_st[i].rdy2 &&
                 !(ld_s2_cancel_q && (iq_st[i].g2_1 || iq_st[i].g2_2));
     end
     res      = pick_rr8(cand, iq_rr_ptr);
@@ -1705,7 +1742,7 @@ module ooo_backend (
     logic [7:0] cand;
     logic [3:0] res;
     for (int i = 0; i < 8; i++) begin
-      cand[i] = !do_flush && !fpu0_stall_q && iq_fp0[i].valid &&
+      cand[i] = !do_flush && !pipe_freeze_sys && !fpu0_stall_q && iq_fp0[i].valid &&
                 iq_fp0[i].rdy_fa && iq_fp0[i].rdy_fb &&
                 iq_fp0[i].rdy_cc && iq_fp0[i].rdy_int && iq_fp0[i].rdy_cw &&
                 !(ld_s2_cancel_q && iq_fp0[i].g2_int);
@@ -1719,7 +1756,7 @@ module ooo_backend (
     logic [7:0] cand;
     logic [3:0] res;
     for (int i = 0; i < 8; i++) begin
-      cand[i] = !do_flush && !fpu1_stall_q && iq_fp1[i].valid &&
+      cand[i] = !do_flush && !pipe_freeze_sys && !fpu1_stall_q && iq_fp1[i].valid &&
                 iq_fp1[i].rdy_fa && iq_fp1[i].rdy_fb &&
                 iq_fp1[i].rdy_cw &&
                 (!iq_fp1[i].is_ds || !fp_divsqrt_in_flight);
@@ -2088,10 +2125,10 @@ module ooo_backend (
     end
 
     // Full 3-wide dispatch RIGHT THROUGH branches, FLDCW, AND 3-wide x87 stack mutations (flat 1-LUT!)
-    disp_accept[0] = !do_flush && (smc_st == SMC_IDLE) && !halted && lane_ok[0];
-    disp_accept[1] = !do_flush && (smc_st == SMC_IDLE) && !halted && lane_ok[0] && lane_ok[1] &&
+    disp_accept[0] = !do_flush && !pipe_freeze_sys && (smc_st == SMC_IDLE) && !halted && lane_ok[0];
+    disp_accept[1] = !do_flush && !pipe_freeze_sys && (smc_st == SMC_IDLE) && !halted && lane_ok[0] && lane_ok[1] &&
                      !(p_ckpt[0] && p_ckpt[1]);
-    disp_accept[2] = !do_flush && (smc_st == SMC_IDLE) && !halted && lane_ok[0] && lane_ok[1] && lane_ok[2] &&
+    disp_accept[2] = !do_flush && !pipe_freeze_sys && (smc_st == SMC_IDLE) && !halted && lane_ok[0] && lane_ok[1] && lane_ok[2] &&
                      !(p_ckpt[0] && p_ckpt[1]) && !((p_ckpt[0] || p_ckpt[1]) && p_ckpt[2]);
     disp_cnt       = disp_accept[2] ? 2'd3 : disp_accept[1] ? 2'd2 : disp_accept[0] ? 2'd1 : 2'd0;
   end
@@ -2500,10 +2537,11 @@ module ooo_backend (
     // Retire normally, or finish an in-progress multi-uop (or pre-boundary fused) x86 instruction!
     if (!halted && !do_flush && !init_we && !(dbg_step_mode && step_done_q) && (smc_st == SMC_IDLE) &&
         !sys_u_active_q && !sys_u_req_v_q && !sys_unit_busy && !sys_unit_done &&
+        !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done &&
         !(sys_mode && sys_intr_ready && !mid_insn_q && !in_atomic_ret_q && !sys_h0_committed_se) &&
         !(sys_mode && (rob_h0_exc || scan_exc_q) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) &&
         (!smc_inval_pend_q || mid_insn_q || sys_h0_committed_se) &&
-        (!(mem_viol_pend_q || mem_viol_valid) || mid_insn_q || rob_h0.is_fused)) begin
+        (!(mem_viol_pend_q || mem_viol_valid) || mid_insn_q || sys_h0_committed_se)) begin
       for (int k = 0; k < 3; k++) begin
         if (cont && ((ROB_BITS+1)'(k) < rob_cnt)) begin
           ridx    = ROB_BITS'(rob_head + (ROB_BITS+1)'(k));
@@ -2518,7 +2556,8 @@ module ooo_backend (
                       !(sys_mode && rob_exc_v[ridx]) &&
                       !((k > 0) && (re.fp_xchg || re.prd2_en)) &&
                       !(viol_chk_busy && (ridx == viol_chk_rob)) &&
-                      !(mem_viol_valid && (ridx == mem_viol_rob));
+                      !(mem_viol_valid && (ridx == mem_viol_rob)) &&
+                      !(mem_viol_pend_q && (ridx == mem_viol_rob_q));
             // In sys_mode, enforce atomic multi-uop commit: hold non-last uops until forward scan passes!
             if (sys_mode && re_done) begin
               if (!cur_mid && !cur_iat && !rob_last_v[ridx]) begin
@@ -2527,7 +2566,7 @@ module ooo_backend (
               end
             end
             if (re_done) begin
-              hit_smc = cur_smc || (re.is_st && rob_smc_v[ridx]);
+              hit_smc = cur_smc || (re.is_st && (rob_smc_v[ridx] || sq_smc_rob_mask[ridx]));
               ret_cnt = ret_cnt + 2'd1;
               if (re.is_ld) ret_ld_c = ret_ld_c + 2'd1;
               if (re.is_st) ret_st_c = ret_st_c + 2'd1;
@@ -2660,6 +2699,7 @@ module ooo_backend (
       sys_u_pc_q         <= 32'd0;
       sys_u_width_q      <= W32;
       sys_u_req_v_q      <= 1'b0;
+      sys_quiesce_q      <= 1'b0;
       sys_u_req_subop_q  <= SYS_NOP;
       sys_u_req_width_q  <= W32;
       sys_u_req_cc_q     <= 4'd0;
@@ -2830,7 +2870,8 @@ module ooo_backend (
       lsu_flush_q      <= next_do_flush_c;
       smc_flush_q      <= full_arch_flush_fire;
       sys_smc_inval_q  <= (sys_unit_done || init_we) ? 1'b0 : (sys_smc_inval_q || (sys_u_in_flight && smc_inval_in));
-      sys_inval_uc_q   <= (sys_unit_done && (sys_done_inval_uc || sys_smc_inval_q || smc_inval_in)) || init_we;
+      sys_inval_uc_q   <= (sys_unit_done && (sys_done_inval_uc || sys_smc_inval_q || smc_inval_in)) ||
+                          (sys_fire && sys_flush) || init_we;
       flush_mask_q     <= next_flush_mask_c;
 
       // Speculative Load Memory-Ordering Violation Pending Tracker
@@ -2861,7 +2902,8 @@ module ooo_backend (
         smc_inval_pend_q <= 1'b0;
         smc_st           <= SMC_IDLE;
       end else begin
-        if (((smc_inval_in && !sys_u_in_flight) || ret_smc_defer_inval) && (smc_st == SMC_IDLE))
+        if (((smc_inval_in && (!sys_u_in_flight || sys_u_is_temp_io_q)) || ret_smc_defer_inval) &&
+            (smc_st != SMC_DRAIN))
           smc_inval_pend_q <= 1'b1;
         case (smc_st)
           SMC_IDLE: begin
@@ -2870,7 +2912,8 @@ module ooo_backend (
               smc_inval_pend_q <= 1'b0;
               smc_st           <= SMC_DRAIN;
             end else if (!halted && !do_flush && smc_inval_pend_q && !mid_insn_q &&
-                         !sys_u_in_flight && !sys_q.valid && !sys_wb_pending_q && !sys_h0_committed_se &&
+                         !sys_u_in_flight && !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done &&
+                         !sys_q.valid && !sys_wb_pending_q && !sys_h0_committed_se &&
                          (rob_cnt != '0) && !ret_q[0].valid && !ret_q[1].valid && !ret_q[2].valid) begin
               smc_redir_pc_q   <= rob_h0.pc;
               smc_inval_pend_q <= 1'b0;
@@ -2888,7 +2931,7 @@ module ooo_backend (
             if (smc_wait_cnt != 2'd0) begin
               smc_wait_cnt <= smc_wait_cnt - 2'd1;
             end else begin
-              smc_inval_pend_q <= 1'b0;
+              if (!smc_inval_in) smc_inval_pend_q <= 1'b0;
               smc_st           <= SMC_IDLE;
             end
           end
@@ -2968,8 +3011,15 @@ module ooo_backend (
         fpcw_ready[wb2_q.pfpcw_dst] <= 1'b1;
       end
 
-      // Mark ROB entries done & capture precise exceptions (AGU segment faults + #DE!)
-      if (w0_v) rob_done_v[wb0_q.rob_idx]     <= 1'b1;
+      // Mark ROB entries done & capture precise exceptions (AGU segment faults + near-branch CS.limit + #DE!)
+      if (w0_v) begin
+        rob_done_v[wb0_q.rob_idx] <= 1'b1;
+        if (sys_mode && br_res_q.valid && !br_res_q.is_internal && br_res_q.taken &&
+            (br_res_q.target > seg_byte_limit(seg_desc[SEG_CS]))) begin
+          rob_exc_v[wb0_q.rob_idx]   <= 1'b1;
+          rob_exc_vec[wb0_q.rob_idx] <= EXC_GP;
+        end
+      end
       if (w1_v) rob_done_v[wb1_q.rob_idx]     <= 1'b1;
       if (w4_v) rob_done_v[wb2_q.rob_idx]     <= 1'b1;
       if (w2_v) rob_done_v[ld_int_wb.rob_idx] <= 1'b1;
@@ -3011,23 +3061,27 @@ module ooo_backend (
         if (br_res_q.mispredict) cnt_mispredicts <= cnt_mispredicts + 32'd1;
       end
 
-      // Port 2 (LSU Store Ready & FP Load Writeback -> Bank 0 of LVT RAM64M fp_prf!)
+      // Port 2 (LSU Store Ready & Cold-Code SQ-SMC Upgrade & FP Load Writeback -> Bank 0 of LVT RAM64M fp_prf!)
+      for (int i = 0; i < ROB_SIZE; i++) begin
+        if (sq_smc_rob_mask[i] && rob_valid_v[i] && !(do_flush && flush_mask[i]))
+          rob_smc_v[i] <= 1'b1;
+      end
       if (st_ready_valid && !(do_flush && flush_mask[st_ready_rob])) begin
         rob_done_v[st_ready_rob] <= 1'b1;
-        rob_smc_v[st_ready_rob]  <= st_ready_smc;
+        rob_smc_v[st_ready_rob]  <= rob_smc_v[st_ready_rob] || st_ready_smc || sq_smc_rob_mask[st_ready_rob];
       end
-      if (ld_fp_wb.valid && !(do_flush && flush_mask[ld_fp_wb.rob_idx])) begin
+      if (sys_wb_fp_we) begin
+        // Architectural FRSTOR write MUST take priority over any speculative younger FLD!
+        fp_prf_w0[aret_fp_rat[{1'b0, sys_wb_fp_idx}]]  <= sys_wb_fp_data;
+        fp_prf_lvt[aret_fp_rat[{1'b0, sys_wb_fp_idx}]] <= 2'd0;
+        fp_ready[aret_fp_rat[{1'b0, sys_wb_fp_idx}]]   <= 1'b1;
+      end else if (ld_fp_wb.valid && !(do_flush && flush_mask[ld_fp_wb.rob_idx])) begin
         if (ld_fp_wb.fprd_en) begin
           fp_prf_w0[ld_fp_wb.fprd]  <= ld_fp_wb.fdata;
           fp_prf_lvt[ld_fp_wb.fprd] <= 2'd0;
           fp_ready[ld_fp_wb.fprd]   <= 1'b1;
         end
         rob_done_v[ld_fp_wb.rob_idx] <= 1'b1;
-      end else if (sys_wb_fp_we) begin
-        // Share Bank 0 of fp_prf while ROB/LSU are drained for FRSTOR
-        fp_prf_w0[aret_fp_rat[{1'b0, sys_wb_fp_idx}]]  <= sys_wb_fp_data;
-        fp_prf_lvt[aret_fp_rat[{1'b0, sys_wb_fp_idx}]] <= 2'd0;
-        fp_ready[aret_fp_rat[{1'b0, sys_wb_fp_idx}]]   <= 1'b1;
       end
 
       // Dual-Issue x87 FPU completion: Pipe 0 -> Bank 1, Pipe 1 -> Bank 2 (100% parallel!)
@@ -3105,6 +3159,10 @@ module ooo_backend (
       end
 
       sys_u_req_v_q <= 1'b0;
+      if (init_we || do_flush || sys_u_launch_any || mmu_dw_launch)
+        sys_quiesce_q <= 1'b0;
+      else
+        sys_quiesce_q <= sys_u_want_quiesce;
       if (init_we) begin
         sys_u_active_q <= 1'b0;
       end else if (mmu_dw_done && mmu_dw_fault) begin
@@ -3124,7 +3182,8 @@ module ooo_backend (
         sys_u_is_exc_intr_q <= 1'b1;
         sys_u_is_temp_io_q  <= 1'b0;
         sys_u_is_temp_in_q  <= 1'b0;
-      end else if (mmu_if_pf_pulse) begin
+      end else if (mmu_if_pf_pulse && !sys_u_active_q && !sys_u_req_v_q &&
+                   (rob_cnt == '0) && !do_flush && !mmu_dw_busy) begin
         // Non-speculative Instruction Fetch Page Fault (#PF) while pipeline 100% drained!
         sys_u_req_v_q       <= 1'b1;
         sys_u_active_q      <= 1'b1;
@@ -3228,7 +3287,7 @@ module ooo_backend (
 
       // ROB-Head FU_SYS 2-Stage Pipeline (Stage 1: launch sys_q; Stage 2: execute from pure FFs!)
       sys_flush_q <= 1'b0;
-      if ((aux_cnt != 5'd0) && aux_q[aux_head].valid && aux_q[aux_head].is_sys)
+      if ((aux_cnt != 5'd0) && !sys_wb_any && aux_q[aux_head].valid && aux_q[aux_head].is_sys)
         sys_wb_pending_q <= 1'b0;
       if (sys_u_temp_in_fire || (sys_fire && sys_wb_en))
         sys_wb_pending_q <= 1'b1;
@@ -3271,7 +3330,7 @@ module ooo_backend (
 
       // Parallel-Prefix Flush-Decoupled Auxiliary WB Queue (cuts 18-lvl flush_mask->n_at->aux_q/CE!)
       begin
-        logic       ap0, ap1, ap2, ap3, ap4;
+        logic       ap0, ap1, ap2, ap3, ap4, aux_pop;
         logic       av0, av1, av2, av3;
         logic [3:0] aw0, aw1, aw2, aw3, aw4;
         logic [2:0] ap_tot;
@@ -3291,9 +3350,10 @@ module ooo_backend (
         aw4    = aux_tail + {1'b0, ({2'd0, ap0} + {2'd0, ap1} + {2'd0, ap2} + {2'd0, ap3})};
         ap_tot = {2'd0, ap0} + {2'd0, ap1} + {2'd0, ap2} + {2'd0, ap3} + {2'd0, ap4};
 
-        if (aux_cnt != 5'd0) aux_head <= aux_head + 4'd1;
+        aux_pop = (aux_cnt != 5'd0) && !sys_wb_any;
+        if (aux_pop) aux_head <= aux_head + 4'd1;
         aux_tail <= aux_tail + {1'b0, ap_tot};
-        aux_cnt  <= aux_cnt - {4'd0, (aux_cnt != 5'd0)} + {2'd0, ap_tot};
+        aux_cnt  <= aux_cnt - {4'd0, aux_pop} + {2'd0, ap_tot};
 
         for (int i = 0; i < 16; i++) begin
           logic m0, m1, m2, m3, m4;

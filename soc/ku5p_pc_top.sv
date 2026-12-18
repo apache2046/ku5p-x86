@@ -13,11 +13,13 @@
 //   - Status LEDs (G26/G25) + Quiet 25 kHz / 30% Fan PWM (AE18)
 // ============================================================================
 module ku5p_pc_top #(
-  parameter real   SOC_CLK_DIV_F = 9.0,            // 1106.25 / 9.0 = 122.917 MHz (0-violation KU5P sign-off!)
-  parameter int    SOC_CLK_RATE  = 122_916_667,
-  parameter string BIOS_256_HEX  = "../soc/firmware/boot0_pci_256.hex",
-  parameter string VBIOS_256_HEX = "../soc/firmware/64V1506_256.hex",
-  parameter string VBIOS_32_HEX  = "../soc/firmware/64V1506.hex"
+  parameter real         SOC_CLK_DIV_F = 9.0,            // 1106.25 / 9.0 = 122.917 MHz (0-violation KU5P sign-off!)
+  parameter int          SOC_CLK_RATE  = 122_916_667,
+  parameter logic [31:0] FPGA_IP       = 32'h0A_0A_17_F6, // 10.10.23.246 (unused static IP in 10.10.20.0/22)
+  parameter logic [31:0] HOST_IP       = 32'h0A_0A_15_63, // 10.10.21.99  (default, auto-learned on INFO)
+  parameter string       BIOS_256_HEX  = "../soc/firmware/boot0_pci_256.hex",
+  parameter string       VBIOS_256_HEX = "../soc/firmware/64V1506_256.hex",
+  parameter string       VBIOS_32_HEX  = "../soc/firmware/64V1506.hex"
 ) (
   input  logic        sys_clk_p,
   input  logic        sys_clk_n,
@@ -37,6 +39,10 @@ module ku5p_pc_top #(
   // ---- Physical J16 PS/2 Open-Drain Bus (Bank 87 LVCMOS33) ----
   // [0]=J11 kbd_clk, [1]=J10 kbd_dat, [2]=J9 mouse_clk, [3]=H9 mouse_dat
   inout  wire  [3:0]  ps2_bus,
+
+  // ---- Onboard Battery-Backed PCF8563 Hardware RTC I2C (Bank 84 LVCMOS33) ----
+  inout  wire         iic_scl,
+  inout  wire         iic_sda,
 
   // ---- YT8531 Gigabit Ethernet RGMII (Bank 87 LVCMOS33) ----
   input  logic        eth_rxc,
@@ -179,29 +185,60 @@ module ku5p_pc_top #(
 
   // ==========================================================================
   // 3. Synchronized Domain Resets & Pushbuttons (key[0]=soft reset, key[1]=phys PS/2 mode)
+  //    Plus live JTAG USER4 remote control (jtag_ctrl_q[0]=soft_rst, [1]=txc_inv,
+  //    [2]=ignore_key0, [3]=force_rd0)
   // ==========================================================================
+  logic [15:0] jtag_ctrl_q = 16'd0;
+  (* ASYNC_REG = "TRUE" *) logic [1:0] jtag_rst_sync  = 2'b00;
+  (* ASYNC_REG = "TRUE" *) logic [1:0] jtag_igk0_sync = 2'b00;
+  (* ASYNC_REG = "TRUE" *) logic [1:0] jtag_frd0_sync = 2'b00;
+  (* ASYNC_REG = "TRUE" *) logic [1:0] jtag_txci_sync = 2'b00;
+
   (* ASYNC_REG = "TRUE" *) logic [2:0] calib_sync = 3'b000;
   (* ASYNC_REG = "TRUE" *) logic [2:0] uirst_sync = 3'b111;
   (* ASYNC_REG = "TRUE" *) logic [2:0] slock_sync = 3'b000;
-  (* ASYNC_REG = "TRUE" *) logic [1:0] key0_sync  = 2'b11;
-  (* ASYNC_REG = "TRUE" *) logic [1:0] key1_sync  = 2'b11;
+  (* ASYNC_REG = "TRUE" *) logic [1:0] key0_sync     = 2'b11;
+  (* ASYNC_REG = "TRUE" *) logic [1:0] key1_sync     = 2'b11;
+  (* ASYNC_REG = "TRUE" *) logic [1:0] net_link_sync = 2'b00;
+  logic        net_link_seen, net_disk_busy;
 
-  logic [6:0] soc_rst_cnt = 7'd0;
-  logic       soc_rst;
+  logic [6:0]  soc_rst_cnt     = 7'd0;
+  logic [29:0] cold_net_wait_q = 30'd0;
+  logic        cold_net_done_q = 1'b0;
+  logic        soc_rst         = 1'b1;
 
   always_ff @(posedge clk_soc) begin
-    calib_sync <= {calib_sync[1:0], calib_done};
-    uirst_sync <= {uirst_sync[1:0], ui_rst};
-    slock_sync <= {slock_sync[1:0], soc_mmcm_locked};
-    key0_sync  <= {key0_sync[0],    key[0]};
-    key1_sync  <= {key1_sync[0],    key[1]};
+    calib_sync     <= {calib_sync[1:0], calib_done};
+    uirst_sync     <= {uirst_sync[1:0], ui_rst};
+    slock_sync     <= {slock_sync[1:0], soc_mmcm_locked};
+    key0_sync      <= {key0_sync[0],    key[0]};
+    key1_sync      <= {key1_sync[0],    key[1]};
+    net_link_sync  <= {net_link_sync[0], net_link_seen};
+    jtag_rst_sync  <= {jtag_rst_sync[0],  jtag_ctrl_q[0]};
+    jtag_igk0_sync <= {jtag_igk0_sync[0], jtag_ctrl_q[2]};
+    jtag_frd0_sync <= {jtag_frd0_sync[0], jtag_ctrl_q[3]};
+    jtag_txci_sync <= {jtag_txci_sync[0], jtag_ctrl_q[1]};
 
-    if (uirst_sync[2] || !calib_sync[2] || !slock_sync[2] || !key0_sync[1])
+    // On cold power-on / FPGA config, hold soc_rst until Gigabit UDP server link is seen
+    // (or 6s fallback timeout) so BIOS boots immediately on cold flash with 0 retries!
+    if (!uirst_sync[2] && calib_sync[2] && slock_sync[2] && !cold_net_done_q) begin
+      if (net_link_sync[1] || (cold_net_wait_q >= 30'd737_000_000))
+        cold_net_done_q <= 1'b1;
+      else
+        cold_net_wait_q <= cold_net_wait_q + 30'd1;
+    end
+
+    if (uirst_sync[2] || !calib_sync[2] || !slock_sync[2] || !cold_net_done_q ||
+        (!key0_sync[1] && !jtag_igk0_sync[1]) || jtag_rst_sync[1]) begin
       soc_rst_cnt <= 7'd0;
-    else if (soc_rst_cnt != 7'd127)
+      soc_rst     <= 1'b1;
+    end else if (soc_rst_cnt != 7'd127) begin
       soc_rst_cnt <= soc_rst_cnt + 7'd1;
+      soc_rst     <= 1'b1;
+    end else begin
+      soc_rst     <= 1'b0;
+    end
   end
-  assign soc_rst = (soc_rst_cnt != 7'd127);
 
   (* ASYNC_REG = "TRUE" *) logic [2:0] pix_rel_q = 3'b000;
   always_ff @(posedge pix_clk or negedge hdmi_locked) begin
@@ -252,11 +289,39 @@ module ku5p_pc_top #(
   logic       gmii_clk, gmii_rx_dv, gmii_rx_valid, gmii_rx_er, gmii_tx_step, gmii_tx_en;
   logic [7:0] gmii_rxd, gmii_txd;
 
+  // Auto-detect YT8531 RGMII speed (125 MHz = 1000M vs 25 MHz = 100M) over 1 ms clk_50m window
+  logic [7:0] gmii_div_cnt = 8'd0;
+  always_ff @(posedge gmii_clk) gmii_div_cnt <= gmii_div_cnt + 8'd1;
+
+  (* ASYNC_REG = "TRUE" *) logic [2:0] gmii_msb_sync = 3'b000;
+  wire gmii_tick_256 = gmii_msb_sync[2] ^ gmii_msb_sync[1];
+
+  logic [15:0] eth_meas_timer  = 16'd0;
+  logic [12:0] eth_meas_ticks  = 13'd0;
+  logic        eth_is_1000m_q  = 1'b1;
+  logic        eth_clk_alive_q = 1'b0;
+
+  always_ff @(posedge clk_50m) begin
+    gmii_msb_sync <= {gmii_msb_sync[1:0], gmii_div_cnt[7]};
+    if (eth_meas_timer == 16'd49999) begin
+      eth_meas_timer  <= 16'd0;
+      eth_meas_ticks  <= 13'd0;
+      eth_clk_alive_q <= (eth_meas_ticks > 13'd10);
+      if (eth_meas_ticks > 13'd450)
+        eth_is_1000m_q <= 1'b1; // ~976 ticks/ms @ 125 MHz -> 1000 Mbps
+      else if (eth_meas_ticks > 13'd50)
+        eth_is_1000m_q <= 1'b0; // ~195 ticks/ms @ 25 MHz  -> 100 Mbps
+    end else begin
+      eth_meas_timer <= eth_meas_timer + 16'd1;
+      if (gmii_tick_256) eth_meas_ticks <= eth_meas_ticks + 13'd1;
+    end
+  end
+
   rgmii_phy_ku5p u_rgmii_phy (
     .clk_50m       (clk_50m),
     .sys_rst_n     (sys_rst_n),
-    .is_gigabit    (1'b1),
-    .txc_invert    (1'b0),
+    .is_gigabit    (eth_is_1000m_q),
+    .txc_invert    (jtag_txci_sync[1]),
     .eth_rxc       (eth_rxc),
     .eth_rx_ctl    (eth_rx_ctl),
     .eth_rxd       (eth_rxd),
@@ -289,15 +354,23 @@ module ku5p_pc_top #(
   logic [7:0]  kbd_inj_data, mouse_inj_data;
   logic        dbg_char_we;
   logic [7:0]  dbg_char_data;
-  logic        net_link_seen, net_disk_busy;
+  logic [7:0]  udp_rx_ok_cnt, udp_tx_cnt, udp_retry_cnt, udp_crc_err_cnt, udp_bad_seq_cnt;
 
-  udp_disk_hid_client u_udp_client (
+  logic               vid_ce, vid_hs, vid_vs, vid_de;
+  logic [23:0]        vid_rgb;
+  logic               aud_sample_valid;
+  logic signed [23:0] aud_sample_l, aud_sample_r;
+
+  udp_disk_hid_client #(
+    .FPGA_IP (FPGA_IP),
+    .HOST_IP (HOST_IP)
+  ) u_udp_client (
     .soc_clk         (clk_soc),
     .soc_rst         (soc_rst),
     .disk_sectors    (disk_sectors),
-    .blk_rd_req      (blk_rd_req),
+    .blk_rd_req      (blk_rd_req || jtag_frd0_sync[1]),
     .blk_wr_req      (blk_wr_req),
-    .blk_lba         (blk_lba),
+    .blk_lba         (jtag_frd0_sync[1] ? 28'd0 : blk_lba),
     .blk_buf_we      (blk_buf_we),
     .blk_buf_waddr   (blk_buf_waddr),
     .blk_buf_wdata   (blk_buf_wdata),
@@ -313,6 +386,13 @@ module ku5p_pc_top #(
     .mouse_inj_ready (mouse_inj_ready),
     .dbg_char_we     (dbg_char_we),
     .dbg_char_data   (dbg_char_data),
+    .vid_ce          (vid_ce),
+    .vid_de          (vid_de),
+    .vid_vs          (vid_vs),
+    .vid_rgb         (vid_rgb),
+    .aud_sample_valid(aud_sample_valid),
+    .aud_sample_l    (aud_sample_l),
+    .aud_sample_r    (aud_sample_r),
     .gmii_clk        (gmii_clk),
     .gmii_rst        (gmii_rst),
     .gmii_rx_dv      (gmii_rx_dv),
@@ -322,8 +402,13 @@ module ku5p_pc_top #(
     .gmii_tx_step    (gmii_tx_step),
     .gmii_tx_en      (gmii_tx_en),
     .gmii_txd        (gmii_txd),
-    .net_link_seen   (net_link_seen),
-    .net_disk_busy   (net_disk_busy)
+    .net_link_seen     (net_link_seen),
+    .net_disk_busy     (net_disk_busy),
+    .dbg_rx_ok_cnt     (udp_rx_ok_cnt),
+    .dbg_tx_cnt        (udp_tx_cnt),
+    .dbg_udp_retry_cnt (udp_retry_cnt),
+    .dbg_rx_crc_err_cnt(udp_crc_err_cnt),
+    .dbg_rx_bad_seq_cnt(udp_bad_seq_cnt)
   );
 
   // ==========================================================================
@@ -340,13 +425,97 @@ module ku5p_pc_top #(
   end
 
   // ==========================================================================
+  // 6b. Onboard Battery-Backed PCF8563 Hardware RTC I2C Bridge (clk_50m)
+  // ==========================================================================
+  logic        iic_scl_in, iic_sda_in, iic_scl_oe_n, iic_sda_oe_n;
+  IOBUF u_iic_scl_pad (.I(1'b0), .O(iic_scl_in), .T(iic_scl_oe_n), .IO(iic_scl));
+  IOBUF u_iic_sda_pad (.I(1'b0), .O(iic_sda_in), .T(iic_sda_oe_n), .IO(iic_sda));
+
+  logic [55:0] jtag_rtc_wr_q    = 56'd0;
+  logic        jtag_rtc_is_wr_q = 1'b0;
+  logic        jtag_rtc_tog_q   = 1'b0;
+
+  (* ASYNC_REG = "TRUE" *) logic [2:0] jtag_rtc_tog_50m = 3'b000;
+  (* ASYNC_REG = "TRUE" *) logic [2:0] soc_rst_50m      = 3'b111;
+  logic        rtc_req_rd_50m_q = 1'b0;
+  logic        rtc_req_wr_50m_q = 1'b0;
+  logic [55:0] rtc_wr_lat_50m_q = 56'd0;
+  logic        rtc_busy_50m, rtc_valid_50m, rtc_vl_50m, rtc_ack_err_50m, rtc_sync_pulse_50m;
+  logic [7:0]  rtc_done_cnt_50m;
+  logic [55:0] rtc_rd_bcd_50m;
+  logic        rtc_sync_tog_50m_q = 1'b0;
+
+  always_ff @(posedge clk_50m) begin
+    jtag_rtc_tog_50m <= {jtag_rtc_tog_50m[1:0], jtag_rtc_tog_q};
+    soc_rst_50m      <= {soc_rst_50m[1:0], soc_rst};
+    rtc_req_rd_50m_q <= 1'b0;
+    rtc_req_wr_50m_q <= 1'b0;
+    if (ui_rst) begin
+      rtc_sync_tog_50m_q <= 1'b0;
+    end else begin
+      if (jtag_rtc_tog_50m[2] ^ jtag_rtc_tog_50m[1]) begin
+        rtc_wr_lat_50m_q <= jtag_rtc_wr_q;
+        if (jtag_rtc_is_wr_q) rtc_req_wr_50m_q <= 1'b1;
+        else                  rtc_req_rd_50m_q <= 1'b1;
+      end else if (!soc_rst_50m[2] && soc_rst_50m[1]) begin
+        // Refresh battery-backed PCF8563 time on soc_rst RISING edge (finishes in ~1.2 ms
+        // while CPU is still held in reset, avoiding post-boot mgmt_write contention!)
+        rtc_req_rd_50m_q <= 1'b1;
+      end
+      if (rtc_sync_pulse_50m)
+        rtc_sync_tog_50m_q <= ~rtc_sync_tog_50m_q;
+    end
+  end
+
+  pcf8563_rtc_bridge #(
+    .CLK_HZ    (50_000_000),
+    .I2C_HZ    (100_000),
+    .BOOT_WAIT (5000)
+  ) u_pcf8563 (
+    .clk         (clk_50m),
+    .rst         (ui_rst),
+    .scl_in      (iic_scl_in),
+    .sda_in      (iic_sda_in),
+    .scl_oe_n    (iic_scl_oe_n),
+    .sda_oe_n    (iic_sda_oe_n),
+    .read_req    (rtc_req_rd_50m_q),
+    .write_req   (rtc_req_wr_50m_q),
+    .wr_bcd_time (rtc_wr_lat_50m_q),
+    .busy        (rtc_busy_50m),
+    .rtc_valid   (rtc_valid_50m),
+    .rtc_vl      (rtc_vl_50m),
+    .rtc_ack_err (rtc_ack_err_50m),
+    .done_cnt    (rtc_done_cnt_50m),
+    .sync_pulse  (rtc_sync_pulse_50m),
+    .rd_bcd_time (rtc_rd_bcd_50m)
+  );
+
+  // Sync valid flag & sync-toggle from clk_50m -> clk_soc (rd_bcd_time is quasi-static!)
+  (* ASYNC_REG = "TRUE" *) logic [1:0] rtc_valid_soc_s = 2'b00;
+  (* ASYNC_REG = "TRUE" *) logic [2:0] rtc_sync_soc_s  = 3'b000;
+  always_ff @(posedge clk_soc) begin
+    rtc_valid_soc_s <= {rtc_valid_soc_s[0], rtc_valid_50m};
+    rtc_sync_soc_s  <= {rtc_sync_soc_s[1:0], rtc_sync_tog_50m_q};
+  end
+  wire ext_rtc_sync_soc = rtc_sync_soc_s[2] ^ rtc_sync_soc_s[1];
+
+  // ==========================================================================
   // 7. Standalone ku5p-x86 PC SoC Core
   // ==========================================================================
-  logic               vid_ce, vid_hs, vid_vs, vid_de;
-  logic [23:0]        vid_rgb;
-  logic               aud_sample_valid;
-  logic signed [23:0] aud_sample_l, aud_sample_r;
   logic [2:0]         dbg_ret_insn_v;
+  logic [7:0]         dbg_post_code;
+  logic               dbg_cpu_halted, dbg_pic_intr, dbg_io_pending, dbg_mmio_pending;
+  logic [31:0]        dbg_cpu_pc, dbg_cs_base, dbg_f1_pc, dbg_rob_head_pc;
+  logic [31:0]        dbg_cr0, dbg_cr2, dbg_cr3, dbg_eflags;
+  logic [31:0]        dbg_arch_eax, dbg_arch_ebx, dbg_arch_ecx, dbg_arch_edx, dbg_arch_esp;
+  logic [15:0]        dbg_cs_sel, dbg_ss_sel, dbg_sys_fault_err;
+  logic [31:0]        dbg_sys_done_eip;
+  logic               dbg_sys_done, dbg_sys_faulted, dbg_intr_ack;
+  logic [4:0]         dbg_sys_fault_vec;
+  logic [7:0]         dbg_pic_vec;
+  logic [1:0]         dbg_cpl;
+  logic [6:0]         dbg_rob_head_op, dbg_rob_cnt;
+  logic [15:0]        dbg_io_port;
 
   pc_soc_top #(
     .CLK_HZ        (real'(SOC_CLK_RATE)),
@@ -400,30 +569,48 @@ module ku5p_pc_top #(
     .aud_sample_valid       (aud_sample_valid),
     .aud_sample_l           (aud_sample_l),
     .aud_sample_r           (aud_sample_r),
+    .ext_rtc_valid          (rtc_valid_soc_s[1]),
+    .ext_rtc_sync           (ext_rtc_sync_soc),
+    .ext_rtc_bcd_time       (rtc_rd_bcd_50m),
     .dbg_char_we            (dbg_char_we),
     .dbg_char_data          (dbg_char_data),
-    .dbg_post_code          (),
+    .dbg_post_code          (dbg_post_code),
     .dbg_post_we            (),
-    .dbg_cpu_halted         (),
-    .dbg_cpu_pc             (),
+    .dbg_cpu_halted         (dbg_cpu_halted),
+    .dbg_cpu_pc             (dbg_cpu_pc),
     .dbg_ret_insn_v         (dbg_ret_insn_v),
-    .dbg_cr0                (),
-    .dbg_cpl                (),
-    .dbg_eflags             (),
-    .dbg_cs_base            (),
-    .dbg_f1_pc              (),
-    .dbg_rob_head_pc        (),
-    .dbg_rob_head_op        (),
-    .dbg_rob_cnt            (),
-    .dbg_pic_intr           (),
-    .dbg_pic_vec            (),
+    .dbg_cr0                (dbg_cr0),
+    .dbg_cpl                (dbg_cpl),
+    .dbg_eflags             (dbg_eflags),
+    .dbg_cs_base            (dbg_cs_base),
+    .dbg_f1_pc              (dbg_f1_pc),
+    .dbg_rob_head_pc        (dbg_rob_head_pc),
+    .dbg_rob_head_op        (dbg_rob_head_op),
+    .dbg_rob_cnt            (dbg_rob_cnt),
+    .dbg_pic_intr           (dbg_pic_intr),
+    .dbg_pic_vec            (dbg_pic_vec),
     .dbg_io_v               (),
     .dbg_io_wr              (),
-    .dbg_io_port            (),
+    .dbg_io_port            (dbg_io_port),
     .dbg_io_data            (),
-    .dbg_io_pending         (),
-    .dbg_mmio_pending       (),
-    .dbg_mmio_addr          ()
+    .dbg_io_pending         (dbg_io_pending),
+    .dbg_mmio_pending       (dbg_mmio_pending),
+    .dbg_mmio_addr          (),
+    .dbg_cr2                (dbg_cr2),
+    .dbg_cr3                (dbg_cr3),
+    .dbg_arch_eax           (dbg_arch_eax),
+    .dbg_arch_ebx           (dbg_arch_ebx),
+    .dbg_arch_ecx           (dbg_arch_ecx),
+    .dbg_arch_edx           (dbg_arch_edx),
+    .dbg_arch_esp           (dbg_arch_esp),
+    .dbg_cs_sel             (dbg_cs_sel),
+    .dbg_ss_sel             (dbg_ss_sel),
+    .dbg_sys_done           (dbg_sys_done),
+    .dbg_sys_faulted        (dbg_sys_faulted),
+    .dbg_sys_fault_vec      (dbg_sys_fault_vec),
+    .dbg_sys_fault_err      (dbg_sys_fault_err),
+    .dbg_sys_done_eip       (dbg_sys_done_eip),
+    .dbg_intr_ack           (dbg_intr_ack)
   );
 
   // ==========================================================================
@@ -445,6 +632,7 @@ module ku5p_pc_top #(
     .pixel_clk_5x     (pixel_clk_5x),
     .pixel_clk_2_5x   (pixel_clk_2_5x),
     .pix_rst          (pix_rst),
+    .diag_status      ({net_disk_busy, net_link_seen, eth_is_1000m_q, eth_clk_alive_q, calib_done}),
     .tmds_clk_p       (tmds_clk_p),
     .tmds_clk_n       (tmds_clk_n),
     .tmds_data_p      (tmds_data_p),
@@ -521,4 +709,206 @@ module ku5p_pc_top #(
   // LED0: DDR4 calib heartbeat; LED1: solid when Mac UDP host linked, blinks on disk I/O
   assign led[0] = calib_done ? hb_cnt[25] : 1'b0;
   assign led[1] = link_sync_50m[1] ^ busy_sync_50m[1];
+
+  // ==========================================================================
+  // 11. Live JTAG BSCANE2 (USER4) 4-Bank x 256-bit X-Ray Telemetry & Control
+  //     Bank selected via jtag_ctrl_q[5:4]:
+  //       0 = Live SoC/CPU/DDR4/ETH/Video (magic 0x55AA, backward compatible)
+  //       1 = Live CR0/CR3/EFLAGS/GPRs/CS/SS + INTA count (magic 0x55A1)
+  //       2 = Latest Non-#PF Fault + Last #PF + Fault/PF counts (magic 0x55A2)
+  //       3 = Prev Non-#PF Fault + Last 4 IRQs + Live CR2 + UDP health (magic 0x55A3)
+  //     Read/control from macOS in ~150 ms via tools/ku5_jtag_probe.py --xray!
+  // ==========================================================================
+  logic [31:0] ret_insn_cnt_q  = 32'd0;
+  logic [15:0] ram_req_cnt_q   = 16'd0;
+  logic [15:0] ram_ack_cnt_q   = 16'd0;
+  logic        ram_req_prev_q  = 1'b0;
+  logic [7:0]  vid_frame_cnt_q = 8'd0;
+  logic        vid_vs_prev_q   = 1'b0;
+  logic        s3_seen_nz_soc_q = 1'b0;
+
+  // Non-intrusive Exception & IRQ Flight Recorder (clk_soc domain)
+  logic [15:0] fault_cnt_q = 16'd0, pf_cnt_q = 16'd0, inta_cnt_q = 16'd0;
+  logic [31:0] inta_hist_q = 32'd0;
+  logic [31:0] f0_info_q = 32'd0, f0_eip_q = 32'd0, f0_cs_q = 32'd0, f0_insns_q = 32'd0;
+  logic [31:0] f1_info_q = 32'd0, f1_eip_q = 32'd0, f1_insns_q = 32'd0;
+  logic [31:0] pf_cr2_q  = 32'd0, pf_eip_q = 32'd0;
+  logic [15:0] pf_err_q  = 16'd0;
+  logic [31:0] last_sys_eip_q = 32'd0;
+
+  always_ff @(posedge clk_soc) begin
+    if (soc_rst) begin
+      ret_insn_cnt_q   <= 32'd0;
+      ram_req_cnt_q    <= 16'd0;
+      ram_ack_cnt_q    <= 16'd0;
+      ram_req_prev_q   <= 1'b0;
+      vid_frame_cnt_q  <= 8'd0;
+      vid_vs_prev_q    <= 1'b0;
+      s3_seen_nz_soc_q <= 1'b0;
+      fault_cnt_q      <= 16'd0;
+      pf_cnt_q         <= 16'd0;
+      inta_cnt_q       <= 16'd0;
+      inta_hist_q      <= 32'd0;
+      f0_info_q        <= 32'd0;
+      f0_eip_q         <= 32'd0;
+      f0_cs_q          <= 32'd0;
+      f0_insns_q       <= 32'd0;
+      f1_info_q        <= 32'd0;
+      f1_eip_q         <= 32'd0;
+      f1_insns_q       <= 32'd0;
+      pf_cr2_q         <= 32'd0;
+      pf_eip_q         <= 32'd0;
+      pf_err_q         <= 16'd0;
+      last_sys_eip_q   <= 32'd0;
+    end else begin
+      ret_insn_cnt_q <= ret_insn_cnt_q +
+                        {30'd0, {1'b0, dbg_ret_insn_v[0]} + {1'b0, dbg_ret_insn_v[1]} + {1'b0, dbg_ret_insn_v[2]}};
+      ram_req_prev_q <= ram_req;
+      if (ram_req && !ram_req_prev_q) ram_req_cnt_q <= ram_req_cnt_q + 16'd1;
+      if (ram_ack)                    ram_ack_cnt_q <= ram_ack_cnt_q + 16'd1;
+      if (vid_ce) begin
+        vid_vs_prev_q <= vid_vs;
+        if (vid_vs && !vid_vs_prev_q)       vid_frame_cnt_q  <= vid_frame_cnt_q + 8'd1;
+        if (vid_de && (vid_rgb != 24'd0))   s3_seen_nz_soc_q <= 1'b1;
+      end
+      if (dbg_intr_ack) begin
+        inta_cnt_q  <= inta_cnt_q + 16'd1;
+        inta_hist_q <= {inta_hist_q[23:0], dbg_pic_vec};
+      end
+      if (dbg_sys_done) begin
+        last_sys_eip_q <= dbg_sys_done_eip;
+        if (dbg_sys_faulted) begin
+          if (dbg_sys_fault_vec == 5'd14) begin
+            pf_cnt_q <= pf_cnt_q + 16'd1;
+            pf_cr2_q <= dbg_cr2;
+            pf_eip_q <= dbg_rob_head_pc;
+            pf_err_q <= dbg_sys_fault_err;
+          end else begin
+            fault_cnt_q <= fault_cnt_q + 16'd1;
+            f0_info_q   <= {3'd0, dbg_sys_fault_vec, dbg_cpl, 6'd0, dbg_sys_fault_err};
+            f0_eip_q    <= dbg_rob_head_pc;
+            f0_cs_q     <= dbg_cs_base;
+            f0_insns_q  <= ret_insn_cnt_q;
+            if (dbg_sys_fault_vec != 5'd6) begin
+              // Preserve latest fatal non-#UD/non-#PF fault (#GP/#SS/#NP/#DF/#DE/#TS/#NM)
+              f1_info_q  <= {3'd0, dbg_sys_fault_vec, dbg_cpl, 6'd0, dbg_sys_fault_err};
+              f1_eip_q   <= dbg_rob_head_pc;
+              f1_insns_q <= ret_insn_cnt_q;
+            end
+          end
+        end
+      end
+    end
+  end
+
+  // Bank 0: Live SoC/CPU/DDR4/ETH/Video (magic 0x55AA)
+  wire [31:0] jtag_w0 = {
+    calib_done, ui_rst, soc_mmcm_locked, hdmi_locked,
+    key1_sync[1], key0_sync[1], sys_rst_n, soc_rst,
+    eth_clk_alive_q, eth_is_1000m_q, net_link_seen, net_disk_busy,
+    blk_rd_req, blk_wr_req, ram_req, ram_ack,
+    dbg_cpu_halted, dbg_io_pending, dbg_mmio_pending, dbg_pic_intr,
+    s3_seen_nz_soc_q, gmii_rst, eth_rst_n, 9'd0
+  };
+  wire [31:0] jtag_w1 = dbg_cpu_pc;
+  wire [31:0] jtag_w2 = {dbg_rob_cnt, dbg_cpl, dbg_rob_head_op, dbg_f1_pc[15:0]};
+  wire [31:0] jtag_w3 = {dbg_post_code, dbg_cs_base[31:8]};
+  wire [31:0] jtag_w4 = ret_insn_cnt_q;
+  wire [31:0] jtag_w5 = {ram_req_cnt_q, ram_ack_cnt_q};
+  wire [31:0] jtag_w6 = {blk_lba[15:0], udp_rx_ok_cnt, udp_tx_cnt};
+  wire [31:0] jtag_w7 = {16'h55AA, vid_frame_cnt_q, dbg_io_port[7:0]};
+
+  // Bank 1: Live System Registers & Architectural GPRs (magic 0x55A1)
+  wire [255:0] jtag_bank0 = {jtag_w7, jtag_w6, jtag_w5, jtag_w4, jtag_w3, jtag_w2, jtag_w1, jtag_w0};
+  wire [255:0] jtag_bank1 = {
+    {16'h55A1, inta_cnt_q},
+    {dbg_cs_sel, dbg_ss_sel},
+    dbg_arch_esp,
+    dbg_arch_ebx,
+    dbg_arch_eax,
+    dbg_eflags,
+    dbg_cr3,
+    dbg_cr0
+  };
+  // Bank 2: Latest Non-#PF Fault + Last #PF + Exception Counters (magic 0x55A2)
+  wire [255:0] jtag_bank2 = {
+    {16'h55A2, pf_err_q},
+    {fault_cnt_q, pf_cnt_q},
+    pf_eip_q,
+    pf_cr2_q,
+    f0_insns_q,
+    f0_cs_q,
+    f0_eip_q,
+    f0_info_q
+  };
+  // Bank 3: Previous Non-#PF Fault + IRQ History + Live CR2 + UDP Health (magic 0x55A3)
+  wire [255:0] jtag_bank3 = {
+    {16'h55A3, last_sys_eip_q[15:0]},
+    {dbg_arch_ecx[7:0], udp_retry_cnt, udp_crc_err_cnt, udp_bad_seq_cnt},
+    dbg_arch_edx,
+    dbg_cr2,
+    inta_hist_q,
+    f1_insns_q,
+    f1_eip_q,
+    f1_info_q
+  };
+
+  // Bank 4: Onboard PCF8563 Battery-Backed Hardware RTC Status & Readback (magic 0x55A4)
+  wire [255:0] jtag_bank4 = {
+    {16'h55A4, 16'd0},
+    32'd0,
+    32'd0,
+    32'd0,
+    32'd0,
+    {8'd0, rtc_rd_bcd_50m[55:32]},
+    rtc_rd_bcd_50m[31:0],
+    {rtc_busy_50m, rtc_valid_50m, rtc_vl_50m, rtc_ack_err_50m, 4'd0, rtc_done_cnt_50m, 16'd0}
+  };
+
+  wire bscan_cap, bscan_rst, bscan_sel, bscan_shf, bscan_tck_raw, bscan_tck, bscan_tdi, bscan_upd;
+  logic [255:0] bscan_sr_q = 256'd0;
+
+  BSCANE2 #(
+    .JTAG_CHAIN (4)
+  ) u_bscan4 (
+    .CAPTURE (bscan_cap),
+    .DRCK    (),
+    .RESET   (bscan_rst),
+    .RUNTEST (),
+    .SEL     (bscan_sel),
+    .SHIFT   (bscan_shf),
+    .TCK     (bscan_tck_raw),
+    .TDI     (bscan_tdi),
+    .TMS     (),
+    .UPDATE  (bscan_upd),
+    .TDO     (bscan_sr_q[0])
+  );
+  BUFG u_bufg_bscan (.I(bscan_tck_raw), .O(bscan_tck));
+
+  always_ff @(posedge bscan_tck) begin
+    if (bscan_rst) begin
+      jtag_ctrl_q <= 16'd0;
+    end else if (bscan_sel) begin
+      if (bscan_cap) begin
+        case (jtag_ctrl_q[6:4])
+          3'd0:    bscan_sr_q <= jtag_bank0;
+          3'd1:    bscan_sr_q <= jtag_bank1;
+          3'd2:    bscan_sr_q <= jtag_bank2;
+          3'd3:    bscan_sr_q <= jtag_bank3;
+          3'd4:    bscan_sr_q <= jtag_bank4;
+          default: bscan_sr_q <= jtag_bank0;
+        endcase
+      end else if (bscan_shf) begin
+        bscan_sr_q <= {bscan_tdi, bscan_sr_q[255:1]};
+      end else if (bscan_upd) begin
+        if (bscan_sr_q[31:16] == 16'hA55A) begin
+          jtag_ctrl_q <= bscan_sr_q[15:0];
+        end else if (bscan_sr_q[31:16] == 16'hA55C) begin
+          jtag_rtc_wr_q    <= bscan_sr_q[87:32];
+          jtag_rtc_is_wr_q <= bscan_sr_q[88];
+          jtag_rtc_tog_q   <= ~jtag_rtc_tog_q;
+        end
+      end
+    end
+  end
 endmodule

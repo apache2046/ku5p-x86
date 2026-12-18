@@ -550,7 +550,10 @@ module s3_accel (
                 fstep = px16 ? 12'd4 : 12'd8;
                 fg <= (mix_dat & mix_mask) != 0;
                 // 64-bit (8-byte) aligned fast burst for solid rectangle fills
-                if (op == 3'd2 && !cmd_cpu && draw && dir_x && !mf[14][8] &&
+                // (Note: when !cmd_cpu, mix_dat stays all-1s so cmd[1] has no effect;
+                //  64V1506.ROM and Win98 S3MM.DRV use CMD=0x40B3/0x40F3 with cmd[1]=1!)
+                if (op == 3'd2 && !cmd_cpu && !cpu_in && draw && dir_x &&
+                    (pix_sel == 2'd0) && !mf[14][8] && !mf[14][5] &&
                     ((wrt_mask & pmask) == pmask) &&
                     (frgd_mix[6:5] == 2'd0 || frgd_mix[6:5] == 2'd1) &&
                     (frgd_mix[3:0] == 4'h1 || frgd_mix[3:0] == 4'h2 ||

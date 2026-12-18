@@ -8,7 +8,7 @@ module x86_len_dec #(
   parameter bit LIGHT_ONLY = 1'b0, // 1 -> omit disp/imm/br_rel barrel extractors (~75% smaller!)
   parameter bit ADDR16_EN  = 1'b1  // 0 -> 32-bit-only fast Slot 1 (0 extra LUTs on gen_len1!)
 ) (
-  input  logic [11:0][7:0] b,
+  input  logic [12:0][7:0] b,
   input  logic             cs_d_mode,  // 1=32-bit code segment, 0=16-bit code segment
   input  logic             acc_pfx_66, // accumulated from D1 3+-prefix peel
   input  logic             acc_pfx_67,
@@ -88,9 +88,9 @@ module x86_len_dec #(
       if (pfx_len == 2'd0)
         b_op[i] = b[i];
       else if (pfx_len == 2'd1)
-        b_op[i] = (i < 11) ? b[i+1] : 8'd0;
+        b_op[i] = b[i+1];
       else
-        b_op[i] = (i < 10) ? b[i+2] : 8'd0;
+        b_op[i] = (i < 11) ? b[i+2] : 8'd0;
     end
 
     // Pre-decoded 0F & 1-byte ModR/M bits (kills 5 LUT levels before disp_len/len!)
@@ -102,10 +102,10 @@ module x86_len_dec #(
     reg_f = modrm[5:3];
     rm    = modrm[2:0];
 
-    // Fast parallel has_modrm from F2 predecode (for 0F: omit non-ModR/M opcodes!)
+    // Fast parallel has_modrm from F2 predecode (for 0F: omit non-ModR/M opcodes incl. 0F FF UD0!)
     has_modrm    = is_0f ? ((op[7:4] != 4'h8) && (op[7:3] != 5'b1100_1) &&
                             !(op inside {8'h06, 8'h08, 8'h09, 8'h0B, 8'h30, 8'h31, 8'h32,
-                                         8'hA0, 8'hA1, 8'hA2, 8'hA8, 8'hA9, 8'hAA}))
+                                         8'hA0, 8'hA1, 8'hA2, 8'hA8, 8'hA9, 8'hAA, 8'hFF}))
                          : ((pfx_len == 2'd0) ? in_mrm_1b[0] :
                             (pfx_len == 2'd1) ? in_mrm_1b[1] : in_mrm_1b[2]);
     imm_len      = 3'd0;
@@ -159,9 +159,9 @@ module x86_len_dec #(
         8'hB6, 8'hB7, 8'hBE, 8'hBF: begin // MOVZX / MOVSX (op16 mem needs LD + MERGE_WORD)
           is_multi_uop = op16 && (mod != 2'b11);
         end
-        8'hBA: begin // Group 8: BT / BTS / BTR / BTC r/m, imm8
+        8'hBA: begin // Group 8: BT / BTS / BTR / BTC r/m, imm8 (/0..3 -> #UD serial!)
           imm_len = 3'd1;
-          if (mod != 2'b11) begin is_multi_uop = 1'b1; is_serial = 1'b1; end
+          if ((mod != 2'b11) || !reg_f[2]) begin is_multi_uop = 1'b1; is_serial = 1'b1; end
         end
         8'hBC, 8'hBD: begin // BSF / BSR r, r/m
           is_multi_uop = (mod != 2'b11);
@@ -170,9 +170,14 @@ module x86_len_dec #(
           is_multi_uop = 1'b1;
           is_serial    = 1'b1;
         end
+        8'h1F: begin // 0F 1F /0 Multi-byte NOP r/m
+        end
         8'b1100_1???: begin // 0F C8..CF BSWAP r32 (no ModR/M)
         end
-        default: begin end
+        default: begin // Undefined 0F xx -> #UD (slot 0 serial only!)
+          is_multi_uop = 1'b1;
+          is_serial    = 1'b1;
+        end
       endcase
     end else begin
       casez (op)
@@ -301,17 +306,21 @@ module x86_len_dec #(
         end
         // LES / LDS (C4, C5)
         8'hC4, 8'hC5: begin is_multi_uop = 1'b1; is_serial = 1'b1; end
-        // MOV r/m, imm (C6, C7)
+        // MOV r/m, imm (C6, C7; /1..7 -> #UD serial!)
         8'hC6: begin
           imm_len = 3'd1;
-          if (mod != 2'b11) begin
+          if (reg_f != 3'd0) begin
+            is_multi_uop = 1'b1; is_serial = 1'b1;
+          end else if (mod != 2'b11) begin
             is_multi_uop = 1'b1;
             is_serial = addr16 ? (rm <= 3'd3) : (rm == 3'd4 && sib[5:3] != 3'd4);
           end
         end
         8'hC7: begin
           imm_len = op16 ? 3'd2 : 3'd4;
-          if (mod != 2'b11) begin
+          if (reg_f != 3'd0) begin
+            is_multi_uop = 1'b1; is_serial = 1'b1;
+          end else if (mod != 2'b11) begin
             is_multi_uop = 1'b1;
             is_serial = addr16 ? (rm <= 3'd3) : (rm == 3'd4 && sib[5:3] != 3'd4);
           end

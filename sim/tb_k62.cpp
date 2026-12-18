@@ -43,6 +43,7 @@ static bool load_file_to_mem(std::vector<uint8_t>& mem, const std::string& path,
 }
 
 static void zero_sys_inputs(Vx86_k62_top* dut) {
+  dut->warm_rst       = 0;
   dut->sys_mode       = 0;
   dut->ext_intr       = 0;
   dut->ext_intr_vec   = 0;
@@ -346,6 +347,7 @@ int main(int argc, char** argv) {
   uint64_t max_cycles  = 100000000ULL;
   uint64_t trace_limit = 0;
   bool     sys_mode_en = false;
+  bool     mmio_test_en = false;
   uint32_t dump_addr   = 0;
   uint32_t dump_len    = 0;
   std::string trace_file;
@@ -389,6 +391,8 @@ int main(int argc, char** argv) {
       trace_file = argv[++i];
     } else if (a == "--sys-mode") {
       sys_mode_en = true;
+    } else if (a == "--mmio-test") {
+      mmio_test_en = true;
     } else if (a == "--dump-mem" && i + 1 < argc) {
       std::string s = argv[++i];
       auto pos = s.find(':');
@@ -434,6 +438,9 @@ int main(int argc, char** argv) {
   dut->sys_mode      = sys_mode_en ? 1 : 0;
   dut->ext_io_en     = sys_mode_en ? 1 : 0;
   dut->ext_io_ack    = 1;
+  dut->ext_mmio_en   = (sys_mode_en && mmio_test_en) ? 1 : 0;
+  dut->ext_mmio_ack  = 0;
+  dut->ext_mmio_rdata = 0xFFFFFFFFu;
   dut->entry_pc      = entry_pc;
   dut->init_esp      = init_esp;
   dut->cfg_cs_d_mode = cs_d_mode;
@@ -488,6 +495,16 @@ int main(int argc, char** argv) {
   uint32_t nmi_pulse_cnt   = 0;
   bool     a20m_state      = false;
   bool     sys_exit_req    = false;
+  // Stateful read-sensitive MMIO test responder (--mmio-test, models S3 0xE100_BEE8)
+  uint32_t mmio_sel        = 0;
+  uint32_t mmio_rd_cnt     = 0;
+  bool     mmio_busy       = false;
+  uint32_t mmio_cnt        = 0;
+  bool     mmio_is_w       = false;
+  uint32_t mmio_a_lat      = 0;
+  uint32_t mmio_wd_lat     = 0;
+  uint32_t mmio_ack_q      = 0;
+  uint32_t mmio_rdata_q    = 0xFFFFFFFFu;
 
   // Backing DDR4 latency state machine
   bool     mem_busy = false;
@@ -544,6 +561,10 @@ int main(int argc, char** argv) {
       dut->ext_nmi      = (nmi_pulse_cnt > 0) ? 1 : 0;
       dut->ext_a20m     = a20m_state ? 1 : 0;
       dut->ext_io_ack   = 1;
+      if (mmio_test_en) {
+        dut->ext_mmio_ack   = mmio_ack_q;
+        dut->ext_mmio_rdata = mmio_rdata_q;
+      }
     }
     dut->clk = 0;
     dut->eval();
@@ -579,6 +600,10 @@ int main(int argc, char** argv) {
     uint16_t io_port_now  = dut->ext_io_port;
     uint8_t  io_width_now = dut->ext_io_width;
     uint32_t io_wdata_now = dut->ext_io_wdata;
+    bool     mmio_req_now = (sys_mode_en && mmio_test_en) && (dut->ext_mmio_req != 0);
+    bool     mmio_wr_now  = (dut->ext_mmio_wr != 0);
+    uint32_t mmio_a_now   = dut->ext_mmio_addr;
+    uint32_t mmio_wd_now  = dut->ext_mmio_wdata;
     bool     st_c_v       = (dump_len > 0) && (dut->dbg_st_commit_v != 0);
     uint32_t st_c_a       = dut->dbg_st_commit_addr & ~3u;
     uint32_t st_c_lo      = dut->dbg_st_commit_wdata;
@@ -632,6 +657,39 @@ int main(int argc, char** argv) {
           irq_delay_cfg = io_wdata_now & 0xFFu;
         } else if (io_port_now == 0xF4) {
           sys_exit_req = true;
+        }
+      }
+      if (mmio_test_en) {
+        bool ack_was = (mmio_ack_q != 0);
+        mmio_ack_q = 0;
+        if (mmio_busy) {
+          if (mmio_cnt == 1) {
+            mmio_busy = false;
+            mmio_cnt  = 0;
+            mmio_ack_q = 1;
+            if (mmio_is_w) {
+              if (mmio_a_lat == 0xE100BEE8u) mmio_sel = mmio_wd_lat & 0xFu;
+              mmio_rdata_q = 0;
+            } else {
+              if (mmio_a_lat == 0xE100BEE8u) {
+                mmio_rdata_q = 0xE000u | (mmio_sel & 0xFu);
+                mmio_sel     = (mmio_sel + 1u) & 0xFu;
+                mmio_rd_cnt++;
+              } else if (mmio_a_lat == 0xE100BEECu) {
+                mmio_rdata_q = mmio_rd_cnt;
+              } else {
+                mmio_rdata_q = 0xDEADBEEFu;
+              }
+            }
+          } else {
+            mmio_cnt--;
+          }
+        } else if (mmio_req_now && !ack_was) {
+          mmio_busy   = true;
+          mmio_cnt    = 3;
+          mmio_is_w   = mmio_wr_now;
+          mmio_a_lat  = mmio_a_now;
+          mmio_wd_lat = mmio_wd_now;
         }
       }
     }

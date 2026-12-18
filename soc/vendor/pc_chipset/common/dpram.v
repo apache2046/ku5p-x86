@@ -144,10 +144,9 @@ module dpram_difclk
 
     reg [DATW-1:0] q_a_r;
     reg [ADRW-1:0] address_b_r;
+    reg [DATW-1:0] mem [0:MEMD-1]; // memory array
     assign q_a = q_a_r;
     assign q_b = mem[address_b_r];
-
-    reg [DATW-1:0] mem [0:MEMD-1]; // memory array
     initial
         if (FILE != "") $readmemh(FILE, mem);
 

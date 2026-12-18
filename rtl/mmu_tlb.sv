@@ -35,6 +35,7 @@ module mmu_tlb #(
   output logic [31:0] if_paddr,
   input  logic        if_miss_req,    // F1 wants to fetch if_vaddr and !if_utlb_hit
   input  logic        if_pipe_drained,// 1 -> all prior complete insns retired, ROB/SQ/L1D empty
+  input  logic        if_abort,       // 1 -> redirect/d2_redirect cancels any in-flight CLI_IF walk
   output logic        if_pf_pulse,    // 1-cycle pulse: non-speculative Fetch #PF
   output logic [31:0] if_pf_cr2,
   output logic [15:0] if_pf_err,
@@ -68,6 +69,7 @@ module mmu_tlb #(
   input  logic [31:0] sys_tr_vaddr,
   input  logic        sys_tr_wr,
   input  logic        sys_tr_user,    // 0 = supervisor (GDT/LDT/IDT/TSS/ring0 stack), 1 = user
+  input  logic        sys_tr_no_alloc,// 1 = walk without evicting dtlb (protects INS [ES:EDI] across IOPB check!)
   output logic        sys_tr_ack,     // 1-cycle pulse: sys_tr_paddr valid
   output logic [31:0] sys_tr_paddr,
   output logic        sys_tr_fault,   // 1-cycle pulse: #PF
@@ -238,7 +240,7 @@ module mmu_tlb #(
 
   pw_st_t      pw_q;
   cli_t        cli_q;
-  logic        w_cross_q;
+  logic        w_cross_q, w_no_alloc_q, if_aborted_q;
 
   assign itlb_va_w = (pw_q == PW_IF_CHK) ? w_vaddr_q : if_chk_va_q;
 
@@ -273,20 +275,23 @@ module mmu_tlb #(
     dtlb_exist1_c   = 1'b0; dtlb_exist1_i_c = '0;
     cross_exist_c   = 1'b0; cross_exist_i_c = 1'b0;
     for (int i = 0; i < ITLB_ENTRIES; i++) begin
-      if (itlb[i].valid && (itlb[i].is_4m == p0_is4m_q) &&
-          (p0_is4m_q ? (itlb[i].vpn[19:10] == w_vaddr_q[31:22]) : (itlb[i].vpn == w_vaddr_q[31:12]))) begin
+      if (itlb[i].valid &&
+          ((itlb[i].is_4m || p0_is4m_q) ? (itlb[i].vpn[19:10] == w_vaddr_q[31:22])
+                                        : (itlb[i].vpn == w_vaddr_q[31:12]))) begin
         itlb_exist_c   = 1'b1;
         itlb_exist_i_c = i[$clog2(ITLB_ENTRIES)-1:0];
       end
     end
     for (int i = 0; i < DTLB_ENTRIES; i++) begin
-      if (dtlb[i].valid && (dtlb[i].is_4m == p0_is4m_q) &&
-          (p0_is4m_q ? (dtlb[i].vpn[19:10] == w_vaddr_q[31:22]) : (dtlb[i].vpn == w_vaddr_q[31:12]))) begin
+      if (dtlb[i].valid &&
+          ((dtlb[i].is_4m || p0_is4m_q) ? (dtlb[i].vpn[19:10] == w_vaddr_q[31:22])
+                                        : (dtlb[i].vpn == w_vaddr_q[31:12]))) begin
         dtlb_exist0_c   = 1'b1;
         dtlb_exist0_i_c = i[$clog2(DTLB_ENTRIES)-1:0];
       end
-      if (dtlb[i].valid && (dtlb[i].is_4m == p1_is4m_q) &&
-          (p1_is4m_q ? (dtlb[i].vpn[19:10] == p1_vaddr_w[31:22]) : (dtlb[i].vpn == p1_vaddr_w[31:12]))) begin
+      if (dtlb[i].valid &&
+          ((dtlb[i].is_4m || p1_is4m_q) ? (dtlb[i].vpn[19:10] == p1_vaddr_w[31:22])
+                                        : (dtlb[i].vpn == p1_vaddr_w[31:12]))) begin
         dtlb_exist1_c   = 1'b1;
         dtlb_exist1_i_c = i[$clog2(DTLB_ENTRIES)-1:0];
       end
@@ -317,6 +322,8 @@ module mmu_tlb #(
       w_wr_q        <= 1'b0;
       w_user_q      <= 1'b0;
       w_cross_q     <= 1'b0;
+      w_no_alloc_q  <= 1'b0;
+      if_aborted_q  <= 1'b0;
       p0_pde_pa_q   <= 32'd0; p0_pde_q <= 32'd0;
       p0_pte_pa_q   <= 32'd0; p0_pte_q <= 32'd0;
       p0_is4m_q     <= 1'b0;  p0_u_q   <= 1'b0; p0_rw_q <= 1'b0; p0_d_q <= 1'b0; p0_pfn_q <= 20'd0;
@@ -347,8 +354,9 @@ module mmu_tlb #(
         for (int i = 0; i < DTLB_ENTRIES; i++) dtlb[i].valid <= 1'b0;
         cross_q[0].valid <= 1'b0;
         cross_q[1].valid <= 1'b0;
-        pw_q       <= PW_IDLE;
-        cli_q      <= CLI_NONE;
+        pw_q         <= PW_IDLE;
+        cli_q        <= CLI_NONE;
+        if_aborted_q <= 1'b0;
       end else if (invlpg_en) begin
         if_chk_v_q <= 1'b0;
         if (tlb_match(if_utlb_q, invlpg_vaddr[31:12])) if_utlb_q.valid <= 1'b0;
@@ -358,15 +366,15 @@ module mmu_tlb #(
         for (int i = 0; i < DTLB_ENTRIES; i++) begin
           if (tlb_match(dtlb[i], invlpg_vaddr[31:12])) dtlb[i].valid <= 1'b0;
         end
-        for (int c = 0; c < 2; c++) begin
-          if (cross_q[c].valid &&
-              ((cross_q[c].vpn0 == invlpg_vaddr[31:12]) ||
-               ((cross_q[c].vpn0 + 20'd1) == invlpg_vaddr[31:12])))
-            cross_q[c].valid <= 1'b0;
-        end
+        // Unconditionally flush 2-entry cross-page companion cache (covers both 4K & 4M superpages)
+        cross_q[0].valid <= 1'b0;
+        cross_q[1].valid <= 1'b0;
       end else begin
+        // Track any frontend redirect/abort while an IF walk is in flight
+        if ((pw_q != PW_IDLE) && (cli_q == CLI_IF) && if_abort)
+          if_aborted_q <= 1'b1;
         // 1-cycle registered speculative I-TLB -> Fetch uTLB refill (breaks u_fe/u_bpu -> u_mmu!)
-        if_chk_v_q  <= pg_en && if_miss_req && !if_pipe_drained && (pw_q == PW_IDLE);
+        if_chk_v_q  <= pg_en && if_miss_req && !if_pipe_drained && !if_abort && (pw_q == PW_IDLE);
         if_chk_va_q <= if_vaddr;
         if (pg_en && if_chk_v_q && itlb_hit_c && (pw_q == PW_IDLE)) begin
           if_utlb_q <= itlb_hit_e_c;
@@ -385,6 +393,7 @@ module mmu_tlb #(
                 w_wr_q       <= sys_tr_wr;
                 w_user_q     <= sys_tr_user;
                 w_cross_q    <= 1'b0;
+                w_no_alloc_q <= sys_tr_no_alloc;
                 pw_q         <= PW_SYS_CHK;
               end
             end else if (dw_req && pg_en) begin
@@ -399,13 +408,14 @@ module mmu_tlb #(
               ptw_mem_wr   <= 1'b0;
               ptw_mem_addr <= {cr3[31:12], dw_vaddr[31:22], 2'b00};
               pw_q         <= PW_PDE_RD;
-            end else if (pg_en && if_miss_req && if_pipe_drained) begin
+            end else if (pg_en && if_miss_req && if_pipe_drained && !if_abort) begin
               // Priority 3: Non-speculative Fetch I-TLB check / miss walk (pipeline 100% drained!)
               cli_q        <= CLI_IF;
               w_vaddr_q    <= if_vaddr;
               w_wr_q       <= 1'b0;
               w_user_q     <= is_cpl3;
               w_cross_q    <= 1'b0;
+              if_aborted_q <= 1'b0;
               pw_q         <= PW_IF_CHK;
             end
           end
@@ -428,7 +438,11 @@ module mmu_tlb #(
 
           // ---- Registered 1-cycle Fetch I-TLB lookup -> uTLB refill or PTW ----
           PW_IF_CHK: begin
-            if (itlb_hit_c) begin
+            if (if_aborted_q || if_abort) begin
+              if_aborted_q <= 1'b0;
+              pw_q         <= PW_IDLE;
+              cli_q        <= CLI_NONE;
+            end else if (itlb_hit_c) begin
               if_utlb_q <= itlb_hit_e_c;
               pw_q      <= PW_IDLE;
               cli_q     <= CLI_NONE;
@@ -456,7 +470,11 @@ module mmu_tlb #(
               w_ok     = !w_wr_q || pde_rw || (!w_user_q && !cr0_wp);
               p0_pde_q <= pde;
 
-              if (!pde_p) begin
+              if ((cli_q == CLI_IF) && (if_aborted_q || if_abort)) begin
+                if_aborted_q <= 1'b0;
+                pw_q         <= PW_IDLE;
+                cli_q        <= CLI_NONE;
+              end else if (!pde_p) begin
                 // Non-present PDE -> #PF (P=0), zero PT RAM writes!
                 logic [15:0] ec;
                 ec = {13'd0, w_user_q, w_wr_q, 1'b0};
@@ -503,16 +521,25 @@ module mmu_tlb #(
                     pw_q          <= PW_PDE_WB;
                   end else begin
                     // Complete immediately (no A/D write needed)!
+                    // Invalidate any overlapping 4K/4M entries in the same 4M region first (zero dupes!)
                     tlb_entry_t ne;
                     ne = '{valid: 1'b1, is_4m: 1'b1, vpn: {w_vaddr_q[31:22], 10'd0},
                            pfn: {pde[31:22], 10'd0}, u: pde_u, rw: pde_rw, d: pde[6] | w_wr_q};
                     if (cli_q == CLI_IF) begin
                       if_utlb_q <= ne;
-                      if (itlb_exist_c) itlb[itlb_exist_i_c] <= ne;
-                      else begin itlb[itlb_rr_q] <= ne; itlb_rr_q <= itlb_rr_q + 1'b1; end
+                      for (int i = 0; i < ITLB_ENTRIES; i++) begin
+                        if (itlb[i].valid && (itlb[i].vpn[19:10] == w_vaddr_q[31:22]))
+                          itlb[i].valid <= 1'b0;
+                      end
+                      itlb[itlb_rr_q] <= ne; itlb_rr_q <= itlb_rr_q + 1'b1;
                     end else begin
-                      if (dtlb_exist0_c) dtlb[dtlb_exist0_i_c] <= ne;
-                      else begin dtlb[dtlb_rr_q] <= ne; dtlb_rr_q <= dtlb_rr_q + 1'b1; end
+                      if (!(cli_q == CLI_SYS && w_no_alloc_q)) begin
+                        for (int i = 0; i < DTLB_ENTRIES; i++) begin
+                          if (dtlb[i].valid && (dtlb[i].vpn[19:10] == w_vaddr_q[31:22]))
+                            dtlb[i].valid <= 1'b0;
+                        end
+                        dtlb[dtlb_rr_q] <= ne; dtlb_rr_q <= dtlb_rr_q + 1'b1;
+                      end
                       if (cli_q == CLI_DW) dw_done <= 1'b1;
                       else if (cli_q == CLI_SYS) begin
                         sys_tr_ack   <= 1'b1;
@@ -551,7 +578,11 @@ module mmu_tlb #(
               need_pte_wb = !pte[5] || (w_wr_q && !pte[6]);
               p0_pte_q    <= pte;
 
-              if (!pte_p || !u_ok || !w_ok) begin
+              if ((cli_q == CLI_IF) && (if_aborted_q || if_abort)) begin
+                if_aborted_q <= 1'b0;
+                pw_q         <= PW_IDLE;
+                cli_q        <= CLI_NONE;
+              end else if (!pte_p || !u_ok || !w_ok) begin
                 logic [15:0] ec;
                 ec = {13'd0, w_user_q, w_wr_q, pte_p};
                 if (cli_q == CLI_IF) begin
@@ -597,8 +628,10 @@ module mmu_tlb #(
                     if (itlb_exist_c) itlb[itlb_exist_i_c] <= ne;
                     else begin itlb[itlb_rr_q] <= ne; itlb_rr_q <= itlb_rr_q + 1'b1; end
                   end else begin
-                    if (dtlb_exist0_c) dtlb[dtlb_exist0_i_c] <= ne;
-                    else begin dtlb[dtlb_rr_q] <= ne; dtlb_rr_q <= dtlb_rr_q + 1'b1; end
+                    if (!(cli_q == CLI_SYS && w_no_alloc_q)) begin
+                      if (dtlb_exist0_c) dtlb[dtlb_exist0_i_c] <= ne;
+                      else begin dtlb[dtlb_rr_q] <= ne; dtlb_rr_q <= dtlb_rr_q + 1'b1; end
+                    end
                     if (cli_q == CLI_DW) dw_done <= 1'b1;
                     else if (cli_q == CLI_SYS) begin
                       sys_tr_ack   <= 1'b1;
@@ -667,8 +700,17 @@ module mmu_tlb #(
                           pfn: p0_is4m_q ? {p0_pfn_q[19:10], 10'd0} : p0_pfn_q, u: p0_u_q, rw: p0_rw_q, d: p0_d_q};
                   ce  = '{valid: 1'b1, vpn0: w_vaddr_q[31:12], pfn1: {pde[31:22], p1_vaddr_w[21:12]},
                           u1: pde_u, rw1: pde_rw, d1: pde[6] | w_wr_q};
-                  if (dtlb_exist0_c) dtlb[dtlb_exist0_i_c] <= ne0;
-                  else begin dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1; end
+                  if (p0_is4m_q) begin
+                    for (int i = 0; i < DTLB_ENTRIES; i++) begin
+                      if (dtlb[i].valid && (dtlb[i].vpn[19:10] == w_vaddr_q[31:22]))
+                        dtlb[i].valid <= 1'b0;
+                    end
+                    dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1;
+                  end else if (dtlb_exist0_c) begin
+                    dtlb[dtlb_exist0_i_c] <= ne0;
+                  end else begin
+                    dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1;
+                  end
                   if (cross_exist_c) cross_q[cross_exist_i_c] <= ce;
                   else begin cross_q[cross_rr_q] <= ce; cross_rr_q <= ~cross_rr_q; end
                   dw_done <= 1'b1; pw_q <= PW_IDLE; cli_q <= CLI_NONE;
@@ -742,8 +784,17 @@ module mmu_tlb #(
                           pfn: p0_is4m_q ? {p0_pfn_q[19:10], 10'd0} : p0_pfn_q, u: p0_u_q, rw: p0_rw_q, d: p0_d_q};
                   ce  = '{valid: 1'b1, vpn0: w_vaddr_q[31:12], pfn1: pte[31:12],
                           u1: eff_u, rw1: eff_rw, d1: pte[6] | w_wr_q};
-                  if (dtlb_exist0_c) dtlb[dtlb_exist0_i_c] <= ne0;
-                  else begin dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1; end
+                  if (p0_is4m_q) begin
+                    for (int i = 0; i < DTLB_ENTRIES; i++) begin
+                      if (dtlb[i].valid && (dtlb[i].vpn[19:10] == w_vaddr_q[31:22]))
+                        dtlb[i].valid <= 1'b0;
+                    end
+                    dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1;
+                  end else if (dtlb_exist0_c) begin
+                    dtlb[dtlb_exist0_i_c] <= ne0;
+                  end else begin
+                    dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1;
+                  end
                   if (cross_exist_c) cross_q[cross_exist_i_c] <= ce;
                   else begin cross_q[cross_rr_q] <= ce; cross_rr_q <= ~cross_rr_q; end
                   dw_done <= 1'b1; pw_q <= PW_IDLE; cli_q <= CLI_NONE;
@@ -757,7 +808,11 @@ module mmu_tlb #(
           // ---- Page 0 PDE A/(D) Writeback ----
           PW_PDE_WB: begin
             if (ptw_mem_ack) begin
-              if (p0_need_pte_wb_q) begin
+              if ((cli_q == CLI_IF) && (if_aborted_q || if_abort)) begin
+                if_aborted_q <= 1'b0;
+                pw_q         <= PW_IDLE;
+                cli_q        <= CLI_NONE;
+              end else if (p0_need_pte_wb_q) begin
                 ptw_mem_req   <= 1'b1; ptw_mem_wr <= 1'b1;
                 ptw_mem_addr  <= p0_pte_pa_q;
                 ptw_mem_wdata <= p0_pte_q | 32'h0000_0020 | (w_wr_q ? 32'h0000_0040 : 32'd0);
@@ -778,11 +833,31 @@ module mmu_tlb #(
                         pfn: p0_is4m_q ? {p0_pfn_q[19:10], 10'd0} : p0_pfn_q, u: p0_u_q, rw: p0_rw_q, d: p0_d_q};
                 if (cli_q == CLI_IF) begin
                   if_utlb_q <= ne0;
-                  if (itlb_exist_c) itlb[itlb_exist_i_c] <= ne0;
-                  else begin itlb[itlb_rr_q] <= ne0; itlb_rr_q <= itlb_rr_q + 1'b1; end
+                  if (p0_is4m_q) begin
+                    for (int i = 0; i < ITLB_ENTRIES; i++) begin
+                      if (itlb[i].valid && (itlb[i].vpn[19:10] == w_vaddr_q[31:22]))
+                        itlb[i].valid <= 1'b0;
+                    end
+                    itlb[itlb_rr_q] <= ne0; itlb_rr_q <= itlb_rr_q + 1'b1;
+                  end else if (itlb_exist_c) begin
+                    itlb[itlb_exist_i_c] <= ne0;
+                  end else begin
+                    itlb[itlb_rr_q] <= ne0; itlb_rr_q <= itlb_rr_q + 1'b1;
+                  end
                 end else begin
-                  if (dtlb_exist0_c) dtlb[dtlb_exist0_i_c] <= ne0;
-                  else begin dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1; end
+                  if (!(cli_q == CLI_SYS && w_no_alloc_q)) begin
+                    if (p0_is4m_q) begin
+                      for (int i = 0; i < DTLB_ENTRIES; i++) begin
+                        if (dtlb[i].valid && (dtlb[i].vpn[19:10] == w_vaddr_q[31:22]))
+                          dtlb[i].valid <= 1'b0;
+                      end
+                      dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1;
+                    end else if (dtlb_exist0_c) begin
+                      dtlb[dtlb_exist0_i_c] <= ne0;
+                    end else begin
+                      dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1;
+                    end
+                  end
                   if (w_cross_q) begin
                     cross_entry_t ce;
                     ce = '{valid: 1'b1, vpn0: w_vaddr_q[31:12], pfn1: p1_pfn_q, u1: p1_u_q, rw1: p1_rw_q, d1: p1_d_q};
@@ -805,7 +880,11 @@ module mmu_tlb #(
           // ---- Page 0 PTE A/D Writeback ----
           PW_PTE_WB: begin
             if (ptw_mem_ack) begin
-              if (w_cross_q && p1_need_pde_wb_q) begin
+              if ((cli_q == CLI_IF) && (if_aborted_q || if_abort)) begin
+                if_aborted_q <= 1'b0;
+                pw_q         <= PW_IDLE;
+                cli_q        <= CLI_NONE;
+              end else if (w_cross_q && p1_need_pde_wb_q) begin
                 ptw_mem_req   <= 1'b1; ptw_mem_wr <= 1'b1;
                 ptw_mem_addr  <= p1_pde_pa_q;
                 ptw_mem_wdata <= p1_pde_q | 32'h0000_0020 | ((p1_is4m_q && w_wr_q) ? 32'h0000_0040 : 32'd0);
@@ -824,8 +903,10 @@ module mmu_tlb #(
                   if (itlb_exist_c) itlb[itlb_exist_i_c] <= ne0;
                   else begin itlb[itlb_rr_q] <= ne0; itlb_rr_q <= itlb_rr_q + 1'b1; end
                 end else begin
-                  if (dtlb_exist0_c) dtlb[dtlb_exist0_i_c] <= ne0;
-                  else begin dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1; end
+                  if (!(cli_q == CLI_SYS && w_no_alloc_q)) begin
+                    if (dtlb_exist0_c) dtlb[dtlb_exist0_i_c] <= ne0;
+                    else begin dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1; end
+                  end
                   if (w_cross_q) begin
                     cross_entry_t ce;
                     ce = '{valid: 1'b1, vpn0: w_vaddr_q[31:12], pfn1: p1_pfn_q, u1: p1_u_q, rw1: p1_rw_q, d1: p1_d_q};
@@ -859,8 +940,17 @@ module mmu_tlb #(
                 ne0 = '{valid: 1'b1, is_4m: p0_is4m_q, vpn: p0_is4m_q ? {w_vaddr_q[31:22], 10'd0} : w_vaddr_q[31:12],
                         pfn: p0_is4m_q ? {p0_pfn_q[19:10], 10'd0} : p0_pfn_q, u: p0_u_q, rw: p0_rw_q, d: p0_d_q};
                 ce  = '{valid: 1'b1, vpn0: w_vaddr_q[31:12], pfn1: p1_pfn_q, u1: p1_u_q, rw1: p1_rw_q, d1: p1_d_q};
-                if (dtlb_exist0_c) dtlb[dtlb_exist0_i_c] <= ne0;
-                else begin dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1; end
+                if (p0_is4m_q) begin
+                  for (int i = 0; i < DTLB_ENTRIES; i++) begin
+                    if (dtlb[i].valid && (dtlb[i].vpn[19:10] == w_vaddr_q[31:22]))
+                      dtlb[i].valid <= 1'b0;
+                  end
+                  dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1;
+                end else if (dtlb_exist0_c) begin
+                  dtlb[dtlb_exist0_i_c] <= ne0;
+                end else begin
+                  dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1;
+                end
                 if (cross_exist_c) cross_q[cross_exist_i_c] <= ce;
                 else begin cross_q[cross_rr_q] <= ce; cross_rr_q <= ~cross_rr_q; end
                 dw_done <= 1'b1; pw_q <= PW_IDLE; cli_q <= CLI_NONE;
@@ -878,8 +968,17 @@ module mmu_tlb #(
               ne0 = '{valid: 1'b1, is_4m: p0_is4m_q, vpn: p0_is4m_q ? {w_vaddr_q[31:22], 10'd0} : w_vaddr_q[31:12],
                       pfn: p0_is4m_q ? {p0_pfn_q[19:10], 10'd0} : p0_pfn_q, u: p0_u_q, rw: p0_rw_q, d: p0_d_q};
               ce  = '{valid: 1'b1, vpn0: w_vaddr_q[31:12], pfn1: p1_pfn_q, u1: p1_u_q, rw1: p1_rw_q, d1: p1_d_q};
-              if (dtlb_exist0_c) dtlb[dtlb_exist0_i_c] <= ne0;
-              else begin dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1; end
+              if (p0_is4m_q) begin
+                for (int i = 0; i < DTLB_ENTRIES; i++) begin
+                  if (dtlb[i].valid && (dtlb[i].vpn[19:10] == w_vaddr_q[31:22]))
+                    dtlb[i].valid <= 1'b0;
+                end
+                dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1;
+              end else if (dtlb_exist0_c) begin
+                dtlb[dtlb_exist0_i_c] <= ne0;
+              end else begin
+                dtlb[dtlb_rr_q] <= ne0; dtlb_rr_q <= dtlb_rr_q + 1'b1;
+              end
               if (cross_exist_c) cross_q[cross_exist_i_c] <= ce;
               else begin cross_q[cross_rr_q] <= ce; cross_rr_q <= ~cross_rr_q; end
               dw_done <= 1'b1; pw_q <= PW_IDLE; cli_q <= CLI_NONE;

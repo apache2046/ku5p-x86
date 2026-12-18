@@ -247,6 +247,7 @@ int main(int argc, char **argv) {
     bool fast_win98 = false;
     uint64_t report_every = 5'000'000;
     std::vector<ScheduledKey> kbd_events;
+    std::vector<ScheduledKey> mouse_events;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -271,6 +272,15 @@ int main(int argc, char **argv) {
                 uint64_t c = std::strtoull(spec.substr(0, sep).c_str(), nullptr, 0);
                 uint8_t b = static_cast<uint8_t>(std::strtoul(spec.substr(sep + 1).c_str(), nullptr, 16));
                 kbd_events.push_back({c, b});
+            }
+        } else if (a == "--mouse" && i + 1 < argc) {
+            // Format: cycle:hexbyte (PS/2 Mouse byte)
+            std::string spec = argv[++i];
+            auto sep = spec.find(':');
+            if (sep != std::string::npos) {
+                uint64_t c = std::strtoull(spec.substr(0, sep).c_str(), nullptr, 0);
+                uint8_t b = static_cast<uint8_t>(std::strtoul(spec.substr(sep + 1).c_str(), nullptr, 16));
+                mouse_events.push_back({c, b});
             }
         }
     }
@@ -455,6 +465,7 @@ int main(int argc, char **argv) {
     uint32_t rd_run_len = 0;
 
     size_t kbd_pos = 0;
+    size_t mouse_pos = 0;
     uint64_t total_insns = 0;
     uint64_t last_ret_cyc = 0;
     bool stall_dumped = false;
@@ -570,12 +581,18 @@ int main(int argc, char **argv) {
             }
         }
 
-        // 3. Scripted Keyboard Injection
+        // 3. Scripted Keyboard & Mouse Injection
         dut->kbd_inj_we = 0;
         if (kbd_pos < kbd_events.size() && cyc >= kbd_events[kbd_pos].cycle && dut->kbd_inj_ready) {
             dut->kbd_inj_we = 1;
             dut->kbd_inj_data = kbd_events[kbd_pos].byte;
             kbd_pos++;
+        }
+        dut->mouse_inj_we = 0;
+        if (mouse_pos < mouse_events.size() && cyc >= mouse_events[mouse_pos].cycle && dut->mouse_inj_ready) {
+            dut->mouse_inj_we = 1;
+            dut->mouse_inj_data = mouse_events[mouse_pos].byte;
+            mouse_pos++;
         }
 
         // ---- Rising + Falling Clock Edge ----

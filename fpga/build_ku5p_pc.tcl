@@ -15,84 +15,187 @@ set repo ".."
 set outdir [expr {[info exists ::env(OUT_DIR)] && $::env(OUT_DIR) ne "" ? $::env(OUT_DIR) : "out_pc_soc"}]
 file mkdir $outdir
 
-# Optional clock-divider override via env (default 9.0 -> 122.917 MHz 0-violation sign-off; 8.0 -> 138.28 MHz)
-set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)] ? $::env(SOC_CLK_DIV_F) : "9.0"}]
-set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "122916667"}]
-
-set_param general.maxThreads 2
-set_param synth.maxThreads 2
-set_part $part
-
-puts ">>> [clock format [clock seconds]] Reading ku5p-x86 Standalone PC SoC RTL (SOC_CLK_DIV_F=${soc_div}, rate=${soc_rate})..."
-
-# Read all core + chipset + S3 + SoC sources from soc_files.f (preserving exact order)
-set fp [open "${repo}/soc/soc_files.f" r]
-while {[gets $fp line] >= 0} {
-  set line [string trim $line]
-  if {$line eq "" || [string match "//*" $line]} continue
-  set fpath "${repo}/${line}"
-  read_verilog -sv $fpath
-}
-close $fp
-
-# HDMI 1.4b Video + Audio Data-Island + UltraScale+ OSERDESE3 TMDS Pads
-read_verilog "${repo}/soc/vendor/hdmi/asyn_rst_syn.v"
-read_verilog "${repo}/soc/vendor/hdmi/dvi_encoder.v"
-read_verilog "${repo}/soc/vendor/hdmi/serializer_10_to_1.v"
-read_verilog -sv "${repo}/soc/vendor/hdmi/hdl_util/audio_info_frame.sv"
-read_verilog -sv "${repo}/soc/vendor/hdmi/hdl_util/audio_sample_packet.sv"
-read_verilog -sv "${repo}/soc/vendor/hdmi/hdl_util/auxiliary_video_information_info_frame.sv"
-read_verilog -sv "${repo}/soc/vendor/hdmi/hdl_util/packet_assembler.sv"
-read_verilog -sv "${repo}/soc/vendor/hdmi/hdmi_packets.sv"
-read_verilog -sv "${repo}/soc/vendor/hdmi/hdmi_tx_pads.sv"
-read_verilog -sv "${repo}/soc/pc_hdmi_av.sv"
-
-# Gigabit Ethernet RGMII PHY + Pure-RTL UDP Disk/HID Client + DDR4 Bridge + ATK-KU5 Top
-read_verilog -sv "${repo}/soc/net/rgmii_phy_ku5p.sv"
-read_verilog -sv "${repo}/soc/net/udp_disk_hid_client.sv"
-read_verilog -sv "${repo}/soc/ku5p_ddr4_bridge.sv"
-read_verilog -sv "${repo}/soc/ku5p_pc_top.sv"
-
-# Vivado 2025.2-regenerated ATK-KU5 DDR4 MIG OOC checkpoint + official MIG XDC
-puts ">>> Reading Vivado 2025.2 ddr4_0 OOC checkpoint + XDC..."
-read_checkpoint "${repo}/fpga/ip/ddr4_0/ddr4_0.dcp"
-set ddr4_xdc [glob -nocomplain "${repo}/fpga/ip/ddr4_0/par/*ddr4*.xdc" "${repo}/fpga/ip/ddr4_0/ddr4_0.xdc"]
-foreach x $ddr4_xdc {
-  puts "    read_xdc -ref ddr4_0 $x"
-  read_xdc -ref ddr4_0 $x
+# Optional fast-debug mode (FAST_DBG=1 -> 80.45 MHz + RuntimeOptimized/Quick for rapid bring-up)
+set fast_dbg [expr {[info exists ::env(FAST_DBG)] && $::env(FAST_DBG) ne "0" && $::env(FAST_DBG) ne ""}]
+if {$fast_dbg} {
+  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)] ? $::env(SOC_CLK_DIV_F) : "13.75"}]
+  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "80454545"}]
+  set incr_dcp [expr {[info exists ::env(INCR_DCP)]      ? $::env(INCR_DCP)      : ""}]
+} else {
+  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)] ? $::env(SOC_CLK_DIV_F) : "9.0"}]
+  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "122916667"}]
+  set incr_dcp [expr {[info exists ::env(INCR_DCP)]      ? $::env(INCR_DCP)      : ""}]
 }
 
-read_xdc "${repo}/fpga/atk_ku5_pc.xdc"
+set resume_synth [expr {([info exists ::env(RESUME_SYNTH)] && $::env(RESUME_SYNTH) ne "0" && $::env(RESUME_SYNTH) ne "") ||
+                        ([info exists ::env(PROG)] && $::env(PROG) eq "RESUME_SYNTH")}]
+if {$resume_synth && [file exists "${outdir}/post_synth.dcp"]} {
+  puts ">>> [clock format [clock seconds]] RESUME_SYNTH=1: Opening existing ${outdir}/post_synth.dcp..."
+  open_checkpoint "${outdir}/post_synth.dcp"
+} else {
+  set_param general.maxThreads 2
+  set_param synth.maxThreads 2
+  set_part $part
 
-# Synthesize with -no_timing_driven (avoids Vivado 2025.2 pre-place single-thread hill-climbing blowup!)
-puts ">>> [clock format [clock seconds]] Starting synth_design (ku5p_pc_top, -no_timing_driven)..."
-synth_design -top ku5p_pc_top -part $part -flatten_hierarchy rebuilt -directive Default -no_timing_driven \
-  -generic SOC_CLK_DIV_F=$soc_div \
-  -generic SOC_CLK_RATE=$soc_rate
+  puts ">>> [clock format [clock seconds]] Reading ku5p-x86 Standalone PC SoC RTL (SOC_CLK_DIV_F=${soc_div}, rate=${soc_rate})..."
 
-report_utilization -file "${outdir}/synth_util.rpt"
-report_utilization -hierarchical -hierarchical_depth 3 -file "${outdir}/synth_hier.rpt"
-report_timing_summary -delay_type max -max_paths 20 -file "${outdir}/synth_timing.rpt"
-write_checkpoint -force "${outdir}/post_synth.dcp"
+  # Read all core + chipset + S3 + SoC sources from soc_files.f (preserving exact order)
+  set fp [open "${repo}/soc/soc_files.f" r]
+  while {[gets $fp line] >= 0} {
+    set line [string trim $line]
+    if {$line eq "" || [string match "//*" $line]} continue
+    set fpath "${repo}/${line}"
+    read_verilog -sv $fpath
+  }
+  close $fp
+
+  # HDMI 1.4b Video + Audio Data-Island + UltraScale+ OSERDESE3 TMDS Pads
+  read_verilog "${repo}/soc/vendor/hdmi/asyn_rst_syn.v"
+  read_verilog "${repo}/soc/vendor/hdmi/dvi_encoder.v"
+  read_verilog "${repo}/soc/vendor/hdmi/serializer_10_to_1.v"
+  read_verilog -sv "${repo}/soc/vendor/hdmi/hdl_util/audio_info_frame.sv"
+  read_verilog -sv "${repo}/soc/vendor/hdmi/hdl_util/audio_sample_packet.sv"
+  read_verilog -sv "${repo}/soc/vendor/hdmi/hdl_util/auxiliary_video_information_info_frame.sv"
+  read_verilog -sv "${repo}/soc/vendor/hdmi/hdl_util/packet_assembler.sv"
+  read_verilog -sv "${repo}/soc/vendor/hdmi/hdmi_packets.sv"
+  read_verilog -sv "${repo}/soc/vendor/hdmi/hdmi_tx_pads.sv"
+  read_verilog -sv "${repo}/soc/pc_hdmi_av.sv"
+
+  # Gigabit Ethernet RGMII PHY + Pure-RTL UDP Disk/HID Client + PCF8563 RTC + DDR4 Bridge + ATK-KU5 Top
+  read_verilog -sv "${repo}/soc/net/rgmii_phy_ku5p.sv"
+  read_verilog -sv "${repo}/soc/net/udp_disk_hid_client.sv"
+  read_verilog -sv "${repo}/soc/pcf8563_rtc_bridge.sv"
+  read_verilog -sv "${repo}/soc/ku5p_ddr4_bridge.sv"
+  read_verilog -sv "${repo}/soc/ku5p_pc_top.sv"
+
+  # Vivado 2025.2-regenerated ATK-KU5 DDR4 MIG OOC checkpoint + official MIG XDC
+  puts ">>> Reading Vivado 2025.2 ddr4_0 OOC checkpoint + XDC..."
+  read_checkpoint "${repo}/fpga/ip/ddr4_0/ddr4_0.dcp"
+  set ddr4_xdc [glob -nocomplain "${repo}/fpga/ip/ddr4_0/par/*ddr4*.xdc" "${repo}/fpga/ip/ddr4_0/ddr4_0.xdc"]
+  foreach x $ddr4_xdc {
+    puts "    read_xdc -ref ddr4_0 $x"
+    read_xdc -ref ddr4_0 $x
+  }
+
+  read_xdc "${repo}/fpga/atk_ku5_pc.xdc"
+
+  # Synthesize with -no_timing_driven (avoids Vivado 2025.2 pre-place single-thread hill-climbing blowup!)
+  puts ">>> [clock format [clock seconds]] Starting synth_design (ku5p_pc_top, -no_timing_driven)..."
+  synth_design -top ku5p_pc_top -part $part -flatten_hierarchy rebuilt -directive Default -no_timing_driven \
+    -generic SOC_CLK_DIV_F=$soc_div \
+    -generic SOC_CLK_RATE=$soc_rate
+
+  report_utilization -file "${outdir}/synth_util.rpt"
+  report_utilization -hierarchical -hierarchical_depth 3 -file "${outdir}/synth_hier.rpt"
+  report_timing_summary -delay_type max -max_paths 20 -file "${outdir}/synth_timing.rpt"
+  write_checkpoint -force "${outdir}/post_synth.dcp"
+}
 
 set_param general.maxThreads 4
-puts ">>> [clock format [clock seconds]] Running opt_design (ExploreWithRemap)..."
-opt_design -directive ExploreWithRemap
+if {$fast_dbg} {
+  puts ">>> [clock format [clock seconds]] FAST_DBG=1: Running opt_design (RuntimeOptimized)..."
+  opt_design -directive RuntimeOptimized
+} else {
+  puts ">>> [clock format [clock seconds]] Running opt_design (ExploreArea)..."
+  opt_design -directive ExploreArea
+}
+report_utilization -file "${outdir}/opt_util.rpt"
 write_checkpoint -force "${outdir}/post_opt.dcp"
 
-puts ">>> [clock format [clock seconds]] Running place_design (AltSpreadLogic_medium)..."
-place_design -directive AltSpreadLogic_medium
-write_checkpoint -force "${outdir}/post_place.dcp"
+if {$fast_dbg} {
+  if {$incr_dcp ne "" && [file exists $incr_dcp]} {
+    puts ">>> [clock format [clock seconds]] FAST_DBG=1: Loading incremental reference checkpoint: $incr_dcp"
+    read_checkpoint -incremental $incr_dcp
+    puts ">>> [clock format [clock seconds]] FAST_DBG=1: Running incremental place_design..."
+    if {[catch {place_design} err]} {
+      puts ">>> WARNING: Incremental place_design failed ($err) — reloading post_opt.dcp for clean RuntimeOptimized placement..."
+      close_design
+      open_checkpoint "${outdir}/post_opt.dcp"
+      place_design -directive RuntimeOptimized
+      write_checkpoint -force "${outdir}/post_place.dcp"
+      route_design -directive RuntimeOptimized
+    } else {
+      write_checkpoint -force "${outdir}/post_place.dcp"
+      puts ">>> [clock format [clock seconds]] FAST_DBG=1: Running incremental route_design..."
+      route_design
+    }
+  } else {
+    puts ">>> [clock format [clock seconds]] FAST_DBG=1: Running place_design (RuntimeOptimized)..."
+    place_design -directive RuntimeOptimized
+    write_checkpoint -force "${outdir}/post_place.dcp"
+    puts ">>> [clock format [clock seconds]] FAST_DBG=1: Running route_design (RuntimeOptimized)..."
+    route_design -directive RuntimeOptimized
+  }
+  set whs_f [get_property SLACK [get_timing_paths -delay_type min -max_paths 1]]
+  set wns_f [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
+  if {$wns_f < 0.0} {
+    puts [format ">>> FAST_DBG=1 timing WNS=%+.3f WHS=%+.3f -> running phys_opt_design -directive Explore..." $wns_f $whs_f]
+    phys_opt_design -directive Explore
+    route_design -tns_cleanup
+    set whs_f [get_property SLACK [get_timing_paths -delay_type min -max_paths 1]]
+  }
+  if {$whs_f < 0.0} {
+    puts [format ">>> FAST_DBG=1 hold WHS=%+.3f -> running phys_opt_design -hold_fix..." $whs_f]
+    phys_opt_design -hold_fix
+    route_design -tns_cleanup
+  }
+  write_checkpoint -force "${outdir}/post_route.dcp"
+} elseif {$incr_dcp ne "" && [file exists $incr_dcp]} {
+  puts ">>> [clock format [clock seconds]] Loading incremental reference checkpoint: $incr_dcp"
+  read_checkpoint -incremental $incr_dcp
+  puts ">>> [clock format [clock seconds]] Running incremental place_design..."
+  if {[catch {place_design} err]} {
+    puts ">>> WARNING: Incremental place_design failed ($err) — reloading post_opt.dcp for clean placement..."
+    close_design
+    open_checkpoint "${outdir}/post_opt.dcp"
+    place_design -directive AltSpreadLogic_medium
+    write_checkpoint -force "${outdir}/post_place.dcp"
+    set wns_p [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
+    if {$wns_p < 0.0} { phys_opt_design -directive AggressiveExplore }
+    route_design -directive Explore
+  } else {
+    puts ">>> [clock format [clock seconds]] Running incremental route_design..."
+    route_design
+  }
+  set wns_chk [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
+  if {$wns_chk < 0.0} {
+    puts [format ">>> Post-route WNS=%.3f ns < 0, running phys_opt_design..." $wns_chk]
+    phys_opt_design -directive Explore
+    set wns_chk2 [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
+    if {$wns_chk2 < 0.0} { phys_opt_design -directive AggressiveExplore }
+  }
+  write_checkpoint -force "${outdir}/post_route.dcp"
+} else {
+  puts ">>> [clock format [clock seconds]] Running place_design (Explore)..."
+  place_design -directive Explore
+  write_checkpoint -force "${outdir}/post_place.dcp"
 
-puts ">>> [clock format [clock seconds]] Running post-place phys_opt_design (AggressiveExplore)..."
-phys_opt_design -directive AggressiveExplore
+  set wns_p [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
+  puts [format ">>> [clock format [clock seconds]] Post-place WNS=%+.3f ns" $wns_p]
+  if {$wns_p < 0.0} {
+    puts ">>> [clock format [clock seconds]] Running post-place phys_opt_design (AggressiveExplore)..."
+    phys_opt_design -directive AggressiveExplore
+  }
 
-puts ">>> [clock format [clock seconds]] Running route_design (Explore)..."
-route_design -directive Explore
-write_checkpoint -force "${outdir}/post_route.dcp"
+  puts ">>> [clock format [clock seconds]] Running route_design (Explore)..."
+  route_design -directive Explore
+  write_checkpoint -force "${outdir}/post_route.dcp"
 
-puts ">>> [clock format [clock seconds]] Running post-route phys_opt_design (Explore)..."
-phys_opt_design -directive Explore
+  set wns_r [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
+  if {$wns_r < 0.0} {
+    puts [format ">>> [clock format [clock seconds]] Post-route WNS=%+.3f ns -> running post-route phys_opt_design (Explore)..." $wns_r]
+    phys_opt_design -directive Explore
+    route_design -tns_cleanup
+    write_checkpoint -force "${outdir}/post_route.dcp"
+  }
+  set whs_r [get_property SLACK [get_timing_paths -delay_type min -max_paths 1]]
+  if {$whs_r < 0.0} {
+    puts [format ">>> [clock format [clock seconds]] Post-route WHS=%+.3f ns -> running phys_opt_design -hold_fix..." $whs_r]
+    phys_opt_design -hold_fix
+    route_design -tns_cleanup
+    write_checkpoint -force "${outdir}/post_route.dcp"
+  }
+}
 
 report_utilization -file "${outdir}/route_util.rpt"
 report_utilization -hierarchical -hierarchical_depth 3 -file "${outdir}/route_hier.rpt"
@@ -102,6 +205,18 @@ report_clock_interaction -file "${outdir}/clock_interaction.rpt"
 set wns [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
 set whs [get_property SLACK [get_timing_paths -delay_type min -max_paths 1]]
 puts [format ">>> [clock format [clock seconds]] FINAL POST-ROUTE TIMING: WNS=%+.3f ns  WHS=%+.3f ns" $wns $whs]
+
+# Log worst-case routed datapath delays on DDR4 & UDP async CDC payload registers
+foreach {label filt} {
+  "DDR4 soc->ui" "u_ddr4_bridge/*hold_q*"
+  "DDR4 ui->soc" "u_ddr4_bridge/rdata_hold_ui*"
+  "UDP  soc->eth" "u_udp_client/req_*_q*"
+} {
+  set p [get_timing_paths -from [get_cells -quiet -hier -filter "NAME =~ $filt"] -delay_type max -max_paths 1 -quiet]
+  if {[llength $p] > 0} {
+    puts [format ">>> CDC DATAPATH (%s): max=%.3f ns" $label [get_property DATAPATH_DELAY $p]]
+  }
+}
 
 set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]
 write_bitstream -force "${outdir}/ku5p_x86_pc_soc.bit"

@@ -89,6 +89,7 @@ module sys_unit (
   output logic [31:0]           mmu_sys_vaddr,
   output logic                  mmu_sys_wr,
   output logic                  mmu_sys_user,
+  output logic                  mmu_sys_no_alloc,
   input  logic                  mmu_sys_ack,
   input  logic [31:0]           mmu_sys_paddr,
   input  logic                  mmu_sys_fault,
@@ -272,72 +273,78 @@ module sys_unit (
   // --------------------------------------------------------------------------
   // Micro-Engine State Machine
   // --------------------------------------------------------------------------
-  typedef enum logic [5:0] {
-    S_IDLE          = 6'd0,
-    S_DISPATCH      = 6'd1,
+  typedef enum logic [6:0] {
+    S_IDLE          = 7'd0,
+    S_DISPATCH      = 7'd1,
     // Memory subroutine states (handles unaligned split automatically!)
-    S_MEM_GO        = 6'd2,
-    S_MEM_WAIT      = 6'd3,
-    S_MEM_HI_GO     = 6'd4,
-    S_MEM_HI_WAIT   = 6'd5,
+    S_MEM_GO        = 7'd2,
+    S_MEM_WAIT      = 7'd3,
+    S_MEM_HI_GO     = 7'd4,
+    S_MEM_HI_WAIT   = 7'd5,
     // Descriptor fetch subroutine (reads lo32 then hi32 from GDT/LDT)
-    S_DESC_LO       = 6'd6,
-    S_DESC_HI       = 6'd7,
-    S_DESC_ACC_WB   = 6'd8,
+    S_DESC_LO       = 7'd6,
+    S_DESC_HI       = 7'd7,
+    S_DESC_ACC_WB   = 7'd8,
     // Stack push/pop helpers
-    S_PUSH_WAIT     = 6'd9,
-    S_POP_WAIT      = 6'd10,
+    S_PUSH_WAIT     = 7'd9,
+    S_POP_WAIT      = 7'd10,
     // Instruction-specific continuation states
-    S_LOAD_SEG_CHK  = 6'd11,
-    S_LOAD_SEG_FIN  = 6'd12,
-    S_POP_SEG_GOT   = 6'd13,
-    S_PUSHF_DONE    = 6'd14,
-    S_POPF_GOT      = 6'd15,
-    S_LGDT_HI       = 6'd16,
-    S_LGDT_DONE     = 6'd17,
-    S_SGDT_HI       = 6'd18,
-    S_SGDT_DONE     = 6'd19,
-    S_LLDT_CHK      = 6'd20,
-    S_LTR_CHK       = 6'd21,
-    S_LTR_WB_DONE   = 6'd22,
-    S_DESC_INSPECT  = 6'd23, // LAR / LSL / VERR / VERW
-    S_ARPL_MEM_RD   = 6'd24,
-    S_ARPL_MEM_WR   = 6'd25,
-    S_CPUID_SEQ     = 6'd26,
-    S_RDTSC_SEQ     = 6'd27,
-    S_FAR_DESC_CHK  = 6'd28, // JMP FAR / CALL FAR initial desc check
-    S_FAR_GATE_CS   = 6'd29, // Target CS from Call Gate
-    S_FAR_TSS_GO    = 6'd30, // Launch TSS ESP_n read (after optional CS Accessed WB!)
-    S_FAR_TSS_ESP   = 6'd31, // Read TSS ESP_n
-    S_FAR_TSS_SS    = 6'd32, // Read TSS SS_n
-    S_FAR_TSS_SS_CK = 6'd33, // Validate TSS SS descriptor
-    S_FAR_PUSH_SEQ  = 6'd34, // Multi-push sequence for CALL FAR / CALL GATE / INT
-    S_FAR_PARAM_RD  = 6'd35, // Copy Call Gate parameter from old stack
-    S_RETF_POP_SEQ  = 6'd36, // Multi-pop sequence for RETF / IRET
-    S_RETF_CS_CHK   = 6'd37, // Validate popped CS for RETF / IRET
-    S_RETF_SS_CHK   = 6'd38, // Validate popped outer SS for RETF / IRET
-    S_VEC_START     = 6'd39, // Start Exception / Software INT / Hardware INTR delivery
-    S_VEC_RM_LO     = 6'd40, // Real Mode IVT read
-    S_VEC_IDT_CHK   = 6'd41, // Validate IDT gate
-    S_VEC_CS_CHK    = 6'd42, // Validate IDT target CS
-    S_IO_IOPB_BASE  = 6'd43, // Read TSS iomap_base
-    S_IO_IOPB_RD    = 6'd44, // Read IOPB word
-    S_IO_EXEC       = 6'd45, // Execute Port IN/OUT
-    S_HLT_WAIT      = 6'd46, // Wait for INTR/NMI
-    S_FENV_SEQ      = 6'd47, // FSTENV / FLDENV / FSAVE / FRSTOR environment
-    S_FREG_SEQ      = 6'd48, // FSAVE / FRSTOR 8x80-bit ST(0)..ST(7) stack
-    S_WRITE_ESP     = 6'd49, // Commit updated ESP -> done
-    S_FINISH        = 6'd50,
-    S_MEM_TR        = 6'd51, // MMU translate low word of S_MEM_GO
-    S_MEM_HI_PRETR  = 6'd52, // MMU pre-translate high page of cross-page write (atomicity!)
-    S_MEM_HI_TR     = 6'd53, // MMU translate high page of cross-page read
-    S_AAM_DIV       = 6'd54, // 8-cycle restoring 8-bit unsigned division for AAM imm8
-    S_RDMSR_SEQ     = 6'd55, // 2-cycle RDMSR (EAX, EDX)
-    S_CX8_RD_LO     = 6'd56, // CMPXCHG8B read low dword
-    S_CX8_RD_HI     = 6'd57, // CMPXCHG8B read high dword & compare EDX:EAX
-    S_CX8_WR_LO     = 6'd58, // CMPXCHG8B write low dword (EBX)
-    S_CX8_WR_HI     = 6'd59, // CMPXCHG8B write high dword (ECX) & set ZF=1
-    S_CX8_MIS_HI    = 6'd60  // CMPXCHG8B mismatch write EDX & set ZF=0
+    S_LOAD_SEG_CHK  = 7'd11,
+    S_LOAD_SEG_FIN  = 7'd12,
+    S_POP_SEG_GOT   = 7'd13,
+    S_PUSHF_DONE    = 7'd14,
+    S_POPF_GOT      = 7'd15,
+    S_LGDT_HI       = 7'd16,
+    S_LGDT_DONE     = 7'd17,
+    S_SGDT_HI       = 7'd18,
+    S_SGDT_DONE     = 7'd19,
+    S_LLDT_CHK      = 7'd20,
+    S_LTR_CHK       = 7'd21,
+    S_LTR_WB_DONE   = 7'd22,
+    S_DESC_INSPECT  = 7'd23, // LAR / LSL / VERR / VERW
+    S_ARPL_MEM_RD   = 7'd24,
+    S_ARPL_MEM_WR   = 7'd25,
+    S_CPUID_SEQ     = 7'd26,
+    S_RDTSC_SEQ     = 7'd27,
+    S_FAR_DESC_CHK  = 7'd28, // JMP FAR / CALL FAR initial desc check
+    S_FAR_GATE_CS   = 7'd29, // Target CS from Call Gate
+    S_FAR_TSS_GO    = 7'd30, // Launch TSS ESP_n read (after optional CS Accessed WB!)
+    S_FAR_TSS_ESP   = 7'd31, // Read TSS ESP_n
+    S_FAR_TSS_SS    = 7'd32, // Read TSS SS_n
+    S_FAR_TSS_SS_CK = 7'd33, // Validate TSS SS descriptor
+    S_FAR_PUSH_SEQ  = 7'd34, // Multi-push sequence for CALL FAR / CALL GATE / INT
+    S_FAR_PARAM_RD  = 7'd35, // Copy Call Gate parameter from old stack
+    S_RETF_POP_SEQ  = 7'd36, // Multi-pop sequence for RETF / IRET
+    S_RETF_CS_CHK   = 7'd37, // Validate popped CS for RETF / IRET
+    S_RETF_SS_CHK   = 7'd38, // Validate popped outer SS for RETF / IRET
+    S_VEC_START     = 7'd39, // Start Exception / Software INT / Hardware INTR delivery
+    S_VEC_RM_LO     = 7'd40, // Real Mode IVT read
+    S_VEC_IDT_CHK   = 7'd41, // Validate IDT gate
+    S_VEC_CS_CHK    = 7'd42, // Validate IDT target CS
+    S_IO_IOPB_BASE  = 7'd43, // Read TSS iomap_base
+    S_IO_IOPB_RD    = 7'd44, // Read IOPB word
+    S_IO_EXEC       = 7'd45, // Execute Port IN/OUT
+    S_HLT_WAIT      = 7'd46, // Wait for INTR/NMI
+    S_FENV_SEQ      = 7'd47, // FSTENV / FLDENV / FSAVE / FRSTOR environment
+    S_FREG_SEQ      = 7'd48, // FSAVE / FRSTOR 8x80-bit ST(0)..ST(7) stack
+    S_WRITE_ESP     = 7'd49, // Commit updated ESP -> done
+    S_FINISH        = 7'd50,
+    S_MEM_TR        = 7'd51, // MMU translate low word of S_MEM_GO
+    S_MEM_HI_PRETR  = 7'd52, // MMU pre-translate high page of cross-page write (atomicity!)
+    S_MEM_HI_TR     = 7'd53, // MMU translate high page of cross-page read
+    S_AAM_DIV       = 7'd54, // 8-cycle restoring 8-bit unsigned division for AAM imm8
+    S_RDMSR_SEQ     = 7'd55, // 2-cycle RDMSR (EAX, EDX)
+    S_CX8_RD_LO     = 7'd56, // CMPXCHG8B read low dword
+    S_CX8_RD_HI     = 7'd57, // CMPXCHG8B read high dword & compare EDX:EAX
+    S_CX8_WR_LO     = 7'd58, // CMPXCHG8B write low dword (EBX)
+    S_CX8_WR_HI     = 7'd59, // CMPXCHG8B write high dword (ECX) & set ZF=1
+    S_CX8_MIS_HI    = 7'd60, // CMPXCHG8B mismatch write EDX & set ZF=0
+    S_INTA          = 7'd61, // 1-cycle synchronous PIC INTA vector capture (0-cycle skew w/ pic.v!)
+    S_RETF_FIN      = 7'd62, // Atomic RETF/IRET commit strictly AFTER optional CS/SS Accessed WB!
+    S_CX8_CHK_LO    = 7'd63, // Atomic cross-page CMPXCHG8B page-0 write permission check
+    S_CX8_CHK_HI    = 7'd64, // Atomic cross-page CMPXCHG8B page-1 write permission check
+    S_ENTER_SEQ     = 7'd65, // ENTER alloc16, nest>=2 sequencer (zero sq_xpage deadlock!)
+    S_ENTER_RD      = 7'd66  // ENTER display read continuation
   } st_t;
 
   st_t st_q, mem_ret_q, desc_ret_q, stk_ret_q;
@@ -404,7 +411,8 @@ module sys_unit (
   logic [7:0]  aam_q_q, aam_r_q, aam_n_q;
   logic [3:0]  aam_cnt_q;
 
-  assign fp_ridx        = arch_fp_top + freg_idx_q;
+  assign fp_ridx          = arch_fp_top + freg_idx_q;
+  assign mmu_sys_no_alloc = (op_q == SYS_IN_OP);
 
   assign busy           = (st_q != S_IDLE);
   assign done_faulted   = last_faulted_q;
@@ -579,6 +587,9 @@ module sys_unit (
       last_ferr_q    <= 16'd0;
       in_fault_q     <= 1'b0;
       fault_cnt_q    <= 2'd0;
+      cross_priv_q   <= 1'b0;
+      from_v86_q     <= 1'b0;
+      to_v86_q       <= 1'b0;
       tss_esp_addr_q <= 32'd0;
       cpuid_leaf_q   <= 32'd0;
     end else begin
@@ -620,6 +631,9 @@ module sys_unit (
         cpl_q        <= (!init_cr0[0]) ? 2'd0 : (init_eflags[17] ? 2'd3 : init_segs[SEG_CS].sel[1:0]);
         int_shadow_q <= 1'b0;
         hlt_sleep_q  <= 1'b0;
+        cross_priv_q <= 1'b0;
+        from_v86_q   <= 1'b0;
+        to_v86_q     <= 1'b0;
         st_q         <= S_IDLE;
         // Also propagate SPAZO/CF/DF into ooo_backend PRFs!
         wb_flg_we    <= 1'b1;
@@ -663,6 +677,9 @@ module sys_unit (
               is_sw_int_q    <= 1'b0;
               is_far_call_q  <= 1'b0;
               is_iret_q      <= 1'b0;
+              cross_priv_q   <= 1'b0;
+              from_v86_q     <= 1'b0;
+              to_v86_q       <= 1'b0;
               vec_ext_q      <= 1'b0;
               if (req_subop == SYS_EXC_TRAP) begin
                 if (req_exc_vec == EXC_PF) cr2_q <= req_pf_cr2;
@@ -676,18 +693,18 @@ module sys_unit (
                 last_ferr_q    <= req_exc_err;
                 st_q       <= S_VEC_START;
               end else if (req_subop == SYS_EXT_INTR) begin
-                if (nmi_latched_q) begin
-                  nmi_latched_q <= 1'b0;
-                  vec_num_q     <= 8'd2;
-                end else begin
-                  ext_inta  <= 1'b1;
-                  vec_num_q <= ext_intr_vec;
-                end
                 vec_err_q  <= 16'd0;
                 push_err_q <= 1'b0;
                 vec_ext_q  <= 1'b1;
                 save_eip_q <= req_pc;
-                st_q       <= S_VEC_START;
+                if (nmi_latched_q) begin
+                  nmi_latched_q <= 1'b0;
+                  vec_num_q     <= 8'd2;
+                  st_q          <= S_VEC_START;
+                end else begin
+                  ext_inta <= 1'b1;
+                  st_q     <= S_INTA;
+                end
               end else begin
                 // Clear 1-insn interrupt shadow on any normal system instruction unless STI/MOV SS sets it
                 int_shadow_q <= 1'b0;
@@ -1394,6 +1411,19 @@ module sys_unit (
                 end
               end
 
+              // ---- ENTER alloc16, nest>=2 (runs in sys_unit -> zero sq_xpage deadlock!) ----
+              SYS_ENTER: begin
+                stk_seg_q   <= seg_out[SEG_SS];
+                stk_sp_q    <= cur_esp_q;
+                stk_is32_q  <= op32_q;
+                stk_val_q   <= arch_gpr[5]; // old EBP/BP
+                new_esp_q   <= arch_gpr[5]; // display walk pointer rBP
+                param_idx_q <= imm_q[10:6] - 5'd1; // nest - 1 >= 1
+                seq_step_q  <= 5'd0;
+                stk_ret_q   <= S_ENTER_SEQ;
+                st_q        <= S_PUSH_WAIT;
+              end
+
               default: st_q <= S_FINISH;
             endcase
           end
@@ -1640,7 +1670,8 @@ module sys_unit (
             sz     = stk_is32_q ? 32'd4 : 32'd2;
             nsp    = stk_seg_q.flags[7] ? (stk_sp_q - sz) : {stk_sp_q[31:16], stk_sp_q[15:0] - sz[15:0]};
             eff_sp = stk_seg_q.flags[7] ? nsp : {16'd0, nsp[15:0]};
-            if (seg_access_fault(stk_seg_q, eff_sp, stk_is32_q ? 4'd3 : 4'd1, 1'b1, pe_w, vm_w)) begin
+            // When pushing to Ring-0 TSS SS0 from V86 (cross_priv_q==1), check SS0 under PM rules (!vm)!
+            if (seg_access_fault(stk_seg_q, eff_sp, stk_is32_q ? 4'd3 : 4'd1, 1'b1, pe_w, vm_w && !cross_priv_q)) begin
               vec_num_q <= {3'd0, EXC_SS}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
               save_eip_q <= pc_q; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
               last_fvec_q <= EXC_SS; last_ferr_q <= 16'd0;
@@ -1805,6 +1836,7 @@ module sys_unit (
             wb_df_we    <= 1'b1;
             wb_df_data  <= ne[10];
             cur_esp_q   <= stk_sp_q;
+            fin_inval_q <= (ne[10] != arch_df); // invalidate uop_cache if DF changed!
             fin_redir_q <= (ne[10] != arch_df); // flush if DF changed!
             st_q        <= S_WRITE_ESP;
           end
@@ -1913,6 +1945,7 @@ module sys_unit (
             case (op_q)
               SYS_LAR: begin
                 ok    = priv_ok && (s_bit || (tp inside {4'd1, 4'd2, 4'd3, 4'd4, 4'd5, 4'd9, 4'd11, 4'd12}));
+                // Matches real 386/486/Pentium silicon & 86Box LAR.json (bits 19:16 pass through from hi)
                 res_v = op32_q ? (hi & 32'h00FF_FF00) : {arch_gpr[treg_q][31:16], hi[15:8], 8'd0};
               end
               SYS_LSL: begin
@@ -1940,8 +1973,7 @@ module sys_unit (
 
           S_ARPL_MEM_RD: begin
             if (m_rdata_q[1:0] < v2_q[1:0]) begin
-              wb_flg_we   <= 1'b1;
-              wb_flg_data <= {arch_spazo_cf[5:4], 1'b1, arch_spazo_cf[2:0]};
+              // Defer ZF=1 commit to S_ARPL_MEM_WR so a write #PF leaves EFLAGS untouched!
               m_wr_q      <= 1'b1;
               m_wdata_q   <= {16'd0, m_rdata_q[15:2], v2_q[1:0]};
               m_size_q    <= 3'd2;
@@ -1953,7 +1985,11 @@ module sys_unit (
               st_q        <= S_FINISH;
             end
           end
-          S_ARPL_MEM_WR: st_q <= S_FINISH;
+          S_ARPL_MEM_WR: begin
+            wb_flg_we   <= 1'b1;
+            wb_flg_data <= {arch_spazo_cf[5:4], 1'b1, arch_spazo_cf[2:0]};
+            st_q        <= S_FINISH;
+          end
 
           // ---- CPUID (4 cycles writing EAX, EBX, ECX, EDX) ----
           S_CPUID_SEQ: begin
@@ -2026,21 +2062,148 @@ module sys_unit (
           end
 
           S_CX8_RD_HI: begin
-            logic [31:0] ea;
-            ea = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
+            logic [31:0] ea, lin0;
+            ea   = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
+            lin0 = seg_q[mseg_q].base + ea;
             if ((gdt_lo_tmp_q == arch_gpr[0]) && (m_rdata_q == arch_gpr[2])) begin
-              m_wr_q    <= 1'b1;
-              m_addr_q  <= seg_q[mseg_q].base + ea;
-              m_wdata_q <= arch_gpr[3]; // EBX -> low dword
-              m_size_q  <= 3'd4;
-              mem_ret_q <= S_CX8_WR_LO;
-              st_q      <= S_MEM_GO;
+              if (pg_w && (lin0[11:0] >= 12'hFF9)) begin
+                // Cross-page 8-byte atomic write: verify BOTH pages writable before touching page 0!
+                mmu_sys_req   <= 1'b1;
+                mmu_sys_vaddr <= lin0;
+                mmu_sys_wr    <= 1'b1;
+                mmu_sys_user  <= (cpl_q == 2'd3);
+                st_q          <= S_CX8_CHK_LO;
+              end else begin
+                m_wr_q    <= 1'b1;
+                m_addr_q  <= lin0;
+                m_wdata_q <= arch_gpr[3]; // EBX -> low dword
+                m_size_q  <= 3'd4;
+                mem_ret_q <= S_CX8_WR_LO;
+                st_q      <= S_MEM_GO;
+              end
             end else begin
               wb_gpr_we   <= 1'b1;
               wb_gpr_idx  <= 3'd0; // EAX <= mem[31:0]
               wb_gpr_data <= gdt_lo_tmp_q;
               st_q        <= S_CX8_MIS_HI;
             end
+          end
+
+          S_CX8_CHK_LO: begin
+            logic [31:0] ea, lin0;
+            ea   = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
+            lin0 = seg_q[mseg_q].base + ea;
+            if (mmu_sys_fault) begin
+              mmu_sys_req <= 1'b0;
+              cr2_q       <= mmu_sys_pf_cr2;
+              vec_num_q   <= {3'd0, EXC_PF};
+              vec_err_q   <= mmu_sys_pf_err;
+              push_err_q  <= 1'b1;
+              save_eip_q  <= pc_q;
+              in_fault_q  <= 1'b1;
+              if (!last_faulted_q) begin
+                last_faulted_q <= 1'b1;
+                last_fvec_q    <= EXC_PF;
+                last_ferr_q    <= mmu_sys_pf_err;
+              end
+              st_q <= S_VEC_START;
+            end else if (mmu_sys_ack) begin
+              mmu_sys_req   <= 1'b1;
+              mmu_sys_vaddr <= {lin0[31:12] + 20'd1, 12'h000};
+              mmu_sys_wr    <= 1'b1;
+              mmu_sys_user  <= (cpl_q == 2'd3);
+              st_q          <= S_CX8_CHK_HI;
+            end
+          end
+
+          S_CX8_CHK_HI: begin
+            logic [31:0] ea, lin0;
+            ea   = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
+            lin0 = seg_q[mseg_q].base + ea;
+            if (mmu_sys_fault) begin
+              mmu_sys_req <= 1'b0;
+              cr2_q       <= mmu_sys_pf_cr2;
+              vec_num_q   <= {3'd0, EXC_PF};
+              vec_err_q   <= mmu_sys_pf_err;
+              push_err_q  <= 1'b1;
+              save_eip_q  <= pc_q;
+              in_fault_q  <= 1'b1;
+              if (!last_faulted_q) begin
+                last_faulted_q <= 1'b1;
+                last_fvec_q    <= EXC_PF;
+                last_ferr_q    <= mmu_sys_pf_err;
+              end
+              st_q <= S_VEC_START;
+            end else if (mmu_sys_ack) begin
+              mmu_sys_req <= 1'b0;
+              m_wr_q      <= 1'b1;
+              m_addr_q    <= lin0;
+              m_wdata_q   <= arch_gpr[3]; // EBX -> low dword
+              m_size_q    <= 3'd4;
+              mem_ret_q   <= S_CX8_WR_LO;
+              st_q        <= S_MEM_GO;
+            end
+          end
+
+          // ---- ENTER alloc16, nest>=2 Sequencer ----
+          S_ENTER_SEQ: begin
+            case (seq_step_q)
+              5'd0: begin
+                // Capture FrameTemp after pushing old EBP
+                tgt_eip_q  <= stk_seg_q.flags[7] ? stk_sp_q : {16'd0, stk_sp_q[15:0]};
+                seq_step_q <= 5'd1;
+              end
+              5'd1: begin
+                // Decrement display pointer rBP by op_sz and read [SS:rBP]
+                logic [31:0] sz, nbp, eff_bp;
+                sz     = op32_q ? 32'd4 : 32'd2;
+                nbp    = stk_seg_q.flags[7] ? (new_esp_q - sz) : {new_esp_q[31:16], new_esp_q[15:0] - sz[15:0]};
+                eff_bp = stk_seg_q.flags[7] ? nbp : {16'd0, nbp[15:0]};
+                if (seg_access_fault(stk_seg_q, eff_bp, op32_q ? 4'd3 : 4'd1, 1'b0, pe_w, vm_w)) begin
+                  vec_num_q <= {3'd0, EXC_SS}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
+                  save_eip_q <= pc_q; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
+                  last_fvec_q <= EXC_SS; last_ferr_q <= 16'd0;
+                  st_q <= S_VEC_START;
+                end else begin
+                  new_esp_q <= nbp;
+                  m_wr_q    <= 1'b0;
+                  m_addr_q  <= stk_seg_q.base + eff_bp;
+                  m_size_q  <= op32_q ? 3'd4 : 3'd2;
+                  m_supv_q  <= (stk_seg_q.flags[10:9] != 2'd3);
+                  mem_ret_q <= S_ENTER_RD;
+                  st_q      <= S_MEM_GO;
+                end
+              end
+              5'd2: begin
+                // Push FrameTemp
+                stk_val_q  <= tgt_eip_q;
+                seq_step_q <= 5'd3;
+                stk_ret_q  <= S_ENTER_SEQ;
+                st_q       <= S_PUSH_WAIT;
+              end
+              default: begin
+                // Commit EBP <= FrameTemp & ESP <= stk_sp_q - alloc
+                wb_gpr_we   <= 1'b1;
+                wb_gpr_idx  <= 3'd5; // EBP
+                wb_gpr_data <= op32_q ? tgt_eip_q : {arch_gpr[5][31:16], tgt_eip_q[15:0]};
+                cur_esp_q   <= stk_seg_q.flags[7] ? (stk_sp_q - {16'd0, imm16_q})
+                                                  : {stk_sp_q[31:16], stk_sp_q[15:0] - imm16_q};
+                st_q        <= S_WRITE_ESP;
+              end
+            endcase
+          end
+
+          S_ENTER_RD: begin
+            stk_val_q <= m_rdata_q;
+            if (param_idx_q <= 5'd1) begin
+              param_idx_q <= 5'd0;
+              seq_step_q  <= 5'd2;
+            end else begin
+              param_idx_q <= param_idx_q - 5'd1;
+              seq_step_q  <= 5'd1;
+            end
+            stk_ret_q <= S_ENTER_SEQ;
+            st_q      <= S_PUSH_WAIT;
           end
 
           S_CX8_WR_LO: begin
@@ -2501,27 +2664,34 @@ module sys_unit (
               5'd5: begin v86_es_q <= m_rdata_q[15:0]; seq_step_q <= 5'd6; st_q <= S_POP_WAIT; end
               5'd6: begin v86_ds_q <= m_rdata_q[15:0]; seq_step_q <= 5'd7; st_q <= S_POP_WAIT; end
               5'd7: begin v86_fs_q <= m_rdata_q[15:0]; seq_step_q <= 5'd8; st_q <= S_POP_WAIT; end
-              default: begin // 8: popped GS -> Enter V86 Mode!
-                logic [31:0] ne;
-                ne = mask_eflags_update(cur_eflags, new_efl_q, 1'b1, 1'b1, 1'b0, 2'd0, iopl_w, 1'b1);
-                eflags_q      <= ne;
-                wb_flg_we     <= 1'b1;
-                wb_cf_we      <= 1'b1;
-                wb_flg_data   <= {ne[11], ne[7], ne[6], ne[4], ne[2], ne[0]};
-                wb_df_we      <= 1'b1;
-                wb_df_data    <= ne[10];
-                cpl_q         <= 2'd3;
-                seg_q[SEG_CS] <= mk_rm_seg(tgt_cs_sel_q,     1'b1, 1'b1);
-                seg_q[SEG_SS] <= mk_rm_seg(new_ss_sel_q,     1'b0, 1'b1);
-                seg_q[SEG_ES] <= mk_rm_seg(v86_es_q,         1'b0, 1'b1);
-                seg_q[SEG_DS] <= mk_rm_seg(v86_ds_q,         1'b0, 1'b1);
-                seg_q[SEG_FS] <= mk_rm_seg(v86_fs_q,         1'b0, 1'b1);
-                seg_q[SEG_GS] <= mk_rm_seg(m_rdata_q[15:0],  1'b0, 1'b1);
-                cur_esp_q     <= new_esp_q;
-                fin_eip_q     <= {16'd0, tgt_eip_q[15:0]};
-                fin_redir_q   <= 1'b1;
-                fin_inval_q   <= 1'b1;
-                st_q          <= S_WRITE_ESP;
+              default: begin // 8: popped GS -> Enter V86 Mode (x86 SDM: #GP(0) if tempEIP > 0xFFFF!)
+                if (tgt_eip_q[31:16] != 16'd0) begin
+                  vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
+                  save_eip_q <= pc_q; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
+                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
+                  st_q <= S_VEC_START;
+                end else begin
+                  logic [31:0] ne;
+                  ne = mask_eflags_update(cur_eflags, new_efl_q, 1'b1, 1'b1, 1'b0, 2'd0, iopl_w, 1'b1);
+                  eflags_q      <= ne;
+                  wb_flg_we     <= 1'b1;
+                  wb_cf_we      <= 1'b1;
+                  wb_flg_data   <= {ne[11], ne[7], ne[6], ne[4], ne[2], ne[0]};
+                  wb_df_we      <= 1'b1;
+                  wb_df_data    <= ne[10];
+                  cpl_q         <= 2'd3;
+                  seg_q[SEG_CS] <= mk_rm_seg(tgt_cs_sel_q,     1'b1, 1'b1);
+                  seg_q[SEG_SS] <= mk_rm_seg(new_ss_sel_q,     1'b0, 1'b1);
+                  seg_q[SEG_ES] <= mk_rm_seg(v86_es_q,         1'b0, 1'b1);
+                  seg_q[SEG_DS] <= mk_rm_seg(v86_ds_q,         1'b0, 1'b1);
+                  seg_q[SEG_FS] <= mk_rm_seg(v86_fs_q,         1'b0, 1'b1);
+                  seg_q[SEG_GS] <= mk_rm_seg(m_rdata_q[15:0],  1'b0, 1'b1);
+                  cur_esp_q     <= new_esp_q;
+                  fin_eip_q     <= {16'd0, tgt_eip_q[15:0]};
+                  fin_redir_q   <= 1'b1;
+                  fin_inval_q   <= 1'b1;
+                  st_q          <= S_WRITE_ESP;
+                end
               end
             endcase
           end
@@ -2569,24 +2739,10 @@ module sys_unit (
                   if (!hi[8]) begin desc_ret_q <= S_POP_WAIT; st_q <= S_DESC_ACC_WB; end
                   else        st_q <= S_POP_WAIT;
                 end else begin
-                  // Same-privilege return!
-                  seg_q[SEG_CS] <= cs_d;
-                  if (is_iret_q) begin
-                    logic [31:0] ne;
-                    ne = mask_eflags_update(cur_eflags, new_efl_q, op32_q, 1'b1, 1'b0, cpl_q, iopl_w, 1'b1);
-                    eflags_q    <= ne;
-                    wb_flg_we   <= 1'b1;
-                    wb_cf_we    <= 1'b1;
-                    wb_flg_data <= {ne[11], ne[7], ne[6], ne[4], ne[2], ne[0]};
-                    wb_df_we    <= 1'b1;
-                    wb_df_data  <= ne[10];
-                  end
-                  cur_esp_q   <= stk_sp_q;
-                  fin_eip_q   <= tgt_eip_q;
-                  fin_redir_q <= 1'b1;
-                  fin_inval_q <= 1'b1;
-                  if (!hi[8]) begin desc_ret_q <= S_WRITE_ESP; st_q <= S_DESC_ACC_WB; end
-                  else        st_q <= S_WRITE_ESP;
+                  // Same-privilege return: defer architectural commit until optional Accessed WB completes!
+                  cross_priv_q <= 1'b0;
+                  if (!hi[8]) begin desc_ret_q <= S_RETF_FIN; st_q <= S_DESC_ACC_WB; end
+                  else        st_q <= S_RETF_FIN;
                 end
               end
             end
@@ -2618,20 +2774,30 @@ module sys_unit (
               last_fvec_q <= EXC_SS; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else begin
-              ss_d = unpack_desc(d_sel_q, d_lo_q, hi | 32'h0000_0100);
-              seg_q[SEG_CS] <= cand_cs_q;
-              seg_q[SEG_SS] <= ss_d;
-              if (is_iret_q) begin
-                logic [31:0] ne;
-                ne = mask_eflags_update(cur_eflags, new_efl_q, op32_q, 1'b1, 1'b0, cpl_q, iopl_w, 1'b1);
-                eflags_q    <= ne;
-                wb_flg_we   <= 1'b1;
-                wb_cf_we    <= 1'b1;
-                wb_flg_data <= {ne[11], ne[7], ne[6], ne[4], ne[2], ne[0]};
-                wb_df_we    <= 1'b1;
-                wb_df_data  <= ne[10];
-              end
-              cpl_q <= new_cpl_q;
+              ss_d         = unpack_desc(d_sel_q, d_lo_q, hi | 32'h0000_0100);
+              cand_ss_q    <= ss_d;
+              cross_priv_q <= 1'b1;
+              if (!hi[8]) begin desc_ret_q <= S_RETF_FIN; st_q <= S_DESC_ACC_WB; end
+              else        st_q <= S_RETF_FIN;
+            end
+          end
+
+          S_RETF_FIN: begin
+            seg_q[SEG_CS] <= cand_cs_q;
+            if (is_iret_q) begin
+              logic [31:0] ne;
+              ne = mask_eflags_update(cur_eflags, new_efl_q, op32_q, 1'b1, 1'b0, cpl_q, iopl_w, 1'b1);
+              eflags_q    <= ne;
+              wb_flg_we   <= 1'b1;
+              wb_cf_we    <= 1'b1;
+              wb_flg_data <= {ne[11], ne[7], ne[6], ne[4], ne[2], ne[0]};
+              wb_df_we    <= 1'b1;
+              wb_df_data  <= ne[10];
+            end
+            if (cross_priv_q) begin
+              logic [31:0] outer_esp;
+              seg_q[SEG_SS] <= cand_ss_q;
+              cpl_q         <= new_cpl_q;
               // Nullify ES/DS/FS/GS if non-conforming and DPL < new_cpl!
               for (int s = 0; s < 6; s++) begin
                 if ((3'(s) != SEG_CS) && (3'(s) != SEG_SS)) begin
@@ -2641,16 +2807,18 @@ module sys_unit (
                     seg_q[s] <= '0;
                 end
               end
-              // Apply RETF imm16 to outer ESP too!
-              cur_esp_q <= is_iret_q ? new_esp_q :
-                           ss_d.flags[7] ? (new_esp_q + {16'd0, imm16_q})
-                                         : {new_esp_q[31:16], new_esp_q[15:0] + imm16_q};
-              fin_eip_q   <= tgt_eip_q;
-              fin_redir_q <= 1'b1;
-              fin_inval_q <= 1'b1;
-              if (!hi[8]) begin desc_ret_q <= S_WRITE_ESP; st_q <= S_DESC_ACC_WB; end
-              else        st_q <= S_WRITE_ESP;
+              // 16-bit outer RETF/IRET to 16-bit SS (B=0) preserves ESP[31:16]!
+              outer_esp = (!op32_q && !cand_ss_q.flags[7]) ? {cur_esp_q[31:16], new_esp_q[15:0]} : new_esp_q;
+              cur_esp_q <= is_iret_q ? outer_esp :
+                           cand_ss_q.flags[7] ? (outer_esp + {16'd0, imm16_q})
+                                              : {outer_esp[31:16], outer_esp[15:0] + imm16_q};
+            end else begin
+              cur_esp_q <= stk_sp_q;
             end
+            fin_eip_q   <= tgt_eip_q;
+            fin_redir_q <= 1'b1;
+            fin_inval_q <= 1'b1;
+            st_q        <= S_WRITE_ESP;
           end
 
           // ==================================================================
@@ -2671,6 +2839,9 @@ module sys_unit (
             old_cs_sel_q  <= seg_q[SEG_CS].sel;
             old_ss_sel_q  <= seg_q[SEG_SS].sel;
             if (in_fault_q) begin
+              // Any hardware exception delivery is NOT a software INT — MUST clear is_sw_int_q
+              // so CPL=3 IDT[vec] DPL=0 handlers (#GP/#PF/#SS/#TS) are never falsely rejected into #DF!
+              is_sw_int_q <= 1'b0;
               if (fault_cnt_q == 2'd2) begin
                 // Triple fault -> halt cleanly!
                 fin_halt_q <= 1'b1;
@@ -2681,7 +2852,6 @@ module sys_unit (
                 vec_num_q   <= 8'd8;
                 vec_err_q   <= 16'd0;
                 push_err_q  <= 1'b1;
-                is_sw_int_q <= 1'b0;
                 d_is_idt_q  <= 1'b1;
                 d_flt_vec_q <= EXC_DF;
                 d_ext_bit_q <= 1'b1;
@@ -2701,7 +2871,7 @@ module sys_unit (
                 end else begin
                   d_is_idt_q  <= 1'b1;
                   d_flt_vec_q <= EXC_GP;
-                  d_ext_bit_q <= vec_ext_q || !is_sw_int_q;
+                  d_ext_bit_q <= 1'b1;
                   desc_ret_q  <= S_VEC_IDT_CHK;
                   st_q        <= S_DESC_LO;
                 end
@@ -2804,7 +2974,7 @@ module sys_unit (
             dpl   = hi[14:13];
             p_bit = hi[15];
             ec    = (d_sel_q & 16'hFFFC) | {15'd0, d_ext_bit_q};
-            if (!s_bit || !tp[3] || (dpl > cpl_q) || (vm_w && (dpl != 2'd0))) begin
+            if (!s_bit || !tp[3] || (dpl > cpl_q) || (vm_w && ((dpl != 2'd0) || tp[2]))) begin
               vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= ec; push_err_q <= 1'b1;
               is_sw_int_q <= 1'b0; save_eip_q <= pc_q; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
               last_fvec_q <= EXC_GP; last_ferr_q <= ec;
@@ -2926,19 +3096,27 @@ module sys_unit (
           S_HLT_WAIT: begin
             if (nmi_latched_q || (ext_intr && if_w)) begin
               hlt_sleep_q <= 1'b0;
+              vec_err_q   <= 16'd0;
+              push_err_q  <= 1'b0;
+              vec_ext_q   <= 1'b1;
+              save_eip_q  <= next_pc_q;
               if (nmi_latched_q) begin
                 nmi_latched_q <= 1'b0;
                 vec_num_q     <= 8'd2;
+                st_q          <= S_VEC_START;
               end else begin
-                ext_inta  <= 1'b1;
-                vec_num_q <= ext_intr_vec;
+                ext_inta <= 1'b1;
+                st_q     <= S_INTA;
               end
-              vec_err_q  <= 16'd0;
-              push_err_q <= 1'b0;
-              vec_ext_q  <= 1'b1;
-              save_eip_q <= next_pc_q;
-              st_q       <= S_VEC_START;
             end
+          end
+
+          // ==================================================================
+          // S_INTA: Capture ext_intr_vec on the exact posedge u_pic sees ext_inta==1
+          // ==================================================================
+          S_INTA: begin
+            vec_num_q <= ext_intr_vec;
+            st_q      <= S_VEC_START;
           end
 
           // ==================================================================
@@ -2992,12 +3170,38 @@ module sys_unit (
                 st_q <= S_FINISH;
               end
             end else begin
-              // FLDENV / FRSTOR: step 1 got FPCW, step 2 got FPSW (TOP + CC)
+              // FLDENV / FRSTOR: atomic across 4 KiB page boundary!
+              // Step 1 reads FPCW (saves in d_lo_q without mutating x87); if end_ea lies on
+              // the next 4 KiB page, Step 3 probes Page 1 BEFORE committing FPCW/FPSW/ST(0..7)!
+              logic [31:0] start_lin, end_lin;
+              start_lin = seg_q[mseg_q].base + ea;
+              end_lin   = seg_q[mseg_q].base + end_ea;
               if (seq_step_q == 5'd1) begin
+                d_lo_q[15:0] <= m_rdata_q[15:0];
+                if (start_lin[31:12] != end_lin[31:12]) begin
+                  // Probe first byte of Page 1 before modifying any x87 state
+                  m_wr_q     <= 1'b0;
+                  m_addr_q   <= {end_lin[31:12], 12'h000};
+                  m_size_q   <= 3'd1;
+                  seq_step_q <= 5'd3;
+                  mem_ret_q  <= S_FENV_SEQ;
+                  st_q       <= S_MEM_GO;
+                end else begin
+                  wb_fpcw_we   <= 1'b1;
+                  wb_fpcw_data <= m_rdata_q[15:0];
+                  m_wr_q       <= 1'b0;
+                  m_addr_q     <= start_lin + step_sz;
+                  m_size_q     <= step_sz[2:0];
+                  seq_step_q   <= 5'd2;
+                  mem_ret_q    <= S_FENV_SEQ;
+                  st_q         <= S_MEM_GO;
+                end
+              end else if (seq_step_q == 5'd3) begin
+                // Both Page 0 and Page 1 verified present/readable -> safe to commit FPCW & continue!
                 wb_fpcw_we   <= 1'b1;
-                wb_fpcw_data <= m_rdata_q[15:0];
+                wb_fpcw_data <= d_lo_q[15:0];
                 m_wr_q       <= 1'b0;
-                m_addr_q     <= seg_q[mseg_q].base + ea + step_sz;
+                m_addr_q     <= start_lin + step_sz;
                 m_size_q     <= step_sz[2:0];
                 seq_step_q   <= 5'd2;
                 mem_ret_q    <= S_FENV_SEQ;
@@ -3011,7 +3215,7 @@ module sys_unit (
                   freg_idx_q   <= 3'd0;
                   freg_chunk_q <= 2'd0;
                   m_wr_q       <= 1'b0;
-                  m_addr_q     <= seg_q[mseg_q].base + ea + (op32_q ? 32'd28 : 32'd14);
+                  m_addr_q     <= start_lin + (op32_q ? 32'd28 : 32'd14);
                   m_size_q     <= 3'd4;
                   mem_ret_q    <= S_FREG_SEQ;
                   st_q         <= S_MEM_GO;

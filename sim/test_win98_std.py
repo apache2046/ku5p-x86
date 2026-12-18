@@ -1,0 +1,3783 @@
+#!/usr/bin/env python3
+"""Standard x86 / Windows 98 SE OS Compatibility Unit Test Suite (`test_win98_std.py`).
+
+Tests standard Intel IA-32 & Windows 98 / Win32 / KRNL386 / VMM32 architectural mechanisms:
+  [W1] Virtual-8086 Mode (EFLAGS.VM=1, IOPL=0): IRETD into V86, real-mode seg arithmetic,
+       INT 0x21 -> #GP(0) trap to Ring-0 VMM monitor with 9-dword V86 frame & seg zeroing,
+       VMM software emulation + IRETD back into V86!
+  [W2] LDT (TI=1) + 32-bit Ring-3->Ring-0 Call Gate (param_count=2 copy & RETF 8) +
+       Null-Selector Data Access #GP(0) fault & recovery.
+  [W3] Windows Demand-Paged Guard-Page Stack Growth: CALL/PUSH at page boundary triggers #PF
+       with exact CR2 and atomic unmodified Ring-3 ESP -> commit page + INVLPG + IRETD retry!
+  [W4] Standard IA-32 Memory Bit-Test (BT/BTS/BTR/BTC [mem], reg) with negative signed &
+       multi-dword bit offsets (Win98 VMM page bitmap) + BOUND (#BR) + INTO (#OF).
+  [W5] 16-bit Protected-Mode (D=0 code + B=0 16-bit stack) KRNL386 Flat-Thunk round-trip
+       from 32-bit PM, verifying 16-bit SP wrap preserving ESP[31:16].
+"""
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TB = os.path.join(ROOT, "sim", "tb_k62")
+
+
+def run_asm(name, asm_src, load=0x1000, entry=0x1000, esp=0x7000, mode16=True, dump_mem=None, max_cycles=300000, extra_args=None):
+    with tempfile.TemporaryDirectory() as td:
+        asm_p = os.path.join(td, f"{name}.asm")
+        bin_p = os.path.join(td, f"{name}.bin")
+        with open(asm_p, "w") as f:
+            f.write(asm_src)
+        r_asm = subprocess.run(["nasm", "-f", "bin", asm_p, "-o", bin_p], capture_output=True, text=True)
+        if r_asm.returncode != 0:
+            raise RuntimeError(f"nasm failed for {name}:\n{r_asm.stderr}")
+        cmd = [
+            TB, "--sys-mode",
+            "--bin", bin_p,
+            "--load", f"{load:x}",
+            "--entry", f"{entry:x}",
+            "--esp", f"{esp:x}",
+            "--ddr-lat", "4",
+            "--max-cycles", str(max_cycles),
+        ]
+        if mode16:
+            cmd.append("--mode16")
+        if dump_mem:
+            cmd += ["--dump-mem", f"{dump_mem[0]:x}:{dump_mem[1]}"]
+        if extra_args:
+            cmd += list(extra_args)
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        out = r.stdout + r.stderr
+        if r.returncode != 0 or "STATUS=HALT" not in out:
+            raise AssertionError(f"{name} failed (rc={r.returncode}):\n{out}")
+        regs = {}
+        m = re.search(r"REGS\s+(.*)", out)
+        if m:
+            for tok in m.group(1).split():
+                k, v = tok.split("=")
+                regs[k.upper()] = int(v, 16)
+        mem = b""
+        m = re.search(r"MEM\s+[0-9a-fA-F]+:\s*(.*)", out)
+        if m:
+            mem = bytes(int(x, 16) for x in m.group(1).split())
+        return regs, mem, out
+
+
+PM32_PROLOG = r"""
+BITS 16
+ORG 0x1000
+
+%macro EXIT_OK 0
+    out 0xF4, al
+    hlt
+%endmacro
+
+%macro SET_IDT 2
+    mov eax, %2
+    mov word [0x20000 + (%1)*8 + 0], ax
+    mov word [0x20000 + (%1)*8 + 2], 0x0008
+    mov word [0x20000 + (%1)*8 + 4], 0x8E00
+    shr eax, 16
+    mov word [0x20000 + (%1)*8 + 6], ax
+%endmacro
+
+%macro ENTER_PM32 0
+    cli
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, 0x7000
+    lgdt [gdtr]
+    mov eax, cr0
+    or  eax, 1
+    mov cr0, eax
+    jmp dword 0x0008:pm32_start
+BITS 32
+pm32_start:
+    mov ax, 0x0010
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov esp, 0x0001F000
+    ; Zero 256-entry IDT at 0x20000
+    mov edi, 0x20000
+    xor eax, eax
+    mov ecx, 512
+    rep stosd
+    lidt [idtr]
+%endmacro
+"""
+
+
+# ============================================================================
+# [W1] Virtual-8086 Mode + Ring-0 VMM #GP Monitor + Emulated INT 21h + IRETD
+# ============================================================================
+def test_w1_v86_monitor():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    ; Prepare 32-bit TSS at 0x22000 (ESP0=0x28000, SS0=0x0010, IOPB=0x68)
+    mov edi, 0x22000
+    xor eax, eax
+    mov ecx, 32
+    rep stosd
+    mov dword [0x22004], 0x00028000 ; ESP0
+    mov word  [0x22008], 0x0010     ; SS0
+    mov word  [0x22066], 0x0068     ; IOPB offset
+
+    mov ax, 0x0028                  ; GDT[5] = TSS
+    ltr ax
+
+    ; Install #GP (vector 13) VMM monitor
+    SET_IDT 13, vmm_gp_handler
+
+    ; Copy tiny 16-bit V86 program into linear 0x40000 (V86 CS=0x4000, IP=0x0000)
+    mov esi, v86_code_src
+    mov edi, 0x40000
+    mov ecx, v86_code_end - v86_code_src
+    rep movsb
+
+    ; Seed V86 data at DS=0x5000, off=0x0010 (linear 0x50010)
+    mov word [0x50010], 0x1234
+    mov word [0x50012], 0x0000
+    mov word [0x50014], 0x0000
+    mov dword [0x29000], 0          ; trap counter
+
+    ; Build IRETD frame into V86 mode: GS, FS, DS, ES, SS, ESP, EFLAGS(VM=1, IOPL=0), CS, EIP
+    push dword 0x5003               ; GS
+    push dword 0x5002               ; FS
+    push dword 0x5000               ; DS
+    push dword 0x5001               ; ES
+    push dword 0x6000               ; SS (linear 0x60000)
+    push dword 0x0200               ; SP
+    push dword 0x00020202           ; EFLAGS: VM=1, IF=1, IOPL=0
+    push dword 0x4000               ; CS
+    push dword 0x0000               ; EIP
+    iretd
+
+; 16-bit V86 guest payload (copied to 0x4000:0000)
+BITS 16
+v86_code_src:
+    mov ax, [0x0010]                ; reads 0x1234 from DS=0x5000 -> lin 0x50010
+    add ax, 0x0005                  ; AX = 0x1239
+    push ax                         ; verify V86 SS:SP stack works
+    pop bx                          ; BX = 0x1239
+    mov [0x0012], bx                ; lin 0x50012 = 0x1239
+    int 0x21                        ; IOPL=0 -> #GP(0) into Ring-0 VMM monitor!
+    mov [0x0014], ax                ; store VMM-emulated return value (0x9821)
+    int 0x20                        ; second #GP(0) tells VMM to finish test
+v86_code_end:
+
+BITS 32
+vmm_gp_handler:
+    ; On #GP from V86, hardware pushed:
+    ; [esp+0]=err, [esp+4]=EIP, [esp+8]=CS, [esp+12]=EFLAGS,
+    ; [esp+16]=ESP, [esp+20]=SS, [esp+24]=ES, [esp+28]=DS, [esp+32]=FS, [esp+36]=GS
+    ; Also verify hardware cleared DS/ES/FS/GS to 0!
+    mov cx, ds
+    mov dx, es
+    or  cx, dx
+    jnz .fail_seg
+    mov si, 0x0010
+    mov ds, si
+    mov es, si
+
+    ; Verify error code == 0 and VM bit set in saved EFLAGS
+    cmp dword [esp+0], 0
+    jne .fail_err
+    test dword [esp+12], 0x00020000
+    jz .fail_vm
+
+    ; Compute linear address of faulting instruction: (CS<<4) + EIP
+    mov esi, [esp+8]
+    shl esi, 4
+    add esi, [esp+4]
+    cmp byte [esi], 0xCD            ; INT imm8?
+    jne .fail_op
+    movzx ecx, byte [esi+1]
+    inc dword [0x29000]
+    cmp cl, 0x21
+    je .emu_int21
+    cmp cl, 0x20
+    je .done_v86
+    jmp .fail_vec
+
+.emu_int21:
+    ; Verify saved V86 DS/ES/FS/GS/SS on stack
+    cmp dword [esp+20], 0x6000
+    jne .fail_frame
+    cmp dword [esp+24], 0x5001
+    jne .fail_frame
+    cmp dword [esp+28], 0x5000
+    jne .fail_frame
+    cmp dword [esp+32], 0x5002
+    jne .fail_frame
+    cmp dword [esp+36], 0x5003
+    jne .fail_frame
+    ; Advance saved V86 EIP past `CD 21` and return AX=0x9821
+    add dword [esp+4], 2
+    mov eax, 0x00009821
+    add esp, 4                      ; pop error code
+    iretd
+
+.done_v86:
+    movzx eax, word [0x50012]       ; 0x1239
+    movzx ebx, word [0x50014]       ; 0x9821
+    mov ecx, [0x29000]              ; 2 traps
+    mov edx, 0x56383621             ; 'V86!'
+    EXIT_OK
+
+.fail_seg:   mov eax, 0xDEAD0001
+    EXIT_OK
+.fail_err:   mov eax, 0xDEAD0002
+    EXIT_OK
+.fail_vm:    mov eax, 0xDEAD0003
+    EXIT_OK
+.fail_op:    mov eax, 0xDEAD0004
+    EXIT_OK
+.fail_vec:   mov eax, 0xDEAD0005
+    EXIT_OK
+.fail_frame: mov eax, 0xDEAD0006
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000           ; 0x00 null
+    dq 0x00CF9A000000FFFF           ; 0x08 Ring0 code32
+    dq 0x00CF92000000FFFF           ; 0x10 Ring0 data32
+    dq 0x00CFFA000000FFFF           ; 0x18 Ring3 code32
+    dq 0x00CFF2000000FFFF           ; 0x20 Ring3 data32
+    dq 0x0000890220000067           ; 0x28 32-bit available TSS @ 0x22000, lim=0x67
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w1_v86_monitor", asm)
+    assert regs["EAX"] == 0x1239 and regs["EBX"] == 0x9821 and regs["ECX"] == 2 and regs["EDX"] == 0x56383621, \
+        f"W1 failed: {regs}"
+    print("  PASS  [W1] V86 mode (VM=1, IOPL=0) -> #GP VMM 9-dword frame -> emulated INT 21h -> IRETD")
+
+
+# ============================================================================
+# [W2] LDT (TI=1) + 32-bit Call Gate (2-param copy + RETF 8) + Null-Seg #GP(0)
+# ============================================================================
+def test_w2_ldt_callgate_nullseg():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    ; Prepare TSS at 0x22000
+    mov edi, 0x22000
+    xor eax, eax
+    mov ecx, 32
+    rep stosd
+    mov dword [0x22004], 0x00028000 ; ESP0
+    mov word  [0x22008], 0x0010     ; SS0
+    mov ax, 0x0028
+    ltr ax
+
+    ; Build LDT at 0x23000:
+    ;   LDT[0] (sel 0x07, RPL=3): Ring3 code32 flat
+    ;   LDT[1] (sel 0x0F, RPL=3): Ring3 data32 flat
+    mov dword [0x23000], 0x0000FFFF
+    mov dword [0x23004], 0x00CFFA00
+    mov dword [0x23008], 0x0000FFFF
+    mov dword [0x2300C], 0x00CFF200
+    mov ax, 0x0030                  ; GDT[6] = LDT @ 0x23000
+    lldt ax
+
+    ; Patch GDT[7] (sel 0x3B, RPL=3) = 32-bit Call Gate to ring0_gate_srv, DPL=3, param_count=2
+    mov eax, ring0_gate_srv
+    mov word [gdt_cg + 0], ax       ; offset[15:0]
+    mov word [gdt_cg + 2], 0x0008   ; target CS = Ring0 code32
+    mov word [gdt_cg + 4], 0xEC02   ; P=1, DPL=3, type=0xC (32b Call Gate), param_cnt=2
+    shr eax, 16
+    mov word [gdt_cg + 6], ax       ; offset[31:16]
+
+    SET_IDT 13, gp_nullseg_handler
+    mov dword [0x29100], 0
+
+    ; Drop into Ring-3 using LDT selectors (CS=0x07, DS/ES/SS=0x0F)!
+    mov ax, 0x000F
+    mov ds, ax
+    mov es, ax
+    push dword 0x000F               ; Ring3 SS (LDT[1])
+    push dword 0x0002B000           ; Ring3 ESP
+    push dword 0x00000002           ; EFLAGS
+    push dword 0x0007               ; Ring3 CS (LDT[0])
+    push dword ring3_entry
+    iretd
+
+ring3_entry:
+    ; Push 2 arguments for 32-bit Call Gate (param_count=2)
+    push dword 0x11223344           ; arg1 (earlier push -> higher addr [esp+12])
+    push dword 0x55667788           ; arg2 (later push -> [esp+8])
+    call 0x003B:0x00000000          ; Call Gate to Ring-0!
+    ; EAX should be (arg1 + arg2) ^ 0xA5A5A5A5 = 0x6688AACC ^ 0xA5A5A5A5 = 0xC32D0F69
+    mov ebx, eax
+
+    ; Now load Null Selector into DS and dereference -> must trigger #GP(0)!
+    xor ax, ax
+    mov ds, ax
+    mov ecx, [0x00029100]           ; FAULTS with #GP(0) because DS==0!
+    ; Should never reach here directly (handler redirects to done_r0)
+    ud2
+
+ring0_gate_srv:
+    ; Ring-0 stack on Call Gate with param_count=2:
+    ; [esp+0]=ret_EIP, [esp+4]=ret_CS, [esp+8]=arg2, [esp+12]=arg1, [esp+16]=old_ESP, [esp+20]=old_SS
+    mov ax, 0x0010
+    mov ds, ax
+    mov eax, [esp+12]               ; 0x11223344
+    add eax, [esp+8]                ; + 0x55667788 = 0x6688AACC
+    xor eax, 0xA5A5A5A5             ; 0xC32D0F69
+    mov dword [0x29100], 0xCAFEBABE
+    ; Restore DS=0x000F before returning to Ring-3
+    mov cx, 0x000F
+    mov ds, cx
+    retf 8
+
+gp_nullseg_handler:
+    ; Verify err == 0 and CPL came from Ring-3 (saved CS & 3 == 3)
+    mov ax, 0x0010
+    mov ds, ax
+    mov ecx, [esp+0]                ; err code == 0
+    mov edx, [esp+8]                ; saved CS == 0x0007
+    mov eax, ebx                    ; 0xC32D0F69 from Call Gate
+    mov ebx, [0x29100]              ; 0xCAFEBABE
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000           ; 0x00 null
+    dq 0x00CF9A000000FFFF           ; 0x08 Ring0 code32
+    dq 0x00CF92000000FFFF           ; 0x10 Ring0 data32
+    dq 0x00CFFA000000FFFF           ; 0x18 Ring3 code32
+    dq 0x00CFF2000000FFFF           ; 0x20 Ring3 data32
+    dq 0x0000890220000067           ; 0x28 TSS @ 0x22000
+    dq 0x000082023000001F           ; 0x30 LDT @ 0x23000, lim=0x1F (type=2)
+gdt_cg:
+    dq 0x0000000000000000           ; 0x38 Call Gate (patched at runtime)
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w2_ldt_callgate_nullseg", asm)
+    assert regs["EAX"] == 0xC32D0F69 and regs["EBX"] == 0xCAFEBABE and regs["ECX"] == 0 and regs["EDX"] == 0x0007, \
+        f"W2 failed: {regs}"
+    print("  PASS  [W2] LDT (TI=1) + 32-bit Call Gate (2-param copy & RETF 8) + Null-Seg #GP(0)")
+
+
+# ============================================================================
+# [W3] Demand-Paged Guard-Page Stack Growth (Atomic ESP on CALL/PUSH #PF)
+# ============================================================================
+def test_w3_guard_page_stack():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    ; Prepare TSS at 0x22000
+    mov edi, 0x22000
+    xor eax, eax
+    mov ecx, 32
+    rep stosd
+    mov dword [0x22004], 0x00028000 ; ESP0
+    mov word  [0x22008], 0x0010     ; SS0
+    mov ax, 0x0028
+    ltr ax
+
+    ; Build 2-level identity-mapped Page Directory at 0x30000 and Page Table 0 at 0x31000
+    mov edi, 0x30000
+    xor eax, eax
+    mov ecx, 2048
+    rep stosd
+
+    ; PDE[0] -> PT0 @ 0x31000 (Present | RW | User = 0x07)
+    mov dword [0x30000], 0x00031007
+
+    ; Identity-map first 128 pages (0x00000000..0x0007FFFF) as User+RW+Present
+    xor ecx, ecx
+.fill_pt:
+    mov eax, ecx
+    shl eax, 12
+    or  eax, 0x07
+    mov [0x31000 + ecx*4], eax
+    inc ecx
+    cmp ecx, 128
+    jb .fill_pt
+
+    ; Unmap guard page 0x0004F000 (page index 0x4F) so stack growth from 0x00050000 triggers #PF!
+    mov dword [0x31000 + 0x4F*4], 0x00000000
+
+    SET_IDT 14, pf_guard_handler
+    ; Allow Ring-3 software INT 0x30 (DPL=3 -> 0xEE00) to finish cleanly
+    mov eax, r3_done_int
+    mov word [0x20000 + 0x30*8 + 0], ax
+    mov word [0x20000 + 0x30*8 + 2], 0x0008
+    mov word [0x20000 + 0x30*8 + 4], 0xEE00
+    shr eax, 16
+    mov word [0x20000 + 0x30*8 + 6], ax
+
+    mov dword [0x29200], 0          ; pf count
+    mov dword [0x29204], 0          ; saved ESP on #PF
+    mov dword [0x29208], 0          ; CR2 on #PF
+
+    ; Enable Paging
+    mov eax, 0x30000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+
+    ; Enter Ring-3 with ESP = 0x00050004 (top of page 0x50, 4 bytes above guard page 0x4F!)
+    mov ax, 0x0023
+    mov ds, ax
+    mov es, ax
+    push dword 0x0023               ; SS
+    push dword 0x00050004           ; ESP
+    push dword 0x00000002           ; EFLAGS
+    push dword 0x001B               ; CS
+    push dword r3_stack_test
+    iretd
+
+r3_stack_test:
+    push dword 0xAABBCCDD           ; writes [0x50000], ESP becomes 0x50000 (NO fault)
+    call r3_callee                  ; pushes ret addr to [0x4FFFC] -> FAULTS on guard page!
+    pop ebx                         ; must pop 0xAABBCCDD cleanly after retry!
+    int 0x30                        ; finish!
+
+r3_callee:
+    push dword 0x13579BDF           ; writes [0x4FFF8] inside newly committed guard page
+    pop eax                         ; EAX = 0x13579BDF
+    ret
+
+pf_guard_handler:
+    push eax
+    mov ax, 0x0010
+    mov ds, ax
+    ; Stack: [esp+0]=saved_EAX, [esp+4]=err, [esp+8]=EIP, [esp+12]=CS, [esp+16]=EFL, [esp+20]=R3_ESP
+    inc dword [0x29200]
+    mov eax, [esp+20]               ; Ring-3 ESP MUST still be 0x00050000 (unmodified by faulting CALL!)
+    mov [0x29204], eax
+    mov eax, cr2
+    mov [0x29208], eax              ; CR2 MUST be 0x0004FFFC!
+    ; Commit guard page 0x4F000 (Present | RW | User)
+    mov dword [0x31000 + 0x4F*4], 0x0004F007
+    invlpg [0x0004F000]
+    mov ax, 0x0023
+    mov ds, ax
+    pop eax
+    add esp, 4                      ; pop error code
+    iretd
+
+r3_done_int:
+    mov cx, 0x0010
+    mov ds, cx
+    mov ecx, [0x29204]              ; saved R3 ESP on #PF == 0x00050000
+    mov edx, [0x29208]              ; CR2 == 0x0004FFFC
+    mov esi, [0x29200]              ; pf_count == 1
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF           ; 0x08 Ring0 code32
+    dq 0x00CF92000000FFFF           ; 0x10 Ring0 data32
+    dq 0x00CFFA000000FFFF           ; 0x18 Ring3 code32
+    dq 0x00CFF2000000FFFF           ; 0x20 Ring3 data32
+    dq 0x0000890220000067           ; 0x28 TSS @ 0x22000
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w3_guard_page_stack", asm)
+    assert regs["EAX"] == 0x13579BDF and regs["EBX"] == 0xAABBCCDD and \
+           regs["ECX"] == 0x00050000 and regs["EDX"] == 0x0004FFFC and regs["ESI"] == 1, \
+        f"W3 failed: {regs}"
+    print("  PASS  [W3] Demand-paged guard-page stack CALL #PF (atomic ESP=0x50000, CR2=0x4FFFC, retry OK)")
+
+
+# ============================================================================
+# [W4] Negative Signed Memory BT/BTS/BTR/BTC + BOUND (#BR) + INTO (#OF)
+# ============================================================================
+def test_w4_bitmap_bound_into():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    SET_IDT 4, of_handler
+    SET_IDT 5, br_handler
+
+    ; 4-dword bitmap centered at 0x2A008 (dwords at 0x2A000, 0x2A004, 0x2A008, 0x2A00C)
+    mov dword [0x2A000], 0x00000000
+    mov dword [0x2A004], 0x00000000
+    mov dword [0x2A008], 0x00000000
+    mov dword [0x2A00C], 0x00000000
+
+    ; BTS [0x2A008], -1 -> sets bit 31 of [0x2A004] (0x80000000)
+    mov eax, -1
+    bts dword [0x2A008], eax
+    ; BTS [0x2A008], -33 -> sets bit 31 of [0x2A000] (0x80000000)
+    mov eax, -33
+    bts dword [0x2A008], eax
+    ; BTS [0x2A008], 35 -> sets bit 3 of [0x2A00C] (0x00000008)
+    mov eax, 35
+    bts dword [0x2A008], eax
+    ; BTC [0x2A008], -1 -> flips bit 31 of [0x2A004] back to 0, old CF=1!
+    mov eax, -1
+    btc dword [0x2A008], eax
+    setc bl                         ; BL = 1
+    ; BTR [0x2A008], 35 -> clears bit 3 of [0x2A00C], old CF=1!
+    mov eax, 35
+    btr dword [0x2A008], eax
+    setc bh                         ; BH = 1
+    ; BT [0x2A008], -33 -> tests bit 31 of [0x2A000] == 1!
+    mov eax, -33
+    bt  dword [0x2A008], eax
+    setc dl                         ; DL = 1
+
+    ; Test BOUND in-bounds (no fault) and out-of-bounds (#BR vector 5)
+    mov dword [0x2A020], 10         ; lower bound
+    mov dword [0x2A024], 50         ; upper bound
+    mov dword [0x2A030], 0          ; #BR count
+    mov dword [0x2A034], 0          ; #OF count
+
+    mov eax, 25
+    bound eax, [0x2A020]            ; in bounds [10..50] -> no trap!
+    mov eax, 51
+    bound eax, [0x2A020]            ; out of bounds -> #BR! (handler skips 6B BOUND)
+after_bound:
+
+    ; Test INTO with OF=0 (no trap) and OF=1 (#OF vector 4)
+    xor eax, eax                    ; OF = 0
+    into                            ; no trap!
+    mov eax, 0x7FFFFFFF
+    add eax, 1                      ; OF = 1!
+    into                            ; traps to #OF!
+
+    mov eax, [0x2A000]              ; 0x80000000
+    or  eax, [0x2A004]              ; 0x80000000
+    or  eax, [0x2A00C]              ; 0x80000000
+    movzx ebx, bx                   ; 0x0101
+    movzx ecx, dl                   ; 1
+    mov edx, [0x2A030]              ; #BR == 1
+    shl edx, 16
+    or  edx, [0x2A034]              ; #OF == 1 -> 0x00010001
+    EXIT_OK
+
+br_handler:
+    inc dword [0x2A030]
+    mov dword [esp+0], after_bound  ; resume right after faulting BOUND
+    iretd
+
+of_handler:
+    inc dword [0x2A034]             ; INTO is a trap (saved EIP already points past INTO!)
+    iretd
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w4_bitmap_bound_into", asm)
+    assert regs["EAX"] == 0x80000000 and regs["EBX"] == 0x0101 and \
+           regs["ECX"] == 1 and regs["EDX"] == 0x00010001, f"W4 failed: {regs}"
+    print("  PASS  [W4] Negative signed BT/BTS/BTR/BTC [mem],reg + BOUND (#BR) + INTO (#OF)")
+
+
+# ============================================================================
+# [W5] 16-bit Protected-Mode (D=0 code + B=0 16-bit stack) KRNL386 Flat-Thunk
+# ============================================================================
+def test_w5_pm16_krnl386_thunk():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    ; Load a 16-bit Protected-Mode stack segment (GDT[4] = 0x20: base=0x00040000, lim=0xFFFF, B=0)
+    ; Set upper 16 bits of ESP to sentinel 0xBEEF0000 — 16-bit stack ops MUST preserve ESP[31:16]!
+    mov ax, 0x0020
+    mov ss, ax
+    mov esp, 0xBEEF0004             ; SP = 0x0004; push 6 bytes wraps SP to 0xFFFE!
+
+    ; Far-call into 16-bit PM code segment (GDT[3] = 0x18: base=0x00000000, lim=0xFFFF, D=0)
+    ; Note: 32-bit caller pushes 32-bit CS + 32-bit EIP (8 bytes on 16-bit stack -> SP wraps!)
+    call 0x0018:pm16_thunk
+
+    ; Restore 32-bit flat stack after verifying ESP[31:16] == 0xBEEF and SP == 0x0004!
+    mov ecx, esp
+    mov si, 0x0010
+    mov ss, si
+    mov esp, 0x0001F000
+    EXIT_OK
+
+BITS 16
+pm16_thunk:
+    ; Running in 16-bit PM (D=0) with 16-bit stack (B=0, base=0x40000)!
+    push word 0x4B52                ; 'KR'
+    push word 0x3136                ; '16'
+    pop bx                          ; BX = 0x3136
+    pop ax                          ; AX = 0x4B52
+    mov edx, 0x00003836
+    ; Return to 32-bit caller using o32 retf (matching 32-bit CALL FAR frame!)
+    o32 retf
+
+BITS 32
+align 8
+gdt:
+    dq 0x0000000000000000           ; 0x00 null
+    dq 0x00CF9A000000FFFF           ; 0x08 Ring0 code32 (D=1)
+    dq 0x00CF92000000FFFF           ; 0x10 Ring0 data32 (B=1)
+    dq 0x00009A000000FFFF           ; 0x18 Ring0 code16 (D=0, base=0, lim=64K)
+    dq 0x000092040000FFFF           ; 0x20 Ring0 stack16 (B=0, base=0x40000, lim=64K)
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w5_pm16_krnl386_thunk", asm)
+    assert (regs["EAX"] & 0xFFFF) == 0x4B52 and (regs["EBX"] & 0xFFFF) == 0x3136 and \
+           regs["ECX"] == 0xBEEF0004 and regs["EDX"] == 0x3836, f"W5 failed: {regs}"
+    print("  PASS  [W5] 16-bit PM (D=0 code + B=0 stack wrap preserving ESP[31:16]) KRNL386 thunk")
+
+
+# ============================================================================
+# [W6] Async INTR Bombardment across PM32 + Paging + Speculative Mispredicts +
+#      Multi-Uop (REP MOVSB, CMPXCHG8B, XADD, INVLPG) + FNSAVE/FRSTOR + FLD
+# ============================================================================
+def test_w6_async_irq_ooo_fpu_stress():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    ; Build 1:1 4 MiB Page Directory @ 0x30000 and Page Table @ 0x31000
+    mov edi, 0x30000
+    mov ecx, 2048
+    xor eax, eax
+    rep stosd
+    mov dword [0x30000], 0x00031007
+    mov edi, 0x31000
+    mov eax, 0x00000007
+    mov ecx, 1024
+.pt_loop:
+    mov [edi], eax
+    add eax, 0x1000
+    add edi, 4
+    loop .pt_loop
+
+    ; Install fault catchers (#DE, #UD, #SS, #GP, #PF) -> fail immediately!
+    SET_IDT 0,  bad_fault
+    SET_IDT 6,  bad_fault
+    SET_IDT 12, bad_fault
+    SET_IDT 13, bad_fault
+    SET_IDT 14, bad_fault
+    SET_IDT 0x20, async_irq_isr
+
+    ; Enable Paging
+    mov eax, 0x30000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+
+    ; Initialize buffers & x87 state
+    mov dword [0x2B000], 0          ; irq_cnt
+    mov dword [0x2B004], 0          ; fault_flag
+    mov dword [0x2B008], 0x12345678 ; cmpxchg8b lo
+    mov dword [0x2B00C], 0x9ABCDEF0 ; cmpxchg8b hi
+    mov dword [0x2B010], 0          ; xadd accumulator
+    mov dword [0x2B014], 100        ; x87 int operand A
+    mov dword [0x2B018], 23         ; x87 int operand B
+    mov dword [0x2B020], 0xACE1     ; LFSR state for mispredicting branches
+    mov dword [0x2B024], 53         ; next IRQ delay (varies 41..127)
+
+    ; Fill 64B source pattern @ 0x2B100
+    mov ecx, 16
+    mov esi, 0x2B100
+    mov eax, 0xA55A0001
+.init_src:
+    mov [esi], eax
+    add eax, 0x01010101
+    add esi, 4
+    loop .init_src
+
+    fninit
+    fild dword [0x2B014]            ; ST(0) = 100.0
+    fnsave [0x2B200]                ; save clean x87 image (ST(0)=100.0)
+
+    ; Arm continuous async external interrupts on vector 0x20!
+    mov al, 47
+    out 0xF3, al
+    mov al, 0x20
+    out 0xF0, al
+    sti
+
+    ; Run 40 iterations mixing mispredicting branches, REP MOVSB, CMPXCHG8B, XADD, INVLPG, FRSTOR+FLD!
+    mov ebp, 40
+.stress_loop:
+    ; 1) Pseudo-random branches (high branch-mispredict density!)
+    mov eax, [0x2B020]
+    mov edx, eax
+    shr eax, 1
+    test dl, 1
+    jz .b1
+    xor eax, 0xB400
+.b1:
+    mov [0x2B020], eax
+    test al, 2
+    jnz .b2
+    add ebx, 3
+.b2:
+    test al, 4
+    jz .b3
+    xor ebx, 0x55
+.b3:
+
+    ; 2) REP MOVSB (64 bytes, multi-uop interruptible string op)
+    mov esi, 0x2B100
+    mov edi, 0x2B180
+    mov ecx, 64
+    rep movsb
+
+    ; 3) CMPXCHG8B (64-bit atomic compare-exchange in sys_unit)
+    mov eax, [0x2B008]
+    mov edx, [0x2B00C]
+    mov ebx, eax
+    add ebx, 1
+    mov ecx, edx
+    add ecx, 1
+    cmpxchg8b [0x2B008]
+
+    ; 4) XADD + INVLPG
+    mov eax, 7
+    xadd [0x2B010], eax
+    invlpg [0x2B180]
+
+    ; 5) FRSTOR followed IMMEDIATELY by speculative FLD + FADD + FISTP (stresses sys_wb_fp_we vs ld_fp_wb!)
+    frstor [0x2B200]                ; restores ST(0) = 100.0
+    fild dword [0x2B018]            ; ST(0) = 23.0, ST(1) = 100.0
+    faddp st1, st0                  ; ST(0) = 123.0
+    fistp dword [0x2B01C]           ; [0x2B01C] MUST == 123!
+    cmp dword [0x2B01C], 123
+    jne fail_fp
+
+    ; Verify REP MOVSB copy matches source every iteration
+    mov eax, [0x2B180]
+    cmp eax, [0x2B100]
+    jne fail_mem
+    mov eax, [0x2B1BC]
+    cmp eax, [0x2B13C]
+    jne fail_mem
+
+    dec ebp
+    jnz .stress_loop
+
+    cli
+    mov eax, [0x2B008]              ; 0x12345678 + 40 = 0x123456A0
+    mov ebx, [0x2B010]              ; 40 * 7 = 280
+    mov ecx, [0x2B000]              ; irq_cnt (must be >= 30)
+    mov edx, [0x2B004]              ; fault_flag (must be 0)
+    mov esi, [0x2B01C]              ; 123
+    EXIT_OK
+
+fail_fp:
+    cli
+    mov dword [0x2B004], 0xF001
+    jmp fail_out
+fail_mem:
+    cli
+    mov dword [0x2B004], 0xF002
+fail_out:
+    mov edx, [0x2B004]
+    EXIT_OK
+
+bad_fault:
+    mov dword [0x2B004], 0xBAD0
+    mov edx, 0xBAD0
+    EXIT_OK
+
+async_irq_isr:
+    push eax
+    push edx
+    inc dword [0x2B000]
+    ; Vary next IRQ delay across prime-like steps (41..127) to hit every pipeline phase!
+    mov eax, [0x2B024]
+    add eax, 19
+    and eax, 0x7F
+    cmp eax, 41
+    jae .d_ok
+    add eax, 41
+.d_ok:
+    mov [0x2B024], eax
+    out 0xF3, al
+    mov al, 0x20
+    out 0xF0, al
+    pop edx
+    pop eax
+    iretd
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w6_async_irq_ooo_fpu_stress", asm)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0x12345678 + 40 and \
+           regs["EBX"] == 280 and regs["ESI"] == 123 and regs["ECX"] >= 30, f"W6 failed: {regs}"
+    print(f"  PASS  [W6] Async INTR bombardment ({regs['ECX']} IRQs) across PM32+Paging+BranchMisp+REP+CX8+FRSTOR/FLD")
+
+
+# ============================================================================
+# [W7] Non-Contiguous 4 KiB Cross-Page Store-to-Load Forwarding & Speculative
+#      Memory-Ordering Violation Check under Paging (CR0.PG=1, PFN1 != PFN0+1)
+# ============================================================================
+def test_w7_cross_page_sq_fwd_and_viol():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    ; Build 4 MiB Page Directory @ 0x30000 and Page Table @ 0x31000
+    mov edi, 0x30000
+    mov ecx, 2048
+    xor eax, eax
+    rep stosd
+    mov dword [0x30000], 0x00031007
+    mov edi, 0x31000
+    mov eax, 0x00000007
+    mov ecx, 1024
+.pt_loop:
+    mov [edi], eax
+    add eax, 0x1000
+    add edi, 4
+    loop .pt_loop
+
+    ; Remap VA 0x100000 -> PA 0x060000 (PFN0=0x60)
+    ;   and VA 0x101000 -> PA 0x080000 (PFN1=0x80 != PFN0+1!)
+    mov dword [0x31000 + 0x100*4], 0x00060007
+    mov dword [0x31000 + 0x101*4], 0x00080007
+    ; Keep PA 0x061000 (PFN0+1) distinct as sentinel 0xDEADDEAD to detect PFN0+1 confusion!
+    mov dword [0x61000], 0xDEADDEAD
+
+    ; Enable Paging
+    mov eax, 0x30000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+
+    ; Warm D-TLB for both pages & cross-page pair so stores stay back-to-back in SQ!
+    mov dword [0x100FFC], 0x11223344
+    mov dword [0x101000], 0x55667788
+    mov eax, [0x100FFE]
+    mov dword [0x100FFE], 0x11223344
+    ; Drain SQ via serializing cpuid/mov
+    mov dword [0x100FFC], 0x11223344
+    mov dword [0x101000], 0x55667788
+
+    ; ---- Case 1A: Cross-page dword store [0x100FFE] -> immediate non-crossing load [0x100FFC] & [0x101000] ----
+    ; Must execute back-to-back while store is STILL in SQ!
+    mov esi, 0x100FFE
+    mov edi, 0x100FFC
+    mov edx, 0x101000
+    mov dword [esi], 0xAABBCCDD     ; PFN0:FFE=DD, FFF=CC; PFN1:000=BB, 001=AA
+    mov eax, [edi]                  ; MUST == 0xCCDD3344!
+    mov ebx, [edx]                  ; MUST == 0x5566AABB!
+    cmp eax, 0xCCDD3344
+    jne fail_1a_lo
+    cmp ebx, 0x5566AABB
+    jne fail_1a_hi
+
+    ; ---- Case 1B: Non-crossing word store on PFN0 [0x100FFE] -> immediate cross-page dword load [0x100FFE] ----
+    mov word [esi], 0xBEEF          ; PFN0:FFE=EF, FFF=BE (non-crossing!)
+    mov ecx, [esi]                  ; cross-page load PFN0:FFE..PFN1:001 -> MUST == 0xAABBBEEF!
+    cmp ecx, 0xAABBBEEF
+    jne fail_1b
+
+    ; ---- Case 1C: Non-crossing 1-byte store at PFN0:FFF -> immediate cross-page dword load [0x100FFE] ----
+    mov byte [0x100FFF], 0x42
+    mov ecx, [esi]                  ; MUST == 0xAABB42EF!
+    cmp ecx, 0xAABB42EF
+    jne fail_1c
+
+    ; ---- Case 1D: 2-byte cross-page store [0x100FFF] -> immediate non-crossing loads [0x100FFC] & [0x101000] ----
+    mov word [0x100FFF], 0x9977     ; PFN0:FFF=77, PFN1:000=99
+    mov eax, [edi]                  ; MUST == 0x77EF3344!
+    mov ebx, [edx]                  ; MUST == 0x5566AA99!
+    cmp eax, 0x77EF3344
+    jne fail_1d_lo
+    cmp ebx, 0x5566AA99
+    jne fail_1d_hi
+
+    ; ---- Case 1E: Speculative load bypassing delayed cross-page store (mem_viol on BOTH PFN0 & PFN1!) ----
+    mov dword [0x100FFC], 0x01020304
+    mov dword [0x101000], 0x05060708
+    mov ebp, 16
+.viol_loop:
+    ; Reset memory
+    mov dword [0x100FFC], 0x01020304
+    mov dword [0x101000], 0x05060708
+    ; Build slow-resolving store address (dependent imul chain -> store AGU fires AFTER younger loads!)
+    mov eax, 1
+    imul eax, eax, 1
+    imul eax, eax, 1
+    imul eax, eax, 1
+    imul eax, eax, 1
+    add eax, 0x100FFD               ; EAX = 0x100FFE (resolved late!)
+    mov dword [eax], 0xDEADC0DE     ; Cross-page store (late!)
+    mov ebx, [edi]                  ; Speculative load on PFN0:FFC (issues EARLY!) -> MUST be 0xC0DE0304!
+    mov ecx, [edx]                  ; Speculative load on PFN1:000 (issues EARLY!) -> MUST be 0x0506DEAD!
+    cmp ebx, 0xC0DE0304
+    jne fail_1e_lo
+    cmp ecx, 0x0506DEAD
+    jne fail_1e_hi
+    dec ebp
+    jnz .viol_loop
+
+    ; ---- Case 1F: 8-byte cross-page FILD qword [0x100FFA] after non-crossing store [0x100FFC] ----
+    mov dword [0x100FF8], 0x00000000
+    mov dword [0x100FFC], 0x00000000
+    mov dword [0x101000], 0x00000000
+    fninit
+    mov dword [0x100FFC], 0x12345678 ; non-crossing store on PFN0!
+    fild qword [0x100FFA]            ; 8-byte cross-page load: bytes FFA..FFF (PFN0) + 1000..1001 (PFN1)
+    fistp qword [0x100200]           ; expected: [0x100200]=0x56780000, [0x100204]=0x00001234
+    mov eax, [0x100200]
+    mov ebx, [0x100204]
+    cmp eax, 0x56780000
+    jne fail_1f
+    cmp ebx, 0x00001234
+    jne fail_1f
+
+    ; Verify PA 0x61000 (PFN0+1) was NEVER clobbered!
+    cmp dword [0x61000], 0xDEADDEAD
+    jne fail_clobber
+
+    mov eax, 0xCAFE0007
+    xor edx, edx
+    EXIT_OK
+
+fail_1a_lo:
+    mov edx, 0x1A01
+    EXIT_OK
+fail_1a_hi:
+    mov edx, 0x1A02
+    EXIT_OK
+fail_1b:
+    mov edx, 0x1B01
+    EXIT_OK
+fail_1c:
+    mov edx, 0x1C01
+    EXIT_OK
+fail_1d_lo:
+    mov edx, 0x1D01
+    EXIT_OK
+fail_1d_hi:
+    mov edx, 0x1D02
+    EXIT_OK
+fail_1e_lo:
+    mov edx, 0x1E01
+    EXIT_OK
+fail_1e_hi:
+    mov edx, 0x1E02
+    EXIT_OK
+fail_1f:
+    mov edx, 0x1F01
+    EXIT_OK
+fail_clobber:
+    mov edx, 0xC10B
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w7_cross_page_sq_fwd_and_viol", asm)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0007, f"W7 failed: {regs}"
+    print("  PASS  [W7] Non-contiguous 4 KiB cross-page SQ forwarding + speculative mem_viol + FP64 straddle")
+
+
+# ============================================================================
+# [W8] Win98 VMM INT 20h (VxDCall) In-Place Dynamic Code Patching & Back-to-Back
+#      Multi-Line SMC Snoop Stress across 32B L1I Cache Lines & Miss/Refill
+# ============================================================================
+def test_w8_win98_int20_smc_storm():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    ; Install INT 20h dynamic patcher (exact Win98 VMM VxDCall mechanism!)
+    SET_IDT 0x20, vmm_int20_patcher
+    SET_IDT 6,  bad_fault
+    SET_IDT 13, bad_fault
+    SET_IDT 14, bad_fault
+
+    ; Generate 32 dynamic call-stub sites at 0x40000 + k*31 (hits EVERY offset 0..31 mod 32B!)
+    ; Each stub (16 bytes):
+    ;   CD 20 <svc_id:32>       ; INT 20h + dword (6 bytes, frequently straddles 32B line!)
+    ;   05 01 00 00 00          ; ADD EAX, 1 (5 bytes)
+    ;   C3                      ; RET (1 byte)
+    ;   90 90 90 90             ; padding
+    mov edi, 0x40000
+    mov ecx, 0
+.gen_sites:
+    mov ebx, ecx
+    imul ebx, ebx, 31
+    lea edx, [edi + ebx]
+    mov byte [edx + 0], 0xCD        ; INT
+    mov byte [edx + 1], 0x20        ; 20h
+    mov dword [edx + 2], ecx        ; service ID = k (0..31)
+    mov byte [edx + 6], 0x05        ; ADD EAX, imm32
+    mov dword [edx + 7], 1
+    mov byte [edx + 11], 0xC3       ; RET
+    inc ecx
+    cmp ecx, 32
+    jl .gen_sites
+
+    ; Pass 1: Call all 32 sites -> EVERY site traps INT 20h, patches itself in-place to
+    ;         "E8 <rel32 to vxd_svc_add> 90" across 32B boundaries, and re-executes!
+    xor eax, eax
+    mov dword [0x2C000], 0          ; int20_trap_cnt
+    mov dword [0x2C004], 0          ; direct_call_cnt
+    mov esi, 0
+.pass1:
+    mov ebx, esi
+    imul ebx, ebx, 31
+    lea edx, [0x40000 + ebx]
+    push esi
+    call edx
+    pop esi
+    inc esi
+    cmp esi, 32
+    jl .pass1
+
+    ; Pass 2: Call all 32 sites AGAIN -> ZERO INT 20h traps must occur (all L1I lines must be fresh!)
+    mov esi, 0
+.pass2:
+    mov ebx, esi
+    imul ebx, ebx, 31
+    lea edx, [0x40000 + ebx]
+    push esi
+    call edx
+    pop esi
+    inc esi
+    cmp esi, 32
+    jl .pass2
+
+    ; Pass 3: Back-to-back multi-line SMC snoop storm (patch two DIFFERENT cached code lines
+    ;         on consecutive stores while L1I is refilling a 3rd cold line -> stresses pend_snoop!)
+    ; Site A @ 0x48000 (line A), Site B @ 0x48020 (line B), Cold Trampoline @ 0x4C000+k*64
+    mov dword [0x48000], 0x909000B0 ; mov al, 0; nop; nop (will patch imm8!)
+    mov byte  [0x48004], 0xC3       ; ret
+    mov dword [0x48020], 0x909000B0 ; mov al, 0; nop; nop
+    mov byte  [0x48024], 0xC3       ; ret
+
+    ; Pre-populate 32 cold trampolines at 0x4C000 + k*64: "C3" (ret)
+    mov ecx, 0
+.gen_cold:
+    mov ebx, ecx
+    shl ebx, 6
+    mov byte [0x4C000 + ebx], 0xC3
+    inc ecx
+    cmp ecx, 32
+    jl .gen_cold
+
+    ; Warm Site A & Site B in L1I
+    call 0x48000
+    call 0x48020
+
+    xor edi, edi                    ; storm_sum
+    mov ebp, 1
+.storm_loop:
+    ; Patch Site A imm8 = ebp, IMMEDIATELY patch Site B imm8 = ebp+1 (back-to-back stores
+    ; to 2 different L1I lines!), then immediately jump through a COLD L1I miss trampoline
+    ; before calling Site A & Site B!
+    mov edx, ebp
+    mov byte [0x48001], dl
+    inc edx
+    mov byte [0x48021], dl
+    mov ebx, ebp
+    dec ebx
+    shl ebx, 6
+    lea ecx, [0x4C000 + ebx]
+    call ecx                        ; L1I miss + refill while back-to-back snoops drain!
+    xor eax, eax
+    call 0x48000                    ; MUST return AL == ebp!
+    mov edx, ebp
+    cmp al, dl
+    jne fail_storm_a
+    add edi, eax
+    xor eax, eax
+    call 0x48020                    ; MUST return AL == ebp + 1!
+    mov edx, ebp
+    inc edx
+    cmp al, dl
+    jne fail_storm_b
+    add edi, eax
+    inc ebp
+    cmp ebp, 33
+    jl .storm_loop
+
+    ; Expected:
+    ;   int20_trap_cnt  == 32 (Pass 1 only!)
+    ;   direct_call_cnt == 64 (32 in Pass 1 re-exec + 32 in Pass 2!)
+    ;   storm_sum       == sum_{k=1..32} (k + k+1) = 32*33 + 32 = 1088
+    mov eax, [0x2C000]              ; 32
+    mov ebx, [0x2C004]              ; 64
+    mov ecx, edi                    ; 1088
+    xor edx, edx
+    EXIT_OK
+
+fail_storm_a:
+    mov edx, 0x5A01
+    EXIT_OK
+fail_storm_b:
+    mov edx, 0x5B02
+    EXIT_OK
+bad_fault:
+    mov edx, 0xBAD8
+    EXIT_OK
+
+vxd_svc_add:
+    inc dword [0x2C004]
+    add eax, 10
+    ret
+
+vmm_int20_patcher:
+    push eax
+    push ebx
+    push edx
+    push esi
+    inc dword [0x2C000]
+    ; Saved return EIP is at [ESP + 16]; points 2 bytes past CD 20!
+    mov esi, [esp + 16]
+    sub esi, 2                      ; ESI = address of "CD 20 <imm32>"
+    mov [esp + 16], esi             ; Re-execute at patched CALL!
+    ; Compute rel32 = vxd_svc_add - (ESI + 5)
+    mov eax, vxd_svc_add
+    lea ebx, [esi + 5]
+    sub eax, ebx
+    ; Patch 6 bytes IN PLACE (2 stores, may cross 32B cache line boundary!):
+    ;   byte[0]=0xE8, byte[1..4]=rel32, byte[5]=0x90
+    mov edx, eax
+    shl edx, 8
+    or  edx, 0xE8                   ; low 4 bytes: E8, rel[7:0], rel[15:8], rel[23:16]
+    shr eax, 24
+    or  eax, 0x9000                 ; high 2 bytes: rel[31:24], 90
+    mov dword [esi], edx
+    mov word  [esi + 4], ax
+    pop esi
+    pop edx
+    pop ebx
+    pop eax
+    iretd
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w8_win98_int20_smc_storm", asm)
+    assert regs["EDX"] == 0 and regs["EAX"] == 32 and regs["EBX"] == 64 and \
+           regs["ECX"] == 1088, f"W8 failed: {regs}"
+    print("  PASS  [W8] Win98 INT 20h VxDCall in-place 32B-straddling SMC + multi-line snoop/refill storm")
+
+
+# ============================================================================
+# [W9] Retail Win98 KRNL386.EXE `0F FF` (#UD) at Tight CS.limit Boundary
+#      + Undefined 0F xx -> #UD (Never UOP_NOP, Never Reads ModR/M Past 0F FF!)
+# ============================================================================
+def test_w9_krnl386_0fff_ud():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    SET_IDT 6,  ud_isr
+    SET_IDT 13, bad_gp
+
+    ; GDT[3] = 0x18: 16-bit code seg, base=0x00030000, limit=0x0011 (18 bytes: 0x0000..0x0011!)
+    ; Place `0F FF` at exact end (0x0010..0x0011) so any bogus ModR/M read crosses CS.limit -> #GP!
+    ; Layout in 0x30000:
+    ;   0x0000: 66 0F B9 C0     ; undefined 0F B9 (UD1) -> #UD at 0x0000 -> handler skips to 0x0010
+    ;   0x0010: 0F FF           ; exact KRNL386.EXE offset D97Bh 2-byte #UD! -> handler skips to 0x0008
+    ;   0x0008: 66 CB           ; 32-bit RETF back to CS=0x08!
+    mov byte [0x30000], 0x0F
+    mov byte [0x30001], 0xB9
+    mov byte [0x30002], 0xC0
+    mov byte [0x30008], 0x66
+    mov byte [0x30009], 0xCB
+    mov byte [0x30010], 0x0F
+    mov byte [0x30011], 0xFF
+
+    mov dword [0x2C100], 0          ; ud_cnt
+    mov dword [0x2C104], 0          ; first #UD EIP
+    mov dword [0x2C108], 0          ; second #UD EIP
+
+    ; Also test 32-bit `0F FF` directly in CS=0x08!
+ud32_site:
+    db 0x0F, 0xFF
+ud32_after:
+    ; Now far-call into tight 16-bit CS=0x18:0x0000
+    call 0x0018:0x00000000
+
+    ; Verify all 3 #UD traps fired at exact expected EIPs (0 #GP!)
+    mov eax, [0x2C100]              ; must be 3
+    mov ebx, [0x2C104]              ; must be ud32_site
+    mov ecx, [0x2C108]              ; must be 0x0010 (tight 2-byte 0F FF!)
+    xor edx, edx
+    cmp eax, 3
+    jne fail_w9
+    cmp ebx, ud32_site
+    jne fail_w9
+    cmp ecx, 0x0010
+    jne fail_w9
+    mov eax, 0xCAFE0009
+    EXIT_OK
+
+bad_gp:
+    mov edx, 0xBAD9
+    EXIT_OK
+fail_w9:
+    mov edx, 0xFA19
+    EXIT_OK
+
+ud_isr:
+    ; Stack: [ESP+0]=EIP, [ESP+4]=CS, [ESP+8]=EFLAGS (no error code for #UD!)
+    push eax
+    mov eax, [0x2C100]
+    inc eax
+    mov [0x2C100], eax
+    cmp eax, 1
+    je .ud1
+    cmp eax, 2
+    je .ud2
+    ; 3rd #UD: 0F FF at 0x0010 in CS=0x18 -> record EIP and redirect to 0x0008 (RETF)
+    mov eax, [esp + 4]
+    mov [0x2C108], eax
+    mov dword [esp + 4], 0x0008
+    pop eax
+    iretd
+.ud1:
+    mov eax, [esp + 4]
+    mov [0x2C104], eax
+    mov dword [esp + 4], ud32_after
+    pop eax
+    iretd
+.ud2:
+    ; 2nd #UD: 0F B9 at 0x0000 in CS=0x18 -> redirect to 0x0010 (0F FF at CS.limit end!)
+    mov dword [esp + 4], 0x0010
+    pop eax
+    iretd
+
+align 8
+gdt:
+    dq 0x0000000000000000           ; 0x00 null
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+    ; 0x18: 16-bit code, base=0x00030000, limit=0x00011, G=0, D=0, P=1, DPL=0, type=0xA
+    dq 0x00009A0300000011
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w9_krnl386_0fff_ud", asm)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0009, f"W9 failed: {regs}"
+    print("  PASS  [W9] KRNL386 0F FF (#UD) at exact CS.limit boundary + undefined 0F xx -> #UD")
+
+
+# ============================================================================
+# [W10] uop_cache Architectural Coherence Suite:
+#   A) L1I 2-way conflict eviction -> code patch at evicted line -> MUST NOT hit stale uop_cache!
+#   B) Non-REP STOSD/MOVSD cached under DF=0 -> STD / POPFD DF=1 -> MUST step backward!
+#   C) Non-page-aligned 16-bit CS.base straddling 4 KiB page -> unmap page 2 after I-TLB evict -> #PF!
+# ============================================================================
+def test_w10_uop_cache_coherence():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    SET_IDT 14, pf_isr
+    SET_IDT 13, bad_fault
+
+    ; ---- Subcase A: L1I eviction while uop_cache retains target (512-set 2-way L1I -> 16 KiB stride) ----
+    ; Stub S0 @ 0x40000: B8 11 11 11 11 C3  (mov eax, 0x11111111; ret)
+    ; Conflict C1 @ 0x44000: C3             (same L1I set 0, different uop_cache set 0x020!)
+    ; Conflict C2 @ 0x48000: C3             (same L1I set 0, different uop_cache set 0x040!)
+    mov byte  [0x40000], 0xB8
+    mov dword [0x40001], 0x11111111
+    mov byte  [0x40005], 0xC3
+    mov byte  [0x44000], 0xC3
+    mov byte  [0x48000], 0xC3
+
+    ; Warm S0 into BOTH L1I and uop_cache
+    call 0x40000
+    call 0x40000
+    call 0x40000
+    cmp eax, 0x11111111
+    jne fail_10a_pre
+
+    ; Evict S0 from L1I set 0 by calling both 16 KiB-strided conflict lines!
+    call 0x44000
+    call 0x48000
+
+    ; Patch S0 in-place while evicted from L1I (L1I snoop WILL MISS!)
+    mov dword [0x40001], 0x22222222
+
+    ; Call S0 again -> MUST execute patched 0x22222222 (NOT stale 0x11111111 from uop_cache!)
+    call 0x40000
+    cmp eax, 0x22222222
+    jne fail_10a
+
+    ; Also verify u_sys memory write (CMPXCHG8B bypasses LSU Bloom!) to an L1I-evicted line:
+    ; Warm S0 again, evict from L1I via 0x44000/0x48000, patch [0x40000..0x40007] via CMPXCHG8B
+    ; to `mov eax, 0x33333333; ret` (B8 33 33 33 33 C3 00 00)!
+    call 0x40000
+    call 0x40000
+    call 0x44000
+    call 0x48000
+    mov eax, [0x40000]
+    mov edx, [0x40004]
+    mov ebx, 0x333333B8             ; bytes 0..3: B8 33 33 33
+    mov ecx, 0x0000C333             ; bytes 4..7: 33 C3 00 00
+    cmpxchg8b [0x40000]
+    jnz fail_10a
+    call 0x40000
+    cmp eax, 0x33333333
+    jne fail_10a
+
+    ; ---- Subcase B: Non-REP STOSD / MOVSD DF coherence across STD & POPFD ----
+    ; Stub @ 0x42000: AB C3 (STOSD; RET)
+    ; Stub @ 0x42020: A5 C3 (MOVSD; RET)
+    mov byte [0x42000], 0xAB
+    mov byte [0x42001], 0xC3
+    mov byte [0x42020], 0xA5
+    mov byte [0x42021], 0xC3
+
+    ; Warm both stubs with DF=0
+    cld
+    mov edi, 0x38010
+    mov eax, 0xAAAA0001
+    call 0x42000                    ; EDI -> 0x38014
+    call 0x42000                    ; EDI -> 0x38018
+    cmp edi, 0x38018
+    jne fail_10b_pre
+    mov esi, 0x38010
+    mov edi, 0x38110
+    call 0x42020                    ; ESI->14, EDI->14
+    call 0x42020                    ; ESI->18, EDI->18
+    cmp edi, 0x38118
+    jne fail_10b_pre
+
+    ; Flip DF=1 via STD -> re-call SAME stubs -> MUST step -4!
+    std
+    mov edi, 0x38020
+    mov eax, 0xBBBB0002
+    call 0x42000                    ; EDI MUST be 0x3801C!
+    cmp edi, 0x3801C
+    jne fail_10b_std
+    mov esi, 0x38020
+    mov edi, 0x38120
+    call 0x42020                    ; ESI & EDI MUST be -4!
+    cmp edi, 0x3811C
+    jne fail_10b_std
+
+    ; Flip DF=0 via POPFD -> re-call SAME stub -> MUST step +4!
+    pushfd
+    and dword [esp], ~0x00000400
+    popfd
+    mov edi, 0x38030
+    call 0x42000                    ; EDI MUST be 0x38034!
+    cmp edi, 0x38034
+    jne fail_10b_popf
+
+    ; ---- Subcase C: Paged 16-bit non-page-aligned CS.base straddling 4 KiB page ----
+    ; Identity-map 0..1 MiB (PT0 @ 0x51000, PD @ 0x50000) + VA 0x100000..0x11FFFF (20 pages)
+    mov edi, 0x50000
+    xor eax, eax
+    mov ecx, 2048
+    cld
+    rep stosd
+    mov dword [0x50000], 0x51007    ; PD[0] -> PT0 (0x000000..0x3FFFFF)
+    mov ecx, 0
+.fill_pt:
+    mov eax, ecx
+    shl eax, 12
+    or  eax, 0x07
+    mov [0x51000 + ecx*4], eax
+    inc ecx
+    cmp ecx, 290                    ; 0x000000..0x121FFF identity mapped
+    jl .fill_pt
+
+    mov eax, 0x50000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+
+    ; GDT[3] = 0x18: 16-bit code, base=0x00100FF0, limit=0x1FFFF (non-page-aligned base!)
+    ; Code at 0x18:0x0008 -> linear 0x100FF8..0x101003 (crosses 4 KiB page 0x100000 -> 0x101000!):
+    ;   FF8: B8 34 12  (mov ax, 0x1234)
+    ;   FFB: BB 78 56  (mov bx, 0x5678)
+    ;   FFE: 01 D8     (add ax, bx)      <- last 2 bytes of page 0x100000
+    ;  1000: 05 01 00  (add ax, 1)       <- first 3 bytes of page 0x101000!
+    ;  1003: 66 CB     (retfd)
+    mov byte [0x100FF8], 0xB8
+    mov word [0x100FF9], 0x1234
+    mov byte [0x100FFB], 0xBB
+    mov word [0x100FFC], 0x5678
+    mov byte [0x100FFE], 0x01
+    mov byte [0x100FFF], 0xD8
+    mov byte [0x101000], 0x05
+    mov word [0x101001], 0x0001
+    mov byte [0x101003], 0x66
+    mov byte [0x101004], 0xCB
+
+    ; Put 20 tiny `66 CB` (retfd) trampolines on pages 0x102000..0x115000 (evicts 16-entry I-TLB
+    ; WITHOUT reloading CR3 or changing CS, keeping same-CS uop_cache live!)
+    ; Place a tiny helper loop INSIDE CS=0x18 at offset 0x0020 (linear 0x101010 — wait, put it
+    ; at offset 0x1010 = linear 0x102000) that calls 0x0008 twice, then jumps across 20 pages,
+    ; clears PTE(0x101000), and calls 0x0008 again!
+    ; Simpler: put a near-call trampoline at 0x18:0x1010 (linear 0x102000) -> near CALL 0x0008!
+    ; And at 0x101003 put `C3` (near RET)!
+    mov byte [0x101003], 0xC3       ; near RET (16-bit)
+
+    ; Build 20 page-evictor stubs at offsets 0x2010, 0x3010, ..., 0x15010 (linear 0x103000..0x116000)
+    ; Wait: 16-bit CS limit is 0xFFFF, so offsets 0x2010..0xE010 = 13 pages; use 0x1010..0xF010 = 15 pages
+    ; + 0x100000 + 0x101000 = 17 pages (> 16-entry I-TLB)!
+    ; Even better: use 32-bit CS (D=1, G=1, limit=0xFFFFF, base=0x00100FF0) -> offsets up to 0x20000!
+    ; Let's put 32-bit `B8 34 12 00 00` (5B @ FF8..FFC), `05 78 56 00 00` (5B @ FFD..1001, STRADDLES!), `C3` (1B @ 1002)!
+    mov byte  [0x100FF8], 0xB8      ; mov eax, 0x1234
+    mov dword [0x100FF9], 0x00001234
+    mov byte  [0x100FFD], 0x05      ; add eax, 0x5678 (bytes FFD,FFE,FFF on pg0 + 1000,1001 on pg1!)
+    mov dword [0x100FFE], 0x00005678
+    mov byte  [0x101002], 0xC3      ; ret
+
+    ; Put 20 `C3` (ret) stubs at linear 0x102000, 0x103000, ..., 0x115000 (CS=0x18 offsets 0x1010..0x14010)
+    mov ecx, 0
+.gen_itlb_evict:
+    mov eax, ecx
+    shl eax, 12
+    mov byte [0x102000 + eax], 0xC3
+    inc ecx
+    cmp ecx, 20
+    jl .gen_itlb_evict
+
+    ; Put driver function in CS=0x18 at offset 0x16010 (linear 0x117000):
+    ; We can just write it in NASM right here and jump via CS=0x18 using GDT[3] base=0x00100FF0!
+    ; Better: write a small machine-code driver at 0x117000 (offset 0x16010):
+    ;   call 0x00000008  ; E8 <rel32>  (warm uop_cache!)
+    ;   call 0x00000008  ; E8 <rel32>  (verify hit!)
+    ;   loop ecx=0..19 calling (0x1010 + ecx*0x1000) (evict I-TLB WITHOUT changing CS or CR3!)
+    ;   mov dword [0x51000 + 0x101*4], 0 (clear PTE of VA 0x101000 — NOT in I-TLB anymore!)
+    ;   call 0x00000008  ; MUST #PF on VA 0x101000 (CR2 == 0x101000)!
+    ;   retf             ; CB
+    mov edi, 0x117000
+    ; 1) call 0x00000008 (PC=0x16010, next=0x16015, rel = 8 - 0x16015 = -0x1600D)
+    mov byte  [edi + 0], 0xE8
+    mov dword [edi + 1], 0x00000008 - 0x16015
+    ; 2) call 0x00000008 (PC=0x16015, next=0x1601A, rel = 8 - 0x1601A)
+    mov byte  [edi + 5], 0xE8
+    mov dword [edi + 6], 0x00000008 - 0x1601A
+    ; 3) mov ebx, 0x1010; mov ecx, 20
+    mov byte  [edi + 10], 0xBB
+    mov dword [edi + 11], 0x00001010
+    mov byte  [edi + 15], 0xB9
+    mov dword [edi + 16], 20
+    ; 4) loop @ edi+20: call ebx (FF D3); add ebx, 0x1000 (81 C3 00 10 00 00); dec ecx (49); jnz -11 (75 F5)
+    mov byte  [edi + 20], 0xFF
+    mov byte  [edi + 21], 0xD3
+    mov byte  [edi + 22], 0x81
+    mov byte  [edi + 23], 0xC3
+    mov dword [edi + 24], 0x00001000
+    mov byte  [edi + 28], 0x49
+    mov byte  [edi + 29], 0x75
+    mov byte  [edi + 30], 0xF5
+    ; 5) mov dword [0x51404], 0  (C7 05 04 14 05 00 00 00 00 00) -> unmap VA 0x101000 (PTE 0x101)!
+    mov byte  [edi + 31], 0xC7
+    mov byte  [edi + 32], 0x05
+    mov dword [edi + 33], 0x00051404
+    mov dword [edi + 37], 0x00000000
+    ; 6) call 0x00000008 (PC=0x16010+41=0x16039, next=0x1603E -> MUST #PF on 0x101000!)
+    mov byte  [edi + 41], 0xE8
+    mov dword [edi + 42], 0x00000008 - 0x1603E
+    ; 7) retf (CB)
+    mov byte  [edi + 46], 0xCB
+
+    mov dword [0x2C200], 0          ; pf_cnt
+    mov dword [0x2C204], 0          ; pf_cr2
+    call 0x0018:0x00016010
+
+    cmp dword [0x2C200], 1
+    jne fail_10c
+    cmp dword [0x2C204], 0x00101000
+    jne fail_10c
+
+    mov eax, 0xCAFE0010
+    xor edx, edx
+    EXIT_OK
+
+pf_isr:
+    ; Stack: [ESP+0]=err, [ESP+4]=EIP, [ESP+8]=CS, [ESP+12]=EFLAGS
+    push eax
+    inc dword [0x2C200]
+    mov eax, cr2
+    mov [0x2C204], eax
+    ; Remap VA 0x101000 so instruction completes cleanly!
+    mov dword [0x51404], 0x00101007
+    pop eax
+    add esp, 4
+    iretd
+
+fail_10a_pre:
+    mov edx, 0x10A0
+    EXIT_OK
+fail_10a:
+    mov edx, 0x10A1
+    EXIT_OK
+fail_10b_pre:
+    mov edx, 0x10B0
+    EXIT_OK
+fail_10b_std:
+    mov edx, 0x10B1
+    EXIT_OK
+fail_10b_popf:
+    mov edx, 0x10B2
+    EXIT_OK
+fail_10c:
+    mov edx, 0x10C1
+    EXIT_OK
+bad_fault:
+    mov edx, 0xBA10
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000           ; 0x00
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+    ; 0x18: 32-bit code, base=0x00100FF0, limit=0xFFFFF (G=1, D=1)
+    ;   base[15:0]=0x0FF0, base[23:16]=0x10, base[31:24]=0x00 -> 0x00CF9A100FF0FFFF
+    dq 0x00CF9A100FF0FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w10_uop_cache_coherence", asm)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0010, f"W10 failed: {regs}"
+    print("  PASS  [W10] uop_cache L1I-inclusion + DF (STD/POPFD) + non-aligned CS.base page-crossing")
+
+
+# ============================================================================
+# [W11] Near CALL / RET / JMP Past CS.limit -> Atomic #GP(0) at Branch EIP
+#       (ESP and Stack Memory MUST Remain Completely Unmodified!)
+# ============================================================================
+def test_w11_near_branch_cs_limit_gp():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    SET_IDT 13, gp_isr
+
+    ; Copy test routine into CS=0x18 (base=0, limit=0x1FFFF = 128 KiB!)
+    ; Actually code is at 0x00008000 (< 0x1FFFF), so we can execute directly in CS=0x18!
+    mov dword [0x2C300], 0          ; gp_cnt
+    call 0x0018:cs_lim_tests
+
+    cmp dword [0x2C300], 3
+    jne fail_11_cnt
+    mov eax, 0xCAFE0011
+    xor edx, edx
+    EXIT_OK
+
+cs_lim_tests:
+    ; ---- Test 1: Near CALL rel32 past CS.limit (0x20010 > 0x1FFFF) ----
+    mov ebp, esp
+    mov dword [0x2C304], call_lim_site
+    mov dword [0x2C308], after_call_lim
+    mov dword [0x2C30C], ebp
+call_lim_site:
+    call 0x00020010                 ; MUST #GP(0) at call_lim_site with ESP==ebp (never pushes ret_ip!)
+    jmp fail_11_call
+after_call_lim:
+    cmp esp, ebp
+    jne fail_11_call_esp
+    ; Verify [ebp-4] was overwritten ONLY by #GP's own EFLAGS (bit 1 == 1), NOT by call_lim_site+5!
+    cmp dword [esp - 4], call_lim_site + 5
+    je fail_11_call_stk
+
+    ; ---- Test 2: Near RET to target > CS.limit (0x20020 > 0x1FFFF) ----
+    push dword 0x00020020
+    mov ebp, esp                    ; expected ESP untouched by faulting RET!
+    mov dword [0x2C304], ret_lim_site
+    mov dword [0x2C308], after_ret_lim
+    mov dword [0x2C30C], ebp
+ret_lim_site:
+    ret                             ; MUST #GP(0) at ret_lim_site with ESP==ebp!
+    jmp fail_11_ret
+after_ret_lim:
+    cmp esp, ebp
+    jne fail_11_ret_esp
+    add esp, 4                      ; clean up pushed 0x20020
+
+    ; ---- Test 3: Near JMP rel32 past CS.limit (0x20030 > 0x1FFFF) ----
+    mov ebp, esp
+    mov dword [0x2C304], jmp_lim_site
+    mov dword [0x2C308], after_jmp_lim
+    mov dword [0x2C30C], ebp
+jmp_lim_site:
+    jmp 0x00020030                  ; MUST #GP(0) at jmp_lim_site!
+    jmp fail_11_jmp
+after_jmp_lim:
+    retf
+
+gp_isr:
+    ; Same-priv (CPL=0 -> CPL=0): [ESP+0]=err, [ESP+4]=EIP, [ESP+8]=CS, [ESP+12]=EFLAGS
+    ; Note original pre-fault ESP = ESP + 16!
+    push eax
+    push ebx
+    ; Verify err == 0
+    cmp dword [esp + 8], 0
+    jne fail_11_err
+    ; Verify faulting EIP == expected site
+    mov eax, [esp + 12]
+    cmp eax, [0x2C304]
+    jne fail_11_eip
+    ; Verify pre-fault ESP == expected EBP
+    lea ebx, [esp + 24]             ; +8 (eax,ebx) + 16 (err,eip,cs,eflags)
+    cmp ebx, [0x2C30C]
+    jne fail_11_isr_esp
+    ; Redirect to recovery label & increment gp_cnt
+    inc dword [0x2C300]
+    mov eax, [0x2C308]
+    mov [esp + 12], eax
+    pop ebx
+    pop eax
+    add esp, 4
+    iretd
+
+fail_11_cnt:      mov edx, 0x1101
+                  EXIT_OK
+fail_11_call:     mov edx, 0x1102
+                  EXIT_OK
+fail_11_call_esp: mov edx, 0x1103
+                  EXIT_OK
+fail_11_call_stk: mov edx, 0x1104
+                  EXIT_OK
+fail_11_ret:      mov edx, 0x1105
+                  EXIT_OK
+fail_11_ret_esp:  mov edx, 0x1106
+                  EXIT_OK
+fail_11_jmp:      mov edx, 0x1107
+                  EXIT_OK
+fail_11_err:      mov edx, 0x1108
+                  EXIT_OK
+fail_11_eip:      mov edx, 0x1109
+                  EXIT_OK
+fail_11_isr_esp:  mov edx, 0x110A
+                  EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000           ; 0x00
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit 4 GB code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit 4 GB data
+    ; 0x18: 32-bit code, base=0, limit=0x0001F pages (G=1 -> byte limit 0x0001FFFF = 128 KiB!)
+    dq 0x00C09A000000001F
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w11_near_branch_cs_limit_gp", asm)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0011, f"W11 failed: {regs}"
+    print("  PASS  [W11] Near CALL/RET/JMP past CS.limit atomic #GP(0) preserving ESP & stack")
+
+
+# ============================================================================
+# [W12] Dynamic Hammock Jcc+MOVZX/MOVSX Upper-16b Zero/Sign-Ext Integrity,
+#       13-Byte 2-Prefix Immediate Preservation, and Precise EFLAGS on #PF (DFE)
+# ============================================================================
+def test_w12_hammock_movzx_13b_dfe():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    SET_IDT 14, pf_isr
+    SET_IDT 6,  bad_fault
+    SET_IDT 13, bad_fault
+
+    ; ---- W12A: Even short Jcc +3 followed by 32-bit MOVZX/MOVSX r32, r8/r16 ----
+    ; Must execute cleanly from BOTH DEC_MODE (1st iter) and uop_cache (subsequent iters)!
+    mov ebp, 16
+.ham_loop:
+    ; Test 1: JZ +3; MOVZX EAX, BL (ZF=0 -> MUST execute and clear EAX[31:16]!)
+    mov eax, 0x3238DEAD
+    mov ebx, 0x112233A1
+    test ebx, ebx               ; ZF=0
+    db 0x74, 0x03               ; jz +3
+    db 0x0F, 0xB6, 0xC3         ; movzx eax, bl -> MUST == 0x000000A1 (NOT 0x323800A1!)
+    cmp eax, 0x000000A1
+    jne fail_12_movzx8
+
+    ; Test 2: JZ +3; MOVSX EAX, BL (ZF=0 -> MUST sign-extend to 0xFFFFFFA1!)
+    mov eax, 0x32380000
+    mov ebx, 0x000000A1
+    test ebx, ebx               ; ZF=0
+    db 0x74, 0x03               ; jz +3
+    db 0x0F, 0xBE, 0xC3         ; movsx eax, bl -> MUST == 0xFFFFFFA1 (NOT 0x3238FFA1!)
+    cmp eax, 0xFFFFFFA1
+    jne fail_12_movsx8
+
+    ; Test 3: JB +3; MOVZX EAX, BX (CF=0 -> MUST clear EAX[31:16]!)
+    mov eax, 0xCAFEBEEF
+    mov ebx, 0x12345678
+    clc                         ; CF=0
+    db 0x72, 0x03               ; jb +3
+    db 0x0F, 0xB7, 0xC3         ; movzx eax, bx -> MUST == 0x00005678!
+    cmp eax, 0x00005678
+    jne fail_12_movzx16
+
+    ; Test 4: JLE +3; MOVSX EAX, BX (ZF=0, SF==OF -> MUST sign-extend to 0xFFFF8001!)
+    mov eax, 0x11112222
+    mov ebx, 0x00008001
+    mov ecx, 5
+    cmp ecx, 2                  ; > (not <=)
+    db 0x7E, 0x03               ; jle +3
+    db 0x0F, 0xBF, 0xC3         ; movsx eax, bx -> MUST == 0xFFFF8001!
+    cmp eax, 0xFFFF8001
+    jne fail_12_movsx16
+
+    ; Test 5: Taken branch (JZ +3 with ZF=1) -> MUST preserve old EAX!
+    mov eax, 0x3238DEAD
+    xor ecx, ecx                ; ZF=1
+    db 0x74, 0x03               ; jz +3 (TAKEN!)
+    db 0x0F, 0xB6, 0xC3         ; movzx eax, bl (skipped!)
+    cmp eax, 0x3238DEAD
+    jne fail_12_taken
+
+    dec ebp
+    jnz .ham_loop
+
+    ; ---- W12B: 13-byte 2-prefix instruction (26 3E C7 84 24 <disp32> <imm32>) ----
+    ; Must preserve imm[31:24] = 0xC1 (NOT truncate to 0x00!)
+    mov esi, 0x2D000
+    mov dword [esi], 0x00000000
+    mov ebp, esp
+    mov esp, 0x2CFC0            ; ESP + 0x40 = 0x2D000
+    ; 26 3E = 2 prefixes (ES:, DS:), C7 84 24 = MOV DWORD [ESP+disp32], imm32 (13 bytes total!)
+    db 0x26, 0x3E, 0xC7, 0x84, 0x24
+    dd 0x00000040               ; disp32 = +0x40
+    dd 0xC1485FE5               ; imm32 = 0xC1485FE5!
+    mov esp, ebp
+    cmp dword [0x2D000], 0xC1485FE5
+    jne fail_12_13b
+
+    ; ---- W12C: Precise EFLAGS saved on #PF stack against Dead-Flag Elimination ----
+    ; Identity-map first 4 MiB, leave VA 0x200000 unmapped!
+    mov edi, 0x30000
+    xor eax, eax
+    mov ecx, 2048
+    rep stosd
+    mov dword [0x30000], 0x00031007
+    mov edi, 0x31000
+    xor ebx, ebx
+    mov ecx, 1024
+.pt_w12:
+    mov eax, ebx
+    or  eax, 0x00000007
+    mov [edi], eax
+    add ebx, 0x1000
+    add edi, 4
+    loop .pt_w12
+    mov dword [0x31000 + 0x200*4], 0x00000000 ; unmap VA 0x200000!
+    mov eax, 0x30000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+
+    ; Place a clean 4-uop bundle: ADD (sets ZF=0, CF=1), MOV [0x200000] (#PF!), XOR (kills flags!)
+    mov dword [0x2D010], 0      ; saved EFLAGS from #PF ISR
+    mov esi, 0x200000
+    xor ecx, ecx                ; pre-state: ZF=1, CF=0!
+    mov eax, 0xFFFFFFFF
+    align 16
+    add eax, 2                  ; MUST set ZF=0, CF=1 (and NOT be killed by DFE!)
+    mov ebx, [esi]              ; takes #PF!
+    xor edx, edx                ; later flag overwrite (would trigger buggy DFE on ADD!)
+    ; Check saved EFLAGS captured by #PF ISR: ZF(bit6)==0 and CF(bit0)==1!
+    mov eax, [0x2D010]
+    test eax, 0x40              ; ZF MUST be 0!
+    jnz fail_12_dfe_zf
+    test eax, 0x01              ; CF MUST be 1!
+    jz  fail_12_dfe_cf
+
+    mov eax, 0xCAFE0012
+    xor edx, edx
+    EXIT_OK
+
+pf_isr:
+    ; [ESP+0]=err, [ESP+4]=EIP, [ESP+8]=CS, [ESP+12]=EFLAGS
+    push eax
+    mov eax, [esp + 16]         ; saved EFLAGS!
+    mov [0x2D010], eax
+    ; Map VA 0x200000 -> PA 0x00050000 so retry succeeds
+    mov dword [0x31000 + 0x200*4], 0x00050007
+    invlpg [0x200000]
+    pop eax
+    add esp, 4
+    iretd
+
+bad_fault:        mov edx, 0x12FF
+                  EXIT_OK
+fail_12_movzx8:   mov edx, 0x1201
+                  EXIT_OK
+fail_12_movsx8:   mov edx, 0x1202
+                  EXIT_OK
+fail_12_movzx16:  mov edx, 0x1203
+                  EXIT_OK
+fail_12_movsx16:  mov edx, 0x1204
+                  EXIT_OK
+fail_12_taken:    mov edx, 0x1205
+                  EXIT_OK
+fail_12_13b:      mov edx, 0x1206
+                  EXIT_OK
+fail_12_dfe_zf:   mov edx, 0x1207
+                  EXIT_OK
+fail_12_dfe_cf:   mov edx, 0x1208
+                  EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w12_hammock_movzx_13b_dfe", asm)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0012, f"W12 failed: {regs}"
+    print("  PASS  [W12] Hammock Jcc+MOVZX/MOVSX + 13-byte 2-prefix imm32 + Precise #PF EFLAGS (DFE)")
+
+
+# ============================================================================
+# [W13] Paged Non-Contiguous 4 KiB Cross-Page Load mem_viol (PFN1) &
+#       Multi-Beat False Cross-Page Store Forwarding Immunity (PFN0+1 Alias)
+# ============================================================================
+def test_w13_cross_page_load_viol_and_false_fwd():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    ; Identity map first 4 MiB, then remap:
+    ;   VA 0x100000 -> PA 0x060000 (PFN0 = 0x60)
+    ;   VA 0x101000 -> PA 0x080000 (PFN1 = 0x80 != PFN0+1)
+    ;   VA 0x102000 -> PA 0x070000 (PFN_X = 0x70)
+    ;   VA 0x103000 -> PA 0x061000 (PFN0 + 1 = 0x61! False-alias target!)
+    mov edi, 0x30000
+    xor eax, eax
+    mov ecx, 2048
+    rep stosd
+    mov dword [0x30000], 0x00031007
+    mov edi, 0x31000
+    xor ebx, ebx
+    mov ecx, 1024
+.pt_w13:
+    mov eax, ebx
+    or  eax, 0x00000007
+    mov [edi], eax
+    add ebx, 0x1000
+    add edi, 4
+    loop .pt_w13
+    mov dword [0x31000 + 0x100*4], 0x00060007
+    mov dword [0x31000 + 0x101*4], 0x00080007
+    mov dword [0x31000 + 0x102*4], 0x00070007
+    mov dword [0x31000 + 0x103*4], 0x00061007
+
+    mov eax, 0x30000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+
+    ; Warm D-TLB for all 4 pages + both cross-page pairs
+    mov dword [0x100FFC], 0x11220000
+    mov dword [0x101000], 0x00003344
+    mov eax, [0x100FFE]
+    mov dword [0x102FFC], 0x77880000
+    mov dword [0x103000], 0x00005566
+    mov eax, [0x102FFE]
+
+    ; ---- W13A: Older non-cross-page store to PFN1:0x000 (VA 0x101000) resolves LATE ----
+    ; Younger cross-page load [0x100FFE] (PFN0:0xFFE -> PFN1:0x001) issues EARLY!
+    ; MUST detect mem_viol on PFN1 and reload 0xAABB1122 (NOT stale 0x33441122!)
+    mov esi, 0x100FFE
+    mov ebp, 16
+.w13a_loop:
+    mov dword [0x100FFC], 0x11220000
+    mov dword [0x101000], 0x00003344
+    ; Dependent imul chain delays store AGU so younger cross-page load speculates ahead!
+    mov eax, 1
+    imul eax, eax, 1
+    imul eax, eax, 1
+    imul eax, eax, 1
+    imul eax, eax, 1
+    add eax, 0x100FFF               ; EAX = 0x101000 (PFN1:0x000, non-crossing store!)
+    mov word [eax], 0xAABB          ; Writes PFN1:0x000..001 late!
+    mov ecx, [esi]                  ; Cross-page load PFN0:0xFFE..PFN1:0x001 -> MUST == 0xAABB1122!
+    cmp ecx, 0xAABB1122
+    jne fail_13a
+    dec ebp
+    jnz .w13a_loop
+
+    ; ---- W13B: Older cross-page store [0x100FFE] (PFN0->PFN1, sq.addr_p3 falsely = PFN0+1:0x001!) ----
+    ; Younger cross-page load [0x102FFE] (Beat 0 = PFN_X:0xFFE, Beat 1 = PFN0+1:0x000!)
+    ; Store AGU resolves right between Beat 0 and Beat 1 -> Beat 1 MUST NOT falsely forward from sq.addr_p3!
+    mov edi, 0x102FFE
+    mov ebp, 24
+.w13b_loop:
+    mov dword [0x100FFC], 0x11220000
+    mov dword [0x101000], 0x00003344
+    mov dword [0x102FFC], 0x77880000
+    mov dword [0x103000], 0x00005566
+    ; Short delay so cross-page store resolves while younger cross-page load is between Beat 0 & Beat 1
+    mov eax, 1
+    imul eax, eax, 1
+    add eax, 0x100FFD               ; EAX = 0x100FFE (PFN0->PFN1 cross-page store!)
+    mov dword [eax], 0xDEADBEEF     ; Does NOT touch PFN0+1 (VA 0x103000)!
+    mov edx, [edi]                  ; Beat 0=PFN_X:FFE(7788), Beat 1=PFN0+1:000(5566) -> MUST == 0x55667788!
+    cmp edx, 0x55667788
+    jne fail_13b
+    dec ebp
+    jnz .w13b_loop
+
+    mov eax, 0xCAFE0013
+    xor edx, edx
+    EXIT_OK
+
+fail_13a:
+    mov edx, 0x1301
+    EXIT_OK
+fail_13b:
+    mov edx, 0x1302
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w13_cross_page_load_viol_and_false_fwd", asm)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0013, f"W13 failed: {regs}"
+    print("  PASS  [W13] Cross-page load PFN1 mem_viol + multi-beat PFN0+1 false-forward immunity")
+
+
+# ============================================================================
+# [W14] Ring-3 INT n Contributory IDT-Limit #GP(vec*8+2) (Stale is_sw_int_q -> #DF bug)
+#       + Outer-Privilege 16-bit RETF to 16-bit Stack (B=0) Preserving ESP[31:16]
+# ============================================================================
+def test_w14_ring3_int_fault_and_retf16_esp_hi():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    ; Clear IDT & TSS
+    mov edi, 0x20000
+    xor eax, eax
+    mov ecx, 512
+    rep stosd
+    mov edi, 0x28000
+    mov ecx, 64
+    rep stosd
+
+    ; Setup 32-bit TSS at 0x28000: ESP0=0x29F00, SS0=0x10
+    mov dword [0x28004], 0x29F00
+    mov word  [0x28008], 0x0010
+    mov word  [0x28066], 0x0068
+    mov ax, 0x28
+    ltr ax
+
+    ; Install IDT: #DF (vec 8), #GP (vec 13, DPL=0), and user syscall INT 0x30 (DPL=3)
+    ; IMPORTANT: Set IDTR limit = 0x31*8 - 1 = 0x0187 so INT 0x4B exceeds IDT limit!
+    SET_IDT 8,  df_fail
+    SET_IDT 13, gp_isr
+    ; INT 0x30 with DPL=3 (0xEE00) so Ring-3 can return cleanly to Ring-0!
+    mov eax, done_isr
+    mov word [0x20000 + 0x30*8 + 0], ax
+    mov word [0x20000 + 0x30*8 + 2], 0x0008
+    mov word [0x20000 + 0x30*8 + 4], 0xEE00
+    shr eax, 16
+    mov word [0x20000 + 0x30*8 + 6], ax
+    lidt [short_idtr]
+
+    ; ---- W14A: Enter Ring-3 (32-bit CS=0x1B, SS=0x23) and execute INT 0x4B (beyond IDT limit!) ----
+    ; Must enter Ring-0 gp_isr with err == (0x4B << 3) | 2 == 0x025A, NOT #DF!
+    mov dword [0x2C400], 0          ; gp_seen
+    mov dword [0x2C404], 0          ; stage = 0
+    mov ax, 0x23
+    mov ds, ax
+    mov es, ax
+    push dword 0x0023               ; Ring-3 SS
+    push dword 0x2AF00              ; Ring-3 ESP
+    push dword 0x00000202           ; EFLAGS
+    push dword 0x001B               ; Ring-3 CS32
+    push dword r3_int4b             ; Ring-3 EIP
+    iretd
+
+r3_int4b:
+    int 0x4B                        ; Beyond IDT limit -> #GP(0x025A), MUST NOT #DF!
+r3_after_int4b:
+    int 0x30                        ; Return to Ring-0!
+
+gp_isr:
+    ; Ring-3 -> Ring-0 #GP: [ESP+0]=err, [ESP+4]=EIP, [ESP+8]=CS, [ESP+12]=EFLAGS
+    push eax
+    mov eax, [esp + 4]              ; err code
+    cmp eax, 0x025A
+    jne fail_14_err
+    mov eax, [esp + 8]              ; faulting EIP
+    cmp eax, r3_int4b
+    jne fail_14_eip
+    inc dword [0x2C400]
+    mov dword [esp + 8], r3_after_int4b
+    pop eax
+    add esp, 4
+    iretd
+
+done_isr:
+    cmp dword [0x2C404], 1
+    je  check_w14b
+    cmp dword [0x2C400], 1
+    jne fail_14_cnt
+
+    ; ---- W14B: Outer-Privilege 16-bit RETF (66 CB) from 32-bit Ring-0 to 16-bit Ring-3 SS (B=0) ----
+    ; Put a 16-bit Ring-0 SS (base=0x20000, B=0) with ESP=0xCAFE9E00, push 16-bit frame, do 66 CB!
+    mov ax, 0x30                    ; Ring-0 16-bit SS (base=0x20000, B=0)
+    mov ss, ax
+    mov esp, 0xCAFE9E00             ; SP=0x9E00 (lin=0x29E00), ESP[31:16]=0xCAFE!
+    mov dword [0x2C404], 1          ; stage = 1 (next INT 0x30 checks W14B)
+    push word 0x0043                ; Ring-3 16-bit SS (sel 0x43, base=0x20000, B=0)
+    push word 0xA800                ; Ring-3 16-bit SP = 0xA800
+    push word 0x003B                ; Ring-3 16-bit CS (sel 0x3B, base=0x00000, D=0)
+    push word r3_16_target          ; Ring-3 16-bit IP
+    db 0x66, 0xCB                   ; 16-bit RETF in 32-bit CS -> Ring-3 16-bit!
+
+BITS 16
+r3_16_target:
+    ; Check full 32-bit ESP: SP MUST == 0xA800 AND ESP[31:16] MUST == 0xCAFE!
+    mov eax, esp
+    mov edx, 0x2C410
+    mov [ds:edx], eax
+    int 0x30                        ; Back to Ring-0 (32-bit TSS SS0=0x10, ESP0=0x29F00)!
+
+BITS 32
+check_w14b:
+    mov ax, 0x10
+    mov ds, ax
+    cmp dword [0x2C410], 0xCAFEA800
+    jne fail_14_esp_hi
+    mov eax, 0xCAFE0014
+    xor edx, edx
+    EXIT_OK
+
+df_fail:          mov edx, 0x14DF
+                  EXIT_OK
+fail_14_err:      mov edx, 0x1401
+                  EXIT_OK
+fail_14_eip:      mov edx, 0x1402
+                  EXIT_OK
+fail_14_cnt:      mov edx, 0x1403
+                  EXIT_OK
+fail_14_esp_hi:   mov edx, 0x1404
+                  EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000           ; 0x00
+    dq 0x00CF9A000000FFFF           ; 0x08 Ring-0 32-bit CS
+    dq 0x00CF92000000FFFF           ; 0x10 Ring-0 32-bit DS/SS
+    dq 0x00CFFA000000FFFF           ; 0x18 (0x1B) Ring-3 32-bit CS
+    dq 0x00CFF2000000FFFF           ; 0x20 (0x23) Ring-3 32-bit DS/SS
+    dq 0x0000890280000067           ; 0x28 32-bit TSS @ 0x28000
+    dq 0x000092020000FFFF           ; 0x30 Ring-0 16-bit SS (base=0x20000, B=0)
+    dq 0x0000FA000000FFFF           ; 0x38 (RPL3=0x3B) Ring-3 16-bit CS (base=0, D=0)
+    dq 0x0000F2020000FFFF           ; 0x40 (RPL3=0x43) Ring-3 16-bit SS (base=0x20000, B=0)
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+short_idtr:
+    dw 0x31*8 - 1                   ; Only vectors 0..0x30 valid; 0x4B -> #GP(0x025A)!
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w14_ring3_int_fault_and_retf16_esp_hi", asm)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0014, f"W14 failed: {regs}"
+    print("  PASS  [W14] Ring-3 INT n IDT-limit #GP(0x025A) (no #DF) + 16-bit outer RETF ESP[31:16]")
+
+
+def test_w15_ftb_stale_no_phantom_pf():
+    """[W15] Stale FTB/RAS across CS/CR3/Ring switch must NEVER launch an unabortable CLI_IF
+    page-table walk or inject a phantom #PF into Ring-3 / 16-bit code."""
+    asm = PM32_PROLOG + r"""
+    ENTER_PM32
+    ; Set up identity page tables for 0x00000000..0x00040000 (User+RW) at PD=0x30000, PT0=0x31000
+    ; Leave 0x00100000..0x00100FFF Supervisor-only (U=0) and 0x00200000.. unmapped (P=0)!
+    mov edi, 0x30000
+    xor eax, eax
+    mov ecx, 2048
+    rep stosd
+    mov dword [0x30000], 0x00031007         ; PD[0] -> PT0 (P|RW|U)
+    xor ecx, ecx
+.fill_pt0:
+    mov eax, ecx
+    shl eax, 12
+    or eax, 0x07                            ; P|RW|U
+    mov [0x31000 + ecx*4], eax
+    inc ecx
+    cmp ecx, 64                             ; map 0..256 KiB as User+RW
+    jb .fill_pt0
+    ; Map 0x00100000 (PT index 0x100) as Supervisor-only (U=0, P|RW = 0x03)
+    mov dword [0x31000 + 0x100*4], 0x00100003
+    ; Map 0x00101000 (PT index 0x101) as Supervisor-only
+    mov dword [0x31000 + 0x101*4], 0x00101003
+    ; Leave 0x00200000 (PT index 0x200) NOT PRESENT (0)
+
+    ; Install #PF (14) and Ring-3 return INT 0x30 (DPL=3)
+    SET_IDT 14, pf_handler_15
+    mov eax, r3_done_15
+    mov word [0x20000 + 0x30*8 + 0], ax
+    mov word [0x20000 + 0x30*8 + 2], 0x0008
+    mov word [0x20000 + 0x30*8 + 4], 0xEE00 ; 32-bit int gate, DPL=3
+    shr eax, 16
+    mov word [0x20000 + 0x30*8 + 6], ax
+    lidt [idtr]
+
+    ; Setup TSS @ 0x28000 (ESP0=0x27000, SS0=0x10)
+    mov edi, 0x28000
+    xor eax, eax
+    mov ecx, 26
+    rep stosd
+    mov dword [0x28004], 0x27000
+    mov word  [0x28008], 0x0010
+    mov ax, 0x28
+    ltr ax
+
+    ; Copy Ring-0 training loop to 0x00100000 (CS_0x30 has base=0x00100000, so EIP=0x0020!)
+    ; At EIP=0x0020: jmp short +64 (or jmp 0x00200035? Wait: jump to 0x00100060 which loops!)
+    ; Even better: put a 32-bit Ring-0 code snippet at linear 0x100000 (EIP=0..0x80 via sel 0x30):
+    ;   0x0000: mov ecx, 8
+    ;   0x0005: jmp 0x00000040  (E9 36 00 00 00) -> trains FTB at EIP=0x0005 -> target 0x00000040
+    ;   0x0040: dec ecx; jnz 0x0005; retf
+    mov edi, 0x100000
+    mov ecx, 64
+    mov eax, 0x90909090
+    rep stosd
+    ; Code at linear 0x100000 (CS=0x30, base=0x100000):
+    ;   0x0000: B9 08 00 00 00          mov ecx, 8
+    ;   0x0005: E9 36 00 00 00          jmp 0x0040   <-- trains FTB @ EIP=0x0005
+    ;   0x0040: 49 75 C3 CB             dec ecx; jnz 0x0005; retf
+    mov byte  [0x100000], 0xB9
+    mov dword [0x100001], 8
+    mov byte  [0x100005], 0xE9
+    mov dword [0x100006], 0x36
+    mov byte  [0x100040], 0x49
+    mov byte  [0x100041], 0x75
+    mov byte  [0x100042], 0xC3
+    mov byte  [0x100043], 0xCB
+
+    ; Copy Ring-3 code to linear 0x00038000 (CS=0x3B, base=0x00038000, User+RW!):
+    ; Put a 7-byte instruction RIGHT at EIP=0x0004 (so EIP=0x0005 is MID-INSTRUCTION!):
+    ;   0x0000: 90 90 90 90
+    ;   0x0004: C7 05 00 90 03 00 78 56 34 12  mov dword [0x39000], 0x12345678 (10B across EIP=5!)
+    ;   0x000E: CD 30                          int 0x30
+    ; Note: If stale FTB @ EIP=0x0005 survived CS/Ring switch, it would truncate at EIP=5 and
+    ; steer F1 to target 0x00000040 (or a bogus target)! Also test Ring-3 CS base=0x38000 where
+    ; target 0x001C8040 (= 0x38000 + 0x1C8040 = 0x200040, NOT PRESENT!) would cause phantom #PF!
+    ; So train Ring-0 FTB @ EIP=0x0005 to jump to 0x001C8040? Even simpler:
+    ; Map 0x002C8040? No! Map 0x00100000..0x00101FFF and put Ring-0 jmp at EIP=0x0005 -> 0x00001040
+    ; (linear 0x101040 = Supervisor-only present), while in Ring-3 CS base=0x00038000,
+    ; linear 0x00038000 + 0x00001040 = 0x00039040... make 0x00039000 NOT PRESENT in PT0!!
+    mov dword [0x31000 + 0x39*4], 0x00000000  ; Linear 0x00039000..0x00039FFF NOT PRESENT!
+    ; Update Ring-0 loop target from 0x40 to 0x1040 (disp32 = 0x1040 - 0x000A = 0x1036)
+    mov dword [0x100006], 0x1036
+    mov byte  [0x101040], 0x49              ; dec ecx
+    mov byte  [0x101041], 0x0F              ; jnz rel32 -> 0x0005 (disp = 0x0005 - 0x1047 = -0x1042)
+    mov byte  [0x101042], 0x85
+    mov dword [0x101043], -0x1042
+    mov byte  [0x101047], 0xCB              ; retf
+
+    ; Ring-3 code at 0x00038000 (CS=0x3B, base=0x00038000, limit=0xFFFFF):
+    ;   0x0000: 90 90 90 90
+    ;   0x0004: 81 C3 78 56 34 12   add ebx, 0x12345678 (6B: spans EIP=0x0004..0x0009, mid-insn at 5!)
+    ;   0x000A: CD 30               int 0x30
+    mov edi, 0x38000
+    mov ecx, 16
+    mov eax, 0x90909090
+    rep stosd
+    mov byte  [0x38004], 0x81
+    mov byte  [0x38005], 0xC3
+    mov dword [0x38006], 0x12345678
+    mov byte  [0x3800A], 0xCD
+    mov byte  [0x3800B], 0x30
+
+    ; Clear PF counter
+    mov dword [0x29000], 0
+
+    ; Enable Paging (CR3=0x30000, CR0.PG=1)
+    mov eax, 0x30000
+    mov cr3, eax
+    mov eax, cr0
+    or eax, 0x80000000
+    mov cr0, eax
+    jmp 0x08:.pg_on
+.pg_on:
+    ; Train FTB in Ring-0 CS=0x30 (base=0x100000): EIP=0x0005 -> 0x00001040 (8 iterations!)
+    call 0x30:0x0000
+
+    ; Now IRETD to Ring-3 CS=0x3B (base=0x38000), EIP=0x0000, SS=0x23, ESP=0x37000
+    ; If FTB @ EIP=0x0005 is NOT flushed or CLI_IF is not aborted on d1_false_ftb_trunc,
+    ; F1 steers to 0x38000 + 0x1040 = 0x39040 (NOT PRESENT!) -> PHANTOM #PF!!
+    mov ax, 0x23
+    mov ds, ax
+    mov es, ax
+    xor ebx, ebx
+    push dword 0x23
+    push dword 0x37000
+    push dword 0x00000202
+    push dword 0x3B
+    push dword 0x0000
+    iretd
+
+pf_handler_15:
+    mov ax, 0x10
+    mov ds, ax
+    inc dword [0x29000]
+    mov edx, 0x1501                         ; FAIL: Phantom #PF occurred!
+    mov ecx, cr2
+    EXIT_OK
+
+r3_done_15:
+    mov ax, 0x10
+    mov ds, ax
+    cmp dword [0x29000], 0
+    jne fail_15_pf
+    cmp ebx, 0x12345678
+    jne fail_15_ebx
+    mov eax, 0xCAFE0015
+    xor edx, edx
+    EXIT_OK
+fail_15_pf:
+    mov edx, 0x1502
+    EXIT_OK
+fail_15_ebx:
+    mov edx, 0x1503
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000           ; 0x00
+    dq 0x00CF9A000000FFFF           ; 0x08 Ring-0 flat CS
+    dq 0x00CF92000000FFFF           ; 0x10 Ring-0 flat DS/SS
+    dq 0x00CFFA000000FFFF           ; 0x18 Ring-3 flat CS
+    dq 0x00CFF2000000FFFF           ; 0x20 (0x23) Ring-3 flat DS/SS
+    dq 0x0000890280000067           ; 0x28 32-bit TSS @ 0x28000
+    dq 0x00CF9A100000FFFF           ; 0x30 Ring-0 32-bit CS (base=0x00100000)
+    dq 0x00CFFA038000FFFF           ; 0x38 (0x3B) Ring-3 32-bit CS (base=0x00038000)
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w15_ftb_stale_no_phantom_pf", asm)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0015, f"W15 failed: {regs}"
+    print("  PASS  [W15] Stale FTB/RAS across CS/Ring switch: zero phantom CLI_IF #PF")
+
+
+def test_w16_cold_code_smc_and_sq_coherence():
+    """[W16] Cold-page Self-Modifying Code (never fetched before, absent from Bloom filter) +
+    back-to-back MOV [cold]; CALL cold (SQ-to-L1I coherence & same-cycle L1I snoop)."""
+    asm = PM32_PROLOG + r"""
+    ENTER_PM32
+    ; Set up identity paging 0..2 MiB
+    mov edi, 0x30000
+    xor eax, eax
+    mov ecx, 2048
+    rep stosd
+    mov dword [0x30000], 0x00031007
+    xor ecx, ecx
+.pt_loop:
+    mov eax, ecx
+    shl eax, 12
+    or eax, 0x07
+    mov [0x31000 + ecx*4], eax
+    inc ecx
+    cmp ecx, 512
+    jb .pt_loop
+    mov eax, 0x30000
+    mov cr3, eax
+    mov eax, cr0
+    or eax, 0x80000000
+    mov cr0, eax
+    jmp 0x08:.pg_on
+.pg_on:
+    ; Pre-populate 16 distinct COLD 64-byte-spaced code stubs at 0x00150000..0x001503FF
+    ; with stale `B8 01 00 D0 BA C3` (mov eax, 0xBAD00001; ret) — NEVER fetched yet!
+    mov edi, 0x150000
+    mov ecx, 16
+.init_stubs:
+    mov byte  [edi + 0], 0xB8
+    mov dword [edi + 1], 0xBAD00001
+    mov byte  [edi + 5], 0xC3
+    add edi, 64
+    dec ecx
+    jnz .init_stubs
+
+    ; Evict L1D by reading 256 KiB from 0x00080000..0x000BFFFF so every patch store is an L1D MISS!
+    mov esi, 0x80000
+    mov ecx, 8192
+    xor eax, eax
+.evict_l1d:
+    add eax, [esi]
+    add esi, 32
+    dec ecx
+    jnz .evict_l1d
+
+    ; Pass 1 (COLD L1I + COLD L1D): patch immediate and IMMEDIATELY call the stub!
+    mov esi, 0x150000
+    mov ebx, 0xCAFE0000
+    mov ecx, 16
+.cold_loop:
+    mov [esi + 1], ebx                      ; cold L1I + cold L1D store!
+    call esi                                ; immediate indirect CALL to freshly patched cold stub!
+    cmp eax, ebx
+    jne fail_16_cold
+    inc ebx
+    add esi, 64
+    dec ecx
+    jnz .cold_loop
+
+    ; Pass 2 (HOT L1I + HOT L1D): re-patch same 16 stubs and immediately call (tests F2-vs-snoop race!)
+    mov esi, 0x150000
+    mov ebx, 0xBEEF0100
+    mov ecx, 16
+.hot_loop:
+    mov [esi + 1], ebx
+    call esi
+    cmp eax, ebx
+    jne fail_16_hot
+    inc ebx
+    add esi, 64
+    dec ecx
+    jnz .hot_loop
+
+    mov eax, 0xCAFE0016
+    xor edx, edx
+    EXIT_OK
+fail_16_cold:
+    mov edx, 0x1601
+    EXIT_OK
+fail_16_hot:
+    mov edx, 0x1602
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w16_cold_code_smc_and_sq_coherence", asm)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0016, f"W16 failed: {regs}"
+    print("  PASS  [W16] Cold-page SMC (0 Bloom hit + L1D miss SQ->L1I) & Hot F2-vs-snoop race")
+
+
+def test_w17_atomic_frstor_arpl_v86_conf_and_4m_pse():
+    """[W17] Atomic cross-page FRSTOR #PF + Atomic ARPL [mem] write-#PF ZF preservation +
+    V86 INT to conforming CS #GP + 4 MiB PSE clean->dirty update (no duplicate TLB PFN corruption)."""
+    asm = PM32_PROLOG + r"""
+    ENTER_PM32
+    ; Identity page tables: PD=0x30000, PT0=0x31000
+    ; PD[0] -> 4 KiB pages 0..256 KiB; page 0x3A000 present, page 0x3B000 NOT PRESENT (for FRSTOR);
+    ; page 0x3C000 Read-Only (for ARPL with CR0.WP=1);
+    ; PD[1] (0x00400000..0x007FFFFF) -> 4 MiB PSE superpage (PS=1, RW=1, U=1, P=1, A=0, D=0)!
+    mov edi, 0x30000
+    xor eax, eax
+    mov ecx, 2048
+    rep stosd
+    mov dword [0x30000], 0x00031007
+    mov dword [0x30004], 0x00400087         ; PD[1]: 4 MiB superpage -> PA 0x00400000 (P|RW|U|PS, A=0, D=0)
+    xor ecx, ecx
+.pt0_fill:
+    mov eax, ecx
+    shl eax, 12
+    or eax, 0x07
+    mov [0x31000 + ecx*4], eax
+    inc ecx
+    cmp ecx, 64
+    jb .pt0_fill
+    ; Page 0x3B000 NOT PRESENT (for cross-page FRSTOR fault)
+    mov dword [0x31000 + 0x3B*4], 0x00000000
+    ; Page 0x3C000 Read-Only (P=1, RW=0, U=1 -> 0x05) for ARPL write-#PF under CR0.WP=1
+    mov dword [0x31000 + 0x3C*4], 0x0003C005
+
+    ; Prepare valid 108-byte FSAVE image spanning 0x3AFD0..0x3B03B (FPCW=0x027F on page 0x3A, ST regs on 0x3B!)
+    ; Must write it BEFORE enabling paging!
+    fninit
+    fld1
+    fld1
+    faddp st1, st0                          ; ST(0) = 2.0
+    mov word [0x29010], 0x027F
+    fldcw [0x29010]                         ; FPCW = 0x027F
+    fsave [0x3AFD0]                         ; writes 108B image across 0x3AFD0..0x3B03B
+    ; Reset FPU to distinct sentinel state: FPCW = 0x037F, ST(0) = 7.0
+    fninit
+    mov dword [0x29014], 7
+    fild dword [0x29014]                    ; ST(0) = 7.0
+
+    ; Prepare ARPL target at 0x3C000 = 0x0010 (RPL=0)
+    mov word [0x3C000], 0x0010
+
+    ; Prepare 4 MiB superpage data at PA 0x00401000
+    mov dword [0x401000], 0x55AA1234
+
+    ; Install IDT handlers: #GP (13), #PF (14), and INT 0x32 -> DPL=3 gate to CONFORMING CS 0x30!
+    SET_IDT 13, gp_handler_17
+    SET_IDT 14, pf_handler_17
+    mov eax, conf_target_17
+    mov word [0x20000 + 0x32*8 + 0], ax
+    mov word [0x20000 + 0x32*8 + 2], 0x0030 ; Conforming DPL=0 CS!
+    mov word [0x20000 + 0x32*8 + 4], 0xEE00 ; 32-bit int gate, DPL=3
+    shr eax, 16
+    mov word [0x20000 + 0x32*8 + 6], ax
+    lidt [idtr]
+
+    ; Setup TSS @ 0x28000 (ESP0=0x27000, SS0=0x10)
+    mov edi, 0x28000
+    xor eax, eax
+    mov ecx, 26
+    rep stosd
+    mov dword [0x28004], 0x27000
+    mov word  [0x28008], 0x0010
+    mov ax, 0x28
+    ltr ax
+
+    ; Enable CR4.PSE (bit 4) + CR0.PG (bit 31) + CR0.WP (bit 16)
+    mov eax, cr4
+    or eax, 0x10
+    mov cr4, eax
+    mov eax, 0x30000
+    mov cr3, eax
+    mov eax, cr0
+    or eax, 0x80010000                      ; PG | WP
+    mov cr0, eax
+    jmp 0x08:.pg_on
+.pg_on:
+    ; ---- Subtest A: Cross-page FRSTOR [0x3AFD0] -> #PF on page 0x3B000 ----
+    mov dword [0x29000], 1                  ; phase = 1 (FRSTOR)
+    mov dword [0x29004], 0                  ; pf_cnt = 0
+    frstor [0x3AFD0]
+    ; Verify FRSTOR succeeded on retry: FPCW == 0x027F and ST(0) == 2
+    fnstcw [0x29020]
+    cmp word [0x29020], 0x027F
+    jne fail_17_frstor_cw
+    fistp dword [0x29024]
+    cmp dword [0x29024], 2
+    jne fail_17_frstor_st
+    cmp dword [0x29004], 1
+    jne fail_17_frstor_cnt
+
+    ; ---- Subtest B: ARPL [0x3C000], ax (RO page under CR0.WP=1 -> #PF must preserve ZF=0!) ----
+    mov dword [0x29000], 2                  ; phase = 2 (ARPL)
+    mov dword [0x29004], 0
+    mov ax, 0x0013                          ; RPL=3 > mem RPL=0
+    or eax, eax                             ; clear ZF (ZF=0)!
+    arpl word [0x3C000], ax
+    jnz fail_17_arpl_zf                     ; after retry, ZF MUST be 1!
+    cmp word [0x3C000], 0x0013
+    jne fail_17_arpl_mem
+    cmp dword [0x29004], 1
+    jne fail_17_arpl_cnt
+
+    ; ---- Subtest D: 4 MiB PSE read (A=1,D=0) then write (A=1,D=1) -> must NOT duplicate TLB! ----
+    cmp dword [0x401000], 0x55AA1234
+    jne fail_17_pse_rd
+    mov dword [0x401000], 0xDEAD4444
+    cmp dword [0x401000], 0xDEAD4444
+    jne fail_17_pse_wr
+    ; Re-read PDE[1] to ensure A=1 and D=1 were written back, and test another offset in same 4M page
+    mov dword [0x402000], 0x11223344
+    cmp dword [0x402000], 0x11223344
+    jne fail_17_pse_wr2
+
+    ; ---- Subtest C: V86 INT 0x32 -> DPL=0 CONFORMING CS 0x30 must raise #GP(0x30)! ----
+    ; Put `CD 32` (INT 0x32) at linear 0x00025000 (V86 CS=0x2500, IP=0x0000)
+    mov word [0x25000], 0x32CD
+    mov dword [0x29000], 3                  ; phase = 3 (V86 conforming INT)
+    mov dword [0x29008], 0                  ; gp_seen = 0
+    ; IRETD into V86 (VM=1, IOPL=3 so INT 0x32 itself passes IOPL check and hits gate CS check!)
+    push dword 0x2500                       ; GS
+    push dword 0x2500                       ; FS
+    push dword 0x2500                       ; DS
+    push dword 0x2500                       ; ES
+    push dword 0x2500                       ; SS
+    push dword 0x0800                       ; ESP
+    push dword 0x00023002                   ; EFLAGS: VM=1, IOPL=3, IF=0
+    push dword 0x2500                       ; CS
+    push dword 0x0000                       ; EIP
+    iretd
+
+conf_target_17:
+    mov edx, 0x170C                         ; FAIL: V86 entered conforming CS!
+    EXIT_OK
+
+gp_handler_17:
+    ; Stack: [esp+0]=err, [esp+4]=eip, [esp+8]=cs, [esp+12]=eflags
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    cmp dword [0x29000], 3
+    jne fail_17_gp_unexp
+    mov eax, [esp + 0]
+    and eax, 0xFFFC
+    cmp eax, 0x0030                         ; err code must reference selector 0x30!
+    jne fail_17_gp_err
+    mov eax, 0xCAFE0017
+    xor edx, edx
+    EXIT_OK
+
+pf_handler_17:
+    ; Stack: [esp+0]=err, [esp+4]=eip, [esp+8]=cs, [esp+12]=eflags
+    push eax
+    push ebx
+    inc dword [0x29004]
+    cmp dword [0x29000], 1
+    je .pf_frstor
+    cmp dword [0x29000], 2
+    je .pf_arpl
+    mov edx, 0x170F
+    EXIT_OK
+.pf_frstor:
+    ; Verify FPCW was NOT mutated to 0x027F and ST(0) is still 7!
+    fnstcw [0x29028]
+    cmp word [0x29028], 0x037F
+    jne fail_17_frstor_dirty_cw
+    fist dword [0x2902C]
+    cmp dword [0x2902C], 7
+    jne fail_17_frstor_dirty_st
+    ; Map page 0x3B000 now and invlpg
+    mov dword [0x31000 + 0x3B*4], 0x0003B007
+    invlpg [0x3B000]
+    pop ebx
+    pop eax
+    add esp, 4
+    iretd
+.pf_arpl:
+    ; Verify saved EFLAGS.ZF (bit 6) on #PF stack frame is STILL 0 (not prematurely set to 1)!
+    mov eax, [esp + 8 + 12]                 ; saved EFLAGS
+    test eax, 0x40
+    jnz fail_17_arpl_dirty_zf
+    ; Make page 0x3C000 writable and invlpg
+    mov dword [0x31000 + 0x3C*4], 0x0003C007
+    invlpg [0x3C000]
+    pop ebx
+    pop eax
+    add esp, 4
+    iretd
+
+fail_17_frstor_dirty_cw: mov edx, 0x1701
+    EXIT_OK
+fail_17_frstor_dirty_st: mov edx, 0x1702
+    EXIT_OK
+fail_17_frstor_cw:       mov edx, 0x1703
+    EXIT_OK
+fail_17_frstor_st:       mov edx, 0x1704
+    EXIT_OK
+fail_17_frstor_cnt:      mov edx, 0x1705
+    EXIT_OK
+fail_17_arpl_dirty_zf:   mov edx, 0x1706
+    EXIT_OK
+fail_17_arpl_zf:         mov edx, 0x1707
+    EXIT_OK
+fail_17_arpl_mem:        mov edx, 0x1708
+    EXIT_OK
+fail_17_arpl_cnt:        mov edx, 0x1709
+    EXIT_OK
+fail_17_pse_rd:          mov edx, 0x170A
+    EXIT_OK
+fail_17_pse_wr:          mov edx, 0x170B
+    EXIT_OK
+fail_17_pse_wr2:         mov edx, 0x170D
+    EXIT_OK
+fail_17_gp_unexp:        mov edx, 0x170E
+    EXIT_OK
+fail_17_gp_err:          mov edx, 0x1710
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000           ; 0x00
+    dq 0x00CF9A000000FFFF           ; 0x08 Ring-0 flat CS
+    dq 0x00CF92000000FFFF           ; 0x10 Ring-0 flat DS/SS
+    dq 0x00CFFA000000FFFF           ; 0x18 Ring-3 flat CS
+    dq 0x00CFF2000000FFFF           ; 0x20 Ring-3 flat DS/SS
+    dq 0x0000890280000067           ; 0x28 32-bit TSS @ 0x28000
+    dq 0x00CF9E000000FFFF           ; 0x30 Ring-0 CONFORMING 32-bit CS (type=0xE)
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w17_atomic_frstor_arpl_v86_conf_4m_pse", asm)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0017, f"W17 failed: {regs}"
+    print("  PASS  [W17] Atomic FRSTOR #PF + Atomic ARPL #PF + V86 conforming #GP + 4M PSE")
+
+
+# ============================================================================
+# [W18] Async IRQ Storm + Speculative Mispredict + IMUL Bank-4 + 4M PSE Multi-4K
+#       Overlap Invalidation + Invalid Hammock C6 /1 -> #UD
+# ============================================================================
+def test_w18_async_irq_pipe_freeze_and_pse_overlap():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    SET_IDT 6,  ud_isr
+    SET_IDT 32, irq_isr
+
+    ; ---- (A) Invalid C6 /1 inside a 1-instruction hammock (jz +3; C6 C8 55) MUST raise #UD! ----
+    mov dword [0x2C500], 0          ; ud_cnt
+    xor eax, eax
+    cmp eax, 1                      ; ZF=0 -> branch NOT taken -> must execute C6 /1 -> #UD!
+    db 0x74, 0x03                   ; jz +3
+    db 0xC6, 0xC8, 0x55             ; INVALID C6 /1 (mod=11, reg=1, rm=0, imm8=0x55) -> MUST #UD!
+    cmp dword [0x2C500], 1
+    jne fail_18_ud
+
+    ; ---- (B) Multi-entry 4 KiB TLB overlap replaced by 4 MiB PSE (A/D WB path!) ----
+    ; Identity-map PD @ 0x30000 with PT0 @ 0x31000 for 0..4M and PT1 @ 0x32000 for 4..8M
+    mov edi, 0x30000
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    mov dword [0x30000], 0x00031007
+    mov dword [0x30004], 0x00032007
+    mov edi, 0x31000
+    xor ecx, ecx
+.pt0:
+    mov eax, ecx
+    shl eax, 12
+    or  eax, 7
+    stosd
+    inc ecx
+    cmp ecx, 1024
+    jl .pt0
+    ; Map 0x400000..0x403FFF to DISTINCT physical pages 0x60000, 0x61000, 0x62000, 0x63000!
+    mov edi, 0x32000
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    mov dword [0x32000], 0x00060007
+    mov dword [0x32004], 0x00061007
+    mov dword [0x32008], 0x00062007
+    mov dword [0x3200C], 0x00063007
+    mov dword [0x60000], 0x11111111
+    mov dword [0x61000], 0x22222222
+    mov dword [0x62000], 0x33333333
+    mov dword [0x63000], 0x44444444
+    mov dword [0x400000], 0xABCD0000
+    mov dword [0x401000], 0xABCD1111
+    mov dword [0x402000], 0xABCD2222
+    mov dword [0x403000], 0xABCD3333
+
+    ; Enable CR4.PSE (bit 4) + CR0.PG (bit 31)
+    mov eax, cr4
+    or  eax, 0x10
+    mov cr4, eax
+    mov eax, 0x30000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+
+    ; Touch ALL 4 overlapping 4 KiB pages into D-TLB!
+    cmp dword [0x400000], 0x11111111
+    jne fail_18_4k
+    cmp dword [0x401000], 0x22222222
+    jne fail_18_4k
+    cmp dword [0x402000], 0x33333333
+    jne fail_18_4k
+    cmp dword [0x403000], 0x44444444
+    jne fail_18_4k
+
+    ; Now switch PDE[1] to a CLEAN (A=0, D=0 -> triggers PW_PDE_WB!) 4 MiB PSE superpage @ phys 0x400000,
+    ; and invlpg ONLY 0x400000 (leaving 0x401000..0x403000 in D-TLB!)
+    mov dword [0x30004], 0x00400087 ; PS=1, U=1, RW=1, P=1, A=0, D=0
+    invlpg [0x400000]
+
+    ; Access 0x400000 (walks PDE -> PW_PDE_WB -> MUST purge ALL 4 overlapping 4K entries 0x401..0x403!)
+    cmp dword [0x400000], 0xABCD0000
+    jne fail_18_pse
+    cmp dword [0x401000], 0xABCD1111
+    jne fail_18_pse
+    cmp dword [0x402000], 0xABCD2222
+    jne fail_18_pse
+    cmp dword [0x403000], 0xABCD3333
+    jne fail_18_pse
+
+    ; ---- (C) Async IRQ storm amidst alternating mispredicted branches + IMUL Bank-4 writebacks ----
+    mov dword [0x2C504], 0          ; irq_cnt
+    mov esi, 0x12345678
+    mov edi, 0
+    mov ecx, 600
+    mov al, 85                      ; 85-cycle async IRQ timer (faster than loop, slower than ISR!)
+    out 0xF3, al
+    mov al, 0x20
+    out 0xF0, al
+    sti
+.storm:
+    ; Alternating branch outcomes trigger frequent mispredicts + IMUL writes Bank-4 while IRQs hit!
+    mov eax, ecx
+    imul eax, eax, 0x00010003
+    xor esi, eax
+    test ecx, 1
+    jz .even
+    add edi, 3
+    jmp .next
+.even:
+    add edi, 5
+.next:
+    dec ecx
+    jnz .storm
+    cli
+
+    ; Verify exact expected arithmetic (esi, edi) & IRQ count!
+    ; edi = 300*3 + 300*5 = 2400
+    cmp edi, 2400
+    jne fail_18_irq_edi
+    cmp dword [0x2C504], 15
+    jb fail_18_irq_cnt
+
+    ; Recompute expected esi deterministically without IRQs
+    mov ebx, 0x12345678
+    mov ecx, 600
+.chk:
+    mov eax, ecx
+    imul eax, eax, 0x00010003
+    xor ebx, eax
+    dec ecx
+    jnz .chk
+    cmp esi, ebx
+    jne fail_18_irq_esi
+
+    mov eax, 0xCAFE0018
+    xor edx, edx
+    EXIT_OK
+
+ud_isr:
+    ; Skip 3-byte invalid C6 C8 55
+    inc dword [0x2C500]
+    add dword [esp], 3
+    iretd
+
+irq_isr:
+    push eax
+    push edx
+    inc dword [0x2C504]
+    mov eax, [0x2C504]
+    imul eax, eax, 7
+    ; Re-arm next async IRQ at varying prime-spaced delay (79..110 cycles)
+    and al, 0x1F
+    add al, 79
+    out 0xF3, al
+    mov al, 0x20
+    out 0xF0, al
+    pop edx
+    pop eax
+    iretd
+
+fail_18_ud:      mov edx, 0x1801
+    EXIT_OK
+fail_18_4k:      mov edx, 0x1802
+    EXIT_OK
+fail_18_pse:     mov edx, 0x1803
+    EXIT_OK
+fail_18_irq_edi: mov edx, 0x1804
+    EXIT_OK
+fail_18_irq_cnt: mov edx, 0x1805
+    EXIT_OK
+fail_18_irq_esi: mov edx, 0x1806
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w18_async_irq_pipe_freeze_pse_overlap", asm)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0018, f"W18 failed: {regs}"
+    print("  PASS  [W18] Async IRQ storm + mispredict/IMUL Bank-4 + 4M PSE multi-4K overlap + C6/1 #UD")
+
+
+# ============================================================================
+# [W19] 3-Way Deadlock Guard (mem_viol + Macro-Fused CMP/Jcc + Async IRQ)
+#       + Concurrent SQ Store Drain / L1I ic_snoop_req / PTW A/D WB (SM_ST_DONE)
+# ============================================================================
+def test_w19_deadlock_guards_and_ptw_sm_st_done():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    SET_IDT 32, irq_isr19
+
+    ; ---- (A) mem_viol + Macro-Fused CMP+Jcc + Tight Async IRQ Storm ----
+    ; Delayed store address (via IMUL chain) followed immediately by speculative load
+    ; from the exact same address, bracketed by macro-fused CMP+JNE while async IRQs fire!
+    mov dword [0x2C600], 0          ; irq_cnt
+    mov dword [0x2C610], 0          ; scratch cell for mem_viol aliasing
+    mov esi, 0x13579BDF
+    mov ecx, 300
+    mov al, 53                      ; tight async IRQ timer (53 cycles)
+    out 0xF3, al
+    mov al, 0x20
+    out 0xF0, al
+    sti
+.mv_loop:
+    ; Compute delayed alias address eax = 0x2C610 using dependent IMUL chain
+    mov eax, ecx
+    imul eax, eax, 3
+    imul eax, eax, 0                ; forces store-addr resolution well behind load!
+    add eax, 0x2C610
+    mov edx, ecx
+    xor edx, 0xA5A55A5A
+    mov [eax], edx                  ; delayed-addr store to [0x2C610]
+    mov ebx, [0x2C610]              ; speculative load from [0x2C610] -> triggers mem_viol!
+    cmp ebx, edx                    ; macro-fused CMP+JNE right behind mem_viol!
+    jne fail_19_mv
+    xor esi, ebx
+    cmp ecx, 1                      ; second macro-fused CMP+JNE at loop latch
+    dec ecx
+    jnz .mv_loop
+    cli
+
+    cmp dword [0x2C600], 10
+    jb fail_19_irq_cnt
+
+    ; Verify deterministic checksum
+    mov edi, 0x13579BDF
+    mov ecx, 300
+.mv_chk:
+    mov edx, ecx
+    xor edx, 0xA5A55A5A
+    xor edi, edx
+    dec ecx
+    jnz .mv_chk
+    cmp esi, edi
+    jne fail_19_mv_sum
+
+    ; ---- (B) SQ Store-Drain + Cold L1I Miss (ic_snoop_req) + PTW A/D WB (SM_ST_DONE) ----
+    ; Identity-map 0..4 MiB via PD @ 0x30000, PT0 @ 0x31000.
+    ; Pages 0x100000..0x117000 (24 pages = 96 KiB >> 16 KiB L1I & 16-entry I-TLB) start with A=0,D=0!
+    mov edi, 0x30000
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    ; PDE[0] starts with A=0 (0x00031007 -> PTW must write back A=1 via SM_ST_DONE!)
+    mov dword [0x30000], 0x00031007
+
+    mov edi, 0x31000
+    xor ecx, ecx
+.fill_pt19:
+    mov eax, ecx
+    shl eax, 12
+    or  eax, 0x07                   ; P=1, RW=1, U=1, A=0, D=0!
+    stosd
+    inc ecx
+    cmp ecx, 1024
+    jl .fill_pt19
+
+    ; Populate 24 cold code pages at 0x100000 + k*0x1000 (k=0..23):
+    ; Each page executes:
+    ;   mov dword [0x120000 + k*0x1000], eax  (dirty PTE A/D WB + fills SQ!)
+    ;   add eax, 0x11111111
+    ;   ret
+    xor ecx, ecx
+.gen_pages19:
+    mov edi, ecx
+    shl edi, 12
+    add edi, 0x100000               ; code page VA = 0x100000 + k*0x1000
+    mov ebx, ecx
+    shl ebx, 12
+    add ebx, 0x120000               ; data page VA = 0x120000 + k*0x1000 (starts A=0,D=0!)
+    ; C7/89 05 <addr32> = mov [addr32], eax (A3 <imm32>)
+    mov byte  [edi + 0], 0xA3
+    mov dword [edi + 1], ebx
+    ; Second store to fill SQ right before next cold L1I fetch: mov [addr32+4], ecx (89 0D <imm32>)
+    mov byte  [edi + 5], 0x89
+    mov byte  [edi + 6], 0x0D
+    lea edx, [ebx + 4]
+    mov dword [edi + 7], edx
+    ; add eax, 0x11111111 (05 11 11 11 11)
+    mov byte  [edi + 11], 0x05
+    mov dword [edi + 12], 0x11111111
+    ; ret (C3)
+    mov byte  [edi + 16], 0xC3
+    inc ecx
+    cmp ecx, 24
+    jl .gen_pages19
+
+    ; Enable paging (CR0.PG=1)
+    mov eax, 0x30000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+    jmp 0x08:.pg_on19
+.pg_on19:
+    ; Run 2 passes across all 24 cold pages with async IRQs active!
+    mov dword [0x2C600], 0
+    mov al, 67
+    out 0xF3, al
+    mov al, 0x20
+    out 0xF0, al
+    sti
+
+    mov eax, 0x00000001
+    mov ebp, 2
+.pass_loop19:
+    xor ecx, ecx
+.page_loop19:
+    ; Issue back-to-back stores to SQ right before calling cold I-TLB + L1I miss page!
+    mov [0x2C620], eax
+    mov [0x2C624], ecx
+    mov ebx, ecx
+    shl ebx, 12
+    add ebx, 0x100000
+    call ebx
+    inc ecx
+    cmp ecx, 24
+    jl .page_loop19
+    dec ebp
+    jnz .pass_loop19
+    cli
+
+    ; Verify eax = 1 + 48 * 0x11111111 = 0x33333331 (mod 2^32: 48*0x11111111 = 0x333333330 -> 0x33333330 + 1)
+    cmp eax, 0x33333331
+    jne fail_19_sum
+
+    ; Verify PDE[0] has A=1 written back via SM_ST_DONE
+    test dword [0x30000], 0x20
+    jz fail_19_pde_a
+
+    ; Verify every code page PTE (0x100..0x117) has A=1 and every data page PTE (0x120..0x137) has A=1 & D=1!
+    xor ecx, ecx
+.chk_ptes19:
+    mov eax, [0x31000 + 0x100*4 + ecx*4]
+    test eax, 0x20                  ; A=1 on code page
+    jz fail_19_code_a
+    mov eax, [0x31000 + 0x120*4 + ecx*4]
+    and eax, 0x60                   ; A=1 & D=1 on written data page
+    cmp eax, 0x60
+    jne fail_19_data_ad
+    ; Verify final stored value at data page + 4 equals ecx!
+    mov ebx, ecx
+    shl ebx, 12
+    cmp [0x120004 + ebx], ecx
+    jne fail_19_data_val
+    inc ecx
+    cmp ecx, 24
+    jl .chk_ptes19
+
+    mov eax, 0xCAFE0019
+    xor edx, edx
+    EXIT_OK
+
+irq_isr19:
+    push eax
+    push edx
+    inc dword [0x2C600]
+    mov eax, [0x2C600]
+    imul eax, eax, 11
+    and al, 0x1F
+    add al, 193                     ; prime-spaced 193..224 cycle intervals (> full PG=1 ISR!)
+    out 0xF3, al
+    mov al, 0x20
+    out 0xF0, al
+    pop edx
+    pop eax
+    iretd
+
+fail_19_mv:       mov edx, 0x1901
+    EXIT_OK
+fail_19_irq_cnt:  mov edx, 0x1902
+    EXIT_OK
+fail_19_mv_sum:   mov edx, 0x1903
+    EXIT_OK
+fail_19_sum:      mov edx, 0x1904
+    EXIT_OK
+fail_19_pde_a:    mov edx, 0x1905
+    EXIT_OK
+fail_19_code_a:   mov edx, 0x1906
+    EXIT_OK
+fail_19_data_ad:  mov edx, 0x1907
+    EXIT_OK
+fail_19_data_val: mov edx, 0x1908
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w19_deadlock_guards_and_ptw_sm_st_done", asm, max_cycles=800000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0019, f"W19 failed: {regs}"
+    print("  PASS  [W19] mem_viol+fused-Jcc+IRQ 3-way guard + SQ/L1I-snoop/PTW-SM_ST_DONE storm")
+
+
+# ============================================================================
+# [W20] Batch #5 Standard IA-32 / Win98 Regression Suite:
+#   (A) Sticky to_v86_q guard: PM->V86 IRETD -> #GP trap -> Ring-0->Ring-3 RETF
+#       (NO intervening PM->PM IRETD; must enter Ring-3 PM, NOT bogus V86!)
+#   (B) V86 IRETD with tempEIP > 0xFFFF -> #GP(0) at CPL=0 (atomic, VM stays 0)
+#   (C) Atomic cross-page CMPXCHG8B: RO upper page -> #PF(CR2=p1), lower dword untouched
+#   (D) Cross-page ENTER alloc, nest=3: zero sq_xpage deadlock, exact display + frame
+#   (E) Dynamic hammock at CS.limit boundary: #GP(0) at slot 1 without BPU corruption
+#   (F) Ring-3 CPL>IOPL REP INSW with IOPB + 32-entry DTLB victim eviction pressure
+# ============================================================================
+def test_w20_batch5_v86_retf_cx8_enter_ins():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    ; Prepare 32-bit TSS at 0x22000 (ESP0=0x28000, SS0=0x0010, IOPB=0x68)
+    mov edi, 0x22000
+    xor eax, eax
+    mov ecx, 64
+    rep stosd
+    mov dword [0x22004], 0x00028000 ; ESP0
+    mov word  [0x22008], 0x0010     ; SS0
+    mov word  [0x22066], 0x0068     ; IOPB offset = 0x68 (TSS limit = 0xFF)
+    ; Allow port 0x40..0x41 (bits 0..1 of IOPB byte 8 = 0), deny port 0x42 (bit 2 = 1)
+    mov byte  [0x22068 + 8], 0x04
+    mov byte  [0x220FF], 0xFF       ; IOPB terminator
+
+    mov ax, 0x0028                  ; GDT[5] = TSS
+    ltr ax
+
+    ; Patch 32-bit Ring-3 Call Gate at GDT[7] (0x38 -> selector 0x3B) targeting cg_r0_return
+    mov eax, cg_r0_return
+    mov word [gdt + 0x38 + 0], ax
+    mov word [gdt + 0x38 + 2], 0x0008
+    mov word [gdt + 0x38 + 4], 0xEC00 ; P=1, DPL=3, 32-bit Call Gate, param_cnt=0
+    shr eax, 16
+    mov word [gdt + 0x38 + 6], ax
+
+    SET_IDT 13, gp_isr20
+    SET_IDT 14, pf_isr20
+
+    ; Copy tiny V86 stub to 0x4000:0000 (linear 0x40000)
+    mov esi, v86_stub20
+    mov edi, 0x40000
+    mov ecx, v86_stub20_end - v86_stub20
+    rep movsb
+
+    ; ========================================================================
+    ; (A) Sticky to_v86_q: IRETD into V86 -> #GP -> immediate Ring-0->Ring-3 RETF!
+    ; ========================================================================
+    mov dword [0x2C700], 1          ; phase = 1 (expect V86 INT 0x21 -> #GP)
+    mov dword [0x2C704], 0          ; r3_reached flag
+    push dword 0x5003               ; GS
+    push dword 0x5002               ; FS
+    push dword 0x5000               ; DS
+    push dword 0x5001               ; ES
+    push dword 0x6000               ; SS
+    push dword 0x0200               ; SP
+    push dword 0x00020002           ; EFLAGS: VM=1, IOPL=0
+    push dword 0x4000               ; CS
+    push dword 0x0000               ; EIP
+    iretd                           ; sets to_v86_q = 1 inside sys_unit!
+
+r3_after_v86_retf:
+    ; MUST be running in Ring-3 32-bit Protected Mode (CPL=3, VM=0, CS=0x1B, SS=0x23)!
+    mov ax, cs
+    cmp ax, 0x001B
+    jne fail_20_a_cs
+    mov ax, ss
+    cmp ax, 0x0023
+    jne fail_20_a_ss
+    cmp esp, 0x00038000
+    jne fail_20_a_esp
+    pushfd
+    pop eax
+    test eax, 0x00020000            ; VM bit MUST be 0!
+    jnz fail_20_a_vm
+    mov dword [0x2C704], 0xA5A50001
+    ; Return to Ring-0 via Call Gate 0x003B:0
+    call dword 0x003B:0x00000000
+    jmp fail_20_a_ret
+
+after_part_a:
+    cmp dword [0x2C704], 0xA5A50001
+    jne fail_20_a_flag
+
+    ; ========================================================================
+    ; (B) V86 IRETD with tempEIP > 0xFFFF -> #GP(0) at CPL=0 (VM stays 0!)
+    ; ========================================================================
+    mov dword [0x2C700], 2          ; phase = 2 (expect #GP(0) on v86_bad_eip_site)
+    mov dword [0x2C708], 0
+    mov ebp, esp
+    push dword 0x5003               ; GS
+    push dword 0x5002               ; FS
+    push dword 0x5000               ; DS
+    push dword 0x5001               ; ES
+    push dword 0x6000               ; SS
+    push dword 0x0200               ; SP
+    push dword 0x00020002           ; EFLAGS: VM=1
+    push dword 0x4000               ; CS
+    push dword 0x00010010           ; EIP > 0xFFFF -> MUST #GP(0)!
+v86_bad_eip_site:
+    iretd
+    jmp fail_20_b_nofault
+after_part_b:
+    add esp, 36                     ; clean up the 9-dword V86 frame left intact on stack
+    cmp esp, ebp
+    jne fail_20_b_esp
+    cmp dword [0x2C708], 1
+    jne fail_20_b_cnt
+    pushfd
+    pop eax
+    test eax, 0x00020000
+    jnz fail_20_b_vm
+
+    ; ========================================================================
+    ; Enable 4 KiB Paging (identity-map 0..4 MiB, U=1, RW=1, P=1) + CR0.WP=1
+    ; ========================================================================
+    mov edi, 0x50000
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    mov dword [0x50000], 0x00051007 ; PDE[0] -> PT0 @ 0x51000 (U=1, RW=1, P=1)
+    mov edi, 0x51000
+    xor ecx, ecx
+.fill_pt20:
+    mov eax, ecx
+    shl eax, 12
+    or  eax, 0x00000007             ; U=1, RW=1, P=1
+    mov [edi + ecx*4], eax
+    inc ecx
+    cmp ecx, 1024
+    jl .fill_pt20
+    mov eax, 0x50000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80010000             ; PG=1, WP=1
+    mov cr0, eax
+    jmp .pg20_on
+.pg20_on:
+
+    ; ========================================================================
+    ; (C) Atomic cross-page CMPXCHG8B at 0x100FFC (p0 RW, p1 RO -> #PF, p0 untouched!)
+    ; ========================================================================
+    mov dword [0x100FFC], 0x11223344
+    mov dword [0x101000], 0x55667788
+    and dword [0x51000 + 0x101*4], ~0x00000002 ; page 0x101000 -> RO!
+    invlpg [0x101000]
+
+    mov dword [0x2C700], 3          ; phase = 3 (expect #PF CR2=0x101000)
+    mov dword [0x2C70C], 0
+    mov eax, 0x11223344
+    mov edx, 0x55667788
+    mov ebx, 0xAABBCCDD
+    mov ecx, 0xEEFF0011
+    cmpxchg8b [0x100FFC]
+    jnz fail_20_c_zf
+    cmp dword [0x2C70C], 1
+    jne fail_20_c_pfcnt
+    cmp dword [0x100FFC], 0xAABBCCDD
+    jne fail_20_c_lo
+    cmp dword [0x101000], 0xEEFF0011
+    jne fail_20_c_hi
+
+    ; ========================================================================
+    ; (D) Cross-page ENTER 16, 3 (ESP=0x103002 -> push crosses 0x102FFF/0x103000!)
+    ; ========================================================================
+    mov dword [0x2C720], esp        ; save Ring-0 stack
+    mov dword [0x2C724], ebp
+    mov dword [0x10301C], 0xDEAD0001
+    mov dword [0x103018], 0xDEAD0002
+    mov ebp, 0x00103020
+    mov esp, 0x00103002
+    enter 16, 3
+    cmp ebp, 0x00102FFE
+    jne fail_20_d_ebp
+    cmp esp, 0x00102FE2             ; 0x102FFE - 4*3 - 16 = 0x102FE2
+    jne fail_20_d_esp
+    cmp dword [0x102FFE], 0x00103020
+    jne fail_20_d_oldbp
+    cmp dword [0x102FFA], 0xDEAD0001
+    jne fail_20_d_disp1
+    cmp dword [0x102FF6], 0xDEAD0002
+    jne fail_20_d_disp2
+    cmp dword [0x102FF2], 0x00102FFE
+    jne fail_20_d_ft
+    mov esp, [0x2C720]
+    mov ebp, [0x2C724]
+
+    ; ========================================================================
+    ; (E) Dynamic Hammock at CS.limit boundary (CS=0x30: base=0x48000, limit=0xFF)
+    ;     Offset 0xFA: xor eax,eax (2B); 0xFC: nop; nop; 0xFE: jnz +3 (75 03);
+    ;     Offset 0x100 (PAST limit!): add eax, 1 (83 C0 01); 0x103: retf
+    ; ========================================================================
+    mov byte [0x480FA], 0x31        ; xor eax, eax
+    mov byte [0x480FB], 0xC0
+    mov byte [0x480FC], 0x90        ; nop
+    mov byte [0x480FD], 0x90        ; nop
+    mov byte [0x480FE], 0x75        ; jnz +3 (not taken -> falls to 0x100 past limit!)
+    mov byte [0x480FF], 0x03
+    mov byte [0x48100], 0x83        ; add eax, 1 (past CS.limit=0xFF!)
+    mov byte [0x48101], 0xC0
+    mov byte [0x48102], 0x01
+    mov byte [0x48103], 0xCB        ; retf
+
+    mov dword [0x2C700], 4          ; phase = 4 (expect #GP(0) at 0x30:0x100)
+    mov dword [0x2C710], 0
+    call dword 0x0030:0x000000FA
+after_part_e:
+    cmp dword [0x2C710], 1
+    jne fail_20_e_cnt
+    test eax, eax                   ; add eax, 1 MUST NOT have executed!
+    jnz fail_20_e_eax
+
+    ; ========================================================================
+    ; (F) Ring-3 CPL=3 > IOPL=0 REP INSW with IOPB + 32-entry DTLB pressure!
+    ; ========================================================================
+    ; Evict TSS page 0x22000 from DTLB so UOP_IN MUST walk PT for IOPB!
+    invlpg [0x22000]
+    ; Zero destination buffer at 0x110000
+    mov edi, 0x110000
+    xor eax, eax
+    mov ecx, 16
+    rep stosd
+    mov dword [0x2C700], 5          ; phase = 5 (expect #GP(0) on denied port 0x42 only)
+    mov dword [0x2C714], 0
+
+    ; Enter Ring-3 via IRETD (IOPL=0, VM=0)
+    mov ax, 0x0023
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    push dword 0x0023               ; SS
+    push dword 0x00039000           ; ESP
+    push dword 0x00000002           ; EFLAGS: IOPL=0, VM=0
+    push dword 0x001B               ; CS
+    push dword r3_rep_insw_test     ; EIP
+    iretd
+
+r3_rep_insw_test:
+    ; Touch 32 distinct user pages 0x110000..0x12F000 (with writes so D=1) to position
+    ; 0x110000 at dtlb[dtlb_rr_q] (exact victim slot if IOPB walk allocated into DTLB!)
+    xor ecx, ecx
+.fill_dtlb20:
+    mov eax, ecx
+    shl eax, 12
+    mov dword [0x110000 + eax + 64], ecx
+    inc ecx
+    cmp ecx, 32
+    jl .fill_dtlb20
+
+    ; Now execute REP INSW on ALLOWED port 0x40 into 0x110000 (8 words = 16 bytes)!
+    cld
+    mov edi, 0x110000
+    mov dx, 0x0040
+    mov ecx, 8
+    rep insw
+    cmp ecx, 0
+    jne fail_20_f_ecx
+    cmp edi, 0x00110010
+    jne fail_20_f_edi
+
+    ; Now attempt INSW on DENIED port 0x42 (IOPB bit 2 = 1) -> MUST #GP(0) atomically!
+    mov edi, 0x110020
+    mov dx, 0x0042
+    mov ecx, 4
+r3_insw_deny_site:
+    rep insw
+    jmp fail_20_f_nofault
+r3_after_deny:
+    cmp ecx, 4
+    jne fail_20_f_deny_ecx
+    cmp edi, 0x00110020
+    jne fail_20_f_deny_edi
+    ; Return to Ring-0 via Call Gate 0x003B:0
+    call dword 0x003B:0x00000000
+    jmp fail_20_f_ret
+
+after_part_f:
+    cmp dword [0x2C714], 1
+    jne fail_20_f_gpcnt
+
+    mov eax, 0xCAFE0020
+    xor edx, edx
+    EXIT_OK
+
+; ----------------------------------------------------------------------------
+; Call Gate target (Ring-3 -> Ring-0)
+; ----------------------------------------------------------------------------
+cg_r0_return:
+    mov ax, 0x0010
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov esp, 0x0001F000
+    cmp dword [0x2C700], 1
+    je after_part_a
+    cmp dword [0x2C700], 5
+    je after_part_f
+    jmp fail_20_cg
+
+; ----------------------------------------------------------------------------
+; #GP(13) Handler
+; ----------------------------------------------------------------------------
+gp_isr20:
+    push eax
+    mov ax, 0x0010
+    mov ds, ax
+    mov es, ax
+    pop eax
+    cmp dword [0x2C700], 1
+    je .gp_phase1
+    cmp dword [0x2C700], 2
+    je .gp_phase2
+    cmp dword [0x2C700], 4
+    je .gp_phase4
+    cmp dword [0x2C700], 5
+    je .gp_phase5
+    jmp fail_20_gp_unexp
+
+.gp_phase1:
+    ; Just trapped from V86 INT 0x21 (with NO PM->PM IRETD!).
+    ; Immediately execute outer-privilege RETF to Ring-3 PM!
+    mov ax, 0x0023
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    push dword 0x0023               ; outer SS (Ring 3)
+    push dword 0x00038000           ; outer ESP
+    push dword 0x001B               ; outer CS (Ring 3)
+    push dword r3_after_v86_retf    ; outer EIP
+    retf
+
+.gp_phase2:
+    ; V86 IRETD with tempEIP > 0xFFFF -> #GP(0) at v86_bad_eip_site!
+    cmp dword [esp + 0], 0
+    jne fail_20_b_err
+    cmp dword [esp + 4], v86_bad_eip_site
+    jne fail_20_b_eip
+    inc dword [0x2C708]
+    mov dword [esp + 4], after_part_b
+    add esp, 4
+    iretd
+
+.gp_phase4:
+    ; Hammock at CS.limit: #GP(0) at 0x30:0x100
+    cmp dword [esp + 0], 0
+    jne fail_20_e_err
+    cmp dword [esp + 4], 0x00000100
+    jne fail_20_e_eip
+    cmp word  [esp + 8], 0x0030
+    jne fail_20_e_cs
+    inc dword [0x2C710]
+    ; Return cleanly to CS=0x08:after_part_e (skipping truncated segment's call frame!)
+    mov dword [esp + 4], after_part_e
+    mov dword [esp + 8], 0x0008
+    add esp, 4
+    iretd
+
+.gp_phase5:
+    ; Denied port 0x42 in Ring-3 REP INSW -> #GP(0) at r3_insw_deny_site
+    cmp dword [esp + 0], 0
+    jne fail_20_f_err
+    cmp dword [esp + 4], r3_insw_deny_site
+    jne fail_20_f_eip
+    inc dword [0x2C714]
+    mov dword [esp + 4], r3_after_deny
+    mov ax, 0x0023
+    mov ds, ax
+    mov es, ax
+    add esp, 4
+    iretd
+
+; ----------------------------------------------------------------------------
+; #PF(14) Handler (Subtest C atomic cross-page CMPXCHG8B)
+; ----------------------------------------------------------------------------
+pf_isr20:
+    cmp dword [0x2C700], 3
+    jne fail_20_pf_unexp
+    push eax
+    mov eax, cr2
+    cmp eax, 0x00101000
+    jne fail_20_c_cr2
+    mov eax, [esp + 4]              ; err code: W=1, P=1 -> (err & 3) == 3
+    and eax, 3
+    cmp eax, 3
+    jne fail_20_c_pferr
+    ; CRITICAL ATOMICITY CHECK: low dword on writable page 0x100000 MUST STILL BE 0x11223344!
+    cmp dword [0x100FFC], 0x11223344
+    jne fail_20_c_torn
+    inc dword [0x2C70C]
+    ; Make page 0x101000 writable so CMPXCHG8B succeeds on retry!
+    or dword [0x51000 + 0x101*4], 0x00000002
+    invlpg [0x101000]
+    pop eax
+    add esp, 4
+    iretd
+
+BITS 16
+v86_stub20:
+    int 0x21                        ; IOPL=0 -> #GP(0) into Ring-0!
+    hlt
+v86_stub20_end:
+
+BITS 32
+fail_20_a_cs:       mov edx, 0x2001
+    EXIT_OK
+fail_20_a_ss:       mov edx, 0x2002
+    EXIT_OK
+fail_20_a_esp:      mov edx, 0x2003
+    EXIT_OK
+fail_20_a_vm:       mov edx, 0x2004
+    EXIT_OK
+fail_20_a_ret:      mov edx, 0x2005
+    EXIT_OK
+fail_20_a_flag:     mov edx, 0x2006
+    EXIT_OK
+fail_20_b_nofault:  mov edx, 0x2010
+    EXIT_OK
+fail_20_b_esp:      mov edx, 0x2011
+    EXIT_OK
+fail_20_b_cnt:      mov edx, 0x2012
+    EXIT_OK
+fail_20_b_vm:       mov edx, 0x2013
+    EXIT_OK
+fail_20_b_err:      mov edx, 0x2014
+    EXIT_OK
+fail_20_b_eip:      mov edx, 0x2015
+    EXIT_OK
+fail_20_c_zf:       mov edx, 0x2020
+    EXIT_OK
+fail_20_c_pfcnt:    mov edx, 0x2021
+    EXIT_OK
+fail_20_c_lo:       mov edx, 0x2022
+    EXIT_OK
+fail_20_c_hi:       mov edx, 0x2023
+    EXIT_OK
+fail_20_c_cr2:      mov edx, 0x2024
+    EXIT_OK
+fail_20_c_pferr:    mov edx, 0x2025
+    EXIT_OK
+fail_20_c_torn:     mov edx, 0x2026
+    EXIT_OK
+fail_20_d_ebp:      mov edx, 0x2030
+    EXIT_OK
+fail_20_d_esp:      mov edx, 0x2031
+    EXIT_OK
+fail_20_d_oldbp:    mov edx, 0x2032
+    EXIT_OK
+fail_20_d_disp1:    mov edx, 0x2033
+    EXIT_OK
+fail_20_d_disp2:    mov edx, 0x2034
+    EXIT_OK
+fail_20_d_ft:       mov edx, 0x2035
+    EXIT_OK
+fail_20_e_cnt:      mov edx, 0x2040
+    EXIT_OK
+fail_20_e_eax:      mov edx, 0x2041
+    EXIT_OK
+fail_20_e_err:      mov edx, 0x2042
+    EXIT_OK
+fail_20_e_eip:      mov edx, 0x2043
+    EXIT_OK
+fail_20_e_cs:       mov edx, 0x2044
+    EXIT_OK
+fail_20_f_ecx:      mov edx, 0x2050
+    EXIT_OK
+fail_20_f_edi:      mov edx, 0x2051
+    EXIT_OK
+fail_20_f_nofault:  mov edx, 0x2052
+    EXIT_OK
+fail_20_f_deny_ecx: mov edx, 0x2053
+    EXIT_OK
+fail_20_f_deny_edi: mov edx, 0x2054
+    EXIT_OK
+fail_20_f_ret:      mov edx, 0x2055
+    EXIT_OK
+fail_20_f_gpcnt:    mov edx, 0x2056
+    EXIT_OK
+fail_20_f_err:      mov edx, 0x2057
+    EXIT_OK
+fail_20_f_eip:      mov edx, 0x2058
+    EXIT_OK
+fail_20_cg:         mov edx, 0x2060
+    EXIT_OK
+fail_20_gp_unexp:   mov edx, 0x2061
+    EXIT_OK
+fail_20_pf_unexp:   mov edx, 0x2062
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000           ; 0x00 null
+    dq 0x00CF9A000000FFFF           ; 0x08 Ring-0 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 Ring-0 32-bit flat data
+    dq 0x00CFFA000000FFFF           ; 0x18 Ring-3 32-bit flat code (0x1B)
+    dq 0x00CFF2000000FFFF           ; 0x20 Ring-3 32-bit flat data (0x23)
+    dq 0x00008902200000FF           ; 0x28 32-bit TSS @ 0x22000, lim=0xFF
+    dq 0x00409A04800000FF           ; 0x30 Ring-0 32-bit code @ 0x48000, lim=0xFF (G=0, D=1)
+    dq 0x0000000000000000           ; 0x38 Call Gate (patched at runtime -> 0x3B)
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w20_batch5_v86_retf_cx8_enter_ins", asm, max_cycles=400000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0020, f"W20 failed: {regs}"
+    print("  PASS  [W20] Sticky to_v86_q + V86 EIP>#GP + atomic cross-page CMPXCHG8B + ENTER + CS.limit hammock + REP INSW IOPB")
+
+
+def test_w21_mmio_smc_ordering():
+    """[W21] Non-speculative read-sensitive MMIO load ordering across SMC Bloom alias & real RAM SMC.
+    Regression for Win98 S3MM.DRV @ 0x178E8 (mov word [fs:0xBEE8], 0xF006; mov ax, [fs:0xBEE8]):
+      (A) Execute code at physical 0x0100_BEE0 (exact 4-hash SMC Bloom alias of 0xE100_BEE8!),
+          then 3x back-to-back MMIO store+load on 0xE100_BEE8 -> must NOT trigger bogus SMC flush
+          and must execute each MMIO read strictly ONCE (0xE006 each time, rd_cnt == 3)!
+      (B) Real RAM self-modifying code immediately followed by read-sensitive MMIO load ->
+          mmio_rob_head_v must hold off the MMIO load while smc_st != SMC_IDLE so the MMIO
+          load does NOT execute speculatively before smc_flush_fire (returns 0xE006, rd_cnt == 4)!
+    """
+    asm = PM32_PROLOG + r"""
+    ENTER_PM32
+
+    ; (A) Populate exact 4-hash SMC Bloom alias of 0xE100_BEE8 at physical RAM 0x0100_BEE0
+    mov byte [0x0100BEE0], 0xC3      ; RET
+    call 0x0100BEE0
+
+    ; 3x back-to-back write sel=6 -> read [0xE100_BEE8] (auto-increments sel on each read!)
+    mov word [0xE100BEE8], 0xF006
+    movzx eax, word [0xE100BEE8]
+    cmp eax, 0xE006
+    jne fail_21_a1
+
+    mov word [0xE100BEE8], 0xF006
+    movzx eax, word [0xE100BEE8]
+    cmp eax, 0xE006
+    jne fail_21_a2
+
+    mov word [0xE100BEE8], 0xF006
+    movzx eax, word [0xE100BEE8]
+    cmp eax, 0xE006
+    jne fail_21_a3
+
+    ; Verify exact bus read count == 3 (zero speculative / double reads!)
+    mov eax, [0xE100BEEC]
+    cmp eax, 3
+    jne fail_21_cnt3
+
+    ; (B) Real RAM SMC immediately before read-sensitive MMIO load!
+    ;     Warm smc_tgt into L1I & Bloom filter first, then self-modify it right before MMIO load!
+    call smc_helper
+    mov word [0xE100BEE8], 0xF006
+    mov byte [smc_patch_loc], 0x90   ; real RAM SMC! triggers SMC_DRAIN -> SMC_SNOOP -> flush!
+smc_patch_loc:
+    nop                              ; re-fetched after SMC flush
+    movzx eax, word [0xE100BEE8]     ; MUST NOT execute during SMC_DRAIN/SMC_SNOOP!
+    cmp eax, 0xE006
+    jne fail_21_b
+
+    ; Verify total bus read count == 4 (strictly 1 read across real RAM SMC flush!)
+    mov eax, [0xE100BEEC]
+    cmp eax, 4
+    jne fail_21_cnt4
+
+    ; (C) Real RAM SMC right before a 16-bit PM [fs:0xBEE8] write+read (exact S3MM.DRV pattern!)
+    mov ax, 0x18                     ; FS.base = 0xE100_0000
+    mov fs, ax
+    mov word [fs:0xBEE8], 0xF006
+    mov byte [smc_patch_loc2], 0x90
+smc_patch_loc2:
+    nop
+    movzx eax, word [fs:0xBEE8]
+    cmp eax, 0xE006
+    jne fail_21_c
+
+    mov eax, [0xE100BEEC]
+    cmp eax, 5
+    jne fail_21_cnt5
+
+    xor edx, edx
+    mov eax, 0xCAFE0021
+    EXIT_OK
+
+smc_helper:
+    nop
+    ret
+
+fail_21_a1:   mov edx, 0x2101
+    EXIT_OK
+fail_21_a2:   mov edx, 0x2102
+    EXIT_OK
+fail_21_a3:   mov edx, 0x2103
+    EXIT_OK
+fail_21_cnt3: mov edx, 0x2104
+    EXIT_OK
+fail_21_b:    mov edx, 0x2105
+    EXIT_OK
+fail_21_cnt4: mov edx, 0x2106
+    EXIT_OK
+fail_21_c:    mov edx, 0x2107
+    EXIT_OK
+fail_21_cnt5: mov edx, 0x2108
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+    dq 0xE10092000000FFFF           ; 0x18 16-bit data, base 0xE100_0000, lim 64K
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w21_mmio_smc_ordering", asm, max_cycles=300000, extra_args=["--mmio-test"])
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0021, f"W21 failed: {regs}"
+    print("  PASS  [W21] Read-sensitive MMIO load ordering across SMC Bloom alias & real RAM SMC flush")
+
+
+def main():
+    if not os.path.exists(TB):
+        print(f"Building {TB}...", flush=True)
+        r = subprocess.run(["make", "build"], cwd=ROOT)
+        if r.returncode != 0:
+            sys.exit(r.returncode)
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W21) ===")
+    test_w1_v86_monitor()
+    test_w2_ldt_callgate_nullseg()
+    test_w3_guard_page_stack()
+    test_w4_bitmap_bound_into()
+    test_w5_pm16_krnl386_thunk()
+    test_w6_async_irq_ooo_fpu_stress()
+    test_w7_cross_page_sq_fwd_and_viol()
+    test_w8_win98_int20_smc_storm()
+    test_w9_krnl386_0fff_ud()
+    test_w10_uop_cache_coherence()
+    test_w11_near_branch_cs_limit_gp()
+    test_w12_hammock_movzx_13b_dfe()
+    test_w13_cross_page_load_viol_and_false_fwd()
+    test_w14_ring3_int_fault_and_retf16_esp_hi()
+    test_w15_ftb_stale_no_phantom_pf()
+    test_w16_cold_code_smc_and_sq_coherence()
+    test_w17_atomic_frstor_arpl_v86_conf_and_4m_pse()
+    test_w18_async_irq_pipe_freeze_and_pse_overlap()
+    test_w19_deadlock_guards_and_ptw_sm_st_done()
+    test_w20_batch5_v86_retf_cx8_enter_ins()
+    test_w21_mmio_smc_ordering()
+    print("=== ALL 21/21 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+
+
+if __name__ == "__main__":
+    main()

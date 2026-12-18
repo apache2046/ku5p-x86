@@ -46,6 +46,7 @@ endmodule
 module bpu (
   input  logic                               clk,
   input  logic                               rst,
+  input  logic                               bpu_flush,
 
   // F1 Fetch-Time Prediction (combinational, drives next-cycle F1 PC)
   input  logic [31:0]                        f1_pc,
@@ -955,6 +956,14 @@ module bpu (
             ras_tos <= ras_prev[ras_tos];
           end
         end
+      end
+
+      // Flush FTB & RAS on CS/CR3/CPL/SMC context switches so stale Ring-0/32-bit
+      // targets cannot false-hit or poison 16-bit/Ring-3/V86 instruction fetches.
+      if (bpu_flush) begin
+        ftb_val0 <= '0;
+        ftb_val1 <= '0;
+        ras_tos  <= '0;
       end
     end
   end

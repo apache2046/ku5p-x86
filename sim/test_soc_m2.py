@@ -257,18 +257,66 @@ dw 0xAA55
         return mbr
 
 
+def needs_rebuild(target, deps):
+    if not os.path.exists(target):
+        return True
+    t_mtime = os.path.getmtime(target)
+    return any(os.path.getmtime(os.path.join(ROOT, d)) > t_mtime for d in deps)
+
+
+def test_t0_vivado_casez_lint():
+    """Guard against Vivado 2025.2 synth_design silently dropping '?' wildcards
+    when mixed with exact literals in the same comma-separated casez item."""
+    print("\n>>> [T0] Vivado 2025.2 casez Mixed-Wildcard Safety Lint", flush=True)
+    bad = []
+    scan_dirs = [os.path.join(ROOT, "rtl"), os.path.join(ROOT, "soc")]
+    lit_wild_re = re.compile(r"\d*'[bBhHoO][0-9a-fA-F_]*\?")
+    lit_any_re = re.compile(r"\d*'[bBhHoOdD][0-9a-fA-F_?]+")
+    for base in scan_dirs:
+        for dp, dns, fns in os.walk(base):
+            dns[:] = [d for d in dns if d not in ("sim", "obj_dir")]
+            for fn in sorted(fns):
+                if not fn.endswith((".sv", ".v")):
+                    continue
+                fp = os.path.join(dp, fn)
+                raw = open(fp, errors="ignore").read()
+                # Strip single-line and block comments while preserving line count
+                cleaned = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), raw, flags=re.S)
+                cleaned = re.sub(r"//.*", "", cleaned)
+                # Inspect every casez (...) ... endcase block
+                for m in re.finditer(r"\bcasez\s*\([^)]*\)(.*?)\bendcase\b", cleaned, flags=re.S):
+                    body = m.group(1)
+                    base_line = cleaned[:m.start()].count("\n") + 1
+                    # Find comma-separated case labels ending with ':' (outside statements)
+                    for lm in re.finditer(r"((?:(?:\d*'[bBhHoOdD][0-9a-fA-F_?]+)\s*,\s*)+\d*'[bBhHoOdD][0-9a-fA-F_?]+)\s*:", body):
+                        lbl = lm.group(1)
+                        if lit_wild_re.search(lbl):
+                            items = lit_any_re.findall(lbl)
+                            if len(items) > 1:
+                                lno = base_line + body[:lm.start()].count("\n")
+                                rel = os.path.relpath(fp, ROOT)
+                                bad.append(f"{rel}:{lno}: comma-separated casez arm contains '?' wildcard: {lbl.strip()[:80]}")
+    if bad:
+        for b in bad:
+            print("  !!!", b)
+        raise SystemExit(1)
+    print("+++ PASSED [T0] 0 comma-mixed casez '?' wildcards across rtl/ and soc/")
+
+
 def test_t1_udp():
     print("\n>>> [T1] Gigabit Ethernet Pure-RTL UDP Disk + 4K Cache + HID + Console", flush=True)
-    if not os.path.exists(TB_UDP):
+    udp_deps = ["soc/net/udp_disk_hid_client.sv", "sim/tb_udp_client.cpp"]
+    if needs_rebuild(TB_UDP, udp_deps):
         r = subprocess.run([
             "verilator", "--cc", "--exe", "--build", "-j", "0", "-O3", "--x-assign", "0", "-Wall",
+            "-GRETRY_TICKS=24'd2000",
             "--top-module", "udp_disk_hid_client", "-Mdir", "sim/obj_udp",
             "-o", "../tb_udp_client", "soc/net/udp_disk_hid_client.sv", "sim/tb_udp_client.cpp"
         ], cwd=ROOT)
         assert r.returncode == 0
     r = subprocess.run([TB_UDP], cwd=ROOT, capture_output=True, text=True)
     print(r.stdout.strip())
-    if r.returncode != 0 or "ALL 7/7" not in r.stdout:
+    if r.returncode != 0 or "ALL 13/13" not in r.stdout:
         print(r.stderr)
         sys.exit(1)
 
@@ -320,7 +368,11 @@ def test_t2_soc_e2e():
 def test_t3_hdmi_av():
     print("\n>>> [T3] HDMI 1.4b 1280x720p60 Scaler + Direct-PCM 48 kHz Stereo Audio CDC", flush=True)
     tb_hdmi = os.path.join(ROOT, "sim", "tb_hdmi_av")
-    if not os.path.exists(tb_hdmi):
+    hdmi_deps = [
+        "soc/pc_video_scaler_720p.sv", "soc/pc_hdmi_av.sv", "sim/tb_hdmi_av.cpp",
+        "soc/vendor/hdmi/dvi_encoder.v", "soc/vendor/hdmi/hdmi_packets.sv"
+    ]
+    if needs_rebuild(tb_hdmi, hdmi_deps):
         r = subprocess.run([
             "verilator", "--cc", "--exe", "--build", "--no-timing", "-j", "0", "-O3", "--x-assign", "0",
             "-Wno-lint", "-Wno-GENUNNAMED", "-Wno-PROCASSINIT", "-Wno-UNOPTFLAT", "-Wno-DECLFILENAME",
@@ -337,7 +389,7 @@ def test_t3_hdmi_av():
         assert r.returncode == 0
     r = subprocess.run([tb_hdmi], cwd=ROOT, capture_output=True, text=True)
     print(r.stdout.strip())
-    if r.returncode != 0 or "ALL 4/4" not in r.stdout:
+    if r.returncode != 0 or "ALL 5/5" not in r.stdout:
         print(r.stderr)
         sys.exit(1)
 
@@ -604,6 +656,7 @@ def test_t4_s3_lfb_kbd_opl3():
 
 
 def main():
+    test_t0_vivado_casez_lint()
     test_t1_udp()
     test_t3_hdmi_av()
     test_t2_soc_e2e()

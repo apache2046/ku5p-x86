@@ -31,8 +31,9 @@ module ku5p_ddr4_bridge (
   input  logic         app_rdy,
   input  logic         app_wdf_rdy
 );
-  // ---- SoC Domain: latch request payload & toggle req_tog_soc ----
+  // ---- SoC Domain: latch request payload on T0, toggle req_tog_soc on T1 (+12.4ns settle!) ----
   logic         soc_busy_q;
+  logic         req_launch_q;
   logic         req_tog_soc;
   logic         wr_hold_q;
   logic [21:0]  addr_hold_q;
@@ -41,8 +42,9 @@ module ku5p_ddr4_bridge (
   (* ASYNC_REG = "TRUE" *) logic [2:0] ack_sync_soc;
   wire ack_pulse_soc = ack_sync_soc[2] ^ ack_sync_soc[1];
 
-  // ---- UI Domain: sync req_tog, issue MIG read/write, latch rdata & toggle ack_tog_ui ----
+  // ---- UI Domain: sync req_tog & soc_rst, issue PG150-clean MIG read/write, settle & toggle ack ----
   (* ASYNC_REG = "TRUE" *) logic [2:0] req_sync_ui;
+  (* ASYNC_REG = "TRUE" *) logic [1:0] soc_rst_ui_sync;
   wire req_pulse_ui = req_sync_ui[2] ^ req_sync_ui[1];
 
   logic         ack_tog_ui;
@@ -51,6 +53,7 @@ module ku5p_ddr4_bridge (
   always_ff @(posedge soc_clk) begin
     if (soc_rst) begin
       soc_busy_q   <= 1'b0;
+      req_launch_q <= 1'b0;
       req_tog_soc  <= 1'b0;
       wr_hold_q    <= 1'b0;
       addr_hold_q  <= 22'd0;
@@ -61,15 +64,21 @@ module ku5p_ddr4_bridge (
     end else begin
       ack_sync_soc <= {ack_sync_soc[1:0], ack_tog_ui};
       ram_ack      <= 1'b0;
+      req_launch_q <= 1'b0;
+
+      if (req_launch_q) begin
+        // Toggle 1 soc_clk cycle AFTER payload FFs settle -> >=12.4 ns guaranteed CDC setup!
+        req_tog_soc <= ~req_tog_soc;
+      end
 
       if (!soc_busy_q) begin
         // Gate with !ram_ack so back-to-back requests never re-fire on the ack cycle!
         if (ram_req && !ram_ack) begin
           soc_busy_q   <= 1'b1;
+          req_launch_q <= 1'b1;
           wr_hold_q    <= ram_wr;
           addr_hold_q  <= ram_line_addr;
           wdata_hold_q <= ram_wdata;
-          req_tog_soc  <= ~req_tog_soc;
         end
       end else if (ack_pulse_soc) begin
         soc_busy_q <= 1'b0;
@@ -79,43 +88,71 @@ module ku5p_ddr4_bridge (
     end
   end
 
-  typedef enum logic [1:0] {UI_IDLE, UI_WR, UI_RD_CMD, UI_RD_WAIT} ui_state_t;
+  // Strict Xilinx PG150 Sequential Write FSM:
+  //   UI_WR_WDF -> push write data first (PG150 allows data arbitrarily early; zero 2-cycle deadline!)
+  //   UI_WR_CMD -> push write command after WDF accepted -> toggle ack_tog_ui
+  // Never abort an active MIG transaction on soft soc_rst (drains cleanly to UI_IDLE so MIG's
+  // internal data_buf_addr_cnt_r & wr_data_indx_r pointers NEVER desync across soft resets!).
+  typedef enum logic [2:0] {
+    UI_IDLE    = 3'd0,
+    UI_WR_WDF  = 3'd1,
+    UI_WR_CMD  = 3'd2,
+    UI_RD_CMD  = 3'd3,
+    UI_RD_WAIT = 3'd4,
+    UI_RD_ACK  = 3'd5
+  } ui_state_t;
   ui_state_t ui_state;
-  logic      cmd_done_q, wdf_done_q;
   logic      req_pend_ui;
+  logic      tx_aborted_ui;
 
   always_ff @(posedge ui_clk) begin
     if (ui_rst) begin
-      req_sync_ui   <= 3'b000;
-      req_pend_ui   <= 1'b0;
-      ui_state      <= UI_IDLE;
-      cmd_done_q    <= 1'b0;
-      wdf_done_q    <= 1'b0;
-      ack_tog_ui    <= 1'b0;
-      rdata_hold_ui <= '0;
+      soc_rst_ui_sync <= 2'b11;
+      req_sync_ui     <= 3'b000;
+      req_pend_ui     <= 1'b0;
+      tx_aborted_ui   <= 1'b0;
+      ui_state        <= UI_IDLE;
+      ack_tog_ui      <= 1'b0;
+      rdata_hold_ui   <= '0;
     end else begin
-      req_sync_ui <= {req_sync_ui[1:0], req_tog_soc};
-      if (req_pulse_ui) req_pend_ui <= 1'b1;
+      soc_rst_ui_sync <= {soc_rst_ui_sync[0], soc_rst};
+
+      if (soc_rst_ui_sync[1]) begin
+        // Soft reset active in soc_clk: resync toggles & drop queued work, but NEVER abort MIG mid-op!
+        req_sync_ui <= 3'b000;
+        req_pend_ui <= 1'b0;
+        if (ui_state == UI_IDLE) begin
+          ack_tog_ui    <= 1'b0;
+          tx_aborted_ui <= 1'b0;
+        end else begin
+          tx_aborted_ui <= 1'b1;
+        end
+      end else begin
+        req_sync_ui <= {req_sync_ui[1:0], req_tog_soc};
+        if (req_pulse_ui) req_pend_ui <= 1'b1;
+      end
 
       case (ui_state)
         UI_IDLE: begin
-          cmd_done_q <= 1'b0;
-          wdf_done_q <= 1'b0;
-          if ((req_pend_ui || req_pulse_ui) && init_calib_complete) begin
-            req_pend_ui <= 1'b0;
-            ui_state    <= wr_hold_q ? UI_WR : UI_RD_CMD;
+          // Wait for req_pend_ui (extra +4.0 ns CDC settle margin) and ensure not in soft reset
+          if (req_pend_ui && !soc_rst_ui_sync[1] && init_calib_complete) begin
+            req_pend_ui   <= 1'b0;
+            tx_aborted_ui <= 1'b0;
+            ui_state      <= wr_hold_q ? UI_WR_WDF : UI_RD_CMD;
           end
         end
 
-        UI_WR: begin
-          logic next_cmd_done, next_wdf_done;
-          next_cmd_done = cmd_done_q || (!cmd_done_q && app_rdy);
-          next_wdf_done = wdf_done_q || (!wdf_done_q && app_wdf_rdy);
-          cmd_done_q   <= next_cmd_done;
-          wdf_done_q   <= next_wdf_done;
-          if (next_cmd_done && next_wdf_done) begin
-            ack_tog_ui <= ~ack_tog_ui;
-            ui_state   <= UI_IDLE;
+        UI_WR_WDF: begin
+          if (app_wdf_rdy)
+            ui_state <= UI_WR_CMD;
+        end
+
+        UI_WR_CMD: begin
+          if (app_rdy) begin
+            if (!tx_aborted_ui && !soc_rst_ui_sync[1])
+              ack_tog_ui <= ~ack_tog_ui;
+            tx_aborted_ui <= 1'b0;
+            ui_state      <= UI_IDLE;
           end
         end
 
@@ -127,9 +164,16 @@ module ku5p_ddr4_bridge (
         UI_RD_WAIT: begin
           if (app_rd_data_valid) begin
             rdata_hold_ui <= app_rd_data;
-            ack_tog_ui    <= ~ack_tog_ui;
-            ui_state      <= UI_IDLE;
+            ui_state      <= UI_RD_ACK;
           end
+        end
+
+        UI_RD_ACK: begin
+          // 1 ui_clk (+4.0 ns) pre-launch settle on rdata_hold_ui before toggling ack_tog_ui!
+          if (!tx_aborted_ui && !soc_rst_ui_sync[1])
+            ack_tog_ui <= ~ack_tog_ui;
+          tx_aborted_ui <= 1'b0;
+          ui_state      <= UI_IDLE;
         end
 
         default: ui_state <= UI_IDLE;
@@ -139,10 +183,10 @@ module ku5p_ddr4_bridge (
 
   // 128 MiB window at DDR4 base 0x0000_0000 (app_addr[28:0] step = 8 per 32B BL8)
   assign app_addr     = {4'b0000, addr_hold_q, 3'b000};
-  assign app_cmd      = (ui_state == UI_WR) ? 3'b000 : 3'b001;
-  assign app_en       = ((ui_state == UI_WR) && !cmd_done_q) || (ui_state == UI_RD_CMD);
+  assign app_cmd      = (ui_state == UI_WR_CMD) ? 3'b000 : 3'b001;
+  assign app_en       = (ui_state == UI_WR_CMD) || (ui_state == UI_RD_CMD);
   assign app_wdf_data = wdata_hold_q;
   assign app_wdf_mask = 32'd0;
-  assign app_wdf_wren = (ui_state == UI_WR) && !wdf_done_q;
+  assign app_wdf_wren = (ui_state == UI_WR_WDF);
   assign app_wdf_end  = app_wdf_wren;
 endmodule

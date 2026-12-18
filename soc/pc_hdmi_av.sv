@@ -20,6 +20,7 @@ module pc_hdmi_av_core (
   // Destination 720p60 Pixel Clock Domain (74.21875 MHz)
   input  logic               pix_clk,
   input  logic               pix_rst,
+  input  logic [4:0]         diag_status = 5'd0,
   output logic [29:0]        symbols,
   output logic [6:0][31:0]   hdmi_stats
 );
@@ -30,20 +31,21 @@ module pc_hdmi_av_core (
   logic [23:0] hdmi_rgb;
 
   pc_video_scaler_720p u_scaler (
-    .src_clk  (src_clk),
-    .src_rst  (src_rst),
-    .src_ce   (src_ce),
-    .src_de   (src_de),
-    .src_vs   (src_vs),
-    .src_rgb  (src_rgb),
-    .pix_clk  (pix_clk),
-    .pix_rst  (pix_rst),
-    .hdmi_x   (hdmi_x),
-    .hdmi_y   (hdmi_y),
-    .hdmi_de  (hdmi_de),
-    .hdmi_hs  (hdmi_hs),
-    .hdmi_vs  (hdmi_vs),
-    .hdmi_rgb (hdmi_rgb)
+    .src_clk     (src_clk),
+    .src_rst     (src_rst),
+    .src_ce      (src_ce),
+    .src_de      (src_de),
+    .src_vs      (src_vs),
+    .src_rgb     (src_rgb),
+    .pix_clk     (pix_clk),
+    .pix_rst     (pix_rst),
+    .diag_status (diag_status),
+    .hdmi_x      (hdmi_x),
+    .hdmi_y      (hdmi_y),
+    .hdmi_de     (hdmi_de),
+    .hdmi_hs     (hdmi_hs),
+    .hdmi_vs     (hdmi_vs),
+    .hdmi_rgb    (hdmi_rgb)
   );
 
   // ---- 2. 48 kHz Stereo PCM CDC (src_clk -> pix_clk via 3-FF Toggle) ----
@@ -169,6 +171,7 @@ module pc_hdmi_av (
   input  logic               pixel_clk_5x,
   input  logic               pixel_clk_2_5x,
   input  logic               pix_rst,
+  input  logic [4:0]         diag_status = 5'd0,
   output logic               tmds_clk_p,
   output logic               tmds_clk_n,
   output logic [2:0]         tmds_data_p,
@@ -189,6 +192,7 @@ module pc_hdmi_av (
     .aud_sample_r     (aud_sample_r),
     .pix_clk          (pix_clk),
     .pix_rst          (pix_rst),
+    .diag_status      (diag_status),
     .symbols          (symbols),
     .hdmi_stats       (hdmi_stats)
   );

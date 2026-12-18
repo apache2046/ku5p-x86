@@ -7,13 +7,14 @@ RTL := \
 	rtl/uop_cache.sv rtl/fetch_decode.sv rtl/sys_unit.sv rtl/mmu_tlb.sv rtl/ooo_backend.sv \
 	rtl/x86_k62_top.sv
 
-.PHONY: help lint build smoke test fuzz test-sys test-paging test-soc perf-sys probes bench bench-full soc-build clean
+.PHONY: help lint build ut smoke test fuzz test-sys test-paging test-soc perf-sys probes bench bench-full soc-build clean
 
 help:
 	@echo "Targets:"
 	@echo "  make lint        - Verilator -Wall zero-warning lint"
 	@echo "  make build       - Compile Verilator simulator (sim/tb_k62)"
 	@echo "  make soc-build   - Compile standalone PC SoC Verilator simulator (soc/sim/tb_pc_soc)"
+	@echo "  make ut          - Fast standalone module UTs (Vivado lint, len_dec, DDR4 CDC, UDP, HDMI, F0)"
 	@echo "  make smoke       - Rebuild + Tier F0 unit (5) + F1 conformance (33)"
 	@echo "  make test        - Rebuild + F0 + F1 + F2 fast Unicorn fuzz (151)"
 	@echo "  make fuzz        - Rebuild + F0 + F1 + F2 FULL Unicorn fuzz (459)"
@@ -45,7 +46,11 @@ soc-build:
 		-DSIMULATION $(SOC_VFLAGS) --top-module pc_soc_top -Mdir soc/sim/obj_dir \
 		-o ../tb_pc_soc -f soc/soc_files.f soc/sim/tb_pc_soc.cpp
 
+ut:
+	python3 sim/run_ut_suite.py
+
 smoke:
+	python3 sim/run_ut_suite.py
 	python3 sim/run_func_suite.py --rebuild --mode smoke
 
 test:
@@ -62,6 +67,7 @@ test-paging: build
 
 test-soc: soc-build
 	python3 sim/test_soc_m2.py
+	python3 sim/test_pc_chipset_std.py
 	python3 sim/test_udp_server.py
 
 perf-sys: build
@@ -77,4 +83,5 @@ bench-full: build
 	python3 sim/run_perf_suite.py --mode full --ddr-lat 25 --fmax 192.20 --compare tests/baselines/v5.6.json
 
 clean:
-	rm -rf sim/obj_dir sim/tb_k62 sim/__pycache__
+	rm -rf sim/obj_dir sim/obj_len_dec sim/obj_ddr4_br sim/obj_udp sim/obj_hdmi sim/obj_ata sim/obj_rtc \
+		sim/tb_k62 sim/tb_len_dec sim/tb_ddr4_bridge sim/tb_udp_client sim/tb_hdmi_av sim/tb_ata_ide sim/tb_pcf8563_rtc sim/__pycache__

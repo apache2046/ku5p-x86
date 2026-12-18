@@ -582,7 +582,10 @@ module int_alu #(
     endcase
 
     // Merge into full 32-bit physical register destination
-    if ((op inside {UOP_MOVZX, UOP_MOVSX}) && cc[0]) begin
+    // NOTE: Must gate cc[0] with !is_pred — dynamic hammock Jcc+MOVZX/MOVSX uses cc[3:0]
+    // for the branch predicate (setting cc[0]=1 on all 8 even Jcc opcodes) and only permits
+    // 32-bit dest MOVZX/MOVSX!
+    if (!is_pred && (op inside {UOP_MOVZX, UOP_MOVSX}) && cc[0]) begin
       result = {src1_full[31:16], lane_res[15:0]}; // 16-bit dst MOVZX/MOVSX/CBW preserves high 16b!
     end else if ((op inside {UOP_MOVZX, UOP_MOVSX, UOP_LEA, UOP_XCHG_HL, UOP_LAHF, UOP_BCD}) ||
         ((op == UOP_CDQ) && ((cc[2:0] == 3'd0) || (cc[2:0] == 3'd3)))) begin

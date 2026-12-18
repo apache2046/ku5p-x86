@@ -256,6 +256,8 @@ module x86_uop_dec #(
     return x;
   endfunction
 
+  width_t op_w, sp_w, addr_w;
+
   // Build ROB-head system uop (subop in imm[5:0], treg in [8:6], aux in [11:9],
   // is_mem=[12], op32=[13], addr32=[14], flag15=[15], imm16=[31:16])
   function automatic dec_uop_t mk_sys(
@@ -269,7 +271,6 @@ module x86_uop_dec #(
     return x;
   endfunction
 
-  width_t op_w, sp_w, addr_w;
   wire    need_lea = ea_has_base && ea_has_idx;
   wire [31:0] br_tgt_rel = eff_op32 ? (next_pc + imm) : {16'd0, next_pc[15:0] + imm[15:0]};
   wire [31:0] call_ret_ip = eff_op32 ? next_pc : {16'd0, next_pc[15:0]};
@@ -406,6 +407,11 @@ module x86_uop_dec #(
             u[0]     = mk_uop(UOP_FAULT, FU_SYS);
             u[0].imm = {27'd0, EXC_UD};
             u_cnt    = 3'd1;
+          end
+
+          8'h1F: begin // 0F 1F /0 Multi-byte NOP r/m
+            u[0]  = mk_uop(UOP_NOP, FU_ALU);
+            u_cnt = 3'd1;
           end
 
           8'h20, 8'h22: if (!SIMPLE_ONLY) begin // 0F 20 MOV r32, CRn / 0F 22 MOV CRn, r32
@@ -757,32 +763,38 @@ module x86_uop_dec #(
             end
           end
 
-          8'hBA: begin // Group 8: /4 BT, /5 BTS, /6 BTR, /7 BTC r/m, imm8
-            bcc  = {2'b01, reg_f[1:0]}; // 4=BT, 5=BTS, 6=BTR, 7=BTC
-            bmod = (reg_f[1:0] != 2'd0);
-            if (!is_mem) begin
-              u[0]           = mk_uop(UOP_CDQ, FU_ALU);
-              u[0].width     = op_w;
-              u[0].cc        = bcc;
-              u[0].rs1       = {1'b0, rm};
-              u[0].use_imm   = 1'b1;
-              u[0].imm       = imm;
-              u[0].rd        = bmod ? {1'b0, rm} : REG_NONE;
-              u[0].writes_cf = 1'b1;
-              u_cnt          = 3'd1;
-            end else if (!SIMPLE_ONLY) begin
-              n = 3'd0;
-              if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
-              u[n]           = mk_ld(REG_T0, op_w, 1'b0, need_lea, REG_T2, 32'd0); n++;
-              u[n]           = mk_uop(UOP_CDQ, FU_ALU);
-              u[n].width     = op_w; u[n].cc = bcc;
-              u[n].rs1       = REG_T0; u[n].use_imm = 1'b1; u[n].imm = imm;
-              u[n].rd        = bmod ? REG_T0 : REG_NONE;
-              u[n].writes_cf = 1'b1; n++;
-              if (bmod) begin
-                u[n] = mk_st(REG_T0, 1'b0, op_w, need_lea, REG_T2, 32'd0); n++;
+          8'hBA: begin // Group 8: /4 BT, /5 BTS, /6 BTR, /7 BTC r/m, imm8 (/0..3 -> #UD!)
+            if (!reg_f[2]) begin
+              if (!SIMPLE_ONLY) begin
+                u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
               end
-              u_cnt = n;
+            end else begin
+              bcc  = {2'b01, reg_f[1:0]}; // 4=BT, 5=BTS, 6=BTR, 7=BTC
+              bmod = (reg_f[1:0] != 2'd0);
+              if (!is_mem) begin
+                u[0]           = mk_uop(UOP_CDQ, FU_ALU);
+                u[0].width     = op_w;
+                u[0].cc        = bcc;
+                u[0].rs1       = {1'b0, rm};
+                u[0].use_imm   = 1'b1;
+                u[0].imm       = imm;
+                u[0].rd        = bmod ? {1'b0, rm} : REG_NONE;
+                u[0].writes_cf = 1'b1;
+                u_cnt          = 3'd1;
+              end else if (!SIMPLE_ONLY) begin
+                n = 3'd0;
+                if (need_lea) begin u[n] = mk_lea(REG_T2); n++; end
+                u[n]           = mk_ld(REG_T0, op_w, 1'b0, need_lea, REG_T2, 32'd0); n++;
+                u[n]           = mk_uop(UOP_CDQ, FU_ALU);
+                u[n].width     = op_w; u[n].cc = bcc;
+                u[n].rs1       = REG_T0; u[n].use_imm = 1'b1; u[n].imm = imm;
+                u[n].rd        = bmod ? REG_T0 : REG_NONE;
+                u[n].writes_cf = 1'b1; n++;
+                if (bmod) begin
+                  u[n] = mk_st(REG_T0, 1'b0, op_w, need_lea, REG_T2, 32'd0); n++;
+                end
+                u_cnt = n;
+              end
             end
           end
 
@@ -888,9 +900,10 @@ module x86_uop_dec #(
             u_cnt      = 3'd1;
           end
 
-          default: begin
-            u[0]  = mk_uop(UOP_NOP, FU_ALU);
-            u_cnt = 3'd1;
+          default: if (!SIMPLE_ONLY) begin
+            u[0]     = mk_uop(UOP_FAULT, FU_SYS);
+            u[0].imm = {27'd0, EXC_UD};
+            u_cnt    = 3'd1;
           end
         endcase
       end else begin
@@ -1654,24 +1667,30 @@ module x86_uop_dec #(
             end
           end
 
-          // MOV r/m, imm (C6, C7)
+          // MOV r/m, imm (C6, C7; /1..7 -> #UD!)
           8'hC6, 8'hC7: begin
-            w = !op[0] ? W8 : op_w;
-            if (!is_mem) begin
-              u[0]         = mk_uop(UOP_MOV, FU_ALU);
-              u[0].width   = w;
-              u[0].rs1     = (w != W32) ? map_reg(rm, w) : REG_NONE;
-              u[0].rd      = map_reg(rm, w);
-              u[0].rd_hi8  = map_hi8(rm, w);
-              u[0].use_imm = 1'b1;
-              u[0].imm     = imm;
-              u_cnt        = 3'd1;
+            if (reg_f != 3'd0) begin
+              if (!SIMPLE_ONLY) begin
+                u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
+              end
             end else begin
-              n = 3'd0;
-              if (!SIMPLE_ONLY && need_lea) begin u[n] = mk_lea(REG_T2); n++; end
-              u[n] = mk_uop(UOP_MOV, FU_ALU); u[n].rd = REG_T0; u[n].use_imm = 1'b1; u[n].imm = imm; n++;
-              u[n] = mk_st(REG_T0, 1'b0, w, (!SIMPLE_ONLY && need_lea), REG_T2, 32'd0); n++;
-              u_cnt = n;
+              w = !op[0] ? W8 : op_w;
+              if (!is_mem) begin
+                u[0]         = mk_uop(UOP_MOV, FU_ALU);
+                u[0].width   = w;
+                u[0].rs1     = (w != W32) ? map_reg(rm, w) : REG_NONE;
+                u[0].rd      = map_reg(rm, w);
+                u[0].rd_hi8  = map_hi8(rm, w);
+                u[0].use_imm = 1'b1;
+                u[0].imm     = imm;
+                u_cnt        = 3'd1;
+              end else begin
+                n = 3'd0;
+                if (!SIMPLE_ONLY && need_lea) begin u[n] = mk_lea(REG_T2); n++; end
+                u[n] = mk_uop(UOP_MOV, FU_ALU); u[n].rd = REG_T0; u[n].use_imm = 1'b1; u[n].imm = imm; n++;
+                u[n] = mk_st(REG_T0, 1'b0, w, (!SIMPLE_ONLY && need_lea), REG_T2, 32'd0); n++;
+                u_cnt = n;
+              end
             end
           end
 

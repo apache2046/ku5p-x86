@@ -297,7 +297,18 @@ module ucode_seq (
             uc_n       = 3'd4;
             uc_next_st = 3'd0;
             uc_done    = 1'b1;
+          end else if (enter_nest >= 5'd2) begin
+            // Route ENTER nest>=2 through sys_unit so a cross-page push cannot deadlock a younger display load via sq_xpage!
+            uc_u[0]             = mk_u(UOP_SYS_OP, FU_SYS);
+            uc_u[0].width       = op32 ? W32 : W16;
+            uc_u[0].imm         = {enter_alloc[15:0], 2'b00, op32, 2'b00, enter_nest[4:0], SYS_ENTER};
+            uc_u[0].is_last_uop = 1'b1;
+            uc_n                = 3'd1;
+            uc_next_st          = 3'd0;
+            uc_next_cnt         = 5'd0;
+            uc_done             = 1'b1;
           end else begin
+            // ENTER imm16, 1 (stores only, zero loads -> cannot deadlock!)
             case (st)
               3'd0: begin
                 // Push EBP/BP; save FrameTemp = rSP into T1
@@ -315,27 +326,8 @@ module ucode_seq (
                   uc_u[2].width = W32; uc_u[2].rs2 = REG_ESP; uc_u[2].rd = REG_T1;
                 end
                 uc_n        = 3'd3;
-                uc_next_st  = (enter_nest == 5'd1) ? 3'd2 : 3'd1;
-                uc_next_cnt = (enter_nest == 5'd1) ? 5'd0 : (enter_nest - 5'd1);
-                uc_done     = 1'b0;
-              end
-              3'd1: begin
-                // Display copy iteration: rBP -= op_sz; Push([SS:rBP])
-                uc_u[0]         = mk_u(UOP_SUB, FU_ALU);
-                uc_u[0].width   = sp_w; uc_u[0].rs1 = REG_EBP; uc_u[0].rd = REG_EBP;
-                uc_u[0].use_imm = 1'b1; uc_u[0].imm = op_sz;
-
-                uc_u[1] = mk_ld_ss(REG_T0, REG_EBP, 32'd0);
-
-                uc_u[2]         = mk_u(UOP_SUB, FU_ALU);
-                uc_u[2].width   = sp_w; uc_u[2].rs1 = REG_ESP; uc_u[2].rd = REG_ESP;
-                uc_u[2].use_imm = 1'b1; uc_u[2].imm = op_sz;
-
-                uc_u[3] = mk_st_ss(REG_T0, 32'd0);
-
-                uc_n        = 3'd4;
-                uc_next_st  = (cnt <= 5'd1) ? 3'd2 : 3'd1;
-                uc_next_cnt = (cnt <= 5'd1) ? 5'd0 : (cnt - 5'd1);
+                uc_next_st  = 3'd2;
+                uc_next_cnt = 5'd0;
                 uc_done     = 1'b0;
               end
               default: begin

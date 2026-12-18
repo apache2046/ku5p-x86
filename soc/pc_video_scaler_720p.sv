@@ -18,6 +18,9 @@ module pc_video_scaler_720p (
   // Destination 720p60 HDMI pixel domain (74.25 MHz)
   input  logic        pix_clk,
   input  logic        pix_rst,
+  // Optional hardware bring-up telemetry shown ONLY until first nonzero S3 pixel:
+  // [0]=calib_done, [1]=eth_clk_alive, [2]=eth_is_1000m, [3]=net_link_seen, [4]=net_disk_busy
+  input  logic [4:0]  diag_status = 5'd0,
   output logic [10:0] hdmi_x,
   output logic [9:0]  hdmi_y,
   output logic        hdmi_de,
@@ -34,19 +37,23 @@ module pc_video_scaler_720p (
   logic        old_vs_q, in_line_q, bad_frame_q;
   logic [21:0] pub_dim_q;
   logic        pub_tog_q;
+  logic        s3_seen_nz_q;
 
   always_ff @(posedge src_clk) begin
     if (src_rst) begin
-      sx_q        <= 11'd0;
-      sy_q        <= 11'd0;
-      line_w_q    <= 11'd0;
-      src_row_q   <= 19'd0;
-      old_vs_q    <= 1'b0;
-      in_line_q   <= 1'b0;
-      bad_frame_q <= 1'b1;
-      pub_dim_q   <= 22'd0;
-      pub_tog_q   <= 1'b0;
+      sx_q         <= 11'd0;
+      sy_q         <= 11'd0;
+      line_w_q     <= 11'd0;
+      src_row_q    <= 19'd0;
+      old_vs_q     <= 1'b0;
+      in_line_q    <= 1'b0;
+      bad_frame_q  <= 1'b1;
+      pub_dim_q    <= 22'd0;
+      pub_tog_q    <= 1'b0;
+      s3_seen_nz_q <= 1'b0;
     end else if (src_ce) begin
+      if (src_de && (src_rgb != 24'd0))
+        s3_seen_nz_q <= 1'b1;
       old_vs_q <= src_vs;
       if (src_vs && !old_vs_q) begin
         if (!bad_frame_q && line_w_q > 11'd0 && line_w_q <= 11'd800 && sy_q > 11'd0 && sy_q <= 11'd600) begin
@@ -82,6 +89,10 @@ module pc_video_scaler_720p (
   // CEA-861 720p60: H total 1650 (active 0..1279, HS 1390..1429),
   //                 V total 750  (active 0..719,  VS 725..729)
   (* ASYNC_REG = "TRUE" *) logic [1:0] tog_sync_q;
+  (* ASYNC_REG = "TRUE" *) logic [1:0] s3_nz_sync_q;
+  (* ASYNC_REG = "TRUE" *) logic [4:0] diag_s0_q, diag_s1_q;
+  logic [5:0]  hb_frame_q;
+  logic [23:0] splash_rgb_q;
   logic        tog_seen_q;
   logic [10:0] next_w_q, next_h_q;
   logic [1:0]  scale_x_q, scale_y_q; // 1, 2, or 3
@@ -103,8 +114,13 @@ module pc_video_scaler_720p (
 
   always_ff @(posedge pix_clk) begin
     if (pix_rst) begin
-      tog_sync_q <= 2'd0;
-      tog_seen_q <= 1'b0;
+      tog_sync_q   <= 2'd0;
+      s3_nz_sync_q <= 2'd0;
+      diag_s0_q    <= 5'd0;
+      diag_s1_q    <= 5'd0;
+      hb_frame_q   <= 6'd0;
+      splash_rgb_q <= 24'd0;
+      tog_seen_q   <= 1'b0;
       next_w_q   <= 11'd0;
       next_h_q   <= 11'd0;
       scale_x_q  <= 2'd1;
@@ -126,10 +142,43 @@ module pc_video_scaler_720p (
       hdmi_hs    <= 1'b0;
       hdmi_vs    <= 1'b0;
     end else begin
-      tog_sync_q <= {tog_sync_q[0], pub_tog_q};
+      tog_sync_q   <= {tog_sync_q[0], pub_tog_q};
+      s3_nz_sync_q <= {s3_nz_sync_q[0], s3_seen_nz_q};
+      diag_s0_q    <= diag_status;
+      diag_s1_q    <= diag_s0_q;
       if (tog_sync_q[1] != tog_seen_q) begin
         {next_w_q, next_h_q} <= pub_dim_q;
         tog_seen_q           <= tog_sync_q[1];
+      end
+
+      // Pre-video hardware bring-up status card (auto-hides on first nonzero S3 pixel!)
+      // 5 color-coded tiles inside centered 640x120 slate frame:
+      //   [0] DDR4/HDMI  [1] PHY RXC  [2] 1000M(cyan)/100M(yellow)  [3] UDP Link  [4] Disk I/O
+      begin
+        logic in_card, on_border, in_tile_y;
+        in_card   = (x_q >= 11'd320) && (x_q < 11'd960) && (y_q >= 10'd300) && (y_q < 10'd420);
+        on_border = in_card &&
+                    ((x_q < 11'd324) || (x_q >= 11'd956) || (y_q < 10'd304) || (y_q >= 10'd416));
+        in_tile_y = (y_q >= 10'd330) && (y_q < 10'd390);
+        if (on_border) begin
+          splash_rgb_q <= 24'h38BDF8;
+        end else if (in_tile_y && (x_q >= 11'd360) && (x_q < 11'd440)) begin
+          splash_rgb_q <= diag_s1_q[0] ? 24'h22C55E : 24'hEF4444;
+        end else if (in_tile_y && (x_q >= 11'd470) && (x_q < 11'd550)) begin
+          splash_rgb_q <= diag_s1_q[1] ? 24'h22C55E : 24'hEF4444;
+        end else if (in_tile_y && (x_q >= 11'd580) && (x_q < 11'd660)) begin
+          splash_rgb_q <= !diag_s1_q[1] ? 24'h334155 :
+                          diag_s1_q[2]  ? 24'h06B6D4 : 24'hEAB308;
+        end else if (in_tile_y && (x_q >= 11'd690) && (x_q < 11'd770)) begin
+          splash_rgb_q <= diag_s1_q[3] ? 24'h22C55E :
+                          (hb_frame_q[4] ? 24'hF59E0B : 24'h451A03);
+        end else if (in_tile_y && (x_q >= 11'd800) && (x_q < 11'd880)) begin
+          splash_rgb_q <= diag_s1_q[4] ? 24'h3B82F6 : 24'h334155;
+        end else if (in_card) begin
+          splash_rgb_q <= 24'h0F172A;
+        end else begin
+          splash_rgb_q <= 24'h040812;
+        end
       end
 
       // Output pipeline aligned 1 cycle with synchronous BRAM read pix_q
@@ -161,7 +210,8 @@ module pc_video_scaler_720p (
         if (y_q == 10'd749) begin
           logic [1:0]  sx_n, sy_n;
           logic [10:0] dw_n, dh_n;
-          y_q     <= 10'd0;
+          y_q        <= 10'd0;
+          hb_frame_q <= hb_frame_q + 6'd1;
           // Automatic clean integer scaling:
           //   <=426x240 (e.g. 320x200) -> 3x3 (960x600)
           //   <=640x360                -> 2x2
@@ -213,8 +263,11 @@ module pc_video_scaler_720p (
       pix_q <= frame[rd_row_q + {8'd0, rd_sx_q}];
   end
 
-  assign hdmi_rgb = vis_q ?
-                    {pix_q[15:11], pix_q[15:13],
-                     pix_q[10:5],  pix_q[10:9],
-                     pix_q[4:0],   pix_q[4:2]} : 24'd0;
+  wire [23:0] s3_rgb_w = vis_q ?
+                         {pix_q[15:11], pix_q[15:13],
+                          pix_q[10:5],  pix_q[10:9],
+                          pix_q[4:0],   pix_q[4:2]} : 24'd0;
+  assign hdmi_rgb = (!hdmi_de)        ? 24'd0 :
+                    s3_nz_sync_q[1]   ? s3_rgb_w :
+                                        splash_rgb_q;
 endmodule

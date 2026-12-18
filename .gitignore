@@ -2,8 +2,12 @@
 sim/obj_dir/
 sim/obj_*/
 sim/tb_k62
+sim/tb_len_dec
+sim/tb_ddr4_bridge
 sim/tb_udp_client
 sim/tb_hdmi_av
+sim/tb_ata_ide
+sim/tb_pcf8563_rtc
 soc/sim/obj_dir/
 soc/sim/tb_pc_soc
 *.o

@@ -22,6 +22,7 @@ module l1i_cache (
   input  logic         snoop_valid,
   input  logic [31:5]  snoop_line_addr,
   output logic         smc_inval_pulse,
+  output logic         evict_inval_pulse, // 1-cycle pulse on L1I victim eviction (keeps uop_cache strictly inclusive!)
 
   // Refill Interface to L2 Cache
   output logic         l2_req,
@@ -54,13 +55,19 @@ module l1i_cache (
   logic [255:0]        r_data0, r_data1;
   logic                r_val0, r_val1, r_hit0_q, r_hit1_q, r_lru;
 
-  // Miss state + 1-entry pending snoop buffer if snoop coincides with IC_REFILL
+  // Miss state + 4-entry lossless snoop FIFO + in-flight miss snoop tracker (zero dropped SMC snoops!)
   logic [31:5]         miss_line_q;
   logic                miss_way_q;
+  logic                miss_evict_q;
+  logic                miss_snooped_q;
   logic [255:0]        refill_buf;
   logic                just_refilled;
-  logic                pend_snoop_v;
-  logic [31:5]         pend_snoop_addr;
+  logic [31:5]         sn_fifo [0:3];
+  logic [2:0]          sn_head, sn_tail;
+  wire                 sn_empty = (sn_head == sn_tail);
+  wire                 sn_full  = ((sn_tail[1:0] == sn_head[1:0]) && (sn_tail[2] != sn_head[2]));
+  wire                 sn_can_run = (state != IC_REFILL) && (state != IC_RESET_SCRUB);
+  wire                 sn_pop     = sn_can_run && !sn_empty;
   // Local input register on snoop port (breaks cross-chip u_l1d -> u_l1i/meta_w0!)
   logic                snoop_v_q;
   logic [31:5]         snoop_addr_q;
@@ -79,23 +86,25 @@ module l1i_cache (
   // Pure-FF F2 hit bits pre-computed in F1 -> ZERO 18-bit tag compare on u_l1i -> u_fe/fb_q!
   wire hit0   = r_hit0_q;
   wire hit1   = r_hit1_q;
-  wire is_hit = f2_req_q && (hit0 || hit1) && (state == IC_IDLE);
 
   wire wr_w0 = (state == IC_REFILL) && !miss_way_q;
   wire wr_w1 = (state == IC_REFILL) &&  miss_way_q;
   wire [IDX_BITS-1:0] wr_idx = miss_line_q[13:5];
   wire [TAG_BITS-1:0] wr_tag = miss_line_q[31:14];
 
-  // Effective snoop port (driven by local FF snoop_v_q/snoop_addr_q -> 0 cross-chip delay!)
-  wire                eff_snoop_v    = (state != IC_REFILL) && (state != IC_RESET_SCRUB) &&
-                                       (pend_snoop_v || snoop_v_q);
-  wire [31:5]         eff_snoop_addr = pend_snoop_v ? pend_snoop_addr : snoop_addr_q;
+  // Effective snoop port: drains 4-entry FIFO first, else 0-latency bypass from snoop_v_q!
+  wire                eff_snoop_v    = sn_can_run && (!sn_empty || snoop_v_q);
+  wire [31:5]         eff_snoop_addr = !sn_empty ? sn_fifo[sn_head[1:0]] : snoop_addr_q;
   wire [IDX_BITS-1:0] snoop_idx      = eff_snoop_addr[13:5];
   wire [TAG_BITS-1:0] snoop_tag      = eff_snoop_addr[31:14];
   wire [TAG_BITS:0]   sn_m0          = meta_w0[snoop_idx];
   wire [TAG_BITS:0]   sn_m1          = meta_w1[snoop_idx];
   wire                snoop_hit0     = eff_snoop_v && sn_m0[TAG_BITS] && (sn_m0[TAG_BITS-1:0] == snoop_tag);
   wire                snoop_hit1     = eff_snoop_v && sn_m1[TAG_BITS] && (sn_m1[TAG_BITS-1:0] == snoop_tag);
+  // Squash F2 hit if a same-cycle snoop invalidates the exact line being returned in F2!
+  wire                f2_snoop_hit   = (snoop_hit0 && hit0 && (snoop_idx == f2_idx)) ||
+                                       (snoop_hit1 && hit1 && (snoop_idx == f2_idx));
+  wire                is_hit         = f2_req_q && (hit0 || hit1) && !f2_snoop_hit && (state == IC_IDLE);
 
   // F1 pre-computed valid + tag-match bits (100% cycle-identical to F2 compare, cuts -1.2 ns!)
   wire f1_val0_c = f1_m0[TAG_BITS] && !(snoop_hit0 && (snoop_idx == f1_idx)) && !(snoop_inv0_q && (snoop_inv_idx_q == f1_idx));
@@ -111,7 +120,9 @@ module l1i_cache (
   logic [IDX_BITS-1:0] l_wi;
   logic                l_wd;
 
-  wire snoop_matches_refill = snoop_v_q && (snoop_addr_q == miss_line_q);
+  wire snoop_matches_refill = miss_snooped_q ||
+                              (snoop_v_q && (snoop_addr_q == miss_line_q)) ||
+                              (!sn_empty && (sn_fifo[sn_head[1:0]] == miss_line_q));
 
   always_comb begin
     m_we0 = 1'b0; m_we1 = 1'b0; m_wi = wr_idx; m_wd = {1'b1, wr_tag};
@@ -131,7 +142,7 @@ module l1i_cache (
     end else begin
       if (snoop_inv0_q) begin m_we0 = 1'b1; m_wi = snoop_inv_idx_q; m_wd = '0; end
       if (snoop_inv1_q) begin m_we1 = 1'b1; m_wi = snoop_inv_idx_q; m_wd = '0; end
-      if ((state == IC_IDLE) && f2_req_q && !just_refilled && (hit0 || hit1)) begin
+      if ((state == IC_IDLE) && f2_req_q && !just_refilled && (hit0 || hit1) && !f2_snoop_hit) begin
         l_we = 1'b1;
         l_wi = f2_idx;
         l_wd = hit0 ? 1'b1 : 1'b0;
@@ -169,8 +180,9 @@ module l1i_cache (
   assign f2_hit    = is_hit;
   assign f2_line   = hit0 ? r_data0 : r_data1;
   assign f2_addr   = f2_addr_q;
-  assign miss_busy = (state != IC_IDLE) || (f2_req_q && !is_hit && !just_refilled);
-  assign l2_req    = (state == IC_MISS_REQ);
+  assign miss_busy         = (state != IC_IDLE) || (f2_req_q && !is_hit && !just_refilled);
+  assign evict_inval_pulse = (state == IC_REFILL) && miss_evict_q;
+  assign l2_req            = (state == IC_MISS_REQ);
   assign l2_addr   = miss_line_q;
 
   always_ff @(posedge clk) begin
@@ -187,9 +199,11 @@ module l1i_cache (
       r_val1        <= 1'b0;
       r_hit0_q      <= 1'b0;
       r_hit1_q      <= 1'b0;
-      just_refilled <= 1'b0;
-      pend_snoop_v  <= 1'b0;
-      pend_snoop_addr <= '0;
+      just_refilled   <= 1'b0;
+      miss_evict_q    <= 1'b0;
+      miss_snooped_q  <= 1'b0;
+      sn_head         <= 3'd0;
+      sn_tail         <= 3'd0;
       snoop_v_q       <= 1'b0;
       snoop_addr_q    <= '0;
       snoop_inv0_q    <= 1'b0;
@@ -211,14 +225,20 @@ module l1i_cache (
       smc_inval_pulse <= snoop_hit0 || snoop_hit1 ||
                          ((state == IC_REFILL) && snoop_matches_refill);
 
-      // Capture snoop if busy in IC_REFILL (otherwise consumed immediately by eff_snoop_v)
-      if (state == IC_REFILL) begin
-        if (snoop_v_q && (snoop_addr_q != miss_line_q)) begin
-          pend_snoop_v    <= 1'b1;
-          pend_snoop_addr <= snoop_addr_q;
-        end
-      end else if (eff_snoop_v) begin
-        pend_snoop_v <= 1'b0;
+      // Lossless 4-entry snoop FIFO: push whenever snoop_v_q is NOT directly bypassed!
+      if (snoop_v_q && (!sn_can_run || !sn_empty) && !sn_full) begin
+        sn_fifo[sn_tail[1:0]] <= snoop_addr_q;
+        sn_tail               <= sn_tail + 3'd1;
+      end
+      if (sn_pop) begin
+        sn_head <= sn_head + 3'd1;
+      end
+
+      // Track any snoop hitting miss_line_q while L1I miss is in flight (prevents stale L2 refill!)
+      if ((state == IC_MISS_REQ) &&
+          ((eff_snoop_v && (eff_snoop_addr == miss_line_q)) ||
+           (snoop_v_q   && (snoop_addr_q   == miss_line_q)))) begin
+        miss_snooped_q <= 1'b1;
       end
 
       case (state)
@@ -229,7 +249,7 @@ module l1i_cache (
 
         IC_IDLE: begin
           if (f2_req_q && !just_refilled) begin
-            if (hit0 || hit1) begin
+            if ((hit0 || hit1) && !f2_snoop_hit) begin
               cnt_hits  <= cnt_hits + 32'd1;
               f2_req_q  <= f1_req;
               f2_addr_q <= f1_addr;
@@ -238,11 +258,14 @@ module l1i_cache (
               r_hit0_q  <= f1_hit0_c;
               r_hit1_q  <= f1_hit1_c;
             end else begin
-              cnt_misses  <= cnt_misses + 32'd1;
-              miss_line_q <= f2_addr_q[31:5];
-              miss_way_q  <= !r_val0 ? 1'b0 :
-                             !r_val1 ? 1'b1 : r_lru;
-              state       <= IC_MISS_REQ;
+              cnt_misses     <= cnt_misses + 32'd1;
+              miss_line_q    <= f2_addr_q[31:5];
+              miss_way_q     <= !r_val0 ? 1'b0 :
+                                !r_val1 ? 1'b1 : r_lru;
+              miss_evict_q   <= r_val0 && r_val1;
+              miss_snooped_q <= (eff_snoop_v && (eff_snoop_addr == f2_addr_q[31:5])) ||
+                                (snoop_v_q   && (snoop_addr_q   == f2_addr_q[31:5]));
+              state          <= IC_MISS_REQ;
             end
           end else begin
             f2_req_q  <= f1_req;

@@ -73,6 +73,11 @@ module pc_soc_top #(
   output logic signed [23:0] aud_sample_l,
   output logic signed [23:0] aud_sample_r,
 
+  // Optional External Battery-Backed Hardware RTC Seeder (PCF8563 on ATK-KU5; tie 0 in sim)
+  input  logic        ext_rtc_valid    = 1'b0,
+  input  logic        ext_rtc_sync     = 1'b0, // 1-cycle pulse in clk domain -> live reload u_rtc
+  input  logic [55:0] ext_rtc_bcd_time = 56'd0, // {yr, c_mon, dow(0..6), day, hr, min, sec}
+
   // Debug Console (Bochs 0xE9/0x402 + COM1 0x3F8 TX) & POST/CPU Observability
   output logic        dbg_char_we,
   output logic [7:0]  dbg_char_data,
@@ -97,7 +102,23 @@ module pc_soc_top #(
   output logic [31:0] dbg_io_data,
   output logic        dbg_io_pending,
   output logic        dbg_mmio_pending,
-  output logic [31:0] dbg_mmio_addr
+  output logic [31:0] dbg_mmio_addr,
+  // Extended JTAG X-Ray Diagnostics (0 gates on critical path)
+  output logic [31:0] dbg_cr2,
+  output logic [31:0] dbg_cr3,
+  output logic [31:0] dbg_arch_eax,
+  output logic [31:0] dbg_arch_ebx,
+  output logic [31:0] dbg_arch_ecx,
+  output logic [31:0] dbg_arch_edx,
+  output logic [31:0] dbg_arch_esp,
+  output logic [15:0] dbg_cs_sel,
+  output logic [15:0] dbg_ss_sel,
+  output logic        dbg_sys_done,
+  output logic        dbg_sys_faulted,
+  output logic [4:0]  dbg_sys_fault_vec,
+  output logic [15:0] dbg_sys_fault_err,
+  output logic [31:0] dbg_sys_done_eip,
+  output logic        dbg_intr_ack
 );
   // ==========================================================================
   // 1. Cold-Boot CMOS Seeder (16 cycles) + Warm-Reset Sequencer (Port 0x64/92)
@@ -122,18 +143,55 @@ module pc_soc_top #(
     end
   end
 
-  wire cpu_rst   = rst || !init_done || (warm_rst_cnt_q != 5'd0);
-  wire ps2_rst_n = !rst && (warm_rst_cnt_q == 5'd0);
+  wire cpu_hard_rst = rst || !init_done;
+  wire cpu_warm_rst = (warm_rst_cnt_q != 5'd0);
+  wire cpu_rst      = cpu_hard_rst || cpu_warm_rst;
+  wire ps2_rst_n    = !rst && (warm_rst_cnt_q == 5'd0);
 
-  // 16-entry CMOS RAM default table (sum of 0x10..0x2D = 0x00C4; rtc.v auto-adjusts
+  // 16-entry CMOS RAM default table (sum of 0x10..0x2D = 0x01E3; rtc.v auto-adjusts
   // 0x14 FPU+Mouse bits, 0x17/18/30/31/34/35 128 MiB RAM, and 0x2E/2F checksum!)
+  // Plus live 8-cycle hardware PCF8563 RTC reload whenever ext_rtc_sync pulses!
+  logic        rtc_cpu_busy;
+  logic        init_rtc_v_q;
+  logic [55:0] init_rtc_lat_q;
+  logic [3:0]  rtc_sync_cnt_q;
+  logic [55:0] rtc_sync_lat_q;
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      init_rtc_v_q   <= 1'b0;
+      init_rtc_lat_q <= 56'd0;
+      rtc_sync_cnt_q <= 4'd0;
+      rtc_sync_lat_q <= 56'd0;
+    end else begin
+      if (init_cnt_q == 6'd0) begin
+        init_rtc_v_q   <= ext_rtc_valid;
+        init_rtc_lat_q <= ext_rtc_bcd_time;
+      end
+      if (ext_rtc_sync && ext_rtc_valid) begin
+        rtc_sync_cnt_q <= 4'd1;
+        rtc_sync_lat_q <= ext_rtc_bcd_time;
+      end else if ((rtc_sync_cnt_q != 4'd0) && !rtc_cpu_busy) begin
+        rtc_sync_cnt_q <= (rtc_sync_cnt_q == 4'd8) ? 4'd0 : (rtc_sync_cnt_q + 4'd1);
+      end
+    end
+  end
+
+  wire [7:0] ext_rtc_sec  = init_rtc_lat_q[7:0];
+  wire [7:0] ext_rtc_min  = init_rtc_lat_q[15:8];
+  wire [7:0] ext_rtc_hr   = init_rtc_lat_q[23:16];
+  wire [7:0] ext_rtc_day  = init_rtc_lat_q[31:24];
+  wire [7:0] ext_rtc_dow  = {5'd0, init_rtc_lat_q[34:32] + 3'd1}; // PCF8563 0..6 -> CMOS 1..7
+  wire [7:0] ext_rtc_mon  = {3'd0, init_rtc_lat_q[44:40]};
+  wire [7:0] ext_rtc_cent = init_rtc_lat_q[47] ? 8'h19 : 8'h20;   // C=1 -> 19xx, C=0 -> 20xx
+  wire [7:0] ext_rtc_yr   = init_rtc_lat_q[55:48];
+
   logic        cmos_init_we;
   logic [7:0]  cmos_init_addr, cmos_init_data;
   always_comb begin
     cmos_init_we   = 1'b0;
     cmos_init_addr = 8'h00;
     cmos_init_data = 8'h00;
-    if (!rst && init_cnt_q < 6'd19) begin
+    if (!rst && init_cnt_q < 6'd22) begin
       cmos_init_we = 1'b1;
       case (init_cnt_q[4:0])
         5'd0:  begin cmos_init_addr = 8'h0A; cmos_init_data = 8'h26; end // 32.768 kHz, 1024 Hz
@@ -148,13 +206,29 @@ module pc_soc_top #(
         5'd9:  begin cmos_init_addr = 8'h19; cmos_init_data = 8'h2F; end // Ext disk C: type 47
         5'd10: begin cmos_init_addr = 8'h2E; cmos_init_data = 8'h01; end // Checksum hi (0x01E3)
         5'd11: begin cmos_init_addr = 8'h2F; cmos_init_data = 8'hE3; end // Checksum lo: F0+06+80+02+3C+2F = 0x1E3!
-        5'd12: begin cmos_init_addr = 8'h32; cmos_init_data = 8'h19; end // Century 19
-        5'd13: begin cmos_init_addr = 8'h09; cmos_init_data = 8'h98; end // Year 98
-        5'd14: begin cmos_init_addr = 8'h08; cmos_init_data = 8'h06; end // Month 06
-        5'd15: begin cmos_init_addr = 8'h07; cmos_init_data = 8'h15; end // Day 15 (valid BCD!)
-        5'd16: begin cmos_init_addr = 8'h06; cmos_init_data = 8'h02; end // Day of week Mon
-        5'd17: begin cmos_init_addr = 8'h04; cmos_init_data = 8'h12; end // Hour 12:00:00
-        5'd18: begin cmos_init_addr = 8'h39; cmos_init_data = 8'h01; end // ATA0-0 translation: LBA
+        5'd12: begin cmos_init_addr = 8'h32; cmos_init_data = init_rtc_v_q ? ext_rtc_cent : 8'h19; end
+        5'd13: begin cmos_init_addr = 8'h09; cmos_init_data = init_rtc_v_q ? ext_rtc_yr   : 8'h98; end
+        5'd14: begin cmos_init_addr = 8'h08; cmos_init_data = init_rtc_v_q ? ext_rtc_mon  : 8'h06; end
+        5'd15: begin cmos_init_addr = 8'h07; cmos_init_data = init_rtc_v_q ? ext_rtc_day  : 8'h15; end
+        5'd16: begin cmos_init_addr = 8'h06; cmos_init_data = init_rtc_v_q ? ext_rtc_dow  : 8'h02; end
+        5'd17: begin cmos_init_addr = 8'h04; cmos_init_data = init_rtc_v_q ? ext_rtc_hr   : 8'h12; end
+        5'd18: begin cmos_init_addr = 8'h02; cmos_init_data = init_rtc_v_q ? ext_rtc_min  : 8'h00; end
+        5'd19: begin cmos_init_addr = 8'h00; cmos_init_data = init_rtc_v_q ? ext_rtc_sec  : 8'h00; end
+        5'd20: begin cmos_init_addr = 8'h39; cmos_init_data = 8'h01; end // ATA0-0 translation: LBA
+        5'd21: begin cmos_init_addr = 8'h0F; cmos_init_data = 8'h00; end // Clean cold-POST shutdown byte!
+        default: cmos_init_we = 1'b0;
+      endcase
+    end else if (!rst && (rtc_sync_cnt_q != 4'd0) && !rtc_cpu_busy) begin
+      cmos_init_we = 1'b1;
+      case (rtc_sync_cnt_q)
+        4'd1: begin cmos_init_addr = 8'h32; cmos_init_data = rtc_sync_lat_q[47] ? 8'h19 : 8'h20; end
+        4'd2: begin cmos_init_addr = 8'h09; cmos_init_data = rtc_sync_lat_q[55:48]; end
+        4'd3: begin cmos_init_addr = 8'h08; cmos_init_data = {3'd0, rtc_sync_lat_q[44:40]}; end
+        4'd4: begin cmos_init_addr = 8'h07; cmos_init_data = rtc_sync_lat_q[31:24]; end
+        4'd5: begin cmos_init_addr = 8'h06; cmos_init_data = {5'd0, rtc_sync_lat_q[34:32] + 3'd1}; end
+        4'd6: begin cmos_init_addr = 8'h04; cmos_init_data = rtc_sync_lat_q[23:16]; end
+        4'd7: begin cmos_init_addr = 8'h02; cmos_init_data = rtc_sync_lat_q[15:8]; end
+        4'd8: begin cmos_init_addr = 8'h00; cmos_init_data = rtc_sync_lat_q[7:0]; end
         default: cmos_init_we = 1'b0;
       endcase
     end
@@ -207,18 +281,23 @@ module pc_soc_top #(
   end
 
   logic [31:0] ret_pc0_w;
+  logic [15:0] cpu_seg_sel_w  [0:5];
   logic [31:0] cpu_seg_base_w [0:5];
   assign dbg_cpu_pc       = ret_pc0_w;
   assign dbg_cs_base      = cpu_seg_base_w[1]; // SEG_CS = 1
+  assign dbg_cs_sel       = cpu_seg_sel_w[1];  // SEG_CS = 1
+  assign dbg_ss_sel       = cpu_seg_sel_w[2];  // SEG_SS = 2
   assign dbg_pic_intr     = pic_intr_do;
   assign dbg_pic_vec      = pic_intr_vec;
+  assign dbg_intr_ack     = cpu_inta;
   assign dbg_io_pending   = cpu_io_rd || cpu_io_wr;
   assign dbg_mmio_pending = cpu_mmio_req;
   assign dbg_mmio_addr    = cpu_mmio_addr;
 
   x86_k62_top u_cpu (
     .clk             (clk),
-    .rst             (cpu_rst),
+    .rst             (cpu_hard_rst),
+    .warm_rst        (cpu_warm_rst),
     .entry_pc        (32'h0000_FFF0),
     .init_esp        (32'h0000_0000),
     .cfg_cs_d_mode   (1'b0),
@@ -301,13 +380,13 @@ module pc_soc_top #(
     .mem_rdata       (cpu_mem_rdata),
 
     .halted          (dbg_cpu_halted),
-    .arch_eax        (), .arch_ecx(), .arch_edx(), .arch_ebx(),
-    .arch_esp        (), .arch_ebp(), .arch_esi(), .arch_edi(),
+    .arch_eax        (dbg_arch_eax), .arch_ecx(dbg_arch_ecx), .arch_edx(dbg_arch_edx), .arch_ebx(dbg_arch_ebx),
+    .arch_esp        (dbg_arch_esp), .arch_ebp(), .arch_esi(), .arch_edi(),
     .arch_eflags     (dbg_eflags),
     .arch_cr0        (dbg_cr0),
-    .arch_cr2        (), .arch_cr3(), .arch_cr4(),
+    .arch_cr2        (dbg_cr2), .arch_cr3(dbg_cr3), .arch_cr4(),
     .arch_cpl        (dbg_cpl),
-    .arch_seg_sel    (), .arch_seg_base(cpu_seg_base_w), .arch_seg_lim(), .arch_seg_flags(),
+    .arch_seg_sel    (cpu_seg_sel_w), .arch_seg_base(cpu_seg_base_w), .arch_seg_lim(), .arch_seg_flags(),
     .arch_ldtr_sel   (), .arch_ldtr_base(), .arch_ldtr_lim(), .arch_ldtr_flags(),
     .arch_tr_sel     (), .arch_tr_base(), .arch_tr_lim(), .arch_tr_flags(),
     .arch_gdtr_base  (), .arch_gdtr_lim(), .arch_idtr_base(), .arch_idtr_lim(),
@@ -319,8 +398,8 @@ module pc_soc_top #(
     .dbg_step_done   (), .dbg_sq_empty(),
     .dbg_st_commit_v (), .dbg_st_commit_addr(), .dbg_st_commit_wdata(),
     .dbg_st_commit_be(), .dbg_st_commit_hi_wdata(), .dbg_st_commit_hi_be(),
-    .dbg_sys_done    (), .dbg_sys_faulted(), .dbg_sys_fault_vec(),
-    .dbg_sys_fault_err(), .dbg_sys_done_eip(),
+    .dbg_sys_done    (dbg_sys_done), .dbg_sys_faulted(dbg_sys_faulted), .dbg_sys_fault_vec(dbg_sys_fault_vec),
+    .dbg_sys_fault_err(dbg_sys_fault_err), .dbg_sys_done_eip(dbg_sys_done_eip),
     .dbg_f1_pc       (dbg_f1_pc), .dbg_fb_cnt(), .dbg_uq_cnt(),
     .dbg_rob_cnt     (dbg_rob_cnt), .dbg_rob_head_pc(dbg_rob_head_pc), .dbg_rob_head_op(dbg_rob_head_op),
     .cnt_cycles      (), .cnt_retired_insns(), .cnt_retired_uops(),
@@ -496,6 +575,7 @@ module pc_soc_top #(
   wire pit_cs        = (isa_port[15:2] == 14'h0010) || (isa_port == 16'h0061); // 0x040-0x043, 0x061
   wire ps2_io_cs     = (isa_port == 16'h0060) || (isa_port == 16'h0064);     // 0x060, 0x064 (NOT 0x61!)
   wire rtc_cs        = (isa_port[15:1] == 15'h0038);                         // 0x070-0x071
+  assign rtc_cpu_busy = rtc_cs && (isa_wr_pulse_q || isa_rd_pulse_q);
   wire dma_page_cs   = (isa_port[15:4] == 12'h008);                          // 0x080-0x08F
   wire ps2_ctl_cs    = (isa_port[15:4] == 12'h009);                          // 0x090-0x09F (esp. 0x092)
   wire pic_slave_cs  = (isa_port[15:1] == 15'h0050);                         // 0x0A0-0x0A1
@@ -503,11 +583,13 @@ module pc_soc_top #(
   wire sb_cs         = (isa_port[15:4] == 12'h022);                          // 0x220-0x22F
   wire fm_cs         = (isa_port[15:2] == 14'h00E2);                         // 0x388-0x38B
   wire opl_rd_cs     = fm_cs || (sb_cs && (isa_port[2:1] == 2'b00 || isa_port[3:1] == 3'b001));
+  wire fdc_cs        = (isa_port == 16'h03F2) || (isa_port == 16'h03F4) ||
+                       (isa_port == 16'h03F5) || (isa_port == 16'h03F7);     // 0x3F2,3F4,3F5,3F7 (0x3F6=IDE!)
   wire com1_cs       = (isa_port[15:3] == 13'h007F);                         // 0x3F8-0x3FF
   wire elcr_cs       = (isa_port[15:1] == 15'h0268);                         // 0x4D0-0x4D1
   wire bochs_dbg_cs  = (isa_port == 16'h00E9) || (isa_port == 16'h0402);     // Bochs debug console
 
-  logic [7:0] pic_rdata, pit_rdata, rtc_rdata, dma_rdata, ps2_rdata, sound_rdata;
+  logic [7:0] pic_rdata, pit_rdata, rtc_rdata, dma_rdata, ps2_rdata, sound_rdata, fdc_rdata;
   logic [7:0] elcr0_q, elcr1_q;
   logic [7:0] com1_ier_q, com1_lcr_q, com1_mcr_q, com1_scr_q, com1_dll_q, com1_dlm_q;
 
@@ -533,6 +615,7 @@ module pc_soc_top #(
     else if (dma_master_cs || dma_slave_cs || dma_page_cs) isa_mux_byte = dma_rdata;
     else if (ps2_io_cs || ps2_ctl_cs)                    isa_mux_byte = ps2_rdata;
     else if (sb_cs || fm_cs)                             isa_mux_byte = sound_rdata;
+    else if (fdc_cs)                                     isa_mux_byte = fdc_rdata;
     else if (com1_cs)                                    isa_mux_byte = com1_rdata_c;
     else if (elcr_cs)                                    isa_mux_byte = isa_port[0] ? elcr1_q : elcr0_q;
     else if (bochs_dbg_cs)                               isa_mux_byte = 8'hE9;
@@ -657,7 +740,7 @@ module pc_soc_top #(
   // ==========================================================================
   // 6. PC Chipset: Dual 8259 PIC, 8254 PIT, MC146818 RTC, 8237 DMA
   // ==========================================================================
-  logic irq_0, irq_1, irq_5, irq_7, irq_8, irq_10, irq_12;
+  logic irq_0, irq_1, irq_5, irq_6, irq_7, irq_8, irq_10, irq_12;
   wire [15:0] pic_irq_bus = {
     1'b0,     // IRQ15 (Secondary IDE - unused)
     irq_14,   // IRQ14 (Primary ATA/IDE)
@@ -668,7 +751,7 @@ module pc_soc_top #(
     1'b0,     // IRQ9
     irq_8,    // IRQ8  (RTC)
     irq_7,    // IRQ7  (SB16 alt)
-    1'b0,     // IRQ6  (Floppy - unused)
+    irq_6,    // IRQ6  (82077AA Floppy Controller)
     irq_5,    // IRQ5  (Sound Blaster 16)
     1'b0,     // IRQ4  (COM1)
     1'b0,     // IRQ3
@@ -676,6 +759,17 @@ module pc_soc_top #(
     irq_1,    // IRQ1  (PS/2 Keyboard)
     irq_0     // IRQ0  (8254 PIT Timer)
   };
+
+  pc_floppy u_fdc (
+    .clk          (clk),
+    .rst          (rst),
+    .io_address   (isa_port[2:0]),
+    .io_read      (isa_rd_pulse_q & fdc_cs),
+    .io_write     (isa_wr_pulse_q & fdc_cs),
+    .io_writedata (isa_wbyte),
+    .io_readdata  (fdc_rdata),
+    .irq6         (irq_6)
+  );
 
   pic u_pic (
     .clk              (clk),

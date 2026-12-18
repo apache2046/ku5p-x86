@@ -163,7 +163,9 @@ module pc_s3_pci_bridge #(
   wire [7:0]  s3_cfg_q;
 
   wire        s3_vga_wr = (st_q == ST_BYTE_LOOP) && q_is_io && is_vga_port && q_we;
-  wire        s3_vga_rd = ((st_q == ST_BYTE_LOOP) || (st_q == ST_VGA_WAIT)) && q_is_io && is_vga_port && !q_we;
+  // Drop s3_vga_rd during ST_BYTE_LOOP between bytes of 16/32-bit VGA I/O reads so ega.sv
+  // io_rd_first sees a clean rising edge on every byte (DAC 0x3C9 & S3 CR45 0x3D5)!
+  wire        s3_vga_rd = (st_q == ST_VGA_WAIT) && q_is_io && is_vga_port && !q_we;
   wire [7:0]  s3_vga_q;
   wire        s3_vga_sel;
 
