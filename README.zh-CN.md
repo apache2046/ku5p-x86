@@ -1,11 +1,12 @@
 # ku5p-x86
 
-**面向 AMD/Xilinx Kintex UltraScale+ (XCKU5P) 的从零重写高性能 3 发射乱序 x86-32 + 双发射真 80 位 x87 软核**
+**面向 AMD/Xilinx Kintex UltraScale+ (XCKU5P) 的从零重写 3 发射乱序标准 i686 + 双发射真 80 位 x87 独立 PC SoC（已在实体 KU5P 开发板实板运行 Windows 98 SE 与六款经典游戏）**
 
 [![交互式主页](https://img.shields.io/badge/GitHub%20Pages-架构与性能交互主页-0ea5e9?style=flat-square)](https://apache2046.github.io/ku5p-x86/)
-[![Vivado 2025.2](https://img.shields.io/badge/Vivado%202025.2%20后布线-192.20%20MHz%20(XCKU5P)-10b981?style=flat-square)](synth/reports/v5.6/route_timing.rpt)
+[![实体板实测](https://img.shields.io/badge/ATK--KU5%20实体板-Win98%20SE%20%40%20122.92%20MHz-10b981?style=flat-square)](#实体板独立-pc-socwindows-98-se--经典游戏实测)
+[![裸核 OOC 主频](https://img.shields.io/badge/Vivado%202025.2%20裸核-192.20%20MHz%20(XCKU5P)-0284c7?style=flat-square)](synth/reports/v5.6/route_timing.rpt)
 [![Verilator -Wall](https://img.shields.io/badge/Verilator%20-Wall-0%20告警-22c55e?style=flat-square)](Makefile)
-[![Unicorn Fuzz](https://img.shields.io/badge/Unicorn%202.1.4%20Fuzz-459%2F459%20逐位对齐-a855f7?style=flat-square)](tests/README.md)
+[![Win98 与 i686 回归](https://img.shields.io/badge/标准回归-W1..W22%20%2B%20459%20Fuzz%20全过-a855f7?style=flat-square)](sim/run_ut_suite.py)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](LICENSE)
 
 [English](README.md) | **简体中文** | [交互式技术主页 (GitHub Pages)](https://apache2046.github.io/ku5p-x86/)
@@ -13,12 +14,40 @@
 ---
 
 > **诚实验证边界声明**
-> - **已实证**：Verilator 5.054 周期精确 RTL 仿真（**0 `-Wall` 告警**、5/5 核心单测、**33/33** 专项边界一致性、**459/459** Unicorn 2.1.4 随机 Fuzz 共 **419,114** 条动态 x86/x87 指令逐位对齐、19 项裸机 `-O2 -march=i386 -m80387` 编译型基准 `ddr_lat=25` 全部通过），以及 **Vivado 2025.2** 在目标器件 **`xcku5p-ffvb676-2-i`** 上的完整 OOC 综合 + 8-Pblock 布局 + 布线 + 双轮 `phys_opt_design` 静态时序签收（**`192.20 MHz`**，0 Hold / 0 PW / 0 Latch）。
-> - **尚未实板验证**：尚未集成 DDR4 MIG / 分页 MMU / 传统 PC 外设，也**尚未烧录实体 KU5P 开发板上板实测**。下文全部 `nbench` / `C-Ray` / `Dhrystone` / `CoreMark-Algo` 跑分均为“Verilator 实测内核周期数 × Vivado 2025.2 OOC 真实后布线主频（`192.20 MHz`）”之仿真推算值，其中 `coremark_algo` 为洁净室算法实现（非 EEMBC 官方认证提交分）。
+> - **已在实体 ATK-KU5 (`xcku5p-ffvb676-2-i`) 开发板实板验证**：完整独立 PC SoC 运行于 **`122.92 MHz`**（Vivado 2025.2，`202,910` LUT / `93.52%`），集成 128 MiB DDR4、S3 Trio64V+ PCI 2D SVGA（`32` URAM288）、CEA-861 `1280×720p60` HDMI 音视频输出（SB16 + OPL3 48 kHz 立体声）、纯 RTL 千兆以太网 UDP 虚拟磁盘/键鼠/实时抓帧，以及板载 PCF8563 电池供电 I2C 硬件 RTC。冷启动 **Windows 98 SE**（`800×600` 16-bit 桌面点对点居中套壳 `1280×720p60`），实板通过原生 Win32 `-march=i686 -O2` 硬件测试 **`I686W98.EXE` (`24/24 PASS`)**，实板跑通 **星际争霸：母巢之战、魔兽争霸 2、红色警戒、暗黑破坏神 1、KKND、仙剑奇侠传 1** 六款经典游戏。
+> - **仿真签收边界**：下文 `v5.6` 裸核 `192.20 MHz` OOC 跑分（`nbench` / `C-Ray` / `Dhrystone` / `CoreMark-Algo`）为 Verilator 5.054 周期数 × OOC 后布线主频之裸核指标；全部 Win98/i686 兼容测试（`W1..W22`、`UT0..UT7`、459 项 Unicorn Fuzz）100% 通过。
 
 ---
 
-## 核心指标速览（`v5.6`）
+## 实体板独立 PC SoC（Windows 98 SE & 经典游戏实测）
+
+以下画面与数据均直接采自 **122.92 MHz ATK-KU5 实体板**实时帧缓冲与 JTAG `USER4` 硬件遥测：
+
+| Win98 SE `800×600` 16-bit（HDMI 居中 `800×600@1x+(240,60)`） | 原生 Win32 `-march=i686` (`FCOMI/FCMOVcc` 24/24 PASS) |
+| :---: | :---: |
+| ![Win98 800x600 16-bit 桌面](docs/assets/silicon/win98_800x600_16bit.png) | ![i686 实板验证](docs/assets/silicon/i686_fcomi_fcmov_pass.png) |
+
+| 星际争霸：母巢之战（同屏 336 实体 `MASS200` 激战） | 魔兽争霸 2（`640×480` SVGA + SB16/OPL3 实机） |
+| :---: | :---: |
+| ![星际 336 单位决战](docs/assets/silicon/starcraft_mass336.png) | ![魔兽争霸 2 实机](docs/assets/silicon/warcraft2_hillsbrad.png) |
+
+| 1995 SciTech `PROFILE.EXE` (`640×480×8`: `42.05 MB/s`) | Win98 `S3BENCH.EXE` DirectDraw HAL (`177.21 MB/s` ColorFill) |
+| :---: | :---: |
+| ![SciTech PROFILE 640x480](docs/assets/silicon/scitech_profile_640x480.png) | ![S3BENCH DirectDraw 16-bit](docs/assets/silicon/s3bench_ddraw_16bit.png) |
+
+### 实体板 PC SoC 实测汇总（`122.92 MHz`，Vivado 2025.2）
+
+| 评测维度 | ATK-KU5 实体板实测数据 | 诚实分析与说明 |
+| :--- | :--- | :--- |
+| **整机资源与时序** | **`202,910` LUT (`93.52%`)**，`85,467` FF (`19.7%`)，`371` BRAM，`64` URAM (`100%`)，`69` DSP | 标准 `i686` (`FCOMI*` + 8×`FCMOVcc`) 仅增 **`+656 LUT (+0.30%)`**；`WHS = +0.008 ns`，0 DRC |
+| **1995 SciTech `PROFILE.EXE`** | `640×480×8`: **`143.54 clears/s (42.05 MB/s)`** / **`142.48 bitBlt/s (41.74 MB/s)`**<br>`640×480×16`: **`72.17 clears/s (42.28 MB/s)`** / **`68.09 bitBlt/s (39.90 MB/s)`** | 显存带宽反超 1995 Pentium 90 + **#9 GXE64-Pro PCI 2MB VRAM (S3 Vision964)** **`+13.4% / +25.9%`**；同机系统内存 `REP MOVSD = 16.24 MB/s`、`REP STOSD = 22.42 MB/s` |
+| **Win98 `S3BENCH.EXE` (`800×600×16`)** | DirectDraw 硬件 `ColorFill` **`88.60 Mpix/s (177.21 MB/s)`**（CPU Lock `46.08 MB/s` 的 **`3.85×`**）；GDI PatBlt `72.37 MB/s`；显存 BitBlt `42.79 MB/s` (`85.57 MB/s` 读写)；`7,942 lines/s`、`76,067 chars/s` | 10 项像素回读功能自检 `8/10 PASS`（4 方向重叠卷屏、8×8 图案刷、剪裁框、Bresenham+XOR、TextOut、DirectDraw 全过；`[T1]`/`[T5]` 16-bit `S3MM.DRV` ROP 差异待排查，`s3_accel.sv` 本体 Verilator 100% 比特精确） |
+| **1991 `3DBENCH.EXE` (Win98 V86)** | **`41.6 FPS`** | Win98 DOS 窗内完整 320×200 软件 3D 基准 |
+| **星际争霸硬件真帧率** *(JTAG 像素哈希 `uniq_fps`)* | 开局 (`Fastest 1×`): **`23.77 fps`**（100% 稳锁 `23.81` 上限）<br>开局 (`Fastest x2`): **`24.98 fps`**（峰值 `27 fps`）<br>职业局 10 矿后期 (`LONG.REP` 13:36–14:13): **`11.0–20.6 fps`**<br>极端 336 实体同屏决战 (`MASS200.REP`): **`2.22–2.72 fps`**（空地移屏对照 `2.47 fps`） | **大团战无法超过 30 fps**；空地对照证实 >90% 瓶颈在单核 CPU 处理 `O(N²)` 寻路/碰撞/混音时的 DDR4 延迟与 `16.24 MB/s` 系统内存拷贝带宽（`~25 MIPS`），**下一轮优化将重点突破内存子系统与真实游戏 IPC** |
+
+---
+
+## 裸核 OOC 指标速览（`v5.6` 基线）
 
 | 维度 | `ku5p-x86 v5.6` 实测值 | 说明 |
 | :--- | :--- | :--- |
