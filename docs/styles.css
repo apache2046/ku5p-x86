@@ -387,6 +387,38 @@ tbody tr:last-child td { border-bottom: none; }
 .card h3 { margin: 0 0 8px; font-size: 1.05rem; }
 .card p { margin: 0; font-size: 0.9rem; color: var(--text-muted); }
 
+/* Silicon Gallery */
+.silicon-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 18px;
+  margin-bottom: 24px;
+}
+.shot-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  transition: border-color 0.16s ease, transform 0.16s ease;
+}
+.shot-card:hover { border-color: var(--cyan); transform: translateY(-2px); }
+.shot-card img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  background: #000;
+  cursor: zoom-in;
+  image-rendering: pixelated;
+}
+.shot-cap {
+  padding: 11px 14px;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+}
+.shot-cap strong { color: var(--text); }
+
 /* Code Block */
 .code-block {
   position: relative;

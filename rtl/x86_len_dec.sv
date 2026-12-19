@@ -139,11 +139,11 @@ module x86_len_dec #(
           is_serial    = (mod != 2'b11);
         end
         8'hA3, 8'hAB, 8'hB3, 8'hBB: begin // BT / BTS / BTR / BTC r/m, r
-          if (mod != 2'b11) begin is_multi_uop = 1'b1; is_serial = 1'b1; end
+          if (LIGHT_ONLY || (mod != 2'b11)) begin is_multi_uop = (mod != 2'b11); is_serial = 1'b1; end
         end
         8'hA4, 8'hAC: begin // SHLD / SHRD r/m, r, imm8
           imm_len = 3'd1;
-          if (mod != 2'b11) begin is_multi_uop = 1'b1; is_serial = 1'b1; end
+          if (LIGHT_ONLY || (mod != 2'b11)) begin is_multi_uop = (mod != 2'b11); is_serial = 1'b1; end
         end
         8'hA5, 8'hAD: begin // SHLD / SHRD r/m, r, CL (2..5 uops via DIV_PREP + SHLD_CL/SHRD_CL)
           is_multi_uop = 1'b1;
@@ -151,6 +151,7 @@ module x86_len_dec #(
         end
         8'hAF: begin // IMUL r, r/m
           is_multi_uop = (mod != 2'b11);
+          if (LIGHT_ONLY) is_serial = 1'b1;
         end
         8'hB0, 8'hB1: begin // CMPXCHG r/m, r
           is_multi_uop = 1'b1;
@@ -161,10 +162,11 @@ module x86_len_dec #(
         end
         8'hBA: begin // Group 8: BT / BTS / BTR / BTC r/m, imm8 (/0..3 -> #UD serial!)
           imm_len = 3'd1;
-          if ((mod != 2'b11) || !reg_f[2]) begin is_multi_uop = 1'b1; is_serial = 1'b1; end
+          if (LIGHT_ONLY || (mod != 2'b11) || !reg_f[2]) begin is_multi_uop = ((mod != 2'b11) || !reg_f[2]); is_serial = 1'b1; end
         end
         8'hBC, 8'hBD: begin // BSF / BSR r, r/m
           is_multi_uop = (mod != 2'b11);
+          if (LIGHT_ONLY) is_serial = 1'b1;
         end
         8'hC0, 8'hC1: begin // XADD r/m, r
           is_multi_uop = 1'b1;
@@ -173,6 +175,7 @@ module x86_len_dec #(
         8'h1F: begin // 0F 1F /0 Multi-byte NOP r/m
         end
         8'b1100_1???: begin // 0F C8..CF BSWAP r32 (no ModR/M)
+          if (LIGHT_ONLY) is_serial = 1'b1;
         end
         default: begin // Undefined 0F xx -> #UD (slot 0 serial only!)
           is_multi_uop = 1'b1;
@@ -198,7 +201,7 @@ module x86_len_dec #(
           is_multi_uop = 1'b1; is_serial = 1'b1;
         end
         // BCD adjust: DAA (27), DAS (2F), AAA (37), AAS (3F)
-        8'h27, 8'h2F, 8'h37, 8'h3F: begin end
+        8'h27, 8'h2F, 8'h37, 8'h3F: begin if (LIGHT_ONLY) is_serial = 1'b1; end
         // INC/DEC r32 (40..4F)
         8'b0100_????: begin end
         // PUSH/POP r32/r16 (50..5F; POP r16 takes 3 uops -> serial)
@@ -212,8 +215,8 @@ module x86_len_dec #(
         8'h68: begin imm_len = op16 ? 3'd2 : 3'd4; is_multi_uop = 1'b1; is_serial = 1'b1; end
         8'h6A: begin imm_len = 3'd1;               is_multi_uop = 1'b1; is_serial = 1'b1; end
         // IMUL r, r/m, imm32 / imm8
-        8'h69: begin imm_len = op16 ? 3'd2 : 3'd4; is_multi_uop = (mod != 2'b11) || op16; is_serial = op16; end
-        8'h6B: begin imm_len = 3'd1;               is_multi_uop = (mod != 2'b11) || op16; is_serial = op16; end
+        8'h69: begin imm_len = op16 ? 3'd2 : 3'd4; is_multi_uop = (mod != 2'b11) || op16; is_serial = LIGHT_ONLY || op16; end
+        8'h6B: begin imm_len = 3'd1;               is_multi_uop = (mod != 2'b11) || op16; is_serial = LIGHT_ONLY || op16; end
         // INS/OUTS (6C..6F)
         8'h6C, 8'h6D, 8'h6E, 8'h6F: begin is_multi_uop = 1'b1; is_serial = 1'b1; end
         // Jcc rel8 (70..7F)
@@ -250,7 +253,7 @@ module x86_len_dec #(
         end
         // XCHG r/m, r (86, 87)
         8'h86, 8'h87: begin
-          if (!(op == 8'h86 && modrm == 8'hE0)) is_serial = 1'b1;
+          if (LIGHT_ONLY || !(op == 8'h86 && modrm == 8'hE0)) is_serial = 1'b1;
         end
         // MOV r/m, r and r, r/m (88..8B)
         8'h88, 8'h89, 8'h8A, 8'h8B: begin
@@ -340,9 +343,11 @@ module x86_len_dec #(
         // AAM (D4), AAD (D5), XLAT (D7)
         8'hD4, 8'hD5: begin imm_len = 3'd1; is_serial = 1'b1; end
         8'hD7: begin is_multi_uop = 1'b1; is_serial = 1'b1; end
-        // x87 FPU (D8..DF)
+        // x87 FPU (D8..DF): Slot 0 only when LIGHT_ONLY=1 (trims 630 lines from u_dec1!)
         8'b1101_1???: begin
-          if (mod != 2'b11) begin
+          if (LIGHT_ONLY) begin
+            is_serial = 1'b1;
+          end else if (mod != 2'b11) begin
             is_multi_uop = 1'b1;
             // FST/FSTP m64, FLD/FSTP m80, FISTP m64, FLDCW, FNSTCW, FNSTSW m16, env/save, SIB stores take >2 uops
             if ((op == 8'hD9 && (reg_f >= 3'd4)) ||
@@ -391,7 +396,9 @@ module x86_len_dec #(
         8'hF6, 8'hF7: begin
           if (reg_f == 3'd0 || reg_f == 3'd1)
             imm_len = !op[0] ? 3'd1 : (op16 ? 3'd2 : 3'd4);
-          if (reg_f >= 3'd4 || mod != 2'b11) begin
+          if (LIGHT_ONLY) begin
+            is_serial = 1'b1;
+          end else if (reg_f >= 3'd4 || mod != 2'b11) begin
             is_multi_uop = 1'b1;
             if (reg_f >= 3'd4 || (mod != 2'b11 && (reg_f == 3'd2 || reg_f == 3'd3)))
               is_serial = 1'b1;
@@ -404,7 +411,9 @@ module x86_len_dec #(
             br_is_ind  = 1'b1;
             br_is_call = (reg_f == 3'd2);
           end
-          if (mod != 2'b11 || reg_f == 3'd2 || reg_f == 3'd3 || reg_f == 3'd5 || reg_f == 3'd6 || reg_f == 3'd7 ||
+          if (LIGHT_ONLY) begin
+            is_serial = 1'b1;
+          end else if (mod != 2'b11 || reg_f == 3'd2 || reg_f == 3'd3 || reg_f == 3'd5 || reg_f == 3'd6 || reg_f == 3'd7 ||
               (op == 8'hFE && reg_f >= 3'd2)) begin
             is_multi_uop = 1'b1;
             is_serial    = 1'b1;

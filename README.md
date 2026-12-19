@@ -3,10 +3,10 @@
 **Clean-Slate 3-Wide Superscalar Out-of-Order i686 + Dual-Issue 80-Bit x87 Standalone PC SoC Running Windows 98 SE on Physical AMD/Xilinx Kintex UltraScale+ (XCKU5P)**
 
 [![Interactive Docs](https://img.shields.io/badge/GitHub%20Pages-Architecture%20%26%20Benchmarks-0ea5e9?style=flat-square)](https://apache2046.github.io/ku5p-x86/)
-[![Physical Silicon](https://img.shields.io/badge/ATK--KU5%20Silicon-Win98%20SE%20%40%20122.92%20MHz-10b981?style=flat-square)](#physical-silicon-pc-soc-windows-98-se--classic-games)
+[![Physical Silicon](https://img.shields.io/badge/ATK--KU5%20Silicon-Win98%20SE%20%40%20138.28%20MHz-10b981?style=flat-square)](#physical-silicon-pc-soc-windows-98-se--classic-games)
 [![OOC Core Fmax](https://img.shields.io/badge/Vivado%202025.2%20Core%20OOC-192.20%20MHz%20(XCKU5P)-0284c7?style=flat-square)](synth/reports/v5.6/route_timing.rpt)
 [![Verilator -Wall](https://img.shields.io/badge/Verilator%20-Wall-0%20Warnings-22c55e?style=flat-square)](Makefile)
-[![Win98 & i686 UTs](https://img.shields.io/badge/Standard%20UTs-W1..W22%20%2B%20459%20Fuzz%20PASS-a855f7?style=flat-square)](sim/run_ut_suite.py)
+[![Win98 & i686 UTs](https://img.shields.io/badge/Standard%20UTs-W1..W23%20%2B%20459%20Fuzz%20PASS-a855f7?style=flat-square)](sim/run_ut_suite.py)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md) | [Interactive Web Page (GitHub Pages)](https://apache2046.github.io/ku5p-x86/)
@@ -14,37 +14,42 @@
 ---
 
 > **Verification Scope & Engineering Honesty Notice**
-> - **Verified Live on Physical XCKU5P Silicon (ALIENTEK ATK-KU5, `xcku5p-ffvb676-2-i`)**: Full standalone PC SoC at **`122.92 MHz`** (`202,910` LUTs / `93.52%`, Vivado 2025.2) with 128 MiB DDR4, S3 Trio64V+ PCI 2D SVGA (`32` URAM288), CEA-861 `1280×720p60` HDMI video + 48 kHz stereo PCM audio (SB16 + OPL3), Gigabit Ethernet pure-RTL UDP disk/HID/framebuffer bridge, and battery-backed PCF8563 hardware I2C RTC. Cold-boots **Microsoft Windows 98 SE** (`800×600` 16-bit High Color inside `1280×720p60` HDMI), passes **`I686W98.EXE`** (`24/24` native GCC `-march=i686 -O2` `FCOMI`/`FCMOVcc`), and runs **StarCraft: Brood War**, **Warcraft II: Tides of Darkness**, **Command & Conquer: Red Alert**, **Diablo**, **KKND**, and **Chinese Paladin (仙剑奇侠传 1)** live on silicon.
-> - **Verified in Cycle-Exact Simulation (`v5.6` OOC Core + Full SoC UT Suite)**: Verilator 5.054 (`0` `-Wall` warnings), `UT0..UT7` incl. **`W1..W22`** Windows 98 / i686 compatibility UTs, `8/8` PC/AT chipset UTs, `33/33` conformance runs, **`459/459`** randomized Unicorn 2.1.4 fuzz tests (`419,114` dynamic instructions), and `192.20 MHz` OOC bare-core sign-off (`nbench`, `C-Ray`, `Dhrystone`, `CoreMark-Algo` are computed from Verilator cycles × `192.20 MHz` OOC Fmax).
+> - **Verified Live on Physical XCKU5P Silicon (ALIENTEK ATK-KU5, `xcku5p-ffvb676-2-i`) — `v6.1` (`138.281 MHz`)**: Full standalone PC SoC at **`138.281 MHz`** (`191,848` LUTs / `88.43%`, `-11,062` LUTs vs v6.0, `WNS = -0.254 ns` / `133.58 MHz` worst-case slow corner, `WHS = +0.006 ns`, `0` DRC, Vivado 2025.2; STA reports in [`synth/reports/v6.1_pc_soc/`](synth/reports/v6.1_pc_soc/)) with 128 MiB DDR4 (4-entry Gray-coded posted-write bridge), 512-entry BRAM L2 S-TLB + `CR4.PGE`, exact BRAM L1I shadow-tag SMC mirror, non-blocking URAM L2 victim WB buffer + chained 2-stream prefetcher, S3 Trio64V+ PCI 2D SVGA (`60.73 Hz` 16-bit refresh + direct 32-bit LFB fast path), CEA-861 `1280×720p60` HDMI video + 48 kHz stereo PCM audio (SB16 + OPL3), Gigabit Ethernet pure-RTL UDP disk/HID/framebuffer bridge, and battery-backed PCF8563 hardware I2C RTC. Cold-boots **Microsoft Windows 98 SE** (`800×600` 16-bit High Color inside `1280×720p60` HDMI) in ~25s, passes **`I686W98.EXE`** (`24/24` native GCC `-march=i686 -O2` `FCOMI`/`FCMOVcc`), passes **`S3BENCH.EXE` `10/10`** pixel-readback 2D HAL checks (`278.13 MB/s` DDRAW ColorFill, `130.98 MB/s` DDRAW LFB Write), reaches **`111.68 MB/s` `REP MOVSD` / `100.30 MB/s` `REP STOSD`** in SciTech `PROFILE.EXE`, and runs **StarCraft: Brood War** (`32.04–33.65 fps` smooth late/early `1×`, `11.48 fps / 124.17 MIPS` sustained `0.92` IPC in 336-entity combat!), **Warcraft II**, **Command & Conquer: Red Alert**, **Diablo**, **KKND**, and **Chinese Paladin (仙剑奇侠传 1)** live on silicon.
+> - **Verified in Cycle-Exact Simulation (`v6.1` Full SoC UT Suite + `v5.6` OOC Core Baseline)**: Verilator 5.054 (`0` `-Wall` warnings), `UT0..UT7` incl. **`W1..W23`** Windows 98 / i686 compatibility UTs, `8/8` PC/AT chipset UTs, `42/42` conformance runs, `122/122` files (`6,100/6,100` cases) 86Box PM/V86/paging suite, **`459/459`** randomized Unicorn 2.1.4 fuzz tests (`419,114` dynamic instructions), and `192.20 MHz` OOC bare-core sign-off (`nbench`, `C-Ray`, `Dhrystone`, `CoreMark-Algo` below are computed from Verilator cycles × `192.20 MHz` OOC Fmax).
 
 ---
 
-## Physical Silicon PC SoC (Windows 98 SE & Classic Games)
+## Physical Silicon PC SoC (Windows 98 SE & Classic Games — `v6.1 @ 138.28 MHz`)
 
-All screenshots and metrics below were captured directly from the live **122.92 MHz ATK-KU5 FPGA** framebuffer and JTAG `USER4` hardware telemetry:
+All screenshots and metrics below were captured directly from the live **138.281 MHz ATK-KU5 FPGA** framebuffer and JTAG `USER4` hardware telemetry:
 
-| Win98 SE `800×600` 16-bit (`HDMI 800×600@1x+(240,60)`) | Native Win32 `-march=i686` (`FCOMI/FCMOVcc` 24/24 PASS) |
+| Win98 SE `800×600` 16-bit (`60.73 Hz` S3 / `HDMI 1280×720p60`) | Native Win32 `-march=i686` (`FCOMI/FCMOVcc` 24/24 PASS + `PGE`) |
 | :---: | :---: |
 | ![Win98 800x600 16-bit Desktop](docs/assets/silicon/win98_800x600_16bit.png) | ![i686 Hardware Verification](docs/assets/silicon/i686_fcomi_fcmov_pass.png) |
 
-| StarCraft: Brood War (`MASS200` 336-Entity Combat) | Warcraft II: Tides of Darkness (`640×480` SVGA + SB16/OPL3) |
+| StarCraft: Brood War (`MASS200` 336-Entity Combat: `124.17 MIPS`) | StarCraft: Brood War (`LONG.REP` 10-Base PvZ Late Game: `32.04 fps` @ 1×) |
 | :---: | :---: |
-| ![StarCraft 336-entity battle](docs/assets/silicon/starcraft_mass336.png) | ![Warcraft II Hillsbrad live](docs/assets/silicon/warcraft2_hillsbrad.png) |
+| ![StarCraft 336-entity battle](docs/assets/silicon/starcraft_mass336.png) | ![StarCraft 10-base late game](docs/assets/silicon/starcraft_long_late.png) |
 
-| 1995 SciTech `PROFILE.EXE` (`640×480×8`: `42.05 MB/s`) | Win98 `S3BENCH.EXE` DirectDraw HAL (`177.21 MB/s` ColorFill) |
+| 1995 SciTech `PROFILE.EXE` (`111.68 MB/s` `REP MOVSD`, `54.79 MB/s` VRAM) | Win98 `S3BENCH.EXE` **`10/10 PASS`** (`278.13 MB/s` ColorFill / `130.98 MB/s` LFB) |
 | :---: | :---: |
 | ![SciTech PROFILE 640x480](docs/assets/silicon/scitech_profile_640x480.png) | ![S3BENCH DirectDraw 16-bit](docs/assets/silicon/s3bench_ddraw_16bit.png) |
 
-### Full PC SoC Silicon Summary (`122.92 MHz`, Vivado 2025.2)
+### Full PC SoC Silicon Progression (`v6.0 @ 122.92 MHz` → **`v6.1 @ 138.28 MHz`**, Vivado 2025.2)
 
-| Subsystem / Benchmark | Physical ATK-KU5 Measurement | Notes |
-| :--- | :--- | :--- |
-| **Full PC SoC Resources** | **`202,910` LUTs (`93.52%`)**, `85,467` FFs (`19.7%`), `371` BRAM, `64` URAM (`100%`), `69` DSP | `i686` (`FCOMI*` + 8× `FCMOVcc`) delta = **`+656 LUTs (+0.30%)`**; `WHS = +0.008 ns`, `0` DRC |
-| **Standard `i686` Silicon Proof** | **`24/24 PASS`** (`I686W98.EXE`) | Native Win32 `-march=i686 -O2` (`CPUID.01 EDX=0x00008119`) |
-| **1995 SciTech `PROFILE.EXE`** | `640×480×8`: **`143.54 clears/s (42.05 MB/s)`**, **`142.48 bitBlt/s (41.74 MB/s)`**<br>`640×480×16`: **`72.17 clears/s (42.28 MB/s)`**, **`68.09 bitBlt/s (39.90 MB/s)`** | Beats 1995 Pentium 90 + **#9 GXE64-Pro PCI 2MB VRAM (S3 Vision964)** by **+13.4% / +25.9%**; RAM baseline `REP MOVSD = 16.24 MB/s`, `REP STOSD = 22.42 MB/s` |
-| **Win98 `S3BENCH.EXE` (`800×600×16`)** | DirectDraw HW ColorFill **`88.60 Mpix/s (177.21 MB/s)`** (`3.85×` CPU Lock `46.08 MB/s`); GDI PatBlt `72.37 MB/s`; BitBlt `42.79 MB/s` (`85.57 MB/s` R+W); `7,942 lines/s`; `76,067 chars/s` | `8/10` Win98 GDI/DDRAW pixel-readback checks PASS (all 4-dir overlapping scroll, pattern, scissor, Bresenham+XOR, TextOut, DDRAW PASS; `[T1]`/`[T5]` 16bpp `S3MM.DRV` ROPs under investigation — `s3_accel.sv` itself is 100% bit-exact in Verilator) |
-| **1991 `3DBENCH.EXE` (Win98 V86)** | **`41.6 FPS`** | Full VGA 320×200 software 3D benchmark inside Win98 |
-| **StarCraft: Brood War Hardware FPS** *(JTAG pixel-hash `uniq_fps`)* | Early game (`Fastest 1×`): **`23.77 fps`** (100% locked to `23.81` cap)<br>Early game (`Fastest x2`): **`24.98 fps`** (peak `27 fps`)<br>Pro 10-base PvZ late game (`LONG.REP` 13:36–14:13): **`11.0–20.6 fps`**<br>Synthetic 336-entity single-screen battle (`MASS200.REP`): **`2.22–2.72 fps`** (`2.47 fps` offscreen control) | Does **not** exceed `30 fps` in heavy combat; offscreen control proves >90% bottleneck is CPU `O(N²)` unit AI + DDR4 cache-miss / `16.24 MB/s` system RAM bandwidth (`~25 MIPS`), not S3 VRAM |
+| Subsystem / Benchmark | `v6.0` (`122.92 MHz`) | **`v6.1` (`138.28 MHz`)** | Gain / Notes |
+| :--- | :--- | :--- | :--- |
+| **Full PC SoC Resources & Timing** | `202,910` LUTs (`93.52%`), `85,467` FFs, `371` BRAM, `64` URAM, `69` DSP<br>`WNS = -0.259 ns` (`119.12 MHz` slow-corner) | **`191,848` LUTs (`88.43%`)**, `83,516` FFs (`19.25%`), `392.5` BRAM (`81.8%`), `64` URAM (`100%`), `69` DSP<br>**`WNS = -0.254 ns`** (`133.58 MHz` slow-corner), `WHS = +0.006 ns`, `0` DRC | **`-11,062` LUTs (`-5.09%`)** while raising clock **`+12.5%`** (`+14.46 MHz` slow-corner Fmax)! |
+| **Standard `i686` Silicon Proof** | `24/24 PASS` (`EDX=0x00008119`) | **`24/24 PASS`** (`CPUID.01 EAX=0x0000058C`, **`EDX=0x0000A119`**) | Adds hardware **`CR4.PGE`** Global Pages + 512-entry 2-way BRAM L2 S-TLB + 4-entry Fetch uTLB |
+| **1995 SciTech `PROFILE.EXE` (`640×480×8`)** | `143.54 clears/s (42.05 MB/s)`<br>`142.48 bitBlt/s (41.74 MB/s)`<br>`REP MOVSD = 16.24 MB/s` | **`187.01 clears/s (54.79 MB/s)`**<br>**`180.46 bitBlt/s (52.87 MB/s)`**<br>**`REP MOVSD = 111.68 MB/s`** (`REP STOSD = 70.53 MB/s`) | System RAM `REP MOVSD` **`6.88×`** faster! VRAM **`+30.3%`** faster (4× `REP` under `CR0.PG=1` + posted-write DDR4 + non-blocking L2 WB + 2-stream prefetch) |
+| **1995 SciTech `PROFILE.EXE` (`640×480×16`)** | `72.17 clears/s (42.28 MB/s)`<br>`68.09 bitBlt/s (39.90 MB/s)`<br>`REP STOSD = 22.42 MB/s` | **`92.92 clears/s (54.44 MB/s)`**<br>**`89.08 bitBlt/s (52.20 MB/s)`**<br>**`REP STOSD = 100.30 MB/s`** (`REP MOVSD = 62.84 MB/s`) | System RAM `REP STOSD` **`4.47×`** faster, `REP MOVSD` **`3.87×`** faster! |
+| **Win98 `S3BENCH.EXE` (`800×600×16`)** | `8/10 PASS` (16bpp RGB test bug)<br>DDRAW ColorFill `177.21 MB/s`<br>DDRAW LFB Write `46.08 MB/s`<br>`7,942 lines/s` / `76,067 chars/s`<br>S3 source refresh `30.34 Hz` | **`10/10 PASS`** (all GDI/DDRAW pixel checks)<br>DDRAW ColorFill **`278.13 MB/s`** (`139.07 Mpix/s`)<br>DDRAW LFB Write **`130.98 MB/s`** (`65.49 Mpix/s`)<br>DIB Blit **`116.11 MB/s`**, PatBlt `76.76 MB/s`, BitBlt `48.06 MB/s` (`96.12 MB/s` R+W)<br>**`15,099 lines/s`** / **`178,533 chars/s`**<br>S3 source refresh **`60.73 Hz`** | **DDRAW LFB `2.84×`**, **ColorFill `+57.0%`**, **TextOut `2.35×`**, **Vectors `1.90×`**, **16-bit refresh `2.00×`** (`60.73 Hz` full frame rate!) |
+| **StarCraft: Brood War** *(JTAG pixel-hash `uniq_fps` & live `MIPS`)* | Early (`Fastest 1×`): `23.77 fps`<br>Pro 10-base late (`LONG.REP` 13:36): `11.0–20.6 fps`<br>336-entity battle (`MASS200.REP`): `2.22–2.72 fps` (`~24.5 MIPS`) | Early (`LONG.REP` `Fastest 1×`): **`33.65 fps`** (peak `38 fps`, `56.91 MIPS`)<br>Early (`Fastest x16`): **`43.43 fps`** (peak `53 fps`, `99.32 MIPS`)<br>Pro 10-base late (`LONG.REP` `28:13`): **`32.04 fps` @ `1×`** (`58.83 MIPS`), **`23.32 fps` @ `x16`** (`89.24 MIPS`)<br>336-entity battle (`MASS200.REP`): **`11.48 fps avg`** (peak `17–25 fps`, **`124.17 MIPS`**, peak `127.84 MIPS`) | **Late-game 10-base PvZ now exceeds `30 fps` (`32.04 fps`) at normal `1×` speed!** Extreme 336-entity battle is **`~4.7×` faster FPS** and **`5.1×` higher MIPS (`0.92` sustained real-world Win98 x86 IPC!)** |
+
+#### What Changed in `v6.1` (Waves A–D Real-World Win98/Game & Physical Synthesis Overhaul)
+- **Wave A — Win98/Game IPC & Exact SMC/REP**: Replaced saturated SMC Bloom filters with a **4× `512×19` BRAM Exact L1I Shadow Tag Mirror + 16-entry Evicted-Line CAM** + universal L1D snoop + FTB-only single-line invalidation (eliminating false SMC pipeline flushes in Win98/StarCraft); enabled **4× `REP STOS/MOVS` under `sys_mode=1` + `CR0.PG=1`** with exact `#PF` 1× downgrade; enabled **2/3-uop atomic inline retire** in `sys_mode=1`; made unchanged `CLD/STD`, `CLI/STI/FNCLEX` zero-flush and `FWAIT` 1-uop; added `[W23]` UT (`W1..W23` all PASS).
+- **Wave B — Memory, TLB, DDR4 & S3 Bandwidth**: Added **512-entry 2-way BRAM L2 S-TLB + 4-entry Fetch uTLB + `CR4.PGE`**; added **1-entry non-blocking L2 URAM Victim Writeback Buffer** and **miss/prefetch-hit chained 2-stream prefetcher**; upgraded DDR4 bridge to a **4-entry Gray-coded Posted-Write Async-CDC Bridge** (`1.71×` burst write speedup); doubled S3 `800×600×16` refresh to **`60.73 Hz`** and added a **Direct 32-bit LFB Fast Path** onto 64-bit URAM.
+- **Wave C — Physical LUT Compression (`-11,062` LUTs) & `+12.5%` Clock (`138.281 MHz`)**: Migrated L1D `meta_w0..3` LUTRAM (`fo=1,463`) to **4× `sdp_bram_18` + 1-entry Fast Sequential Store-Line Cache** (`-1,887` LUTs); registered `mmio_rob_head_q`, split `rob_mmu_vaddr`, and shared INT/FP PRF read ports (`-3,279` LUTs); compressed `x87_trans.sv` from 26→3 barrel shifters (`-3,911` LUTs, 100% 0.5-ULP64 exact); gated cold Slot-1 opcodes (`u_fe -3,696` LUTs); registered `SM_LD_DONE` return; widened `vid_sec_cyc_q` to 28-bit (`>134.2 MHz`); closed `138.281 MHz` in Vivado 2025.2 with `ExploreArea` + `AltSpreadLogic_high` + 2-stage post-route `phys_opt_design`.
 
 ---
 
@@ -180,11 +185,11 @@ ku5p-x86/
 
 ## Roadmap & Next Optimization Targets
 - [x] Complete 3-wide OoO x86-32 integer + dual-issue ext80 x87 core (`192.20 MHz` OOC on XCKU5P)
-- [x] Full standard **`i686`** user/system ISA (`CMOVcc`, `FCOMI/FCOMIP/FUCOMI/FUCOMIP`, 8× `FCMOVcc`, `RDTSC`, `CPUID`, full x87 transcendentals)
-- [x] Protected mode 16/32-bit, V86, GDT/LDT/IDT, 100% PIPT 2-level paging MMU (`CR4.PSE` 4M + hardware A/D), precise exceptions
-- [x] Full standalone ATK-KU5 PC SoC (`122.92 MHz` DDR4, S3 Trio64V+ 2D SVGA, 720p60 HDMI A/V, SB16/OPL3, GbE UDP Disk/HID, PCF8563 RTC)
-- [x] Live Windows 98 SE (`800×600` 16-bit) + 6 classic games (StarCraft, Warcraft II, Red Alert, Diablo, KKND, Chinese Paladin 1) verified on physical silicon
-- [ ] **Next Wave — Memory & Real-World Win98/Game IPC Optimization**: Break the `16.24 MB/s` `REP MOVSD` / DDR4 miss-bandwidth ceiling and boost real Win98/StarCraft gameplay IPC & FPS without exceeding XCKU5P LUT/timing budgets
+- [x] Full standard **`i686`** user/system ISA (`CMOVcc`, `FCOMI/FCOMIP/FUCOMI/FUCOMIP`, 8× `FCMOVcc`, `RDTSC`, `CPUID`, `CR4.PSE/PGE`, full x87 transcendentals)
+- [x] Protected mode 16/32-bit, V86, GDT/LDT/IDT, 100% PIPT 2-level paging MMU (`CR4.PSE` 4M + `CR4.PGE` + 512-entry BRAM L2 S-TLB), precise exceptions
+- [x] Full standalone ATK-KU5 PC SoC (`v6.1 @ 138.281 MHz`, `88.43%` LUTs, DDR4 posted-write bridge, S3 Trio64V+ `60.73 Hz` 16-bit 2D SVGA, 720p60 HDMI A/V, SB16/OPL3, GbE UDP Disk/HID, PCF8563 RTC)
+- [x] Live Windows 98 SE (`800×600` 16-bit), `S3BENCH 10/10 PASS`, `111.68 MB/s` `REP MOVSD`, and 6 classic games (StarCraft `32.04 fps` late-game 1× / `124.17 MIPS` 336-entity combat, Warcraft II, Red Alert, Diablo, KKND, Chinese Paladin 1) verified on physical silicon
+- [ ] **Future Exploration**: MMX integer SIMD (`64-bit MM0..MM7`) & multi-bank/OoO DDR4 read-prefetch queueing for 150 MHz+ SoC closure
 
 ## License
 

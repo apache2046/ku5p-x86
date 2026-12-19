@@ -733,7 +733,7 @@ module ku5p_pc_top #(
   logic [31:0] vid_prev_hash_q  = 32'd0;
   logic [31:0] vid_uniq_total_q = 32'd0;
   logic [17:0] vid_vs_total_q   = 18'd0;
-  logic [26:0] vid_sec_cyc_q    = 27'd0;
+  logic [27:0] vid_sec_cyc_q    = 28'd0;
   logic [6:0]  vid_uniq_win_q   = 7'd0;
   logic [6:0]  vid_vs_win_q     = 7'd0;
   logic [6:0]  vid_uniq_fps_q   = 7'd0;
@@ -761,7 +761,7 @@ module ku5p_pc_top #(
       vid_prev_hash_q  <= 32'd0;
       vid_uniq_total_q <= 32'd0;
       vid_vs_total_q   <= 18'd0;
-      vid_sec_cyc_q    <= 27'd0;
+      vid_sec_cyc_q    <= 28'd0;
       vid_uniq_win_q   <= 7'd0;
       vid_vs_win_q     <= 7'd0;
       vid_uniq_fps_q   <= 7'd0;
@@ -791,7 +791,7 @@ module ku5p_pc_top #(
         logic vs_rise, uniq_hit, sec_tick;
         vs_rise  = vid_ce && vid_vs && !vid_vs_prev_q;
         uniq_hit = vs_rise && (vid_hash_q != vid_prev_hash_q);
-        sec_tick = (vid_sec_cyc_q == 27'(SOC_CLK_RATE - 1));
+        sec_tick = (vid_sec_cyc_q == 28'(SOC_CLK_RATE - 1));
         if (vid_ce) begin
           vid_vs_prev_q <= vid_vs;
           if (vs_rise) begin
@@ -806,13 +806,13 @@ module ku5p_pc_top #(
           end
         end
         if (sec_tick) begin
-          vid_sec_cyc_q  <= 27'd0;
+          vid_sec_cyc_q  <= 28'd0;
           vid_vs_fps_q   <= vid_vs_win_q   + {6'd0, vs_rise};
           vid_uniq_fps_q <= vid_uniq_win_q + {6'd0, uniq_hit};
           vid_vs_win_q   <= 7'd0;
           vid_uniq_win_q <= 7'd0;
         end else begin
-          vid_sec_cyc_q  <= vid_sec_cyc_q + 27'd1;
+          vid_sec_cyc_q  <= vid_sec_cyc_q + 28'd1;
           if (vs_rise  && !(&vid_vs_win_q))   vid_vs_win_q   <= vid_vs_win_q   + 7'd1;
           if (uniq_hit && !(&vid_uniq_win_q)) vid_uniq_win_q <= vid_uniq_win_q + 7'd1;
         end

@@ -122,7 +122,7 @@ def ut2_ddr4_bridge():
             "--top-module", "ku5p_ddr4_bridge", "-Mdir", "sim/obj_ddr4_br",
             "-o", "../tb_ddr4_bridge", "soc/ku5p_ddr4_bridge.sv", "sim/tb_ddr4_bridge.cpp",
         ], label="build tb_ddr4_bridge")
-    run_cmd([exe], must_contain="ALL 7/7", label="[UT2] tb_ddr4_bridge")
+    run_cmd([exe], must_contain="ALL 8/8", label="[UT2] tb_ddr4_bridge")
 
 
 def ut3_udp_client():

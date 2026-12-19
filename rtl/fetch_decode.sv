@@ -10,7 +10,10 @@
 //   - Circular fb_q[0:3] never shifts 800 bytes on pop; small 4-entry cm[0:3] tracks FTB!
 //   - D2b register (`d3_u`/`d3_bpu`) completely decouples u_bpu & u_dec0 from uq[0:11]!
 // ============================================================================
-module fetch_decode (
+module fetch_decode #(
+  parameter bit SYS_MODE_CONST = 1'b0,
+  parameter bit SYS_MODE_VAL   = 1'b0
+) (
   input  logic                             clk,
   input  logic                             rst,
   input  logic [31:0]                      entry_pc,
@@ -19,8 +22,9 @@ module fetch_decode (
   input  logic                             ss_b_mode,   // 1=32-bit SS, 0=16-bit SS
   input  logic [31:0]                      seg_base_cs, // CS linear base for L1I fetch
   input  logic [31:0]                      cs_limit,    // CS byte limit (for sys_mode CS limit check)
-  input  logic                             sys_mode,    // 1=enforce CS limit faults
+  input  logic                             sys_mode_in, // 1=enforce CS limit faults
   input  logic                             fpu_trap_nm, // CR0.EM || CR0.TS -> #NM on x87 D8..DF
+  input  logic                             fpu_trap_fwait, // CR0.TS && CR0.MP -> #NM on FWAIT (9B)
   input  logic                             seg_is_flat, // 1=all segment bases 0 (4x REP fast path)
   input  logic                             pg_en,       // 1=CR0.PG paging enabled
 
@@ -37,6 +41,7 @@ module fetch_decode (
   // Backend redirect (EX branch mispredict or ROB-head CLD/STD flush)
   input  logic                             redirect_valid,
   input  logic [31:0]                      redirect_pc,
+  input  logic                             redirect_rep_1x,
 
   // L1I Cache Interface
   output logic                             l1i_f1_req,
@@ -87,6 +92,8 @@ module fetch_decode (
   output logic [3:0]                       dbg_uq_cnt
 );
   import x86_k62_pkg::*;
+
+  wire sys_mode = SYS_MODE_CONST ? SYS_MODE_VAL : sys_mode_in;
 
   // --------------------------------------------------------------------------
   // 1. Circular 4-Entry Fetch Packet Queue (NEVER shifts 800 FFs on pop!)
@@ -378,8 +385,6 @@ module fetch_decode (
   // Hardware D2a 4x-Unrolled REP MOVS/STOS Micro-Loop Engine & Multi-Beat uCode Sequencer
   logic [1:0]  rep_st_q;
   logic        rep_single_q;
-  logic        rep_last_v_q;
-  logic [31:0] rep_last_pc_q;
   logic [2:0]  uc_st_q;
   logic [4:0]  uc_cnt_q;
 
@@ -520,7 +525,7 @@ module fetch_decode (
     .has_sib(d2_p0.has_sib), .sib(d2_p0.sib), .disp(d2_p0.disp), .imm(d2_p0.imm),
     .pred_taken(1'b0), .pred_target(d2_p0.next_pc),
     .pred_br_tag('0),
-    .df_flag(df_flag), .fpu_trap_nm(fpu_trap_nm), .u(d2_u0), .u_cnt(d2_n0)
+    .df_flag(df_flag), .fpu_trap_nm(fpu_trap_nm), .fpu_trap_fwait(fpu_trap_fwait), .u(d2_u0), .u_cnt(d2_n0)
   );
 
   x86_uop_dec #(.SIMPLE_ONLY(1'b1)) u_dec1 (
@@ -533,7 +538,7 @@ module fetch_decode (
     .has_sib(d2_p1.has_sib), .sib(d2_p1.sib), .disp(d2_p1.disp), .imm(d2_p1.imm),
     .pred_taken(1'b0), .pred_target(d2_p1.next_pc),
     .pred_br_tag('0),
-    .df_flag(df_flag), .fpu_trap_nm(fpu_trap_nm), .u(d2_u1), .u_cnt(d2_n1)
+    .df_flag(df_flag), .fpu_trap_nm(fpu_trap_nm), .fpu_trap_fwait(fpu_trap_fwait), .u(d2_u1), .u_cnt(d2_n1)
   );
 
   dec_uop_t   d2_push_u [0:3];
@@ -570,7 +575,7 @@ module fetch_decode (
   wire width_t rep_w   = !d2_p0.op[0] ? W8 : (rep_op32 ? W32 : W16);
   wire width_t rep_aw  = rep_addr32 ? W32 : W16;
   wire [2:0]   rep_sseg= (d2_p0.seg_ovr != 3'd7) ? d2_p0.seg_ovr : SEG_DS;
-  wire rep_use_4x      = !sys_mode && (rep_w == W32) && rep_addr32 && seg_is_flat && !rep_single_q &&
+  wire rep_use_4x      = (rep_w == W32) && rep_addr32 && seg_is_flat && !rep_single_q &&
                          (rep_sseg == SEG_DS);
 
   function automatic dec_uop_t mk_rep_base(input uop_op_t op_i, input fu_t fu_i, input logic [31:0] p_i, input logic [31:0] np_i);
@@ -1413,8 +1418,6 @@ module fetch_decode (
       d2_emit_hi           <= 1'b0;
       rep_st_q             <= 2'd0;
       rep_single_q         <= 1'b0;
-      rep_last_v_q         <= 1'b0;
-      rep_last_pc_q        <= 32'd0;
       uc_st_q              <= 3'd0;
       uc_cnt_q             <= 5'd0;
       for (int k = 0; k < 4; k++) d3_u[k] <= '0;
@@ -1462,8 +1465,7 @@ module fetch_decode (
       d2_br            <= '0;
       d2_emit_hi       <= 1'b0;
       rep_st_q         <= 2'd0;
-      rep_single_q     <= rep_last_v_q && (redirect_pc == rep_last_pc_q);
-      rep_last_v_q     <= 1'b0;
+      rep_single_q     <= redirect_rep_1x;
       uc_st_q          <= 3'd0;
       uc_cnt_q         <= 5'd0;
       d3_n             <= 3'd0;
@@ -1771,10 +1773,6 @@ module fetch_decode (
           uc_cnt_q <= uc_next_cnt;
         end
         if (d2_is_rep) begin
-          if (rep_use_4x) begin
-            rep_last_v_q  <= 1'b1;
-            rep_last_pc_q <= d2_p0.pc;
-          end
           if (!d3_stall) begin
             if (rep_use_4x && !rep_is_copy)      rep_st_q <= (rep_st_q == 2'd0) ? 2'd1 : 2'd0;
             else if (rep_use_4x && rep_is_copy)  rep_st_q <= (rep_st_q == 2'd3) ? 2'd1 : (rep_st_q + 2'd1);

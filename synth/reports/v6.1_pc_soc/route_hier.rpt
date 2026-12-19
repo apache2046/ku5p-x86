@@ -1,0 +1,95 @@
+Copyright 1986-2022 Xilinx, Inc. All Rights Reserved. Copyright 2022-2025 Advanced Micro Devices, Inc. All Rights Reserved.
+---------------------------------------------------------------------------------------------------------------------------------------------
+| Tool Version : Vivado v.2025.2 (lin64) Build 6299465 Fri Nov 14 12:34:56 MST 2025
+| Date         : Sat Dec 19 21:19:56 2026
+| Host         : d28cf1a6479c running 64-bit Ubuntu 22.04.5 LTS
+| Command      : report_utilization -hierarchical -hierarchical_depth 3 -file out_pc_soc/route_hier.rpt
+| Design       : ku5p_pc_top
+| Device       : xcku5p-ffvb676-2-i
+| Speed File   : -2
+| Design State : Routed
+---------------------------------------------------------------------------------------------------------------------------------------------
+
+Utilization Design Information
+
+Table of Contents
+-----------------
+1. Utilization by Hierarchy
+
+1. Utilization by Hierarchy
+---------------------------
+
++-----------------------------+-----------------------------------+------------+------------+---------+------+-------+--------+--------+------+------------+
+|           Instance          |               Module              | Total LUTs | Logic LUTs | LUTRAMs | SRLs |  FFs  | RAMB36 | RAMB18 | URAM | DSP Blocks |
++-----------------------------+-----------------------------------+------------+------------+---------+------+-------+--------+--------+------+------------+
+| ku5p_pc_top                 |                             (top) |     191848 |     180108 |   11668 |   72 | 83516 |    371 |     43 |   64 |         69 |
+|   (ku5p_pc_top)             |                             (top) |        174 |        164 |      10 |    0 |  1223 |      0 |      0 |    0 |          0 |
+|   dbg_hub                   |                           dbg_hub |        429 |        409 |      20 |    0 |   741 |      0 |      0 |    0 |          0 |
+|     inst                    |        dbg_hub_xsdbm_v3_0_5_xsdbm |        429 |        409 |      20 |    0 |   741 |      0 |      0 |    0 |          0 |
+|       BSCANID.u_xsdbm_id    |     dbg_hub_xsdbm_v3_0_5_xsdbm_id |        429 |        409 |      20 |    0 |   741 |      0 |      0 |    0 |          0 |
+|   u_ddr4_0                  |                            ddr4_0 |       8919 |       8416 |     452 |   51 | 11437 |     25 |      1 |    0 |          3 |
+|     inst                    |                       ddr4_0_ddr4 |       8919 |       8416 |     452 |   51 | 11437 |     25 |      1 |    0 |          3 |
+|       u_ddr4_mem_intfc      |             ddr4_0_ddr4_mem_intfc |       8876 |       8373 |     452 |   51 | 11371 |     25 |      1 |    0 |          3 |
+|       u_ddr4_infrastructure | ddr4_0ddr4_v2_2_28_infrastructure |         44 |         44 |       0 |    0 |    65 |      0 |      0 |    0 |          0 |
+|   u_ddr4_bridge             |                  ku5p_ddr4_bridge |        424 |        276 |     148 |    0 |  1221 |      0 |      0 |    0 |          0 |
+|   u_hdmi_av                 |                        pc_hdmi_av |       1674 |       1522 |     152 |    0 |  1091 |    222 |      0 |    0 |          0 |
+|     u_core                  |                   pc_hdmi_av_core |       1587 |       1475 |     112 |    0 |  1025 |    222 |      0 |    0 |          0 |
+|       (u_core)              |                   pc_hdmi_av_core |         19 |         19 |       0 |    0 |   194 |      0 |      0 |    0 |          0 |
+|       gen_tmds[0].u_enc     |                       dvi_encoder |         64 |         64 |       0 |    0 |    47 |      0 |      0 |    0 |          0 |
+|       gen_tmds[1].u_enc     |                    dvi_encoder_55 |         66 |         66 |       0 |    0 |    43 |      0 |      0 |    0 |          0 |
+|       gen_tmds[2].u_enc     |                    dvi_encoder_56 |         62 |         62 |       0 |    0 |    43 |      0 |      0 |    0 |          0 |
+|       u_packets             |                      hdmi_packets |        301 |        189 |     112 |    0 |   320 |      0 |      0 |    0 |          0 |
+|       u_scaler              |              pc_video_scaler_720p |       1077 |       1077 |       0 |    0 |   378 |    222 |      0 |    0 |          0 |
+|     u_pads                  |                      hdmi_tx_pads |         87 |         47 |      40 |    0 |    66 |      0 |      0 |    0 |          0 |
+|   u_pc_soc                  |                        pc_soc_top |     178451 |     167666 |   10764 |   21 | 65688 |    122 |     42 |   64 |         66 |
+|     (u_pc_soc)              |                        pc_soc_top |        225 |        109 |     116 |    0 |   492 |     22 |      1 |    0 |          0 |
+|     u_cpu                   |                       x86_k62_top |     165995 |     156091 |    9904 |    0 | 57677 |     92 |     32 |   32 |         53 |
+|       (u_cpu)               |                       x86_k62_top |       1517 |       1517 |       0 |    0 |    36 |      0 |      0 |    0 |          0 |
+|       u_be                  |                       ooo_backend |      60263 |      55395 |    4868 |    0 | 15079 |      0 |      0 |    0 |          0 |
+|       u_bpu                 |                               bpu |       6395 |       5527 |     868 |    0 |  5533 |      6 |      4 |    0 |          0 |
+|       u_fe                  |                      fetch_decode |      40554 |      37898 |    2656 |    0 | 11868 |     21 |      1 |    0 |          0 |
+|       u_fpu                 |                           x87_fpu |      23342 |      23342 |       0 |    0 |  7290 |      9 |      1 |    0 |         49 |
+|       u_l1d                 |                         l1d_cache |       3188 |       2996 |     192 |    0 |   949 |     32 |      8 |    0 |          0 |
+|       u_l1i                 |                         l1i_cache |       1270 |        470 |     800 |    0 |   436 |      8 |      0 |    0 |          0 |
+|       u_l2                  |                     l2_uram_cache |       3226 |       2714 |     512 |    0 |  2914 |     16 |      0 |   32 |          0 |
+|       u_lsu                 |                               lsu |      14057 |      14057 |       0 |    0 |  7842 |      0 |      4 |    0 |          0 |
+|       u_mmu                 |                           mmu_tlb |       4800 |       4792 |       8 |    0 |  2310 |      0 |     14 |    0 |          0 |
+|       u_muldiv              |                        int_muldiv |       2052 |       2052 |       0 |    0 |   526 |      0 |      0 |    0 |          4 |
+|       u_sys                 |                          sys_unit |       5354 |       5354 |       0 |    0 |  2894 |      0 |      0 |    0 |          0 |
+|     u_dma                   |                               dma |        996 |        996 |       0 |    0 |   971 |      0 |      0 |    0 |          0 |
+|       (u_dma)               |                               dma |         75 |         75 |       0 |    0 |   171 |      0 |      0 |    0 |          0 |
+|       dma_mas               |                             i8237 |        468 |        468 |       0 |    0 |   404 |      0 |      0 |    0 |          0 |
+|       dma_sla               |                          i8237_18 |        457 |        457 |       0 |    0 |   396 |      0 |      0 |    0 |          0 |
+|     u_fdc                   |                         pc_floppy |        116 |        116 |       0 |    0 |    94 |      0 |      0 |    0 |          0 |
+|     u_ide                   |                        pc_ata_ide |        649 |        393 |     256 |    0 |   229 |      0 |      0 |    0 |          1 |
+|     u_mixer                 |                    pc_audio_mixer |        233 |        233 |       0 |    0 |    77 |      0 |      0 |    0 |          6 |
+|     u_pic                   |                               pic |        258 |        258 |       0 |    0 |   129 |      0 |      0 |    0 |          0 |
+|       pic_sla               |                          i8259_17 |        105 |        105 |       0 |    0 |    54 |      0 |      0 |    0 |          0 |
+|       pic_mas               |                             i8259 |        127 |        127 |       0 |    0 |    67 |      0 |      0 |    0 |          0 |
+|     u_pit                   |                               pit |        385 |        385 |       0 |    0 |   282 |      0 |      0 |    0 |          0 |
+|       (u_pit)               |                               pit |        129 |        129 |       0 |    0 |    50 |      0 |      0 |    0 |          0 |
+|       pit_counter_0         |                       pit_counter |         90 |         90 |       0 |    0 |    77 |      0 |      0 |    0 |          0 |
+|       pit_counter_1         |                    pit_counter_16 |         88 |         88 |       0 |    0 |    75 |      0 |      0 |    0 |          0 |
+|       pit_counter_2         |       pit_counter__parameterized0 |         83 |         83 |       0 |    0 |    80 |      0 |      0 |    0 |          0 |
+|     u_ps2                   |                               ps2 |        491 |        471 |      20 |    0 |   278 |      0 |      0 |    0 |          0 |
+|       (u_ps2)               |                               ps2 |        363 |        363 |       0 |    0 |   240 |      0 |      0 |    0 |          0 |
+|       keyb_fifo             |                       simple_fifo |         82 |         72 |      10 |    0 |    19 |      0 |      0 |    0 |          0 |
+|     u_ps2_kbd_dev           |                    z86_ps2_device |         93 |         83 |      10 |    0 |    48 |      0 |      0 |    0 |          0 |
+|     u_ps2_mouse_dev         |                  z86_ps2_device_0 |        124 |        114 |      10 |    0 |    49 |      0 |      0 |    0 |          0 |
+|     u_rtc                   |                               rtc |        561 |        561 |       0 |    0 |   216 |      0 |      1 |    0 |          0 |
+|       (u_rtc)               |                               rtc |        454 |        454 |       0 |    0 |   216 |      0 |      0 |    0 |          0 |
+|       rtc_ram_inst          |                        simple_ram |        108 |        108 |       0 |    0 |     0 |      0 |      1 |    0 |          0 |
+|     u_s3_pci                |                  pc_s3_pci_bridge |       6491 |       6074 |     416 |    1 |  3887 |      8 |      0 |   32 |          5 |
+|       (u_s3_pci)            |                  pc_s3_pci_bridge |        193 |        193 |       0 |    0 |   276 |      8 |      0 |    0 |          0 |
+|       u_s3                  |                         s3_trio64 |       6304 |       5887 |     416 |    1 |  3611 |      0 |      0 |   32 |          5 |
+|     u_sound                 |                             sound |       1856 |       1804 |      32 |   20 |  1259 |      0 |      8 |    0 |          1 |
+|       (u_sound)             |                             sound |        249 |        249 |       0 |    0 |   164 |      0 |      0 |    0 |          0 |
+|       opl                   |                              opl3 |        927 |        875 |      32 |   20 |   738 |      0 |      8 |    0 |          1 |
+|       sound_dsp_inst        |                         sound_dsp |        679 |        679 |       0 |    0 |   320 |      0 |      0 |    0 |          0 |
+|   u_pcf8563                 |                pcf8563_rtc_bridge |        189 |        189 |       0 |    0 |   257 |      0 |      0 |    0 |          0 |
+|   u_rgmii_phy               |                    rgmii_phy_ku5p |         66 |         66 |       0 |    0 |    31 |      0 |      0 |    0 |          0 |
+|   u_udp_client              |               udp_disk_hid_client |       1548 |       1426 |     122 |    0 |  1827 |      2 |      0 |    0 |          0 |
++-----------------------------+-----------------------------------+------------+------------+---------+------+-------+--------+--------+------+------------+
+* Note: The sum of lower-level cells may be larger than their parent cells total, due to cross-hierarchy LUT combining
+
+

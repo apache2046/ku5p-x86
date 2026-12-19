@@ -210,7 +210,7 @@ module s3_trio64 #(
     // three clocks, the VGA's latency, then a clock off); to the engine
     // whole (a write into its FIFO when it has room, a read when ready)
 
-    typedef enum logic [2:0] { S_IDLE, S_BYTE, S_READ, S_DONE, S_ENG, S_VIO, S_VRD } state_t;
+    typedef enum logic [3:0] { S_IDLE, S_BYTE, S_READ, S_DONE, S_ENG, S_VIO, S_VRD, S_LFB_RD1, S_LFB_RD2 } state_t;
     state_t     st;
     logic [1:0] lane;
     logic [3:0] left;                   // the bytes still to do
@@ -226,6 +226,12 @@ module s3_trio64 #(
     logic [7:0] p_wdata;
     logic       v_io_sel;
     logic [7:0] v_q;
+    logic       lfb_fast_ok;
+    logic       lfb_eng_go;
+    logic [18:0] lfb_eng_row;
+    logic  [7:0] lfb_eng_be;
+    logic [63:0] lfb_eng_wd;
+    wire        lfb_fast_req = lfb_hit && lfb_fast_ok && !mmio_hit && !eng_io && (mem_addr[21:20] == 2'd0);
     // The engine's video memory accesses (between the CPU's): em_st 1 the
     // RAM's read or write, 2 the data, 3 a clock off
     logic [1:0] em_st;
@@ -248,6 +254,7 @@ module s3_trio64 #(
         p_wr <= 0;
         em_ack <= 0;
         eng_go <= 0;
+        lfb_eng_go <= 0;
         e_wvalid <= 0;
         if (rst) begin
             st <= S_IDLE;
@@ -256,13 +263,16 @@ module s3_trio64 #(
             em_st <= 0;
             em_vr <= 0;
             pt_half <= 0;
+            lfb_eng_row <= 0;
+            lfb_eng_be <= 0;
+            lfb_eng_wd <= 0;
         end else begin
             case (st)
             S_IDLE:
                 // (the VGA's memory when the engine is not in an access of
                 // its own, it waiting meanwhile; the engine's registers any
                 // time)
-                if (req && !done && (mmio_hit || eng_io || em_st == 0 && !eng_go && (!we || vm_room))) begin
+                if (req && !done && (mmio_hit || eng_io || em_st == 0 && !eng_go && !lfb_eng_go && (!we || vm_room))) begin
                     c_we <= we;
                     c_lin <= lfb_hit;
                     c_wdata <= wdata;
@@ -294,6 +304,24 @@ module s3_trio64 #(
                             end
                             pt_half <= 0;
                             st <= S_ENG;
+                        end
+                    end else if (lfb_fast_req) begin
+                        // Direct 32-bit LFB Fast Path onto 64-bit URAM port (1c WR / 3c RD!)
+                        if (be == 4'd0) begin
+                            done <= 1'b1;
+                            st   <= S_IDLE;
+                        end else if (we) begin
+                            lfb_eng_go  <= 1'b1;
+                            lfb_eng_row <= {2'd0, mem_addr[19:3]};
+                            lfb_eng_be  <= mem_addr[2] ? {be, 4'b0000} : {4'b0000, be};
+                            lfb_eng_wd  <= {wdata, wdata};
+                            done        <= 1'b1;
+                            st          <= S_IDLE;
+                        end else begin
+                            lfb_eng_go  <= 1'b1;
+                            lfb_eng_row <= {2'd0, mem_addr[19:3]};
+                            lfb_eng_be  <= 8'h00;
+                            st          <= S_LFB_RD1;
                         end
                     end else
                         st <= be == 0 ? S_DONE : S_BYTE;
@@ -363,6 +391,16 @@ module s3_trio64 #(
                     st <= left == 0 ? S_DONE : S_BYTE;
                 end
             end
+            S_LFB_RD1: begin
+                // Cycle T+1: ega.sv latches cpu_row <= vram[lfb_eng_row] on posedge
+                st <= S_LFB_RD2;
+            end
+            S_LFB_RD2: begin
+                // Cycle T+2: eng_q holds valid 64-bit URAM row
+                rdata <= c_a[2] ? eng_q[63:32] : eng_q[31:0];
+                done  <= 1'b1;
+                st    <= S_IDLE;
+            end
             default: begin
                 done <= 1;
                 st <= S_IDLE;
@@ -373,7 +411,7 @@ module s3_trio64 #(
             // VGA (idle, or at the engine itself)
             case (em_st)
             2'd0:
-                if (em_req && (!em_we || vm_room) && (st == S_ENG || st == S_IDLE && !(req && !done && !mmio_hit && !eng_io))) begin
+                if (em_req && (!em_we || vm_room) && !lfb_eng_go && (st == S_ENG || st == S_IDLE && !(req && !done && !mmio_hit && !eng_io))) begin
                     em_a_r <= em_m;
                     if (!em_we && em_m[21:20] != 0) begin
                         em_vr <= 1;
@@ -411,7 +449,11 @@ module s3_trio64 #(
     end
     // The engine's access as the RAM's row: a write's bytes (the engine's
     // gathered pixels), none for a read
-    wire [7:0]  eng_be = em_we ? em_be : 8'h00;
+    wire [7:0]  eng_be      = em_we ? em_be : 8'h00;
+    wire        vga_eng_go  = eng_go || lfb_eng_go;
+    wire [18:0] vga_eng_row = lfb_eng_go ? lfb_eng_row : em_a_r[21:3];
+    wire [7:0]  vga_eng_be  = lfb_eng_go ? lfb_eng_be  : eng_be;
+    wire [63:0] vga_eng_wd  = lfb_eng_go ? lfb_eng_wd  : em_wd;
 
     assign io_sel = v_io_sel && io_on;
 
@@ -425,8 +467,8 @@ module s3_trio64 #(
         .io_rdata(io_rdata), .io_sel(v_io_sel), .vse46_wr(1'b0),
         .mem_wr(v_wr), .mem_rd(v_rd), .mem_lin(st == S_IDLE ? 1'b0 : c_lin), .mem_a(v_a), .mem_a_hi(c_lin ? c_ah : 2'd0),
         .mem_wdata(c_wdata[8 * lane +: 8]), .mem_rdata(v_q), .mem_sel(win_sel),
-        .irq(), .s3_map(s3_map), .s3_cfg(s3_cfg), .s3_bar_wr(cfg_wr && cfg_a == 8'h13), .s3_bar_d(cfg_wdata),
-        .eng_go(eng_go), .eng_row(em_a_r[21:3]), .eng_be(eng_be), .eng_wd(em_wd), .eng_q(eng_q),
+        .irq(), .s3_map(s3_map), .s3_cfg(s3_cfg), .lfb_fast_ok(lfb_fast_ok), .s3_bar_wr(cfg_wr && cfg_a == 8'h13), .s3_bar_d(cfg_wdata),
+        .eng_go(vga_eng_go), .eng_row(vga_eng_row), .eng_be(vga_eng_be), .eng_wd(vga_eng_wd), .eng_q(eng_q),
         .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd),
         .vr_req(v_vr_req), .vr_row(v_vr_row), .vr_q(vr_q), .vr_done(vr_done), .vr_wait(v_wait),
         .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats),

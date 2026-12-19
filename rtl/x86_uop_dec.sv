@@ -31,6 +31,7 @@ module x86_uop_dec #(
   input  logic [x86_k62_pkg::BR_TAG_BITS-1:0] pred_br_tag,
   input  logic                          df_flag,    // architectural DF for REP string ops
   input  logic                          fpu_trap_nm,// CR0.EM || CR0.TS -> #NM on x87 D8..DF
+  input  logic                          fpu_trap_fwait,// CR0.TS && CR0.MP -> #NM on FWAIT (9B)
 
   // Emits up to 7 uops statically; fetch_decode packs up to 3/cycle into UQ!
   output x86_k62_pkg::dec_uop_t         u [0:6],
@@ -469,7 +470,7 @@ module x86_uop_dec #(
             end
           end
 
-          8'b1000_????: begin // 0F 80..8F Jcc rel32/rel16
+          8'b1000_????: if (!SIMPLE_ONLY) begin // 0F 80..8F Jcc rel32/rel16
             u[0]             = mk_uop(UOP_JCC, FU_BR);
             u[0].reads_flags = (op[3:1] != 3'd1);
             u[0].reads_cf    = (op[3:1] == 3'd1) || (op[3:1] == 3'd3);
@@ -516,7 +517,7 @@ module x86_uop_dec #(
             u[0] = mk_sys(SYS_CPUID, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
           end
 
-          8'hA3, 8'hAB, 8'hB3, 8'hBB: begin // BT / BTS / BTR / BTC r/m, r
+          8'hA3, 8'hAB, 8'hB3, 8'hBB: if (!SIMPLE_ONLY) begin // BT / BTS / BTR / BTC r/m, r
             bcc  = (op == 8'hA3) ? 4'd4 : (op == 8'hAB) ? 4'd5 : (op == 8'hB3) ? 4'd6 : 4'd7;
             bmod = (op != 8'hA3);
             if (!is_mem) begin
@@ -557,7 +558,7 @@ module x86_uop_dec #(
             end
           end
 
-          8'hA4, 8'hAC: begin // SHLD / SHRD r/m, r, imm8
+          8'hA4, 8'hAC: if (!SIMPLE_ONLY) begin // SHLD / SHRD r/m, r, imm8
             sop = (op == 8'hA4) ? UOP_SHL : UOP_SHR;
             if (!is_mem) begin
               u[0]              = mk_uop(sop, FU_ALU);
@@ -627,7 +628,7 @@ module x86_uop_dec #(
             end
           end
 
-          8'hAF: begin // IMUL r, r/m
+          8'hAF: if (!SIMPLE_ONLY) begin // IMUL r, r/m
             if (!is_mem) begin
               u[0]              = mk_uop(UOP_IMUL, FU_MUL);
               u[0].width        = op_w;
@@ -763,7 +764,7 @@ module x86_uop_dec #(
             end
           end
 
-          8'hBA: begin // Group 8: /4 BT, /5 BTS, /6 BTR, /7 BTC r/m, imm8 (/0..3 -> #UD!)
+          8'hBA: if (!SIMPLE_ONLY) begin // Group 8: /4 BT, /5 BTS, /6 BTR, /7 BTC r/m, imm8 (/0..3 -> #UD!)
             if (!reg_f[2]) begin
               if (!SIMPLE_ONLY) begin
                 u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
@@ -798,7 +799,7 @@ module x86_uop_dec #(
             end
           end
 
-          8'hBC, 8'hBD: begin // BSF / BSR r, r/m
+          8'hBC, 8'hBD: if (!SIMPLE_ONLY) begin // BSF / BSR r, r/m
             bcc = (op == 8'hBC) ? 4'd1 : 4'd2;
             if (!is_mem) begin
               u[0]              = mk_uop(UOP_CDQ, FU_ALU);
@@ -891,7 +892,7 @@ module x86_uop_dec #(
             end
           end
 
-          8'b1100_1???: begin // 0F C8..CF BSWAP r32
+          8'b1100_1???: if (!SIMPLE_ONLY) begin // 0F C8..CF BSWAP r32
             u[0]       = mk_uop(UOP_CDQ, FU_ALU);
             u[0].width = W32;
             u[0].cc    = 4'd3;
@@ -1013,7 +1014,7 @@ module x86_uop_dec #(
           end
 
           // DAA (27), DAS (2F), AAA (37), AAS (3F) — ALU2 extended BCD ops
-          8'h27, 8'h2F, 8'h37, 8'h3F: begin
+          8'h27, 8'h2F, 8'h37, 8'h3F: if (!SIMPLE_ONLY) begin
             u[0]              = mk_uop(UOP_BCD, FU_ALU);
             u[0].cc           = (op == 8'h27) ? 4'd0 : (op == 8'h2F) ? 4'd1 :
                                 (op == 8'h37) ? 4'd2 : 4'd3;
@@ -1120,7 +1121,7 @@ module x86_uop_dec #(
           end
 
           // IMUL r, r/m, imm (69, 6B)
-          8'h69, 8'h6B: begin
+          8'h69, 8'h6B: if (!SIMPLE_ONLY) begin
             if (op_w == W16) begin
               if (!SIMPLE_ONLY) begin
                 n = 3'd0;
@@ -1172,7 +1173,7 @@ module x86_uop_dec #(
           end
 
           // Jcc rel8 (70..7F)
-          8'b0111_????: begin
+          8'b0111_????: if (!SIMPLE_ONLY) begin
             u[0]             = mk_uop(UOP_JCC, FU_BR);
             u[0].reads_flags = (op[3:1] != 3'd1);
             u[0].reads_cf    = (op[3:1] == 3'd1) || (op[3:1] == 3'd3);
@@ -1259,7 +1260,7 @@ module x86_uop_dec #(
           end
 
           // XCHG r/m, r (86, 87)
-          8'h86, 8'h87: begin
+          8'h86, 8'h87: if (!SIMPLE_ONLY) begin
             w = !op[0] ? W8 : op_w;
             if (op == 8'h86 && !is_mem && (reg_f[1:0] == rm[1:0]) && (reg_f[2] != rm[2])) begin
               // xchg ah, al (or ch/cl, dh/dl, bh/bl) -> 1 uop!
@@ -1452,7 +1453,13 @@ module x86_uop_dec #(
             u_cnt = 3'd3;
           end
           8'h9B: if (!SIMPLE_ONLY) begin
-            u[0] = mk_sys(SYS_FWAIT, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
+            if (fpu_trap_fwait) begin
+              if (!SIMPLE_ONLY) begin
+                u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
+              end
+            end else begin
+              u[0] = mk_uop(UOP_NOP, FU_ALU); u_cnt = 3'd1;
+            end
           end
           8'h9C: if (!SIMPLE_ONLY) begin
             u[0] = mk_sys(SYS_PUSHF, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
@@ -1784,7 +1791,7 @@ module x86_uop_dec #(
           // ==================================================================
           // x87 FPU Opcodes (D8 .. DF)
           // ==================================================================
-          8'hD8, 8'hDA, 8'hDC, 8'hDE: begin
+          8'hD8, 8'hDA, 8'hDC, 8'hDE: if (!SIMPLE_ONLY) begin
             if (fpu_trap_nm) begin
               u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
             end else if (is_mem) begin
@@ -1938,7 +1945,7 @@ module x86_uop_dec #(
             end
           end
 
-          8'hD9: begin
+          8'hD9: if (!SIMPLE_ONLY) begin
             if (fpu_trap_nm) begin
               u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
             end else if (is_mem) begin
@@ -2178,7 +2185,7 @@ module x86_uop_dec #(
             end
           end
 
-          8'hDB: begin
+          8'hDB: if (!SIMPLE_ONLY) begin
             if (fpu_trap_nm) begin
               u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
             end else if (is_mem && reg_f == 3'd0) begin // FILD m32int
@@ -2264,7 +2271,7 @@ module x86_uop_dec #(
             end
           end
 
-          8'hDD: begin
+          8'hDD: if (!SIMPLE_ONLY) begin
             if (fpu_trap_nm) begin
               u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
             end else if (is_mem) begin
@@ -2345,7 +2352,7 @@ module x86_uop_dec #(
             end
           end
 
-          8'hDF: begin
+          8'hDF: if (!SIMPLE_ONLY) begin
             if (fpu_trap_nm) begin
               u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
             end else if (is_mem && reg_f == 3'd0) begin // FILD m16int
@@ -2415,7 +2422,7 @@ module x86_uop_dec #(
           end
 
           // LOOPNE (E0), LOOPE (E1), LOOP (E2), JCXZ/JECXZ (E3)
-          8'hE0, 8'hE1, 8'hE2: begin
+          8'hE0, 8'hE1, 8'hE2: if (!SIMPLE_ONLY) begin
             u[0]             = mk_uop(UOP_SUB, FU_ALU);
             u[0].width       = addr_w; u[0].rs1 = REG_ECX; u[0].rd = REG_ECX; u[0].use_imm = 1'b1; u[0].imm = 32'd1;
             u[1]             = mk_uop(UOP_JCC, FU_BR);
@@ -2426,7 +2433,7 @@ module x86_uop_dec #(
             u[1].is_branch   = 1'b1;
             u_cnt            = 3'd2;
           end
-          8'hE3: begin
+          8'hE3: if (!SIMPLE_ONLY) begin
             u[0]             = mk_uop(UOP_JCC, FU_BR);
             u[0].width       = addr_w; u[0].has_base = 1'b1; u[0].rs1 = REG_ECX;
             u[0].cc          = 4'd8;
@@ -2472,7 +2479,7 @@ module x86_uop_dec #(
           end
 
           // JMP rel32/16 (E9) / JMP rel8 (EB) / JMP ptr16:16/32 (EA)
-          8'hE9, 8'hEB: begin
+          8'hE9, 8'hEB: if (!SIMPLE_ONLY) begin
             u[0]           = mk_uop(UOP_JMP_REL, FU_BR);
             u[0].imm       = br_tgt_rel;
             u[0].is_branch = 1'b1;
@@ -2496,7 +2503,7 @@ module x86_uop_dec #(
           8'hFD: if (!SIMPLE_ONLY) begin u[0] = mk_uop(UOP_STD, FU_SYS); u_cnt = 3'd1; end
 
           // Group 3 (F6, F7): TEST imm, NOT, NEG, MUL, IMUL, DIV, IDIV
-          8'hF6, 8'hF7: begin
+          8'hF6, 8'hF7: if (!SIMPLE_ONLY) begin
             w = !op[0] ? W8 : op_w;
             case (reg_f)
               3'd0, 3'd1: begin // TEST r/m, imm
@@ -2620,7 +2627,7 @@ module x86_uop_dec #(
           end
 
           // Group 4/5 (FE, FF)
-          8'hFE, 8'hFF: begin
+          8'hFE, 8'hFF: if (!SIMPLE_ONLY) begin
             w = !op[0] ? W8 : op_w;
             case (reg_f)
               3'd0, 3'd1: begin // INC / DEC r/m

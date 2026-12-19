@@ -1,30 +1,45 @@
 (() => {
   const I18N = {
     en: {
+      nav_silicon: "Live Silicon",
       nav_arch: "Architecture",
       nav_bench: "Benchmarks",
       nav_fpga: "XCKU5P & Timing",
       nav_era: "Iso-Freq Era",
       nav_verify: "Verification",
-      eyebrow: "v5.6 · XCKU5P-2 · 192.20 MHz Post-Route · 459/459 Unicorn Bit-Exact",
-      hero_title: "Clean-Slate 3-Wide Out-of-Order x86-32 + Dual-Issue ext80 x87 Core for FPGA",
-      hero_sub: "17 SystemVerilog modules (18,785 lines) engineered from scratch for AMD/Xilinx Kintex UltraScale+ (XCKU5P): 64-entry ROB, 1024-uop cache, 6-table TAGE-SC-L, 4-bank L1D, 1 MiB URAM288 L2, and true 80-bit dual-issue x87 FPU — reaching 192.20 MHz post-route and >2.3× AMD K6-2 per clock.",
+      eyebrow: "v6.1 Live Silicon · ATK-KU5 @ 138.28 MHz · Win98 SE & StarCraft · 192.20 MHz Core OOC",
+      hero_title: "Clean-Slate 3-Wide Out-of-Order i686 + Dual-Issue ext80 x87 PC SoC for XCKU5P",
+      hero_sub: "Full standalone Windows 98 SE PC SoC running live on physical AMD/Xilinx Kintex UltraScale+ (XCKU5P) silicon at 138.281 MHz (191,848 LUTs / 88.43%): 512-entry BRAM L2 S-TLB + CR4.PGE, exact BRAM SMC shadow tags, 4-entry posted-write DDR4 bridge, S3 Trio64V+ 60.73 Hz 16-bit 2D HAL (10/10 PASS), 720p60 HDMI A/V (SB16+OPL3), and GbE UDP Disk/HID.",
+      cta_silicon: "Live Silicon Showcase",
       cta_arch: "Explore Microarchitecture",
       cta_bench: "19-Benchmark Explorer",
       cta_repo: "View on GitHub",
-      kpi_fmax_lbl: "Post-Route Fmax",
-      kpi_fmax_sub: "Vivado 2025.2 OOC · 0 Hold / 0 PW",
-      kpi_int_lbl: "nbench INT Index",
-      kpi_int_sub: "10.20 / GHz · 2.38× K6-2/MHz",
-      kpi_fp_lbl: "nbench FP (ext80)",
-      kpi_fp_sub: "12.19 / GHz · 2.84× K6-2/MHz",
-      kpi_dhry_lbl: "Dhrystone 2.1",
-      kpi_dhry_sub: "381.8 DMIPS @ 192.20 MHz",
-      kpi_lut_lbl: "XCKU5P CLB LUTs",
-      kpi_lut_sub: "132,667 / 216,960 · 0 Latches",
-      kpi_fuzz_lbl: "Unicorn 2.1.4 Fuzz",
-      kpi_fuzz_sub: "419,114 dynamic insns bit-exact",
-      notice_html: "<strong>Verification Scope Notice:</strong> All IPC and cycle metrics are measured in cycle-exact Verilator 5.054 simulation (bare-metal <code>-O2 -march=i386 -m80387</code>, <code>ddr_lat=25</code>) and combined with Vivado 2025.2 OOC post-route STA on <code>xcku5p-ffvb676-2-i</code> (<code>192.20 MHz</code>). Physical KU5P board boot, DDR4 MIG, and paging MMU are upcoming phases; <code>coremark_algo</code> is a clean-room algorithmic kernel (not an official EEMBC score).",
+      kpi_soc_lbl: "Live PC SoC (v6.1)",
+      kpi_soc_sub: "191,848 LUTs (88.43%) · 0 DRC",
+      kpi_ram_lbl: "Win98 REP MOVSD",
+      kpi_ram_sub: "6.88× vs v6.0 · 100.3 MB/s STOSD",
+      kpi_s3_lbl: "S3 Trio64V+ HAL",
+      kpi_s3_sub: "10/10 PASS · 60.73 Hz 16-bit",
+      kpi_sc_lbl: "StarCraft Live FPS",
+      kpi_sc_sub: "32.04 fps late 1× · 124.2 MIPS 336u",
+      kpi_fmax_lbl: "Bare-Core OOC Fmax",
+      kpi_fmax_sub: "nbench INT 1.96 · FP 2.34 (ext80)",
+      kpi_fuzz_lbl: "Verification Gate",
+      kpi_fuzz_sub: "W1–23 + 459 Fuzz + 24/24 i686",
+      notice_html: "<strong>Verification Scope Notice:</strong> Section 00 reports live physical-silicon measurements captured directly from the <strong>138.281 MHz ALIENTEK ATK-KU5</strong> (<code>xcku5p-ffvb676-2-i</code>, Vivado 2025.2, <code>WNS=-0.254 ns</code> / <code>133.58 MHz</code> slow corner, <code>WHS=+0.006 ns</code>) running Windows 98 SE and 6 classic games. Sections 02–04 preserve the <code>v5.6</code> OOC bare-core baseline (Verilator 5.054 cycles × <code>192.20 MHz</code> OOC Fmax; <code>coremark_algo</code> is a clean-room kernel).",
+      sil_tag: "00 / Live Physical Silicon (v6.1 @ 138.28 MHz)",
+      sil_h2: "Standalone Windows 98 SE PC SoC on Physical ATK-KU5 FPGA",
+      sil_p: "Every screenshot and metric below was captured directly from the live 138.281 MHz ATK-KU5 framebuffer and JTAG USER4 telemetry. Waves A–D cut -11,062 LUTs, raised clock +12.5%, boosted Win98 REP MOVSD 6.88×, fixed S3BENCH to 10/10 PASS, and accelerated StarCraft heavy combat ~5×.",
+      shot_win98: "<strong>Win98 SE 800×600 16-bit</strong> — ~25s cold boot, 60.73 Hz S3 refresh inside 720p60 HDMI, PCF8563 RTC",
+      shot_i686: "<strong>Native Win32 i686 Proof</strong> — 24/24 FCOMI/FCMOVcc PASS, CPUID EDX=0x0000A119 (CR4.PGE live)",
+      shot_mass200: "<strong>StarCraft MASS200 (336 Entities)</strong> — 11.48 fps avg (peak 17–25 fps), 124.17 MIPS (0.92 IPC, ~5× v6.0)",
+      shot_long: "<strong>StarCraft 10-Base PvZ Late Game</strong> — 32.04 fps @ Fastest 1× (58.83 MIPS), 23.32 fps @ x16",
+      shot_profile: "<strong>1995 SciTech PROFILE.EXE</strong> — 111.68 MB/s REP MOVSD (6.88×), 187.01 clears/s (54.79 MB/s)",
+      shot_s3bench: "<strong>Win98 S3BENCH.EXE 10/10 PASS</strong> — 278.13 MB/s DDRAW ColorFill, 130.98 MB/s LFB Write (2.84×)",
+      sil_th_item: "Hardware Metric",
+      sil_th_v60: "v6.0 (122.92 MHz)",
+      sil_th_v61: "v6.1 (138.28 MHz)",
+      sil_th_gain: "Real-Silicon Gain",
       arch_tag: "01 / Microarchitecture",
       arch_h2: "3-Wide Superscalar OoO Pipeline + Dual-Issue True 80-Bit x87",
       arch_p: "Designed natively for UltraScale+ BRAM/URAM/LUTRAM/DSP48E2 primitives instead of porting ASIC structures. Click any diagram to zoom, or inspect each subsystem below.",
@@ -89,30 +104,45 @@
       footer_r: "Simulation: Verilator 5.054 + Unicorn 2.1.4 · Physical STA: Vivado 2025.2 OOC"
     },
     zh: {
+      nav_silicon: "实体板实测",
       nav_arch: "微架构",
       nav_bench: "性能基准",
       nav_fpga: "KU5P 布局与时序",
       nav_era: "同频横向对比",
       nav_verify: "验证与复现",
-      eyebrow: "v5.6 · XCKU5P-2 · 后布线 192.20 MHz · 459/459 Unicorn 逐位对齐",
-      hero_title: "面向 XCKU5P 的从零重写 3 发射乱序 x86-32 + 双发射真 80 位 x87 软核",
-      hero_sub: "17 个独立编写的 SystemVerilog 模块（18,785 行），原生针对 UltraScale+ BRAM/URAM/LUTRAM/DSP48E2 深度定制：64 项 ROB、1024 项 Uop Cache、6 表 TAGE-SC-L、4-Bank L1D、1 MiB URAM288 L2 与双发射真 80 位 x87 FPU —— Vivado 2025.2 后布线达 192.20 MHz，同频超越 AMD K6-2 逾 2.3 倍。",
+      eyebrow: "v6.1 实体板实测 · ATK-KU5 @ 138.28 MHz · Win98 SE 与星际争霸 · 裸核 OOC 192.20 MHz",
+      hero_title: "面向 XCKU5P 的从零重写 3 发射乱序标准 i686 + 双发射真 80 位 x87 独立 PC SoC",
+      hero_sub: "在实体 AMD/Xilinx Kintex UltraScale+ (XCKU5P) 开发板上以 138.281 MHz 实板冷启动 Windows 98 SE 与六款经典游戏（191,848 LUT / 88.43%）：集成 512 项 BRAM L2 S-TLB + CR4.PGE、BRAM 精确 SMC 影子标签镜像、4 项 Posted-Write DDR4 异步桥、S3 Trio64V+ 60.73 Hz 16-bit 2D HAL（10/10 全过）、720p60 HDMI 音视频（SB16+OPL3）与千兆以太网 UDP 虚拟盘/键鼠。",
+      cta_silicon: "实体板实测展示",
       cta_arch: "探索微架构",
       cta_bench: "19 项基准交互表",
       cta_repo: "访问 GitHub 仓库",
-      kpi_fmax_lbl: "后布线主频 (OOC)",
-      kpi_fmax_sub: "Vivado 2025.2 · 0 Hold / 0 PW",
-      kpi_int_lbl: "nbench INT 指数",
-      kpi_int_sub: "10.20 / GHz · 同频 2.38× K6-2",
-      kpi_fp_lbl: "nbench FP (ext80)",
-      kpi_fp_sub: "12.19 / GHz · 同频 2.84× K6-2",
-      kpi_dhry_lbl: "Dhrystone 2.1",
-      kpi_dhry_sub: "381.8 DMIPS @ 192.20 MHz",
-      kpi_lut_lbl: "XCKU5P CLB LUT",
-      kpi_lut_sub: "132,667 / 216,960 · 0 Latch",
-      kpi_fuzz_lbl: "Unicorn 2.1.4 Fuzz",
-      kpi_fuzz_sub: "419,114 条动态指令逐位对齐",
-      notice_html: "<strong>诚实验证口径说明：</strong>全部 IPC 与周期数据由 Verilator 5.054 周期精确仿真测得（裸机 <code>-O2 -march=i386 -m80387</code>，<code>ddr_lat=25</code>），并乘以 Vivado 2025.2 在 <code>xcku5p-ffvb676-2-i</code> 上的 OOC 后布线主频（<code>192.20 MHz</code>）。实体 KU5P 开发板上板启动、DDR4 MIG 与分页 MMU 为后续阶段工作；<code>coremark_algo</code> 为洁净室算法内核实现（非 EEMBC 官方认证提交分）。",
+      kpi_soc_lbl: "实体 PC SoC (v6.1)",
+      kpi_soc_sub: "191,848 LUT (88.43%) · 0 DRC",
+      kpi_ram_lbl: "Win98 REP MOVSD",
+      kpi_ram_sub: "较 v6.0 暴涨 6.88× · STOSD 100.3",
+      kpi_s3_lbl: "S3 Trio64V+ 2D",
+      kpi_s3_sub: "10/10 全过 · 60.73 Hz 16-bit",
+      kpi_sc_lbl: "星际争霸硬件真帧率",
+      kpi_sc_sub: "10 矿后期 32.04 fps · 336 实体 124.2 MIPS",
+      kpi_fmax_lbl: "裸核 OOC 主频",
+      kpi_fmax_sub: "nbench INT 1.96 · FP 2.34 (ext80)",
+      kpi_fuzz_lbl: "标准回归门禁",
+      kpi_fuzz_sub: "W1–23 + 459 Fuzz + 24/24 i686",
+      notice_html: "<strong>诚实验证口径说明：</strong>第 00 节全部画面与性能均直接采自 <strong>138.281 MHz 实体 ATK-KU5 开发板</strong>（<code>xcku5p-ffvb676-2-i</code>，Vivado 2025.2，慢角 <code>133.58 MHz</code> / <code>WNS=-0.254 ns</code>，<code>WHS=+0.006 ns</code>）实板运行 Windows 98 SE 与经典游戏；第 02–04 节保留 <code>v5.6</code> 裸核 OOC 跑分（Verilator 5.054 周期 × <code>192.20 MHz</code>，<code>coremark_algo</code> 为洁净室算法内核）。",
+      sil_tag: "00 / 实体板实测（v6.1 @ 138.28 MHz）",
+      sil_h2: "ATK-KU5 实体板独立运行 Windows 98 SE 与经典游戏",
+      sil_p: "以下全部截图与数据均直接采自 138.281 MHz ATK-KU5 实时帧缓冲与 JTAG USER4 硬件遥测。v6.1（Waves A–D）净降 -11,062 LUT、主频提升 +12.5%、Win98 REP MOVSD 暴涨 6.88×、S3BENCH 达到 10/10 全过，星际大团战提速约 5 倍。",
+      shot_win98: "<strong>Win98 SE 800×600 16-bit</strong> — ~25 秒冷启动，60.73 Hz S3 刷新，720p60 HDMI 与硬件 RTC",
+      shot_i686: "<strong>原生 Win32 i686 实板验证</strong> — 24/24 FCOMI/FCMOVcc 全过，CPUID EDX=0x0000A119（CR4.PGE 就绪）",
+      shot_mass200: "<strong>星际争霸 MASS200（336 实体大决战）</strong> — 均帧 11.48 fps（峰 17–25）、124.17 MIPS（0.92 IPC，~5× v6.0）",
+      shot_long: "<strong>星际争霸 10 矿 PvZ 后期实战</strong> — Fastest 1× 达 32.04 fps（58.83 MIPS），x16 达 23.32 fps",
+      shot_profile: "<strong>1995 SciTech PROFILE.EXE</strong> — 111.68 MB/s REP MOVSD（6.88×），187.01 clears/s（54.79 MB/s）",
+      shot_s3bench: "<strong>Win98 S3BENCH.EXE 10/10 全过</strong> — DDRAW ColorFill 278.13 MB/s，LFB 写 130.98 MB/s（2.84×）",
+      sil_th_item: "实板测试项目",
+      sil_th_v60: "v6.0 (122.92 MHz)",
+      sil_th_v61: "v6.1 (138.28 MHz)",
+      sil_th_gain: "实板提升",
       arch_tag: "01 / 微架构全景",
       arch_h2: "3 发射超标量乱序流水线 + 双发射真 80 位 x87 浮点核",
       arch_p: "不照搬 ASIC 微架构，而是针对 FPGA 原语（BRAM/URAM/LUTRAM/DSP48E2）重新设计每一级流水与多端口存储。点击任意架构图可放大高清浏览，或在下方切换查看各子系统细节。",
@@ -378,11 +408,39 @@
     { name: "sort8111",      cat: "int", tag: "nbench INT", v49: 1382984,   v56: 1449639,  ipc: 1.4880, misp: "13.50%" }
   ];
 
+  const SILICON_ROWS = [
+    { item: { en: "Full PC SoC LUTs / Clock", zh: "整机 LUT 占用与主频" }, v60: "202,910 (93.52%) @ 122.92 MHz", v61: "191,848 (88.43%) @ 138.28 MHz", gain: "-11,062 LUTs & +12.5% Fmax", cls: "c-emerald" },
+    { item: { en: "SciTech PROFILE REP MOVSD (RAM)", zh: "SciTech PROFILE 系统内存 REP MOVSD" }, v60: "16.24 MB/s", v61: "111.68 MB/s (62.84 MB/s 16b)", gain: "6.88× faster", cls: "c-emerald" },
+    { item: { en: "SciTech PROFILE REP STOSD (RAM)", zh: "SciTech PROFILE 系统内存 REP STOSD" }, v60: "22.42 MB/s", v61: "100.30 MB/s", gain: "4.47× faster", cls: "c-emerald" },
+    { item: { en: "SciTech PROFILE 640×480×8 Clears / Blt", zh: "SciTech PROFILE 640×480×8 显存清屏/拷贝" }, v60: "42.05 / 41.74 MB/s", v61: "54.79 / 52.87 MB/s", gain: "+30.3% / +26.7%", cls: "c-cyan" },
+    { item: { en: "Win98 S3BENCH 2D Self-Tests", zh: "Win98 S3BENCH 2D 像素回读自检" }, v60: "8 / 10 PASS", v61: "10 / 10 PASS", gain: "100% bit-exact HAL", cls: "c-emerald" },
+    { item: { en: "S3BENCH DDRAW HW ColorFill (512×384)", zh: "S3BENCH DDRAW 硬件 ColorFill" }, v60: "177.21 MB/s (88.6 Mpix/s)", v61: "278.13 MB/s (139.1 Mpix/s)", gain: "+57.0%", cls: "c-emerald" },
+    { item: { en: "S3BENCH DDRAW CPU Lock() LFB Write", zh: "S3BENCH DDRAW CPU LFB 写带宽" }, v60: "46.08 MB/s", v61: "130.98 MB/s", gain: "2.84× faster", cls: "c-emerald" },
+    { item: { en: "S3BENCH TextOutA / Bresenham Vectors", zh: "S3BENCH 硬件文字 / 矢量画线" }, v60: "76,067 chars/s · 7,942 ln/s", v61: "178,533 chars/s · 15,099 ln/s", gain: "2.35× / 1.90×", cls: "c-cyan" },
+    { item: { en: "S3 800×600×16 Source Refresh", zh: "S3 800×600×16 源端刷新率" }, v60: "30.34 Hz", v61: "60.73 Hz", gain: "2.00× (full 60 Hz)", cls: "c-emerald" },
+    { item: { en: "StarCraft Early Game (1× / x16)", zh: "星际争霸开局实机帧率（1× / x16）" }, v60: "23.77 fps (1×) · 24.98 fps (x2)", v61: "33.65 fps (1×) · 43.43 fps (x16)", gain: "Peak 53 fps @ x16", cls: "c-purple" },
+    { item: { en: "StarCraft 10-Base PvZ Late (LONG.REP)", zh: "星际争霸 10 矿后期 PvZ（LONG.REP）" }, v60: "11.0–20.6 fps", v61: "32.04 fps (1×) · 23.32 fps (x16)", gain: ">30 fps smooth 1×!", cls: "c-emerald" },
+    { item: { en: "StarCraft 336-Entity Battle (MASS200)", zh: "星际争霸 336 实体同屏大混战（MASS200）" }, v60: "2.22–2.72 fps (~24.5 MIPS)", v61: "11.48 fps avg (124.17 MIPS)", gain: "~4.7× FPS · 5.1× MIPS", cls: "c-emerald" }
+  ];
+
   const F49 = 187.90, F56 = 192.20;
   let lang = (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
   let activeSubsys = "fe";
   let activeCat = "all";
   let activeMetric = "real";
+
+  function renderSiliconTable() {
+    const tbody = document.getElementById("siliconTbody");
+    if (!tbody) return;
+    tbody.innerHTML = SILICON_ROWS.map((r) => `
+      <tr>
+        <td><strong>${r.item[lang]}</strong></td>
+        <td>${r.v60}</td>
+        <td><strong>${r.v61}</strong></td>
+        <td class="${r.cls}"><strong>${r.gain}</strong></td>
+      </tr>
+    `).join("");
+  }
 
   function applyLang() {
     const d = I18N[lang];
@@ -397,6 +455,7 @@
     });
     const btn = document.getElementById("langToggle");
     if (btn) btn.textContent = lang === "zh" ? "EN" : "中文";
+    renderSiliconTable();
     renderSubsystems();
     renderBenchTable();
   }

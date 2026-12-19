@@ -103,12 +103,8 @@ module l1d_cache (
   localparam int IDX_BITS = 10; // addr[14:5]
   localparam int TAG_BITS = 17; // addr[31:15]
 
-  // 100% Distributed LUTRAM metadata (1 write port, 2 read ports: ld_idx & st_idx)
-  // Bit [TAG_BITS] = valid, bits [TAG_BITS-1:0] = tag
-  (* ram_style = "distributed" *) logic [TAG_BITS:0] meta_w0  [0:SETS-1];
-  (* ram_style = "distributed" *) logic [TAG_BITS:0] meta_w1  [0:SETS-1];
-  (* ram_style = "distributed" *) logic [TAG_BITS:0] meta_w2  [0:SETS-1];
-  (* ram_style = "distributed" *) logic [TAG_BITS:0] meta_w3  [0:SETS-1];
+  // 100% BRAM Tag Metadata (u_mld0..3 for Loads, u_mst0..3 for Stores -> 0 tag LUTRAMs!)
+  // + Single-Read-Port Distributed LUTRAM dirty & Tree-PLRU (pure-FF S1 read index!)
   (* ram_style = "distributed" *) logic              dirty_w0 [0:SETS-1];
   (* ram_style = "distributed" *) logic              dirty_w1 [0:SETS-1];
   (* ram_style = "distributed" *) logic              dirty_w2 [0:SETS-1];
@@ -168,25 +164,26 @@ module l1d_cache (
   logic [31:5]         wb_addr_q;
   logic [255:0]        wb_data_q;
 
-  // Two clean LUTRAM read ports: st_idx and ld_idx
-  wire [IDX_BITS-1:0] st_idx   = st_addr[14:5];
-  wire [TAG_BITS-1:0] st_tag   = st_addr[31:15];
-  wire [TAG_BITS:0]   st_m0    = meta_w0[st_idx];
-  wire [TAG_BITS:0]   st_m1    = meta_w1[st_idx];
-  wire [TAG_BITS:0]   st_m2    = meta_w2[st_idx];
-  wire [TAG_BITS:0]   st_m3    = meta_w3[st_idx];
-  wire                st_d0    = dirty_w0[st_idx];
-  wire                st_d1    = dirty_w1[st_idx];
-  wire                st_d2    = dirty_w2[st_idx];
-  wire                st_d3    = dirty_w3[st_idx];
-  wire [2:0]          st_plru  = plru_mem[st_idx];
-  wire                st_hit0  = st_m0[TAG_BITS] && (st_m0[TAG_BITS-1:0] == st_tag);
-  wire                st_hit1  = st_m1[TAG_BITS] && (st_m1[TAG_BITS-1:0] == st_tag);
-  wire                st_hit2  = st_m2[TAG_BITS] && (st_m2[TAG_BITS-1:0] == st_tag);
-  wire                st_hit3  = st_m3[TAG_BITS] && (st_m3[TAG_BITS-1:0] == st_tag);
-  wire                st_any_h = st_hit0 || st_hit1 || st_hit2 || st_hit3;
-  wire [1:0]          st_hway  = st_hit0 ? 2'd0 : st_hit1 ? 2'd1 : st_hit2 ? 2'd2 : 2'd3;
-  wire                st_hit   = st_req && (state == DC_IDLE) && st_any_h;
+  // 1-Entry Fast Sequential Store-Line Cache (1-cyc store hit on same 32B line -> 0 tag LUTRAMs!)
+  // + 1-Stage Pipelined BRAM Store Tag Probe (`u_mst0..3`, kills fo=1,463 meta_w0..3 path!)
+  logic                st_last_v_q;
+  logic [31:5]         st_last_line_q;
+  logic [1:0]          st_last_way_q;
+  logic                st_s1_v_q;
+  logic [31:0]         st_s1_addr_q;
+  logic [31:0]         st_s1_wdata_q, st_s1_hi_wdata_q;
+  logic [3:0]          st_s1_be_q,    st_s1_hi_be_q;
+  logic [TAG_BITS:0]   r_st_m0, r_st_m1, r_st_m2, r_st_m3;
+
+  wire [IDX_BITS-1:0] st_idx      = st_addr[14:5];
+  wire [IDX_BITS-1:0] st_s1_idx   = st_s1_addr_q[14:5];
+  wire [TAG_BITS-1:0] st_s1_tag   = st_s1_addr_q[31:15];
+  wire                st_s1_h0    = r_st_m0[TAG_BITS] && (r_st_m0[TAG_BITS-1:0] == st_s1_tag);
+  wire                st_s1_h1    = r_st_m1[TAG_BITS] && (r_st_m1[TAG_BITS-1:0] == st_s1_tag);
+  wire                st_s1_h2    = r_st_m2[TAG_BITS] && (r_st_m2[TAG_BITS-1:0] == st_s1_tag);
+  wire                st_s1_h3    = r_st_m3[TAG_BITS] && (r_st_m3[TAG_BITS-1:0] == st_s1_tag);
+  wire                st_s1_any_h = st_s1_h0 || st_s1_h1 || st_s1_h2 || st_s1_h3;
+  wire [1:0]          st_s1_hway  = st_s1_h0 ? 2'd0 : st_s1_h1 ? 2'd1 : st_s1_h2 ? 2'd2 : 2'd3;
 
   // Load / IC-Probe SDP BRAM read index (4x RAMB18E2 shadow tag BRAMs -> ZERO S0 LUTRAM/tag-cmp!)
   wire [IDX_BITS-1:0] ld_idx = (state == DC_IC_PROBE || state == DC_IC_PROBE2)
@@ -211,16 +208,24 @@ module l1d_cache (
   wire                ld_s1_any_hit = |ld_s1_hit_oh;
   wire [1:0]          ld_s1_hway    = ld_s1_h0 ? 2'd0 : ld_s1_h1 ? 2'd1 : ld_s1_h2 ? 2'd2 : 2'd3;
   wire                ld_s1_miss    = ld_s1_valid && !ld_s1_any_hit && (state == DC_IDLE);
-  wire                st_miss       = st_req && !st_any_h && (state == DC_IDLE) && !ld_s1_miss;
 
-  // S1 miss victim / dirty / PLRU lookup from pure FF s1_idx (0 path from S0 ld_addr!)
-  wire                s1_d0         = dirty_w0[s1_idx];
-  wire                s1_d1         = dirty_w1[s1_idx];
-  wire                s1_d2         = dirty_w2[s1_idx];
-  wire                s1_d3         = dirty_w3[s1_idx];
-  wire [2:0]          ld_s1_plru    = plru_mem[s1_idx];
+  // Store Fast-Hit (same 32B line as previous store) vs Pipelined S1 Store Hit/Miss
+  wire st_fast_hit = st_req && (state == DC_IDLE) && !st_s1_v_q && !ld_s1_miss &&
+                     st_last_v_q && (st_addr[31:5] == st_last_line_q);
+  wire st_s1_hit   = st_s1_v_q && (state == DC_IDLE) && !ld_s1_miss && st_s1_any_h;
+  wire st_s1_miss  = st_s1_v_q && (state == DC_IDLE) && !ld_s1_miss && !st_s1_any_h;
+  wire st_s0_probe = st_req && (state == DC_IDLE) && !st_s1_v_q && !ld_s1_miss && !st_fast_hit;
+  wire st_eff_hit  = st_fast_hit || st_s1_hit;
+
+  // Single-Read-Port dirty & PLRU lookup from pure-FF S1 index (shared between ld_s1 & st_s1!)
+  wire [IDX_BITS-1:0] meta_ridx     = (st_s1_v_q && !ld_s1_miss) ? st_s1_idx : s1_idx;
+  wire                s1_d0         = dirty_w0[meta_ridx];
+  wire                s1_d1         = dirty_w1[meta_ridx];
+  wire                s1_d2         = dirty_w2[meta_ridx];
+  wire                s1_d3         = dirty_w3[meta_ridx];
+  wire [2:0]          s1_plru       = plru_mem[meta_ridx];
   wire [1:0]          ld_s1_mway    = pick_victim(r_ld_m0[TAG_BITS], r_ld_m1[TAG_BITS],
-                                                  r_ld_m2[TAG_BITS], r_ld_m3[TAG_BITS], ld_s1_plru);
+                                                  r_ld_m2[TAG_BITS], r_ld_m3[TAG_BITS], s1_plru);
   wire                ld_s1_evict   = (ld_s1_mway == 2'd0) ? (r_ld_m0[TAG_BITS] && s1_d0) :
                                       (ld_s1_mway == 2'd1) ? (r_ld_m1[TAG_BITS] && s1_d1) :
                                       (ld_s1_mway == 2'd2) ? (r_ld_m2[TAG_BITS] && s1_d2) :
@@ -230,12 +235,12 @@ module l1d_cache (
                                       (ld_s1_mway == 2'd2) ? r_ld_m2[TAG_BITS-1:0] :
                                                              r_ld_m3[TAG_BITS-1:0];
 
-  // Forward declarations for shadow tag BRAM writes (driven in LUTRAM write block below)
+  // Forward declarations for tag BRAM writes
   logic                meta_we0, meta_we1, meta_we2, meta_we3;
   logic [IDX_BITS-1:0] meta_wi;
   logic [TAG_BITS:0]   meta_wd;
 
-  // 4 x 1024x18 SDP BRAM shadow tag arrays (2 RAMB36E2 total! Shrinks meta_w0..3 LUTRAM to 1R1W!)
+  // 4 x 1024x18 SDP BRAM Load/IC-Probe tag arrays (2 RAMB36E2)
   sdp_bram_18 #(.DEPTH(SETS), .ADDR_BITS(IDX_BITS), .DATA_W(TAG_BITS+1)) u_mld0 (
     .clk(clk), .we(meta_we0), .waddr(meta_wi), .wdata(meta_wd), .raddr(ld_idx), .rdata(r_ld_m0)
   );
@@ -249,12 +254,31 @@ module l1d_cache (
     .clk(clk), .we(meta_we3), .waddr(meta_wi), .wdata(meta_wd), .raddr(ld_idx), .rdata(r_ld_m3)
   );
 
-  // BRAM write port control (Store hit OR Refill install across 4 ways)
-  // Decouple bram_wdata & bram_widx from st_hit && !ld_s1_miss (only WEA needs hit gate -> kills -0.747 ns DINADIN!)
+  // 4 x 1024x18 SDP BRAM Store tag arrays (2 RAMB36E2 -> deletes 4x 1024x18 meta_w0..3 LUTRAMs, -3K LUTs!)
+  sdp_bram_18 #(.DEPTH(SETS), .ADDR_BITS(IDX_BITS), .DATA_W(TAG_BITS+1)) u_mst0 (
+    .clk(clk), .we(meta_we0), .waddr(meta_wi), .wdata(meta_wd), .raddr(st_idx), .rdata(r_st_m0)
+  );
+  sdp_bram_18 #(.DEPTH(SETS), .ADDR_BITS(IDX_BITS), .DATA_W(TAG_BITS+1)) u_mst1 (
+    .clk(clk), .we(meta_we1), .waddr(meta_wi), .wdata(meta_wd), .raddr(st_idx), .rdata(r_st_m1)
+  );
+  sdp_bram_18 #(.DEPTH(SETS), .ADDR_BITS(IDX_BITS), .DATA_W(TAG_BITS+1)) u_mst2 (
+    .clk(clk), .we(meta_we2), .waddr(meta_wi), .wdata(meta_wd), .raddr(st_idx), .rdata(r_st_m2)
+  );
+  sdp_bram_18 #(.DEPTH(SETS), .ADDR_BITS(IDX_BITS), .DATA_W(TAG_BITS+1)) u_mst3 (
+    .clk(clk), .we(meta_we3), .waddr(meta_wi), .wdata(meta_wd), .raddr(st_idx), .rdata(r_st_m3)
+  );
+
+  // BRAM write port control (Store fast-hit / S1-hit OR Refill install across 4 ways)
+  // Decouple bram_wdata & bram_widx from hit flags (only WEA needs hit gate -> clean DINADIN timing!)
   logic [31:0]         bram_wbe0, bram_wbe1, bram_wbe2, bram_wbe3;
   logic [IDX_BITS-1:0] bram_widx;
   logic [255:0]        bram_wdata;
-  wire                 st_wr_en = st_req && (state == DC_IDLE) && !ld_s1_miss;
+  wire [31:0]          st_eff_addr = st_s1_v_q ? st_s1_addr_q     : st_addr;
+  wire [31:0]          st_eff_wd   = st_s1_v_q ? st_s1_wdata_q    : st_wdata;
+  wire [3:0]           st_eff_be   = st_s1_v_q ? st_s1_be_q       : st_be;
+  wire [31:0]          st_eff_hwd  = st_s1_v_q ? st_s1_hi_wdata_q : st_hi_wdata;
+  wire [3:0]           st_eff_hbe  = st_s1_v_q ? st_s1_hi_be_q    : st_hi_be;
+  wire [1:0]           st_eff_way  = st_s1_v_q ? st_s1_hway       : st_last_way_q;
 
   always_comb begin
     logic [31:0] wbe_c;
@@ -262,9 +286,9 @@ module l1d_cache (
     bram_wbe1  = 32'd0;
     bram_wbe2  = 32'd0;
     bram_wbe3  = 32'd0;
-    bram_widx  = st_idx;
-    bram_wdata = st_addr[2] ? {4{st_wdata, st_hi_wdata}}
-                            : {4{st_hi_wdata, st_wdata}};
+    bram_widx  = st_eff_addr[14:5];
+    bram_wdata = st_eff_addr[2] ? {4{st_eff_wd, st_eff_hwd}}
+                                : {4{st_eff_hwd, st_eff_wd}};
     wbe_c      = 32'd0;
     if (state == DC_REFILL_WR) begin
       bram_wbe0  = (miss_way_q == 2'd0) ? 32'hFFFF_FFFF : 32'd0;
@@ -288,13 +312,13 @@ module l1d_cache (
           end
         end
       end
-    end else if (st_wr_en) begin
-      wbe_c      = ({28'd0, st_be}    << {st_addr[4:2], 2'b00}) |
-                   ({28'd0, st_hi_be} << {(st_addr[4:2] + 3'd1), 2'b00});
-      bram_wbe0  = st_hit0 ? wbe_c : 32'd0;
-      bram_wbe1  = st_hit1 ? wbe_c : 32'd0;
-      bram_wbe2  = st_hit2 ? wbe_c : 32'd0;
-      bram_wbe3  = st_hit3 ? wbe_c : 32'd0;
+    end else if (st_eff_hit) begin
+      wbe_c      = ({28'd0, st_eff_be}  << {st_eff_addr[4:2], 2'b00}) |
+                   ({28'd0, st_eff_hbe} << {(st_eff_addr[4:2] + 3'd1), 2'b00});
+      bram_wbe0  = (st_eff_way == 2'd0) ? wbe_c : 32'd0;
+      bram_wbe1  = (st_eff_way == 2'd1) ? wbe_c : 32'd0;
+      bram_wbe2  = (st_eff_way == 2'd2) ? wbe_c : 32'd0;
+      bram_wbe3  = (st_eff_way == 2'd3) ? wbe_c : 32'd0;
     end
   end
 
@@ -384,10 +408,11 @@ module l1d_cache (
 
   assign ld_resp_valid    = ld_s1_valid && (state == DC_IDLE);
   assign ld_resp_hit      = ld_s1_any_hit;
-  assign st_ack           = (st_hit && !ld_s1_miss) || ((state == DC_REFILL_WR) && miss_is_st);
+  assign st_ack           = st_eff_hit || ((state == DC_REFILL_WR) && miss_is_st);
   // Only gate busy on ic_snoop_req once SQ is drained (sq_empty_in), preventing ABBA deadlock
   // where DMA/PTW holds sys_use_l1d=1 (masking SQ drain) while waiting in SM_IDLE for !l1d_busy!
-  assign busy             = (state != DC_IDLE) || ld_s1_miss || (ic_snoop_req && !ic_checked_q && sq_empty_in);
+  assign busy             = (state != DC_IDLE) || ld_s1_miss || st_s1_v_q ||
+                            (ic_snoop_req && !ic_checked_q && sq_empty_in);
   assign ic_snoop_checked = ic_checked_q;
   assign ic_snoop_hit_ack = (state == DC_IC_READ) || (state == DC_IC_WB_HIT);
   assign ic_snoop_rdata   = (state == DC_IC_WB_HIT) ? wb_data_q : miss_line_sel;
@@ -414,11 +439,11 @@ module l1d_cache (
     meta_wd  = {1'b1, miss_addr_q[31:15]};
 
     dir_we0  = 1'b0; dir_we1  = 1'b0; dir_we2  = 1'b0; dir_we3  = 1'b0;
-    dir_wi   = st_idx;
+    dir_wi   = st_s1_idx;
     dir_wd   = 1'b1;
 
     plru_we  = 1'b0;
-    plru_wi  = st_idx;
+    plru_wi  = st_s1_idx;
     plru_wd  = 3'd0;
 
     if (state == DC_RESET_SCRUB) begin
@@ -441,17 +466,17 @@ module l1d_cache (
       plru_wi  = miss_addr_q[14:5];
       plru_wd  = next_plru(miss_plru_q, miss_way_q);
     end else if (state == DC_IDLE) begin
-      if (st_hit && !ld_s1_miss) begin
-        dir_we0 = st_hit0; dir_we1 = st_hit1; dir_we2 = st_hit2; dir_we3 = st_hit3;
-        dir_wi  = st_idx;
+      if (st_s1_hit) begin
+        dir_we0 = st_s1_h0; dir_we1 = st_s1_h1; dir_we2 = st_s1_h2; dir_we3 = st_s1_h3;
+        dir_wi  = st_s1_idx;
         dir_wd  = 1'b1;
         plru_we = 1'b1;
-        plru_wi = st_idx;
-        plru_wd = next_plru(st_plru, st_hway);
-      end else if (ld_s1_valid && ld_s1_any_hit) begin
+        plru_wi = st_s1_idx;
+        plru_wd = next_plru(s1_plru, st_s1_hway);
+      end else if (ld_s1_valid && ld_s1_any_hit && !st_s1_v_q) begin
         plru_we = 1'b1;
         plru_wi = ld_s1_addr[14:5];
-        plru_wd = next_plru(ld_s1_plru, ld_s1_hway);
+        plru_wd = next_plru(s1_plru, ld_s1_hway);
       end
     end
   end
@@ -459,7 +484,6 @@ module l1d_cache (
 `ifdef SIMULATION
   initial begin
     for (int i = 0; i < SETS; i++) begin
-      meta_w0[i]  = '0; meta_w1[i]  = '0; meta_w2[i]  = '0; meta_w3[i]  = '0;
       dirty_w0[i] = 1'b0; dirty_w1[i] = 1'b0; dirty_w2[i] = 1'b0; dirty_w3[i] = 1'b0;
       plru_mem[i] = 3'd0;
     end
@@ -467,10 +491,6 @@ module l1d_cache (
 `endif
 
   always_ff @(posedge clk) begin
-    if (meta_we0) meta_w0[meta_wi]  <= meta_wd;
-    if (meta_we1) meta_w1[meta_wi]  <= meta_wd;
-    if (meta_we2) meta_w2[meta_wi]  <= meta_wd;
-    if (meta_we3) meta_w3[meta_wi]  <= meta_wd;
     if (dir_we0)  dirty_w0[dir_wi]  <= dir_wd;
     if (dir_we1)  dirty_w1[dir_wi]  <= dir_wd;
     if (dir_we2)  dirty_w2[dir_wi]  <= dir_wd;
@@ -487,6 +507,15 @@ module l1d_cache (
 `endif
       scrub_cnt       <= '0;
       ic_checked_q    <= 1'b0;
+      st_last_v_q     <= 1'b0;
+      st_last_line_q  <= '0;
+      st_last_way_q   <= 2'd0;
+      st_s1_v_q       <= 1'b0;
+      st_s1_addr_q    <= 32'd0;
+      st_s1_wdata_q   <= 32'd0;
+      st_s1_hi_wdata_q <= 32'd0;
+      st_s1_be_q      <= 4'd0;
+      st_s1_hi_be_q   <= 4'd0;
       ld_s1_valid     <= 1'b0;
       ld_s1_addr      <= 32'd0;
       ld_s1_byp_lo_be_q   <= 4'd0;
@@ -517,10 +546,12 @@ module l1d_cache (
 
       // Registered SMC snoop output to L1I
       snoop_valid     <= st_ack;
-      snoop_line_addr <= (state == DC_REFILL_WR) ? miss_addr_q[31:5] : st_addr[31:5];
+      snoop_line_addr <= (state == DC_REFILL_WR) ? miss_addr_q[31:5] : st_eff_addr[31:5];
 
       case (state)
         DC_RESET_SCRUB: begin
+          st_last_v_q <= 1'b0;
+          st_s1_v_q   <= 1'b0;
           if (scrub_cnt == IDX_BITS'(SETS - 1)) state <= DC_IDLE;
           else scrub_cnt <= scrub_cnt + 1'b1;
         end
@@ -541,9 +572,10 @@ module l1d_cache (
             miss_way_q      <= ld_s1_mway;
             miss_evict_q    <= ld_s1_evict;
             miss_wb_dirty_q <= 1'b0;
-            miss_plru_q     <= ld_s1_plru;
+            miss_plru_q     <= s1_plru;
             evict_tag_q     <= ld_s1_etag;
             ld_s1_valid     <= 1'b0;
+            st_s1_v_q       <= 1'b0;
             if (wb_still_v && !wb_inflight_q && !ld_s1_evict && (wb_addr_q == ld_s1_addr[31:5])) begin
               // Direct 1-cycle hit in Victim WB Buffer (preserve dirty bit!)
               refill_buf      <= wb_data_q;
@@ -558,45 +590,46 @@ module l1d_cache (
             end else begin
               state           <= ld_s1_evict ? DC_EVICT_RD : DC_REFILL_REQ;
             end
-          end else if (st_miss) begin
+          end else if (st_s1_miss) begin
             logic [1:0] mway;
             logic       need_evict;
-            mway       = pick_victim(st_m0[TAG_BITS], st_m1[TAG_BITS],
-                                     st_m2[TAG_BITS], st_m3[TAG_BITS], st_plru);
-            need_evict = (mway == 2'd0) ? (st_m0[TAG_BITS] && st_d0) :
-                         (mway == 2'd1) ? (st_m1[TAG_BITS] && st_d1) :
-                         (mway == 2'd2) ? (st_m2[TAG_BITS] && st_d2) :
-                                          (st_m3[TAG_BITS] && st_d3);
+            mway       = pick_victim(r_st_m0[TAG_BITS], r_st_m1[TAG_BITS],
+                                     r_st_m2[TAG_BITS], r_st_m3[TAG_BITS], s1_plru);
+            need_evict = (mway == 2'd0) ? (r_st_m0[TAG_BITS] && s1_d0) :
+                         (mway == 2'd1) ? (r_st_m1[TAG_BITS] && s1_d1) :
+                         (mway == 2'd2) ? (r_st_m2[TAG_BITS] && s1_d2) :
+                                          (r_st_m3[TAG_BITS] && s1_d3);
             cnt_st_misses   <= cnt_st_misses + 32'd1;
             miss_is_st      <= 1'b1;
-            miss_addr_q     <= st_addr;
-            miss_wdata_q    <= st_wdata;
-            miss_be_q       <= st_be;
-            miss_hi_wdata_q <= st_hi_wdata;
-            miss_hi_be_q    <= st_hi_be;
+            miss_addr_q     <= st_s1_addr_q;
+            miss_wdata_q    <= st_s1_wdata_q;
+            miss_be_q       <= st_s1_be_q;
+            miss_hi_wdata_q <= st_s1_hi_wdata_q;
+            miss_hi_be_q    <= st_s1_hi_be_q;
             miss_way_q      <= mway;
             miss_evict_q    <= need_evict;
             miss_wb_dirty_q <= 1'b0;
-            miss_plru_q     <= st_plru;
-            evict_tag_q     <= (mway == 2'd0) ? st_m0[TAG_BITS-1:0] :
-                               (mway == 2'd1) ? st_m1[TAG_BITS-1:0] :
-                               (mway == 2'd2) ? st_m2[TAG_BITS-1:0] :
-                                                st_m3[TAG_BITS-1:0];
+            miss_plru_q     <= s1_plru;
+            evict_tag_q     <= (mway == 2'd0) ? r_st_m0[TAG_BITS-1:0] :
+                               (mway == 2'd1) ? r_st_m1[TAG_BITS-1:0] :
+                               (mway == 2'd2) ? r_st_m2[TAG_BITS-1:0] :
+                                                r_st_m3[TAG_BITS-1:0];
             ld_s1_valid     <= 1'b0;
-            if (wb_still_v && !wb_inflight_q && !need_evict && (wb_addr_q == st_addr[31:5])) begin
+            st_s1_v_q       <= 1'b0;
+            if (wb_still_v && !wb_inflight_q && !need_evict && (wb_addr_q == st_s1_addr_q[31:5])) begin
               refill_buf      <= wb_data_q;
               wb_v_q          <= 1'b0;
               miss_wb_dirty_q <= 1'b1;
               state           <= DC_REFILL_WR;
             end else if (wb_inflight_q && !wb_done_now) begin
               state           <= DC_WB_WAIT;
-            end else if (wb_still_v && (need_evict || (wb_addr_q == st_addr[31:5]))) begin
+            end else if (wb_still_v && (need_evict || (wb_addr_q == st_s1_addr_q[31:5]))) begin
               wb_inflight_q   <= 1'b1;
               state           <= DC_WB_WAIT;
             end else begin
               state           <= need_evict ? DC_EVICT_RD : DC_REFILL_REQ;
             end
-          end else if (ic_snoop_req && !ic_checked_q && !st_req && sq_empty_in) begin
+          end else if (ic_snoop_req && !ic_checked_q && !st_req && !st_s1_v_q && sq_empty_in) begin
             // L1I missed: wait until committed SQ drained, then probe Victim WB & all 4 L1D ways!
             ld_s1_valid <= 1'b0;
             if (wb_v_q && (wb_addr_q == ic_snoop_addr))
@@ -606,28 +639,41 @@ module l1d_cache (
           end else begin
             // Launch background WB drain to L2 whenever idle and buffer occupied!
             if (wb_still_v && !wb_inflight_q) wb_inflight_q <= 1'b1;
-            if (st_hit) cnt_st_hits <= cnt_st_hits + 32'd1;
+            if (st_eff_hit) cnt_st_hits <= cnt_st_hits + 32'd1;
+            if (st_s1_hit) begin
+              st_s1_v_q      <= 1'b0;
+              st_last_v_q    <= 1'b1;
+              st_last_line_q <= st_s1_addr_q[31:5];
+              st_last_way_q  <= st_s1_hway;
+            end else if (st_s0_probe) begin
+              st_s1_v_q        <= 1'b1;
+              st_s1_addr_q     <= st_addr;
+              st_s1_wdata_q    <= st_wdata;
+              st_s1_be_q       <= st_be;
+              st_s1_hi_wdata_q <= st_hi_wdata;
+              st_s1_hi_be_q    <= st_hi_be;
+            end
             ld_s1_valid    <= ld_req;
             ld_s1_addr     <= ld_addr;
             begin
               logic        byp_line;
               logic [2:0]  w_ld, w_st;
-              byp_line = ld_req && st_hit && (ld_addr[31:5] == st_addr[31:5]);
+              byp_line = ld_req && st_eff_hit && (ld_addr[31:5] == st_eff_addr[31:5]);
               w_ld     = ld_addr[4:2];
-              w_st     = st_addr[4:2];
+              w_st     = st_eff_addr[4:2];
               if (byp_line && (w_st == w_ld)) begin
-                ld_s1_byp_lo_be_q   <= st_be;
-                ld_s1_byp_lo_data_q <= st_wdata;
-                ld_s1_byp_hi_be_q   <= st_hi_be;
-                ld_s1_byp_hi_data_q <= st_hi_wdata;
+                ld_s1_byp_lo_be_q   <= st_eff_be;
+                ld_s1_byp_lo_data_q <= st_eff_wd;
+                ld_s1_byp_hi_be_q   <= st_eff_hbe;
+                ld_s1_byp_hi_data_q <= st_eff_hwd;
               end else if (byp_line && (w_ld != 3'd7) && (w_st == (w_ld + 3'd1))) begin
                 ld_s1_byp_lo_be_q   <= 4'd0;
                 ld_s1_byp_lo_data_q <= 32'd0;
-                ld_s1_byp_hi_be_q   <= st_be;
-                ld_s1_byp_hi_data_q <= st_wdata;
-              end else if (byp_line && (|st_hi_be) && ((w_st + 3'd1) == w_ld)) begin
-                ld_s1_byp_lo_be_q   <= st_hi_be;
-                ld_s1_byp_lo_data_q <= st_hi_wdata;
+                ld_s1_byp_hi_be_q   <= st_eff_be;
+                ld_s1_byp_hi_data_q <= st_eff_wd;
+              end else if (byp_line && (|st_eff_hbe) && ((w_st + 3'd1) == w_ld)) begin
+                ld_s1_byp_lo_be_q   <= st_eff_hbe;
+                ld_s1_byp_lo_data_q <= st_eff_hwd;
                 ld_s1_byp_hi_be_q   <= 4'd0;
                 ld_s1_byp_hi_data_q <= 32'd0;
               end else begin
@@ -663,6 +709,14 @@ module l1d_cache (
         end
 
         DC_REFILL_WR: begin
+          if (miss_is_st) begin
+            st_last_v_q    <= 1'b1;
+            st_last_line_q <= miss_addr_q[31:5];
+            st_last_way_q  <= miss_way_q;
+          end else if (st_last_v_q && (miss_addr_q[14:5] == st_last_line_q[14:5]) &&
+                       (miss_way_q == st_last_way_q)) begin
+            st_last_v_q    <= 1'b0;
+          end
           state <= DC_IDLE;
         end
 

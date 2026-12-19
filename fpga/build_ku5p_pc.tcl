@@ -22,8 +22,8 @@ if {$fast_dbg} {
   set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "80454545"}]
   set incr_dcp [expr {[info exists ::env(INCR_DCP)]      ? $::env(INCR_DCP)      : ""}]
 } else {
-  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)] ? $::env(SOC_CLK_DIV_F) : "9.0"}]
-  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "122916667"}]
+  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)] ? $::env(SOC_CLK_DIV_F) : "8.0"}]
+  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "138281250"}]
   set incr_dcp [expr {[info exists ::env(INCR_DCP)]      ? $::env(INCR_DCP)      : ""}]
 }
 
@@ -185,8 +185,8 @@ if {$fast_dbg} {
   }
   write_checkpoint -force "${outdir}/post_route.dcp"
 } else {
-  puts ">>> [clock format [clock seconds]] Running place_design (AltSpreadLogic_medium)..."
-  place_design -directive AltSpreadLogic_medium
+  puts ">>> [clock format [clock seconds]] Running place_design (AltSpreadLogic_high)..."
+  place_design -directive AltSpreadLogic_high
   write_checkpoint -force "${outdir}/post_place.dcp"
 
   set wns_p [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
@@ -205,6 +205,12 @@ if {$fast_dbg} {
     puts [format ">>> [clock format [clock seconds]] Post-route WNS=%+.3f ns -> running post-route phys_opt_design (Explore)..." $wns_r]
     phys_opt_design -directive Explore
     route_design -tns_cleanup
+    set wns_r2 [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
+    if {$wns_r2 < 0.0} {
+      puts [format ">>> [clock format [clock seconds]] Post-route WNS=%+.3f ns -> running post-route phys_opt_design (AggressiveExplore)..." $wns_r2]
+      phys_opt_design -directive AggressiveExplore
+      route_design -tns_cleanup
+    }
     write_checkpoint -force "${outdir}/post_route.dcp"
   }
   set whs_r [get_property SLACK [get_timing_paths -delay_type min -max_paths 1]]
@@ -227,7 +233,8 @@ puts [format ">>> [clock format [clock seconds]] FINAL POST-ROUTE TIMING: WNS=%+
 
 # Log worst-case routed datapath delays on DDR4 & UDP async CDC payload registers
 foreach {label filt} {
-  "DDR4 soc->ui" "u_ddr4_bridge/*hold_q*"
+  "DDR4 wf_fifo" "u_ddr4_bridge/wf_*"
+  "DDR4 rd_hold" "u_ddr4_bridge/rd_addr_hold_q*"
   "DDR4 ui->soc" "u_ddr4_bridge/rdata_hold_ui*"
   "UDP  soc->eth" "u_udp_client/req_*_q*"
 } {

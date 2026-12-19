@@ -1,0 +1,260 @@
+Copyright 1986-2022 Xilinx, Inc. All Rights Reserved. Copyright 2022-2025 Advanced Micro Devices, Inc. All Rights Reserved.
+--------------------------------------------------------------------------------------------------------------------------------------------------
+| Tool Version      : Vivado v.2025.2 (lin64) Build 6299465 Fri Nov 14 12:34:56 MST 2025
+| Date              : Sat Dec 19 21:20:19 2026
+| Host              : d28cf1a6479c running 64-bit Ubuntu 22.04.5 LTS
+| Command           : report_timing_summary -delay_type min_max -report_unconstrained -max_paths 20 -file out_pc_soc/route_timing.rpt
+| Design            : ku5p_pc_top
+| Device            : xcku5p-ffvb676
+| Speed File        : -2  PRODUCTION 1.29 05-01-2022
+| Design State      : Routed
+| Temperature Grade : I
+--------------------------------------------------------------------------------------------------------------------------------------------------
+
+Timing Summary Report
+
+------------------------------------------------------------------------------------------------
+| Timer Settings
+| --------------
+------------------------------------------------------------------------------------------------
+
+  Enable Multi Corner Analysis               :  Yes
+  Enable Pessimism Removal                   :  Yes
+  Pessimism Removal Resolution               :  Nearest Common Node
+  Enable Input Delay Default Clock           :  No
+  Enable Preset / Clear Arcs                 :  No
+  Disable Flight Delays                      :  No
+  Ignore I/O Paths                           :  No
+  Timing Early Launch at Borrowing Latches   :  No
+  Borrow Time for Max Delay Exceptions       :  Yes
+  Merge Timing Exceptions                    :  Yes
+  Inter-SLR Compensation                     :  Conservative
+
+  Corner  Analyze    Analyze    
+  Name    Max Paths  Min Paths  
+  ------  ---------  ---------  
+  Slow    Yes        Yes        
+  Fast    Yes        Yes        
+
+
+------------------------------------------------------------------------------------------------
+| Report Methodology
+| ------------------
+------------------------------------------------------------------------------------------------
+
+No report available as report_methodology has not been run prior. Run report_methodology on the current design for the summary of methodology violations.
+
+
+
+check_timing report
+
+Table of Contents
+-----------------
+1. checking no_clock (1)
+2. checking constant_clock (0)
+3. checking pulse_width_clock (0)
+4. checking unconstrained_internal_endpoints (1)
+5. checking no_input_delay (13)
+6. checking no_output_delay (22)
+7. checking multiple_clock (0)
+8. checking generated_clocks (0)
+9. checking loops (0)
+10. checking partial_input_delay (0)
+11. checking partial_output_delay (0)
+12. checking latch_loops (0)
+
+1. checking no_clock (1)
+------------------------
+ There is 1 register/latch pin with no clock (HIGH)
+
+
+2. checking constant_clock (0)
+------------------------------
+ There are 0 register/latch pins with constant_clock.
+
+
+3. checking pulse_width_clock (0)
+---------------------------------
+ There are 0 register/latch pins which need pulse_width check
+
+
+4. checking unconstrained_internal_endpoints (1)
+------------------------------------------------
+ There is 1 pin that is not constrained for maximum delay. (HIGH)
+
+ There are 0 pins that are not constrained for maximum delay due to constant clock.
+
+
+5. checking no_input_delay (13)
+-------------------------------
+ There are 13 input ports with no input delay specified. (HIGH)
+
+ There are 0 input ports with no input delay but user has a false path constraint.
+
+
+6. checking no_output_delay (22)
+--------------------------------
+ There are 22 ports with no output delay specified. (HIGH)
+
+ There are 0 ports with no output delay but user has a false path constraint
+
+ There are 0 ports with no output delay but with a timing clock defined on it or propagating through it
+
+
+7. checking multiple_clock (0)
+------------------------------
+ There are 0 register/latch pins with multiple clocks.
+
+
+8. checking generated_clocks (0)
+--------------------------------
+ There are 0 generated clocks that are not connected to a clock source.
+
+
+9. checking loops (0)
+---------------------
+ There are 0 combinational loops in the design.
+
+
+10. checking partial_input_delay (0)
+------------------------------------
+ There are 0 input ports with partial input delay specified.
+
+
+11. checking partial_output_delay (0)
+-------------------------------------
+ There are 0 ports with partial output delay specified.
+
+
+12. checking latch_loops (0)
+----------------------------
+ There are 0 combinational latch loops in the design through latch input
+
+
+
+------------------------------------------------------------------------------------------------
+| Design Timing Summary
+| ---------------------
+------------------------------------------------------------------------------------------------
+
+    WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints      WHS(ns)      THS(ns)  THS Failing Endpoints  THS Total Endpoints     WPWS(ns)     TPWS(ns)  TPWS Failing Endpoints  TPWS Total Endpoints  
+    -------      -------  ---------------------  -------------------      -------      -------  ---------------------  -------------------     --------     --------  ----------------------  --------------------  
+     -0.254     -248.378                   2278               327430        0.006        0.000                      0               326920        0.000        0.000                       0                 98285  
+
+
+Timing constraints are not met.
+
+
+------------------------------------------------------------------------------------------------
+| Clock Summary
+| -------------
+------------------------------------------------------------------------------------------------
+
+Clock                                                                                                Waveform(ns)           Period(ns)      Frequency(MHz)
+-----                                                                                                ------------           ----------      --------------
+dbg_hub/inst/BSCANID.u_xsdbm_id/SWITCH_N_EXT_BSCAN.bscan_inst/SERIES7_BSCAN.bscan_inst/INTERNAL_TCK  {0.000 25.000}         50.000          20.000          
+eth_rxc                                                                                              {0.000 4.000}          8.000           125.000         
+jtag_bscan_tck                                                                                       {0.000 50.000}         100.000         10.000          
+sys_clk_p                                                                                            {0.000 5.000}          10.000          100.000         
+  mmcm_clkout0                                                                                       {0.000 2.000}          4.000           250.000         
+    pll_clk[0]                                                                                       {0.000 0.250}          0.500           2000.000        
+      pll_clk[0]_DIV                                                                                 {0.000 2.000}          4.000           250.000         
+    pll_clk[1]                                                                                       {0.000 0.250}          0.500           2000.000        
+      pll_clk[1]_DIV                                                                                 {0.000 2.000}          4.000           250.000         
+  mmcm_clkout1                                                                                       {0.000 10.000}         20.000          50.000          
+    clk_aud_raw                                                                                      {0.000 20.339}         40.678          24.583          
+    clk_soc_raw                                                                                      {0.000 3.616}          7.232           138.281         
+    hdmi_fb                                                                                          {0.000 20.000}         40.000          25.000          
+    pix_raw                                                                                          {0.000 6.737}          13.474          74.219          
+    serial_raw                                                                                       {0.000 1.347}          2.695           371.094         
+      pixel_clk_2_5x                                                                                 {0.000 2.695}          5.389           185.547         
+    soc_fb                                                                                           {0.000 10.000}         20.000          50.000          
+  mmcm_clkout5                                                                                       {0.000 8.000}          16.000          62.500          
+  mmcm_clkout6                                                                                       {0.000 4.000}          8.000           125.000         
+
+
+------------------------------------------------------------------------------------------------
+| Intra Clock Table
+| -----------------
+------------------------------------------------------------------------------------------------
+
+Clock                                                                                                    WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints      WHS(ns)      THS(ns)  THS Failing Endpoints  THS Total Endpoints     WPWS(ns)     TPWS(ns)  TPWS Failing Endpoints  TPWS Total Endpoints  
+-----                                                                                                    -------      -------  ---------------------  -------------------      -------      -------  ---------------------  -------------------     --------     --------  ----------------------  --------------------  
+dbg_hub/inst/BSCANID.u_xsdbm_id/SWITCH_N_EXT_BSCAN.bscan_inst/SERIES7_BSCAN.bscan_inst/INTERNAL_TCK       11.879        0.000                      0                  992        0.028        0.000                      0                  992       24.468        0.000                       0                   479  
+eth_rxc                                                                                                    1.885        0.000                      0                 4458        0.012        0.000                      0                 4458        0.000        0.000                       0                  1500  
+jtag_bscan_tck                                                                                            92.968        0.000                      0                  359        0.014        0.000                      0                  359       49.725        0.000                       0                   309  
+sys_clk_p                                                                                                  8.822        0.000                      0                   23        0.052        0.000                      0                   23        2.000        0.000                       0                    20  
+  mmcm_clkout0                                                                                             0.233        0.000                      0                23707        0.011        0.000                      0                23707        0.097        0.000                       0                 11214  
+    pll_clk[0]                                                                                                                                                                                                                                         0.081        0.000                       0                     7  
+      pll_clk[0]_DIV                                                                                                                                                                                                                                   0.800        0.000                       0                    25  
+    pll_clk[1]                                                                                                                                                                                                                                         0.081        0.000                       0                     9  
+      pll_clk[1]_DIV                                                                                                                                                                                                                                   0.800        0.000                       0                    40  
+  mmcm_clkout1                                                                                            16.820        0.000                      0                  705        0.023        0.000                      0                  705        4.000        0.000                       0                   410  
+    clk_aud_raw                                                                                           35.376        0.000                      0                 3128        0.021        0.000                      0                 3128       19.797        0.000                       0                   945  
+    clk_soc_raw                                                                                           -0.254     -248.378                   2278               279982        0.006        0.000                      0               279982        2.916        0.000                       0                 79671  
+    hdmi_fb                                                                                                                                                                                                                                           38.710        0.000                       0                     3  
+    pix_raw                                                                                                3.597        0.000                      0                 6702        0.031        0.000                      0                 6702        6.195        0.000                       0                  1379  
+    serial_raw                                                                                                                                                                                                                                         0.022        0.000                       0                     7  
+      pixel_clk_2_5x                                                                                       3.361        0.000                      0                  108        0.041        0.000                      0                  108        1.255        0.000                       0                    64  
+    soc_fb                                                                                                                                                                                                                                            18.710        0.000                       0                     3  
+  mmcm_clkout5                                                                                            13.393        0.000                      0                  827        0.021        0.000                      0                  827        7.468        0.000                       0                   570  
+  mmcm_clkout6                                                                                             3.266        0.000                      0                 5336        0.019        0.000                      0                 5028        1.225        0.000                       0                  1630  
+
+
+------------------------------------------------------------------------------------------------
+| Inter Clock Table
+| -----------------
+------------------------------------------------------------------------------------------------
+
+From Clock                                                                                           To Clock                                                                                                 WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints      WHS(ns)      THS(ns)  THS Failing Endpoints  THS Total Endpoints  
+----------                                                                                           --------                                                                                                 -------      -------  ---------------------  -------------------      -------      -------  ---------------------  -------------------  
+mmcm_clkout5                                                                                         dbg_hub/inst/BSCANID.u_xsdbm_id/SWITCH_N_EXT_BSCAN.bscan_inst/SERIES7_BSCAN.bscan_inst/INTERNAL_TCK       15.521        0.000                      0                    8                                                                        
+mmcm_clkout5                                                                                         mmcm_clkout0                                                                                               2.147        0.000                      0                   28                                                                        
+mmcm_clkout6                                                                                         mmcm_clkout0                                                                                               1.666        0.000                      0                  113                                                                        
+mmcm_clkout0                                                                                         pll_clk[0]_DIV                                                                                             1.675        0.000                      0                  216        0.830        0.000                      0                  216  
+mmcm_clkout0                                                                                         pll_clk[1]_DIV                                                                                             1.507        0.000                      0                  352        0.808        0.000                      0                  352  
+pix_raw                                                                                              pixel_clk_2_5x                                                                                             0.499        0.000                      0                   76        0.143        0.000                      0                   76  
+dbg_hub/inst/BSCANID.u_xsdbm_id/SWITCH_N_EXT_BSCAN.bscan_inst/SERIES7_BSCAN.bscan_inst/INTERNAL_TCK  mmcm_clkout5                                                                                              49.499        0.000                      0                    8                                                                        
+mmcm_clkout0                                                                                         mmcm_clkout5                                                                                              11.423        0.000                      0                   10                                                                        
+mmcm_clkout0                                                                                         mmcm_clkout6                                                                                               2.377        0.000                      0                   36        0.180        0.000                      0                    1  
+
+
+------------------------------------------------------------------------------------------------
+| Other Path Groups Table
+| -----------------------
+------------------------------------------------------------------------------------------------
+
+Path Group                                                                                           From Clock                                                                                           To Clock                                                                                                 WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints      WHS(ns)      THS(ns)  THS Failing Endpoints  THS Total Endpoints  
+----------                                                                                           ----------                                                                                           --------                                                                                                 -------      -------  ---------------------  -------------------      -------      -------  ---------------------  -------------------  
+**async_default**                                                                                    clk_aud_raw                                                                                          clk_aud_raw                                                                                               39.027        0.000                      0                   28        0.494        0.000                      0                   28  
+**async_default**                                                                                    clk_soc_raw                                                                                          clk_soc_raw                                                                                                5.561        0.000                      0                   27        0.366        0.000                      0                   27  
+**async_default**                                                                                    dbg_hub/inst/BSCANID.u_xsdbm_id/SWITCH_N_EXT_BSCAN.bscan_inst/SERIES7_BSCAN.bscan_inst/INTERNAL_TCK  dbg_hub/inst/BSCANID.u_xsdbm_id/SWITCH_N_EXT_BSCAN.bscan_inst/SERIES7_BSCAN.bscan_inst/INTERNAL_TCK       46.992        0.000                      0                  100        0.121        0.000                      0                  100  
+**async_default**                                                                                    mmcm_clkout5                                                                                         mmcm_clkout5                                                                                              14.678        0.000                      0                  105        0.142        0.000                      0                  105  
+**async_default**                                                                                    pix_raw                                                                                              pix_raw                                                                                                   10.892        0.000                      0                   44        0.827        0.000                      0                   44  
+
+
+------------------------------------------------------------------------------------------------
+| User Ignored Path Table
+| -----------------------
+------------------------------------------------------------------------------------------------
+
+Path Group                                                                                           From Clock                                                                                           To Clock                                                                                           
+----------                                                                                           ----------                                                                                           --------                                                                                           
+(none)                                                                                               clk_soc_raw                                                                                          clk_aud_raw                                                                                          
+(none)                                                                                               clk_aud_raw                                                                                          clk_soc_raw                                                                                          
+(none)                                                                                               eth_rxc                                                                                              clk_soc_raw                                                                                          
+(none)                                                                                               jtag_bscan_tck                                                                                       clk_soc_raw                                                                                          
+(none)                                                                                               mmcm_clkout0                                                                                         clk_soc_raw                                                                                          
+(none)                                                                                               mmcm_clkout1                                                                                         clk_soc_raw                                                                                          
+(none)                                                                                               mmcm_clkout5                                                                                         dbg_hub/inst/BSCANID.u_xsdbm_id/SWITCH_N_EXT_BSCAN.bscan_inst/SERIES7_BSCAN.bscan_inst/INTERNAL_TCK  
+(none)                                                                                               clk_soc_raw                                                                                          eth_rxc                                                                                              
+(none)                                                                                               mmcm_clkout1                                                                                         eth_rxc                                                                                              
+(none)                                                                                               clk_soc_raw                                                                                          jtag_bscan_tck                                                                                       
+(none)                                                                                               eth_rxc                                                                                              jtag_bscan_tck                                                                                       
+(none)                                                                                               mmcm_clkout0                                                                                         jtag_bscan_tck                                                                                       
+(none)                                                                                               mmcm_clkout1                                                                                         jtag_bscan_tck                                                                                       
+(none)                                                                                               pix_raw                                                                                              jtag_bscan_tck                                                                                       
+(none)                                                                                               clk_soc_raw                                                                                          mmcm_clkout0                                                                                         
+(none)                                                                                               mmcm_clkout5                                                                                         mmcm_clkout0                                                                                         
+(none)                                                                                               mmcm_clkout6                                                                                         mmcm_clkout0                                                                                         
+(none)                                                                                               sys_clk_p                                                                                            mmcm_clkout0                                                                                         

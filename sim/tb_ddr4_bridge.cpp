@@ -277,7 +277,7 @@ int main(int argc, char** argv) {
   {
     Line256 ref = rand_line();
     h.do_write(0x300, ref);
-    h.step_soc(); // let previous write's 1-cycle ram_ack deassert
+    for (int i = 0; i < 12; i++) h.step_soc(); // let posted write drain into MIG before sampling en_before
     assert(!h.dut.ram_ack);
     int en_before = h.app_en_cnt;
     // Hold ram_req=1 across the ram_ack cycle, then deassert on the cycle AFTER ram_ack
@@ -386,6 +386,27 @@ int main(int argc, char** argv) {
     std::printf("PASS [D7] PG150 sequential UI_WR_WDF->UI_WR_CMD under prolonged app_wdf_rdy=0 stalls\n");
   }
 
-  std::printf("=== ALL 7/7 KU5P DDR4 ASYNC-CDC BRIDGE TESTS PASSED ===\n");
+  // [D8] Posted-Write 4-entry FIFO burst latency (1 soc_clk/write!) + immediate RAW hazard coherence
+  {
+    h.rdy_mode = 0;
+    for (int i = 0; i < 12; i++) h.step_soc();
+    Line256 b0 = rand_line(), b1 = rand_line(), b2 = rand_line(), b3 = rand_line();
+    uint64_t t0 = h.soc_cycles;
+    h.do_write(0x600, b0, false);
+    h.do_write(0x601, b1, false);
+    h.do_write(0x602, b2, false);
+    h.do_write(0x603, b3, false);
+    uint64_t wr4_cyc = h.soc_cycles - t0;
+    assert(wr4_cyc <= 12 && "Posted-write 4-burst should complete in <= 12 soc_clk!");
+    // Immediate back-to-back RAW reads while writes are draining in ui_clk!
+    assert(h.do_read(0x603) == b3);
+    assert(h.do_read(0x600) == b0);
+    assert(h.do_read(0x602) == b2);
+    assert(h.do_read(0x601) == b1);
+    std::printf("PASS [D8] Posted-Write 4-burst (%llu soc_cyc) + immediate RAW coherence\n",
+                (unsigned long long)wr4_cyc);
+  }
+
+  std::printf("=== ALL 8/8 KU5P DDR4 ASYNC-CDC BRIDGE TESTS PASSED ===\n");
   return 0;
 }

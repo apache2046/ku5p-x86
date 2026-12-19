@@ -174,9 +174,14 @@ module pc_s3_pci_bridge #(
   wire        s3_blank, s3_active;
   assign vid_de = s3_active;
 
+  // Live MMIO decode mux in ST_IDLE -> eliminates ST_DISPATCH cycle (2c/dw LFB writes!)
+  wire        s3_is_io_w = (st_q == ST_IDLE) ? is_io : q_is_io;
+  wire [31:0] s3_maddr_w = (st_q == ST_IDLE) ? (is_io ? {16'd0, addr[15:2], 2'b00} : {addr[31:2], 2'b00})
+                                             : s3_maddr;
+
   // Synchronous Expansion ROM read
   always_ff @(posedge clk) begin
-    vbios_q <= vbios_rom[q_addr[14:2]];
+    vbios_q <= vbios_rom[(st_q == ST_IDLE) ? addr[14:2] : q_addr[14:2]];
   end
 
   always_ff @(posedge clk) begin
@@ -216,7 +221,17 @@ module pc_s3_pci_bridge #(
             byte_max_q  <= (io_width == 2'd0) ? 2'd0 :
                            (io_width == 2'd1) ? 2'd1 : 2'd3;
             acc_rdata_q <= 32'hFFFF_FFFF;
-            st_q        <= ST_DISPATCH;
+            if (!is_io) begin
+              if (s3_rom_hit)      st_q <= ST_ROM_WAIT;
+              else if (s3_mem_hit) st_q <= ST_CARD_WAIT;
+              else begin
+                rdata <= 32'hFFFF_FFFF;
+                ack   <= 1'b1;
+                st_q  <= ST_IDLE;
+              end
+            end else begin
+              st_q <= ST_DISPATCH;
+            end
           end
         end
 
@@ -375,8 +390,8 @@ module pc_s3_pci_bridge #(
     .cfg_wdata (s3_cfg_wd),
     .cfg_q     (s3_cfg_q),
 
-    .is_io     (q_is_io),
-    .mem_addr  (s3_maddr),
+    .is_io     (s3_is_io_w),
+    .mem_addr  (s3_maddr_w),
     .mem_hit   (s3_mem_hit),
     .rom_hit   (s3_rom_hit),
     .req       (st_q == ST_CARD_WAIT),

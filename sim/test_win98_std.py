@@ -1453,7 +1453,7 @@ start:
     or  eax, 0x07
     mov [0x51000 + ecx*4], eax
     inc ecx
-    cmp ecx, 290                    ; 0x000000..0x121FFF identity mapped
+    cmp ecx, 780                    ; 0x000000..0x30BFFF identity mapped (covers 512-entry L2 S-TLB conflict set!)
     jl .fill_pt
 
     mov eax, 0x50000
@@ -1500,7 +1500,8 @@ start:
     mov dword [0x100FFE], 0x00005678
     mov byte  [0x101002], 0xC3      ; ret
 
-    ; Put 20 `C3` (ret) stubs at linear 0x102000, 0x103000, ..., 0x115000 (CS=0x18 offsets 0x1010..0x14010)
+    ; Put 20 `C3` (ret) stubs at linear 0x102000..0x115000 (evicts 16-entry L1 I-TLB)
+    ; plus 2 S-TLB set-0x01 conflict stubs at 0x201000 & 0x301000 (evicts 512-entry 2-way L2 S-TLB!)
     mov ecx, 0
 .gen_itlb_evict:
     mov eax, ecx
@@ -1509,14 +1510,15 @@ start:
     inc ecx
     cmp ecx, 20
     jl .gen_itlb_evict
+    mov byte [0x201000], 0xC3
+    mov byte [0x301000], 0xC3
 
     ; Put driver function in CS=0x18 at offset 0x16010 (linear 0x117000):
-    ; We can just write it in NASM right here and jump via CS=0x18 using GDT[3] base=0x00100FF0!
-    ; Better: write a small machine-code driver at 0x117000 (offset 0x16010):
     ;   call 0x00000008  ; E8 <rel32>  (warm uop_cache!)
     ;   call 0x00000008  ; E8 <rel32>  (verify hit!)
-    ;   loop ecx=0..19 calling (0x1010 + ecx*0x1000) (evict I-TLB WITHOUT changing CS or CR3!)
-    ;   mov dword [0x51000 + 0x101*4], 0 (clear PTE of VA 0x101000 — NOT in I-TLB anymore!)
+    ;   loop ecx=0..19 calling (0x1010 + ecx*0x1000) (evict L1 I-TLB!)
+    ;   call 0x00100010 & 0x00200010 (evict VA 0x101000 from 512-entry 2-way L2 S-TLB set 0x01!)
+    ;   mov dword [0x51000 + 0x101*4], 0 (clear PTE of VA 0x101000 — evicted from L1 & L2 TLBs!)
     ;   call 0x00000008  ; MUST #PF on VA 0x101000 (CR2 == 0x101000)!
     ;   retf             ; CB
     mov edi, 0x117000
@@ -1540,16 +1542,21 @@ start:
     mov byte  [edi + 28], 0x49
     mov byte  [edi + 29], 0x75
     mov byte  [edi + 30], 0xF5
+    ; 4b) call 0x00100010 (PC=0x1602F, next=0x16034 -> linear 0x201000) & call 0x00200010 (PC=0x16034, next=0x16039 -> linear 0x301000)
+    mov byte  [edi + 31], 0xE8
+    mov dword [edi + 32], 0x00100010 - 0x16034
+    mov byte  [edi + 36], 0xE8
+    mov dword [edi + 37], 0x00200010 - 0x16039
     ; 5) mov dword [0x51404], 0  (C7 05 04 14 05 00 00 00 00 00) -> unmap VA 0x101000 (PTE 0x101)!
-    mov byte  [edi + 31], 0xC7
-    mov byte  [edi + 32], 0x05
-    mov dword [edi + 33], 0x00051404
-    mov dword [edi + 37], 0x00000000
-    ; 6) call 0x00000008 (PC=0x16010+41=0x16039, next=0x1603E -> MUST #PF on 0x101000!)
-    mov byte  [edi + 41], 0xE8
-    mov dword [edi + 42], 0x00000008 - 0x1603E
+    mov byte  [edi + 41], 0xC7
+    mov byte  [edi + 42], 0x05
+    mov dword [edi + 43], 0x00051404
+    mov dword [edi + 47], 0x00000000
+    ; 6) call 0x00000008 (PC=0x16010+51=0x16043, next=0x16048 -> MUST #PF on 0x101000!)
+    mov byte  [edi + 51], 0xE8
+    mov dword [edi + 52], 0x00000008 - 0x16048
     ; 7) retf (CB)
-    mov byte  [edi + 46], 0xCB
+    mov byte  [edi + 56], 0xCB
 
     mov dword [0x2C200], 0          ; pf_cnt
     mov dword [0x2C204], 0          ; pf_cr2
@@ -4008,13 +4015,264 @@ tmp_i32:  dd 0
     print("  PASS  [W22] Standard i686 FCOMI/FCOMIP/FUCOMI/FUCOMIP + all 8 FCMOVcc (flags, NaN, x87 SW)")
 
 
+# ============================================================================
+# [W23] Post-BIOS L1I Saturation Zero-False-Positive SMC + Paged 4x REP + FWAIT:
+#   A) Execute 1,600 distinct 32B L1I lines (saturates old 4x256b Bloom to 99.8%+!),
+#      then under CR0.PG=1 + sys_mode=1 measure RDTSC cycles for:
+#        - 1024-dword CLD; REP STOSD (must be < 3,000 cyc vs old >21,000!)
+#        - 1024-dword CLD; REP MOVSD (must be < 4,500 cyc vs old >24,000!)
+#        - 500x CALL/RET + PUSH/POP  (must be < 4,000 cyc vs old >25,000!)
+#   B) 4x REP STOSD straddling unmapped page boundary -> exact architectural #PF
+#      (CR2=0x131000, EDI=0x131000, ECX=8, prior 2 dwords written) + IRETD resume!
+#   C) FWAIT (9B): fast NOP when !(TS&&MP), #NM trap ONLY when CR0.TS=1 && CR0.MP=1!
+# ============================================================================
+def test_w23_smc_shadow_paged_rep4_fwait():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    SET_IDT 7,  nm_isr
+    SET_IDT 14, pf_isr
+    SET_IDT 13, bad_fault
+
+    ; Identity-map 0x000000..0x1FFFFF (512 pages: PD @ 0x50000, PT0 @ 0x51000)
+    mov edi, 0x50000
+    xor eax, eax
+    mov ecx, 2048
+    cld
+    rep stosd
+    mov dword [0x50000], 0x51007
+    xor ecx, ecx
+.pt_fill:
+    mov eax, ecx
+    shl eax, 12
+    or  eax, 0x07
+    mov [0x51000 + ecx*4], eax
+    inc ecx
+    cmp ecx, 512
+    jl .pt_fill
+
+    mov eax, 0x50000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+
+    ; ---- Subcase A: Sweep 1,600 distinct 32B L1I lines (0x140000..0x14C800) ----
+    mov edi, 0x140000
+    mov ecx, 1600
+.gen_stubs:
+    mov byte [edi], 0xC3            ; RET on every distinct 32B cache line
+    add edi, 32
+    dec ecx
+    jnz .gen_stubs
+
+    mov ebx, 0x140000
+    mov ecx, 1600
+.call_stubs:
+    call ebx
+    add ebx, 32
+    dec ecx
+    jnz .call_stubs
+
+    ; Warm L1D for 4 KiB dst (0x120000) and src (0x122000) buffers
+    mov edi, 0x120000
+    mov ecx, 1024
+    mov eax, 0x12345678
+    cld
+    rep stosd
+    mov edi, 0x122000
+    mov ecx, 1024
+    mov eax, 0x87654321
+    cld
+    rep stosd
+
+    ; Measure 1024-dword CLD; REP STOSD under CR0.PG=1 AFTER 1,600-line L1I sweep!
+    rdtsc
+    mov [0x2C300], eax
+    mov edi, 0x120000
+    mov ecx, 1024
+    mov eax, 0x55AA33CC
+    cld
+    rep stosd
+    rdtsc
+    sub eax, [0x2C300]
+    mov [0x2C304], eax              ; stosd_cyc
+
+    ; Measure 1024-dword CLD; REP MOVSD under CR0.PG=1 AFTER 1,600-line L1I sweep!
+    rdtsc
+    mov [0x2C308], eax
+    mov esi, 0x120000
+    mov edi, 0x122000
+    mov ecx, 1024
+    cld
+    rep movsd
+    rdtsc
+    sub eax, [0x2C308]
+    mov [0x2C30C], eax              ; movsd_cyc
+
+    ; Verify copied data integrity
+    cmp dword [0x122000], 0x55AA33CC
+    jne fail_23_copy
+    cmp dword [0x122FFC], 0x55AA33CC
+    jne fail_23_copy
+
+    ; Measure 500x CALL/RET + PUSH/POP stack loop AFTER 1,600-line L1I sweep!
+    rdtsc
+    mov [0x2C310], eax
+    mov ecx, 500
+    xor eax, eax
+.call_loop:
+    push ecx
+    call leaf_fn
+    pop ecx
+    dec ecx
+    jnz .call_loop
+    rdtsc
+    sub eax, [0x2C310]
+    mov [0x2C314], eax              ; call_cyc
+    cmp eax, 4000
+    jae fail_23_call_slow
+    cmp dword [0x2C304], 3000
+    jae fail_23_stos_slow
+    cmp dword [0x2C30C], 4500
+    jae fail_23_movs_slow
+
+    ; ---- Subcase B: 4x REP STOSD straddling unmapped page 0x131000 -> exact #PF! ----
+    mov dword [0x51000 + 0x131*4], 0 ; unmap VA 0x131000
+    invlpg [0x131000]
+    mov dword [0x2C320], 0           ; pf_cnt
+    mov edi, 0x130FF8
+    mov ecx, 10
+    mov eax, 0xA5A55A5A
+    cld
+    rep stosd
+
+    cmp dword [0x2C320], 1
+    jne fail_23_pf
+    cmp dword [0x2C324], 0x131000    ; CR2 == 0x131000
+    jne fail_23_pf
+    cmp dword [0x2C328], 0x131000    ; EDI at #PF MUST be 0x131000 (2 dwords committed!)
+    jne fail_23_pf
+    cmp dword [0x2C32C], 8           ; ECX at #PF MUST be 8!
+    jne fail_23_pf
+    cmp dword [0x2C330], 0xA5A55A5A  ; [0x130FF8] already written before #PF!
+    jne fail_23_pf
+    cmp dword [0x2C334], 0xA5A55A5A  ; [0x130FFC] already written before #PF!
+    jne fail_23_pf
+    cmp ecx, 0
+    jne fail_23_pf_post
+    cmp edi, 0x131020
+    jne fail_23_pf_post
+    cmp dword [0x131000], 0xA5A55A5A
+    jne fail_23_pf_post
+    cmp dword [0x13101C], 0xA5A55A5A
+    jne fail_23_pf_post
+
+    ; ---- Subcase C: FWAIT (9B) fast NOP vs CR0.TS && CR0.MP -> #NM ----
+    mov dword [0x2C340], 0           ; nm_cnt
+    ; 1) TS=0, MP=1 -> FWAIT MUST NOT trap
+    mov eax, cr0
+    and eax, ~0x0C                   ; clear EM(2), TS(3)
+    or  eax, 0x02                    ; set MP(1)
+    mov cr0, eax
+    fwait
+    cmp dword [0x2C340], 0
+    jne fail_23_fwait
+
+    ; 2) TS=1, MP=0 -> FWAIT MUST NOT trap
+    mov eax, cr0
+    and eax, ~0x02                   ; clear MP(1)
+    or  eax, 0x08                    ; set TS(3)
+    mov cr0, eax
+    fwait
+    cmp dword [0x2C340], 0
+    jne fail_23_fwait
+
+    ; 3) TS=1, MP=1 -> FWAIT MUST trap #NM (handler clears TS via CLTS & retries!)
+    mov eax, cr0
+    or  eax, 0x0A                    ; set TS(3) | MP(1)
+    mov cr0, eax
+    fwait
+    cmp dword [0x2C340], 1
+    jne fail_23_fwait
+
+    mov ebx, [0x2C304]               ; return stosd_cyc in EBX
+    mov ecx, [0x2C30C]               ; return movsd_cyc in ECX
+    mov esi, [0x2C314]               ; return call_cyc in ESI
+    mov eax, 0xCAFE0023
+    xor edx, edx
+    EXIT_OK
+
+leaf_fn:
+    inc eax
+    ret
+
+pf_isr:
+    push eax
+    inc dword [0x2C320]
+    mov eax, cr2
+    mov [0x2C324], eax
+    mov [0x2C328], edi
+    mov [0x2C32C], ecx
+    mov eax, [0x130FF8]
+    mov [0x2C330], eax
+    mov eax, [0x130FFC]
+    mov [0x2C334], eax
+    mov dword [0x51000 + 0x131*4], 0x00131007
+    invlpg [0x131000]
+    pop eax
+    add esp, 4
+    iretd
+
+nm_isr:
+    inc dword [0x2C340]
+    clts
+    iretd
+
+fail_23_copy:      mov edx, 0x2301
+    EXIT_OK
+fail_23_stos_slow: mov edx, 0x2302
+    mov ebx, [0x2C304]
+    EXIT_OK
+fail_23_movs_slow: mov edx, 0x2303
+    mov ecx, [0x2C30C]
+    EXIT_OK
+fail_23_call_slow: mov edx, 0x2304
+    mov esi, [0x2C314]
+    EXIT_OK
+fail_23_pf:        mov edx, 0x2305
+    EXIT_OK
+fail_23_pf_post:   mov edx, 0x2306
+    EXIT_OK
+fail_23_fwait:     mov edx, 0x2307
+    EXIT_OK
+bad_fault:         mov edx, 0xBA23
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000           ; 0x00
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w23_smc_shadow_paged_rep4_fwait", asm, max_cycles=400000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0023, f"W23 failed: {regs}"
+    print(f"  PASS  [W23] Post-1600-line SMC 0-FP + Paged 4x REP (STOSD={regs['EBX']}c MOVSD={regs['ECX']}c CALL500={regs['ESI']}c) + 4x #PF + FWAIT")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W22) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W23) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -4037,7 +4295,8 @@ def main():
     test_w20_batch5_v86_retf_cx8_enter_ins()
     test_w21_mmio_smc_ordering()
     test_w22_i686_fcomi_fcmov()
-    print("=== ALL 22/22 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w23_smc_shadow_paged_rep4_fwait()
+    print("=== ALL 23/23 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

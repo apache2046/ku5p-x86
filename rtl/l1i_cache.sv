@@ -22,7 +22,15 @@ module l1i_cache (
   input  logic         snoop_valid,
   input  logic [31:5]  snoop_line_addr,
   output logic         smc_inval_pulse,
-  output logic         evict_inval_pulse, // 1-cycle pulse on L1I victim eviction (keeps uop_cache strictly inclusive!)
+  output logic         evict_inval_pulse, // 1-cycle pulse on L1I victim eviction
+  // Exact L1I Shadow Tag Mirror & Eviction Exports -> LSU (0% false-positive SMC!)
+  output logic         meta_we0_out,
+  output logic         meta_we1_out,
+  output logic [8:0]   meta_wi_out,
+  output logic [18:0]  meta_wd_out,
+  output logic         miss_active_out,
+  output logic [31:5]  miss_line_out,
+  output logic [31:5]  evict_line_out,
 
   // Refill Interface to L2 Cache
   output logic         l2_req,
@@ -54,6 +62,7 @@ module l1i_cache (
   logic [31:0]         f2_addr_q;
   logic [255:0]        r_data0, r_data1;
   logic                r_val0, r_val1, r_hit0_q, r_hit1_q, r_lru;
+  logic [TAG_BITS-1:0] r_tag0, r_tag1, miss_evict_tag_q;
 
   // Miss state + 4-entry lossless snoop FIFO + in-flight miss snoop tracker (zero dropped SMC snoops!)
   logic [31:5]         miss_line_q;
@@ -182,6 +191,13 @@ module l1i_cache (
   assign f2_addr   = f2_addr_q;
   assign miss_busy         = (state != IC_IDLE) || (f2_req_q && !is_hit && !just_refilled);
   assign evict_inval_pulse = (state == IC_REFILL) && miss_evict_q;
+  assign meta_we0_out      = m_we0;
+  assign meta_we1_out      = m_we1;
+  assign meta_wi_out       = m_wi;
+  assign meta_wd_out       = m_wd;
+  assign miss_active_out   = (state == IC_MISS_REQ) || (state == IC_REFILL) || just_refilled;
+  assign miss_line_out     = miss_line_q;
+  assign evict_line_out    = {miss_evict_tag_q, wr_idx};
   assign l2_req            = (state == IC_MISS_REQ);
   assign l2_addr   = miss_line_q;
 
@@ -195,12 +211,16 @@ module l1i_cache (
       scrub_cnt     <= '0;
       f2_req_q      <= 1'b0;
       f2_addr_q     <= 32'd0;
-      r_val0        <= 1'b0;
-      r_val1        <= 1'b0;
-      r_hit0_q      <= 1'b0;
-      r_hit1_q      <= 1'b0;
+      r_val0          <= 1'b0;
+      r_val1          <= 1'b0;
+      r_tag0          <= '0;
+      r_tag1          <= '0;
+      r_hit0_q        <= 1'b0;
+      r_hit1_q        <= 1'b0;
       just_refilled   <= 1'b0;
+      miss_line_q     <= '0;
       miss_evict_q    <= 1'b0;
+      miss_evict_tag_q<= '0;
       miss_snooped_q  <= 1'b0;
       sn_head         <= 3'd0;
       sn_tail         <= 3'd0;
@@ -255,23 +275,28 @@ module l1i_cache (
               f2_addr_q <= f1_addr;
               r_val0    <= f1_val0_c;
               r_val1    <= f1_val1_c;
+              r_tag0    <= f1_m0[TAG_BITS-1:0];
+              r_tag1    <= f1_m1[TAG_BITS-1:0];
               r_hit0_q  <= f1_hit0_c;
               r_hit1_q  <= f1_hit1_c;
             end else begin
-              cnt_misses     <= cnt_misses + 32'd1;
-              miss_line_q    <= f2_addr_q[31:5];
-              miss_way_q     <= !r_val0 ? 1'b0 :
-                                !r_val1 ? 1'b1 : r_lru;
-              miss_evict_q   <= r_val0 && r_val1;
-              miss_snooped_q <= (eff_snoop_v && (eff_snoop_addr == f2_addr_q[31:5])) ||
-                                (snoop_v_q   && (snoop_addr_q   == f2_addr_q[31:5]));
-              state          <= IC_MISS_REQ;
+              cnt_misses       <= cnt_misses + 32'd1;
+              miss_line_q      <= f2_addr_q[31:5];
+              miss_way_q       <= !r_val0 ? 1'b0 :
+                                  !r_val1 ? 1'b1 : r_lru;
+              miss_evict_q     <= r_val0 && r_val1;
+              miss_evict_tag_q <= r_lru ? r_tag1 : r_tag0;
+              miss_snooped_q   <= (eff_snoop_v && (eff_snoop_addr == f2_addr_q[31:5])) ||
+                                  (snoop_v_q   && (snoop_addr_q   == f2_addr_q[31:5]));
+              state            <= IC_MISS_REQ;
             end
           end else begin
             f2_req_q  <= f1_req;
             f2_addr_q <= f1_addr;
             r_val0    <= f1_val0_c;
             r_val1    <= f1_val1_c;
+            r_tag0    <= f1_m0[TAG_BITS-1:0];
+            r_tag1    <= f1_m1[TAG_BITS-1:0];
             r_hit0_q  <= f1_hit0_c;
             r_hit1_q  <= f1_hit1_c;
           end

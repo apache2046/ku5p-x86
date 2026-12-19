@@ -294,7 +294,11 @@ module pc_soc_top #(
   assign dbg_mmio_pending = cpu_mmio_req;
   assign dbg_mmio_addr    = cpu_mmio_addr;
 
-  x86_k62_top u_cpu (
+  x86_k62_top #(
+    .SYS_MODE_CONST  (1'b1),
+    .SYS_MODE_VAL    (1'b1),
+    .ENABLE_INIT_DBG (1'b0)
+  ) u_cpu (
     .clk             (clk),
     .rst             (cpu_hard_rst),
     .warm_rst        (cpu_warm_rst),

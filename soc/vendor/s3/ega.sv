@@ -122,6 +122,8 @@ module ega #(
     output logic [31:0] s3_map,
     // S3: CR50, CR40, CR31, CR3A (the graphics engine's)
     output logic [31:0] s3_cfg,
+    // S3: 1 -> VGA ROP/mask/rotate/planar all identity -> 32-bit direct LFB fast path safe!
+    output logic        lfb_fast_ok,
     // S3: a configuration write of the BAR's top byte, which is CR59
     input  wire         s3_bar_wr,
     input  wire   [7:0] s3_bar_d,
@@ -615,6 +617,11 @@ module ega #(
             wr_en = 0;
     end
 
+    // Direct 32-bit LFB fast-path safety guard (100% identity VGA write/read pipeline)
+    assign lfb_fast_ok = S3 && !BIG && (write_mode == 2'd0) && !read_mode &&
+                         (map_mask == 4'hF) && (bit_mask == 8'hFF) &&
+                         (en_set_reset == 4'h0) && (rot_count == 3'd0) && (rot_fn == 2'd0);
+
     // ---------------------------------------------------------------------
     // Video RAM
 
@@ -849,7 +856,8 @@ module ega #(
     always_ff @(posedge clk) begin
         logic [31:0] st;
         st = misc[3:2] == 2'd0 ? ET_INC[0] : misc[3:2] == 2'd1 ? ET_INC[1] : s3_pll_step;
-        s3_step <= s3_hicolor ? st >> 1 : st;
+        // S3 Trio64V+ integrated 16-bit RAMDAC runs at 1x DCLK (800x600x16 -> 60.68 Hz!)
+        s3_step <= st;
         {s3_dce, s3_phase} <= {1'b0, s3_phase} + {1'b0, s3_step};
     end
 

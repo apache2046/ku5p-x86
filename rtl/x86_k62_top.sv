@@ -9,7 +9,11 @@
 //   - 3-wide OoO Backend (32 ROB, 64 Int PRF, 32 ext80 FP PRF, 8 Branch Checkpoints)
 //   - 4 Execution Ports: ALU0+BR | ALU1+DSP48E2 Mul/Radix-4 Div | OoO LSU | Full-Clock ext80 FPU
 // ============================================================================
-module x86_k62_top (
+module x86_k62_top #(
+  parameter bit SYS_MODE_CONST  = 1'b0,
+  parameter bit SYS_MODE_VAL    = 1'b0,
+  parameter bit ENABLE_INIT_DBG = 1'b1
+) (
   input  logic         clk,
   input  logic         rst,
   input  logic         warm_rst,       // Warm CPU reset (0x64 0xFE / 0x92): resets core, preserves dirty L1D/L2!
@@ -202,6 +206,11 @@ module x86_k62_top (
   logic [31:0]        l1i_f2_addr;
   logic               l1i_miss_busy;
   logic               smc_inval_pulse, l1i_evict_inval;
+  logic               l1i_meta_we0, l1i_meta_we1, l1i_miss_active, uc_cam_evict_inval, ev_snoop_hit;
+  logic [8:0]         l1i_meta_wi;
+  logic [18:0]        l1i_meta_wd;
+  logic [31:5]        l1i_miss_line, l1i_evict_line;
+  wire                smc_any_snoop_pulse = smc_inval_pulse || ev_snoop_hit;
 
   // L1I/L1D <-> L2 URAM Cache
   logic               l1i_l2_req, l1i_l2_ack;
@@ -225,6 +234,7 @@ module x86_k62_top (
   logic [1:0]         uq_pop_cnt;
   logic               redirect_valid;
   logic [31:0]        redirect_pc;
+  logic               redirect_rep_1x;
   br_res_t            ex_br;
   logic               df_flag;
 
@@ -319,7 +329,7 @@ module x86_k62_top (
   logic [31:0]        sys_req_pf_cr2;
   // MMU / TLB Interconnects
   wire                pg_en_w = sys_mode && arch_cr0[31];
-  logic               sys_mmu_flush_all, sys_mmu_invlpg_en;
+  logic               sys_mmu_flush_all, sys_mmu_flush_global, sys_mmu_invlpg_en;
   logic [31:0]        sys_mmu_invlpg_vaddr;
   logic               mmu_sys_req, mmu_sys_wr, mmu_sys_user, mmu_sys_no_alloc, mmu_sys_ack, mmu_sys_fault;
   logic [31:0]        mmu_sys_vaddr, mmu_sys_paddr, mmu_sys_pf_cr2;
@@ -433,16 +443,22 @@ module x86_k62_top (
   end
 
   // Shared Coherent u_mmu PTW / u_sys / Coherent DMA <-> u_l1d Memory Bridge
-  // Registered SM_ST_DONE cuts the 22-level u_mmu/pw_q -> u_l1d/meta_w2 -> l1d_st_ack -> u_mmu/dtlb path!
+  // Registered SM_ST_DONE & SM_LD_DONE cut BOTH u_mmu -> u_l1d -> u_mmu critical paths!
   typedef enum logic [2:0] {
     SM_IDLE    = 3'd0,
     SM_LD_S1   = 3'd1,
     SM_LD_MISS = 3'd2,
     SM_ST_WAIT = 3'd3,
-    SM_ST_DONE = 3'd4
+    SM_ST_DONE = 3'd4,
+    SM_LD_DONE = 3'd5
   } sm_st_t;
-  sm_st_t sm_st_q;
-  logic   sys_l1d_ld_req, sys_l1d_st_req, br_ack;
+  sm_st_t      sm_st_q;
+  logic [31:0] br_rdata_q;
+  logic        sys_l1d_ld_req, sys_l1d_st_req, br_ack;
+  wire         eff_sys_mode  = SYS_MODE_CONST  ? SYS_MODE_VAL : sys_mode;
+  wire         eff_init_we   = ENABLE_INIT_DBG ? init_we      : 1'b0;
+  wire         eff_init_gpr  = ENABLE_INIT_DBG ? init_gpr_en  : 1'b0;
+  wire         eff_dbg_step  = ENABLE_INIT_DBG ? dbg_step_mode: 1'b0;
   wire        sys_is_mmio_w = ext_mmio_en && ((sys_mem_addr[31:17] == 15'h0005) || (sys_mem_addr[31:30] == 2'b11));
   wire        sys_mem_ram_req = sys_mem_req && !sys_is_mmio_w;
   wire        sys_mem_mmio_req = sys_mem_req && sys_is_mmio_w;
@@ -468,9 +484,9 @@ module x86_k62_top (
     sys_l1d_ld_req = 1'b0;
     sys_l1d_st_req = 1'b0;
     br_ack         = 1'b0;
-    sys_mem_rdata  = sys_mem_mmio_req ? ext_mmio_rdata : l1d_ld_resp_rdata;
-    mmu_ptw_rdata  = l1d_ld_resp_rdata;
-    dma_rdata      = l1d_ld_resp_rdata;
+    sys_mem_rdata  = sys_mem_mmio_req ? ext_mmio_rdata : br_rdata_q;
+    mmu_ptw_rdata  = br_rdata_q;
+    dma_rdata      = br_rdata_q;
     case (sm_st_q)
       SM_IDLE: begin
         if (br_req && !l1d_busy) begin
@@ -485,9 +501,10 @@ module x86_k62_top (
         br_ack = 1'b1;
       end
       SM_LD_S1: begin
-        if (l1d_ld_resp_valid && l1d_ld_resp_hit) begin
-          br_ack = 1'b1;
-        end
+        // Wait for l1d_ld_resp_valid -> latch br_rdata_q into pure-FF SM_LD_DONE
+      end
+      SM_LD_DONE: begin
+        br_ack = 1'b1;
       end
       SM_LD_MISS: begin
         if (!l1d_busy) sys_l1d_ld_req = 1'b1;
@@ -502,6 +519,7 @@ module x86_k62_top (
   always_ff @(posedge clk) begin
     if (rst) begin
       sm_st_q     <= SM_IDLE;
+      br_rdata_q  <= 32'd0;
       dma_grant_q <= 1'b0;
     end else begin
       if (!dma_grant_q) begin
@@ -530,8 +548,15 @@ module x86_k62_top (
           sm_st_q <= SM_IDLE;
         end
         SM_LD_S1: begin
-          if (l1d_ld_resp_valid && l1d_ld_resp_hit) sm_st_q <= SM_IDLE;
-          else                                      sm_st_q <= SM_LD_MISS;
+          if (l1d_ld_resp_valid && l1d_ld_resp_hit) begin
+            br_rdata_q <= l1d_ld_resp_rdata;
+            sm_st_q    <= SM_LD_DONE;
+          end else begin
+            sm_st_q    <= SM_LD_MISS;
+          end
+        end
+        SM_LD_DONE: begin
+          sm_st_q <= SM_IDLE;
         end
         SM_LD_MISS: begin
           if (!l1d_busy) sm_st_q <= SM_LD_S1;
@@ -626,7 +651,8 @@ module x86_k62_top (
   (* keep_hierarchy = "yes" *)
   bpu u_bpu (
     .clk(clk), .rst(core_rst),
-    .bpu_flush(smc_uc_inval || smc_inval_pulse || init_we),
+    .bpu_flush(smc_uc_inval || init_we),
+    .bpu_ftb_flush(smc_any_snoop_pulse),
     .f1_pc(bpu_f1_pc),
     .f1_ftb_hit(bpu_f1_ftb_hit),
     .f1_pred_taken(bpu_f1_pred_taken),
@@ -670,6 +696,13 @@ module x86_k62_top (
     .snoop_line_addr(smc_snoop_line_addr),
     .smc_inval_pulse(smc_inval_pulse),
     .evict_inval_pulse(l1i_evict_inval),
+    .meta_we0_out(l1i_meta_we0),
+    .meta_we1_out(l1i_meta_we1),
+    .meta_wi_out(l1i_meta_wi),
+    .meta_wd_out(l1i_meta_wd),
+    .miss_active_out(l1i_miss_active),
+    .miss_line_out(l1i_miss_line),
+    .evict_line_out(l1i_evict_line),
     .l2_req(l1i_l2_req),
     .l2_addr(l1i_l2_addr),
     .l2_ack(l1d_ic_hit_ack || l1i_l2_ack),
@@ -739,13 +772,17 @@ module x86_k62_top (
   );
 
   (* keep_hierarchy = "yes" *)
-  sys_unit u_sys (
+  sys_unit #(
+    .SYS_MODE_CONST  (SYS_MODE_CONST),
+    .SYS_MODE_VAL    (SYS_MODE_VAL),
+    .ENABLE_INIT_DBG (ENABLE_INIT_DBG)
+  ) u_sys (
     .clk(clk), .rst(core_rst),
-    .sys_mode(sys_mode),
+    .sys_mode_in(eff_sys_mode),
     .cfg_cs_d_mode(cfg_cs_d_mode),
     .cfg_ss_b_mode(cfg_ss_b_mode),
     .cfg_seg_base(cfg_seg_base_arr),
-    .init_we(init_we),
+    .init_we_in(eff_init_we),
     .init_cr0(init_cr0),
     .init_cr3(init_cr3),
     .init_eflags(init_eflags),
@@ -792,6 +829,7 @@ module x86_k62_top (
     .mem_ack(sys_mem_ack),
     .mem_rdata(sys_mem_rdata),
     .mmu_flush_all(sys_mmu_flush_all),
+    .mmu_flush_global(sys_mmu_flush_global),
     .mmu_invlpg_en(sys_mmu_invlpg_en),
     .mmu_invlpg_vaddr(sys_mmu_invlpg_vaddr),
     .mmu_sys_req(mmu_sys_req),
@@ -865,8 +903,10 @@ module x86_k62_top (
     .cr0_wp(arch_cr0[16]),
     .cr3(arch_cr3),
     .cr4_pse(arch_cr4[4]),
+    .cr4_pge(arch_cr4[7]),
     .cpl(arch_cpl),
-    .flush_all(init_we || sys_mmu_flush_all),
+    .flush_all(sys_mmu_flush_all),
+    .flush_global(init_we || sys_mmu_flush_global),
     .invlpg_en(sys_mmu_invlpg_en),
     .invlpg_vaddr(sys_mmu_invlpg_vaddr),
     .if_vaddr(mmu_if_vaddr),
@@ -874,7 +914,7 @@ module x86_k62_top (
     .if_paddr(mmu_if_paddr),
     .if_miss_req(mmu_if_miss_req),
     .if_pipe_drained(fe_if_drained && be_if_drained),
-    .if_abort(fe_if_abort),
+    .if_abort(redirect_valid),
     .if_pf_pulse(mmu_if_pf_pulse),
     .if_pf_cr2(mmu_if_pf_cr2),
     .if_pf_err(mmu_if_pf_err),
@@ -917,7 +957,10 @@ module x86_k62_top (
   );
 
   (* keep_hierarchy = "yes" *)
-  fetch_decode u_fe (
+  fetch_decode #(
+    .SYS_MODE_CONST (SYS_MODE_CONST),
+    .SYS_MODE_VAL   (SYS_MODE_VAL)
+  ) u_fe (
     .clk(clk), .rst(core_rst),
     .entry_pc(entry_pc),
     .df_flag(df_flag),
@@ -925,8 +968,9 @@ module x86_k62_top (
     .ss_b_mode(sys_ss_b_out),
     .seg_base_cs(sys_seg_out[SEG_CS].base),
     .cs_limit(seg_byte_limit(sys_seg_out[SEG_CS])),
-    .sys_mode(sys_mode),
-    .fpu_trap_nm(sys_mode && (arch_cr0[2] || arch_cr0[3])),
+    .sys_mode_in(eff_sys_mode),
+    .fpu_trap_nm(eff_sys_mode && (arch_cr0[2] || arch_cr0[3])),
+    .fpu_trap_fwait(eff_sys_mode && arch_cr0[3] && arch_cr0[1]),
     .seg_is_flat(sys_seg_is_flat),
     .pg_en(pg_en_w),
     .mmu_if_vaddr(mmu_if_vaddr),
@@ -939,6 +983,7 @@ module x86_k62_top (
     .fe_pf_straddle(fe_pf_straddle),
     .redirect_valid(redirect_valid),
     .redirect_pc(redirect_pc),
+    .redirect_rep_1x(redirect_rep_1x),
     .l1i_f1_req(l1i_f1_req),
     .l1i_f1_addr(l1i_f1_addr),
     .l1i_f2_valid(l1i_f2_valid),
@@ -946,8 +991,8 @@ module x86_k62_top (
     .l1i_f2_line(l1i_f2_line),
     .l1i_f2_addr(l1i_f2_addr),
     .l1i_miss_busy(l1i_miss_busy),
-    .smc_inval(smc_inval_pulse || smc_uc_inval),
-    .uc_evict_inval(l1i_evict_inval),
+    .smc_inval(smc_any_snoop_pulse || smc_uc_inval),
+    .uc_evict_inval(uc_cam_evict_inval),
     .bpu_f1_pc(bpu_f1_pc),
     .bpu_f1_ftb_hit(bpu_f1_ftb_hit),
     .bpu_f1_pred_taken(bpu_f1_pred_taken),
@@ -983,15 +1028,19 @@ module x86_k62_top (
   );
 
   (* keep_hierarchy = "yes" *)
-  ooo_backend u_be (
+  ooo_backend #(
+    .SYS_MODE_CONST  (SYS_MODE_CONST),
+    .SYS_MODE_VAL    (SYS_MODE_VAL),
+    .ENABLE_INIT_DBG (ENABLE_INIT_DBG)
+  ) u_be (
     .clk(clk), .rst(core_rst),
     .init_esp(init_esp),
-    .init_gpr_en(init_gpr_en),
+    .init_gpr_en_in(eff_init_gpr),
     .init_gpr(init_gpr_arr),
-    .init_we(init_we),
+    .init_we_in(eff_init_we),
     .init_entry_pc(entry_pc),
-    .dbg_step_mode(dbg_step_mode),
-    .sys_mode(sys_mode),
+    .dbg_step_mode_in(eff_dbg_step),
+    .sys_mode_in(eff_sys_mode),
     .cr0_pe(arch_cr0[0]),
     .vm_mode(sys_vm_out),
     .seg_desc(sys_seg_out),
@@ -1001,6 +1050,7 @@ module x86_k62_top (
     .uq_pop_cnt(uq_pop_cnt),
     .redirect_valid(redirect_valid),
     .redirect_pc(redirect_pc),
+    .redirect_rep_1x_out(redirect_rep_1x),
     .ex_br_out(ex_br),
     .df_flag_out(df_flag),
     .lsu_flush(lsu_flush),
@@ -1051,7 +1101,7 @@ module x86_k62_top (
     .viol_chk_rob(viol_chk_rob),
     .mem_viol_valid(mem_viol_valid),
     .mem_viol_rob(mem_viol_rob),
-    .smc_inval_in(smc_inval_pulse || sq_smc_inval),
+    .smc_inval_in(smc_any_snoop_pulse || sq_smc_inval),
     .l1d_busy_in(l1d_busy || lsu_mmio_busy || dma_req || dma_grant_q || mmu_hold_l1d || (sm_st_q != SM_IDLE)),
     .ld_wake_v(ld_wake_v),
     .ld_wake_prd(ld_wake_prd),
@@ -1193,6 +1243,7 @@ module x86_k62_top (
     .sys_done_inval_uc(sys_done_inval_uc),
     .sys_done_set_halt(sys_done_set_halt),
     .sys_done_faulted(sys_done_faulted),
+    .sys_int_shadow(sys_int_shadow),
     .sys_intr_ready(sys_intr_ready),
     .sys_io_in_data(sys_io_in_data),
     .sys_wb_gpr_we(sys_wb_gpr_we),
@@ -1240,11 +1291,20 @@ module x86_k62_top (
     .ckpt_lq_tail(lsu_ckpt_lq_tail),
     .ckpt_sq_tail(lsu_ckpt_sq_tail),
     .l1i_f1_req_in(lsu_l1i_trk_v),
-    .l1i_f1_hash_in({lsu_l1i_trk_line[19:12] ^ lsu_l1i_trk_line[27:20],
-                     lsu_l1i_trk_line[15:8]  ^ lsu_l1i_trk_line[23:16],
-                     lsu_l1i_trk_line[12:5]  ^ lsu_l1i_trk_line[20:13],
-                     {lsu_l1i_trk_line[10:5], lsu_l1i_trk_line[17:16]} ^ lsu_l1i_trk_line[24:17]}),
     .l1i_f1_line_in(lsu_l1i_trk_line),
+    .l1i_meta_we0_in(l1i_meta_we0),
+    .l1i_meta_we1_in(l1i_meta_we1),
+    .l1i_meta_wi_in(l1i_meta_wi),
+    .l1i_meta_wd_in(l1i_meta_wd),
+    .l1i_miss_active_in(l1i_miss_active),
+    .l1i_miss_line_in(l1i_miss_line),
+    .l1i_evict_pulse_in(l1i_evict_inval),
+    .l1i_evict_line_in(l1i_evict_line),
+    .l1d_snoop_valid_in(smc_snoop_valid),
+    .l1d_snoop_line_in(smc_snoop_line_addr),
+    .uc_inval_in(smc_any_snoop_pulse || smc_uc_inval),
+    .ev_snoop_hit_out(ev_snoop_hit),
+    .uc_cam_evict_out(uc_cam_evict_inval),
     .sq_smc_inval_out(sq_smc_inval),
     .sq_smc_rob_mask(sq_smc_rob_mask),
     .alloc_ld_en(alloc_ld_en),

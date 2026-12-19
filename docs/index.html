@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ku5p-x86 — 3-Wide OoO x86-32 + Dual-Issue ext80 x87 Core for XCKU5P</title>
-  <meta name="description" content="Clean-slate 3-wide superscalar out-of-order x86-32 + dual-issue 80-bit x87 softcore in SystemVerilog for AMD/Xilinx XCKU5P FPGA: 192.20 MHz post-route, TAGE-SC-L, 1024-uop cache, 1 MiB URAM L2, 459/459 Unicorn verified." />
+  <title>ku5p-x86 — 3-Wide OoO i686 + Dual-Issue ext80 x87 Standalone PC SoC for XCKU5P</title>
+  <meta name="description" content="Clean-slate 3-wide superscalar out-of-order i686 + dual-issue 80-bit x87 standalone PC SoC running Windows 98 SE live on physical XCKU5P silicon at 138.28 MHz (191,848 LUTs / 88.43%), 111.68 MB/s REP MOVSD, S3BENCH 10/10 PASS, StarCraft 32+ fps." />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -15,6 +15,7 @@
         <span>ku5p-x86</span>
       </a>
       <nav class="nav-links">
+        <a href="#silicon" data-i18n="nav_silicon">Live Silicon</a>
         <a href="#arch" data-i18n="nav_arch">Architecture</a>
         <a href="#benchmarks" data-i18n="nav_bench">Benchmarks</a>
         <a href="#fpga" data-i18n="nav_fpga">XCKU5P &amp; Timing</a>
@@ -32,49 +33,102 @@
     <!-- Hero -->
     <section class="hero">
       <div class="container">
-        <div class="eyebrow" data-i18n="eyebrow">v5.6 · XCKU5P-2 · 192.20 MHz Post-Route · 459/459 Unicorn Bit-Exact</div>
-        <h1 data-i18n="hero_title">Clean-Slate 3-Wide Out-of-Order x86-32 + Dual-Issue ext80 x87 Core for FPGA</h1>
-        <p class="hero-sub" data-i18n="hero_sub">17 SystemVerilog modules (18,785 lines) engineered from scratch for AMD/Xilinx Kintex UltraScale+ (XCKU5P)...</p>
+        <div class="eyebrow" data-i18n="eyebrow">v6.1 Live Silicon · ATK-KU5 @ 138.28 MHz · Win98 SE &amp; StarCraft · 192.20 MHz Core OOC</div>
+        <h1 data-i18n="hero_title">Clean-Slate 3-Wide Out-of-Order i686 + Dual-Issue ext80 x87 PC SoC for XCKU5P</h1>
+        <p class="hero-sub" data-i18n="hero_sub">Standalone Windows 98 SE PC SoC running live on physical AMD/Xilinx Kintex UltraScale+ (XCKU5P) silicon...</p>
         <div class="hero-cta">
-          <a class="btn btn-primary" href="#arch" data-i18n="cta_arch">Explore Microarchitecture</a>
+          <a class="btn btn-primary" href="#silicon" data-i18n="cta_silicon">Live Silicon Showcase</a>
+          <a class="btn" href="#arch" data-i18n="cta_arch">Explore Microarchitecture</a>
           <a class="btn" href="#benchmarks" data-i18n="cta_bench">19-Benchmark Explorer</a>
           <a class="btn" href="https://github.com/apache2046/ku5p-x86" target="_blank" rel="noopener" data-i18n="cta_repo">View on GitHub</a>
         </div>
 
         <div class="kpi-grid">
           <div class="kpi">
-            <div class="kpi-label" data-i18n="kpi_fmax_lbl">Post-Route Fmax</div>
-            <div class="kpi-value c-emerald">192.20 MHz</div>
-            <div class="kpi-sub" data-i18n="kpi_fmax_sub">Vivado 2025.2 OOC · 0 Hold / 0 PW</div>
+            <div class="kpi-label" data-i18n="kpi_soc_lbl">Live PC SoC (v6.1)</div>
+            <div class="kpi-value c-emerald">138.28 MHz</div>
+            <div class="kpi-sub" data-i18n="kpi_soc_sub">191,848 LUTs (88.43%) · 0 DRC</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label" data-i18n="kpi_int_lbl">nbench INT Index</div>
-            <div class="kpi-value c-cyan">1.960</div>
-            <div class="kpi-sub" data-i18n="kpi_int_sub">10.20 / GHz · 2.38× K6-2/MHz</div>
+            <div class="kpi-label" data-i18n="kpi_ram_lbl">Win98 REP MOVSD</div>
+            <div class="kpi-value c-cyan">111.68 MB/s</div>
+            <div class="kpi-sub" data-i18n="kpi_ram_sub">6.88× vs v6.0 · 100.3 MB/s STOSD</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label" data-i18n="kpi_fp_lbl">nbench FP (ext80)</div>
-            <div class="kpi-value c-rose">2.343</div>
-            <div class="kpi-sub" data-i18n="kpi_fp_sub">12.19 / GHz · 2.84× K6-2/MHz</div>
+            <div class="kpi-label" data-i18n="kpi_s3_lbl">S3 Trio64V+ HAL</div>
+            <div class="kpi-value c-rose">278.1 MB/s</div>
+            <div class="kpi-sub" data-i18n="kpi_s3_sub">10/10 PASS · 60.73 Hz 16-bit</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label" data-i18n="kpi_dhry_lbl">Dhrystone 2.1</div>
-            <div class="kpi-value c-purple">1.986 /MHz</div>
-            <div class="kpi-sub" data-i18n="kpi_dhry_sub">381.8 DMIPS @ 192.20 MHz</div>
+            <div class="kpi-label" data-i18n="kpi_sc_lbl">StarCraft Live FPS</div>
+            <div class="kpi-value c-purple">32.04 fps</div>
+            <div class="kpi-sub" data-i18n="kpi_sc_sub">10-base late 1× · 124.2 MIPS 336u</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label" data-i18n="kpi_lut_lbl">XCKU5P CLB LUTs</div>
-            <div class="kpi-value c-amber">61.15%</div>
-            <div class="kpi-sub" data-i18n="kpi_lut_sub">132,667 / 216,960 · 0 Latches</div>
+            <div class="kpi-label" data-i18n="kpi_fmax_lbl">Bare-Core OOC Fmax</div>
+            <div class="kpi-value c-amber">192.20 MHz</div>
+            <div class="kpi-sub" data-i18n="kpi_fmax_sub">nbench INT 1.96 · FP 2.34 (ext80)</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label" data-i18n="kpi_fuzz_lbl">Unicorn 2.1.4 Fuzz</div>
-            <div class="kpi-value c-teal">459 / 459</div>
-            <div class="kpi-sub" data-i18n="kpi_fuzz_sub">419,114 dynamic insns bit-exact</div>
+            <div class="kpi-label" data-i18n="kpi_fuzz_lbl">Verification Gate</div>
+            <div class="kpi-value c-teal">W1–23 + 459</div>
+            <div class="kpi-sub" data-i18n="kpi_fuzz_sub">Unicorn 419k insns + 24/24 i686</div>
           </div>
         </div>
 
         <div class="notice" data-i18n-html="notice_html"></div>
+      </div>
+    </section>
+
+    <!-- 00. Live Physical Silicon PC SoC -->
+    <section id="silicon">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-tag" data-i18n="sil_tag">00 / Live Physical Silicon (v6.1 @ 138.28 MHz)</div>
+          <h2 data-i18n="sil_h2">Standalone Windows 98 SE PC SoC on Physical ATK-KU5 FPGA</h2>
+          <p data-i18n="sil_p"></p>
+        </div>
+
+        <div class="silicon-grid">
+          <div class="shot-card">
+            <img class="zoomable" src="assets/silicon/win98_800x600_16bit.png" alt="Win98 SE 800x600 16-bit desktop on ATK-KU5" />
+            <div class="shot-cap" data-i18n-html="shot_win98"></div>
+          </div>
+          <div class="shot-card">
+            <img class="zoomable" src="assets/silicon/i686_fcomi_fcmov_pass.png" alt="Native Win32 i686 FCOMI/FCMOVcc 24/24 PASS" />
+            <div class="shot-cap" data-i18n-html="shot_i686"></div>
+          </div>
+          <div class="shot-card">
+            <img class="zoomable" src="assets/silicon/starcraft_mass336.png" alt="StarCraft MASS200 336-entity battle on live silicon" />
+            <div class="shot-cap" data-i18n-html="shot_mass200"></div>
+          </div>
+          <div class="shot-card">
+            <img class="zoomable" src="assets/silicon/starcraft_long_late.png" alt="StarCraft 10-base PvZ late game on live silicon" />
+            <div class="shot-cap" data-i18n-html="shot_long"></div>
+          </div>
+          <div class="shot-card">
+            <img class="zoomable" src="assets/silicon/scitech_profile_640x480.png" alt="SciTech PROFILE.EXE 111.68 MB/s REP MOVSD" />
+            <div class="shot-cap" data-i18n-html="shot_profile"></div>
+          </div>
+          <div class="shot-card">
+            <img class="zoomable" src="assets/silicon/s3bench_ddraw_16bit.png" alt="S3BENCH.EXE 10/10 PASS 278.13 MB/s DDRAW ColorFill" />
+            <div class="shot-cap" data-i18n-html="shot_s3bench"></div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="sil_th_item">Hardware Metric</th>
+                <th data-i18n="sil_th_v60">v6.0 (122.92 MHz)</th>
+                <th data-i18n="sil_th_v61">v6.1 (138.28 MHz)</th>
+                <th data-i18n="sil_th_gain">Real-Silicon Gain</th>
+              </tr>
+            </thead>
+            <tbody id="siliconTbody"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
