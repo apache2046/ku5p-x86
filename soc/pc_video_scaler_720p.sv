@@ -26,7 +26,8 @@ module pc_video_scaler_720p (
   output logic        hdmi_de,
   output logic        hdmi_hs,
   output logic        hdmi_vs,
-  output logic [23:0] hdmi_rgb
+  output logic [23:0] hdmi_rgb,
+  output logic [63:0] scaler_info
 );
   // 800 x 600 x 16-bit RGB565 dual-clock BRAM store (214 RAMB36E2 on XCKU5P)
   (* ram_style = "block" *) logic [15:0] frame [0:479999];
@@ -270,4 +271,6 @@ module pc_video_scaler_720p (
   assign hdmi_rgb = (!hdmi_de)        ? 24'd0 :
                     s3_nz_sync_q[1]   ? s3_rgb_w :
                                         splash_rgb_q;
+  assign scaler_info = {next_w_q[10:0], next_h_q[9:0], scale_x_q[1:0], top_q[8:0],
+                        disp_w_q[10:0], disp_h_q[9:0], left_q[10:0]};
 endmodule

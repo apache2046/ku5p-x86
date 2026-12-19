@@ -568,7 +568,7 @@ module int_alu #(
       UOP_BCD:
         new_flags = EXT_ALU ? bcd_flg : old_flags;
       UOP_SAHF:
-        new_flags = {old_flags[5], src1_full[15], src1_full[14], src1_full[12], src1_full[10], src1_full[8]};
+        new_flags = {cc[0] ? 1'b0 : old_flags[5], src1_full[15], src1_full[14], src1_full[12], src1_full[10], src1_full[8]};
       UOP_CDQ: begin
         if (cc[2])
           new_flags = {old_flags[5:1], bt_cf};

@@ -352,10 +352,15 @@ module x86_len_dec #(
                 ((op == 8'hD9 || op == 8'hDB || op == 8'hDF) && (reg_f == 3'd2 || reg_f == 3'd3) && rm == 3'd4 && sib[5:3] != 3'd4))
               is_serial = 1'b1;
           end else begin
-            // Register x87 ops are mostly 1 uop; FNINIT (DB E3), FNCLEX (DB E2), FXTRACT/transcendentals (D9 F0..FF) are serial
+            // Register x87 ops are mostly 1 uop; FNINIT/FNCLEX, FXTRACT/transcendentals, and i686 FCMOVcc/FCOMI* (2 uops, Lane 0 only) are serial
             if ((op == 8'hDB && (modrm == 8'hE2 || modrm == 8'hE3)) ||
-                (op == 8'hD9 && (modrm[7:4] == 4'hF) && (modrm != 8'hFA) && (modrm != 8'hFC) && (modrm != 8'hFD) && (modrm != 8'hF6) && (modrm != 8'hF7)))
+                (op == 8'hD9 && (modrm[7:4] == 4'hF) && (modrm != 8'hFA) && (modrm != 8'hFC) && (modrm != 8'hFD) && (modrm != 8'hF6) && (modrm != 8'hF7))) begin
               is_serial = 1'b1;
+            end else if (((op == 8'hDA || op == 8'hDB) && !modrm[5]) ||
+                         ((op == 8'hDB || op == 8'hDF) && (reg_f == 3'd5 || reg_f == 3'd6))) begin
+              is_multi_uop = 1'b1;
+              is_serial    = 1'b1;
+            end
           end
         end
         // LOOPNE (E0), LOOPE (E1), LOOP (E2), JCXZ/JECXZ (E3)

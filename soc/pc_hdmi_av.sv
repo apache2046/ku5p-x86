@@ -22,7 +22,8 @@ module pc_hdmi_av_core (
   input  logic               pix_rst,
   input  logic [4:0]         diag_status = 5'd0,
   output logic [29:0]        symbols,
-  output logic [6:0][31:0]   hdmi_stats
+  output logic [6:0][31:0]   hdmi_stats,
+  output logic [63:0]        scaler_info
 );
   // ---- 1. Dual-Clock S3 -> CEA-861 1280x720p60 Framebuffer Scaler ----
   logic [10:0] hdmi_x;
@@ -45,7 +46,8 @@ module pc_hdmi_av_core (
     .hdmi_de     (hdmi_de),
     .hdmi_hs     (hdmi_hs),
     .hdmi_vs     (hdmi_vs),
-    .hdmi_rgb    (hdmi_rgb)
+    .hdmi_rgb    (hdmi_rgb),
+    .scaler_info (scaler_info)
   );
 
   // ---- 2. 48 kHz Stereo PCM CDC (src_clk -> pix_clk via 3-FF Toggle) ----
@@ -176,7 +178,8 @@ module pc_hdmi_av (
   output logic               tmds_clk_n,
   output logic [2:0]         tmds_data_p,
   output logic [2:0]         tmds_data_n,
-  output logic [6:0][31:0]   hdmi_stats
+  output logic [6:0][31:0]   hdmi_stats,
+  output logic [63:0]        scaler_info
 );
   logic [29:0] symbols;
 
@@ -194,7 +197,8 @@ module pc_hdmi_av (
     .pix_rst          (pix_rst),
     .diag_status      (diag_status),
     .symbols          (symbols),
-    .hdmi_stats       (hdmi_stats)
+    .hdmi_stats       (hdmi_stats),
+    .scaler_info      (scaler_info)
   );
 
   hdmi_tx_pads u_pads (

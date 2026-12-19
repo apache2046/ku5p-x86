@@ -27,9 +27,16 @@ if {$fast_dbg} {
   set incr_dcp [expr {[info exists ::env(INCR_DCP)]      ? $::env(INCR_DCP)      : ""}]
 }
 
+set resume_opt   [expr {[info exists ::env(PROG)] && $::env(PROG) eq "INCR_OPT"}]
 set resume_synth [expr {([info exists ::env(RESUME_SYNTH)] && $::env(RESUME_SYNTH) ne "0" && $::env(RESUME_SYNTH) ne "") ||
                         ([info exists ::env(PROG)] && $::env(PROG) eq "RESUME_SYNTH")}]
-if {$resume_synth && [file exists "${outdir}/post_synth.dcp"]} {
+if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
+  puts ">>> [clock format [clock seconds]] PROG=INCR_OPT: Opening existing ${outdir}/post_opt.dcp..."
+  open_checkpoint "${outdir}/post_opt.dcp"
+  if {$incr_dcp eq "" && [file exists "${outdir}/ref_prev_122m.dcp"]} {
+    set incr_dcp "${outdir}/ref_prev_122m.dcp"
+  }
+} elseif {$resume_synth && [file exists "${outdir}/post_synth.dcp"]} {
   puts ">>> [clock format [clock seconds]] RESUME_SYNTH=1: Opening existing ${outdir}/post_synth.dcp..."
   open_checkpoint "${outdir}/post_synth.dcp"
 } else {
@@ -92,15 +99,17 @@ if {$resume_synth && [file exists "${outdir}/post_synth.dcp"]} {
 }
 
 set_param general.maxThreads 4
-if {$fast_dbg} {
-  puts ">>> [clock format [clock seconds]] FAST_DBG=1: Running opt_design (RuntimeOptimized)..."
-  opt_design -directive RuntimeOptimized
-} else {
-  puts ">>> [clock format [clock seconds]] Running opt_design (ExploreArea)..."
-  opt_design -directive ExploreArea
+if {!$resume_opt} {
+  if {$fast_dbg} {
+    puts ">>> [clock format [clock seconds]] FAST_DBG=1: Running opt_design (RuntimeOptimized)..."
+    opt_design -directive RuntimeOptimized
+  } else {
+    puts ">>> [clock format [clock seconds]] Running opt_design (ExploreArea)..."
+    opt_design -directive ExploreArea
+  }
+  report_utilization -file "${outdir}/opt_util.rpt"
+  write_checkpoint -force "${outdir}/post_opt.dcp"
 }
-report_utilization -file "${outdir}/opt_util.rpt"
-write_checkpoint -force "${outdir}/post_opt.dcp"
 
 if {$fast_dbg} {
   if {$incr_dcp ne "" && [file exists $incr_dcp]} {
@@ -145,10 +154,10 @@ if {$fast_dbg} {
   read_checkpoint -incremental $incr_dcp
   puts ">>> [clock format [clock seconds]] Running incremental place_design..."
   if {[catch {place_design} err]} {
-    puts ">>> WARNING: Incremental place_design failed ($err) — reloading post_opt.dcp for clean placement..."
+    puts ">>> WARNING: Incremental place_design failed ($err) — reloading post_opt.dcp for clean AltSpreadLogic_high placement..."
     close_design
     open_checkpoint "${outdir}/post_opt.dcp"
-    place_design -directive AltSpreadLogic_medium
+    place_design -directive AltSpreadLogic_high
     write_checkpoint -force "${outdir}/post_place.dcp"
     set wns_p [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
     if {$wns_p < 0.0} { phys_opt_design -directive AggressiveExplore }
@@ -159,15 +168,25 @@ if {$fast_dbg} {
   }
   set wns_chk [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
   if {$wns_chk < 0.0} {
-    puts [format ">>> Post-route WNS=%.3f ns < 0, running phys_opt_design..." $wns_chk]
+    puts [format ">>> Post-route WNS=%.3f ns < 0, running phys_opt_design + tns_cleanup..." $wns_chk]
     phys_opt_design -directive Explore
+    route_design -tns_cleanup
     set wns_chk2 [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
-    if {$wns_chk2 < 0.0} { phys_opt_design -directive AggressiveExplore }
+    if {$wns_chk2 < 0.0} {
+      phys_opt_design -directive AggressiveExplore
+      route_design -tns_cleanup
+    }
+  }
+  set whs_chk [get_property SLACK [get_timing_paths -delay_type min -max_paths 1]]
+  if {$whs_chk < 0.0} {
+    puts [format ">>> Post-route WHS=%.3f ns < 0, running hold_fix..." $whs_chk]
+    phys_opt_design -hold_fix
+    route_design -tns_cleanup
   }
   write_checkpoint -force "${outdir}/post_route.dcp"
 } else {
-  puts ">>> [clock format [clock seconds]] Running place_design (Explore)..."
-  place_design -directive Explore
+  puts ">>> [clock format [clock seconds]] Running place_design (AltSpreadLogic_medium)..."
+  place_design -directive AltSpreadLogic_medium
   write_checkpoint -force "${outdir}/post_place.dcp"
 
   set wns_p [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]

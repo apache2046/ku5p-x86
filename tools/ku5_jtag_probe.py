@@ -405,6 +405,30 @@ def decode_xray(b0: list[int], b1: list[int], b2: list[int], b3: list[int]):
         print(f"  Last !#UD  : {_fmt_fault(f1_info, f1_eip, f1_insns)}")
 
 
+def decode_video_fps(b4: list[int]) -> dict | None:
+    _, _, _, w3, w4, w5, w6, w7 = b4
+    magic = (w7 >> 16) & 0xFFFF
+    if magic != 0x55A4:
+        return None
+    disp_w   = (w3 >> 21) & 0x7FF
+    disp_h   = (w3 >> 11) & 0x3FF
+    left     = w3 & 0x7FF
+    src_w    = (w4 >> 21) & 0x7FF
+    src_h    = (w4 >> 11) & 0x3FF
+    scale    = (w4 >> 9) & 0x3
+    top      = w4 & 0x1FF
+    uniq_tot = w5
+    vs_fps   = (w6 >> 25) & 0x7F
+    uniq_fps = (w6 >> 18) & 0x7F
+    vs_tot   = w6 & 0x3FFFF
+    return {
+        "src_w": src_w, "src_h": src_h, "disp_w": disp_w, "disp_h": disp_h,
+        "left": left, "top": top, "scale": scale,
+        "vs_fps": vs_fps, "uniq_fps": uniq_fps,
+        "uniq_tot": uniq_tot, "vs_tot": vs_tot,
+    }
+
+
 def decode_rtc(b4: list[int]):
     w0, w1, w2, _, _, _, _, w7 = b4
     magic = (w7 >> 16) & 0xFFFF
@@ -430,6 +454,11 @@ def decode_rtc(b4: list[int]):
     print(f"=== Onboard PCF8563 Battery-Backed Hardware RTC (magic=0x{magic:04X} OK) ===")
     print(f"  Date/Time  : {cent:02d}{yr:02X}-{mon:02X}-{day:02X} ({dn}) {hr:02X}:{mn:02X}:{sec:02X}")
     print(f"  Status     : valid={valid}  VL={vl}  ack_err={ack_err}  busy={busy}  done_cnt={done_c}")
+    vf = decode_video_fps(b4)
+    if vf and (vf["src_w"] or vf["vs_tot"]):
+        print(f"  HDMI 720p  : src={vf['src_w']}x{vf['src_h']} -> box={vf['disp_w']}x{vf['disp_h']}@{vf['scale']}x "
+              f"offset=({vf['left']},{vf['top']})  S3_vs={vf['vs_fps']}Hz  uniq_fps={vf['uniq_fps']}fps "
+              f"(uniq_tot={vf['uniq_tot']:,} vs_tot={vf['vs_tot']:,})")
 
 
 def main():
@@ -438,6 +467,7 @@ def main():
     ap.add_argument("--dump", action="store_true", help="Read 256-bit USER4 telemetry once")
     ap.add_argument("--xray", action="store_true", help="Read all 4 USER4 X-Ray banks (regs, faults, IRQs, UDP)")
     ap.add_argument("--read-rtc", action="store_true", help="Read onboard battery-backed PCF8563 hardware RTC")
+    ap.add_argument("--fps", type=int, default=0, help="Measure exact hardware S3 unique FPS & MIPS over N seconds")
     ap.add_argument("--set-rtc", default=None, help="Set onboard PCF8563 RTC ('now' or 'YYYY-MM-DD HH:MM:SS')")
     ap.add_argument("--watch", type=int, default=0, help="Poll USER4 telemetry for N seconds")
     ap.add_argument("--soft-reset", action="store_true", help="Pulse JTAG soft-reset on u_pc_soc")
@@ -446,8 +476,8 @@ def main():
 
     jtag = FtdiJtag()
     try:
-        if args.idcode or (not args.dump and not args.xray and not args.read_rtc and args.set_rtc is None
-                           and not args.watch and not args.soft_reset and args.ctrl is None):
+        if args.idcode or (not args.dump and not args.xray and not args.read_rtc and args.fps == 0
+                           and args.set_rtc is None and not args.watch and not args.soft_reset and args.ctrl is None):
             idcode = jtag.read_idcode()
             print(f"JTAG IDCODE = 0x{idcode:08X} (PID=0x{jtag.pid:04X})")
         if args.set_rtc is not None:
@@ -460,6 +490,31 @@ def main():
             decode_rtc(b4)
         if args.read_rtc:
             decode_rtc(jtag.read_rtc_bank(trigger_i2c_read=True))
+        if args.fps > 0:
+            t0 = time.monotonic()
+            b0_a = jtag.user4_xfer(0)
+            b4_a = jtag.read_rtc_bank(trigger_i2c_read=False)
+            va = decode_video_fps(b4_a)
+            ins_a = b0_a[4]
+            samples = []
+            for i in range(args.fps):
+                time.sleep(1.0)
+                t1 = time.monotonic()
+                b0_b = jtag.user4_xfer(0)
+                b4_b = jtag.read_rtc_bank(trigger_i2c_read=False)
+                vb = decode_video_fps(b4_b)
+                dt = t1 - t0
+                d_ins = (b0_b[4] - ins_a) & 0xFFFFFFFF
+                d_uniq = (vb["uniq_tot"] - va["uniq_tot"]) & 0xFFFFFFFF
+                d_vs = (vb["vs_tot"] - va["vs_tot"]) & 0x3FFFF
+                samples.append((dt, d_uniq, d_vs, d_ins, vb))
+                print(f"  [t+{i+1:02d}s] src={vb['src_w']}x{vb['src_h']} -> HDMI={vb['disp_w']}x{vb['disp_h']}@{vb['scale']}x({vb['left']},{vb['top']}) "
+                      f"1s_uniq={vb['uniq_fps']:2d}fps 1s_vs={vb['vs_fps']:2d}Hz | "
+                      f"avg_uniq={d_uniq/dt:5.2f}fps avg_vs={d_vs/dt:5.2f}Hz mips={d_ins/dt/1e6:6.2f}", flush=True)
+            if samples:
+                dt, d_uniq, d_vs, d_ins, vb = samples[-1]
+                print(f"=== SUMMARY ({dt:.2f}s): avg_uniq_fps={d_uniq/dt:.2f} fps  avg_vs={d_vs/dt:.2f} Hz  "
+                      f"avg_mips={d_ins/dt/1e6:.2f} MIPS  HDMI={vb['disp_w']}x{vb['disp_h']}@{vb['scale']}x+({vb['left']},{vb['top']}) ===")
         if args.soft_reset:
             jtag.user4_xfer(0xA55A0001)
             time.sleep(0.05)

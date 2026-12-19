@@ -1856,6 +1856,26 @@ module x86_uop_dec #(
                 u[0].fp_writes_cc = 1'b1;
                 u[0].fp_pop       = 2'd2;
                 u_cnt = 3'd1;
+              end else if (op == 8'hDA) begin
+                if (!SIMPLE_ONLY && !modrm[5]) begin // i686 FCMOVB/E/BE/U ST(0), ST(i) (DA C0..DF)
+                  u[0]             = mk_uop(UOP_SETCC, FU_ALU);
+                  u[0].width       = W32;
+                  u[0].cc          = (reg_f[1:0] == 2'd0) ? 4'd2 :
+                                     (reg_f[1:0] == 2'd1) ? 4'd4 :
+                                     (reg_f[1:0] == 2'd2) ? 4'd6 : 4'd10;
+                  u[0].reads_flags = (reg_f[1:0] != 2'd0);
+                  u[0].reads_cf    = (reg_f[1:0] == 2'd0) || (reg_f[1:0] == 2'd2);
+                  u[0].rd          = REG_T0;
+                  u[1]             = mk_uop(UOP_FP_MOV, FU_FP);
+                  u[1].cc          = 4'd1; // conditional move using req0_int_old[0]
+                  u[1].rs1         = REG_T0;
+                  u[1].fp_src1_en  = 1'b1; u[1].fp_src1_st = rm;   // taken -> ST(i)
+                  u[1].fp_src2_en  = 1'b1; u[1].fp_src2_st = 3'd0; // not-taken -> ST(0)
+                  u[1].fp_dst_en   = 1'b1; u[1].fp_dst_st  = 3'd0;
+                  u_cnt            = 3'd2;
+                end else begin
+                  u[0] = mk_uop(UOP_NOP, FU_ALU); u_cnt = 3'd1;
+                end
               end else if (op == 8'hDE && modrm == 8'hD9) begin // FCOMPP
                 u[0] = mk_uop(UOP_FP_CMP, FU_FP);
                 u[0].fp_src1_en = 1; u[0].fp_src1_st = 3'd0;
@@ -2211,6 +2231,34 @@ module x86_uop_dec #(
             end else if (!SIMPLE_ONLY && !is_mem && modrm == 8'hE3) begin // FNINIT (reset FPCW/TOP/CC via sys_unit)
               u[0]  = mk_sys(SYS_FNINIT, 3'd0, 3'd0, 1'b0, 16'd0);
               u_cnt = 3'd1;
+            end else if (!SIMPLE_ONLY && !is_mem && !modrm[5]) begin // i686 FCMOVNB/NE/NBE/NU ST(0), ST(i) (DB C0..DF)
+              u[0]             = mk_uop(UOP_SETCC, FU_ALU);
+              u[0].width       = W32;
+              u[0].cc          = (reg_f[1:0] == 2'd0) ? 4'd3 :
+                                 (reg_f[1:0] == 2'd1) ? 4'd5 :
+                                 (reg_f[1:0] == 2'd2) ? 4'd7 : 4'd11;
+              u[0].reads_flags = (reg_f[1:0] != 2'd0);
+              u[0].reads_cf    = (reg_f[1:0] == 2'd0) || (reg_f[1:0] == 2'd2);
+              u[0].rd          = REG_T0;
+              u[1]             = mk_uop(UOP_FP_MOV, FU_FP);
+              u[1].cc          = 4'd1; // conditional move using req0_int_old[0]
+              u[1].rs1         = REG_T0;
+              u[1].fp_src1_en  = 1'b1; u[1].fp_src1_st = rm;   // taken -> ST(i)
+              u[1].fp_src2_en  = 1'b1; u[1].fp_src2_st = 3'd0; // not-taken -> ST(0)
+              u[1].fp_dst_en   = 1'b1; u[1].fp_dst_st  = 3'd0;
+              u_cnt            = 3'd2;
+            end else if (!SIMPLE_ONLY && !is_mem && (reg_f == 3'd5 || reg_f == 3'd6)) begin // i686 FUCOMI / FCOMI ST(0), ST(i) (DB E8..F7)
+              u[0]             = mk_uop(UOP_FP_CMP, FU_FP);
+              u[0].cc          = 4'd2; // FCOMI mode: pack {ZF,PF,CF} into REG_T0, do not modify x87 FPCC
+              u[0].fp_src1_en  = 1'b1; u[0].fp_src1_st = 3'd0;
+              u[0].fp_src2_en  = 1'b1; u[0].fp_src2_st = rm;
+              u[0].rd          = REG_T0;
+              u[1]             = mk_uop(UOP_SAHF, FU_ALU);
+              u[1].cc          = 4'd1; // FCOMI SAHF: clear OF=0, SF=0, AF=0; load ZF/PF/CF from REG_T0
+              u[1].rs1         = REG_T0;
+              u[1].writes_flags = 1'b1;
+              u[1].writes_cf   = 1'b1;
+              u_cnt            = 3'd2;
             end else begin
               u[0] = mk_uop(UOP_NOP, FU_ALU); u_cnt = 3'd1;
             end
@@ -2348,6 +2396,19 @@ module x86_uop_dec #(
               u[0].rd          = REG_EAX;
               u[0].fp_reads_cc = 1'b1;
               u_cnt            = 3'd1;
+            end else if (!SIMPLE_ONLY && !is_mem && (reg_f == 3'd5 || reg_f == 3'd6)) begin // i686 FUCOMIP / FCOMIP ST(0), ST(i) (DF E8..F7)
+              u[0]             = mk_uop(UOP_FP_CMP, FU_FP);
+              u[0].cc          = 4'd2; // FCOMIP mode: pack {ZF,PF,CF} into REG_T0 + pop ST(0), preserve x87 FPCC
+              u[0].fp_src1_en  = 1'b1; u[0].fp_src1_st = 3'd0;
+              u[0].fp_src2_en  = 1'b1; u[0].fp_src2_st = rm;
+              u[0].fp_pop      = 2'd1;
+              u[0].rd          = REG_T0;
+              u[1]             = mk_uop(UOP_SAHF, FU_ALU);
+              u[1].cc          = 4'd1; // clear OF=0, SF=0, AF=0; load ZF/PF/CF from REG_T0
+              u[1].rs1         = REG_T0;
+              u[1].writes_flags = 1'b1;
+              u[1].writes_cf   = 1'b1;
+              u_cnt            = 3'd2;
             end else begin
               u[0] = mk_uop(UOP_NOP, FU_ALU); u_cnt = 3'd1;
             end

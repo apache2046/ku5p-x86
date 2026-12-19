@@ -154,10 +154,10 @@ def ut4_hdmi_av():
     ]
     if needs_rebuild(exe, hdmi_rtl + ["sim/tb_hdmi_av.cpp"]):
         run_cmd([
-            "verilator", "--cc", "--exe", "--build", "-j", "0", "-O3", "--x-assign", "0",
+            "verilator", "--cc", "--exe", "--build", "-j", "0", "-O3", "--x-assign", "0", "--no-timing",
             "-DSIMULATION", "-Wno-lint", "-Wno-DECLFILENAME", "-Wno-PINCONNECTEMPTY",
             "-Wno-UNOPTFLAT", "-Wno-PROCASSINIT", "-Wno-TIMESCALEMOD",
-            "--top-module", "pc_hdmi_av", "-Mdir", "sim/obj_hdmi",
+            "--top-module", "pc_hdmi_av_core", "-Mdir", "sim/obj_hdmi",
             "-o", "../tb_hdmi_av",
         ] + hdmi_rtl + ["sim/tb_hdmi_av.cpp"], label="build tb_hdmi_av")
     run_cmd([exe], must_contain="ALL 5/5", label="[UT4] tb_hdmi_av")

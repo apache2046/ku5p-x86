@@ -617,6 +617,7 @@ module ku5p_pc_top #(
   // 8. 1280x720p60 HDMI Video + 48 kHz Stereo PCM Audio Transmitter (J7)
   // ==========================================================================
   logic [6:0][31:0] hdmi_stats_nc;
+  logic [63:0]      hdmi_scaler_info;
 
   pc_hdmi_av u_hdmi_av (
     .src_clk          (clk_soc),
@@ -637,7 +638,8 @@ module ku5p_pc_top #(
     .tmds_clk_n       (tmds_clk_n),
     .tmds_data_p      (tmds_data_p),
     .tmds_data_n      (tmds_data_n),
-    .hdmi_stats       (hdmi_stats_nc)
+    .hdmi_stats       (hdmi_stats_nc),
+    .scaler_info      (hdmi_scaler_info)
   );
 
   // ==========================================================================
@@ -726,6 +728,16 @@ module ku5p_pc_top #(
   logic [7:0]  vid_frame_cnt_q = 8'd0;
   logic        vid_vs_prev_q   = 1'b0;
   logic        s3_seen_nz_soc_q = 1'b0;
+  // Hardware unique-frame FPS counter (clk_soc / S3 output domain)
+  logic [31:0] vid_hash_q       = 32'h811C_9DC5;
+  logic [31:0] vid_prev_hash_q  = 32'd0;
+  logic [31:0] vid_uniq_total_q = 32'd0;
+  logic [17:0] vid_vs_total_q   = 18'd0;
+  logic [26:0] vid_sec_cyc_q    = 27'd0;
+  logic [6:0]  vid_uniq_win_q   = 7'd0;
+  logic [6:0]  vid_vs_win_q     = 7'd0;
+  logic [6:0]  vid_uniq_fps_q   = 7'd0;
+  logic [6:0]  vid_vs_fps_q     = 7'd0;
 
   // Non-intrusive Exception & IRQ Flight Recorder (clk_soc domain)
   logic [15:0] fault_cnt_q = 16'd0, pf_cnt_q = 16'd0, inta_cnt_q = 16'd0;
@@ -745,6 +757,15 @@ module ku5p_pc_top #(
       vid_frame_cnt_q  <= 8'd0;
       vid_vs_prev_q    <= 1'b0;
       s3_seen_nz_soc_q <= 1'b0;
+      vid_hash_q       <= 32'h811C_9DC5;
+      vid_prev_hash_q  <= 32'd0;
+      vid_uniq_total_q <= 32'd0;
+      vid_vs_total_q   <= 18'd0;
+      vid_sec_cyc_q    <= 27'd0;
+      vid_uniq_win_q   <= 7'd0;
+      vid_vs_win_q     <= 7'd0;
+      vid_uniq_fps_q   <= 7'd0;
+      vid_vs_fps_q     <= 7'd0;
       fault_cnt_q      <= 16'd0;
       pf_cnt_q         <= 16'd0;
       inta_cnt_q       <= 16'd0;
@@ -766,10 +787,35 @@ module ku5p_pc_top #(
       ram_req_prev_q <= ram_req;
       if (ram_req && !ram_req_prev_q) ram_req_cnt_q <= ram_req_cnt_q + 16'd1;
       if (ram_ack)                    ram_ack_cnt_q <= ram_ack_cnt_q + 16'd1;
-      if (vid_ce) begin
-        vid_vs_prev_q <= vid_vs;
-        if (vid_vs && !vid_vs_prev_q)       vid_frame_cnt_q  <= vid_frame_cnt_q + 8'd1;
-        if (vid_de && (vid_rgb != 24'd0))   s3_seen_nz_soc_q <= 1'b1;
+      begin
+        logic vs_rise, uniq_hit, sec_tick;
+        vs_rise  = vid_ce && vid_vs && !vid_vs_prev_q;
+        uniq_hit = vs_rise && (vid_hash_q != vid_prev_hash_q);
+        sec_tick = (vid_sec_cyc_q == 27'(SOC_CLK_RATE - 1));
+        if (vid_ce) begin
+          vid_vs_prev_q <= vid_vs;
+          if (vs_rise) begin
+            vid_frame_cnt_q <= vid_frame_cnt_q + 8'd1;
+            vid_vs_total_q  <= vid_vs_total_q  + 18'd1;
+            vid_prev_hash_q <= vid_hash_q;
+            vid_hash_q      <= 32'h811C_9DC5;
+            if (uniq_hit) vid_uniq_total_q <= vid_uniq_total_q + 32'd1;
+          end else if (vid_de) begin
+            vid_hash_q <= {vid_hash_q[30:0], vid_hash_q[31]} ^ ({8'd0, vid_rgb} + 32'h9E37_79B9);
+            if (vid_rgb != 24'd0) s3_seen_nz_soc_q <= 1'b1;
+          end
+        end
+        if (sec_tick) begin
+          vid_sec_cyc_q  <= 27'd0;
+          vid_vs_fps_q   <= vid_vs_win_q   + {6'd0, vs_rise};
+          vid_uniq_fps_q <= vid_uniq_win_q + {6'd0, uniq_hit};
+          vid_vs_win_q   <= 7'd0;
+          vid_uniq_win_q <= 7'd0;
+        end else begin
+          vid_sec_cyc_q  <= vid_sec_cyc_q + 27'd1;
+          if (vs_rise  && !(&vid_vs_win_q))   vid_vs_win_q   <= vid_vs_win_q   + 7'd1;
+          if (uniq_hit && !(&vid_uniq_win_q)) vid_uniq_win_q <= vid_uniq_win_q + 7'd1;
+        end
       end
       if (dbg_intr_ack) begin
         inta_cnt_q  <= inta_cnt_q + 16'd1;
@@ -853,13 +899,13 @@ module ku5p_pc_top #(
     f1_info_q
   };
 
-  // Bank 4: Onboard PCF8563 Battery-Backed Hardware RTC Status & Readback (magic 0x55A4)
+  // Bank 4: Onboard PCF8563 Hardware RTC + Live HDMI 720p60 Framing & S3 Unique FPS (magic 0x55A4)
   wire [255:0] jtag_bank4 = {
     {16'h55A4, 16'd0},
-    32'd0,
-    32'd0,
-    32'd0,
-    32'd0,
+    {vid_vs_fps_q, vid_uniq_fps_q, vid_vs_total_q},
+    vid_uniq_total_q,
+    hdmi_scaler_info[63:32],
+    hdmi_scaler_info[31:0],
     {8'd0, rtc_rd_bcd_50m[55:32]},
     rtc_rd_bcd_50m[31:0],
     {rtc_busy_50m, rtc_valid_50m, rtc_vl_50m, rtc_ack_err_50m, 4'd0, rtc_done_cnt_50m, 16'd0}

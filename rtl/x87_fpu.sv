@@ -256,11 +256,18 @@ module x87_fpu (
         misc_wb.prd          <= req0_prd;
         misc_wb.prd_en       <= req0_prd_en;
         case (req0_op)
-          UOP_FP_MOV:   misc_wb.fdata <= f0_fa;
+          UOP_FP_MOV:   misc_wb.fdata <= (req0_cc[0] && !req0_int_old[0]) ? f0_fb : f0_fa;
           UOP_FP_CONST: misc_wb.fdata <= fp_const_val(req0_cc[2:0]);
           UOP_FP_CHS:   misc_wb.fdata <= {~f0_fa[79], f0_fa[78:0]};
           UOP_FP_ABS:   misc_wb.fdata <= {1'b0, f0_fa[78:0]};
-          UOP_FP_CMP:   misc_wb.fpcc  <= eval_fp_cmp(f0_fa, req0_cc[0] ? 80'd0 : f0_fb);
+          UOP_FP_CMP: begin
+            logic [3:0] cmp_c;
+            cmp_c = eval_fp_cmp(f0_fa, req0_cc[0] ? 80'd0 : f0_fb);
+            if (req0_cc[1])
+              misc_wb.idata <= {16'd0, 1'b0, cmp_c[3], 3'b000, cmp_c[2], 1'b0, cmp_c[0], 8'h00};
+            else
+              misc_wb.fpcc  <= cmp_c;
+          end
           UOP_FP_FNSTSW: begin
             logic [15:0] sw;
             sw = {1'b0, req0_fpcc_in[3], req0_fp_top, req0_fpcc_in[2:0], 8'h00};

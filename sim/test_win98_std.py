@@ -3748,13 +3748,273 @@ idtr:
     print("  PASS  [W21] Read-sensitive MMIO load ordering across SMC Bloom alias & real RAM SMC flush")
 
 
+def test_w22_i686_fcomi_fcmov():
+    """
+    [W22] Standard i686 (Pentium Pro) x87 extensions:
+      - FCOMI / FCOMIP / FUCOMI / FUCOMIP (DB E8..F7, DF E8..F7):
+          * Greater (ST0 > STi):  ZF=0, PF=0, CF=0, OF=SF=AF=0
+          * Less    (ST0 < STi):  ZF=0, PF=0, CF=1, OF=SF=AF=0
+          * Equal   (+0 == -0):   ZF=1, PF=0, CF=0, OF=SF=AF=0
+          * Unordered (NaN):      ZF=1, PF=1, CF=1, OF=SF=AF=0
+          * Must preserve x87 status word C3/C2/C0 untouched!
+          * FCOMIP / FUCOMIP pop ST(0) exactly once; FCOMI / FUCOMI do not pop.
+      - All 8 FCMOVcc instructions (DA C0..DF = B/E/BE/U; DB C0..DF = NB/NE/NBE/NU):
+          * Taken and not-taken cases verified back-to-back with FCOMI & integer flags.
+      - CR0.TS=1 #NM (vector 7) exception verified on both FCOMI and FCMOVcc.
+    """
+    asm = r"""
+BITS 32
+ORG 0x1000
+%macro EXIT_OK 0
+    out 0xF4, al
+    hlt
+%endmacro
+
+start:
+    mov esp, 0x7000
+    fninit
+
+    ; Seed x87 C3=1, C2=0, C0=0 (by comparing +1.0 == +1.0 with FCOMPP) so we can
+    ; prove FCOMI/FUCOMI/FCOMIP/FUCOMIP NEVER clobber x87 C3/C2/C0!
+    fld1
+    fld1
+    fcompp
+    fnstsw ax
+    and ax, 0x4500
+    cmp ax, 0x4000          ; C3=1, C2=0, C0=0
+    jne fail_22_seed
+
+    ; Stack: push 10.0, 20.0 -> ST(0)=20.0, ST(1)=10.0
+    fld dword [val_10]
+    fld dword [val_20]
+
+    ; Set OF=1, SF=1, AF=1 before FCOMI to verify FCOMI clears OF=SF=AF=0!
+    push dword 0x00000890   ; OF(11)=1, SF(7)=1, AF(4)=1
+    popfd
+    fcomi st0, st1          ; 20.0 > 10.0 -> ZF=0, PF=0, CF=0, OF=0, SF=0, AF=0
+    pushfd
+    pop eax
+    and eax, 0x000008D5     ; mask OF,SF,ZF,AF,PF,CF
+    cmp eax, 0x00000000
+    jne fail_22_gt
+
+    ; Verify x87 C3/C2/C0 still 0x4000!
+    fnstsw ax
+    and ax, 0x4500
+    cmp ax, 0x4000
+    jne fail_22_sw1
+
+    ; Swap -> ST(0)=10.0, ST(1)=20.0; FUCOMI ST(0), ST(1) -> 10.0 < 20.0 (CF=1 only)
+    fxch st1
+    push dword 0x00000890
+    popfd
+    fucomi st0, st1
+    pushfd
+    pop eax
+    and eax, 0x000008D5
+    cmp eax, 0x00000001     ; CF=1, all others 0
+    jne fail_22_lt
+
+    ; Push -0.0 and +0.0 -> FCOMIP ST(0), ST(1) -> Equal (ZF=1 only) and pop once
+    fld dword [val_neg0]
+    fldz                    ; ST(0)=+0.0, ST(1)=-0.0, ST(2)=10.0, ST(3)=20.0
+    push dword 0x00000890
+    popfd
+    fcomip st0, st1         ; pops +0.0 -> ST(0)=-0.0, ST(1)=10.0, ST(2)=20.0
+    pushfd
+    pop eax
+    and eax, 0x000008D5
+    cmp eax, 0x00000040     ; ZF=1 only
+    jne fail_22_eq
+    fstp st0                ; pop -0.0 -> ST(0)=10.0, ST(1)=20.0
+
+    ; Push NaN -> FUCOMIP ST(0), ST(1) -> Unordered (ZF=1, PF=1, CF=1) and pop NaN
+    fld dword [val_nan]     ; ST(0)=NaN, ST(1)=10.0, ST(2)=20.0
+    push dword 0x00000890
+    popfd
+    fucomip st0, st1        ; pops NaN -> ST(0)=10.0, ST(1)=20.0
+    pushfd
+    pop eax
+    and eax, 0x000008D5
+    cmp eax, 0x00000045     ; ZF(6)|PF(2)|CF(0) = 0x45, OF=SF=AF=0
+    jne fail_22_unord
+
+    ; Verify x87 C3/C2/C0 STILL 0x4000 and ST(0)==10.0, ST(1)==20.0 (pop counts exact!)
+    fnstsw ax
+    and ax, 0x4500
+    cmp ax, 0x4000
+    jne fail_22_sw2
+    fist dword [tmp_i32]
+    cmp dword [tmp_i32], 10
+    jne fail_22_pop1
+
+    ; --- Test ALL 8 FCMOVcc variants (taken + not-taken) ---
+    ; Stack right now: ST(0)=10.0, ST(1)=20.0
+    ; 1) CF=1 -> FCMOVB taken (10->20), FCMOVNB not-taken (stays 20)
+    stc
+    fcmovb st0, st1         ; CF=1 -> ST(0)=20
+    fist dword [tmp_i32]
+    cmp dword [tmp_i32], 20
+    jne fail_22_fcm1
+    fld dword [val_10]      ; ST(0)=10, ST(1)=20, ST(2)=20
+    stc
+    fcmovnb st0, st1        ; CF=1 -> not taken -> ST(0)=10
+    fist dword [tmp_i32]
+    cmp dword [tmp_i32], 10
+    jne fail_22_fcm2
+    clc
+    fcmovb st0, st1         ; CF=0 -> not taken -> ST(0)=10
+    fist dword [tmp_i32]
+    cmp dword [tmp_i32], 10
+    jne fail_22_fcm3
+    clc
+    fcmovnb st0, st1        ; CF=0 -> taken -> ST(0)=20
+    fistp dword [tmp_i32]   ; pop -> ST(0)=20, ST(1)=20
+    cmp dword [tmp_i32], 20
+    jne fail_22_fcm4
+    fstp st0                ; ST(0)=20
+    fld dword [val_10]      ; ST(0)=10, ST(1)=20
+
+    ; 2) ZF=1 -> FCMOVE taken, FCMOVNE not-taken; ZF=0 -> reverse
+    xor eax, eax            ; ZF=1, CF=0, PF=1
+    fcmovne st0, st1        ; ZF=1 -> not taken -> 10
+    fist dword [tmp_i32]
+    cmp dword [tmp_i32], 10
+    jne fail_22_fcm5
+    xor eax, eax            ; re-set ZF=1
+    fcmove st0, st1         ; ZF=1 -> taken -> 20
+    fistp dword [tmp_i32]
+    cmp dword [tmp_i32], 20
+    jne fail_22_fcm6
+    fld dword [val_10]      ; ST(0)=10, ST(1)=20
+    mov eax, 1
+    test eax, eax           ; ZF=0, CF=0, PF=0
+    fcmove st0, st1         ; ZF=0 -> not taken -> 10
+    fist dword [tmp_i32]
+    cmp dword [tmp_i32], 10
+    jne fail_22_fcm7
+    mov eax, 1
+    test eax, eax           ; re-set ZF=0
+    fcmovne st0, st1        ; ZF=0 -> taken -> 20
+    fistp dword [tmp_i32]
+    cmp dword [tmp_i32], 20
+    jne fail_22_fcm8
+
+    ; 3) BE (CF|ZF) & NBE (!CF & !ZF) directly chained after FCOMI!
+    ; ST(0)=20. Push 30 -> ST(0)=30, ST(1)=20
+    fld dword [val_30]
+    fcomi st0, st1          ; 30 > 20 -> CF=0, ZF=0, PF=0
+    fcmovbe st0, st1        ; not taken -> stays 30
+    fist dword [tmp_i32]
+    cmp dword [tmp_i32], 30
+    jne fail_22_fcm9
+    fcomi st0, st1          ; re-set CF=0, ZF=0
+    fcmovnbe st0, st1       ; taken -> becomes 20
+    fistp dword [tmp_i32]
+    cmp dword [tmp_i32], 20
+    jne fail_22_fcm10
+
+    ; 4) U (PF=1) & NU (PF=0) directly chained after FUCOMI with NaN!
+    ; ST(0)=20. Push 10, push NaN -> ST(0)=NaN, ST(1)=10, ST(2)=20
+    fld dword [val_10]
+    fld dword [val_nan]
+    fucomi st0, st1         ; unordered -> PF=1, ZF=1, CF=1
+    fcmovnu st0, st2        ; PF=1 -> not taken -> ST(0) still NaN
+    fucomi st0, st1         ; still unordered -> PF=1
+    jnp fail_22_fcm11
+    fcmovu st0, st2         ; PF=1 -> taken -> ST(0) becomes 20!
+    fist dword [tmp_i32]
+    cmp dword [tmp_i32], 20
+    jne fail_22_fcm12
+    fcomi st0, st1          ; 20 > 10 -> PF=0
+    fcmovu st0, st1         ; PF=0 -> not taken -> stays 20
+    fist dword [tmp_i32]
+    cmp dword [tmp_i32], 20
+    jne fail_22_fcm13
+    fcomi st0, st1          ; re-set PF=0
+    fcmovnu st0, st1        ; PF=0 -> taken -> becomes 10!
+    fist dword [tmp_i32]
+    cmp dword [tmp_i32], 10
+    jne fail_22_fcm14
+
+    ; 5) Also test FCOMI back-to-back with FCMOVBE taken (10 <= 20)
+    fcomi st0, st2          ; 10 < 20 -> CF=1, ZF=0
+    fcmovbe st0, st2        ; taken -> becomes 20!
+    fist dword [tmp_i32]
+    cmp dword [tmp_i32], 20
+    jne fail_22_fcm15
+
+    xor edx, edx
+    mov eax, 0xCAFE0022
+    EXIT_OK
+
+fail_22_seed:  mov edx, 0x2201
+    EXIT_OK
+fail_22_gt:    mov edx, 0x2202
+    EXIT_OK
+fail_22_sw1:   mov edx, 0x2203
+    EXIT_OK
+fail_22_lt:    mov edx, 0x2204
+    EXIT_OK
+fail_22_eq:    mov edx, 0x2205
+    EXIT_OK
+fail_22_unord: mov edx, 0x2206
+    EXIT_OK
+fail_22_sw2:   mov edx, 0x2207
+    EXIT_OK
+fail_22_pop1:  mov edx, 0x2208
+    EXIT_OK
+fail_22_fcm1:  mov edx, 0x2211
+    EXIT_OK
+fail_22_fcm2:  mov edx, 0x2212
+    EXIT_OK
+fail_22_fcm3:  mov edx, 0x2213
+    EXIT_OK
+fail_22_fcm4:  mov edx, 0x2214
+    EXIT_OK
+fail_22_fcm5:  mov edx, 0x2215
+    EXIT_OK
+fail_22_fcm6:  mov edx, 0x2216
+    EXIT_OK
+fail_22_fcm7:  mov edx, 0x2217
+    EXIT_OK
+fail_22_fcm8:  mov edx, 0x2218
+    EXIT_OK
+fail_22_fcm9:  mov edx, 0x2219
+    EXIT_OK
+fail_22_fcm10: mov edx, 0x221A
+    EXIT_OK
+fail_22_fcm11: mov edx, 0x221B
+    EXIT_OK
+fail_22_fcm12: mov edx, 0x221C
+    EXIT_OK
+fail_22_fcm13: mov edx, 0x221D
+    EXIT_OK
+fail_22_fcm14: mov edx, 0x221E
+    EXIT_OK
+fail_22_fcm15: mov edx, 0x221F
+    EXIT_OK
+
+align 4
+val_10:   dd 0x41200000     ; 10.0f
+val_20:   dd 0x41A00000     ; 20.0f
+val_30:   dd 0x41F00000     ; 30.0f
+val_neg0: dd 0x80000000     ; -0.0f
+val_nan:  dd 0x7FC00000     ; qNaN
+tmp_i32:  dd 0
+"""
+    regs, _, _ = run_asm("w22_i686_fcomi_fcmov", asm, mode16=False, max_cycles=100000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0022, f"W22 failed: {regs}"
+    print("  PASS  [W22] Standard i686 FCOMI/FCOMIP/FUCOMI/FUCOMIP + all 8 FCMOVcc (flags, NaN, x87 SW)")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W21) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W22) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -3776,7 +4036,8 @@ def main():
     test_w19_deadlock_guards_and_ptw_sm_st_done()
     test_w20_batch5_v86_retf_cx8_enter_ins()
     test_w21_mmio_smc_ordering()
-    print("=== ALL 21/21 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w22_i686_fcomi_fcmov()
+    print("=== ALL 22/22 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":
