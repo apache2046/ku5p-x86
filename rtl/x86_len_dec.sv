@@ -94,16 +94,25 @@ module x86_len_dec #(
     end
 
     // Pre-decoded 0F & 1-byte ModR/M bits (kills 5 LUT levels before disp_len/len!)
+    // C2A (v6.3): Slot-1 (LIGHT_ONLY=1) drops 0F 2-byte opcodes -> is_serial=1 (Slot-0 next cyc),
+    // saving ~1,500-2,000 LUTs AND -0.80 ns on WNS Path #2 (ibuf_b -> d1_shift_amt)!
     is_0f = (pfx_len == 2'd0) ? in_is_0f[0] : (pfx_len == 2'd1) ? in_is_0f[1] : in_is_0f[2];
-    op    = is_0f ? b_op[1] : b_op[0];
-    modrm = is_0f ? b_op[2] : b_op[1];
-    sib   = is_0f ? b_op[3] : b_op[2];
+    if (LIGHT_ONLY) begin
+      op    = b_op[0];
+      modrm = b_op[1];
+      sib   = b_op[2];
+    end else begin
+      op    = is_0f ? b_op[1] : b_op[0];
+      modrm = is_0f ? b_op[2] : b_op[1];
+      sib   = is_0f ? b_op[3] : b_op[2];
+    end
     mod   = modrm[7:6];
     reg_f = modrm[5:3];
     rm    = modrm[2:0];
 
     // Fast parallel has_modrm from F2 predecode (for 0F: omit non-ModR/M opcodes incl. 0F FF UD0!)
-    has_modrm    = is_0f ? ((op[7:4] != 4'h8) && (op[7:3] != 5'b1100_1) &&
+    has_modrm    = (!LIGHT_ONLY && is_0f)
+                         ? ((op[7:4] != 4'h8) && (op[7:3] != 5'b1100_1) &&
                             !(op inside {8'h06, 8'h08, 8'h09, 8'h0B, 8'h30, 8'h31, 8'h32,
                                          8'hA0, 8'hA1, 8'hA2, 8'hA8, 8'hA9, 8'hAA, 8'hFF}))
                          : ((pfx_len == 2'd0) ? in_mrm_1b[0] :
@@ -117,7 +126,10 @@ module x86_len_dec #(
     is_multi_uop = 1'b0;
     is_serial    = 1'b0;
 
-    if (is_0f) begin
+    if (LIGHT_ONLY && is_0f) begin
+      is_multi_uop = 1'b1;
+      is_serial    = 1'b1;
+    end else if (is_0f) begin
       casez (op)
         8'h00, 8'h01, 8'h02, 8'h03, 8'h06, 8'h08, 8'h09, 8'h0B,
         8'h20, 8'h21, 8'h22, 8'h23, 8'h30, 8'h31, 8'h32,

@@ -128,7 +128,8 @@ module pc_soc_top #(
   output logic        pmu_l2_miss_cyc,
   output logic        pmu_tlb_walk_busy,
   output logic        pmu_uc_hit_cyc,
-  output logic        pmu_flush_cyc
+  output logic        pmu_flush_cyc,
+  output logic [6:0]  pmu_flush_vec
 );
   // ==========================================================================
   // 1. Cold-Boot CMOS Seeder (16 cycles) + Warm-Reset Sequencer (Port 0x64/92)
@@ -431,7 +432,8 @@ module pc_soc_top #(
     .pmu_l2_miss_cyc (pmu_l2_miss_cyc),
     .pmu_tlb_walk_busy(pmu_tlb_walk_busy),
     .pmu_uc_hit_cyc  (pmu_uc_hit_cyc),
-    .pmu_flush_cyc   (pmu_flush_cyc)
+    .pmu_flush_cyc   (pmu_flush_cyc),
+    .pmu_flush_vec   (pmu_flush_vec)
   );
 
   // ==========================================================================

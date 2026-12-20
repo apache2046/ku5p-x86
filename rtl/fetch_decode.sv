@@ -1109,10 +1109,19 @@ module fetch_decode #(
     end
   end
 
-  // Single 16:1 shift left by d1_shift_amt[3:0] AFTER u_len0/1! (limit fanout to cut fo=350 wire!)
+  // Single 16:1 shift left by d1_shift_amt[3:0] AFTER u_len0/1!
+  // C2 (v6.3): Explicit 8x (* keep *) byte-group replicas cut fo=1056 net delay (-0.60 ns!)
   wire        d1_adv           = !d2_stall && d1_v0;
   wire        d1_peel_go       = !d2_stall && d1_peel;
-  (* max_fanout = 48 *) wire [3:0] d1_shift_amt = d1_peel_go ? 4'd2 : (d1_adv ? d1_consumed[3:0] : 4'd0);
+  wire [3:0]  d1_shift_amt     = d1_peel_go ? 4'd2 : (d1_adv ? d1_consumed[3:0] : 4'd0);
+  (* keep = "true" *) wire [3:0] d1_sh_r0 = d1_shift_amt;
+  (* keep = "true" *) wire [3:0] d1_sh_r1 = d1_shift_amt;
+  (* keep = "true" *) wire [3:0] d1_sh_r2 = d1_shift_amt;
+  (* keep = "true" *) wire [3:0] d1_sh_r3 = d1_shift_amt;
+  (* keep = "true" *) wire [3:0] d1_sh_r4 = d1_shift_amt;
+  (* keep = "true" *) wire [3:0] d1_sh_r5 = d1_shift_amt;
+  (* keep = "true" *) wire [3:0] d1_sh_r6 = d1_shift_amt;
+  (* keep = "true" *) wire [3:0] d1_sh_r7 = d1_shift_amt;
   wire        d1_hit_taken_end = ibuf_has_taken && d1_adv && ({1'b0, d1_consumed} == ibuf_cnt);
   // Pure-FF fb_q -> ibuf pop + pre-added ibuf_base_cnt (cuts 5 LUT levels from ibuf_cnt/D!)
   wire        norm_pop1        = !ibuf_has_taken && ibuf_can_sp1 && (cm_cnt < 3'd4);
@@ -1126,9 +1135,21 @@ module fetch_decode #(
   logic [31:0][2:0] ibuf_next_pseg;
   always_comb begin
     logic [5:0] mi;
+    logic [3:0] sh;
     mi = 6'd0;
+    sh = 4'd0;
     for (int i = 0; i < 32; i++) begin
-      mi = 6'(i) + {2'b0, d1_shift_amt};
+      case (i >> 2)
+        0: sh = d1_sh_r0;
+        1: sh = d1_sh_r1;
+        2: sh = d1_sh_r2;
+        3: sh = d1_sh_r3;
+        4: sh = d1_sh_r4;
+        5: sh = d1_sh_r5;
+        6: sh = d1_sh_r6;
+        default: sh = d1_sh_r7;
+      endcase
+      mi = 6'(i) + {2'b0, sh};
       ibuf_next_b[i]    = merged_b[mi];
       ibuf_next_pa[i]   = merged_pa[mi];
       ibuf_next_p66[i]  = merged_p66[mi];
@@ -1160,13 +1181,15 @@ module fetch_decode #(
                                ((d3_n >= 3'd2) && (d3_u[1].fu == FU_SYS)) ||
                                ((d3_n >= 3'd3) && (d3_u[2].fu == FU_SYS)) ||
                                ((d3_n >= 3'd4) && (d3_u[3].fu == FU_SYS));
-  wire        d3_pkt_cache   = d3_cache_ok && !d3_has_sys && (d3_n >= 3'd1) && (d3_n <= 3'd4);
+  wire [31:0] d3_lin_start_w = seg_base_cs + d3_start_pc;
+  wire [31:0] d3_lin_end_w   = seg_base_cs + (d3_end_pc - 32'd1);
+  wire [31:0] uc_b_lin_st_w  = seg_base_cs + uc_b_start_pc;
+  wire        d3_pkt_cache   = d3_cache_ok && !d3_has_sys && (d3_n >= 3'd1) && (d3_n <= 3'd4) &&
+                               (!pg_en || (d3_lin_start_w[31:12] == d3_lin_end_w[31:12]));
   dec_uop_t   uc_b_last;
   assign      uc_b_last      = (uc_b_cnt == 3'd4) ? uc_b_u[3] :
                                (uc_b_cnt == 3'd3) ? uc_b_u[2] :
                                (uc_b_cnt == 3'd2) ? uc_b_u[1] : uc_b_u[0];
-  wire [31:0] d3_lin_start_w = seg_base_cs + d3_start_pc;
-  wire [31:0] uc_b_lin_st_w  = seg_base_cs + uc_b_start_pc;
   wire        uc_b_contig    = uc_b_valid && !uc_b_pend_commit && !uc_b_has_br &&
                                (d3_start_pc == uc_b_next_pc) &&
                                (!pg_en || (d3_lin_start_w[31:12] == uc_b_lin_st_w[31:12]));

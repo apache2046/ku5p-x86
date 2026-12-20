@@ -93,7 +93,16 @@ module s3_trio64 #(
     output logic [23:0] rgb,
 
     input  wire   [7:0] dbg_a,
-    output logic  [7:0] dbg_q
+    output logic  [7:0] dbg_q,
+
+    // v6.3: Pure-FF 64-bit Write-Combining Posted LFB Drain Port
+    output logic        lfb_wc_en_q,
+    output logic  [5:0] lfb_wc_bar_hi_q,
+    input  wire         wc_req,
+    input  wire  [16:0] wc_row,
+    input  wire   [7:0] wc_be,
+    input  wire  [63:0] wc_data,
+    output logic        wc_ack
 );
     // ---------------------------------------------------------------------
     // Configuration space
@@ -248,6 +257,8 @@ module s3_trio64 #(
     logic        pt_half;
     logic [15:0] pt_lo;
 
+    assign wc_ack = (st == S_IDLE) && !req && (em_st == 2'd0) && !eng_go && vm_room && wc_req;
+
     always_ff @(posedge clk) begin
         done <= 0;
         v_wr <= 0;
@@ -266,9 +277,20 @@ module s3_trio64 #(
             lfb_eng_row <= 0;
             lfb_eng_be <= 0;
             lfb_eng_wd <= 0;
+            lfb_wc_en_q <= 1'b0;
+            lfb_wc_bar_hi_q <= 6'd0;
         end else begin
+            lfb_wc_en_q <= mem_on && lfb_on && lfb_fast_ok && (cr59[7:2] != 6'd0);
+            lfb_wc_bar_hi_q <= cr59[7:2];
             case (st)
             S_IDLE:
+                if (wc_ack) begin
+                    // 1-cycle 64-bit Write-Combining LFB drain directly into 64b URAM!
+                    lfb_eng_go  <= 1'b1;
+                    lfb_eng_row <= {2'd0, wc_row};
+                    lfb_eng_be  <= wc_be;
+                    lfb_eng_wd  <= wc_data;
+                end else
                 // (the VGA's memory when the engine is not in an access of
                 // its own, it waiting meanwhile; the engine's registers any
                 // time)
@@ -411,7 +433,7 @@ module s3_trio64 #(
             // VGA (idle, or at the engine itself)
             case (em_st)
             2'd0:
-                if (em_req && (!em_we || vm_room) && !lfb_eng_go && (st == S_ENG || st == S_IDLE && !(req && !done && !mmio_hit && !eng_io))) begin
+                if (em_req && (!em_we || vm_room) && !lfb_eng_go && !wc_ack && (st == S_ENG || st == S_IDLE && !(req && !done && !mmio_hit && !eng_io))) begin
                     em_a_r <= em_m;
                     if (!em_we && em_m[21:20] != 0) begin
                         em_vr <= 1;

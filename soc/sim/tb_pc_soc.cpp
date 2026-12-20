@@ -124,7 +124,7 @@ struct FrameCapture {
                 height = sy;
                 frames++;
                 bool mode_chg = (width != last_w || height != last_h);
-                if (mode_chg || (frames % 10 == 0)) {
+                if (mode_chg || (frames % 10 == 0) || (snap_every > 0 && (frames % snap_every == 0))) {
                     std::fprintf(stderr,
                                  "[VIDEO] Frame #%llu @ cyc %llu: %dx%d (nonzero=%llu)\n",
                                  (unsigned long long)frames, (unsigned long long)cyc,

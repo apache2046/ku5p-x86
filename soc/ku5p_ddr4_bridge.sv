@@ -175,6 +175,12 @@ module ku5p_ddr4_bridge (
         if (!ram_pipe_en) ram_ack <= 1'b1;
       end
 
+      // C14: Unconditional wf_data write into next free slot when !wf_full_soc
+      // (cuts u_l2/state -> ram_req -> war_haz_soc -> 1,024 wf_data CE pins -> +3.0 ns!)
+      if (!wf_full_soc) begin
+        wf_data[wf_wptr_soc[1:0]] <= pend_v_q ? pend_wdata_q : ram_wdata;
+      end
+
       // 2. Accept new Read or Posted-Write command (supports 1-cycle pulse & held ram_req)
       if (pend_v_q) begin
         if (pend_wr_q) begin
@@ -182,7 +188,6 @@ module ku5p_ddr4_bridge (
             logic [2:0] nw;
             nw = wf_wptr_soc + 3'd1;
             wf_addr[wf_wptr_soc[1:0]] <= pend_addr_q;
-            wf_data[wf_wptr_soc[1:0]] <= pend_wdata_q;
             wf_wptr_soc               <= nw;
             wf_wptr_gray_soc          <= bin2gray(nw);
             pend_v_q                  <= 1'b0;
@@ -207,7 +212,6 @@ module ku5p_ddr4_bridge (
             logic [2:0] nw;
             nw = wf_wptr_soc + 3'd1;
             wf_addr[wf_wptr_soc[1:0]] <= ram_line_addr;
-            wf_data[wf_wptr_soc[1:0]] <= ram_wdata;
             wf_wptr_soc               <= nw;
             wf_wptr_gray_soc          <= bin2gray(nw);
             ram_cmd_ack               <= 1'b1;

@@ -263,8 +263,8 @@ class FtdiJtag:
         raw256 = self.shift_dr(0xA55A0000, 256)  # capture Bank 5, restore Bank 0
         return [(raw256 >> (32 * i)) & 0xFFFFFFFF for i in range(8)]
 
-    def read_fps_pmu_snapshot(self) -> tuple[list[int], list[int], list[int]]:
-        """Read Banks 0, 4, 5 back-to-back in one JTAG burst (tight temporal alignment)."""
+    def read_fps_pmu_snapshot(self) -> tuple[list[int], list[int], list[int], list[int]]:
+        """Read Banks 0, 4, 5, 6 back-to-back in one JTAG burst (tight temporal alignment)."""
         def _dr256(cmd: int) -> list[int]:
             raw256 = self.shift_dr(cmd, 256)
             return [(raw256 >> (32 * i)) & 0xFFFFFFFF for i in range(8)]
@@ -273,8 +273,9 @@ class FtdiJtag:
         self.shift_ir(IR_USER4)
         b0 = _dr256(0xA55A0040)  # capture Bank 0, select Bank 4
         b4 = _dr256(0xA55A0050)  # capture Bank 4, select Bank 5
-        b5 = _dr256(0xA55A0000)  # capture Bank 5, restore Bank 0
-        return b0, b4, b5
+        b5 = _dr256(0xA55A0060)  # capture Bank 5, select Bank 6
+        b6 = _dr256(0xA55A0000)  # capture Bank 6, restore Bank 0
+        return b0, b4, b5, b6
 
     def write_rtc(self, dt: datetime.datetime) -> list[int]:
         """Write datetime into onboard battery-backed PCF8563 + live u_rtc, then read back."""
@@ -494,6 +495,30 @@ def decode_pmu(b5: list[int]) -> dict | None:
     }
 
 
+def decode_flush_pmu(b6: list[int]) -> dict | None:
+    cond, ret, ind, rep, mmu, viol, sys_fl, w7 = b6
+    magic = (w7 >> 16) & 0xFFFF
+    if magic != 0x55A6:
+        return None
+    return {
+        "cond": cond, "ret": ret, "ind": ind, "rep": rep,
+        "mmu": mmu, "viol": viol, "sys": sys_fl,
+    }
+
+
+def fmt_flush_breakdown(fa: dict | None, fb: dict | None, d_cyc: int, d_ins: int) -> str | None:
+    if not fa or not fb:
+        return None
+    keys = ("cond", "ret", "ind", "rep", "mmu", "viol", "sys")
+    d = {k: (fb[k] - fa[k]) & 0xFFFFFFFF for k in keys}
+    tot = sum(d.values())
+    t = max(tot, 1)
+    c = max(d_cyc, 1)
+    mpki = 1000.0 * tot / max(d_ins, 1)
+    parts = "  ".join(f"{k}={d[k]:,}({100.0*d[k]/t:.1f}%)" for k in keys)
+    return f"=== FLUSH 7-WAY (tot={tot:,}, {100.0*tot/c:.2f}%cyc, {mpki:.2f}/1kI): {parts} ==="
+
+
 def main():
     ap = argparse.ArgumentParser(description="KU5P-X86 JTAG Live Telemetry Probe (libftdi1)")
     ap.add_argument("--idcode", action="store_true", help="Read XCKU5P JTAG IDCODE")
@@ -526,15 +551,17 @@ def main():
             decode_rtc(jtag.read_rtc_bank(trigger_i2c_read=True))
         if args.pmu > 0:
             t0 = time.monotonic()
-            b0_a, _, b5_a = jtag.read_fps_pmu_snapshot()
+            b0_a, _, b5_a, b6_a = jtag.read_fps_pmu_snapshot()
             pa = decode_pmu(b5_a)
+            fa = decode_flush_pmu(b6_a)
             if pa is None:
                 print("Hardware PMU Bank 5 unavailable (legacy bitstream)")
             else:
                 time.sleep(float(args.pmu))
                 t1 = time.monotonic()
-                b0_b, _, b5_b = jtag.read_fps_pmu_snapshot()
+                b0_b, _, b5_b, b6_b = jtag.read_fps_pmu_snapshot()
                 pb = decode_pmu(b5_b)
+                fb = decode_flush_pmu(b6_b)
                 dt = t1 - t0
                 d_cyc = (pb["cyc"] - pa["cyc"]) & 0xFFFFFFFF
                 d_ins = (b0_b[4] - b0_a[4]) & 0xFFFFFFFF
@@ -550,24 +577,29 @@ def main():
                       f"L1D_miss={100*d_l1d/c:.1f}%  L2_DDR4={100*d_l2/c:.1f}%  "
                       f"TLB_walk={100*d_tlb/c:.1f}%  UC_hit={100*d_uc/c:.1f}%  "
                       f"Flush={100*d_fl/c:.1f}%  HUM_hits={d_hum:,} ({d_hum/dt/1e3:.1f}k/s)")
+                fl_line = fmt_flush_breakdown(fa, fb, d_cyc, d_ins)
+                if fl_line:
+                    print(f"  {fl_line}")
         if args.fps > 0:
             t0 = time.monotonic()
-            b0_a, b4_a, b5_a = jtag.read_fps_pmu_snapshot()
+            b0_a, b4_a, b5_a, b6_a = jtag.read_fps_pmu_snapshot()
             va = decode_video_fps(b4_a)
             pa = decode_pmu(b5_a)
+            fa = decode_flush_pmu(b6_a)
             ins_a = b0_a[4]
             samples = []
             for i in range(args.fps):
                 time.sleep(1.0)
                 t1 = time.monotonic()
-                b0_b, b4_b, b5_b = jtag.read_fps_pmu_snapshot()
+                b0_b, b4_b, b5_b, b6_b = jtag.read_fps_pmu_snapshot()
                 vb = decode_video_fps(b4_b)
                 pb = decode_pmu(b5_b)
+                fb = decode_flush_pmu(b6_b)
                 dt = t1 - t0
                 d_ins = (b0_b[4] - ins_a) & 0xFFFFFFFF
                 d_uniq = (vb["uniq_tot"] - va["uniq_tot"]) & 0xFFFFFFFF
                 d_vs = (vb["vs_tot"] - va["vs_tot"]) & 0x3FFFF
-                samples.append((dt, d_uniq, d_vs, d_ins, vb, pb))
+                samples.append((dt, d_uniq, d_vs, d_ins, vb, pb, fb))
                 pmu_s = ""
                 if pa and pb:
                     dc = max((pb["cyc"] - pa["cyc"]) & 0xFFFFFFFF, 1)
@@ -580,7 +612,7 @@ def main():
                       f"1s_uniq={vb['uniq_fps']:2d}fps 1s_vs={vb['vs_fps']:2d}Hz | "
                       f"avg_uniq={d_uniq/dt:5.2f}fps avg_vs={d_vs/dt:5.2f}Hz mips={d_ins/dt/1e6:6.2f}{pmu_s}", flush=True)
             if samples:
-                dt, d_uniq, d_vs, d_ins, vb, pb = samples[-1]
+                dt, d_uniq, d_vs, d_ins, vb, pb, fb = samples[-1]
                 print(f"=== SUMMARY ({dt:.2f}s): avg_uniq_fps={d_uniq/dt:.2f} fps  avg_vs={d_vs/dt:.2f} Hz  "
                       f"avg_mips={d_ins/dt/1e6:.2f} MIPS  HDMI={vb['disp_w']}x{vb['disp_h']}@{vb['scale']}x+({vb['left']},{vb['top']}) ===")
                 if pa and pb:
@@ -593,6 +625,9 @@ def main():
                     dfl = (pb["flush"] - pa["flush"]) & 0xFFFFFFFF
                     print(f"=== PMU ({pb['mhz']:.1f} MHz): IPC={d_ins/dc:.3f}  L1D_miss={100*dl1/dc:.1f}%  L2_DDR4={100*dl2/dc:.1f}%  "
                           f"TLB_walk={100*dtl/dc:.1f}%  UC_hit={100*duc/dc:.1f}%  Flush={100*dfl/dc:.1f}%  HUM_hits={dhm:,} ({dhm/dt/1e3:.1f}k/s) ===")
+                    fl_line = fmt_flush_breakdown(fa, fb, dc, d_ins)
+                    if fl_line:
+                        print(fl_line)
         if args.soft_reset:
             jtag.user4_xfer(0xA55A0001)
             time.sleep(0.05)

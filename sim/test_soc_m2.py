@@ -626,7 +626,7 @@ def test_t4_s3_lfb_kbd_opl3():
 
         t0 = time.time()
         r = subprocess.run([
-            TB_SOC, "--disk", img, "--dump-dir", fdir, "--snap-every", "2",
+            TB_SOC, "--disk", img, "--dump-dir", fdir, "--snap-every", "1",
             "--key", "18000000:1c", "--key", "18050000:f0", "--key", "18100000:1c",
             "--max-cycles", "26000000", "--report-every", "10000000", "--no-post"
         ], cwd=ROOT, capture_output=True, text=True)

@@ -62,6 +62,13 @@ module mmu_tlb #(
   output logic [19:0] d_st_pfn1,
   output logic [19:0] d_st_pfn_p1,    // pre-added PFN+1 (kills post-TLB 32b/20b CARRY8!)
 
+  // Port 3B: Non-Flushing 2-Cycle Speculative L2 S-TLB -> L1 D-TLB Refill (v6.3!)
+  input  logic        spec_d_req,     // 1-cycle registered launch pulse from EXM AGU
+  input  logic [31:0] spec_d_vaddr,
+  input  logic        spec_d_wr,
+  output logic        spec_d_done,    // 1-cycle pulse (EVERY spec_d_req gets 1 done!)
+  output logic        spec_d_hit,     // 1 with spec_d_done -> installed in L1 D-TLB!
+
   // Port 4: ROB-Head Data Walk (from u_be when EXC_TLB_WALK reaches ROB head + sys_drain_rdy)
   input  logic        dw_req,         // 1-cycle launch pulse
   input  logic [31:0] dw_vaddr,
@@ -111,10 +118,45 @@ module mmu_tlb #(
   tlb_entry_t if_utlb_q [0:ITLB_ENTRIES-1];
   logic [$clog2(ITLB_ENTRIES)-1:0] if_utlb_rr_q;
 
-  // 16-entry L1 D-TLB + pre-computed PFN+1 + 2-entry Cross-Page Companion Latch
+  // 16-entry L1 D-TLB + pre-computed PFN+1 + 15-bit Tree-PLRU + 2-entry Cross-Page Companion Latch
   tlb_entry_t  dtlb [0:DTLB_ENTRIES-1];
   logic [19:0] dtlb_pfn_p1 [0:DTLB_ENTRIES-1];
-  logic [$clog2(DTLB_ENTRIES)-1:0] dtlb_rr_q;
+  logic [14:0] dtlb_plru_q;
+  logic [DTLB_ENTRIES-1:0] ld_ok_vec_q, st_ok_vec_q;
+  logic        spec_d_chk_v_q, spec_d_wr_q;
+  logic [31:0] spec_d_va_q;
+  logic        dw_busy_q, mmu_hold_l1d_q;
+
+  function automatic logic [3:0] enc16_oh(input logic [15:0] v);
+    logic [3:0] idx;
+    idx[3] = |v[15:8];
+    idx[2] = (|v[15:12]) | (|v[7:4]);
+    idx[1] = v[15] | v[14] | v[11] | v[10] | v[7] | v[6] | v[3] | v[2];
+    idx[0] = v[15] | v[13] | v[11] | v[9]  | v[7] | v[5] | v[3] | v[1];
+    return idx;
+  endfunction
+
+  function automatic logic [14:0] dtlb_upd_plru(input logic [14:0] p, input logic [3:0] w);
+    logic [14:0] n;
+    n = p;
+    n[0]                   = ~w[3];
+    n[4'd1 + {3'd0, w[3]}] = ~w[2];
+    n[4'd3 + {2'd0, w[3:2]}] = ~w[1];
+    n[4'd7 + {1'd0, w[3:1]}] = ~w[0];
+    return n;
+  endfunction
+
+  function automatic logic [3:0] dtlb_pick_vic(input logic [15:0] v_mask, input logic [14:0] p);
+    logic b3, b2, b1, b0;
+    for (int i = 0; i < 16; i++) begin
+      if (!v_mask[i]) return 4'(i);
+    end
+    b3 = p[0];
+    b2 = b3 ? p[2] : p[1];
+    b1 = p[4'd3 + {2'd0, b3, b2}];
+    b0 = p[4'd7 + {1'd0, b3, b2, b1}];
+    return {b3, b2, b1, b0};
+  endfunction
 
   typedef struct packed {
     logic        valid;
@@ -213,19 +255,26 @@ module mmu_tlb #(
   wire is_cpl3 = (cpl == 2'd3);
 
   // --------------------------------------------------------------------------
-  // 1. 16-Entry 0-Cycle Fetch I-TLB Lookup
+  // 1. 16-Entry 0-Cycle Fetch I-TLB Lookup (C4A: explicit 2-level 4x4 balanced OR-tree!)
   // --------------------------------------------------------------------------
   logic [ITLB_ENTRIES-1:0] if_utlb_m_vec;
   logic [19:0]             if_utlb_pfn_c;
   always_comb begin
+    logic [19:0] if_grp [0:3];
     if_utlb_m_vec = '0;
-    if_utlb_pfn_c = 20'd0;
-    for (int k = 0; k < ITLB_ENTRIES; k++) begin
-      if_utlb_m_vec[k] = tlb_match(if_utlb_q[k], if_vaddr[31:12]) && (!is_cpl3 || if_utlb_q[k].u);
-      if (if_utlb_m_vec[k]) if_utlb_pfn_c |= tlb_pfn_eff(if_utlb_q[k], if_vaddr[31:12]);
+    for (int g = 0; g < 4; g++) begin
+      if_grp[g] = 20'd0;
+      for (int s = 0; s < 4; s++) begin
+        int k;
+        k = g * 4 + s;
+        if_utlb_m_vec[k] = tlb_match(if_utlb_q[k], if_vaddr[31:12]) && (!is_cpl3 || if_utlb_q[k].u);
+        if (if_utlb_m_vec[k]) if_grp[g] |= tlb_pfn_eff(if_utlb_q[k], if_vaddr[31:12]);
+      end
     end
+    if_utlb_pfn_c = if_grp[0] | if_grp[1] | if_grp[2] | if_grp[3];
   end
-  assign if_utlb_hit = !pg_en || (|if_utlb_m_vec);
+  assign if_utlb_hit = !pg_en || (|if_utlb_m_vec[3:0]) || (|if_utlb_m_vec[7:4]) ||
+                       (|if_utlb_m_vec[11:8]) || (|if_utlb_m_vec[15:12]);
   assign if_paddr    = !pg_en ? if_vaddr : {if_utlb_pfn_c, if_vaddr[11:0]};
 
   // Speculative 1-cycle registered S-TLB probe & registered Fetch-Miss pipeline (kills Path #5 u_l1i/u_bpu->u_mmu!)
@@ -236,9 +285,9 @@ module mmu_tlb #(
   logic [31:0] stlb_va_w;
 
   // --------------------------------------------------------------------------
-  // 2. Dual-Port 16-Entry 1-Hot D-TLB Parallel Lookup (EXM Load & Store + PFN+1)
+  // 2. Dual-Port 16-Entry 1-Hot D-TLB Parallel Lookup (C4A: 2-level 4x4 balanced OR-trees!)
   // --------------------------------------------------------------------------
-  logic [DTLB_ENTRIES-1:0] ld_ok_vec, st_ok_vec, sys_ok_vec;
+  logic [DTLB_ENTRIES-1:0] ld_ok_vec, st_ok_vec, sys_ok_vec, dtlb_v_vec;
   logic [19:0] ld_pfn_c, ld_pfn_p1_c, ld_pfn1_c;
   logic [19:0] st_pfn_c, st_pfn_p1_c, st_pfn1_c;
   logic [19:0] sys_pfn_c;
@@ -253,30 +302,46 @@ module mmu_tlb #(
   wire       st_vpn_lo_all1 = &d_st_vaddr[21:12];
 
   always_comb begin
-    ld_ok_vec     = '0; ld_pfn_c  = 20'd0; ld_pfn_p1_c = 20'd0; ld_cross_ok_c = 1'b0; ld_pfn1_c = 20'd0;
-    st_ok_vec     = '0; st_pfn_c  = 20'd0; st_pfn_p1_c = 20'd0; st_cross_ok_c = 1'b0; st_pfn1_c = 20'd0;
-    sys_ok_vec    = '0; sys_pfn_c = 20'd0;
+    logic [19:0] ld_g [0:3], ld_p1_g [0:3];
+    logic [19:0] st_g [0:3], st_p1_g [0:3];
+    logic [19:0] sy_g [0:3];
+    ld_ok_vec     = '0; ld_cross_ok_c = 1'b0; ld_pfn1_c = 20'd0;
+    st_ok_vec     = '0; st_cross_ok_c = 1'b0; st_pfn1_c = 20'd0;
+    sys_ok_vec    = '0; dtlb_v_vec    = '0;
 
-    for (int i = 0; i < DTLB_ENTRIES; i++) begin
-      logic lm, sm, ym;
-      lm = tlb_match(dtlb[i], d_ld_vaddr[31:12]) && (!is_cpl3 || dtlb[i].u);
-      sm = tlb_match(dtlb[i], d_st_vaddr[31:12]) && (!is_cpl3 || dtlb[i].u) &&
-           (dtlb[i].rw || (!is_cpl3 && !cr0_wp)) && dtlb[i].d;
-      ym = tlb_match(dtlb[i], w_vaddr_q[31:12]) && (!w_user_q || dtlb[i].u) &&
-           (!w_wr_q || ((dtlb[i].rw || (!w_user_q && !cr0_wp)) && dtlb[i].d));
-      ld_ok_vec[i]  = lm;
-      st_ok_vec[i]  = sm;
-      sys_ok_vec[i] = ym;
-      if (lm) begin
-        ld_pfn_c    |= tlb_pfn_eff(dtlb[i], d_ld_vaddr[31:12]);
-        ld_pfn_p1_c |= tlb_pfn_p1_eff(dtlb[i], dtlb_pfn_p1[i], ld_vpn_lo_p1, ld_vpn_lo_all1);
+    for (int g = 0; g < 4; g++) begin
+      ld_g[g]    = 20'd0; ld_p1_g[g] = 20'd0;
+      st_g[g]    = 20'd0; st_p1_g[g] = 20'd0;
+      sy_g[g]    = 20'd0;
+      for (int s = 0; s < 4; s++) begin
+        int   i;
+        logic lm, sm, ym;
+        i = g * 4 + s;
+        dtlb_v_vec[i] = dtlb[i].valid;
+        lm = tlb_match(dtlb[i], d_ld_vaddr[31:12]) && (!is_cpl3 || dtlb[i].u);
+        sm = tlb_match(dtlb[i], d_st_vaddr[31:12]) && (!is_cpl3 || dtlb[i].u) &&
+             (dtlb[i].rw || (!is_cpl3 && !cr0_wp)) && dtlb[i].d;
+        ym = tlb_match(dtlb[i], w_vaddr_q[31:12]) && (!w_user_q || dtlb[i].u) &&
+             (!w_wr_q || ((dtlb[i].rw || (!w_user_q && !cr0_wp)) && dtlb[i].d));
+        ld_ok_vec[i]  = lm;
+        st_ok_vec[i]  = sm;
+        sys_ok_vec[i] = ym;
+        if (lm) begin
+          ld_g[g]    |= tlb_pfn_eff(dtlb[i], d_ld_vaddr[31:12]);
+          ld_p1_g[g] |= tlb_pfn_p1_eff(dtlb[i], dtlb_pfn_p1[i], ld_vpn_lo_p1, ld_vpn_lo_all1);
+        end
+        if (sm) begin
+          st_g[g]    |= tlb_pfn_eff(dtlb[i], d_st_vaddr[31:12]);
+          st_p1_g[g] |= tlb_pfn_p1_eff(dtlb[i], dtlb_pfn_p1[i], st_vpn_lo_p1, st_vpn_lo_all1);
+        end
+        if (ym) sy_g[g] |= tlb_pfn_eff(dtlb[i], w_vaddr_q[31:12]);
       end
-      if (sm) begin
-        st_pfn_c    |= tlb_pfn_eff(dtlb[i], d_st_vaddr[31:12]);
-        st_pfn_p1_c |= tlb_pfn_p1_eff(dtlb[i], dtlb_pfn_p1[i], st_vpn_lo_p1, st_vpn_lo_all1);
-      end
-      if (ym) sys_pfn_c |= tlb_pfn_eff(dtlb[i], w_vaddr_q[31:12]);
     end
+    ld_pfn_c    = ld_g[0]    | ld_g[1]    | ld_g[2]    | ld_g[3];
+    ld_pfn_p1_c = ld_p1_g[0] | ld_p1_g[1] | ld_p1_g[2] | ld_p1_g[3];
+    st_pfn_c    = st_g[0]    | st_g[1]    | st_g[2]    | st_g[3];
+    st_pfn_p1_c = st_p1_g[0] | st_p1_g[1] | st_p1_g[2] | st_p1_g[3];
+    sys_pfn_c   = sy_g[0]    | sy_g[1]    | sy_g[2]    | sy_g[3];
 
     for (int c = 0; c < 2; c++) begin
       if (cross_q[c].valid && (cross_q[c].vpn0 == d_ld_vaddr[31:12]) &&
@@ -294,9 +359,10 @@ module mmu_tlb #(
     end
   end
 
-  wire ld_perm_ok_w  = |ld_ok_vec;
-  wire st_perm_ok_w  = |st_ok_vec;
-  wire sys_perm_ok_w = |sys_ok_vec;
+  wire [3:0] dtlb_vic_c = dtlb_pick_vic(dtlb_v_vec, dtlb_plru_q);
+  wire ld_perm_ok_w  = (|ld_ok_vec[3:0])  | (|ld_ok_vec[7:4])  | (|ld_ok_vec[11:8])  | (|ld_ok_vec[15:12]);
+  wire st_perm_ok_w  = (|st_ok_vec[3:0])  | (|st_ok_vec[7:4])  | (|st_ok_vec[11:8])  | (|st_ok_vec[15:12]);
+  wire sys_perm_ok_w = (|sys_ok_vec[3:0]) | (|sys_ok_vec[7:4]) | (|sys_ok_vec[11:8]) | (|sys_ok_vec[15:12]);
 
   assign d_ld_ok     = !pg_en || (ld_perm_ok_w && (!d_ld_cross || ld_cross_ok_c));
   assign d_ld_paddr  = !pg_en ? d_ld_vaddr : {ld_pfn_c, d_ld_vaddr[11:0]};
@@ -338,9 +404,9 @@ module mmu_tlb #(
   cli_t        cli_q;
   logic        w_cross_q, w_no_alloc_q, if_aborted_q;
 
-  assign stlb_va_w = (pw_q == PW_IDLE) ? if_chk_va_q : w_vaddr_q;
+  assign stlb_va_w = (pw_q == PW_IDLE) ? (spec_d_chk_v_q ? spec_d_va_q : if_chk_va_q) : w_vaddr_q;
 
-  // S-TLB 4-Way Match Logic (valid when !stlb_scrub_q)
+  // S-TLB 4-Way Match Logic (valid when !stlb_scrub_q; 1-hot OR for C16 speed!)
   wire stlb_w0_val = !stlb_scrub_q && (stlb_r0_q.epoch != 4'd0) &&
                      ((stlb_r0_q.epoch == stlb_epoch_q) || (cr4_pge && stlb_r0_q.g));
   wire stlb_w1_val = !stlb_scrub_q && (stlb_r1_q.epoch != 4'd0) &&
@@ -355,17 +421,13 @@ module mmu_tlb #(
   wire stlb_m3_c   = stlb_w3_val && (stlb_r3_q.tag == stlb_va_w[31:21]);
   wire [3:0] stlb_mvec_c = {stlb_m3_c, stlb_m2_c, stlb_m1_c, stlb_m0_c};
   wire       stlb_hit_c  = |stlb_mvec_c;
-  wire [1:0] stlb_hway_c = stlb_m0_c ? 2'd0 : stlb_m1_c ? 2'd1 : stlb_m2_c ? 2'd2 : 2'd3;
+  wire [1:0] stlb_hway_c = {stlb_m2_c | stlb_m3_c, stlb_m1_c | stlb_m3_c};
   wire [1:0] stlb_vway_c = stlb_pick_vic(stlb_w0_val, stlb_w1_val, stlb_w2_val, stlb_w3_val, stlb_rplru_q);
-  stlb_entry_t stlb_e_c;
-  always_comb begin
-    case (stlb_hway_c)
-      2'd0:    stlb_e_c = stlb_r0_q;
-      2'd1:    stlb_e_c = stlb_r1_q;
-      2'd2:    stlb_e_c = stlb_r2_q;
-      default: stlb_e_c = stlb_r3_q;
-    endcase
-  end
+  wire [38:0] stlb_e_raw_c = (stlb_m0_c ? stlb_r0_raw_q : 39'd0) |
+                             (stlb_m1_c ? stlb_r1_raw_q : 39'd0) |
+                             (stlb_m2_c ? stlb_r2_raw_q : 39'd0) |
+                             (stlb_m3_c ? stlb_r3_raw_q : 39'd0);
+  wire stlb_entry_t stlb_e_c = stlb_entry_t'(stlb_e_raw_c);
 
   tlb_entry_t stlb_to_l1_c;
   assign stlb_to_l1_c = '{
@@ -375,9 +437,11 @@ module mmu_tlb #(
   };
   wire [19:0] stlb_to_l1_pfn_p1_c = stlb_e_c.pfn + 20'd1;
 
-  wire stlb_if_ok_c  = stlb_hit_c && (!is_cpl3 || stlb_e_c.u);
-  wire stlb_dw_ok_c  = stlb_hit_c && (!w_user_q || stlb_e_c.u) &&
-                       (!w_wr_q || ((stlb_e_c.rw || (!w_user_q && !cr0_wp)) && stlb_e_c.d));
+  wire stlb_if_ok_c     = stlb_hit_c && (!is_cpl3 || stlb_e_c.u);
+  wire stlb_spec_d_ok_c = stlb_hit_c && (!is_cpl3 || stlb_e_c.u) &&
+                          (!spec_d_wr_q || ((stlb_e_c.rw || (!is_cpl3 && !cr0_wp)) && stlb_e_c.d));
+  wire stlb_dw_ok_c     = stlb_hit_c && (!w_user_q || stlb_e_c.u) &&
+                          (!w_wr_q || ((stlb_e_c.rw || (!w_user_q && !cr0_wp)) && stlb_e_c.d));
 
   // Page 0 walked descriptors & physical addresses
   logic [31:0] p0_pde_pa_q, p0_pde_q;
@@ -395,14 +459,15 @@ module mmu_tlb #(
   logic [19:0] p1_pfn_q;
   logic        p1_need_pde_wb_q, p1_need_pte_wb_q;
 
-  assign dw_busy           = (pw_q != PW_IDLE) && (cli_q == CLI_DW);
+  // C5: Pure-FF dw_busy_q and mmu_hold_l1d_q (0-LUT output, cuts pw_q -> u_lsu/u_be cross-Pblock!)
+  assign dw_busy           = dw_busy_q;
   assign pmu_tlb_walk_busy = (pw_q != PW_IDLE);
-  assign mmu_hold_l1d      = (pw_q != PW_IDLE) && (pw_q != PW_SYS_CHK) &&
-                             (pw_q != PW_DW_CHK) && (pw_q != PW_IF_CHK) && (pw_q != PW_COMMIT);
+  assign mmu_hold_l1d      = mmu_hold_l1d_q;
 
   // Existing VPN slot search (prevent duplicate L1 TLB entries)
-  logic [31:0]                     exist_va_w;
-  assign exist_va_w = (pw_q == PW_IDLE) ? if_chk_va_q : w_vaddr_q;
+  logic [31:0]                     exist_va_w, dtlb_exist_va_w;
+  assign exist_va_w      = (pw_q == PW_IDLE) ? if_chk_va_q : w_vaddr_q;
+  assign dtlb_exist_va_w = (pw_q == PW_IDLE) ? spec_d_va_q : w_vaddr_q;
   logic                            dtlb_exist0_c, cross_exist_c, utlb_exist_c;
   logic [$clog2(DTLB_ENTRIES)-1:0] dtlb_exist0_i_c;
   logic                            cross_exist_i_c;
@@ -424,8 +489,8 @@ module mmu_tlb #(
     for (int i = 0; i < DTLB_ENTRIES; i++) begin
       if (dtlb[i].valid &&
           ((dtlb[i].is_4m || ((pw_q == PW_COMMIT) && p0_is4m_q))
-            ? (dtlb[i].vpn[19:10] == w_vaddr_q[31:22])
-            : (dtlb[i].vpn == w_vaddr_q[31:12]))) begin
+            ? (dtlb[i].vpn[19:10] == dtlb_exist_va_w[31:22])
+            : (dtlb[i].vpn == dtlb_exist_va_w[31:12]))) begin
         dtlb_exist0_c   = 1'b1;
         dtlb_exist0_i_c = i[$clog2(DTLB_ENTRIES)-1:0];
       end
@@ -448,10 +513,11 @@ module mmu_tlb #(
   always_comb begin
     logic [1:0] wr_way;
     wr_way = 2'd0;
-    // Read address mux (matches PW_IDLE priority so BRAM output aligns with *_CHK!)
+    // Read address mux (matches PW_IDLE priority so BRAM output aligns with *_CHK & spec_d!)
     if (pw_q == PW_IDLE) begin
       if (sys_tr_req && !sys_tr_ack && !sys_tr_fault && pg_en) stlb_ridx_c = sys_tr_vaddr[20:12];
       else if (dw_req && pg_en)                                stlb_ridx_c = dw_vaddr[20:12];
+      else if (spec_d_req && pg_en)                            stlb_ridx_c = spec_d_vaddr[20:12];
       else                                                     stlb_ridx_c = if_mva_q[20:12];
     end else begin
       stlb_ridx_c = w_vaddr_q[20:12];
@@ -497,7 +563,8 @@ module mmu_tlb #(
                          pfn: p0_pfn_q, u: p0_u_q, rw: p0_rw_q, d: p0_d_q};
       stlb_plru_we_c = 1'b1;
       stlb_plru_wd_c = stlb_next_plru(stlb_saved_plru_q, wr_way);
-    end else if (((pw_q == PW_IDLE) && pg_en && if_chk_v_q && stlb_if_ok_c) ||
+    end else if (((pw_q == PW_IDLE) && pg_en && spec_d_chk_v_q && stlb_spec_d_ok_c) ||
+                 ((pw_q == PW_IDLE) && pg_en && if_chk_v_q && stlb_if_ok_c) ||
                  ((pw_q == PW_IF_CHK) && !(if_aborted_q || if_abort) && stlb_if_ok_c) ||
                  ((pw_q == PW_DW_CHK) && !w_cross_q && stlb_dw_ok_c) ||
                  ((pw_q == PW_SYS_CHK) && !sys_perm_ok_w && stlb_dw_ok_c)) begin
@@ -535,7 +602,16 @@ module mmu_tlb #(
         dtlb[i]        <= '0;
         dtlb_pfn_p1[i] <= 20'd0;
       end
-      dtlb_rr_q        <= '0;
+      dtlb_plru_q      <= 15'd0;
+      ld_ok_vec_q      <= '0;
+      st_ok_vec_q      <= '0;
+      spec_d_chk_v_q   <= 1'b0;
+      spec_d_wr_q      <= 1'b0;
+      spec_d_va_q      <= 32'd0;
+      spec_d_done      <= 1'b0;
+      spec_d_hit       <= 1'b0;
+      dw_busy_q        <= 1'b0;
+      mmu_hold_l1d_q   <= 1'b0;
       cross_q[0]       <= '0;
       cross_q[1]       <= '0;
       cross_rr_q       <= 1'b0;
@@ -573,11 +649,24 @@ module mmu_tlb #(
     end else begin
       // Clear 1-cycle output pulses
       if_pf_pulse  <= 1'b0;
+      spec_d_done  <= 1'b0;
+      spec_d_hit   <= 1'b0;
       dw_done      <= 1'b0;
       dw_fault     <= 1'b0;
       sys_tr_ack   <= 1'b0;
       sys_tr_fault <= 1'b0;
       ptw_mem_req  <= 1'b0;
+
+      // 1-cycle lagged D-TLB hit PLRU tracking (0 ps on EXM C4 path!)
+      ld_ok_vec_q  <= pg_en ? ld_ok_vec : '0;
+      st_ok_vec_q  <= pg_en ? st_ok_vec : '0;
+      begin
+        logic [14:0] np;
+        np = dtlb_plru_q;
+        if (|ld_ok_vec_q) np = dtlb_upd_plru(np, enc16_oh(ld_ok_vec_q));
+        if (|st_ok_vec_q) np = dtlb_upd_plru(np, enc16_oh(st_ok_vec_q));
+        dtlb_plru_q <= np;
+      end
 
       // Background 512-cycle S-TLB scrub (only on reset, flush_global, or 15th CR3 wrap!)
       if (stlb_scrub_q) begin
@@ -592,8 +681,13 @@ module mmu_tlb #(
 
       // Global or CR3 TLB Flush
       if (flush_global || flush_all) begin
-        if_chk_v_q <= 1'b0;
-        if_mreq_q  <= 1'b0;
+        if_chk_v_q     <= 1'b0;
+        if_mreq_q      <= 1'b0;
+        spec_d_chk_v_q <= 1'b0;
+        if (spec_d_chk_v_q || spec_d_req) begin
+          spec_d_done <= 1'b1;
+          spec_d_hit  <= 1'b0;
+        end
         for (int k = 0; k < ITLB_ENTRIES; k++) begin
           if (flush_global || !cr4_pge || !if_utlb_q[k].g) if_utlb_q[k].valid <= 1'b0;
         end
@@ -602,9 +696,11 @@ module mmu_tlb #(
         end
         cross_q[0].valid <= 1'b0;
         cross_q[1].valid <= 1'b0;
-        pw_q         <= PW_IDLE;
-        cli_q        <= CLI_NONE;
-        if_aborted_q <= 1'b0;
+        pw_q           <= PW_IDLE;
+        cli_q          <= CLI_NONE;
+        dw_busy_q      <= 1'b0;
+        mmu_hold_l1d_q <= 1'b0;
+        if_aborted_q   <= 1'b0;
         if (flush_global || (stlb_epoch_q == 4'd15)) begin
           stlb_scrub_q     <= 1'b1;
           stlb_scrub_cnt_q <= 9'd0;
@@ -614,8 +710,13 @@ module mmu_tlb #(
           stlb_epoch_q <= stlb_epoch_q + 4'd1;
         end
       end else if (invlpg_en) begin
-        if_chk_v_q <= 1'b0;
-        if_mreq_q  <= 1'b0;
+        if_chk_v_q     <= 1'b0;
+        if_mreq_q      <= 1'b0;
+        spec_d_chk_v_q <= 1'b0;
+        if (spec_d_chk_v_q || spec_d_req) begin
+          spec_d_done <= 1'b1;
+          spec_d_hit  <= 1'b0;
+        end
         for (int k = 0; k < ITLB_ENTRIES; k++) begin
           if (tlb_match(if_utlb_q[k], invlpg_vaddr[31:12])) if_utlb_q[k].valid <= 1'b0;
         end
@@ -629,6 +730,33 @@ module mmu_tlb #(
         if ((pw_q != PW_IDLE) && (cli_q == CLI_IF) && if_abort)
           if_aborted_q <= 1'b1;
 
+        // Non-Flushing 2-Cycle Speculative L2 S-TLB -> L1 D-TLB Refill (v6.3!)
+        // Invariant: EVERY spec_d_req pulse produces EXACTLY ONE spec_d_done pulse (1 or 2c later)!
+        spec_d_chk_v_q <= 1'b0;
+        if (spec_d_chk_v_q) begin
+          spec_d_done <= 1'b1;
+          if (pg_en && (pw_q == PW_IDLE) && stlb_spec_d_ok_c) begin
+            logic [3:0] ins_i;
+            ins_i                  = dtlb_exist0_c ? dtlb_exist0_i_c : dtlb_vic_c;
+            dtlb[ins_i]           <= stlb_to_l1_c;
+            dtlb_pfn_p1[ins_i]    <= stlb_to_l1_pfn_p1_c;
+            dtlb_plru_q           <= dtlb_upd_plru(dtlb_plru_q, ins_i);
+            spec_d_hit            <= 1'b1;
+          end else begin
+            spec_d_hit            <= 1'b0;
+          end
+        end
+        if (spec_d_req) begin
+          if (pg_en && (pw_q == PW_IDLE) && !(sys_tr_req && !sys_tr_ack && !sys_tr_fault) && !dw_req && !spec_d_chk_v_q) begin
+            spec_d_chk_v_q <= 1'b1;
+            spec_d_va_q    <= spec_d_vaddr;
+            spec_d_wr_q    <= spec_d_wr;
+          end else begin
+            spec_d_done    <= 1'b1;
+            spec_d_hit     <= 1'b0;
+          end
+        end
+
         // Register I-TLB miss handshake (kills cross-Pblock u_l1i/u_bpu -> u_mmu Path #5!)
         if_mreq_q <= pg_en && if_miss_req && !if_abort && (pw_q == PW_IDLE) && !if_chk_v_q;
         if_drn_q  <= if_pipe_drained;
@@ -636,7 +764,7 @@ module mmu_tlb #(
 
         // 1-cycle speculative 2048-entry L2 S-TLB -> 16-entry Fetch I-TLB refill (ZERO drain!)
         if_chk_v_q  <= pg_en && if_mreq_q && !if_drn_q && !if_abort && (pw_q == PW_IDLE) &&
-                       !(sys_tr_req && !sys_tr_ack && !sys_tr_fault) && !dw_req;
+                       !(sys_tr_req && !sys_tr_ack && !sys_tr_fault) && !dw_req && !spec_d_req;
         if_chk_va_q <= if_mva_q;
         if (pg_en && if_chk_v_q && (pw_q == PW_IDLE) && stlb_if_ok_c) begin
           if (utlb_exist_c) if_utlb_q[utlb_exist_i_c] <= stlb_to_l1_c;
@@ -660,15 +788,16 @@ module mmu_tlb #(
                 pw_q         <= PW_SYS_CHK;
               end
             end else if (dw_req && pg_en) begin
-              // Priority 2: ROB-head D-TLB miss -> probe 512-entry S-TLB first!
+              // Priority 2: ROB-head D-TLB miss -> probe 2048-entry S-TLB first!
               cli_q        <= CLI_DW;
+              dw_busy_q    <= 1'b1;
               w_vaddr_q    <= dw_vaddr;
               w_wr_q       <= dw_is_wr;
               w_user_q     <= is_cpl3;
               w_cross_q    <= dw_is_cross;
               w_no_alloc_q <= 1'b0;
               pw_q         <= PW_DW_CHK;
-            end else if (pg_en && if_mreq_q && if_drn_q && !if_abort) begin
+            end else if (pg_en && if_mreq_q && if_drn_q && !if_abort && !spec_d_req) begin
               // Priority 3: Non-speculative Fetch S-TLB check / miss walk (from pure-FF if_mreq_q!)
               cli_q        <= CLI_IF;
               w_vaddr_q    <= if_mva_q;
@@ -694,25 +823,23 @@ module mmu_tlb #(
               cli_q        <= CLI_NONE;
             end else if (stlb_dw_ok_c) begin
               if (!w_no_alloc_q) begin
-                if (dtlb_exist0_c) begin
-                  dtlb[dtlb_exist0_i_c]        <= stlb_to_l1_c;
-                  dtlb_pfn_p1[dtlb_exist0_i_c] <= stlb_to_l1_pfn_p1_c;
-                end else begin
-                  dtlb[dtlb_rr_q]        <= stlb_to_l1_c;
-                  dtlb_pfn_p1[dtlb_rr_q] <= stlb_to_l1_pfn_p1_c;
-                  dtlb_rr_q              <= dtlb_rr_q + 1'b1;
-                end
+                logic [3:0] ins_i;
+                ins_i                = dtlb_exist0_c ? dtlb_exist0_i_c : dtlb_vic_c;
+                dtlb[ins_i]         <= stlb_to_l1_c;
+                dtlb_pfn_p1[ins_i]  <= stlb_to_l1_pfn_p1_c;
+                dtlb_plru_q         <= dtlb_upd_plru(dtlb_plru_q, ins_i);
               end
               sys_tr_ack   <= 1'b1;
               sys_tr_paddr <= {stlb_e_c.pfn, w_vaddr_q[11:0]};
               pw_q         <= PW_IDLE;
               cli_q        <= CLI_NONE;
             end else begin
-              p0_pde_pa_q  <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
-              ptw_mem_req  <= 1'b1;
-              ptw_mem_wr   <= 1'b0;
-              ptw_mem_addr <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
-              pw_q         <= PW_PDE_RD;
+              p0_pde_pa_q    <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
+              ptw_mem_req    <= 1'b1;
+              ptw_mem_wr     <= 1'b0;
+              ptw_mem_addr   <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
+              mmu_hold_l1d_q <= 1'b1;
+              pw_q           <= PW_PDE_RD;
             end
           end
 
@@ -722,23 +849,22 @@ module mmu_tlb #(
             stlb_vic_way_q    <= stlb_vway_c;
             stlb_saved_plru_q <= stlb_rplru_q;
             if (!w_cross_q && stlb_dw_ok_c) begin
-              if (dtlb_exist0_c) begin
-                dtlb[dtlb_exist0_i_c]        <= stlb_to_l1_c;
-                dtlb_pfn_p1[dtlb_exist0_i_c] <= stlb_to_l1_pfn_p1_c;
-              end else begin
-                dtlb[dtlb_rr_q]        <= stlb_to_l1_c;
-                dtlb_pfn_p1[dtlb_rr_q] <= stlb_to_l1_pfn_p1_c;
-                dtlb_rr_q              <= dtlb_rr_q + 1'b1;
-              end
-              dw_done <= 1'b1;
-              pw_q    <= PW_IDLE;
-              cli_q   <= CLI_NONE;
+              logic [3:0] ins_i;
+              ins_i                = dtlb_exist0_c ? dtlb_exist0_i_c : dtlb_vic_c;
+              dtlb[ins_i]         <= stlb_to_l1_c;
+              dtlb_pfn_p1[ins_i]  <= stlb_to_l1_pfn_p1_c;
+              dtlb_plru_q         <= dtlb_upd_plru(dtlb_plru_q, ins_i);
+              dw_done             <= 1'b1;
+              dw_busy_q           <= 1'b0;
+              pw_q                <= PW_IDLE;
+              cli_q               <= CLI_NONE;
             end else begin
-              p0_pde_pa_q  <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
-              ptw_mem_req  <= 1'b1;
-              ptw_mem_wr   <= 1'b0;
-              ptw_mem_addr <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
-              pw_q         <= PW_PDE_RD;
+              p0_pde_pa_q    <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
+              ptw_mem_req    <= 1'b1;
+              ptw_mem_wr     <= 1'b0;
+              ptw_mem_addr   <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
+              mmu_hold_l1d_q <= 1'b1;
+              pw_q           <= PW_PDE_RD;
             end
           end
 
@@ -757,11 +883,12 @@ module mmu_tlb #(
               pw_q  <= PW_IDLE;
               cli_q <= CLI_NONE;
             end else begin
-              p0_pde_pa_q  <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
-              ptw_mem_req  <= 1'b1;
-              ptw_mem_wr   <= 1'b0;
-              ptw_mem_addr <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
-              pw_q         <= PW_PDE_RD;
+              p0_pde_pa_q    <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
+              ptw_mem_req    <= 1'b1;
+              ptw_mem_wr     <= 1'b0;
+              ptw_mem_addr   <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
+              mmu_hold_l1d_q <= 1'b1;
+              pw_q           <= PW_PDE_RD;
             end
           end
 
@@ -781,20 +908,21 @@ module mmu_tlb #(
               p0_pde_q <= pde;
 
               if ((cli_q == CLI_IF) && (if_aborted_q || if_abort)) begin
-                if_aborted_q <= 1'b0;
-                pw_q         <= PW_IDLE;
-                cli_q        <= CLI_NONE;
+                if_aborted_q   <= 1'b0;
+                mmu_hold_l1d_q <= 1'b0;
+                pw_q           <= PW_IDLE;
+                cli_q          <= CLI_NONE;
               end else if (!pde_p) begin
                 logic [15:0] ec;
                 ec = {13'd0, w_user_q, w_wr_q, 1'b0};
                 if (cli_q == CLI_IF) begin
                   if_pf_pulse <= 1'b1; if_pf_cr2 <= w_vaddr_q; if_pf_err <= ec;
                 end else if (cli_q == CLI_DW) begin
-                  dw_done <= 1'b1; dw_fault <= 1'b1; dw_pf_cr2 <= w_vaddr_q; dw_pf_err <= ec;
+                  dw_done <= 1'b1; dw_fault <= 1'b1; dw_pf_cr2 <= w_vaddr_q; dw_pf_err <= ec; dw_busy_q <= 1'b0;
                 end else if (cli_q == CLI_SYS) begin
                   sys_tr_fault <= 1'b1; sys_tr_pf_cr2 <= w_vaddr_q; sys_tr_pf_err <= ec;
                 end
-                pw_q <= PW_IDLE; cli_q <= CLI_NONE;
+                mmu_hold_l1d_q <= 1'b0; pw_q <= PW_IDLE; cli_q <= CLI_NONE;
               end else if (pde_ps) begin
                 if (rsvd_flt || !u_ok || !w_ok) begin
                   logic [15:0] ec;
@@ -802,11 +930,11 @@ module mmu_tlb #(
                   if (cli_q == CLI_IF) begin
                     if_pf_pulse <= 1'b1; if_pf_cr2 <= w_vaddr_q; if_pf_err <= ec;
                   end else if (cli_q == CLI_DW) begin
-                    dw_done <= 1'b1; dw_fault <= 1'b1; dw_pf_cr2 <= w_vaddr_q; dw_pf_err <= ec;
+                    dw_done <= 1'b1; dw_fault <= 1'b1; dw_pf_cr2 <= w_vaddr_q; dw_pf_err <= ec; dw_busy_q <= 1'b0;
                   end else if (cli_q == CLI_SYS) begin
                     sys_tr_fault <= 1'b1; sys_tr_pf_cr2 <= w_vaddr_q; sys_tr_pf_err <= ec;
                   end
-                  pw_q <= PW_IDLE; cli_q <= CLI_NONE;
+                  mmu_hold_l1d_q <= 1'b0; pw_q <= PW_IDLE; cli_q <= CLI_NONE;
                 end else begin
                   p0_is4m_q        <= 1'b1;
                   p0_g_q           <= cr4_pge && pde[8];
@@ -829,7 +957,8 @@ module mmu_tlb #(
                     ptw_mem_wdata <= pde | 32'h0000_0020 | (w_wr_q ? 32'h0000_0040 : 32'd0);
                     pw_q          <= PW_PDE_WB;
                   end else begin
-                    pw_q          <= PW_COMMIT;
+                    mmu_hold_l1d_q <= 1'b0;
+                    pw_q           <= PW_COMMIT;
                   end
                 end
               end else begin
@@ -861,20 +990,21 @@ module mmu_tlb #(
               p0_pte_q    <= pte;
 
               if ((cli_q == CLI_IF) && (if_aborted_q || if_abort)) begin
-                if_aborted_q <= 1'b0;
-                pw_q         <= PW_IDLE;
-                cli_q        <= CLI_NONE;
+                if_aborted_q   <= 1'b0;
+                mmu_hold_l1d_q <= 1'b0;
+                pw_q           <= PW_IDLE;
+                cli_q          <= CLI_NONE;
               end else if (!pte_p || !u_ok || !w_ok) begin
                 logic [15:0] ec;
                 ec = {13'd0, w_user_q, w_wr_q, pte_p};
                 if (cli_q == CLI_IF) begin
                   if_pf_pulse <= 1'b1; if_pf_cr2 <= w_vaddr_q; if_pf_err <= ec;
                 end else if (cli_q == CLI_DW) begin
-                  dw_done <= 1'b1; dw_fault <= 1'b1; dw_pf_cr2 <= w_vaddr_q; dw_pf_err <= ec;
+                  dw_done <= 1'b1; dw_fault <= 1'b1; dw_pf_cr2 <= w_vaddr_q; dw_pf_err <= ec; dw_busy_q <= 1'b0;
                 end else if (cli_q == CLI_SYS) begin
                   sys_tr_fault <= 1'b1; sys_tr_pf_cr2 <= w_vaddr_q; sys_tr_pf_err <= ec;
                 end
-                pw_q <= PW_IDLE; cli_q <= CLI_NONE;
+                mmu_hold_l1d_q <= 1'b0; pw_q <= PW_IDLE; cli_q <= CLI_NONE;
               end else begin
                 p0_g_q           <= cr4_pge && pte[8];
                 p0_u_q           <= eff_u;
@@ -902,7 +1032,8 @@ module mmu_tlb #(
                   ptw_mem_wdata <= pte | 32'h0000_0020 | (w_wr_q ? 32'h0000_0040 : 32'd0);
                   pw_q          <= PW_PTE_WB;
                 end else begin
-                  pw_q          <= PW_COMMIT;
+                  mmu_hold_l1d_q <= 1'b0;
+                  pw_q           <= PW_COMMIT;
                 end
               end
             end else begin
@@ -926,12 +1057,14 @@ module mmu_tlb #(
               p1_pde_q <= pde;
 
               if (!pde_p || (pde_ps && (rsvd_flt || !u_ok || !w_ok))) begin
-                dw_done   <= 1'b1;
-                dw_fault  <= 1'b1;
-                dw_pf_cr2 <= p1_vaddr_w;
-                dw_pf_err <= {12'd0, (pde_p && rsvd_flt), w_user_q, w_wr_q, pde_p};
-                pw_q      <= PW_IDLE;
-                cli_q     <= CLI_NONE;
+                dw_done        <= 1'b1;
+                dw_fault       <= 1'b1;
+                dw_pf_cr2      <= p1_vaddr_w;
+                dw_pf_err      <= {12'd0, (pde_p && rsvd_flt), w_user_q, w_wr_q, pde_p};
+                dw_busy_q      <= 1'b0;
+                mmu_hold_l1d_q <= 1'b0;
+                pw_q           <= PW_IDLE;
+                cli_q          <= CLI_NONE;
               end else if (pde_ps) begin
                 p1_is4m_q        <= 1'b1;
                 p1_u_q           <= pde_u;
@@ -956,7 +1089,8 @@ module mmu_tlb #(
                   ptw_mem_wdata <= pde | 32'h0000_0020 | (w_wr_q ? 32'h0000_0040 : 32'd0);
                   pw_q          <= PW_P2_PDE_WB;
                 end else begin
-                  pw_q          <= PW_COMMIT;
+                  mmu_hold_l1d_q <= 1'b0;
+                  pw_q           <= PW_COMMIT;
                 end
               end else begin
                 p1_is4m_q    <= 1'b0;
@@ -987,12 +1121,14 @@ module mmu_tlb #(
               p1_pte_q <= pte;
 
               if (!pte_p || !u_ok || !w_ok) begin
-                dw_done   <= 1'b1;
-                dw_fault  <= 1'b1;
-                dw_pf_cr2 <= p1_vaddr_w;
-                dw_pf_err <= {13'd0, w_user_q, w_wr_q, pte_p};
-                pw_q      <= PW_IDLE;
-                cli_q     <= CLI_NONE;
+                dw_done        <= 1'b1;
+                dw_fault       <= 1'b1;
+                dw_pf_cr2      <= p1_vaddr_w;
+                dw_pf_err      <= {13'd0, w_user_q, w_wr_q, pte_p};
+                dw_busy_q      <= 1'b0;
+                mmu_hold_l1d_q <= 1'b0;
+                pw_q           <= PW_IDLE;
+                cli_q          <= CLI_NONE;
               end else begin
                 p1_u_q           <= eff_u;
                 p1_rw_q          <= eff_rw;
@@ -1021,7 +1157,8 @@ module mmu_tlb #(
                   ptw_mem_wdata <= pte | 32'h0000_0020 | (w_wr_q ? 32'h0000_0040 : 32'd0);
                   pw_q          <= PW_P2_PTE_WB;
                 end else begin
-                  pw_q          <= PW_COMMIT;
+                  mmu_hold_l1d_q <= 1'b0;
+                  pw_q           <= PW_COMMIT;
                 end
               end
             end else begin
@@ -1033,9 +1170,10 @@ module mmu_tlb #(
           PW_PDE_WB: begin
             if (ptw_mem_ack) begin
               if ((cli_q == CLI_IF) && (if_aborted_q || if_abort)) begin
-                if_aborted_q <= 1'b0;
-                pw_q         <= PW_IDLE;
-                cli_q        <= CLI_NONE;
+                if_aborted_q   <= 1'b0;
+                mmu_hold_l1d_q <= 1'b0;
+                pw_q           <= PW_IDLE;
+                cli_q          <= CLI_NONE;
               end else if (p0_need_pte_wb_q) begin
                 ptw_mem_req   <= 1'b1; ptw_mem_wr <= 1'b1;
                 ptw_mem_addr  <= p0_pte_pa_q;
@@ -1052,7 +1190,8 @@ module mmu_tlb #(
                 ptw_mem_wdata <= p1_pte_q | 32'h0000_0020 | (w_wr_q ? 32'h0000_0040 : 32'd0);
                 pw_q          <= PW_P2_PTE_WB;
               end else begin
-                pw_q          <= PW_COMMIT;
+                mmu_hold_l1d_q <= 1'b0;
+                pw_q           <= PW_COMMIT;
               end
             end else begin
               ptw_mem_req <= 1'b1;
@@ -1063,9 +1202,10 @@ module mmu_tlb #(
           PW_PTE_WB: begin
             if (ptw_mem_ack) begin
               if ((cli_q == CLI_IF) && (if_aborted_q || if_abort)) begin
-                if_aborted_q <= 1'b0;
-                pw_q         <= PW_IDLE;
-                cli_q        <= CLI_NONE;
+                if_aborted_q   <= 1'b0;
+                mmu_hold_l1d_q <= 1'b0;
+                pw_q           <= PW_IDLE;
+                cli_q          <= CLI_NONE;
               end else if (w_cross_q && p1_need_pde_wb_q) begin
                 ptw_mem_req   <= 1'b1; ptw_mem_wr <= 1'b1;
                 ptw_mem_addr  <= p1_pde_pa_q;
@@ -1077,7 +1217,8 @@ module mmu_tlb #(
                 ptw_mem_wdata <= p1_pte_q | 32'h0000_0020 | (w_wr_q ? 32'h0000_0040 : 32'd0);
                 pw_q          <= PW_P2_PTE_WB;
               end else begin
-                pw_q          <= PW_COMMIT;
+                mmu_hold_l1d_q <= 1'b0;
+                pw_q           <= PW_COMMIT;
               end
             end else begin
               ptw_mem_req <= 1'b1;
@@ -1093,7 +1234,8 @@ module mmu_tlb #(
                 ptw_mem_wdata <= p1_pte_q | 32'h0000_0020 | (w_wr_q ? 32'h0000_0040 : 32'd0);
                 pw_q          <= PW_P2_PTE_WB;
               end else begin
-                pw_q          <= PW_COMMIT;
+                mmu_hold_l1d_q <= 1'b0;
+                pw_q           <= PW_COMMIT;
               end
             end else begin
               ptw_mem_req <= 1'b1;
@@ -1103,7 +1245,8 @@ module mmu_tlb #(
           // ---- Cross-Page Page 1 PTE A/D Writeback ----
           PW_P2_PTE_WB: begin
             if (ptw_mem_ack) begin
-              pw_q <= PW_COMMIT;
+              mmu_hold_l1d_q <= 1'b0;
+              pw_q           <= PW_COMMIT;
             end else begin
               ptw_mem_req <= 1'b1;
             end
@@ -1134,22 +1277,19 @@ module mmu_tlb #(
                 end
               end else begin
                 if (!(cli_q == CLI_SYS && w_no_alloc_q)) begin
+                  logic [3:0] ins_i;
                   if (p0_is4m_q) begin
                     for (int i = 0; i < DTLB_ENTRIES; i++) begin
                       if (dtlb[i].valid && (dtlb[i].vpn[19:10] == w_vaddr_q[31:22]))
                         dtlb[i].valid <= 1'b0;
                     end
-                    dtlb[dtlb_rr_q]        <= ne0;
-                    dtlb_pfn_p1[dtlb_rr_q] <= ne0_pfn_p1;
-                    dtlb_rr_q              <= dtlb_rr_q + 1'b1;
-                  end else if (dtlb_exist0_c) begin
-                    dtlb[dtlb_exist0_i_c]        <= ne0;
-                    dtlb_pfn_p1[dtlb_exist0_i_c] <= ne0_pfn_p1;
+                    ins_i = dtlb_vic_c;
                   end else begin
-                    dtlb[dtlb_rr_q]        <= ne0;
-                    dtlb_pfn_p1[dtlb_rr_q] <= ne0_pfn_p1;
-                    dtlb_rr_q              <= dtlb_rr_q + 1'b1;
+                    ins_i = dtlb_exist0_c ? dtlb_exist0_i_c : dtlb_vic_c;
                   end
+                  dtlb[ins_i]        <= ne0;
+                  dtlb_pfn_p1[ins_i] <= ne0_pfn_p1;
+                  dtlb_plru_q        <= dtlb_upd_plru(dtlb_plru_q, ins_i);
                 end
                 if (w_cross_q) begin
                   cross_entry_t ce;
@@ -1165,11 +1305,13 @@ module mmu_tlb #(
                 end
               end
             end
-            pw_q  <= PW_IDLE;
-            cli_q <= CLI_NONE;
+            dw_busy_q      <= 1'b0;
+            mmu_hold_l1d_q <= 1'b0;
+            pw_q           <= PW_IDLE;
+            cli_q          <= CLI_NONE;
           end
 
-          default: pw_q <= PW_IDLE;
+          default: begin dw_busy_q <= 1'b0; mmu_hold_l1d_q <= 1'b0; pw_q <= PW_IDLE; end
         endcase
       end
     end

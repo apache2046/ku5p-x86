@@ -600,7 +600,7 @@ module x87_fpu (
   logic                  ds_is_sqrt, ds_sgn, ds_odd;
   logic [79:0]           ds_misc_a, ds_misc_b;
   logic [63:0]           ds_misc_ma_q;
-  logic signed [17:0]    ds_misc_ea_q;
+  logic signed [17:0]    ds_misc_ea_q, ds_misc_ksc_q;
   logic [64:0]           ds_misc_imp_q;
   logic [5:0]            ds_misc_fb_q;
   logic [1:0]            ds_misc_cc;
@@ -922,11 +922,23 @@ module x87_fpu (
           if (flush && flush_mask[ds_meta.rob_idx]) begin
             ds_st <= DS_IDLE;
           end else begin
-            logic [5:0] lza;
+            logic [5:0]         lza;
+            logic signed [17:0] eb_unb;
+            logic [63:0]        kb_mag;
             lza = clz64(ds_misc_a[63:0]);
             ds_misc_ma_q <= ds_misc_a[63:0] << lza;
             ds_misc_ea_q <= $signed({3'b0, (ds_misc_a[78:64] == 15'd0) ? 15'd1 : ds_misc_a[78:64]})
                             - 18'sd16383 - $signed({12'd0, lza});
+            // C15: Pre-compute FSCALE k_sc in parallel during DS_MISC_UNP (+2.5 ns, 0 extra cycles!)
+            eb_unb = $signed({3'b0, ds_misc_b[78:64]}) - 18'sd16383;
+            if (is_zero(ds_misc_b) || (eb_unb < 18'sd0))
+              ds_misc_ksc_q <= 18'sd0;
+            else if (eb_unb >= 18'sd16)
+              ds_misc_ksc_q <= ds_misc_b[79] ? -18'sd40000 : 18'sd40000;
+            else begin
+              kb_mag = ds_misc_b[63:0] >> (6'd63 - eb_unb[5:0]);
+              ds_misc_ksc_q <= ds_misc_b[79] ? -$signed({2'b0, kb_mag[15:0]}) : $signed({2'b0, kb_mag[15:0]});
+            end
             ds_st <= (ds_misc_cc == 2'd0) ? DS_MISC_FRND : DS_MISC;
           end
         end
@@ -1018,18 +1030,8 @@ module x87_fpu (
                 end else if (is_zero(ds_misc_a) || is_inf(ds_misc_a)) begin
                   mres = ds_misc_a;
                 end else begin
-                  logic signed [17:0] eb_unb, k_sc, new_eb;
-                  logic [63:0]        kb_mag;
-                  eb_unb = $signed({3'b0, ds_misc_b[78:64]}) - 18'sd16383;
-                  if (is_zero(ds_misc_b) || (eb_unb < 18'sd0))
-                    k_sc = 18'sd0;
-                  else if (eb_unb >= 18'sd16)
-                    k_sc = ds_misc_b[79] ? -18'sd40000 : 18'sd40000;
-                  else begin
-                    kb_mag = ds_misc_b[63:0] >> (6'd63 - eb_unb[5:0]);
-                    k_sc   = ds_misc_b[79] ? -$signed({2'b0, kb_mag[15:0]}) : $signed({2'b0, kb_mag[15:0]});
-                  end
-                  new_eb = ea_unb + 18'sd16383 + k_sc;
+                  logic signed [17:0] new_eb;
+                  new_eb = ea_unb + 18'sd16383 + ds_misc_ksc_q;
                   if (new_eb >= 18'sd32767)
                     mres = {sa, 15'h7FFF, 64'h8000_0000_0000_0000};
                   else if (new_eb <= 18'sd0) begin

@@ -13,8 +13,8 @@
 //   - Status LEDs (G26/G25) + Quiet 25 kHz / 30% Fan PWM (AE18)
 // ============================================================================
 module ku5p_pc_top #(
-  parameter real         SOC_CLK_DIV_F = 9.0,            // 1106.25 / 9.0 = 122.917 MHz (0-violation KU5P sign-off!)
-  parameter int          SOC_CLK_RATE  = 122_916_667,
+  parameter real         SOC_CLK_DIV_F = 9.375,          // 1500.0 / 9.375 = 160.000 MHz (integer VCO!)
+  parameter int          SOC_CLK_RATE  = 160_000_000,
   parameter logic [31:0] FPGA_IP       = 32'h0A_0A_17_F6, // 10.10.23.246 (unused static IP in 10.10.20.0/22)
   parameter logic [31:0] HOST_IP       = 32'h0A_0A_15_63, // 10.10.21.99  (default, auto-learned on INFO)
   parameter string       BIOS_256_HEX  = "../soc/firmware/boot0_pci_256.hex",
@@ -123,9 +123,9 @@ module ku5p_pc_top #(
 
   // ==========================================================================
   // 2. Clock Generation:
-  //    u_soc_mmcm  : 50 MHz * 22.125 = 1106.25 MHz VCO
-  //                  CLKOUT0 / SOC_CLK_DIV_F (7.375 -> 150.000 MHz SoC)
-  //                  CLKOUT1 / 45            (-> 24.583 MHz OPL3 audio, +0.03%)
+  //    u_soc_mmcm  : 50 MHz * 30.0 = 1500.000 MHz integer VCO (low-jitter!)
+  //                  CLKOUT0 / SOC_CLK_DIV_F (9.375 -> 160.000 MHz SoC)
+  //                  CLKOUT1 / 61            (-> 24.590 MHz OPL3 audio, +0.06%)
   //    u_hdmi_mmcm : 50 MHz / 2 * 59.375 = 1484.375 MHz VCO
   //                  CLKOUT0 / 20.0 -> 74.21875 MHz pix_clk (CEA-861 720p60)
   //                  CLKOUT1 / 4    -> 371.09375 MHz (5x) & /2 -> 185.547 MHz (2.5x)
@@ -136,9 +136,9 @@ module ku5p_pc_top #(
     .BANDWIDTH        ("OPTIMIZED"),
     .CLKIN1_PERIOD    (20.0),
     .DIVCLK_DIVIDE    (1),
-    .CLKFBOUT_MULT_F  (22.125),
+    .CLKFBOUT_MULT_F  (30.0),
     .CLKOUT0_DIVIDE_F (SOC_CLK_DIV_F),
-    .CLKOUT1_DIVIDE   (45),
+    .CLKOUT1_DIVIDE   (61),
     .STARTUP_WAIT     ("FALSE")
   ) u_soc_mmcm (
     .CLKIN1   (clk_50m),
@@ -521,6 +521,7 @@ module ku5p_pc_top #(
   logic [15:0]        dbg_io_port;
   logic               pmu_l1d_miss_cyc, pmu_hum_hit, pmu_l2_miss_cyc;
   logic               pmu_tlb_walk_busy, pmu_uc_hit_cyc, pmu_flush_cyc;
+  logic [6:0]         pmu_flush_vec;
 
   pc_soc_top #(
     .CLK_HZ        (real'(SOC_CLK_RATE)),
@@ -624,7 +625,8 @@ module ku5p_pc_top #(
     .pmu_l2_miss_cyc        (pmu_l2_miss_cyc),
     .pmu_tlb_walk_busy      (pmu_tlb_walk_busy),
     .pmu_uc_hit_cyc         (pmu_uc_hit_cyc),
-    .pmu_flush_cyc          (pmu_flush_cyc)
+    .pmu_flush_cyc          (pmu_flush_cyc),
+    .pmu_flush_vec          (pmu_flush_vec)
   );
 
   // ==========================================================================
@@ -769,6 +771,14 @@ module ku5p_pc_top #(
   logic [31:0] pmu_tlb_walk_q = 32'd0;
   logic [31:0] pmu_uc_hit_q   = 32'd0;
   logic [31:0] pmu_flush_q    = 32'd0;
+  // Hardware PMU 7-Way Flush Breakdown Counters (Bank 6, magic 0x55A6)
+  logic [31:0] pmu_fl_cond_q  = 32'd0;
+  logic [31:0] pmu_fl_ret_q   = 32'd0;
+  logic [31:0] pmu_fl_ind_q   = 32'd0;
+  logic [31:0] pmu_fl_rep_q   = 32'd0;
+  logic [31:0] pmu_fl_mmu_q   = 32'd0;
+  logic [31:0] pmu_fl_viol_q  = 32'd0;
+  logic [31:0] pmu_fl_sys_q   = 32'd0;
 
   always_ff @(posedge clk_soc) begin
     if (soc_rst) begin
@@ -810,6 +820,13 @@ module ku5p_pc_top #(
       pmu_tlb_walk_q   <= 32'd0;
       pmu_uc_hit_q     <= 32'd0;
       pmu_flush_q      <= 32'd0;
+      pmu_fl_cond_q    <= 32'd0;
+      pmu_fl_ret_q     <= 32'd0;
+      pmu_fl_ind_q     <= 32'd0;
+      pmu_fl_rep_q     <= 32'd0;
+      pmu_fl_mmu_q     <= 32'd0;
+      pmu_fl_viol_q    <= 32'd0;
+      pmu_fl_sys_q     <= 32'd0;
     end else begin
       ret_insn_cnt_q <= ret_insn_cnt_q +
                         {30'd0, {1'b0, dbg_ret_insn_v[0]} + {1'b0, dbg_ret_insn_v[1]} + {1'b0, dbg_ret_insn_v[2]}};
@@ -820,6 +837,13 @@ module ku5p_pc_top #(
       if (pmu_tlb_walk_busy) pmu_tlb_walk_q <= pmu_tlb_walk_q + 32'd1;
       if (pmu_uc_hit_cyc)    pmu_uc_hit_q   <= pmu_uc_hit_q   + 32'd1;
       if (pmu_flush_cyc)     pmu_flush_q    <= pmu_flush_q    + 32'd1;
+      if (pmu_flush_vec[0])  pmu_fl_cond_q  <= pmu_fl_cond_q  + 32'd1;
+      if (pmu_flush_vec[1])  pmu_fl_ret_q   <= pmu_fl_ret_q   + 32'd1;
+      if (pmu_flush_vec[2])  pmu_fl_ind_q   <= pmu_fl_ind_q   + 32'd1;
+      if (pmu_flush_vec[3])  pmu_fl_rep_q   <= pmu_fl_rep_q   + 32'd1;
+      if (pmu_flush_vec[4])  pmu_fl_mmu_q   <= pmu_fl_mmu_q   + 32'd1;
+      if (pmu_flush_vec[5])  pmu_fl_viol_q  <= pmu_fl_viol_q  + 32'd1;
+      if (pmu_flush_vec[6])  pmu_fl_sys_q   <= pmu_fl_sys_q   + 32'd1;
       ram_req_prev_q <= ram_req;
       if (ram_req && ram_cmd_ack)                       ram_req_cnt_q <= ram_req_cnt_q + 16'd1;
       ram_ack_cnt_q <= ram_ack_cnt_q + {15'd0, ram_rd_valid} + {15'd0, (ram_req && ram_wr && ram_cmd_ack)};
@@ -959,6 +983,18 @@ module ku5p_pc_top #(
     pmu_cyc_cnt_q
   };
 
+  // Bank 6: Live Hardware 7-Way Flush Breakdown Counters (magic 0x55A6)
+  wire [255:0] jtag_bank6 = {
+    {16'h55A6, 16'd0},
+    pmu_fl_sys_q,
+    pmu_fl_viol_q,
+    pmu_fl_mmu_q,
+    pmu_fl_rep_q,
+    pmu_fl_ind_q,
+    pmu_fl_ret_q,
+    pmu_fl_cond_q
+  };
+
   wire bscan_cap, bscan_rst, bscan_sel, bscan_shf, bscan_tck_raw, bscan_tck, bscan_tdi, bscan_upd;
   logic [255:0] bscan_sr_q = 256'd0;
 
@@ -991,6 +1027,7 @@ module ku5p_pc_top #(
           3'd3:    bscan_sr_q <= jtag_bank3;
           3'd4:    bscan_sr_q <= jtag_bank4;
           3'd5:    bscan_sr_q <= jtag_bank5;
+          3'd6:    bscan_sr_q <= jtag_bank6;
           default: bscan_sr_q <= jtag_bank0;
         endcase
       end else if (bscan_shf) begin

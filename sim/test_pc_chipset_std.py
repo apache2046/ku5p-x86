@@ -33,8 +33,8 @@ start:
     mov es, ax
     mov ss, ax
     mov sp, 0x7000
-    ; Read 5 sectors (LBA 1..5) into 0x0000:0x7E00 via standard BIOS INT 13h
-    mov ax, 0x0205
+    ; Read 6 sectors (LBA 1..6) into 0x0000:0x7E00 via standard BIOS INT 13h
+    mov ax, 0x0206
     mov cx, 0x0002
     mov dx, 0x0080
     mov bx, 0x7E00
@@ -684,11 +684,102 @@ c8_smc_nop:
 
     mov esi, msg_s3_mmio
     call puts_e9_32
+
+    ; =========================================================================
+    ; [C9] S3 Trio64V+ v6.3 64-Bit Write-Combining Posted LFB FIFO Coherence:
+    ;      (1) 32-row burst exceeding 8-entry FIFO depth (backpressure test)
+    ;      (2) Same-qword partial byte/word/odd-dword coalescing & overwrites
+    ;      (3) Zero-delay WC FIFO drain barrier before S3 2D Engine BitBlt!
+    ; =========================================================================
+    ; (1) Write 64 consecutive dwords (32 x 64-bit URAM rows, 4x FIFO depth) @ (0, 100)
+    cld
+    mov edi, 0xE0000000 + 100*640
+    xor ecx, ecx
+.c9_burst_wr:
+    mov eax, ecx
+    imul eax, 0x01030507
+    xor eax, 0xA55A1234
+    mov [edi + ecx*4], eax
+    inc ecx
+    cmp ecx, 64
+    jb .c9_burst_wr
+    ; Immediately read back all 64 dwords (must drain WC combiner + FIFO first!)
+    xor ecx, ecx
+.c9_burst_rd:
+    mov eax, ecx
+    imul eax, 0x01030507
+    xor eax, 0xA55A1234
+    cmp [edi + ecx*4], eax
+    jne fail_s3_wc_32
+    inc ecx
+    cmp ecx, 64
+    jb .c9_burst_rd
+
+    ; (2) Same-qword partial byte + word + overwrite coalescing @ (0, 120)
+    mov edi, 0xE0000000 + 120*640
+    mov dword [edi + 0], 0x11223344
+    mov dword [edi + 4], 0x55667788
+    ; Now overwrite individual bytes & words inside the same 64-bit row
+    mov byte  [edi + 1], 0xAA        ; -> 0x1122AA44
+    mov word  [edi + 2], 0xBBCC      ; -> 0xBBCCAA44
+    mov byte  [edi + 6], 0xDD        ; -> 0x55DD7788
+    mov byte  [edi + 4], 0xEE        ; -> 0x55DD77EE
+    ; Immediate readback of coalesced 64-bit qword
+    cmp dword [edi + 0], 0xBBCCAA44
+    jne fail_s3_wc_32
+    cmp dword [edi + 4], 0x55DD77EE
+    jne fail_s3_wc_32
+
+    ; (3) Zero-delay WC FIFO barrier before S3 2D Screen-to-Screen BitBlt!
+    ; Write 16x4 fresh pixels @ (0, 140) via posted WC writes, then IMMEDIATELY fire BitBlt -> (0, 200)
+    mov edi, 0xE0000000 + 140*640
+    mov ecx, 4
+    mov eax, 0x71727374
+.c9_pat_y:
+    mov dword [edi +  0], eax
+    mov dword [edi +  4], 0x81828384
+    mov dword [edi +  8], 0x91929394
+    mov dword [edi + 12], 0xA1A2A3A4
+    add edi, 640
+    add eax, 0x01010101
+    dec ecx
+    jnz .c9_pat_y
+    ; ZERO readback or delay here — go straight to S3 New-MMIO 2D BitBlt!
+    mov word [0xE1008136], 0x0067    ; FRGD_MIX = SRC_DISPLAY_MEM + SRC_COPY
+    mov word [0xE1008100], 140       ; CUR_Y (src Y = 140)
+    mov word [0xE1008102], 0         ; CUR_X (src X = 0)
+    mov word [0xE1008108], 200       ; DESTY (dst Y = 200)
+    mov word [0xE100810A], 0         ; DESTX (dst X = 0)
+    mov word [0xE100814A], 15        ; MAJ_AXIS = 15 (w=16)
+    mov word [0xE1008148], 3         ; MIN_AXIS = 3  (h=4)
+    mov word [0xE1008118], 0xC0F3    ; CMD = Screen-to-Screen BitBlt (+X/+Y)
+.c9_blt_wait:
+    mov ax, [0xE1009AE8]
+    test ax, 0x0200
+    jnz .c9_blt_wait
+    ; Verify BitBlt destination (0, 200..203) received EVERY byte written by posted WC FIFO!
+    mov edi, 0xE0000000 + 200*640
+    cmp dword [edi +  0], 0x71727374
+    jne fail_s3_wc_32
+    cmp dword [edi +  4], 0x81828384
+    jne fail_s3_wc_32
+    cmp dword [edi + 12], 0xA1A2A3A4
+    jne fail_s3_wc_32
+    cmp dword [edi + 3*640 + 0], 0x74757677
+    jne fail_s3_wc_32
+
+    mov esi, msg_s3_wc
+    call puts_e9_32
     mov esi, msg_pass
     call puts_e9_32
 halt32:
     cli
     hlt
+    jmp halt32
+
+fail_s3_wc_32:
+    mov esi, msg_fs3_wc
+    call puts_e9_32
     jmp halt32
 
 fail_s3_mmio_32:
@@ -926,6 +1017,7 @@ msg_pic_col: db "PIC_COLLISION_OK", 10, 0
 msg_fdc:     db "FDC_IRQ6_OK", 10, 0
 msg_s3:      db "S3_2D_RECT_OK", 10, 0
 msg_s3_mmio: db "S3_MMIO_SMC_OK", 10, 0
+msg_s3_wc:   db "S3_WC_FIFO_OK", 10, 0
 msg_pass:    db "PC_CHIPSET_STD_PASS", 10, 0
 msg_fpit:    db "FAIL_PIT_PIC", 10, 0
 msg_frtc:    db "FAIL_RTC", 10, 0
@@ -935,8 +1027,9 @@ msg_fpic_col: db "FAIL_PIC_COLLISION", 10, 0
 msg_ffdc:    db "FAIL_FDC", 10, 0
 msg_fs3:     db "FAIL_S3_2D", 10, 0
 msg_fs3_mmio: db "FAIL_S3_MMIO_SMC", 10, 0
+msg_fs3_wc:   db "FAIL_S3_WC_FIFO", 10, 0
 
-times 2560 - ($ - $$) db 0
+times 3072 - ($ - $$) db 0
 """
     with tempfile.TemporaryDirectory() as td:
         p1, b1 = os.path.join(td, "m.asm"), os.path.join(td, "m.bin")
@@ -950,7 +1043,7 @@ times 2560 - ($ - $$) db 0
         mbr = open(b1, "rb").read()
         st2 = open(b2, "rb").read()
         assert len(mbr) == 512 and mbr[510:512] == b"\x55\xAA"
-        assert len(st2) == 2560
+        assert len(st2) == 3072
         return mbr + st2
 
 
@@ -985,7 +1078,7 @@ def main():
         ok = True
         for tag in ["PIT_PIC_OK", "CMOS_RTC_OK", "PS2_IRQ12_OK", "SB16_DMA_IRQ5_OK",
                     "PIC_COLLISION_OK", "FDC_IRQ6_OK", "S3_2D_RECT_OK", "S3_MMIO_SMC_OK",
-                    "PC_CHIPSET_STD_PASS"]:
+                    "S3_WC_FIFO_OK", "PC_CHIPSET_STD_PASS"]:
             if tag not in r.stdout:
                 print(f"!!! MISSING console marker: {tag}")
                 ok = False
@@ -998,7 +1091,7 @@ def main():
 
         if not ok:
             sys.exit(1)
-        print(f"+++ PASSED [STD-PC] 8/8 Standard PC-AT/Win98 Chipset Tests ({dt:.1f}s)")
+        print(f"+++ PASSED [STD-PC] 9/9 Standard PC-AT/Win98 Chipset Tests ({dt:.1f}s)")
 
 
 if __name__ == "__main__":

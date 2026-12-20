@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ku5p-x86 — 3-Wide OoO i686 + Dual-Issue ext80 x87 Standalone PC SoC for XCKU5P</title>
-  <meta name="description" content="Clean-slate 3-wide superscalar out-of-order i686 + dual-issue 80-bit x87 standalone PC SoC running Windows 98 SE live on physical XCKU5P silicon at 147.50 MHz (193,233 LUTs / 89.06%), non-blocking L1D HUM + 2-in-flight L2-DDR4, 168.15 MB/s REP MOVSD, S3BENCH 10/10 PASS, StarCraft 40.4 fps late 1x / 16.2 fps 336-entity." />
+  <meta name="description" content="Clean-slate 3-wide superscalar out-of-order i686 + dual-issue 80-bit x87 standalone PC SoC running Windows 98 SE live on physical XCKU5P silicon at 160.00 MHz (193,107 LUTs / 89.01%), speculative 2-cycle S-TLB refill, 64b WC LFB (299.37 MB/s, 2.13x), S3BENCH 10/10 PASS, StarCraft MASS200 21.49 fps (0.992 IPC / 158.7 MIPS) and 10-base late 34.99 fps 1x / 27.85 fps x16." />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -33,7 +33,7 @@
     <!-- Hero -->
     <section class="hero">
       <div class="container">
-        <div class="eyebrow" data-i18n="eyebrow">v6.2 Live Silicon · ATK-KU5 @ 147.50 MHz · Win98 SE &amp; StarCraft · 192.20 MHz Core OOC</div>
+        <div class="eyebrow" data-i18n="eyebrow">v6.3 Live Silicon · ATK-KU5 @ 160.00 MHz · Win98 SE &amp; StarCraft · 192.20 MHz Core OOC</div>
         <h1 data-i18n="hero_title">Clean-Slate 3-Wide Out-of-Order i686 + Dual-Issue ext80 x87 PC SoC for XCKU5P</h1>
         <p class="hero-sub" data-i18n="hero_sub">Standalone Windows 98 SE PC SoC running live on physical AMD/Xilinx Kintex UltraScale+ (XCKU5P) silicon...</p>
         <div class="hero-cta">
@@ -45,34 +45,34 @@
 
         <div class="kpi-grid">
           <div class="kpi">
-            <div class="kpi-label" data-i18n="kpi_soc_lbl">Live PC SoC (v6.2)</div>
-            <div class="kpi-value c-emerald">147.50 MHz</div>
-            <div class="kpi-sub" data-i18n="kpi_soc_sub">193,233 LUTs (89.06%) · 0 DRC</div>
+            <div class="kpi-label" data-i18n="kpi_soc_lbl">Live PC SoC (v6.3)</div>
+            <div class="kpi-value c-emerald">160.00 MHz</div>
+            <div class="kpi-sub" data-i18n="kpi_soc_sub">193,107 LUTs (89.01%) · 0 DRC</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label" data-i18n="kpi_ram_lbl">Win98 REP MOVSD</div>
-            <div class="kpi-value c-cyan">168.15 MB/s</div>
-            <div class="kpi-sub" data-i18n="kpi_ram_sub">10.35× vs v6.0 · 2-in-flight DDR4</div>
+            <div class="kpi-label" data-i18n="kpi_ram_lbl">S3 64b WC LFB Write</div>
+            <div class="kpi-value c-cyan">299.37 MB/s</div>
+            <div class="kpi-sub" data-i18n="kpi_ram_sub">2.13× vs v6.2 · 6.50× vs v6.0</div>
           </div>
           <div class="kpi">
             <div class="kpi-label" data-i18n="kpi_s3_lbl">S3 Trio64V+ HAL</div>
-            <div class="kpi-value c-rose">294.1 MB/s</div>
-            <div class="kpi-sub" data-i18n="kpi_s3_sub">10/10 PASS · 140.3 MB/s LFB</div>
+            <div class="kpi-value c-rose">319.8 MB/s</div>
+            <div class="kpi-sub" data-i18n="kpi_s3_sub">10/10 PASS · 211.8k ch/s</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label" data-i18n="kpi_sc_lbl">StarCraft Live FPS</div>
-            <div class="kpi-value c-purple">40.41 fps</div>
-            <div class="kpi-sub" data-i18n="kpi_sc_sub">10-base late 1× · 16.17 fps 336u</div>
+            <div class="kpi-label" data-i18n="kpi_sc_lbl">StarCraft 336-Entity</div>
+            <div class="kpi-value c-purple">21.49 fps</div>
+            <div class="kpi-sub" data-i18n="kpi_sc_sub">0.992 IPC · 158.7 MIPS · peak 31</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label" data-i18n="kpi_fmax_lbl">Bare-Core OOC Fmax</div>
-            <div class="kpi-value c-amber">192.20 MHz</div>
-            <div class="kpi-sub" data-i18n="kpi_fmax_sub">nbench INT 1.96 · FP 2.34 (ext80)</div>
+            <div class="kpi-label" data-i18n="kpi_fmax_lbl">StarCraft 10-Base</div>
+            <div class="kpi-value c-amber">34.99 fps</div>
+            <div class="kpi-sub" data-i18n="kpi_fmax_sub">1× main base · 27.85 fps @ x16</div>
           </div>
           <div class="kpi">
             <div class="kpi-label" data-i18n="kpi_fuzz_lbl">Live Hardware PMU</div>
-            <div class="kpi-value c-teal">3.89M/s HUM</div>
-            <div class="kpi-sub" data-i18n="kpi_fuzz_sub">TLB walk ≤2.5% · 459 Fuzz + UT2b</div>
+            <div class="kpi-value c-teal">4.00M/s HUM</div>
+            <div class="kpi-sub" data-i18n="kpi_fuzz_sub">TLB walk 1.1–1.8% · Bank 6 7-Way</div>
           </div>
         </div>
 
@@ -84,7 +84,7 @@
     <section id="silicon">
       <div class="container">
         <div class="sec-head">
-          <div class="sec-tag" data-i18n="sil_tag">00 / Live Physical Silicon (v6.2 @ 147.50 MHz)</div>
+          <div class="sec-tag" data-i18n="sil_tag">00 / Live Physical Silicon (v6.3 @ 160.00 MHz)</div>
           <h2 data-i18n="sil_h2">Standalone Windows 98 SE PC SoC on Physical ATK-KU5 FPGA</h2>
           <p data-i18n="sil_p"></p>
         </div>
@@ -124,6 +124,7 @@
                 <th data-i18n="sil_th_v60">v6.0 (122.92 MHz)</th>
                 <th data-i18n="sil_th_v61">v6.1 (138.28 MHz)</th>
                 <th data-i18n="sil_th_v62">v6.2 (147.50 MHz)</th>
+                <th data-i18n="sil_th_v63">v6.3 (160.00 MHz)</th>
                 <th data-i18n="sil_th_gain">Real-Silicon Gain</th>
               </tr>
             </thead>

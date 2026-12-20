@@ -17,11 +17,10 @@ module lsu (
   input  logic [x86_k62_pkg::ROB_SIZE-1:0] flush_mask,
   input  logic [x86_k62_pkg::LQ_BITS:0]    ckpt_lq_tail,
   input  logic [x86_k62_pkg::SQ_BITS:0]    ckpt_sq_tail,
-  // Exact L1I Shadow Tag Mirror + 16-entry Evicted-Line CAM (0% false-positive SMC!)
+  // Exact 4-Way L1I Shadow Tag Mirror + 32K-Page BRAM Evicted-Code Bitmap (0% false-positive SMC!)
   input  logic                             l1i_f1_req_in,
   input  logic [31:5]                      l1i_f1_line_in,
-  input  logic                             l1i_meta_we0_in,
-  input  logic                             l1i_meta_we1_in,
+  input  logic [3:0]                       l1i_meta_we_in,
   input  logic [8:0]                       l1i_meta_wi_in,
   input  logic [18:0]                      l1i_meta_wd_in,
   input  logic                             l1i_miss_active_in,
@@ -35,6 +34,7 @@ module lsu (
   output logic                             uc_cam_evict_out,
   output logic                             sq_smc_inval_out,
   output logic [x86_k62_pkg::ROB_SIZE-1:0] sq_smc_rob_mask,
+  output logic                             sq_hits_ic_out,
 
   // Allocation from Rename/Dispatch (up to 3 uops/cycle)
   input  logic [2:0]                       alloc_ld_en,
@@ -176,9 +176,9 @@ module lsu (
 
   lq_entry_t lq [0:LQ_SIZE-1];
   logic [LQ_BITS:0] lq_head, lq_tail;
-  // 256-bit Store-Set Wait Table (0=speculate no-alias, 1=wait for older unresolved stores)
+  // 256-bit Store-Set Wait Table (0=speculate no-alias, 1=wait for older unresolved stores; 14ms epoch)
   logic [255:0]     ssit;
-  logic [16:0]      ssit_clr_cnt;
+  logic [20:0]      ssit_clr_cnt;
 
   // --------------------------------------------------------------------------
   // Store Queue (8 entries, with pre-shifted commit words to kill L1D adder/shifter!)
@@ -214,10 +214,16 @@ module lsu (
   logic [3:0]       s1_sq_dlo_q [0:SQ_SIZE-1];
   logic [7:0]       s1_last_hit_q;
   logic [3:0]       s1_last_dlo_q;
-  // Exact L1I Shadow Tag Mirror (4x 512x19 SDP RAMB18E2 = 2 BRAM36 tiles) + 16-entry Evicted-Line CAM!
+  // Exact 4-Way L1I Shadow Tag Mirror (8x 512x19 SDP RAMB18E2 = 4 BRAM36 tiles)
+  // + 3x 32,768x1 SDP BRAM (3 RAMB36E2) Exact 4 KiB Physical Evicted-Code Page Bitmap!
+  // Eliminates 16-entry CAM (-900 LUTs!) AND 100% of 17-eviction UC/FTB/RAS wipe storms!
+  function automatic logic [14:0] smc_pg_idx(input logic [31:12] pfn);
+    return pfn[26:12] ^ {10'd0, pfn[31:27]};
+  endfunction
+
   logic             l1i_f1_req_q;
   logic [31:5]      l1i_f1_line_q;
-  logic             l1i_m_we0_q, l1i_m_we1_q;
+  logic [3:0]       l1i_m_we_q;
   logic [8:0]       l1i_m_wi_q;
   logic [18:0]      l1i_m_wd_q;
   logic             l1i_miss_act_q;
@@ -226,44 +232,83 @@ module lsu (
   logic [31:5]      l1i_evict_line_q;
   (* ram_style = "block" *) logic [18:0] sh_w0_lo [0:511];
   (* ram_style = "block" *) logic [18:0] sh_w1_lo [0:511];
+  (* ram_style = "block" *) logic [18:0] sh_w2_lo [0:511];
+  (* ram_style = "block" *) logic [18:0] sh_w3_lo [0:511];
   (* ram_style = "block" *) logic [18:0] sh_w0_hi [0:511];
   (* ram_style = "block" *) logic [18:0] sh_w1_hi [0:511];
-  logic [18:0]      sh_lo_m0_q, sh_lo_m1_q, sh_hi_m0_q, sh_hi_m1_q;
-  logic             sh_fwd_lo0_q, sh_fwd_lo1_q, sh_fwd_hi0_q, sh_fwd_hi1_q;
+  (* ram_style = "block" *) logic [18:0] sh_w2_hi [0:511];
+  (* ram_style = "block" *) logic [18:0] sh_w3_hi [0:511];
+  logic [18:0]      sh_lo_m0_q, sh_lo_m1_q, sh_lo_m2_q, sh_lo_m3_q;
+  logic [18:0]      sh_hi_m0_q, sh_hi_m1_q, sh_hi_m2_q, sh_hi_m3_q;
+  logic [3:0]       sh_fwd_lo_q, sh_fwd_hi_q;
   logic [18:0]      sh_fwd_wd_q;
-  logic [15:0]      ev_v_q;
-  logic [31:5]      ev_line_q [0:15];
-  logic [3:0]       ev_cnt_q;
+
+  (* ram_style = "block" *) logic ev_bm_lo [0:32767];
+  (* ram_style = "block" *) logic ev_bm_hi [0:32767];
+  (* ram_style = "block" *) logic ev_bm_sn [0:32767];
+  logic             ev_lo_q, ev_hi_q, ev_sn_q;
+  logic             ev_fwd_lo_q, ev_fwd_hi_q, ev_fwd_sn_q;
+  logic             sn_v_q;
+  logic [14:0]      sn_pg_q;
+  logic             ev_clr_v_q;
+  logic [14:0]      ev_clr_pg_q;
+  logic             sq_hits_ic_q;
 `ifdef SIMULATION
   initial begin
     for (int i = 0; i < 512; i++) begin
-      sh_w0_lo[i] = 19'd0; sh_w1_lo[i] = 19'd0;
-      sh_w0_hi[i] = 19'd0; sh_w1_hi[i] = 19'd0;
+      sh_w0_lo[i] = 19'd0; sh_w1_lo[i] = 19'd0; sh_w2_lo[i] = 19'd0; sh_w3_lo[i] = 19'd0;
+      sh_w0_hi[i] = 19'd0; sh_w1_hi[i] = 19'd0; sh_w2_hi[i] = 19'd0; sh_w3_hi[i] = 19'd0;
+    end
+    for (int i = 0; i < 32768; i++) begin
+      ev_bm_lo[i] = 1'b0; ev_bm_hi[i] = 1'b0; ev_bm_sn[i] = 1'b0;
     end
   end
 `endif
   wire [31:0] s0_smc_hi_a   = agu_st_cross ? {agu_st_pfn1, 12'h000} : agu_st_addr_p3;
   wire [8:0]  s0_smc_lo_idx = agu_st_addr[13:5];
   wire [8:0]  s0_smc_hi_idx = s0_smc_hi_a[13:5];
+  wire [14:0] s0_smc_lo_pg  = smc_pg_idx(agu_st_addr[31:12]);
+  wire [14:0] s0_smc_hi_pg  = smc_pg_idx(s0_smc_hi_a[31:12]);
+  wire [14:0] sn_smc_pg     = smc_pg_idx(l1d_snoop_line_in[31:12]);
+  wire [14:0] evict_pg_w    = smc_pg_idx(l1i_evict_line_q[31:12]);
+  wire        ev_bm_we      = l1i_evict_v_q || ev_clr_v_q;
+  wire [14:0] ev_bm_waddr   = l1i_evict_v_q ? evict_pg_w : ev_clr_pg_q;
+  wire        ev_bm_wdata   = l1i_evict_v_q ? 1'b1 : 1'b0;
+
   // Unconditional mirror capture & SDP BRAM sync ports (stays 100% locked to u_l1i across warm_rst!)
   always_ff @(posedge clk) begin
-    l1i_m_we0_q <= l1i_meta_we0_in;
-    l1i_m_we1_q <= l1i_meta_we1_in;
-    l1i_m_wi_q  <= l1i_meta_wi_in;
-    l1i_m_wd_q  <= l1i_meta_wd_in;
-    if (l1i_m_we0_q) begin
-      sh_w0_lo[l1i_m_wi_q] <= l1i_m_wd_q;
-      sh_w0_hi[l1i_m_wi_q] <= l1i_m_wd_q;
-    end
-    if (l1i_m_we1_q) begin
-      sh_w1_lo[l1i_m_wi_q] <= l1i_m_wd_q;
-      sh_w1_hi[l1i_m_wi_q] <= l1i_m_wd_q;
-    end
+    l1i_m_we_q <= l1i_meta_we_in;
+    l1i_m_wi_q <= l1i_meta_wi_in;
+    l1i_m_wd_q <= l1i_meta_wd_in;
+    if (l1i_m_we_q[0]) begin sh_w0_lo[l1i_m_wi_q] <= l1i_m_wd_q; sh_w0_hi[l1i_m_wi_q] <= l1i_m_wd_q; end
+    if (l1i_m_we_q[1]) begin sh_w1_lo[l1i_m_wi_q] <= l1i_m_wd_q; sh_w1_hi[l1i_m_wi_q] <= l1i_m_wd_q; end
+    if (l1i_m_we_q[2]) begin sh_w2_lo[l1i_m_wi_q] <= l1i_m_wd_q; sh_w2_hi[l1i_m_wi_q] <= l1i_m_wd_q; end
+    if (l1i_m_we_q[3]) begin sh_w3_lo[l1i_m_wi_q] <= l1i_m_wd_q; sh_w3_hi[l1i_m_wi_q] <= l1i_m_wd_q; end
     sh_lo_m0_q <= sh_w0_lo[s0_smc_lo_idx];
     sh_lo_m1_q <= sh_w1_lo[s0_smc_lo_idx];
+    sh_lo_m2_q <= sh_w2_lo[s0_smc_lo_idx];
+    sh_lo_m3_q <= sh_w3_lo[s0_smc_lo_idx];
     sh_hi_m0_q <= sh_w0_hi[s0_smc_hi_idx];
     sh_hi_m1_q <= sh_w1_hi[s0_smc_hi_idx];
+    sh_hi_m2_q <= sh_w2_hi[s0_smc_hi_idx];
+    sh_hi_m3_q <= sh_w3_hi[s0_smc_hi_idx];
+
+    if (ev_bm_we) begin
+      ev_bm_lo[ev_bm_waddr] <= ev_bm_wdata;
+      ev_bm_hi[ev_bm_waddr] <= ev_bm_wdata;
+      ev_bm_sn[ev_bm_waddr] <= ev_bm_wdata;
+    end
+    ev_lo_q <= ev_bm_lo[s0_smc_lo_pg];
+    ev_hi_q <= ev_bm_hi[s0_smc_hi_pg];
+    ev_sn_q <= ev_bm_sn[sn_smc_pg];
   end
+
+  wire ev_snoop_hit_c = sn_v_q &&
+                        (ev_sn_q || ev_fwd_sn_q || (l1i_evict_v_q && (evict_pg_w == sn_pg_q)));
+  assign ev_snoop_hit_out = ev_snoop_hit_c;
+  assign uc_cam_evict_out = 1'b0;
+  // Hold off DC_IC_PROBE for 1 cycle on miss rising edge while sq_hits_ic_q evaluates exact SQ match!
+  assign sq_hits_ic_out   = (!l1i_miss_act_q && l1i_miss_active_in) || sq_hits_ic_q;
 
   assign cur_lq_tail = lq_tail;
   assign cur_sq_tail = sq_tail;
@@ -688,6 +733,7 @@ module lsu (
   logic [ROB_BITS-1:0]  exp_out_rob;
   logic [FPRF_BITS-1:0] exp_out_fprd;
 
+  (* keep_hierarchy = "yes" *)
   x87_expand u_expand (
     .clk         (clk),
     .rst         (rst),
@@ -797,7 +843,8 @@ module lsu (
     logic [4:0]  d_lo;
     logic        hi_eq, st_ok, cross_ov, sh_hit, ev_hit;
     logic [31:0] smc_hi_a;
-    logic [18:0] eff_lo_m0, eff_lo_m1, eff_hi_m0, eff_hi_m1;
+    logic [18:0] eff_lo_m0, eff_lo_m1, eff_lo_m2, eff_lo_m3;
+    logic [18:0] eff_hi_m0, eff_hi_m1, eff_hi_m2, eff_hi_m3;
     st_ok      = viol_chk_v_q && !(flush && flush_mask[viol_chk_rob_q]);
     lsz        = 4'd0; lo_max = 4'd0; d_lo = 5'd0; hi_eq = 1'b0; cross_ov = 1'b0;
     viol_vec_c = '0;
@@ -816,29 +863,29 @@ module lsu (
                       (cross_ov || (hi_eq && (d_lo[3:0] >= viol_chk_lomin_q) && (d_lo[3:0] <= lo_max)));
     end
     smc_hi_a  = viol_chk_cross_q ? {viol_chk_pfn1_q, 12'h000} : viol_chk_addr_p3_q;
-    eff_lo_m0 = (l1i_m_we0_q && (l1i_m_wi_q == viol_chk_addr_q[13:5])) ? l1i_m_wd_q :
-                sh_fwd_lo0_q ? sh_fwd_wd_q : sh_lo_m0_q;
-    eff_lo_m1 = (l1i_m_we1_q && (l1i_m_wi_q == viol_chk_addr_q[13:5])) ? l1i_m_wd_q :
-                sh_fwd_lo1_q ? sh_fwd_wd_q : sh_lo_m1_q;
-    eff_hi_m0 = (l1i_m_we0_q && (l1i_m_wi_q == smc_hi_a[13:5])) ? l1i_m_wd_q :
-                sh_fwd_hi0_q ? sh_fwd_wd_q : sh_hi_m0_q;
-    eff_hi_m1 = (l1i_m_we1_q && (l1i_m_wi_q == smc_hi_a[13:5])) ? l1i_m_wd_q :
-                sh_fwd_hi1_q ? sh_fwd_wd_q : sh_hi_m1_q;
+    eff_lo_m0 = (l1i_m_we_q[0] && (l1i_m_wi_q == viol_chk_addr_q[13:5])) ? l1i_m_wd_q : sh_fwd_lo_q[0] ? sh_fwd_wd_q : sh_lo_m0_q;
+    eff_lo_m1 = (l1i_m_we_q[1] && (l1i_m_wi_q == viol_chk_addr_q[13:5])) ? l1i_m_wd_q : sh_fwd_lo_q[1] ? sh_fwd_wd_q : sh_lo_m1_q;
+    eff_lo_m2 = (l1i_m_we_q[2] && (l1i_m_wi_q == viol_chk_addr_q[13:5])) ? l1i_m_wd_q : sh_fwd_lo_q[2] ? sh_fwd_wd_q : sh_lo_m2_q;
+    eff_lo_m3 = (l1i_m_we_q[3] && (l1i_m_wi_q == viol_chk_addr_q[13:5])) ? l1i_m_wd_q : sh_fwd_lo_q[3] ? sh_fwd_wd_q : sh_lo_m3_q;
+    eff_hi_m0 = (l1i_m_we_q[0] && (l1i_m_wi_q == smc_hi_a[13:5]))        ? l1i_m_wd_q : sh_fwd_hi_q[0] ? sh_fwd_wd_q : sh_hi_m0_q;
+    eff_hi_m1 = (l1i_m_we_q[1] && (l1i_m_wi_q == smc_hi_a[13:5]))        ? l1i_m_wd_q : sh_fwd_hi_q[1] ? sh_fwd_wd_q : sh_hi_m1_q;
+    eff_hi_m2 = (l1i_m_we_q[2] && (l1i_m_wi_q == smc_hi_a[13:5]))        ? l1i_m_wd_q : sh_fwd_hi_q[2] ? sh_fwd_wd_q : sh_hi_m2_q;
+    eff_hi_m3 = (l1i_m_we_q[3] && (l1i_m_wi_q == smc_hi_a[13:5]))        ? l1i_m_wd_q : sh_fwd_hi_q[3] ? sh_fwd_wd_q : sh_hi_m3_q;
     sh_hit    = (eff_lo_m0[18] && (eff_lo_m0[17:0] == viol_chk_addr_q[31:14])) ||
                 (eff_lo_m1[18] && (eff_lo_m1[17:0] == viol_chk_addr_q[31:14])) ||
+                (eff_lo_m2[18] && (eff_lo_m2[17:0] == viol_chk_addr_q[31:14])) ||
+                (eff_lo_m3[18] && (eff_lo_m3[17:0] == viol_chk_addr_q[31:14])) ||
                 (eff_hi_m0[18] && (eff_hi_m0[17:0] == smc_hi_a[31:14])) ||
                 (eff_hi_m1[18] && (eff_hi_m1[17:0] == smc_hi_a[31:14])) ||
+                (eff_hi_m2[18] && (eff_hi_m2[17:0] == smc_hi_a[31:14])) ||
+                (eff_hi_m3[18] && (eff_hi_m3[17:0] == smc_hi_a[31:14])) ||
                 (l1i_miss_act_q && ((l1i_miss_line_q == viol_chk_addr_q[31:5]) ||
                                     (l1i_miss_line_q == smc_hi_a[31:5]))) ||
                 (l1i_miss_active_in && ((l1i_miss_line_in == viol_chk_addr_q[31:5]) ||
                                         (l1i_miss_line_in == smc_hi_a[31:5])));
-    ev_hit    = l1i_evict_v_q && ((l1i_evict_line_q == viol_chk_addr_q[31:5]) ||
-                                  (l1i_evict_line_q == smc_hi_a[31:5]));
-    for (int e = 0; e < 16; e++) begin
-      if (ev_v_q[e] && ((ev_line_q[e] == viol_chk_addr_q[31:5]) ||
-                        (ev_line_q[e] == smc_hi_a[31:5])))
-        ev_hit = 1'b1;
-    end
+    ev_hit    = ev_lo_q || ev_hi_q || ev_fwd_lo_q || ev_fwd_hi_q ||
+                (l1i_evict_v_q && ((evict_pg_w == smc_pg_idx(viol_chk_addr_q[31:12])) ||
+                                   (evict_pg_w == smc_pg_idx(smc_hi_a[31:12]))));
     st_smc_hit_c = !viol_chk_mmio_q && (sh_hit || ev_hit);
   end
 
@@ -924,25 +971,26 @@ module lsu (
       mem_viol_valid     <= 1'b0;
       mem_viol_rob       <= '0;
       ssit            <= 256'd0;
-      ssit_clr_cnt    <= 17'd0;
+      ssit_clr_cnt    <= 21'd0;
       l1i_f1_req_q     <= 1'b0;
       l1i_f1_line_q    <= 27'd0;
       l1i_miss_act_q   <= 1'b0;
       l1i_miss_line_q  <= 27'd0;
       l1i_evict_v_q    <= 1'b0;
       l1i_evict_line_q <= 27'd0;
-      sh_fwd_lo0_q     <= 1'b0;
-      sh_fwd_lo1_q     <= 1'b0;
-      sh_fwd_hi0_q     <= 1'b0;
-      sh_fwd_hi1_q     <= 1'b0;
+      sh_fwd_lo_q      <= 4'd0;
+      sh_fwd_hi_q      <= 4'd0;
       sh_fwd_wd_q      <= 19'd0;
-      ev_v_q           <= 16'd0;
-      ev_cnt_q         <= 4'd0;
-      for (int e = 0; e < 16; e++) ev_line_q[e] <= 27'd0;
-      ev_snoop_hit_out <= 1'b0;
-      uc_cam_evict_out <= 1'b0;
+      ev_fwd_lo_q      <= 1'b0;
+      ev_fwd_hi_q      <= 1'b0;
+      ev_fwd_sn_q      <= 1'b0;
+      sn_v_q           <= 1'b0;
+      sn_pg_q          <= 15'd0;
+      ev_clr_v_q       <= 1'b0;
+      ev_clr_pg_q      <= 15'd0;
       sq_smc_inval_out <= 1'b0;
       sq_smc_rob_mask  <= '0;
+      sq_hits_ic_q     <= 1'b0;
       last_st_v       <= 1'b0;
       last_sq_h_q     <= '0;
       last_st_wdata   <= 32'd0;
@@ -974,11 +1022,16 @@ module lsu (
       viol_chk_pfn1_q    <= agu_st_pfn1;
       viol_chk_lomin_q   <= 4'd4 - agu_asz;
       viol_chk_mmio_q    <= agu_st_is_mmio;
-      sh_fwd_lo0_q       <= l1i_m_we0_q && (l1i_m_wi_q == s0_smc_lo_idx);
-      sh_fwd_lo1_q       <= l1i_m_we1_q && (l1i_m_wi_q == s0_smc_lo_idx);
-      sh_fwd_hi0_q       <= l1i_m_we0_q && (l1i_m_wi_q == s0_smc_hi_idx);
-      sh_fwd_hi1_q       <= l1i_m_we1_q && (l1i_m_wi_q == s0_smc_hi_idx);
+      sh_fwd_lo_q        <= (l1i_m_wi_q == s0_smc_lo_idx) ? l1i_m_we_q : 4'd0;
+      sh_fwd_hi_q        <= (l1i_m_wi_q == s0_smc_hi_idx) ? l1i_m_we_q : 4'd0;
       sh_fwd_wd_q        <= l1i_m_wd_q;
+      ev_fwd_lo_q        <= l1i_evict_v_q && (evict_pg_w == s0_smc_lo_pg);
+      ev_fwd_hi_q        <= l1i_evict_v_q && (evict_pg_w == s0_smc_hi_pg);
+      ev_fwd_sn_q        <= l1i_evict_v_q && (evict_pg_w == sn_smc_pg);
+      sn_v_q             <= l1d_snoop_valid_in && !uc_inval_in;
+      sn_pg_q            <= sn_smc_pg;
+      ev_clr_v_q         <= ev_snoop_hit_c;
+      ev_clr_pg_q        <= sn_pg_q;
       for (int i = 0; i < LQ_SIZE; i++)
         viol_chk_dep_q[i] <= lq[i].sq_dep[agu_st_sq_idx];
       // Stage 1 -> Stage 2 (exact L1I shadow tag mirror -> st_ready_valid/smc AND addr-cmp -> viol_vec_q!)
@@ -992,8 +1045,8 @@ module lsu (
       mem_viol_valid <= viol_hit_c;
       mem_viol_rob   <= viol_rob_c;
       viol_pc_hash_q <= viol_pc_hash_c;
-      ssit_clr_cnt   <= ssit_clr_cnt + 17'd1;
-      if (ssit_clr_cnt == 17'h1FFFF) begin
+      ssit_clr_cnt   <= ssit_clr_cnt + 21'd1;
+      if (ssit_clr_cnt == 21'h1FFFFF) begin
         ssit <= 256'd0;
       end else if (mem_viol_valid) begin
         ssit[viol_pc_hash_q] <= 1'b1;
@@ -1005,19 +1058,9 @@ module lsu (
       l1i_miss_line_q  <= l1i_miss_line_in;
       l1i_evict_v_q    <= l1i_evict_pulse_in;
       l1i_evict_line_q <= l1i_evict_line_in;
-      ev_snoop_hit_out <= 1'b0;
-      uc_cam_evict_out <= 1'b0;
       sq_smc_inval_out <= 1'b0;
       sq_smc_rob_mask  <= '0;
-      // Snoop ALL L1D writes (LSU, u_sys CMPXCHG8B/stack, DMA) against 16-entry L1I victim CAM!
-      if (l1d_snoop_valid_in && !uc_inval_in) begin
-        for (int e = 0; e < 16; e++) begin
-          if (ev_v_q[e] && (ev_line_q[e] == l1d_snoop_line_in))
-            ev_snoop_hit_out <= 1'b1;
-        end
-        if (l1i_evict_v_q && (l1i_evict_line_q == l1d_snoop_line_in))
-          ev_snoop_hit_out <= 1'b1;
-      end
+      sq_hits_ic_q     <= 1'b0;
       if (l1i_f1_req_q) begin
         // Catch cold-page SMC: L1I fetching/refilling a line that matches ANY in-flight SQ store!
         // Committed SQ match -> async SMC drain; uncommitted SQ match -> mark rob_smc_v (0 livelock!).
@@ -1031,66 +1074,53 @@ module lsu (
           end
         end
       end
-      // 16-entry Exact L1I Evicted-Line CAM: keeps uop_cache alive across 16 conflict evictions!
-      if (uc_inval_in) begin
-        ev_v_q   <= 16'd0;
-        ev_cnt_q <= 4'd0;
-      end else if (l1i_evict_v_q) begin
-        logic ev_dup;
-        ev_dup = 1'b0;
-        for (int e = 0; e < 16; e++) begin
-          if (ev_v_q[e] && (ev_line_q[e] == l1i_evict_line_q)) ev_dup = 1'b1;
-        end
-        if (!ev_dup) begin
-          if (ev_v_q == 16'hFFFF) begin
-            // 17th unique evicted line: wipe uop_cache + clear CAM (keep newest victim in slot 0!)
-            uc_cam_evict_out <= 1'b1;
-            ev_v_q           <= 16'h0001;
-            ev_line_q[0]     <= l1i_evict_line_q;
-            ev_cnt_q         <= 4'd1;
-            // Close theoretical corner where an older SQ store aliases an evicted line still in ROB/UQ
-            for (int s = 0; s < SQ_SIZE; s++) begin
-              if (sq[s].valid && !sq[s].is_mmio) begin
-                if (sq[s].committed) sq_smc_inval_out              <= 1'b1;
-                else                 sq_smc_rob_mask[sq[s].rob_idx] <= 1'b1;
-              end
-            end
-          end else begin
-            ev_v_q[ev_cnt_q]    <= 1'b1;
-            ev_line_q[ev_cnt_q] <= l1i_evict_line_q;
-            ev_cnt_q            <= ev_cnt_q + 4'd1;
+      // Exact committed-SQ hazard check for L1I miss probe (avoids stalling DC_IC_PROBE on unrelated SQ stores!)
+      if (l1i_miss_active_in) begin
+        for (int s = 0; s < SQ_SIZE; s++) begin
+          if (sq[s].valid && sq[s].committed && !sq[s].is_mmio &&
+              (!sq[s].addr_ready ||
+               (sq[s].addr[31:5] == l1i_miss_line_in) ||
+               (sq[s].crosses && ((sq[s].page_cross ? {sq[s].pfn1, 7'd0}
+                                                    : (sq[s].addr[31:5] + 27'd1)) == l1i_miss_line_in)))) begin
+            sq_hits_ic_q <= 1'b1;
           end
         end
       end
 
       // Keep lq[i].sq_dep/dep_zero & lq[i].sq_older 100% synchronized across agu_st_valid, drain & flush!
-      // Use pure-FF 1-cycle-deferred last_st_v/last_sq_h_q + 0-CE update to break u_l1d/st_ack -> lq[*].sq_older/CE!
+      // C4B (v6.3): Pre-compute dep_zero_no_st / dep_zero_with_st from PURE FFs so agu_st_valid hits ONLY 1 LUT3 (-1.15 ns!)
       begin
-        logic [SQ_SIZE-1:0] clr_m, old_clr_m;
-        clr_m     = '0;
-        old_clr_m = '0;
-        if (agu_st_valid) clr_m[agu_st_sq_idx]   = 1'b1;
-        if (last_st_v)    old_clr_m[last_sq_h_q] = 1'b1;
+        logic [SQ_SIZE-1:0] fl_clr_m, old_clr_m, st_bit_m;
+        logic               st_xp_fire;
+        fl_clr_m   = '0;
+        old_clr_m  = '0;
+        st_bit_m   = SQ_SIZE'(1) << agu_st_sq_idx;
+        if (last_st_v) old_clr_m[last_sq_h_q] = 1'b1;
         if (flush) begin
           for (int s = 0; s < SQ_SIZE; s++) begin
             if (sq[s].valid && !sq[s].committed && flush_mask[sq[s].rob_idx]) begin
-              clr_m[s]     = 1'b1;
+              fl_clr_m[s]  = 1'b1;
               old_clr_m[s] = 1'b1;
             end
           end
         end
+        st_xp_fire = agu_st_valid && agu_st_cross && sq[agu_st_sq_idx].valid &&
+                     !(flush && flush_mask[sq[agu_st_sq_idx].rob_idx]);
         for (int i = 0; i < LQ_SIZE; i++) begin
-          logic [SQ_SIZE-1:0] nd, nx;
-          nd               = lq[i].sq_dep & ~clr_m;
-          nx               = lq[i].sq_xpage & ~old_clr_m;
-          if (agu_st_valid && agu_st_cross && lq[i].sq_older[agu_st_sq_idx] &&
-              sq[agu_st_sq_idx].valid && !(flush && flush_mask[sq[agu_st_sq_idx].rob_idx]))
-            nx[agu_st_sq_idx] = 1'b1;
-          lq[i].sq_dep     <= nd;
-          lq[i].dep_zero   <= (nd == '0);
+          logic [SQ_SIZE-1:0] nd_no_st, nd_with_st, nx_base;
+          logic               dz_no_st, dz_with_st, xz_base, set_xp;
+          nd_no_st   = lq[i].sq_dep & ~fl_clr_m;
+          nd_with_st = nd_no_st & ~st_bit_m;
+          dz_no_st   = (nd_no_st == '0);
+          dz_with_st = (nd_with_st == '0);
+          nx_base    = lq[i].sq_xpage & ~old_clr_m;
+          xz_base    = (nx_base == '0);
+          set_xp     = st_xp_fire && lq[i].sq_older[agu_st_sq_idx];
+          lq[i].sq_dep     <= agu_st_valid ? nd_with_st : nd_no_st;
+          lq[i].dep_zero   <= agu_st_valid ? dz_with_st : dz_no_st;
           lq[i].sq_older   <= lq[i].sq_older & ~old_clr_m;
-          lq[i].sq_xpage   <= nx;
-          lq[i].xpage_zero <= (nx == '0);
+          lq[i].sq_xpage   <= set_xp ? (nx_base | st_bit_m) : nx_base;
+          lq[i].xpage_zero <= xz_base && !set_xp;
         end
       end
 

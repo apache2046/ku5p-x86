@@ -4476,13 +4476,435 @@ idtr:
     print(f"  PASS  [W24] v6.2 HUM+2-way MLP+2K S-TLB+16 I-TLB (HUM={hum_hits}, MLP={regs_p['ECX']}c vs {regs_s['ECX']}c serial = {regs_s['ECX']/regs_p['ECX']:.2f}x, 6MiB_TLB={regs_p['EBX']}c)")
 
 
+def test_w25_v63_bpu_spectlb_io_l1d_hum():
+    """[W25] v6.3 Full Microarchitecture Suite:
+    (A) ITTAGE RET-exclusion + 3-table polymorphic CALL/RET prediction
+    (B) bpu_arch_restore (arch_ras_tos) across non-branch flushes (STD/CLD + mem_viol)
+    (C) Non-flushing 2-cycle speculative S-TLB->L1 D-TLB refill + exact #PF (P=0, WP, D=0)
+    (D) 64 KiB 4-way L1I + 32K x 1 evicted-code page bitmap exact SMC catch after 128 KiB sweep
+    (E) Non-flushing IN AL/AX/EAX (upper-EAX merge + port 0x94 single-read) / OUT / FWAIT / A20 OUT 0xF2
+    (F) L1D Store-HUM + 4-entry scattered store-line micro-cache + Load-HUM coherence under cold misses
+    """
+    asm = PM32_PROLOG + r"""
+    ENTER_PM32
+    SET_IDT 14, pf_isr_25
+    SET_IDT 13, bad_fault_25
+    SET_IDT 6,  bad_fault_25
+
+    ; Identity-map 0..16 MiB (PD @ 0x50000, PT0..PT3 @ 0x51000..0x54000) with P=1,W=1,U=1,A=1,D=1
+    mov edi, 0x50000
+    xor eax, eax
+    mov ecx, 5120
+    cld
+    rep stosd
+    mov dword [0x50000], 0x51007
+    mov dword [0x50004], 0x52007
+    mov dword [0x50008], 0x53007
+    mov dword [0x5000C], 0x54007
+    xor ecx, ecx
+.pt25:
+    mov eax, ecx
+    shl eax, 12
+    or  eax, 0x67                   ; P=1, W=1, U=1, A=1, D=1
+    mov [0x51000 + ecx*4], eax
+    inc ecx
+    cmp ecx, 4096
+    jb .pt25
+
+    ; Enable Paging + CR0.WP (bit 16) so Ring-0 write to W=0 page triggers #PF!
+    mov eax, 0x50000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80010000
+    mov cr0, eax
+    jmp 0x08:.pg25_on
+.pg25_on:
+
+    ; ---- Subtest A: Polymorphic Indirect CALL + RET (ITTAGE RET-exclusion!) ----
+    mov dword [0x2D000], poly_fn0
+    mov dword [0x2D004], poly_fn1
+    mov dword [0x2D008], poly_fn2
+    mov dword [0x2D00C], poly_fn3
+    xor esi, esi                    ; accumulator
+    xor ecx, ecx
+.poly_loop:
+    mov eax, ecx
+    and eax, 3
+    mov edx, [0x2D000 + eax*4]
+    call edx
+    inc ecx
+    cmp ecx, 256
+    jb .poly_loop
+    ; 64 * (1 + 2 + 4 + 8) = 960
+    cmp esi, 960
+    jne fail_25_poly
+
+    ; ---- Subtest B: Deep 6-level CALL stack + non-branch flushes (STD/CLD + mem_viol) ----
+    mov ecx, 16
+    xor esi, esi
+.ras_loop:
+    push ecx
+    call deep_l1
+    pop ecx
+    dec ecx
+    jnz .ras_loop
+    cmp esi, 16 * 6
+    jne fail_25_ras
+
+    ; ---- Subtest C: Speculative 2-cycle S-TLB->L1 D-TLB refill + #PF (P=0, WP, D=0) ----
+    ; Warm 24 distinct pages (0x200000..0x217000) into L2 S-TLB (> 16-entry L1 D-TLB!)
+    mov edi, 0x200000
+    xor ecx, ecx
+.warm24:
+    mov eax, ecx
+    add eax, 0x55000000
+    mov [edi], eax
+    add edi, 0x1000
+    inc ecx
+    cmp ecx, 24
+    jb .warm24
+
+    ; 4x interleaved read+write sweep over all 24 pages (speculative S-TLB refill, 0 flushes!)
+    mov edx, 4
+.sweep24_outer:
+    mov edi, 0x200000
+    xor ecx, ecx
+.sweep24_in:
+    mov eax, [edi]
+    add eax, 1
+    mov [edi], eax
+    add edi, 0x1000
+    inc ecx
+    cmp ecx, 24
+    jb .sweep24_in
+    dec edx
+    jnz .sweep24_outer
+    cmp dword [0x200000], 0x55000004
+    jne fail_25_spectlb
+    cmp dword [0x217000], 0x5500001B
+    jne fail_25_spectlb
+
+    ; Clear P=0 on page 0x20C000, W=0 on page 0x20D000, D=0 on page 0x20E000, and invlpg all 3!
+    mov dword [0x51000 + 0x20C*4], 0x00000000
+    mov dword [0x51000 + 0x20D*4], 0x0020D065   ; P=1, W=0, U=1, A=1, D=1
+    mov dword [0x51000 + 0x20E*4], 0x0020E027   ; P=1, W=1, U=1, A=1, D=0!
+    invlpg [0x20C000]
+    invlpg [0x20D000]
+    invlpg [0x20E000]
+
+    mov dword [0x2D100], 0          ; pf_count
+    ; (1) Read unmapped page 0x20C000 -> #PF(err=0), ISR maps it -> read returns 0x55000010
+    mov eax, [0x20C000]
+    cmp eax, 0x55000010
+    jne fail_25_pf1
+    cmp dword [0x2D100], 1
+    jne fail_25_pf1
+    cmp dword [0x2D104], 0x20C000
+    jne fail_25_pf1
+    cmp dword [0x2D108], 0x00       ; non-present read, Ring 0 -> err=0
+    jne fail_25_pf1
+
+    ; (2) Write read-only page 0x20D000 -> #PF(err=3: P=1, W=1), ISR sets W=1 -> store succeeds!
+    mov dword [0x20D000], 0xDEADBEEF
+    cmp dword [0x20D000], 0xDEADBEEF
+    jne fail_25_pf2
+    cmp dword [0x2D100], 2
+    jne fail_25_pf2
+    cmp dword [0x2D104], 0x20D000
+    jne fail_25_pf2
+    cmp dword [0x2D108], 0x03       ; P=1 + W=1 -> err=3
+    jne fail_25_pf2
+
+    ; (3) Write clean D=0 page 0x20E000 -> PTW must set D=1 (no #PF!) and store succeeds!
+    mov dword [0x20E000], 0x13572468
+    cmp dword [0x20E000], 0x13572468
+    jne fail_25_d0
+    cmp dword [0x2D100], 2          ; NO extra #PF!
+    jne fail_25_d0
+    test dword [0x51000 + 0x20E*4], 0x40 ; D bit MUST now be set!
+    jz fail_25_d0
+
+    ; ---- Subtest D: 32 x 4 KiB code pages (128 KiB > 64 KiB 4-way L1I) + bitmap SMC catch ----
+    ; Populate 32 code pages @ 0x120000..0x13F000 (each stub: mov eax, 0x11110000+i; ret)
+    mov edi, 0x120000
+    xor ecx, ecx
+.mk_ev_stubs:
+    mov byte  [edi + 0], 0xB8       ; mov eax, imm32
+    mov eax, ecx
+    add eax, 0x11110000
+    mov dword [edi + 1], eax
+    mov byte  [edi + 5], 0xC3       ; ret
+    add edi, 0x1000
+    inc ecx
+    cmp ecx, 32
+    jb .mk_ev_stubs
+
+    ; Execute ALL 32 pages (and also sweep 2048 lines inside 0x120000..0x13FFFF -> forces evictions!)
+    xor esi, esi
+    mov edi, 0x120000
+    xor ecx, ecx
+.call_ev_stubs:
+    call edi
+    add esi, eax
+    add edi, 0x1000
+    inc ecx
+    cmp ecx, 32
+    jb .call_ev_stubs
+    ; Fill 64 KiB L1I with extra NOP+RET stubs across 0x140000..0x15FFFF (128 KiB > 64 KiB L1I!)
+    mov edi, 0x140000
+    mov ecx, 2048                   ; 2048 * 64B = 128 KiB!
+.mk_evict_l1i:
+    mov byte [edi], 0xC3
+    add edi, 64
+    dec ecx
+    jnz .mk_evict_l1i
+    mov edi, 0x140000
+    mov ecx, 2048
+.run_evict_l1i:
+    call edi
+    add edi, 64
+    dec ecx
+    jnz .run_evict_l1i
+
+    ; Now page 0x120000 is 100% evicted from 64 KiB L1I, tracked ONLY by 32K x 1 ev_bm!
+    ; Modify 0x120000 in place -> MUST trigger exact bitmap SMC flush & execute new code!
+    mov dword [0x120001], 0x22229999
+    mov edi, 0x120000
+    call edi
+    cmp eax, 0x22229999
+    jne fail_25_smc_bm
+
+    ; ---- Subtest E: Non-flushing IN AL/AX/EAX (upper-EAX merge + port 0x94) / OUT / FWAIT ----
+    mov dx, 0x0080
+    mov eax, 0x12345678
+    out dx, eax
+    fwait
+    ; Test IN AL preserves EAX[31:8]
+    mov eax, 0xAABBCC00
+    in  al, dx
+    cmp eax, 0xAABBCC78
+    jne fail_25_io
+    ; Test IN AX preserves EAX[31:16]
+    mov eax, 0xDDEEFF00
+    in  ax, dx
+    cmp eax, 0xDDEE5678
+    jne fail_25_io
+    ; Test IN EAX writes full 32 bits
+    xor eax, eax
+    in  eax, dx
+    cmp eax, 0x12345678
+    jne fail_25_io
+    ; Test read-sensitive auto-increment port 0x94 (MUST execute strictly once per IN!)
+    mov dx, 0x0094
+    xor eax, eax
+    out dx, ax
+    in  ax, dx
+    cmp ax, 0x1000
+    jne fail_25_io
+    in  ax, dx
+    cmp ax, 0x1001
+    jne fail_25_io
+    in  ax, dx
+    cmp ax, 0x1002
+    jne fail_25_io
+    ; Test A20 port 0xF2 still flushes cleanly (toggle off -> check 0 -> toggle on -> check 1 -> off)
+    mov dx, 0x00F2
+    mov al, 1
+    out dx, al
+    in  al, dx
+    cmp al, 1
+    jne fail_25_io
+    xor al, al
+    out dx, al
+    in  al, dx
+    test al, al
+    jnz fail_25_io
+
+    ; ---- Subtest F: L1D Store-HUM + 4-Entry Scattered Store Micro-Cache + Load-HUM Coherence ----
+    ; Pre-fill 32 cold lines @ 0x880000 + i*64
+    xor ecx, ecx
+.init_cold25:
+    mov eax, ecx
+    shl eax, 6
+    mov edx, ecx
+    add edx, 0x33330000
+    mov [0x880000 + eax], edx
+    inc ecx
+    cmp ecx, 32
+    jb .init_cold25
+    ; Evict 0x880000 from L1D & 1 MiB L2 via 1.5 MiB sweep @ 0xC00000
+    mov esi, 0xC00000
+    mov ecx, 49152
+    xor eax, eax
+.evict25:
+    add eax, [esi]
+    add esi, 32
+    dec ecx
+    jnz .evict25
+    ; Warm 4 distinct hot store lines S0..S3 @ 0x190000, 0x190100, 0x190200, 0x190300 (sets disjoint from 0x880000!)
+    mov dword [0x190000], 0
+    mov dword [0x190100], 0
+    mov dword [0x190200], 0
+    mov dword [0x190300], 0
+
+    ; Interleave cold L1D miss with stores & byte-writes & reads across all 4 hot lines (Store-HUM + Load-HUM!)
+    xor edi, edi
+    mov esi, 0x880000
+    xor ecx, ecx
+.sthum_loop:
+    mov eax, [esi]                  ; Cold L1D miss (triggers DC_REFILL_REQ!)
+    add [0x190000], ecx             ; Hot store #0 (Store-HUM!)
+    mov byte [0x190100], cl         ; Hot byte store #1 (Store-HUM byte-merge!)
+    mov word [0x190200], cx         ; Hot word store #2 (Store-HUM!)
+    mov [0x190300], eax             ; Hot dword store #3 (Store-HUM!)
+    mov ebx, [0x190000]             ; Load-HUM reading freshly Store-HUM'd line!
+    mov edx, [0x190300]             ; Load-HUM reading freshly Store-HUM'd line!
+    add edi, ebx
+    add edi, edx
+    add esi, 64
+    inc ecx
+    cmp ecx, 32
+    jb .sthum_loop
+
+    ; Verify final values of all 4 streams:
+    ; [0x190000] = sum(0..31) = 496
+    cmp dword [0x190000], 496
+    jne fail_25_sthum
+    cmp byte  [0x190100], 31
+    jne fail_25_sthum
+    cmp word  [0x190200], 31
+    jne fail_25_sthum
+    cmp dword [0x190300], 0x3333001F
+    jne fail_25_sthum
+    ; Expected edi = sum_{k=0..31} (k*(k+1)/2 + 0x33330000 + k)
+    ; sum(k*(k+1)/2, 0..31) = 31*32*33/6 = 5456
+    ; sum(0x33330000+k, 0..31) = 32*0x33330000 + 496 = 0x666001F0
+    ; total = 0x666001F0 + 5456 (0x1550) = 0x66601740
+    cmp edi, 0x66601740
+    jne fail_25_sthum
+
+    mov eax, 0xCAFE0025
+    xor edx, edx
+    EXIT_OK
+
+; --- Polymorphic CALL targets ---
+align 16
+poly_fn0: add esi, 1
+          ret
+align 16
+poly_fn1: add esi, 2
+          ret
+align 16
+poly_fn2: add esi, 4
+          ret
+align 16
+poly_fn3: add esi, 8
+          ret
+
+; --- 6-level nested CALL chain with internal non-branch flushes (STD/CLD + mem_viol) ---
+deep_l1: inc esi
+         call deep_l2
+         ret
+deep_l2: inc esi
+         call deep_l3
+         ret
+deep_l3: inc esi
+         call deep_l4
+         ret
+deep_l4: inc esi
+         call deep_l5
+         ret
+deep_l5: inc esi
+         call deep_l6
+         ret
+deep_l6: inc esi
+         std                        ; non-branch flush (bpu_arch_restore!)
+         cld                        ; non-branch flush (bpu_arch_restore!)
+         ; Trigger store-forwarding mem_viol flush with delayed base address
+         mov eax, 0x2D200
+         imul eax, eax, 1
+         imul eax, eax, 1
+         mov dword [eax], 0x12345678
+         mov ebx, [0x2D200]
+         cmp ebx, 0x12345678
+         jne fail_25_ras
+         ret
+
+; --- #PF Handler for Subtest C ---
+pf_isr_25:
+    push eax
+    push ebx
+    mov eax, cr2
+    mov [0x2D104], eax
+    mov ebx, [esp + 8]              ; error code
+    mov [0x2D108], ebx
+    inc dword [0x2D100]
+    cmp eax, 0x20C000
+    je .fix_c
+    cmp eax, 0x20D000
+    je .fix_d
+    jmp bad_fault_25
+.fix_c:
+    mov dword [0x51000 + 0x20C*4], 0x0020C067
+    invlpg [0x20C000]
+    jmp .pf_ret
+.fix_d:
+    mov dword [0x51000 + 0x20D*4], 0x0020D067
+    invlpg [0x20D000]
+.pf_ret:
+    pop ebx
+    pop eax
+    add esp, 4
+    iretd
+
+bad_fault_25:    mov edx, 0x25FF
+                 EXIT_OK
+fail_25_poly:    mov edx, 0x2501
+                 EXIT_OK
+fail_25_ras:     mov edx, 0x2502
+                 EXIT_OK
+fail_25_spectlb: mov edx, 0x2503
+                 EXIT_OK
+fail_25_pf1:     mov edx, 0x2504
+                 EXIT_OK
+fail_25_pf2:     mov edx, 0x2505
+                 EXIT_OK
+fail_25_d0:      mov edx, 0x2506
+                 EXIT_OK
+fail_25_smc_bm:  mov edx, 0x2507
+                 EXIT_OK
+fail_25_io:      mov edx, 0x2508
+                 EXIT_OK
+fail_25_sthum:   mov edx, 0x2509
+                 mov ecx, edi
+                 EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w25_v63_suite", asm, max_cycles=3000000, extra_args=["--ddr-lat", "25", "--pipe"])
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0025, f"W25 failed: {regs}\n{out}"
+    m_br = re.search(r"BR=(\d+)\s+MISP=(\d+)", out)
+    misp_s = f"BR={m_br.group(1)} MISP={m_br.group(2)}" if m_br else ""
+    print(f"  PASS  [W25] v6.3 ITTAGE+ArchRAS+SpecTLB+32K-SMC-BM+ZeroFlushIO+StoreHUM ({misp_s})")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W24) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W25) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -4507,7 +4929,8 @@ def main():
     test_w22_i686_fcomi_fcmov()
     test_w23_smc_shadow_paged_rep4_fwait()
     test_w24_hum_mlp_and_2k_stlb()
-    print("=== ALL 24/24 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w25_v63_bpu_spectlb_io_l1d_hum()
+    print("=== ALL 25/25 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

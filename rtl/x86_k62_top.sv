@@ -183,7 +183,8 @@ module x86_k62_top #(
   output logic         pmu_l2_miss_cyc,
   output logic         pmu_tlb_walk_busy,
   output logic         pmu_uc_hit_cyc,
-  output logic         pmu_flush_cyc
+  output logic         pmu_flush_cyc,
+  output logic [6:0]   pmu_flush_vec
 );
   import x86_k62_pkg::*;
 
@@ -216,11 +217,14 @@ module x86_k62_top #(
   logic [31:0]        l1i_f2_addr;
   logic               l1i_miss_busy;
   logic               smc_inval_pulse, l1i_evict_inval;
-  logic               l1i_meta_we0, l1i_meta_we1, l1i_miss_active, uc_cam_evict_inval, ev_snoop_hit;
+  logic [3:0]         l1i_meta_we;
+  logic               l1i_miss_active, uc_cam_evict_inval, ev_snoop_hit, lsu_sq_hits_ic;
   logic [8:0]         l1i_meta_wi;
   logic [18:0]        l1i_meta_wd;
   logic [31:5]        l1i_miss_line, l1i_evict_line;
   wire                smc_any_snoop_pulse = smc_inval_pulse || ev_snoop_hit;
+  logic               bpu_mode_flush, bpu_arch_restore, ret_br_valid;
+  logic [BR_TAG_BITS-1:0] ret_br_tag;
 
   // L1I/L1D <-> L2 URAM Cache
   logic               l1i_l2_req, l1i_l2_ack;
@@ -293,7 +297,7 @@ module x86_k62_top #(
   logic               l1d_ld_req, l1d_ld_resp_valid, l1d_ld_resp_hit;
   logic [31:0]        l1d_ld_addr, l1d_ld_resp_rdata;
   logic [63:0]        l1d_ld_resp_rdata64;
-  logic               l1d_st_req, l1d_st_ack, l1d_busy;
+  logic               l1d_st_req, l1d_st_ack, l1d_busy, l1d_lsu_busy;
   logic               l1d_hum_ready, l1d_refill_done, hum_pf_valid;
   logic [9:0]         l1d_miss_set;
   logic [31:5]        hum_pf_addr;
@@ -354,6 +358,8 @@ module x86_k62_top #(
   logic [19:0]        mmu_d_ld_pfn1, mmu_d_st_pfn1;
   logic [19:0]        mmu_d_ld_pfn_p1, mmu_d_st_pfn_p1;
   logic               mmu_d_ld_cross, mmu_d_ld_ok, mmu_d_st_cross, mmu_d_st_ok;
+  logic               mmu_spec_d_req, mmu_spec_d_wr, mmu_spec_d_done, mmu_spec_d_hit_nc;
+  logic [31:0]        mmu_spec_d_vaddr;
   logic               mmu_dw_req, mmu_dw_is_wr, mmu_dw_is_cross, mmu_dw_busy, mmu_dw_done, mmu_dw_fault;
   logic [31:0]        mmu_dw_vaddr, mmu_dw_pf_cr2;
   logic [15:0]        mmu_dw_pf_err;
@@ -665,8 +671,11 @@ module x86_k62_top #(
   (* keep_hierarchy = "yes" *)
   bpu u_bpu (
     .clk(clk), .rst(core_rst),
-    .bpu_flush(smc_uc_inval || init_we),
-    .bpu_ftb_flush(smc_any_snoop_pulse),
+    .bpu_flush(bpu_mode_flush || init_we),
+    .bpu_ftb_flush(smc_any_snoop_pulse || smc_uc_inval),
+    .bpu_arch_restore(bpu_arch_restore),
+    .ret_br_valid(ret_br_valid),
+    .ret_br_tag(ret_br_tag),
     .f1_pc(bpu_f1_pc),
     .f1_ftb_hit(bpu_f1_ftb_hit),
     .f1_pred_taken(bpu_f1_pred_taken),
@@ -710,8 +719,7 @@ module x86_k62_top #(
     .snoop_line_addr(smc_snoop_line_addr),
     .smc_inval_pulse(smc_inval_pulse),
     .evict_inval_pulse(l1i_evict_inval),
-    .meta_we0_out(l1i_meta_we0),
-    .meta_we1_out(l1i_meta_we1),
+    .meta_we_out(l1i_meta_we),
     .meta_wi_out(l1i_meta_wi),
     .meta_wd_out(l1i_meta_wd),
     .miss_active_out(l1i_miss_active),
@@ -741,7 +749,9 @@ module x86_k62_top #(
     .st_hi_wdata(l1d_st_hi_wdata),
     .st_hi_be(l1d_st_hi_be),
     .st_ack(l1d_st_ack),
+    .sys_use_l1d_in(sys_use_l1d),
     .busy(l1d_busy),
+    .lsu_busy(l1d_lsu_busy),
     .hum_ready(l1d_hum_ready),
     .hum_miss_set(l1d_miss_set),
     .refill_done(l1d_refill_done),
@@ -749,7 +759,7 @@ module x86_k62_top #(
     .hum_pf_addr(hum_pf_addr),
     .snoop_valid(smc_snoop_valid),
     .snoop_line_addr(smc_snoop_line_addr),
-    .sq_empty_in(sq_empty),
+    .sq_empty_in(!lsu_sq_hits_ic),
     .ic_snoop_req(l1i_l2_req),
     .ic_snoop_addr(l1i_l2_addr),
     .ic_snoop_checked(l1d_ic_checked),
@@ -957,6 +967,11 @@ module x86_k62_top #(
     .d_st_paddr(mmu_d_st_paddr),
     .d_st_pfn1(mmu_d_st_pfn1),
     .d_st_pfn_p1(mmu_d_st_pfn_p1),
+    .spec_d_req(mmu_spec_d_req),
+    .spec_d_vaddr(mmu_spec_d_vaddr),
+    .spec_d_wr(mmu_spec_d_wr),
+    .spec_d_done(mmu_spec_d_done),
+    .spec_d_hit(mmu_spec_d_hit_nc),
     .dw_req(mmu_dw_req),
     .dw_vaddr(mmu_dw_vaddr),
     .dw_is_wr(mmu_dw_is_wr),
@@ -1087,6 +1102,10 @@ module x86_k62_top #(
     .lsu_flush(lsu_flush),
     .smc_full_flush_out(smc_full_flush),
     .smc_uc_inval_out(smc_uc_inval),
+    .bpu_mode_flush_out(bpu_mode_flush),
+    .bpu_arch_restore_out(bpu_arch_restore),
+    .ret_br_valid_out(ret_br_valid),
+    .ret_br_tag_out(ret_br_tag),
     .lsu_flush_mask(lsu_flush_mask),
     .lsu_ckpt_lq_tail(lsu_ckpt_lq_tail),
     .lsu_ckpt_sq_tail(lsu_ckpt_sq_tail),
@@ -1246,6 +1265,10 @@ module x86_k62_top #(
     .mmu_d_st_paddr(mmu_d_st_paddr),
     .mmu_d_st_pfn1(mmu_d_st_pfn1),
     .mmu_d_st_pfn_p1(mmu_d_st_pfn_p1),
+    .mmu_spec_d_req(mmu_spec_d_req),
+    .mmu_spec_d_vaddr(mmu_spec_d_vaddr),
+    .mmu_spec_d_wr(mmu_spec_d_wr),
+    .mmu_spec_d_done(mmu_spec_d_done),
     .mmio_ext_block(sys_unit_hold_l1d || mmu_hold_l1d || dma_req || dma_grant_q),
     .mmu_dw_req(mmu_dw_req),
     .mmu_dw_vaddr(mmu_dw_vaddr),
@@ -1313,7 +1336,8 @@ module x86_k62_top #(
     .dbg_rob_head_op(dbg_rob_head_op),
     .dbg_last_ret_next_pc(dbg_last_ret_next_pc),
     .dbg_step_done(dbg_step_done),
-    .pmu_flush_cyc(pmu_flush_cyc)
+    .pmu_flush_cyc(pmu_flush_cyc),
+    .pmu_flush_vec(pmu_flush_vec)
   );
 
   wire        lsu_l1i_trk_v    = (l1i_f2_valid && l1i_f2_hit) || l1i_l2_req;
@@ -1329,8 +1353,7 @@ module x86_k62_top #(
     .ckpt_sq_tail(lsu_ckpt_sq_tail),
     .l1i_f1_req_in(lsu_l1i_trk_v),
     .l1i_f1_line_in(lsu_l1i_trk_line),
-    .l1i_meta_we0_in(l1i_meta_we0),
-    .l1i_meta_we1_in(l1i_meta_we1),
+    .l1i_meta_we_in(l1i_meta_we),
     .l1i_meta_wi_in(l1i_meta_wi),
     .l1i_meta_wd_in(l1i_meta_wd),
     .l1i_miss_active_in(l1i_miss_active),
@@ -1344,6 +1367,7 @@ module x86_k62_top #(
     .uc_cam_evict_out(uc_cam_evict_inval),
     .sq_smc_inval_out(sq_smc_inval),
     .sq_smc_rob_mask(sq_smc_rob_mask),
+    .sq_hits_ic_out(lsu_sq_hits_ic),
     .alloc_ld_en(alloc_ld_en),
     .alloc_ld_rob(alloc_ld_rob),
     .alloc_ld_pc_hash(alloc_ld_pc_hash),
@@ -1400,8 +1424,8 @@ module x86_k62_top #(
     .l1d_st_hi_wdata(lsu_l1d_st_hi_wdata),
     .l1d_st_hi_be(lsu_l1d_st_hi_be),
     .l1d_st_ack(sys_use_l1d ? 1'b0 : l1d_st_ack),
-    .l1d_busy(l1d_busy || sys_unit_hold_l1d || mmu_hold_l1d || dma_req || dma_grant_q || (sm_st_q != SM_IDLE)),
-    .l1d_hum_ready(l1d_hum_ready && (sm_st_q == SM_IDLE) && !sys_unit_hold_l1d && !mmu_hold_l1d && !dma_req && !dma_grant_q),
+    .l1d_busy(l1d_lsu_busy || sys_unit_hold_l1d || mmu_hold_l1d || dma_req || dma_grant_q || (sm_st_q != SM_IDLE)),
+    .l1d_hum_ready(l1d_hum_ready),
     .l1d_miss_set(l1d_miss_set),
     .l1d_refill_done(l1d_refill_done),
     .ext_mmio_en(ext_mmio_en),

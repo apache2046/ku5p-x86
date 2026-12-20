@@ -18,12 +18,12 @@ file mkdir $outdir
 # Optional fast-debug mode (FAST_DBG=1 -> 80.45 MHz + RuntimeOptimized/Quick for rapid bring-up)
 set fast_dbg [expr {[info exists ::env(FAST_DBG)] && $::env(FAST_DBG) ne "0" && $::env(FAST_DBG) ne ""}]
 if {$fast_dbg} {
-  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)] ? $::env(SOC_CLK_DIV_F) : "13.75"}]
-  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "80454545"}]
+  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)] ? $::env(SOC_CLK_DIV_F) : "18.75"}]
+  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "80000000"}]
   set incr_dcp [expr {[info exists ::env(INCR_DCP)]      ? $::env(INCR_DCP)      : ""}]
 } else {
-  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)] ? $::env(SOC_CLK_DIV_F) : "7.5"}]
-  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "147500000"}]
+  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)] ? $::env(SOC_CLK_DIV_F) : "9.375"}]
+  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "160000000"}]
   set incr_dcp [expr {[info exists ::env(INCR_DCP)]      ? $::env(INCR_DCP)      : ""}]
 }
 

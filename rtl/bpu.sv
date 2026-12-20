@@ -43,11 +43,40 @@ module tdp_bram_bpu #(
   end
 endmodule
 
+module sdp_bram_bpu #(
+  parameter int DEPTH     = 1024,
+  parameter int ADDR_BITS = 10,
+  parameter int DATA_W    = 32,
+  parameter logic [DATA_W-1:0] INIT_VAL = '0
+) (
+  input  logic                 clk,
+  input  logic                 en_a,
+  input  logic [ADDR_BITS-1:0] addr_a,
+  output logic [DATA_W-1:0]    dout_a,
+  input  logic                 we_b,
+  input  logic [ADDR_BITS-1:0] addr_b,
+  input  logic [DATA_W-1:0]    din_b
+);
+  (* ram_style = "block" *) logic [DATA_W-1:0] mem [0:DEPTH-1];
+`ifdef SIMULATION
+  initial begin
+    for (int i = 0; i < DEPTH; i++) mem[i] = INIT_VAL;
+  end
+`endif
+  always_ff @(posedge clk) begin
+    if (en_a) dout_a <= mem[addr_a];
+    if (we_b) mem[addr_b] <= din_b;
+  end
+endmodule
+
 module bpu (
   input  logic                               clk,
   input  logic                               rst,
   input  logic                               bpu_flush,
   input  logic                               bpu_ftb_flush,
+  input  logic                               bpu_arch_restore,
+  input  logic                               ret_br_valid,
+  input  logic [x86_k62_pkg::BR_TAG_BITS-1:0] ret_br_tag,
 
   // F1 Fetch-Time Prediction (combinational, drives next-cycle F1 PC)
   input  logic [31:0]                        f1_pc,
@@ -117,21 +146,29 @@ module bpu (
   assign f1_pred_target  = fh0 ? fe0[36:5] : fe1[36:5];
   assign f1_pred_end_off = fh0 ? fe0[4:1]  : fe1[4:1];
 
-  wire [FTB_BITS-1:0] dw_fidx = d_fetch_pc[FTB_BITS-1:0] ^ d_fetch_pc[FTB_BITS+6:7];
-  wire [24:0]         dw_ftag = d_fetch_pc[31:7];
-  wire [61:0]         dc0 = ftb_mem0[dw_fidx];
-  wire [61:0]         dc1 = ftb_mem1[dw_fidx];
-  wire                dh0 = ftb_val0[dw_fidx] && (dc0[61:37] == dw_ftag);
-  wire                dh1 = ftb_val1[dw_fidx] && (dc1[61:37] == dw_ftag);
+  // 1-cycle pipelined FTB training (C7: cuts +3.0 ns off d2_br -> ftb_mem/val/lru!)
+  logic                ftb_tr_v_q, ftb_tr_clr_q, ftb_tr_tkn_q;
+  logic [FTB_BITS-1:0] ftb_tr_fidx_q;
+  logic [24:0]         ftb_tr_ftag_q;
+  logic [31:0]         ftb_tr_tgt_q;
+  logic [3:0]          ftb_tr_end_q;
 
-  wire ftb_train = d_br_valid && d_ftb_ok && !d_ftb_clear && !(ex_br.valid && ex_br.mispredict);
-  wire ftb_we0   = ftb_train && (dh0 || (!dh1 && d_pred_taken && !ftb_lru[dw_fidx]));
-  wire ftb_we1   = ftb_train && (!dh0 && (dh1 || (d_pred_taken && ftb_lru[dw_fidx])));
-  wire [61:0] ftb_wdata = {dw_ftag, d_pred_target, d_br_end_off, d_pred_taken};
+  wire [FTB_BITS-1:0] dw_fidx_c = d_fetch_pc[FTB_BITS-1:0] ^ d_fetch_pc[FTB_BITS+6:7];
+  wire [24:0]         dw_ftag_c = d_fetch_pc[31:7];
+  wire                ftb_train_c = d_br_valid && d_ftb_ok && !d_ftb_clear && !(ex_br.valid && ex_br.mispredict);
+
+  wire [61:0]         dc0 = ftb_mem0[ftb_tr_fidx_q];
+  wire [61:0]         dc1 = ftb_mem1[ftb_tr_fidx_q];
+  wire                dh0 = ftb_val0[ftb_tr_fidx_q] && (dc0[61:37] == ftb_tr_ftag_q);
+  wire                dh1 = ftb_val1[ftb_tr_fidx_q] && (dc1[61:37] == ftb_tr_ftag_q);
+
+  wire ftb_we0   = ftb_tr_v_q && !ftb_tr_clr_q && (dh0 || (!dh1 && ftb_tr_tkn_q && !ftb_lru[ftb_tr_fidx_q]));
+  wire ftb_we1   = ftb_tr_v_q && !ftb_tr_clr_q && (!dh0 && (dh1 || (ftb_tr_tkn_q && ftb_lru[ftb_tr_fidx_q])));
+  wire [61:0] ftb_wdata = {ftb_tr_ftag_q, ftb_tr_tgt_q, ftb_tr_end_q, ftb_tr_tkn_q};
 
   always_ff @(posedge clk) begin
-    if (ftb_we0) ftb_mem0[dw_fidx] <= ftb_wdata;
-    if (ftb_we1) ftb_mem1[dw_fidx] <= ftb_wdata;
+    if (ftb_we0) ftb_mem0[ftb_tr_fidx_q] <= ftb_wdata;
+    if (ftb_we1) ftb_mem1[ftb_tr_fidx_q] <= ftb_wdata;
   end
 
   // --------------------------------------------------------------------------
@@ -210,23 +247,26 @@ module bpu (
   endfunction
 
   // --------------------------------------------------------------------------
-  // 3. 3-Level Tagged ITTAGE Indirect Branch Predictor (64-entry RAM64M, 0 F7/F8!)
+  // 3. 3-Level Tagged BRAM ITTAGE Indirect Branch Predictor (3x RAMB36E2 SDP!)
+  //    - itb0: 1024 x 32b base target table (monomorphic Win32 IAT calls)
+  //    - itb1:  512 x 42b {1'b1, tag9, tgt32} (short-history polymorphic vtables)
+  //    - itb2:  512 x 42b {1'b1, tag9, tgt32} (deep-history switch/unit tables)
+  //    - Strictly trained on true indirect branches (!is_ret!) w/ hierarchical alloc!
   // --------------------------------------------------------------------------
-  (* ram_style = "distributed" *) logic [31:0] itb0 [0:63];
-  (* ram_style = "distributed" *) logic [39:0] itb1 [0:63]; // {tag[7:0], target[31:0]}
-  (* ram_style = "distributed" *) logic [39:0] itb2 [0:63]; // {tag[7:0], target[31:0]}
-
-  function automatic logic [5:0] itb1_idx(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
-    return pc[5:0] ^ h[5:0] ^ p[5:0];
+  function automatic logic [9:0] itb0_idx(input logic [31:0] pc);
+    return pc[9:0] ^ {2'd0, pc[17:10]};
   endfunction
-  function automatic logic [7:0] itb1_tag(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
-    return (pc[13:6] ^ h[11:4] ^ p[13:6] ^ 8'hA5);
+  function automatic logic [8:0] itb1_idx(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
+    return pc[8:0] ^ pc[17:9] ^ h[8:0] ^ p[8:0];
   endfunction
-  function automatic logic [5:0] itb2_idx(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
-    return pc[5:0] ^ h[5:0] ^ h[11:6] ^ p[5:0];
+  function automatic logic [9:0] itb1_tag(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
+    return {1'b1, (pc[16:8] ^ h[14:6] ^ p[14:6] ^ 9'h1A5)};
   endfunction
-  function automatic logic [7:0] itb2_tag(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
-    return (pc[13:6] ^ h[14:7] ^ h[22:15] ^ p[11:4] ^ 8'h5A);
+  function automatic logic [8:0] itb2_idx(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
+    return pc[8:0] ^ pc[17:9] ^ h[8:0] ^ h[17:9] ^ h[26:18] ^ p[8:0] ^ p[17:9];
+  endfunction
+  function automatic logic [9:0] itb2_tag(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
+    return {1'b1, (pc[17:9] ^ h[19:11] ^ h[28:20] ^ p[23:15] ^ 9'h0D3)};
   endfunction
 
   // --------------------------------------------------------------------------
@@ -252,6 +292,20 @@ module bpu (
   logic [RAS_BITS-1:0] ras_tos;
   logic [RAS_BITS-1:0] ras_alloc;
 
+  // Architectural Committed BPU State (restored on ALL non-branch flushes -> zero RAS/GHR drift!)
+  logic [GHR_BITS-1:0]    arch_ghr;
+  logic [PHR_BITS-1:0]    arch_phr;
+  logic [RAS_BITS-1:0]    arch_ras_tos;
+  logic [BR_TAG_BITS-1:0] arch_br_alloc_ptr;
+
+  typedef struct packed {
+    logic is_internal;
+    logic is_cond;
+    logic taken;
+    logic pbit;
+  } br_post_t;
+  (* ram_style = "distributed" *) logic [3:0] br_post_mem [0:(1<<BR_TAG_BITS)-1];
+
   typedef struct packed {
     logic [GHR_BITS-1:0]  ghr;
     logic [PHR_BITS-1:0]  phr;
@@ -263,6 +317,7 @@ module bpu (
     logic                 weak_na;
     logic                 sc_pred;
     logic [6:0]           sc_abs;
+    logic [1:0]           itb_prov;
     logic                 loop_hit;
     logic [LOOP_BITS-1:0] loop_slot;
     logic [9:0]           loop_iter;
@@ -291,9 +346,11 @@ module bpu (
   // --------------------------------------------------------------------------
   wire ex_misp_now = ex_br.valid && ex_br.mispredict;
 
-  wire [GHR_BITS-1:0] pre_ghr = ex_misp_now ? ex_ghr_next :
+  wire [GHR_BITS-1:0] pre_ghr = bpu_arch_restore ? arch_ghr :
+                                ex_misp_now      ? ex_ghr_next :
                                 (d_br_valid && d_is_cond) ? {ghr[GHR_BITS-2:0], d_f1_pred_taken} : ghr;
-  wire [PHR_BITS-1:0] pre_phr = ex_misp_now ? ex_phr_next :
+  wire [PHR_BITS-1:0] pre_phr = bpu_arch_restore ? arch_phr :
+                                ex_misp_now      ? ex_phr_next :
                                 (d_br_valid && d_f1_pred_taken)
                                   ? {phr[PHR_BITS-2:0], d_br_pc[2] ^ d_f1_pred_target[2]} : phr;
 
@@ -317,9 +374,15 @@ module bpu (
   wire [SC_BITS-1:0]   pa_scl1 = sc_loc1_idx(pre_pc, pre_lhist);
   wire [SC_BITS-1:0]   pa_scl2 = sc_loc2_idx(pre_pc, pre_lhist);
   wire [SC_BITS-1:0]   pa_scb  = sc_bias_idx(pre_pc, pre_ghr);
+  wire [9:0]           pa_i0_idx = itb0_idx(pre_pc);
+  wire [8:0]           pa_i1_idx = itb1_idx(pre_pc, pre_ghr, pre_phr);
+  wire [9:0]           pa_i1_tag = itb1_tag(pre_pc, pre_ghr, pre_phr);
+  wire [8:0]           pa_i2_idx = itb2_idx(pre_pc, pre_ghr, pre_phr);
+  wire [9:0]           pa_i2_tag = itb2_tag(pre_pc, pre_ghr, pre_phr);
 
   // Registered tags aligned with 1-cycle BRAM Port-A read outputs!
   logic [10:0] d_tag1_q, d_tag2_q, d_tag3_q, d_tag4_q, d_tag5_q, d_tag6_q;
+  logic [9:0]  d_i1_tag_q, d_i2_tag_q;
 `ifdef SIMULATION
   logic [31:0]         dbg_pre_pc_q;
   logic [GHR_BITS-1:0] dbg_pre_ghr_q;
@@ -329,6 +392,8 @@ module bpu (
   logic [1:0]  d_e0_q;
   logic [15:0] d_e1_q, d_e2_q, d_e3_q, d_e4_q, d_e5_q, d_e6_q;
   logic [5:0]  d_scl1_q, d_scl2_q, d_scb_q;
+  logic [31:0] d_i0_tgt_q;
+  logic [41:0] d_i1_e_q, d_i2_e_q;
 
   // --------------------------------------------------------------------------
   // 7. 2-Cycle TDP Port-B Training FSM + 4-Entry Training FIFO
@@ -423,6 +488,24 @@ module bpu (
   tdp_bram_bpu #(.DEPTH(SC_SZ),       .ADDR_BITS(SC_BITS),   .DATA_W(6),  .INIT_VAL(6'd0)) u_scb (
     .clk(clk), .en_a(pre_en), .addr_a(pa_scb),  .dout_a(d_scb_q),
     .we_b(we_sc), .addr_b(pb_scb),  .din_b(wd_scb),  .dout_b(pb_scb_q)
+  );
+
+  // 3-Level SDP BRAM ITTAGE (3 RAMB36E2, 0 LUTRAMs, 1024+512+512 entries!)
+  logic       we_itb0, we_itb1, we_itb2;
+  logic [9:0] ex_i0_idx;
+  logic [8:0] ex_i1_idx, ex_i2_idx;
+  logic [9:0] ex_i1_tag, ex_i2_tag;
+  sdp_bram_bpu #(.DEPTH(1024), .ADDR_BITS(10), .DATA_W(32), .INIT_VAL(32'h0001_0000)) u_itb0 (
+    .clk(clk), .en_a(pre_en), .addr_a(pa_i0_idx), .dout_a(d_i0_tgt_q),
+    .we_b(we_itb0), .addr_b(ex_i0_idx), .din_b(ex_br_q.target)
+  );
+  sdp_bram_bpu #(.DEPTH(512),  .ADDR_BITS(9),  .DATA_W(42), .INIT_VAL(42'd0)) u_itb1 (
+    .clk(clk), .en_a(pre_en), .addr_a(pa_i1_idx), .dout_a(d_i1_e_q),
+    .we_b(we_itb1), .addr_b(ex_i1_idx), .din_b({ex_i1_tag, ex_br_q.target})
+  );
+  sdp_bram_bpu #(.DEPTH(512),  .ADDR_BITS(9),  .DATA_W(42), .INIT_VAL(42'd0)) u_itb2 (
+    .clk(clk), .en_a(pre_en), .addr_a(pa_i2_idx), .dout_a(d_i2_e_q),
+    .we_b(we_itb2), .addr_b(ex_i2_idx), .din_b({ex_i2_tag, ex_br_q.target})
   );
 
   // --------------------------------------------------------------------------
@@ -525,19 +608,12 @@ module bpu (
 
   wire d_cond_taken = d_loop_use ? d_loop_pred : d_tage_sc_final;
 
-  // 3-Level Tagged ITTAGE lookup (64-entry RAM64M + parallel target match -> cuts 6 LUTs off ghr->d_override!)
-  wire [5:0]  d_i0_idx  = d_br_pc[5:0];
-  wire [5:0]  d_i1_idx  = itb1_idx(d_br_pc, ghr, phr);
-  wire [7:0]  d_i1_tag  = itb1_tag(d_br_pc, ghr, phr);
-  wire [5:0]  d_i2_idx  = itb2_idx(d_br_pc, ghr, phr);
-  wire [7:0]  d_i2_tag  = itb2_tag(d_br_pc, ghr, phr);
-  wire [31:0] d_i0_tgt  = itb0[d_i0_idx];
-  wire [39:0] d_i1_e    = itb1[d_i1_idx];
-  wire [39:0] d_i2_e    = itb2[d_i2_idx];
-  wire        d_i2_hit  = (d_i2_e[39:32] == d_i2_tag);
-  wire        d_i1_hit  = (d_i1_e[39:32] == d_i1_tag);
-  wire [31:0] d_ind_tgt = d_i2_hit ? d_i2_e[31:0] :
-                          d_i1_hit ? d_i1_e[31:0] : d_i0_tgt;
+  // 3-Level Tagged BRAM ITTAGE lookup (pure BRAM OREGs -> 10-bit tag compare, ZERO ghr->LUTRAM path!)
+  wire        d_i2_hit  = (d_i2_e_q[41:32] == d_i2_tag_q);
+  wire        d_i1_hit  = (d_i1_e_q[41:32] == d_i1_tag_q);
+  wire [1:0]  d_itb_prov = d_i2_hit ? 2'd2 : d_i1_hit ? 2'd1 : 2'd0;
+  wire [31:0] d_ind_tgt = d_i2_hit ? d_i2_e_q[31:0] :
+                          d_i1_hit ? d_i1_e_q[31:0] : d_i0_tgt_q;
 
   // 32-Entry Linked-List RAS prediction & next-TOS
   wire [RAS_BITS-1:0] d_ras_next = d_is_call ? ras_alloc :
@@ -550,9 +626,9 @@ module bpu (
   // Parallel target comparisons IN PARALLEL with ITTAGE tag compare & 32b mux (saves 2+ LUTs!)
   wire        d_dir_match    = (d_f1_pred_target == d_direct_target);
   wire        d_ras_match    = (d_f1_pred_target == ras_data[ras_tos]);
-  wire        d_i0_match     = (d_f1_pred_target == d_i0_tgt);
-  wire        d_i1_match     = (d_f1_pred_target == d_i1_e[31:0]);
-  wire        d_i2_match     = (d_f1_pred_target == d_i2_e[31:0]);
+  wire        d_i0_match     = (d_f1_pred_target == d_i0_tgt_q);
+  wire        d_i1_match     = (d_f1_pred_target == d_i1_e_q[31:0]);
+  wire        d_i2_match     = (d_f1_pred_target == d_i2_e_q[31:0]);
   wire        d_ind_match    = d_i2_hit ? d_i2_match : d_i1_hit ? d_i1_match : d_i0_match;
   wire        d_tgt_match    = d_is_ret ? d_ras_match :
                                d_is_ind ? d_ind_match : d_dir_match;
@@ -686,38 +762,42 @@ module bpu (
   end
 
   // ITTAGE & Direct-Mapped Loop training indices (from 1-cycle registered ex_br_q!)
+  // CRITICAL FIX (v6.3): Exclude RET (!ex_br_q.is_ret) from ITTAGE training & use hierarchical allocation!
   wire [GHR_BITS-1:0]  tr_ghr        = ex_snap_q.ghr;
   wire [PHR_BITS-1:0]  tr_phr        = ex_snap_q.phr;
   wire                 ex_train_cond = ex_br_q.valid && !ex_br_q.is_internal && ex_br_q.is_cond;
-  wire                 ex_train_itb  = ex_br_q.valid && !ex_br_q.is_internal && ex_br_q.is_ind;
+  wire                 ex_train_itb  = ex_br_q.valid && !ex_br_q.is_internal && ex_br_q.is_ind && !ex_br_q.is_ret;
 
-  wire [5:0] ex_i0_idx = ex_br_q.pc[5:0];
-  wire [5:0] ex_i1_idx = itb1_idx(ex_br_q.pc, tr_ghr, tr_phr);
-  wire [7:0] ex_i1_tag = itb1_tag(ex_br_q.pc, tr_ghr, tr_phr);
-  wire [5:0] ex_i2_idx = itb2_idx(ex_br_q.pc, tr_ghr, tr_phr);
-  wire [7:0] ex_i2_tag = itb2_tag(ex_br_q.pc, tr_ghr, tr_phr);
+  assign ex_i0_idx = itb0_idx(ex_br_q.pc);
+  assign ex_i1_idx = itb1_idx(ex_br_q.pc, tr_ghr, tr_phr);
+  assign ex_i1_tag = itb1_tag(ex_br_q.pc, tr_ghr, tr_phr);
+  assign ex_i2_idx = itb2_idx(ex_br_q.pc, tr_ghr, tr_phr);
+  assign ex_i2_tag = itb2_tag(ex_br_q.pc, tr_ghr, tr_phr);
+
+  assign we_itb0   = ex_train_itb && (ex_br_q.mispredict || (ex_snap_q.itb_prov == 2'd0));
+  assign we_itb1   = ex_train_itb && ex_br_q.mispredict && (ex_snap_q.itb_prov <= 2'd1);
+  assign we_itb2   = ex_train_itb && ex_br_q.mispredict && (ex_snap_q.itb_prov >= 2'd1);
+
+  wire br_snap_t ret_snap = br_snap_t'(br_snap_mem[ret_br_tag]);
+  wire br_post_t ret_post = br_post_t'(br_post_mem[ret_br_tag]);
 
 `ifdef SIMULATION
   integer i_init;
   initial begin
-    for (i_init = 0; i_init < 64; i_init++) begin
-      itb0[i_init] = 32'h0001_0000;
-      itb1[i_init] = 40'd0;
-      itb2[i_init] = 40'd0;
+    for (i_init = 0; i_init < (1<<BR_TAG_BITS); i_init++) begin
+      br_snap_mem[i_init] = '0;
+      br_post_mem[i_init] = 4'd0;
     end
-    for (i_init = 0; i_init < (1<<BR_TAG_BITS); i_init++) br_snap_mem[i_init] = '0;
   end
 `endif
 
   // Pure LUTRAM write block (ZERO reset -> 100% distributed RAM inference!)
   always_ff @(posedge clk) begin
-    if (ex_train_itb) begin
-      itb0[ex_i0_idx] <= ex_br_q.target;
-      itb1[ex_i1_idx] <= {ex_i1_tag, ex_br_q.target};
-      itb2[ex_i2_idx] <= {ex_i2_tag, ex_br_q.target};
+    if (ex_br.valid) begin
+      br_post_mem[ex_br.br_tag] <= {ex_br.is_internal, ex_br.is_cond, ex_br.taken, ex_br.pc[2] ^ ex_br.target[2]};
     end
 
-    if (d_snap_req && !ex_misp_now) begin
+    if (d_snap_req && !ex_misp_now && !bpu_arch_restore) begin
       br_snap_t ns;
       ns = '{
         ghr:       ghr,
@@ -730,6 +810,7 @@ module bpu (
         weak_na:   d_weak_na,
         sc_pred:   d_sc_pred,
         sc_abs:    d_sc_abs,
+        itb_prov:  d_itb_prov,
         loop_hit:  d_br_valid && d_is_cond && d_loop_hit,
         loop_slot: d_lidx,
         loop_iter: d_le.spec_iter
@@ -750,9 +831,20 @@ module bpu (
       phr          <= '0;
       ras_tos      <= '0;
       ras_alloc    <= RAS_BITS'(1);
+      arch_ghr          <= '0;
+      arch_phr          <= '0;
+      arch_ras_tos      <= '0;
+      arch_br_alloc_ptr <= '0;
       ftb_val0     <= '0;
       ftb_val1     <= '0;
       ftb_lru      <= '0;
+      ftb_tr_v_q   <= 1'b0;
+      ftb_tr_clr_q <= 1'b0;
+      ftb_tr_tkn_q <= 1'b0;
+      ftb_tr_fidx_q<= '0;
+      ftb_tr_ftag_q<= '0;
+      ftb_tr_tgt_q <= 32'd0;
+      ftb_tr_end_q <= 4'd0;
       use_alt_ctr  <= 4'd8;
       alloc_lfsr   <= 3'd1;
       sc_thresh    <= 6'd18;
@@ -773,6 +865,7 @@ module bpu (
       tr_cur       <= '0;
       d_tag1_q     <= 11'd0; d_tag2_q <= 11'd0; d_tag3_q <= 11'd0;
       d_tag4_q     <= 11'd0; d_tag5_q <= 11'd0; d_tag6_q <= 11'd0;
+      d_i1_tag_q   <= 10'd0; d_i2_tag_q <= 10'd0;
 `ifdef SIMULATION
       dbg_pre_pc_q  <= 32'd0;
       dbg_pre_ghr_q <= '0;
@@ -788,10 +881,11 @@ module bpu (
       ex_snap_q  <= ex_snap;
       alloc_lfsr <= alloc_lfsr + 3'd1;
 
-      // Capture 1-cycle-aligned TAGE tags alongside BRAM Port-A read!
+      // Capture 1-cycle-aligned TAGE & ITTAGE tags alongside BRAM Port-A read!
       if (pre_en) begin
-        d_tag1_q <= pa_tag1; d_tag2_q <= pa_tag2; d_tag3_q <= pa_tag3;
-        d_tag4_q <= pa_tag4; d_tag5_q <= pa_tag5; d_tag6_q <= pa_tag6;
+        d_tag1_q   <= pa_tag1;   d_tag2_q <= pa_tag2; d_tag3_q <= pa_tag3;
+        d_tag4_q   <= pa_tag4;   d_tag5_q <= pa_tag5; d_tag6_q <= pa_tag6;
+        d_i1_tag_q <= pa_i1_tag; d_i2_tag_q <= pa_i2_tag;
 `ifdef SIMULATION
         dbg_pre_pc_q  <= pre_pc;
         dbg_pre_ghr_q <= pre_ghr;
@@ -799,7 +893,7 @@ module bpu (
       end
 
 `ifdef SIMULATION
-      if (d_br_valid && d_is_cond && !ex_misp_now) begin
+      if (d_br_valid && d_is_cond && !ex_misp_now && !bpu_arch_restore) begin
         if (dbg_pre_pc_q !== d_br_pc || dbg_pre_ghr_q !== ghr) begin
           $display("BPU PRE-FETCH SYNC MISMATCH: pre_pc=%08x d_br_pc=%08x ghr_eq=%0d",
                    dbg_pre_pc_q, d_br_pc, (dbg_pre_ghr_q === ghr));
@@ -839,16 +933,24 @@ module bpu (
         tr_cnt <= tr_cnt + {2'b0, push_tr} - {2'b0, pop_tr};
       end
 
-      // FTB valid/LRU updates
-      if (d_ftb_clear && !ex_misp_now) begin
-        if (dh0) ftb_val0[dw_fidx] <= 1'b0;
-        if (dh1) ftb_val1[dw_fidx] <= 1'b0;
+      // 1-Cycle Pipelined FTB Training Capture & Valid/LRU Commit (C7: cuts +3.0 ns!)
+      ftb_tr_v_q    <= (ftb_train_c || (d_ftb_clear && !ex_misp_now)) && !bpu_flush && !bpu_ftb_flush && !bpu_arch_restore;
+      ftb_tr_clr_q  <= d_ftb_clear && !ex_misp_now;
+      ftb_tr_fidx_q <= dw_fidx_c;
+      ftb_tr_ftag_q <= dw_ftag_c;
+      ftb_tr_tgt_q  <= d_pred_target;
+      ftb_tr_end_q  <= d_br_end_off;
+      ftb_tr_tkn_q  <= d_pred_taken;
+
+      if (ftb_tr_v_q && ftb_tr_clr_q) begin
+        if (dh0) ftb_val0[ftb_tr_fidx_q] <= 1'b0;
+        if (dh1) ftb_val1[ftb_tr_fidx_q] <= 1'b0;
       end else if (ftb_we0) begin
-        ftb_val0[dw_fidx] <= 1'b1;
-        ftb_lru[dw_fidx]  <= 1'b1;
+        ftb_val0[ftb_tr_fidx_q] <= 1'b1;
+        ftb_lru[ftb_tr_fidx_q]  <= 1'b1;
       end else if (ftb_we1) begin
-        ftb_val1[dw_fidx] <= 1'b1;
-        ftb_lru[dw_fidx]  <= 1'b0;
+        ftb_val1[ftb_tr_fidx_q] <= 1'b1;
+        ftb_lru[ftb_tr_fidx_q]  <= 1'b0;
       end
 
       // use_alt_ctr & SC dynamic threshold auto-tuning
@@ -918,8 +1020,21 @@ module bpu (
         end
       end
 
+      // Architectural Committed BPU State Update (ret_q -> 100% immune to speculative drift!)
+      if (ret_br_valid) begin
+        arch_ghr          <= (ret_post.is_cond && !ret_post.is_internal) ? {ret_snap.ghr[GHR_BITS-2:0], ret_post.taken} : ret_snap.ghr;
+        arch_phr          <= (ret_post.taken   && !ret_post.is_internal) ? {ret_snap.phr[PHR_BITS-2:0], ret_post.pbit}  : ret_snap.phr;
+        arch_ras_tos      <= ret_snap.ras_tos;
+        arch_br_alloc_ptr <= ret_br_tag + 5'd1;
+      end
+
       // Speculative GHR, PHR, LHT, Linked-List RAS, Loop spec_iter & Snapshot Pointer
-      if (ex_misp_now) begin
+      if (bpu_arch_restore) begin
+        ghr          <= arch_ghr;
+        phr          <= arch_phr;
+        ras_tos      <= arch_ras_tos;
+        br_alloc_ptr <= arch_br_alloc_ptr;
+      end else if (ex_misp_now) begin
         ghr          <= ex_ghr_next;
         phr          <= ex_phr_next;
         ras_tos      <= ex_snap.ras_tos;
@@ -959,14 +1074,17 @@ module bpu (
         end
       end
 
-      // Flush FTB & RAS on CS/CR3/CPL context switches; single-line SMC wipes FTB only (preserves RAS!)
+      // Flush FTB & RAS ONLY on true CS/CR3/mode switch; SMC wipes FTB only (preserves RAS!)
       if (bpu_flush) begin
-        ftb_val0 <= '0;
-        ftb_val1 <= '0;
-        ras_tos  <= '0;
+        ftb_val0     <= '0;
+        ftb_val1     <= '0;
+        ftb_tr_v_q   <= 1'b0;
+        ras_tos      <= '0;
+        arch_ras_tos <= '0;
       end else if (bpu_ftb_flush) begin
-        ftb_val0 <= '0;
-        ftb_val1 <= '0;
+        ftb_val0     <= '0;
+        ftb_val1     <= '0;
+        ftb_tr_v_q   <= 1'b0;
       end
     end
   end
