@@ -55,7 +55,7 @@ class BridgeHarness {
   bool     wdf_pending = false;
   uint32_t wr_addr_q   = 0;
   Line256  wr_data_q{};
-  struct RdItem { uint32_t addr; int delay; };
+  struct RdItem { Line256 data; uint64_t ready_ui; };
   std::deque<RdItem> rd_q;
 
   // Configurable MIG stall knobs
@@ -70,6 +70,7 @@ class BridgeHarness {
     dut.soc_rst = 1;
     dut.ram_req = 0;
     dut.ram_wr  = 0;
+    dut.ram_pipe_en = 0;
     dut.ram_line_addr = 0;
     for (int i = 0; i < 8; i++) dut.ram_wdata[i] = 0;
     dut.ui_clk = 0;
@@ -99,7 +100,12 @@ class BridgeHarness {
         wr_addr_q   = line;
       } else if (dut.app_cmd == 1) {
         int lat = (rdy_mode == 3) ? (2 + (xrand32() % 18)) : rd_lat;
-        rd_q.push_back({line, lat});
+        uint64_t rdy_c = ui_cycles + static_cast<uint64_t>(lat);
+        if (!rd_q.empty() && rdy_c <= rd_q.back().ready_ui) rdy_c = rd_q.back().ready_ui + 1;
+        Line256 snap{};
+        auto it = dram.find(line);
+        if (it != dram.end()) snap = it->second;
+        rd_q.push_back({snap, rdy_c});
       } else {
         assert(false && "Invalid app_cmd!");
       }
@@ -122,18 +128,11 @@ class BridgeHarness {
   void ui_posedge_drive_after_clk() {
     // Update MIG outputs (registered in MIG on posedge ui_clk) for next cycle
     dut.app_rd_data_valid = 0;
-    if (!rd_q.empty()) {
-      if (rd_q.front().delay > 0) {
-        rd_q.front().delay--;
-      } else {
-        uint32_t a = rd_q.front().addr;
-        rd_q.pop_front();
-        Line256 d{};
-        auto it = dram.find(a);
-        if (it != dram.end()) d = it->second;
-        dut.app_rd_data_valid = 1;
-        for (int i = 0; i < 8; i++) dut.app_rd_data[i] = d.w[i];
-      }
+    if (!rd_q.empty() && ui_cycles >= rd_q.front().ready_ui) {
+      Line256 d = rd_q.front().data;
+      rd_q.pop_front();
+      dut.app_rd_data_valid = 1;
+      for (int i = 0; i < 8; i++) dut.app_rd_data[i] = d.w[i];
     }
 
     ui_stall_ctr++;
@@ -407,6 +406,119 @@ int main(int argc, char** argv) {
                 (unsigned long long)wr4_cyc);
   }
 
-  std::printf("=== ALL 8/8 KU5P DDR4 ASYNC-CDC BRIDGE TESTS PASSED ===\n");
+  // [D9] Pipelined 4-Read Burst (`ram_pipe_en=1`): concurrent DDR4 bank reads!
+  {
+    h.rdy_mode = 0;
+    h.rd_lat   = 20; // realistic 20 ui_clk (80 ns) DDR4 random read latency
+    h.dut.ram_pipe_en = 1;
+    Line256 exp[4];
+    for (int k = 0; k < 4; k++) {
+      exp[k] = rand_line();
+      h.do_write(0x700 + k, exp[k], false);
+    }
+    for (int i = 0; i < 16; i++) h.step_soc(); // let posted writes settle
+
+    // Measure 4 sequential reads (legacy pipe_en=0) vs 4 pipelined reads (pipe_en=1)
+    h.dut.ram_pipe_en = 0;
+    uint64_t ts0 = h.soc_cycles;
+    for (int k = 0; k < 4; k++) assert(h.do_read(0x700 + k, false) == exp[k]);
+    uint64_t ser_cyc = h.soc_cycles - ts0;
+
+    h.dut.ram_pipe_en = 1;
+    uint64_t tp0 = h.soc_cycles;
+    int issued = 0, got_cnt = 0;
+    Line256 got[4]{};
+    int guard = 0;
+    while (got_cnt < 4) {
+      if (issued < 4 && !h.dut.ram_cmd_ack) {
+        h.dut.ram_req = 1;
+        h.dut.ram_wr  = 0;
+        h.dut.ram_line_addr = 0x700 + issued;
+      } else {
+        h.dut.ram_req = 0;
+      }
+      h.step_soc();
+      if (h.dut.ram_cmd_ack) issued++;
+      if (h.dut.ram_rd_valid) {
+        for (int i = 0; i < 8; i++) got[got_cnt].w[i] = h.dut.ram_rdata[i];
+        got_cnt++;
+      }
+      assert(++guard < 400 && "Timeout in [D9] pipelined 4-read burst!");
+    }
+    h.dut.ram_req = 0;
+    uint64_t pipe_cyc = h.soc_cycles - tp0;
+    for (int k = 0; k < 4; k++) assert(got[k] == exp[k] && "Pipelined 4-read data mismatch!");
+    assert(pipe_cyc * 2 < ser_cyc && "Pipelined 4-read burst must be >2x faster than serial!");
+    std::printf("PASS [D9] Pipelined 4-Read Burst (%llu vs %llu serial soc_cyc = %.2fx faster!)\n",
+                (unsigned long long)pipe_cyc, (unsigned long long)ser_cyc,
+                double(ser_cyc) / double(pipe_cyc));
+  }
+
+  // [D10] Full-Duplex Pipelined RAW + WAR + Random Backpressure 1,000-Op Stress (`ram_pipe_en=1`)
+  {
+    h.rdy_mode = 3;
+    h.dut.ram_pipe_en = 1;
+    std::unordered_map<uint32_t, Line256> shadow;
+    std::vector<uint32_t> addrs;
+    for (int i = 0; i < 16; i++) addrs.push_back(0x800 + i);
+    for (uint32_t a : addrs) {
+      Line256 l = rand_line();
+      shadow[a] = l;
+      h.do_write(a, l, false);
+    }
+    std::deque<Line256> exp_rds;
+    int ops_done = 0, rd_issued = 0, wr_issued = 0, rd_recv = 0;
+    bool cur_valid = false, cur_wr = false;
+    uint32_t cur_addr = 0;
+    Line256 cur_wdata{};
+    int guard = 0;
+    while (ops_done < 1000 || !exp_rds.empty()) {
+      if (!cur_valid && ops_done < 1000 && exp_rds.size() < 4) {
+        cur_valid = true;
+        cur_addr  = addrs[xrand32() % addrs.size()];
+        cur_wr    = (xrand32() % 3) == 0; // 33% writes, 67% reads -> heavy RAW & WAR!
+        if (cur_wr) cur_wdata = rand_line();
+      }
+      if (cur_valid && !h.dut.ram_cmd_ack) {
+        h.dut.ram_req       = 1;
+        h.dut.ram_wr        = cur_wr ? 1 : 0;
+        h.dut.ram_line_addr = cur_addr;
+        for (int i = 0; i < 8; i++) h.dut.ram_wdata[i] = cur_wdata.w[i];
+      } else {
+        h.dut.ram_req = 0;
+      }
+      h.step_soc();
+      if (h.dut.ram_cmd_ack) {
+        assert(cur_valid);
+        if (cur_wr) {
+          shadow[cur_addr] = cur_wdata;
+          wr_issued++;
+        } else {
+          exp_rds.push_back(shadow[cur_addr]);
+          rd_issued++;
+        }
+        cur_valid = false;
+        ops_done++;
+      }
+      if (h.dut.ram_rd_valid) {
+        assert(!exp_rds.empty() && "Unexpected ram_rd_valid!");
+        Line256 got{};
+        for (int i = 0; i < 8; i++) got.w[i] = h.dut.ram_rdata[i];
+        assert(got == exp_rds.front() && "RAW/WAR coherence mismatch in [D10]!");
+        exp_rds.pop_front();
+        rd_recv++;
+      }
+      assert(++guard < 200000 && "Timeout in [D10]!");
+    }
+    h.dut.ram_req = 0;
+    h.dut.ram_pipe_en = 0;
+    h.rdy_mode = 0;
+    h.rd_lat = 6;
+    assert(rd_recv == rd_issued);
+    std::printf("PASS [D10] 1,000-op Full-Duplex Pipelined RAW+WAR stress (WR=%d RD=%d)\n",
+                wr_issued, rd_issued);
+  }
+
+  std::printf("=== ALL 10/10 KU5P DDR4 ASYNC-CDC BRIDGE TESTS PASSED ===\n");
   return 0;
 }

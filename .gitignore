@@ -4,6 +4,7 @@ sim/obj_*/
 sim/tb_k62
 sim/tb_len_dec
 sim/tb_ddr4_bridge
+sim/tb_l2_ddr4_pipe
 sim/tb_udp_client
 sim/tb_hdmi_av
 sim/tb_ata_ide

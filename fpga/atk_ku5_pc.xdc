@@ -133,14 +133,38 @@ set_property PACKAGE_PIN C21 [get_ports {c0_ddr4_dqs_t[3]}]
 # NOTE: u_hdmi_mmcm CLKOUT0 (74.22 MHz pix), CLKOUT1 (371.09 MHz 5x), and u_bufg_25x (185.55 MHz 2.5x)
 # are synchronous inside OSERDESE3 (serializer_10_to_1) and MUST stay in the same clock group!
 create_clock -period 100.000 -name jtag_bscan_tck [get_pins u_bscan4/TCK]
+# Keep c_ui (250 MHz DDR4 UI) & c_soc in the SAME set_clock_groups bucket so both stay
+# async to 50M/aud/HDMI/RGMII/JTAG while c_ui <-> c_soc is strictly governed by UG903
+# set_max_delay -datapath_only + set_bus_skew (set_clock_groups would otherwise override them!).
 set_clock_groups -asynchronous \
-    -group [get_clocks -of_objects [get_pins u_ddr4_0/c0_ddr4_ui_clk]] \
+    -group [get_clocks -of_objects [get_pins {u_ddr4_0/c0_ddr4_ui_clk u_soc_mmcm/CLKOUT0}]] \
     -group [get_clocks -of_objects [get_pins u_ddr4_0/addn_ui_clkout1]] \
-    -group [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT0]] \
     -group [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT1]] \
     -group [get_clocks -of_objects [get_pins {u_hdmi_mmcm/CLKOUT0 u_hdmi_mmcm/CLKOUT1 u_bufg_25x/O}]] \
     -group [get_clocks eth_rxc] \
     -group [get_clocks jtag_bscan_tck]
+
+# ── Strict UG903 Async CDC Constraints for u_ddr4_bridge (250 MHz ui_clk <-> SoC clk) ──
+# 1. Blanket -datapath_only cap (<= 6.0 ns < 2x ui_clk 8.0 ns window; auto-exempts async hold!)
+set_max_delay -datapath_only \
+    -from [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT0]] \
+    -to   [get_clocks -of_objects [get_pins u_ddr4_0/c0_ddr4_ui_clk]] 6.000
+set_max_delay -datapath_only \
+    -from [get_clocks -of_objects [get_pins u_ddr4_0/c0_ddr4_ui_clk]] \
+    -to   [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT0]] 6.000
+# 2. Tight <= 2.5 ns datapath + <= 2.0 ns bus-skew on all 6 Gray-coded pointer crossings!
+set_max_delay -datapath_only \
+    -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/*_gray_soc_reg*}] \
+    -to   [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/*_s1_ui_reg*}] 2.500
+set_max_delay -datapath_only \
+    -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/*_gray_ui_reg*}] \
+    -to   [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/*_s1_soc_reg*}] 2.500
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_wptr_gray_soc_reg*}]     -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_wptr_g_s1_ui_reg*}]     2.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_rptr_gray_ui_reg*}]      -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_rptr_g_s1_soc_reg*}]    2.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_req_wptr_gray_soc_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_req_wptr_g_s1_ui_reg*}] 2.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_req_rptr_gray_ui_reg*}]  -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_req_rptr_g_s1_soc_reg*}] 2.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_resp_wptr_gray_ui_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_resp_wptr_g_s1_soc_reg*}] 2.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_resp_rptr_gray_soc_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_resp_rptr_g_s1_ui_reg*}] 2.000
 
 # ── Place HDMI MMCM & 5x/2.5x BUFGCE_DIV right inside Bank 65 (Clock Region X0Y1) ──
 # Eliminates inter-region clock skew on OSERDESE3 CLK (5x) vs CLKDIV (2.5x) (UG949).

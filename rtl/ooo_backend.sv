@@ -73,7 +73,8 @@ module ooo_backend #(
   input  logic [x86_k62_pkg::SQ_BITS:0]    cur_sq_tail,
   input  logic [x86_k62_pkg::SQ_BITS:0]    sq_free_cnt,
 
-  // Dual AGU ports (Load AGU + Store AGU in parallel, w/ pre-added hi_p1 & addr_p3!)
+  // Dual AGU ports (Load AGU + Store AGU in parallel, w/ early pure-FF CE enables & 0 post-TLB CARRY8!)
+  output logic                             agu_ld_en,
   output logic                             agu_ld_valid,
   output logic [x86_k62_pkg::LQ_BITS-1:0]  agu_ld_lq_idx,
   output logic [31:0]                      agu_ld_addr,
@@ -81,6 +82,7 @@ module ooo_backend #(
   output logic                             agu_ld_cross_out,
   output logic [19:0]                      agu_ld_pfn1,
 
+  output logic                             agu_st_en,
   output logic                             agu_st_valid,
   output logic [x86_k62_pkg::SQ_BITS-1:0]  agu_st_sq_idx,
   output logic [31:0]                      agu_st_addr,
@@ -215,11 +217,14 @@ module ooo_backend #(
   input  logic                             mmu_d_ld_ok,
   input  logic [31:0]                      mmu_d_ld_paddr,
   input  logic [19:0]                      mmu_d_ld_pfn1,
+  input  logic [19:0]                      mmu_d_ld_pfn_p1,
   output logic [31:0]                      mmu_d_st_vaddr,
   output logic                             mmu_d_st_cross,
   input  logic                             mmu_d_st_ok,
   input  logic [31:0]                      mmu_d_st_paddr,
   input  logic [19:0]                      mmu_d_st_pfn1,
+  input  logic [19:0]                      mmu_d_st_pfn_p1,
+  input  logic                             mmio_ext_block,
   output logic                             mmu_dw_req,
   output logic [31:0]                      mmu_dw_vaddr,
   output logic                             mmu_dw_is_wr,
@@ -288,7 +293,8 @@ module ooo_backend #(
   output logic [31:0]                      dbg_rob_head_pc,
   output logic [6:0]                       dbg_rob_head_op,
   output logic [31:0]                      dbg_last_ret_next_pc,
-  output logic                             dbg_step_done
+  output logic                             dbg_step_done,
+  output logic                             pmu_flush_cyc
 );
   import x86_k62_pkg::*;
 
@@ -720,9 +726,20 @@ module ooo_backend #(
   logic [31:0] exm_ld_imm_p16_q;   // pre-added imm(+sbase) + 16 at IS/RR -> parallel agu_ld_addr_hi_p1!
   logic [31:0] exm_st_imm_p3_q;    // pre-added imm(+sbase) + 3  at IS/RR -> parallel agu_st_addr_p3!
   logic [31:0] exm_ld_sbase_q;     // segment base for addr16 post-wrap addition
+  logic [15:0] exm_ld_sbase_hi_p1_q;
   logic [31:0] exm_ld_sbase_p16_q;
   logic [31:0] exm_st_sbase_q;
+  logic [15:0] exm_st_sbase_hi_p1_q;
   logic [31:0] exm_st_sbase_p3_q;
+  // 1-cycle pipeline FFs for rare AGU fault / TLB-miss ROB completion (kills 29-level rob_done_v path!)
+  logic                agu_ld_exc_v_q, agu_ld_exc_tlb_q, agu_ld_exc_cross_q;
+  logic [ROB_BITS-1:0] agu_ld_exc_rob_q;
+  logic [1:0]          agu_ld_exc_code_q;
+  logic [31:0]         agu_ld_exc_va_q;
+  logic                agu_st_exc_v_q, agu_st_exc_is_exc_q, agu_st_exc_tlb_q, agu_st_exc_cross_q;
+  logic [ROB_BITS-1:0] agu_st_exc_rob_q;
+  logic [1:0]          agu_st_exc_code_q;
+  logic [31:0]         agu_st_exc_va_q;
   // Pre-decoded IS/RR -> EX segment limit protection metadata (0 LUTs added to agu_*_addr!)
   logic [31:0] exm_ld_raw_imm_q, exm_ld_seg_lim_q, exm_ld_seg_max_q;
   logic [3:0]  exm_ld_len_m1_q;
@@ -1227,14 +1244,15 @@ module ooo_backend #(
     end
   end
 
-  // Port 2A: Load AGU -> LSU (32b folds seg_base in IS/RR = 0 extra EX adders; 16b wraps mod 64K + sbase!)
+  // Port 2A: Load AGU -> LSU (32b folds seg_base in IS/RR; 16b uses pre-added sbase_hi_p1 -> -2 CARRY8s!)
   wire [31:0] exm_ld_a       = sel_byp_int(exm_ld_q.byp1, exm_ld_q.v1);
   wire [31:0] exm_ld_b       = sel_byp_int(exm_ld_q.byp2, exm_ld_q.v2);
   wire [31:0] agu_ld_base_w  = exm_ld_q.u.has_base ? exm_ld_a : 32'd0;
   wire [31:0] agu_ld_idx_w   = exm_ld_q.u.has_idx  ? (exm_ld_b << exm_ld_q.u.scale) : 32'd0;
   wire [31:0] agu_ld_ea_w    = agu_ld_base_w + agu_ld_idx_w + exm_ld_q.u.imm;
   wire [31:0] agu_ld_p16_w   = agu_ld_base_w + agu_ld_idx_w + exm_ld_imm_p16_q;
-  wire [31:0] agu_ld_lin16_w = {16'd0, agu_ld_ea_w[15:0]} + exm_ld_sbase_q;
+  wire [16:0] agu_ld_lo16_s  = {1'b0, agu_ld_ea_w[15:0]} + {1'b0, exm_ld_sbase_q[15:0]};
+  wire [31:0] agu_ld_lin16_w = {agu_ld_lo16_s[16] ? exm_ld_sbase_hi_p1_q : exm_ld_sbase_q[31:16], agu_ld_lo16_s[15:0]};
   wire [31:0] agu_ld_p16_16w = {16'd0, agu_ld_ea_w[15:0]} + exm_ld_sbase_p16_q;
   // Parallel Load AGU Segment Limit Check (0 extra LUTs on agu_ld_addr!)
   wire [31:0] agu_ld_off_raw = agu_ld_base_w + agu_ld_idx_w + exm_ld_raw_imm_q;
@@ -1248,20 +1266,24 @@ module ooo_backend #(
   wire [27:0] agu_ld_p16_eff  = exm_ld_q.u.addr16 ? agu_ld_p16_16w[31:4] : agu_ld_p16_w[31:4];
   wire        agu_ld_cross    = pg_en && (agu_ld_lin_w[11:4] == 8'hFF) &&
                                 ({1'b0, agu_ld_lin_w[3:0]} + {1'b0, exm_ld_len_m1_q} >= 5'h10);
+  // Parallel 8-bit page-offset increment + pre-computed mmu_d_ld_pfn_p1 -> ZERO post-TLB CARRY8!
+  wire [8:0]  agu_ld_off_p1   = {1'b0, agu_ld_lin_w[11:4]} + 9'd1;
   assign mmu_d_ld_vaddr       = agu_ld_lin_w;
   assign mmu_d_ld_cross       = agu_ld_cross;
   wire        agu_ld_tlb_miss = exm_ld_q.valid && !agu_ld_fault && pg_en && !mmu_d_ld_ok;
 
+  assign agu_ld_en         = exm_ld_q.valid;
   assign agu_ld_valid      = exm_ld_q.valid && !agu_ld_fault && !agu_ld_tlb_miss &&
                              !(do_flush && flush_mask[exm_ld_q.u.rob_idx]);
   assign agu_ld_lq_idx     = exm_ld_q.u.lq_idx;
   assign agu_ld_addr       = pg_en ? mmu_d_ld_paddr : agu_ld_lin_w;
-  assign agu_ld_addr_hi_p1 = pg_en ? (mmu_d_ld_paddr[31:4] + 28'd1) : agu_ld_p16_eff;
+  assign agu_ld_addr_hi_p1 = pg_en ? {agu_ld_off_p1[8] ? mmu_d_ld_pfn_p1 : mmu_d_ld_paddr[31:12], agu_ld_off_p1[7:0]}
+                                   : agu_ld_p16_eff;
   assign agu_ld_cross_out  = pg_en && agu_ld_cross;
-  assign agu_ld_pfn1       = pg_en ? (agu_ld_cross ? mmu_d_ld_pfn1 : (mmu_d_ld_paddr[31:12] + 20'd1))
+  assign agu_ld_pfn1       = pg_en ? (agu_ld_cross ? mmu_d_ld_pfn1 : mmu_d_ld_pfn_p1)
                                    : (agu_ld_lin_w[31:12] + 20'd1);
 
-  // Port 2B: Store AGU + Data -> LSU (runs in parallel with Load AGU + parallel imm+3 adder!)
+  // Port 2B: Store AGU + Data -> LSU (runs in parallel with Load AGU + pre-added sbase_hi_p1!)
   // Supports 1-uop scaled-index stores [idx*scale + disp] when !has_base && has_idx!
   wire [31:0] exm_st_a       = sel_byp_int(exm_st_q.byp1, exm_st_q.v1);
   wire [31:0] exm_st_b       = sel_byp_int(exm_st_q.byp2, exm_st_q.v2);
@@ -1269,7 +1291,8 @@ module ooo_backend #(
                                exm_st_q.u.has_idx  ? (exm_st_a << exm_st_q.u.scale) : 32'd0;
   wire [31:0] agu_st_ea_w    = agu_st_base_w + exm_st_q.u.imm;
   wire [31:0] agu_st_p3_w    = agu_st_base_w + exm_st_imm_p3_q;
-  wire [31:0] agu_st_lin16_w = {16'd0, agu_st_ea_w[15:0]} + exm_st_sbase_q;
+  wire [16:0] agu_st_lo16_s  = {1'b0, agu_st_ea_w[15:0]} + {1'b0, exm_st_sbase_q[15:0]};
+  wire [31:0] agu_st_lin16_w = {agu_st_lo16_s[16] ? exm_st_sbase_hi_p1_q : exm_st_sbase_q[31:16], agu_st_lo16_s[15:0]};
   wire [31:0] agu_st_p3_16w  = {16'd0, agu_st_ea_w[15:0]} + exm_st_sbase_p3_q;
   // Parallel Store AGU Segment Limit Check (0 extra LUTs on agu_st_addr!)
   wire [31:0] agu_st_off_raw = agu_st_base_w + exm_st_raw_imm_q;
@@ -1283,18 +1306,22 @@ module ooo_backend #(
   wire [31:0] agu_st_p3_eff   = exm_st_q.u.addr16 ? agu_st_p3_16w  : agu_st_p3_w;
   wire        agu_st_cross    = pg_en && (agu_st_lin_w[11:4] == 8'hFF) &&
                                 ({1'b0, agu_st_lin_w[3:0]} + {1'b0, exm_st_len_m1_q} >= 5'h10);
+  // Parallel 12-bit page-offset +3 + pre-computed mmu_d_st_pfn_p1 -> ZERO post-TLB CARRY8!
+  wire [12:0] agu_st_off_p3   = {1'b0, agu_st_lin_w[11:0]} + 13'd3;
   assign mmu_d_st_vaddr       = agu_st_lin_w;
   assign mmu_d_st_cross       = agu_st_cross;
   wire        agu_st_tlb_miss = exm_st_q.valid && !agu_st_fault && pg_en && !mmu_d_st_ok;
 
   wire        agu_st_is_probe = (exm_st_q.u.cc == 4'd15);
-  assign agu_st_valid   = exm_st_q.valid && !agu_st_is_probe && !agu_st_fault && !agu_st_tlb_miss &&
-                          !(do_flush && flush_mask[exm_st_q.u.rob_idx]);
-  assign agu_st_sq_idx  = exm_st_q.u.sq_idx;
+  assign agu_st_en        = exm_st_q.valid && !agu_st_is_probe;
+  assign agu_st_valid     = exm_st_q.valid && !agu_st_is_probe && !agu_st_fault && !agu_st_tlb_miss &&
+                            !(do_flush && flush_mask[exm_st_q.u.rob_idx]);
+  assign agu_st_sq_idx    = exm_st_q.u.sq_idx;
   assign agu_st_addr      = pg_en ? mmu_d_st_paddr : agu_st_lin_w;
-  assign agu_st_addr_p3   = pg_en ? (mmu_d_st_paddr + 32'd3) : agu_st_p3_eff;
+  assign agu_st_addr_p3   = pg_en ? {agu_st_off_p3[12] ? mmu_d_st_pfn_p1 : mmu_d_st_paddr[31:12], agu_st_off_p3[11:0]}
+                                  : agu_st_p3_eff;
   assign agu_st_cross_out = agu_st_cross;
-  assign agu_st_pfn1      = pg_en ? (agu_st_cross ? mmu_d_st_pfn1 : (mmu_d_st_paddr[31:12] + 20'd1))
+  assign agu_st_pfn1      = pg_en ? (agu_st_cross ? mmu_d_st_pfn1 : mmu_d_st_pfn_p1)
                                   : (agu_st_lin_w[31:12] + 20'd1);
   assign agu_st_wdata     = exm_st_q.u.rs2_hi8 ? {24'd0, exm_st_b[15:8]} : exm_st_b;
 
@@ -1438,7 +1465,8 @@ module ooo_backend #(
                              (sys_mode && (rob_h0_exc || scan_exc_q) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) ||
                              (sys_mode && !rob_h0_done && (rob_h0.op == UOP_FAULT) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) ||
                              (rob_h0.is_sys && !rob_h0_done && sys_h0_is_u_sys && sys_h0_srdy && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))));
-  wire sys_drain_rdy = sys_quiesce_q && !ex0_q.valid && !exm_ld_q.valid && !exm_st_q.valid &&
+  wire sys_drain_rdy = sys_quiesce_q && !mmio_rob_head_v_q && !ex0_q.valid && !exm_ld_q.valid && !exm_st_q.valid &&
+                       !agu_ld_exc_v_q && !agu_st_exc_v_q &&
                        !halted && !do_flush && !init_we &&
                        !(dbg_step_mode && step_done_q) && (smc_st == SMC_IDLE) &&
                        (!smc_inval_pend_q || mid_insn_q) && (!smc_inval_in || mid_insn_q) &&
@@ -1467,16 +1495,17 @@ module ooo_backend #(
   wire sys_u_launch_any   = sys_u_launch_intr || sys_u_launch_exc || sys_u_launch_fault || sys_u_launch_op;
   wire pipe_freeze_sys    = sys_quiesce_q || sys_u_in_flight || mmu_dw_req_q || mmu_dw_busy || mmu_dw_done;
   wire mmio_h0_undone     = (rob_cnt != '0) && rob_valid_v[rob_head[ROB_BITS-1:0]] && !rob_done_v[rob_head[ROB_BITS-1:0]];
-  // Registered mmio_rob_head_q / mmio_rob_head_v_q cuts the cross-Pblock u_be -> u_lsu MMIO path!
-  // Requiring sq_empty && !l1d_busy_in && (ret_cnt==0) prevents any 1-cycle SMC snoop slip ([W21]).
+  // Registered mmio_rob_head_q / mmio_rob_head_v_q cuts the cross-Pblock u_be/u_sys -> u_lsu MMIO path!
+  // Requiring sq_empty && !l1d_busy_in && !mmio_ext_block && (ret_cnt==0) prevents SMC/DMA/sys overlap!
   wire [ROB_BITS-1:0] mmio_rob_head_c   = (!sys_mode || mmio_h0_undone) ? rob_head[ROB_BITS-1:0] : scan_undone_idx_q;
-  wire                mmio_rob_head_v_c = sq_empty && !l1d_busy_in && (ret_cnt == 2'd0) &&
+  wire                mmio_rob_head_v_c = sq_empty && !l1d_busy_in && !mmio_ext_block && (ret_cnt == 2'd0) &&
                             !do_flush && !init_we && (smc_st == SMC_IDLE) &&
                             !(smc_inval_pend_q && !mid_insn_q) && !(smc_inval_in && !mid_insn_q) &&
                             !((mem_viol_pend_q || mem_viol_valid) && !mid_insn_q) &&
                             !sys_q.valid && !sys_quiesce_q && !sys_u_want_quiesce &&
                             !sys_u_launch_any && !mmu_dw_launch && !sys_u_in_flight &&
                             !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !mmu_if_pf_pulse &&
+                            !agu_ld_exc_v_q && !agu_st_exc_v_q &&
                             (!sys_mode
                               ? ((rob_cnt != '0) && rob_valid_v[rob_head[ROB_BITS-1:0]])
                               : ((mmio_h0_undone || scan_undone_v_q) &&
@@ -1484,6 +1513,7 @@ module ooo_backend #(
                                  !(rob_h0_exc || scan_exc_q)));
   assign mmio_rob_head    = mmio_rob_head_q;
   assign mmio_rob_head_v  = mmio_rob_head_v_q;
+  assign pmu_flush_cyc    = do_flush;
   wire rob_h0_is_rep4     = (rob_h0.op == UOP_JCC) && rob_h0.prs1_en && (rob_h0.cc == 4'd2) &&
                             !rob_last_v[rob_head[ROB_BITS-1:0]];
   wire rep4_pf_downgrade  = mmu_dw_done && mmu_dw_fault && rob_h0_is_rep4;
@@ -2680,12 +2710,12 @@ module ooo_backend #(
   wire [79:0]          fp_rd0_v = rd_fp_prf(fp_rd0_p);
   assign arch_fp_rdata          = fp_rd0_v;
 
-  // Dedicated 1W1R Distributed LUTRAM Writes for TLB-Miss Virtual Addresses (no reset loop -> RAM64M!)
+  // Dedicated 1W1R Distributed LUTRAM Writes for TLB-Miss Virtual Addresses (from pure-FF agu_*_exc_q!)
   always_ff @(posedge clk) begin
-    if (exm_ld_q.valid && agu_ld_tlb_miss && !(do_flush && flush_mask[exm_ld_q.u.rob_idx]))
-      rob_mmu_ld_va[exm_ld_q.u.rob_idx] <= agu_ld_lin_w;
-    if (exm_st_q.valid && agu_st_tlb_miss && !(do_flush && flush_mask[exm_st_q.u.rob_idx]))
-      rob_mmu_st_va[exm_st_q.u.rob_idx] <= agu_st_lin_w;
+    if (agu_ld_exc_v_q && agu_ld_exc_tlb_q && !(do_flush && flush_mask[agu_ld_exc_rob_q]))
+      rob_mmu_ld_va[agu_ld_exc_rob_q] <= agu_ld_exc_va_q;
+    if (agu_st_exc_v_q && agu_st_exc_tlb_q && !(do_flush && flush_mask[agu_st_exc_rob_q]))
+      rob_mmu_st_va[agu_st_exc_rob_q] <= agu_st_exc_va_q;
   end
 
   // --------------------------------------------------------------------------
@@ -2854,8 +2884,12 @@ module ooo_backend #(
       ex0_q <= '0; ex1_q <= '0; ex2_q <= '0; ex2_vfpcw_q <= 16'h037F;
       exm_ld_q <= '0; exm_st_q <= '0;
       exm_ld_imm_p16_q <= 32'd0; exm_st_imm_p3_q <= 32'd0;
-      exm_ld_sbase_q   <= 32'd0; exm_ld_sbase_p16_q <= 32'd0;
-      exm_st_sbase_q   <= 32'd0; exm_st_sbase_p3_q  <= 32'd0;
+      exm_ld_sbase_q   <= 32'd0; exm_ld_sbase_hi_p1_q <= 16'd0; exm_ld_sbase_p16_q <= 32'd0;
+      exm_st_sbase_q   <= 32'd0; exm_st_sbase_hi_p1_q <= 16'd0; exm_st_sbase_p3_q  <= 32'd0;
+      agu_ld_exc_v_q   <= 1'b0;  agu_ld_exc_tlb_q <= 1'b0; agu_ld_exc_cross_q <= 1'b0;
+      agu_ld_exc_rob_q <= '0;    agu_ld_exc_code_q <= 2'd0; agu_ld_exc_va_q <= 32'd0;
+      agu_st_exc_v_q   <= 1'b0;  agu_st_exc_is_exc_q <= 1'b0; agu_st_exc_tlb_q <= 1'b0;
+      agu_st_exc_cross_q <= 1'b0; agu_st_exc_rob_q <= '0; agu_st_exc_code_q <= 2'd0; agu_st_exc_va_q <= 32'd0;
       exm_ld_raw_imm_q <= 32'd0; exm_ld_seg_lim_q <= 32'hFFFF_FFFF; exm_ld_seg_max_q <= 32'hFFFF_FFFF;
       exm_ld_len_m1_q  <= 4'd3;  exm_ld_seg_chk_q <= 1'b0; exm_ld_seg_sflt_q <= 1'b0;
       exm_ld_seg_ed_q  <= 1'b0;  exm_ld_is_ss_q   <= 1'b0;
@@ -3112,13 +3146,31 @@ module ooo_backend #(
       if (w4_v) rob_done_v[wb2_q.rob_idx]     <= 1'b1;
       if (w2_v) rob_done_v[ld_int_wb.rob_idx] <= 1'b1;
       if (w3_v && wb_aux_q.set_rob_done) rob_done_v[wb_aux_q.rob_idx] <= 1'b1;
-      if (exm_ld_q.valid && (agu_ld_fault || agu_ld_tlb_miss) && !(do_flush && flush_mask[exm_ld_q.u.rob_idx])) begin
-        rob_done_v[exm_ld_q.u.rob_idx]   <= 1'b1;
-        rob_exc_v[exm_ld_q.u.rob_idx]    <= 1'b1;
-        rob_exc_code[exm_ld_q.u.rob_idx] <= agu_ld_fault ? (exm_ld_is_ss_q ? 2'd1 : 2'd2) : 2'd3;
-        if (agu_ld_tlb_miss) begin
-          rob_mmu_wr[exm_ld_q.u.rob_idx]    <= 1'b0;
-          rob_mmu_cross[exm_ld_q.u.rob_idx] <= agu_ld_cross;
+      // 1-cycle FF pipeline for rare AGU fault / TLB-miss / probe completion (kills 29-level rob_done_v path!)
+      agu_ld_exc_v_q     <= exm_ld_q.valid && (agu_ld_fault || agu_ld_tlb_miss) &&
+                            !(do_flush && flush_mask[exm_ld_q.u.rob_idx]);
+      agu_ld_exc_rob_q   <= exm_ld_q.u.rob_idx;
+      agu_ld_exc_tlb_q   <= agu_ld_tlb_miss;
+      agu_ld_exc_cross_q <= agu_ld_cross;
+      agu_ld_exc_code_q  <= agu_ld_fault ? (exm_ld_is_ss_q ? 2'd1 : 2'd2) : 2'd3;
+      agu_ld_exc_va_q    <= agu_ld_lin_w;
+
+      agu_st_exc_v_q      <= exm_st_q.valid && (agu_st_fault || agu_st_tlb_miss || agu_st_is_probe) &&
+                             !(do_flush && flush_mask[exm_st_q.u.rob_idx]);
+      agu_st_exc_rob_q    <= exm_st_q.u.rob_idx;
+      agu_st_exc_is_exc_q <= agu_st_fault || agu_st_tlb_miss;
+      agu_st_exc_tlb_q    <= agu_st_tlb_miss;
+      agu_st_exc_cross_q  <= agu_st_cross;
+      agu_st_exc_code_q   <= agu_st_fault ? (exm_st_is_ss_q ? 2'd1 : 2'd2) : 2'd3;
+      agu_st_exc_va_q     <= agu_st_lin_w;
+
+      if (agu_ld_exc_v_q && !(do_flush && flush_mask[agu_ld_exc_rob_q])) begin
+        rob_done_v[agu_ld_exc_rob_q]   <= 1'b1;
+        rob_exc_v[agu_ld_exc_rob_q]    <= 1'b1;
+        rob_exc_code[agu_ld_exc_rob_q] <= agu_ld_exc_code_q;
+        if (agu_ld_exc_tlb_q) begin
+          rob_mmu_wr[agu_ld_exc_rob_q]    <= 1'b0;
+          rob_mmu_cross[agu_ld_exc_rob_q] <= agu_ld_exc_cross_q;
         end
       end
       if (ex0_q.valid && br_res_c.valid && br_res_c.is_internal && br_res_c.taken &&
@@ -3126,15 +3178,15 @@ module ooo_backend #(
           !(do_flush && flush_mask[ex0_q.u.rob_idx])) begin
         rob_last_v[ex0_q.u.rob_idx] <= 1'b1;
       end
-      if (exm_st_q.valid && (agu_st_fault || agu_st_tlb_miss || agu_st_is_probe) && !(do_flush && flush_mask[exm_st_q.u.rob_idx])) begin
-        rob_done_v[exm_st_q.u.rob_idx]  <= 1'b1;
-        if (agu_st_fault || agu_st_tlb_miss) begin
-          rob_exc_v[exm_st_q.u.rob_idx]    <= 1'b1;
-          rob_exc_code[exm_st_q.u.rob_idx] <= agu_st_fault ? (exm_st_is_ss_q ? 2'd1 : 2'd2) : 2'd3;
+      if (agu_st_exc_v_q && !(do_flush && flush_mask[agu_st_exc_rob_q])) begin
+        rob_done_v[agu_st_exc_rob_q] <= 1'b1;
+        if (agu_st_exc_is_exc_q) begin
+          rob_exc_v[agu_st_exc_rob_q]    <= 1'b1;
+          rob_exc_code[agu_st_exc_rob_q] <= agu_st_exc_code_q;
         end
-        if (agu_st_tlb_miss) begin
-          rob_mmu_wr[exm_st_q.u.rob_idx]    <= 1'b1;
-          rob_mmu_cross[exm_st_q.u.rob_idx] <= agu_st_cross;
+        if (agu_st_exc_tlb_q) begin
+          rob_mmu_wr[agu_st_exc_rob_q]    <= 1'b1;
+          rob_mmu_cross[agu_st_exc_rob_q] <= agu_st_exc_cross_q;
         end
       end
       if (sys_mode && muldiv_wb.valid && muldiv_wb.exc_valid && !(do_flush && flush_mask[muldiv_wb.rob_idx])) begin
@@ -3588,8 +3640,9 @@ module ooo_backend #(
         exm_ld_q.u         <= iq_ld[sel_ld_i].u;
         exm_ld_q.u.imm     <= ld_imm_eff;
         exm_ld_imm_p16_q   <= ld_imm_eff + 32'd16;
-        exm_ld_sbase_q     <= ld_sb;
-        exm_ld_sbase_p16_q <= ld_sb + 32'd16;
+        exm_ld_sbase_q       <= ld_sb;
+        exm_ld_sbase_hi_p1_q <= ld_sb[31:16] + 16'd1;
+        exm_ld_sbase_p16_q   <= ld_sb + 32'd16;
         exm_ld_raw_imm_q   <= iq_ld[sel_ld_i].u.imm;
         exm_ld_seg_chk_q   <= sys_mode && (ld_sid < 3'd6);
         exm_ld_seg_sflt_q  <= ld_pm && (!ld_sd.flags[8] || !ld_sd.flags[11] || (ld_tp[3] && !ld_tp[1]));
@@ -3632,8 +3685,9 @@ module ooo_backend #(
         exm_st_q.u        <= iq_st[sel_st_i].u;
         exm_st_q.u.imm    <= st_imm_eff;
         exm_st_imm_p3_q   <= st_imm_eff + 32'd3;
-        exm_st_sbase_q    <= st_sb;
-        exm_st_sbase_p3_q <= st_sb + 32'd3;
+        exm_st_sbase_q       <= st_sb;
+        exm_st_sbase_hi_p1_q <= st_sb[31:16] + 16'd1;
+        exm_st_sbase_p3_q    <= st_sb + 32'd3;
         exm_st_raw_imm_q  <= iq_st[sel_st_i].u.imm;
         exm_st_seg_chk_q  <= sys_mode && (st_sid < 3'd6);
         exm_st_seg_sflt_q <= st_pm && (!st_sd.flags[8] || !st_sd.flags[11] || st_tp[3] || !st_tp[1]);

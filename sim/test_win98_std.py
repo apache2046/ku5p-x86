@@ -1438,14 +1438,16 @@ start:
     cmp edi, 0x38034
     jne fail_10b_popf
 
-    ; ---- Subcase C: Paged 16-bit non-page-aligned CS.base straddling 4 KiB page ----
-    ; Identity-map 0..1 MiB (PT0 @ 0x51000, PD @ 0x50000) + VA 0x100000..0x11FFFF (20 pages)
+    ; ---- Subcase C: Paged 32-bit non-page-aligned CS.base straddling 4 KiB page ----
+    ; Identity-map 0..12 MiB (PD @ 0x50000, PT0..PT2 @ 0x51000..0x53000) to cover 2048-entry 4-way L2 S-TLB!
     mov edi, 0x50000
     xor eax, eax
-    mov ecx, 2048
+    mov ecx, 4096
     cld
     rep stosd
     mov dword [0x50000], 0x51007    ; PD[0] -> PT0 (0x000000..0x3FFFFF)
+    mov dword [0x50004], 0x52007    ; PD[1] -> PT1 (0x400000..0x7FFFFF)
+    mov dword [0x50008], 0x53007    ; PD[2] -> PT2 (0x800000..0xBFFFFF)
     mov ecx, 0
 .fill_pt:
     mov eax, ecx
@@ -1453,7 +1455,7 @@ start:
     or  eax, 0x07
     mov [0x51000 + ecx*4], eax
     inc ecx
-    cmp ecx, 780                    ; 0x000000..0x30BFFF identity mapped (covers 512-entry L2 S-TLB conflict set!)
+    cmp ecx, 2560                   ; 0x000000..0x9FFFFF identity mapped (covers 4-way 512-set L2 S-TLB!)
     jl .fill_pt
 
     mov eax, 0x50000
@@ -1501,7 +1503,7 @@ start:
     mov byte  [0x101002], 0xC3      ; ret
 
     ; Put 20 `C3` (ret) stubs at linear 0x102000..0x115000 (evicts 16-entry L1 I-TLB)
-    ; plus 2 S-TLB set-0x01 conflict stubs at 0x201000 & 0x301000 (evicts 512-entry 2-way L2 S-TLB!)
+    ; plus 4 S-TLB set-0x101 conflict stubs at 0x301000, 0x501000, 0x701000, 0x901000 (evicts 2048-entry 4-way L2 S-TLB!)
     mov ecx, 0
 .gen_itlb_evict:
     mov eax, ecx
@@ -1510,14 +1512,16 @@ start:
     inc ecx
     cmp ecx, 20
     jl .gen_itlb_evict
-    mov byte [0x201000], 0xC3
     mov byte [0x301000], 0xC3
+    mov byte [0x501000], 0xC3
+    mov byte [0x701000], 0xC3
+    mov byte [0x901000], 0xC3
 
     ; Put driver function in CS=0x18 at offset 0x16010 (linear 0x117000):
     ;   call 0x00000008  ; E8 <rel32>  (warm uop_cache!)
     ;   call 0x00000008  ; E8 <rel32>  (verify hit!)
     ;   loop ecx=0..19 calling (0x1010 + ecx*0x1000) (evict L1 I-TLB!)
-    ;   call 0x00100010 & 0x00200010 (evict VA 0x101000 from 512-entry 2-way L2 S-TLB set 0x01!)
+    ;   call 0x200010, 0x400010, 0x600010, 0x800010 (evict VA 0x101000 from 2048-entry 4-way L2 S-TLB set 0x101!)
     ;   mov dword [0x51000 + 0x101*4], 0 (clear PTE of VA 0x101000 — evicted from L1 & L2 TLBs!)
     ;   call 0x00000008  ; MUST #PF on VA 0x101000 (CR2 == 0x101000)!
     ;   retf             ; CB
@@ -1542,21 +1546,25 @@ start:
     mov byte  [edi + 28], 0x49
     mov byte  [edi + 29], 0x75
     mov byte  [edi + 30], 0xF5
-    ; 4b) call 0x00100010 (PC=0x1602F, next=0x16034 -> linear 0x201000) & call 0x00200010 (PC=0x16034, next=0x16039 -> linear 0x301000)
+    ; 4b) call 0x200010, 0x400010, 0x600010, 0x800010 (linear 0x301000, 0x501000, 0x701000, 0x901000)
     mov byte  [edi + 31], 0xE8
-    mov dword [edi + 32], 0x00100010 - 0x16034
+    mov dword [edi + 32], 0x00200010 - 0x16034
     mov byte  [edi + 36], 0xE8
-    mov dword [edi + 37], 0x00200010 - 0x16039
+    mov dword [edi + 37], 0x00400010 - 0x16039
+    mov byte  [edi + 41], 0xE8
+    mov dword [edi + 42], 0x00600010 - 0x1603E
+    mov byte  [edi + 46], 0xE8
+    mov dword [edi + 47], 0x00800010 - 0x16043
     ; 5) mov dword [0x51404], 0  (C7 05 04 14 05 00 00 00 00 00) -> unmap VA 0x101000 (PTE 0x101)!
-    mov byte  [edi + 41], 0xC7
-    mov byte  [edi + 42], 0x05
-    mov dword [edi + 43], 0x00051404
-    mov dword [edi + 47], 0x00000000
-    ; 6) call 0x00000008 (PC=0x16010+51=0x16043, next=0x16048 -> MUST #PF on 0x101000!)
-    mov byte  [edi + 51], 0xE8
-    mov dword [edi + 52], 0x00000008 - 0x16048
+    mov byte  [edi + 51], 0xC7
+    mov byte  [edi + 52], 0x05
+    mov dword [edi + 53], 0x00051404
+    mov dword [edi + 57], 0x00000000
+    ; 6) call 0x00000008 (PC=0x16010+61=0x1604D, next=0x16052 -> MUST #PF on 0x101000!)
+    mov byte  [edi + 61], 0xE8
+    mov dword [edi + 62], 0x00000008 - 0x16052
     ; 7) retf (CB)
-    mov byte  [edi + 56], 0xCB
+    mov byte  [edi + 66], 0xCB
 
     mov dword [0x2C200], 0          ; pf_cnt
     mov dword [0x2C204], 0          ; pf_cr2
@@ -4266,13 +4274,215 @@ idtr:
     print(f"  PASS  [W23] Post-1600-line SMC 0-FP + Paged 4x REP (STOSD={regs['EBX']}c MOVSD={regs['ECX']}c CALL500={regs['ESI']}c) + 4x #PF + FWAIT")
 
 
+def test_w24_hum_mlp_and_2k_stlb():
+    """[W24] v6.2 Non-Blocking L1D Hit-Under-Miss (HUM) + 2-In-Flight Pipelined DDR4 MLP
+    + 2,048-Entry 4-Way BRAM L2 S-TLB (6 MiB working set) + 16-Entry 0-Cycle Fetch I-TLB."""
+    asm = PM32_PROLOG + r"""
+    ENTER_PM32
+    ; Identity-map 0..16 MiB (PD @ 0x50000, PT0..PT3 @ 0x51000..0x54000, 4096 x 4 KiB pages)
+    mov edi, 0x50000
+    xor eax, eax
+    mov ecx, 5120
+    cld
+    rep stosd
+    mov dword [0x50000], 0x51007
+    mov dword [0x50004], 0x52007
+    mov dword [0x50008], 0x53007
+    mov dword [0x5000C], 0x54007
+    xor ecx, ecx
+.pt_fill:
+    mov eax, ecx
+    shl eax, 12
+    or  eax, 0x07
+    mov [0x51000 + ecx*4], eax
+    inc ecx
+    cmp ecx, 4096
+    jb .pt_fill
+
+    mov eax, 0x50000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+    jmp 0x08:.pg_on
+.pg_on:
+    ; ---- Subcase A: 16-entry 0-cycle Fetch I-TLB across 12 code pages (0x110000..0x11B000) ----
+    mov edi, 0x110000
+    mov ecx, 12
+.mk_stubs:
+    mov byte  [edi + 0], 0x40       ; inc eax
+    mov byte  [edi + 1], 0xC3       ; ret
+    add edi, 0x1000
+    dec ecx
+    jnz .mk_stubs
+
+    xor eax, eax
+    mov edx, 8
+.itlb_outer:
+    mov esi, 0x110000
+    mov ecx, 12
+.itlb_inner:
+    call esi
+    add esi, 0x1000
+    dec ecx
+    jnz .itlb_inner
+    dec edx
+    jnz .itlb_outer
+    cmp eax, 96
+    jne fail_24_itlb
+
+    ; ---- Subcase B: 1,500-page (6.0 MiB) sweep verifying 2,048-entry 4-way S-TLB ----
+    ; Write unique tag to 1,500 distinct pages [0x200000 .. 0x7DC000], then read back twice
+    mov esi, 0x200000
+    mov ecx, 1500
+    mov ebx, 1
+.stlb_wr:
+    mov eax, ebx
+    imul eax, 0x9E3779B1
+    xor eax, ecx
+    mov [esi], eax
+    add esi, 0x1000
+    inc ebx
+    dec ecx
+    jnz .stlb_wr
+
+    ; Re-read all 1,500 pages (must fit in 2048-entry 4-way S-TLB with minimal walks!)
+    rdtsc
+    mov [0x2C400], eax
+    mov esi, 0x200000
+    mov ecx, 1500
+    mov ebx, 1
+    xor edi, edi
+.stlb_rd:
+    mov eax, ebx
+    imul eax, 0x9E3779B1
+    xor eax, ecx
+    cmp [esi], eax
+    jne fail_24_stlb
+    add edi, eax
+    add esi, 0x1000
+    inc ebx
+    dec ecx
+    jnz .stlb_rd
+    rdtsc
+    sub eax, [0x2C400]
+    mov [0x2C404], eax              ; stlb_1500_cyc
+
+    ; ---- Subcase C: L1D Hit-Under-Miss (HUM) + 2-In-Flight Pipelined DDR4 MLP ----
+    ; Pre-fill 64 cold lines A @ 0x800000+i*64 (even sets 0..126, 1 page) and
+    ; 64 cold lines B @ 0xA00020+i*64 (odd sets 1..127, 1 page) — 100% disjoint L1D & L2 sets!
+    mov ecx, 0
+.init_ab:
+    mov eax, ecx
+    shl eax, 6
+    lea edx, [0x800000 + eax]
+    mov ebx, ecx
+    add ebx, 0x11110000
+    mov [edx], ebx
+    lea edx, [0xA00020 + eax]
+    mov ebx, ecx
+    add ebx, 0x22220000
+    mov [edx], ebx
+    inc ecx
+    cmp ecx, 64
+    jb .init_ab
+
+    ; Evict A & B completely from L1D & 1 MiB L2 by sweeping 1.5 MiB @ 0xC00000..0xD7FFFF
+    mov esi, 0xC00000
+    mov ecx, 49152                  ; 1.5 MiB / 32B
+    xor eax, eax
+.evict_l2:
+    add eax, [esi]
+    add esi, 32
+    dec ecx
+    jnz .evict_l2
+
+    ; Warm hot L1D scratch block @ 0x181000..0x181300 (L1D sets 128,136,144,152 -> 100% disjoint from A/B 0..127!)
+    mov dword [0x181000], 0x00001001
+    mov dword [0x181100], 0x00002002
+    mov dword [0x181200], 0x00003003
+    mov dword [0x181300], 0x00004004
+
+    ; Measure HUM + 2-In-Flight DDR4 MLP loop!
+    rdtsc
+    mov [0x2C408], eax
+    xor edi, edi                    ; checksum
+    mov esi, 0x800000
+    mov ebp, 0xA00020
+    mov ecx, 64
+.hum_loop:
+    mov eax, [esi]                  ; Cold miss #1 (DDR4 read A!)
+    mov ebx, [0x181000]             ; Hot L1D Hit-Under-Miss #1!
+    mov edx, [0x181100]             ; Hot L1D Hit-Under-Miss #2!
+    add ebx, edx
+    mov edx, [0x181200]             ; Hot L1D Hit-Under-Miss #3!
+    add ebx, edx
+    mov edx, [0x181300]             ; Hot L1D Hit-Under-Miss #4!
+    add ebx, edx
+    mov edx, [ebp]                  ; Cold miss #2 (hum_pf -> 2nd pipelined DDR4 read B!)
+    add edi, eax
+    add edi, ebx
+    add edi, edx
+    add esi, 64
+    add ebp, 64
+    dec ecx
+    jnz .hum_loop
+    rdtsc
+    sub eax, [0x2C408]
+    mov [0x2C40C], eax              ; hum_mlp_cyc
+
+    ; Expected checksum: sum_{i=0..63} ((0x11110000+i) + (0x22220000+i) + 0xA00A)
+    ; = 64 * (0x3333A00A) + 2*(63*64/2) = 0xCCE80280 + 0x0FC0 = 0xCCE81240
+    cmp edi, 0xCCE81240
+    jne fail_24_sum
+
+    mov ebx, [0x2C404]              ; stlb_1500_cyc
+    mov ecx, [0x2C40C]              ; hum_mlp_cyc
+    mov eax, 0xCAFE0024
+    xor edx, edx
+    EXIT_OK
+
+fail_24_itlb: mov edx, 0x2401
+    EXIT_OK
+fail_24_stlb: mov edx, 0x2402
+    EXIT_OK
+fail_24_sum:  mov edx, 0x2403
+    mov ecx, edi
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs_s, _, out_s = run_asm("w24_serial", asm, max_cycles=2500000, extra_args=["--ddr-lat", "25"])
+    assert regs_s["EDX"] == 0 and regs_s["EAX"] == 0xCAFE0024, f"W24 serial failed: {regs_s}"
+    regs_p, _, out_p = run_asm("w24_pipe", asm, max_cycles=2500000, extra_args=["--ddr-lat", "25", "--pipe"])
+    assert regs_p["EDX"] == 0 and regs_p["EAX"] == 0xCAFE0024, f"W24 pipe failed: {regs_p}"
+    m_pmu = re.search(r"PMU\s+L1DM=(\d+)\s+HUM=(\d+)\s+L2M=(\d+)\s+TLBW=(\d+)", out_p)
+    assert m_pmu, f"W24 missing PMU line:\n{out_p}"
+    hum_hits = int(m_pmu.group(2))
+    assert hum_hits >= 128, f"W24 HUM hits too low ({hum_hits}):\n{out_p}"
+    assert regs_p["ECX"] < regs_s["ECX"], (
+        f"W24 pipelined DDR4 MLP ({regs_p['ECX']}c) should beat serial ({regs_s['ECX']}c)!"
+    )
+    print(f"  PASS  [W24] v6.2 HUM+2-way MLP+2K S-TLB+16 I-TLB (HUM={hum_hits}, MLP={regs_p['ECX']}c vs {regs_s['ECX']}c serial = {regs_s['ECX']/regs_p['ECX']:.2f}x, 6MiB_TLB={regs_p['EBX']}c)")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W23) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W24) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -4296,7 +4506,8 @@ def main():
     test_w21_mmio_smc_ordering()
     test_w22_i686_fcomi_fcmov()
     test_w23_smc_shadow_paged_rep4_fwait()
-    print("=== ALL 23/23 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w24_hum_mlp_and_2k_stlb()
+    print("=== ALL 24/24 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

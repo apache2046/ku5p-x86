@@ -1,12 +1,21 @@
 // ============================================================================
-// ku5p_ddr4_bridge.sv — High-Throughput Posted-Write Async-CDC DDR4 Bridge (v6.1)
-// Maps 128 MiB guest RAM (ram_addr[26:5], 22-bit 32B cache-line index) onto
-// Xilinx UltraScale+ DDR4 MIG Native UI (1 BL8 burst = 256 bits, app_addr += 8).
-// - 4-Entry Gray-Coded Posted-Write Async FIFO: 1-cycle write ram_ack in soc_clk!
-// - Exact soc_clk RAW hazard guard (non-aliasing reads bypass posted writes with
-//   read priority in ui_clk; aliasing RAW reads wait cleanly until MIG commits!).
-// - Low-latency Read CDC (cuts redundant launch/settle stages -> -3 soc_clk/read!).
-// - Strict Xilinx PG150 UI_WR_WDF -> UI_WR_CMD sequencing & safe mid-op soc_rst.
+// ku5p_ddr4_bridge.sv — Full-Duplex Pipelined Async-CDC DDR4 Bridge (v6.2)
+// Maps 128 MiB guest RAM (ram_line_addr[21:0], 22-bit 32B cache-line index)
+// onto Xilinx UltraScale+ DDR4 MIG Native UI (1 BL8 burst = 256b, app_addr += 8).
+//
+// Features:
+//   - 4-Entry Gray-Coded Posted-Write Async FIFO (`wf`): 1-cycle write accept!
+//   - 4-Entry Gray-Coded Read Request Async FIFO (`rf_req`) + 4-Entry Gray-Coded
+//     Read Response Async FIFO (`rf_resp`): up to 4 concurrent DDR4 MIG reads
+//     in flight simultaneously (exploits MIG multi-bank reordering with PG150
+//     guaranteed in-order `app_rd_data_valid` returns)!
+//   - Dual-mode interface:
+//       * `ram_pipe_en = 0` (legacy): 1 demand read at a time, `ram_ack` fires
+//         on write accept or read data return (100% backwards-compatible).
+//       * `ram_pipe_en = 1` (pipelined): `ram_cmd_ack` fires in 1 cycle when
+//         read/write enters FIFO; `ram_rd_valid` pops returning read lines!
+//   - Exact soc_clk RAW (read-after-write) & WAR (write-after-read) hazard guard.
+//   - Strict Xilinx PG150 UI_WR_WDF -> UI_WR_CMD sequencing & safe mid-op soc_rst.
 // ============================================================================
 module ku5p_ddr4_bridge (
   // ---- SoC Clock Domain (pc_soc_top) ----
@@ -16,7 +25,10 @@ module ku5p_ddr4_bridge (
   input  logic         ram_wr,
   input  logic [21:0]  ram_line_addr, // 128 MiB = 4M x 32B lines
   input  logic [255:0] ram_wdata,
-  output logic         ram_ack,
+  input  logic         ram_pipe_en,   // 1=split cmd_ack/rd_valid pipelined mode
+  output logic         ram_ack,       // Legacy ack (WR accept OR RD data return)
+  output logic         ram_cmd_ack,   // 1-cycle command accept (WR or RD into FIFO)
+  output logic         ram_rd_valid,  // 1-cycle returning read data valid on ram_rdata
   output logic [255:0] ram_rdata,
 
   // ---- DDR4 MIG Native UI Clock Domain (ui_clk) ----
@@ -43,16 +55,14 @@ module ku5p_ddr4_bridge (
     return {g[2], g[2] ^ g[1], g[2] ^ g[1] ^ g[0]};
   endfunction
 
-  // ---- 4-Entry Posted-Write Async FIFO Storage (soc_clk write, ui_clk read) ----
+  // ---- 1. 4-Entry Posted-Write Async FIFO (`wf`: soc_clk -> ui_clk) ----
   logic [21:0]  wf_addr [0:3];
   logic [255:0] wf_data [0:3];
 
-  // SoC-domain write pointers & synced read pointer
   logic [2:0]   wf_wptr_soc, wf_wptr_gray_soc;
   (* ASYNC_REG = "TRUE" *) logic [2:0] wf_rptr_g_s1_soc;
   (* ASYNC_REG = "TRUE" *) logic [2:0] wf_rptr_g_s2_soc;
 
-  // UI-domain read pointers & synced write pointer
   logic [2:0]   wf_rptr_ui, wf_rptr_gray_ui;
   (* ASYNC_REG = "TRUE" *) logic [2:0] wf_wptr_g_s1_ui;
   (* ASYNC_REG = "TRUE" *) logic [2:0] wf_wptr_g_s2_ui;
@@ -62,172 +72,276 @@ module ku5p_ddr4_bridge (
   wire       wf_full_soc     = (wf_wptr_gray_soc == {~wf_rptr_g_s2_soc[2:1], wf_rptr_g_s2_soc[0]});
   wire       wf_empty_ui     = (wf_rptr_gray_ui == wf_wptr_g_s2_ui);
 
-  // Exact RAW hazard check in soc_clk: block launching a read ONLY while a matching address is in wf!
-  logic         rd_busy_q, rd_wait_raw_q;
-  logic         wr_pend_q;
-  logic [21:0]  wr_pend_addr_q;
-  logic [255:0] wr_pend_data_q;
-  logic         rd_req_tog_soc;
-  logic [21:0]  rd_addr_hold_q;
-  wire  [21:0]  raw_chk_addr = rd_wait_raw_q ? rd_addr_hold_q : ram_line_addr;
-  logic raw_haz_soc;
+  // ---- 2. 4-Entry Read Request Async FIFO (`rf_req`: soc_clk -> ui_clk) ----
+  logic [21:0]  rf_req_addr [0:3];
+
+  logic [2:0]   rf_req_wptr_soc, rf_req_wptr_gray_soc;
+  (* ASYNC_REG = "TRUE" *) logic [2:0] rf_req_rptr_g_s1_soc;
+  (* ASYNC_REG = "TRUE" *) logic [2:0] rf_req_rptr_g_s2_soc;
+
+  logic [2:0]   rf_req_rptr_ui, rf_req_rptr_gray_ui;
+  (* ASYNC_REG = "TRUE" *) logic [2:0] rf_req_wptr_g_s1_ui;
+  (* ASYNC_REG = "TRUE" *) logic [2:0] rf_req_wptr_g_s2_ui;
+
+  wire [2:0] rf_req_rptr_bin_soc = gray2bin(rf_req_rptr_g_s2_soc);
+  wire [2:0] rf_req_cnt_soc      = rf_req_wptr_soc - rf_req_rptr_bin_soc;
+  wire       rf_req_full_soc     = (rf_req_wptr_gray_soc == {~rf_req_rptr_g_s2_soc[2:1], rf_req_rptr_g_s2_soc[0]});
+  wire       rf_req_empty_ui     = (rf_req_rptr_gray_ui == rf_req_wptr_g_s2_ui);
+
+  // ---- 3. 4-Entry Read Response Async FIFO (`rf_resp`: ui_clk -> soc_clk) ----
+  logic [255:0] rf_resp_data [0:3];
+
+  logic [2:0]   rf_resp_wptr_ui, rf_resp_wptr_gray_ui;
+  (* ASYNC_REG = "TRUE" *) logic [2:0] rf_resp_rptr_g_s1_ui;
+  (* ASYNC_REG = "TRUE" *) logic [2:0] rf_resp_rptr_g_s2_ui;
+
+  logic [2:0]   rf_resp_rptr_soc, rf_resp_rptr_gray_soc;
+  (* ASYNC_REG = "TRUE" *) logic [2:0] rf_resp_wptr_g_s1_soc;
+  (* ASYNC_REG = "TRUE" *) logic [2:0] rf_resp_wptr_g_s2_soc;
+
+  wire [2:0] rf_resp_rptr_bin_ui = gray2bin(rf_resp_rptr_g_s2_ui);
+  wire [2:0] rf_resp_cnt_ui      = rf_resp_wptr_ui - rf_resp_rptr_bin_ui;
+  wire       rf_resp_empty_soc   = (rf_resp_rptr_gray_soc == rf_resp_wptr_g_s2_soc);
+
+  // ---- SoC-Domain Pending Latch + Exact RAW & WAR Hazard Guards ----
+  logic         pend_v_q, pend_wr_q;
+  logic [21:0]  pend_addr_q;
+  logic [255:0] pend_wdata_q;
+  logic         legacy_rd_busy_q;
+
+  wire [21:0] chk_addr = pend_v_q ? pend_addr_q : ram_line_addr;
+  logic raw_haz_soc, war_haz_soc;
   always_comb begin
     raw_haz_soc = 1'b0;
+    war_haz_soc = 1'b0;
     for (int i = 0; i < 4; i++) begin
-      logic [2:0] age;
-      age = {1'b0, i[1:0]} - {1'b0, wf_rptr_bin_soc[1:0]};
-      if ((age[1:0] < wf_cnt_soc[1:0] || wf_cnt_soc[2]) && (wf_addr[i] == raw_chk_addr))
+      logic [2:0] wage, rage;
+      wage = {1'b0, i[1:0]} - {1'b0, wf_rptr_bin_soc[1:0]};
+      if ((wage[1:0] < wf_cnt_soc[1:0] || wf_cnt_soc[2]) && (wf_addr[i] == chk_addr))
         raw_haz_soc = 1'b1;
+      rage = {1'b0, i[1:0]} - {1'b0, rf_req_rptr_bin_soc[1:0]};
+      if ((rage[1:0] < rf_req_cnt_soc[1:0] || rf_req_cnt_soc[2]) && (rf_req_addr[i] == chk_addr))
+        war_haz_soc = 1'b1;
     end
   end
 
-  // ---- Demand Read Toggle-Handshake CDC ----
-  (* ASYNC_REG = "TRUE" *) logic [2:0] rd_ack_sync_soc;
-  wire          rd_ack_pulse_soc = rd_ack_sync_soc[2] ^ rd_ack_sync_soc[1];
-
-  (* ASYNC_REG = "TRUE" *) logic [2:0] rd_req_sync_ui;
-  (* ASYNC_REG = "TRUE" *) logic [1:0] soc_rst_ui_sync;
-  wire          rd_req_pulse_ui = rd_req_sync_ui[2] ^ rd_req_sync_ui[1];
-
-  logic         rd_ack_tog_ui;
-  logic [255:0] rdata_hold_ui;
+  wire can_push_wr = !wf_full_soc && !war_haz_soc;
+  wire can_push_rd = !rf_req_full_soc && !raw_haz_soc && (ram_pipe_en || !legacy_rd_busy_q);
 
   always_ff @(posedge soc_clk) begin
     if (soc_rst) begin
-      wf_wptr_soc      <= 3'd0;
-      wf_wptr_gray_soc <= 3'd0;
-      wf_rptr_g_s1_soc <= 3'd0;
-      wf_rptr_g_s2_soc <= 3'd0;
-      rd_busy_q        <= 1'b0;
-      rd_wait_raw_q    <= 1'b0;
-      wr_pend_q        <= 1'b0;
-      wr_pend_addr_q   <= 22'd0;
-      wr_pend_data_q   <= '0;
-      rd_req_tog_soc   <= 1'b0;
-      rd_addr_hold_q   <= 22'd0;
-      rd_ack_sync_soc  <= 3'b000;
-      ram_ack          <= 1'b0;
-      ram_rdata        <= '0;
+      wf_wptr_soc           <= 3'd0;
+      wf_wptr_gray_soc      <= 3'd0;
+      wf_rptr_g_s1_soc      <= 3'd0;
+      wf_rptr_g_s2_soc      <= 3'd0;
+      rf_req_wptr_soc       <= 3'd0;
+      rf_req_wptr_gray_soc  <= 3'd0;
+      rf_req_rptr_g_s1_soc  <= 3'd0;
+      rf_req_rptr_g_s2_soc  <= 3'd0;
+      rf_resp_rptr_soc      <= 3'd0;
+      rf_resp_rptr_gray_soc <= 3'd0;
+      rf_resp_wptr_g_s1_soc <= 3'd0;
+      rf_resp_wptr_g_s2_soc <= 3'd0;
+      pend_v_q              <= 1'b0;
+      pend_wr_q             <= 1'b0;
+      pend_addr_q           <= 22'd0;
+      pend_wdata_q          <= '0;
+      legacy_rd_busy_q      <= 1'b0;
+      ram_ack               <= 1'b0;
+      ram_cmd_ack           <= 1'b0;
+      ram_rd_valid          <= 1'b0;
+      ram_rdata             <= '0;
     end else begin
-      wf_rptr_g_s1_soc <= wf_rptr_gray_ui;
-      wf_rptr_g_s2_soc <= wf_rptr_g_s1_soc;
-      rd_ack_sync_soc  <= {rd_ack_sync_soc[1:0], rd_ack_tog_ui};
-      ram_ack          <= 1'b0;
+      wf_rptr_g_s1_soc      <= wf_rptr_gray_ui;
+      wf_rptr_g_s2_soc      <= wf_rptr_g_s1_soc;
+      rf_req_rptr_g_s1_soc  <= rf_req_rptr_gray_ui;
+      rf_req_rptr_g_s2_soc  <= rf_req_rptr_g_s1_soc;
+      rf_resp_wptr_g_s1_soc <= rf_resp_wptr_gray_ui;
+      rf_resp_wptr_g_s2_soc <= rf_resp_wptr_g_s1_soc;
 
-      if (wr_pend_q) begin
-        if (!wf_full_soc) begin
-          logic [2:0] nw;
-          nw = wf_wptr_soc + 3'd1;
-          wf_addr[wf_wptr_soc[1:0]] <= wr_pend_addr_q;
-          wf_data[wf_wptr_soc[1:0]] <= wr_pend_data_q;
-          wf_wptr_soc               <= nw;
-          wf_wptr_gray_soc          <= bin2gray(nw);
-          wr_pend_q                 <= 1'b0;
-          ram_ack                   <= 1'b1;
-        end
-      end else if (rd_wait_raw_q) begin
-        if (!raw_haz_soc) begin
-          rd_wait_raw_q  <= 1'b0;
-          rd_req_tog_soc <= ~rd_req_tog_soc;
-        end
-      end else if (!rd_busy_q) begin
-        if (ram_req && !ram_ack) begin
-          if (ram_wr) begin
-            // 1-cycle Posted Write accept into 4-entry async FIFO (or latch if momentarily full!)
-            if (!wf_full_soc) begin
-              logic [2:0] nw;
-              nw = wf_wptr_soc + 3'd1;
-              wf_addr[wf_wptr_soc[1:0]] <= ram_line_addr;
-              wf_data[wf_wptr_soc[1:0]] <= ram_wdata;
-              wf_wptr_soc               <= nw;
-              wf_wptr_gray_soc          <= bin2gray(nw);
-              ram_ack                   <= 1'b1;
-            end else begin
-              wr_pend_q      <= 1'b1;
-              wr_pend_addr_q <= ram_line_addr;
-              wr_pend_data_q <= ram_wdata;
-            end
-          end else begin
-            // Always accept read (supports both held and 1-cycle pulse ram_req); wait only if RAW!
-            rd_busy_q      <= 1'b1;
-            rd_addr_hold_q <= ram_line_addr;
-            if (!raw_haz_soc) rd_req_tog_soc <= ~rd_req_tog_soc;
-            else              rd_wait_raw_q  <= 1'b1;
+      ram_ack      <= 1'b0;
+      ram_cmd_ack  <= 1'b0;
+      ram_rd_valid <= 1'b0;
+
+      // 1. Pop returning DDR4 read responses independently of command channel!
+      if (!rf_resp_empty_soc) begin
+        logic [2:0] nrp;
+        nrp = rf_resp_rptr_soc + 3'd1;
+        ram_rdata             <= rf_resp_data[rf_resp_rptr_soc[1:0]];
+        rf_resp_rptr_soc      <= nrp;
+        rf_resp_rptr_gray_soc <= bin2gray(nrp);
+        ram_rd_valid          <= 1'b1;
+        legacy_rd_busy_q      <= 1'b0;
+        if (!ram_pipe_en) ram_ack <= 1'b1;
+      end
+
+      // 2. Accept new Read or Posted-Write command (supports 1-cycle pulse & held ram_req)
+      if (pend_v_q) begin
+        if (pend_wr_q) begin
+          if (can_push_wr) begin
+            logic [2:0] nw;
+            nw = wf_wptr_soc + 3'd1;
+            wf_addr[wf_wptr_soc[1:0]] <= pend_addr_q;
+            wf_data[wf_wptr_soc[1:0]] <= pend_wdata_q;
+            wf_wptr_soc               <= nw;
+            wf_wptr_gray_soc          <= bin2gray(nw);
+            pend_v_q                  <= 1'b0;
+            ram_cmd_ack               <= 1'b1;
+            ram_ack                   <= 1'b1;
+          end
+        end else begin
+          if (can_push_rd) begin
+            logic [2:0] nrq;
+            nrq = rf_req_wptr_soc + 3'd1;
+            rf_req_addr[rf_req_wptr_soc[1:0]] <= pend_addr_q;
+            rf_req_wptr_soc                   <= nrq;
+            rf_req_wptr_gray_soc              <= bin2gray(nrq);
+            pend_v_q                          <= 1'b0;
+            ram_cmd_ack                       <= 1'b1;
+            if (!ram_pipe_en) legacy_rd_busy_q <= 1'b1;
           end
         end
-      end else if (rd_ack_pulse_soc) begin
-        rd_busy_q <= 1'b0;
-        ram_ack   <= 1'b1;
-        ram_rdata <= rdata_hold_ui;
+      end else if (ram_req && !ram_cmd_ack && (ram_pipe_en || (!ram_ack && !legacy_rd_busy_q))) begin
+        if (ram_wr) begin
+          if (can_push_wr) begin
+            logic [2:0] nw;
+            nw = wf_wptr_soc + 3'd1;
+            wf_addr[wf_wptr_soc[1:0]] <= ram_line_addr;
+            wf_data[wf_wptr_soc[1:0]] <= ram_wdata;
+            wf_wptr_soc               <= nw;
+            wf_wptr_gray_soc          <= bin2gray(nw);
+            ram_cmd_ack               <= 1'b1;
+            ram_ack                   <= 1'b1;
+          end else begin
+            pend_v_q     <= 1'b1;
+            pend_wr_q    <= 1'b1;
+            pend_addr_q  <= ram_line_addr;
+            pend_wdata_q <= ram_wdata;
+          end
+        end else begin
+          if (can_push_rd) begin
+            logic [2:0] nrq;
+            nrq = rf_req_wptr_soc + 3'd1;
+            rf_req_addr[rf_req_wptr_soc[1:0]] <= ram_line_addr;
+            rf_req_wptr_soc                   <= nrq;
+            rf_req_wptr_gray_soc              <= bin2gray(nrq);
+            ram_cmd_ack                       <= 1'b1;
+            if (!ram_pipe_en) legacy_rd_busy_q <= 1'b1;
+          end else begin
+            pend_v_q    <= 1'b1;
+            pend_wr_q   <= 1'b0;
+            pend_addr_q <= ram_line_addr;
+          end
+        end
       end
     end
   end
 
-  // Strict Xilinx PG150 Sequential Write FSM + Read-Priority Scheduler
-  typedef enum logic [2:0] {
-    UI_IDLE    = 3'd0,
-    UI_WR_WDF  = 3'd1,
-    UI_WR_CMD  = 3'd2,
-    UI_RD_CMD  = 3'd3,
-    UI_RD_WAIT = 3'd4
+  // ---- UI-Domain (250 MHz): Pipelined Read-Priority + Strict PG150 Write FSM ----
+  (* ASYNC_REG = "TRUE" *) logic [1:0] soc_rst_ui_sync;
+  typedef enum logic [1:0] {
+    UI_IDLE   = 2'd0,
+    UI_WR_WDF = 2'd1,
+    UI_WR_CMD = 2'd2,
+    UI_RD_CMD = 2'd3
   } ui_state_t;
+
   ui_state_t    ui_state;
-  logic         rd_req_pend_ui;
-  logic         tx_aborted_ui;
+  logic [2:0]   rd_inflight_ui; // Live non-aborted MIG reads awaiting app_rd_data_valid
+  logic [2:0]   rd_abort_ui;    // Pre-reset MIG reads whose returns must be discarded
+  logic         wr_aborted_ui;
   logic [21:0]  ui_cur_addr_q;
   logic [255:0] ui_cur_wdata_q;
 
+  // Never allow more than 4 total live reads (in-MIG + buffered in rf_resp) -> 0 overflow!
+  wire [3:0] rd_total_out_ui = {1'b0, rd_inflight_ui} + {1'b0, rf_resp_cnt_ui};
+  wire       rd_slot_avail   = (rd_total_out_ui < 4'd4);
+
   always_ff @(posedge ui_clk) begin
     if (ui_rst) begin
-      soc_rst_ui_sync <= 2'b11;
-      wf_wptr_g_s1_ui <= 3'd0;
-      wf_wptr_g_s2_ui <= 3'd0;
-      wf_rptr_ui      <= 3'd0;
-      wf_rptr_gray_ui <= 3'd0;
-      rd_req_sync_ui  <= 3'b000;
-      rd_req_pend_ui  <= 1'b0;
-      tx_aborted_ui   <= 1'b0;
-      ui_state        <= UI_IDLE;
-      ui_cur_addr_q   <= 22'd0;
-      ui_cur_wdata_q  <= '0;
-      rd_ack_tog_ui   <= 1'b0;
-      rdata_hold_ui   <= '0;
+      soc_rst_ui_sync      <= 2'b11;
+      wf_wptr_g_s1_ui      <= 3'd0;
+      wf_wptr_g_s2_ui      <= 3'd0;
+      wf_rptr_ui           <= 3'd0;
+      wf_rptr_gray_ui      <= 3'd0;
+      rf_req_wptr_g_s1_ui  <= 3'd0;
+      rf_req_wptr_g_s2_ui  <= 3'd0;
+      rf_req_rptr_ui       <= 3'd0;
+      rf_req_rptr_gray_ui  <= 3'd0;
+      rf_resp_rptr_g_s1_ui <= 3'd0;
+      rf_resp_rptr_g_s2_ui <= 3'd0;
+      rf_resp_wptr_ui      <= 3'd0;
+      rf_resp_wptr_gray_ui <= 3'd0;
+      rd_inflight_ui       <= 3'd0;
+      rd_abort_ui          <= 3'd0;
+      wr_aborted_ui        <= 1'b0;
+      ui_state             <= UI_IDLE;
+      ui_cur_addr_q        <= 22'd0;
+      ui_cur_wdata_q       <= '0;
     end else begin
+      logic [2:0] next_inflight, next_abort;
+      logic       rd_cmd_fire, rd_ret_abort, rd_ret_live;
+
       soc_rst_ui_sync <= {soc_rst_ui_sync[0], soc_rst};
 
+      rd_cmd_fire  = (ui_state == UI_RD_CMD) && app_rdy;
+      rd_ret_abort = app_rd_data_valid && (rd_abort_ui != 3'd0);
+      rd_ret_live  = app_rd_data_valid && (rd_abort_ui == 3'd0) && (rd_inflight_ui != 3'd0);
+
+      next_inflight = rd_inflight_ui + {2'd0, (rd_cmd_fire && !wr_aborted_ui && !soc_rst_ui_sync[1])}
+                                     - {2'd0, rd_ret_live};
+      next_abort    = rd_abort_ui    + {2'd0, (rd_cmd_fire && (wr_aborted_ui || soc_rst_ui_sync[1]))}
+                                     - {2'd0, rd_ret_abort};
+
       if (soc_rst_ui_sync[1]) begin
-        // Soft reset active in soc_clk: resync pointers/toggles & drop unstarted work,
-        // NEVER abort an active MIG write/read mid-flight!
-        wf_wptr_g_s1_ui <= 3'd0;
-        wf_wptr_g_s2_ui <= 3'd0;
-        rd_req_sync_ui  <= 3'b000;
-        rd_req_pend_ui  <= 1'b0;
-        if (ui_state == UI_IDLE) begin
-          wf_rptr_ui      <= 3'd0;
-          wf_rptr_gray_ui <= 3'd0;
-          rd_ack_tog_ui   <= 1'b0;
-          tx_aborted_ui   <= 1'b0;
-        end else begin
-          tx_aborted_ui   <= 1'b1;
-        end
+        // Soft reset in soc_clk: convert any live in-MIG reads into silent-drain aborts
+        // and reset all async FIFO pointers cleanly without violating MIG PG150 protocol!
+        wf_wptr_g_s1_ui      <= 3'd0;
+        wf_wptr_g_s2_ui      <= 3'd0;
+        rf_req_wptr_g_s1_ui  <= 3'd0;
+        rf_req_wptr_g_s2_ui  <= 3'd0;
+        rf_resp_rptr_g_s1_ui <= 3'd0;
+        rf_resp_rptr_g_s2_ui <= 3'd0;
+        wf_rptr_ui           <= 3'd0;
+        wf_rptr_gray_ui      <= 3'd0;
+        rf_req_rptr_ui       <= 3'd0;
+        rf_req_rptr_gray_ui  <= 3'd0;
+        rf_resp_wptr_ui      <= 3'd0;
+        rf_resp_wptr_gray_ui <= 3'd0;
+        rd_abort_ui          <= next_abort + next_inflight;
+        rd_inflight_ui       <= 3'd0;
+        if (ui_state != UI_IDLE) wr_aborted_ui <= 1'b1;
+        else                     wr_aborted_ui <= 1'b0;
       end else begin
-        wf_wptr_g_s1_ui <= wf_wptr_gray_soc;
-        wf_wptr_g_s2_ui <= wf_wptr_g_s1_ui;
-        rd_req_sync_ui  <= {rd_req_sync_ui[1:0], rd_req_tog_soc};
-        if (rd_req_pulse_ui) rd_req_pend_ui <= 1'b1;
+        wf_wptr_g_s1_ui      <= wf_wptr_gray_soc;
+        wf_wptr_g_s2_ui      <= wf_wptr_g_s1_ui;
+        rf_req_wptr_g_s1_ui  <= rf_req_wptr_gray_soc;
+        rf_req_wptr_g_s2_ui  <= rf_req_wptr_g_s1_ui;
+        rf_resp_rptr_g_s1_ui <= rf_resp_rptr_gray_soc;
+        rf_resp_rptr_g_s2_ui <= rf_resp_rptr_g_s1_ui;
+        rd_inflight_ui       <= next_inflight;
+        rd_abort_ui          <= next_abort;
+
+        // Decoupled in-order read response capture into rf_resp (every cycle!)
+        if (rd_ret_live) begin
+          logic [2:0] nw_resp;
+          nw_resp = rf_resp_wptr_ui + 3'd1;
+          rf_resp_data[rf_resp_wptr_ui[1:0]] <= app_rd_data;
+          rf_resp_wptr_ui                    <= nw_resp;
+          rf_resp_wptr_gray_ui               <= bin2gray(nw_resp);
+        end
       end
 
+      // Command FSM: strict Read priority over Posted-Write, back-to-back reads!
       case (ui_state)
         UI_IDLE: begin
           if (!soc_rst_ui_sync[1] && init_calib_complete) begin
-            // Demand reads have priority over background posted writes (soc_clk already guaranteed 0 RAW!)
-            if (rd_req_pend_ui || rd_req_pulse_ui) begin
-              rd_req_pend_ui <= 1'b0;
-              tx_aborted_ui  <= 1'b0;
-              ui_cur_addr_q  <= rd_addr_hold_q;
-              ui_state       <= UI_RD_CMD;
+            if (!rf_req_empty_ui && rd_slot_avail) begin
+              wr_aborted_ui <= 1'b0;
+              ui_cur_addr_q <= rf_req_addr[rf_req_rptr_ui[1:0]];
+              ui_state      <= UI_RD_CMD;
             end else if (!wf_empty_ui) begin
-              tx_aborted_ui  <= 1'b0;
+              wr_aborted_ui  <= 1'b0;
               ui_cur_addr_q  <= wf_addr[wf_rptr_ui[1:0]];
               ui_cur_wdata_q <= wf_data[wf_rptr_ui[1:0]];
               ui_state       <= UI_WR_WDF;
@@ -242,31 +356,26 @@ module ku5p_ddr4_bridge (
 
         UI_WR_CMD: begin
           if (app_rdy) begin
-            if (!tx_aborted_ui && !soc_rst_ui_sync[1]) begin
+            if (!wr_aborted_ui && !soc_rst_ui_sync[1]) begin
               logic [2:0] nr;
               nr = wf_rptr_ui + 3'd1;
               wf_rptr_ui      <= nr;
               wf_rptr_gray_ui <= bin2gray(nr);
-            end else begin
-              wf_rptr_ui      <= 3'd0;
-              wf_rptr_gray_ui <= 3'd0;
             end
-            tx_aborted_ui <= 1'b0;
+            wr_aborted_ui <= 1'b0;
             ui_state      <= UI_IDLE;
           end
         end
 
         UI_RD_CMD: begin
-          if (app_rdy)
-            ui_state <= UI_RD_WAIT;
-        end
-
-        UI_RD_WAIT: begin
-          if (app_rd_data_valid) begin
-            rdata_hold_ui <= app_rd_data;
-            if (!tx_aborted_ui && !soc_rst_ui_sync[1])
-              rd_ack_tog_ui <= ~rd_ack_tog_ui;
-            tx_aborted_ui <= 1'b0;
+          if (app_rdy) begin
+            if (!wr_aborted_ui && !soc_rst_ui_sync[1]) begin
+              logic [2:0] nr;
+              nr = rf_req_rptr_ui + 3'd1;
+              rf_req_rptr_ui      <= nr;
+              rf_req_rptr_gray_ui <= bin2gray(nr);
+            end
+            wr_aborted_ui <= 1'b0;
             ui_state      <= UI_IDLE;
           end
         end

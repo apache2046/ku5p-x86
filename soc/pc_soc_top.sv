@@ -27,6 +27,9 @@ module pc_soc_top #(
   output logic [255:0] ram_wdata,
   input  logic        ram_ack,
   input  logic [255:0] ram_rdata,
+  input  logic        ram_pipe_en,
+  input  logic        ram_cmd_ack,
+  input  logic        ram_rd_valid,
 
   // Unified Block Disk Backend (Verilator COW disk OR Gigabit RGMII UDP Block Client)
   input  logic [27:0] disk_sectors,
@@ -118,7 +121,14 @@ module pc_soc_top #(
   output logic [4:0]  dbg_sys_fault_vec,
   output logic [15:0] dbg_sys_fault_err,
   output logic [31:0] dbg_sys_done_eip,
-  output logic        dbg_intr_ack
+  output logic        dbg_intr_ack,
+  // Hardware PMU 1-bit Cycle/Event Probes (v6.2)
+  output logic        pmu_l1d_miss_cyc,
+  output logic        pmu_hum_hit,
+  output logic        pmu_l2_miss_cyc,
+  output logic        pmu_tlb_walk_busy,
+  output logic        pmu_uc_hit_cyc,
+  output logic        pmu_flush_cyc
 );
   // ==========================================================================
   // 1. Cold-Boot CMOS Seeder (16 cycles) + Warm-Reset Sequencer (Port 0x64/92)
@@ -245,7 +255,7 @@ module pc_soc_top #(
   // ==========================================================================
   // 3. x86_k62_top Superscalar OoO CPU Core
   // ==========================================================================
-  logic        cpu_mem_req, cpu_mem_wr, cpu_mem_ack;
+  logic        cpu_mem_req, cpu_mem_wr, cpu_mem_ack, cpu_mem_cmd_ack, cpu_mem_rd_valid;
   logic [31:5] cpu_mem_addr;
   logic [255:0] cpu_mem_wdata, cpu_mem_rdata;
 
@@ -382,6 +392,9 @@ module pc_soc_top #(
     .mem_wdata       (cpu_mem_wdata),
     .mem_ack         (cpu_mem_ack),
     .mem_rdata       (cpu_mem_rdata),
+    .mem_pipe_en     (ram_pipe_en),
+    .mem_cmd_ack     (cpu_mem_cmd_ack),
+    .mem_rd_valid    (cpu_mem_rd_valid),
 
     .halted          (dbg_cpu_halted),
     .arch_eax        (dbg_arch_eax), .arch_ecx(dbg_arch_ecx), .arch_edx(dbg_arch_edx), .arch_ebx(dbg_arch_ebx),
@@ -412,7 +425,13 @@ module pc_soc_top #(
     .cnt_l1d_ld_hits (), .cnt_l1d_ld_misses(),
     .cnt_l1d_st_hits (), .cnt_l1d_st_misses(),
     .cnt_l2_hits     (), .cnt_l2_misses(),
-    .cnt_sq_forwards ()
+    .cnt_sq_forwards (),
+    .pmu_l1d_miss_cyc(pmu_l1d_miss_cyc),
+    .pmu_hum_hit     (pmu_hum_hit),
+    .pmu_l2_miss_cyc (pmu_l2_miss_cyc),
+    .pmu_tlb_walk_busy(pmu_tlb_walk_busy),
+    .pmu_uc_hit_cyc  (pmu_uc_hit_cyc),
+    .pmu_flush_cyc   (pmu_flush_cyc)
   );
 
   // ==========================================================================
@@ -427,10 +446,16 @@ module pc_soc_top #(
 
   logic [255:0] bios_rom_q, vbios_rom_q;
   logic         rom_ack_q, rom_sel_bios_q, rom_sel_vbios_q;
+  logic [2:0]   ddr_rd_out_q;
+  logic         rom_rd_pend_q;
   logic         mmio_bios_ack_q;
   logic [2:0]   mmio_bios_dw_q;
 
   wire [10:0] bios_rom_idx = (cpu_mem_req && line_is_bios) ? cpu_mem_addr[15:5] : cpu_mmio_addr[15:5];
+  wire        rom_wr_accept = cpu_mem_req && !line_is_ram && cpu_mem_wr;
+  wire        rom_rd_accept = cpu_mem_req && !line_is_ram && !cpu_mem_wr &&
+                              (ddr_rd_out_q == 3'd0) && !rom_rd_pend_q;
+  wire        ram_rd_accept = ram_pipe_en && ram_req && !ram_wr && ram_cmd_ack;
 
   always_ff @(posedge clk) begin
     bios_rom_q  <= bios_rom[bios_rom_idx];
@@ -442,26 +467,39 @@ module pc_soc_top #(
       rom_ack_q       <= 1'b0;
       rom_sel_bios_q  <= 1'b0;
       rom_sel_vbios_q <= 1'b0;
+      ddr_rd_out_q    <= 3'd0;
+      rom_rd_pend_q   <= 1'b0;
       mmio_bios_ack_q <= 1'b0;
       mmio_bios_dw_q  <= 3'd0;
     end else begin
       rom_ack_q       <= cpu_mem_req && !line_is_ram && !rom_ack_q;
-      rom_sel_bios_q  <= line_is_bios;
-      rom_sel_vbios_q <= line_is_vbios;
+      rom_rd_pend_q   <= ram_pipe_en && rom_rd_accept;
+      if (!ram_pipe_en) begin
+        rom_sel_bios_q  <= line_is_bios;
+        rom_sel_vbios_q <= line_is_vbios;
+      end else if (rom_rd_accept) begin
+        rom_sel_bios_q  <= line_is_bios;
+        rom_sel_vbios_q <= line_is_vbios;
+      end
+      ddr_rd_out_q    <= ddr_rd_out_q + {2'd0, ram_rd_accept} - {2'd0, (ram_pipe_en && ram_rd_valid)};
       // Only serve MMIO 0xFFFF_xxxx read when L2 isn't reading bios_rom on the same cycle
       mmio_bios_ack_q <= mmio_is_bios_hi && !mmio_bios_ack_q && !(cpu_mem_req && line_is_bios);
       mmio_bios_dw_q  <= cpu_mmio_addr[4:2];
     end
   end
 
-  assign ram_req       = cpu_mem_req && line_is_ram;
-  assign ram_wr        = cpu_mem_wr;
-  assign ram_addr      = cpu_mem_addr[26:5];
-  assign ram_wdata     = cpu_mem_wdata;
-  assign cpu_mem_ack   = line_is_ram ? ram_ack : rom_ack_q;
-  assign cpu_mem_rdata = line_is_ram    ? ram_rdata :
-                         rom_sel_bios_q ? bios_rom_q :
-                         rom_sel_vbios_q ? vbios_rom_q : {256{1'b1}};
+  wire [255:0] rom_rdata_w = rom_sel_bios_q ? bios_rom_q :
+                             rom_sel_vbios_q ? vbios_rom_q : {256{1'b1}};
+
+  assign ram_req          = cpu_mem_req && line_is_ram && !(ram_pipe_en && rom_rd_pend_q);
+  assign ram_wr           = cpu_mem_wr;
+  assign ram_addr         = cpu_mem_addr[26:5];
+  assign ram_wdata        = cpu_mem_wdata;
+  assign cpu_mem_ack      = line_is_ram ? ram_ack : rom_ack_q;
+  assign cpu_mem_cmd_ack  = line_is_ram ? (!rom_rd_pend_q && ram_cmd_ack) : (rom_wr_accept || rom_rd_accept);
+  assign cpu_mem_rd_valid = rom_rd_pend_q || ram_rd_valid;
+  assign cpu_mem_rdata    = ram_pipe_en ? (rom_rd_pend_q ? rom_rdata_w : ram_rdata)
+                                        : (line_is_ram   ? ram_rdata   : rom_rdata_w);
 
   // ==========================================================================
   // 5. I/O & MMIO Bus Routing (ATA/IDE, S3+PCI, Legacy 8-bit ISA Chipset)

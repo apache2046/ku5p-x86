@@ -89,7 +89,8 @@ module fetch_decode #(
   input  logic [1:0]                       uq_pop_cnt,
   output logic [31:0]                      dbg_f1_pc,
   output logic [2:0]                       dbg_fb_cnt,
-  output logic [3:0]                       dbg_uq_cnt
+  output logic [3:0]                       dbg_uq_cnt,
+  output logic                             pmu_uc_hit_cyc
 );
   import x86_k62_pkg::*;
 
@@ -211,6 +212,7 @@ module fetch_decode #(
   // Pure-FF F1 PC (cuts u_be/redirect_pc_q -> u_uc -> u_bpu/u_scl2 & shaves -0.65 ns off f1_pc -> u_uc!)
   wire  [31:0] eff_f1_pc = f1_pc;
   wire  [31:0] f1_lin_pc = seg_base_cs + eff_f1_pc;
+  assign pmu_uc_hit_cyc  = uc_f2_valid;
 
   uop_cache #(.UC_BITS(UC_BITS)) u_uc (
     .clk           (clk),

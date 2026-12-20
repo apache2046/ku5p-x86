@@ -246,8 +246,11 @@ module uop_cache #(
     return pc[SET_BITS-1:0] ^ pc[2*SET_BITS-1:SET_BITS];
   endfunction
 
-  // 2-Way Valid & LRU FFs + Flat BRAM Data + Split Tag (1W2R) / Lean Meta (1W1R) / Pred LUTRAMs
-  logic [UC_SETS-1:0] uc_valid0, uc_valid1, uc_lru;
+  // 2-Way Valid & LRU FFs + 1-Cycle Deferred Hit-LRU Pipeline (cuts f1_pc -> 512-FF uc_lru Path #3!)
+  logic [UC_SETS-1:0]  uc_valid0, uc_valid1, uc_lru;
+  logic                uc_f2_lru_en_q;
+  logic [SET_BITS-1:0] uc_f2_lru_set_q;
+  logic                uc_f2_lru_val_q;
   (* ram_style = "block" *)       logic [UC_DATA_W-1:0] uc_data  [0:UC_ENTRIES-1];
   (* ram_style = "distributed" *) logic [TAG_BITS-1:0]  uc_tag0  [0:UC_SETS-1];
   (* ram_style = "distributed" *) logic [TAG_BITS-1:0]  uc_tag1  [0:UC_SETS-1];
@@ -358,17 +361,23 @@ module uop_cache #(
 
   always_ff @(posedge clk) begin
     if (rst || smc_inval) begin
-      uc_valid0 <= '0;
-      uc_valid1 <= '0;
-      uc_lru    <= '0;
+      uc_valid0       <= '0;
+      uc_valid1       <= '0;
+      uc_lru          <= '0;
+      uc_f2_lru_en_q  <= 1'b0;
+      uc_f2_lru_set_q <= '0;
+      uc_f2_lru_val_q <= 1'b0;
     end else begin
+      uc_f2_lru_en_q  <= f1_read_en && (rh0 || rh1);
+      uc_f2_lru_set_q <= r_set;
+      uc_f2_lru_val_q <= ~r_way;
       if (wr_en) begin
         if (!w_way) uc_valid0[w_set] <= 1'b1;
         else        uc_valid1[w_set] <= 1'b1;
         uc_lru[w_set] <= ~w_way;
       end
-      if (f1_read_en && (rh0 || rh1)) begin
-        uc_lru[r_set] <= ~r_way;
+      if (uc_f2_lru_en_q) begin
+        uc_lru[uc_f2_lru_set_q] <= uc_f2_lru_val_q;
       end
     end
   end

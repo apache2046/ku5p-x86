@@ -59,6 +59,8 @@ module lsu (
   output logic [x86_k62_pkg::SQ_BITS:0]    sq_free_cnt,
 
   // Dual AGU Issue from IQ_LD & IQ_ST (1 Load + 1 Store in parallel per cycle!)
+  // `agu_ld_en / agu_st_en` are pure-FF early enables decoupling wide LQ/SQ CE pins from D-TLB!
+  input  logic                             agu_ld_en,
   input  logic                             agu_ld_valid,
   input  logic [x86_k62_pkg::LQ_BITS-1:0]  agu_ld_lq_idx,
   input  logic [31:0]                      agu_ld_addr,
@@ -66,6 +68,7 @@ module lsu (
   input  logic                             agu_ld_cross,
   input  logic [19:0]                      agu_ld_pfn1,
 
+  input  logic                             agu_st_en,
   input  logic                             agu_st_valid,
   input  logic [x86_k62_pkg::SQ_BITS-1:0]  agu_st_sq_idx,
   input  logic [31:0]                      agu_st_addr,
@@ -105,6 +108,9 @@ module lsu (
   output logic [3:0]                       l1d_st_hi_be,
   input  logic                             l1d_st_ack,
   input  logic                             l1d_busy,
+  input  logic                             l1d_hum_ready,   // 1 -> L1D in DC_REFILL_REQ, allows HUM loads!
+  input  logic [9:0]                       l1d_miss_set,    // active refill set (skip same-set HUM)
+  input  logic                             l1d_refill_done, // 1-cycle pulse on DC_REFILL_WR -> clear miss_wait!
 
   // Uncached Non-Speculative MMIO Bus (VGA 0xA0000-BFFFF & PCI/S3 >= 0xC000_0000; 0 overhead when ext_mmio_en==0)
   input  logic                             ext_mmio_en,
@@ -142,6 +148,7 @@ module lsu (
     logic                 addr_ready;
     logic                 issued;    // 1 once launched into S0 (used for exact store-alias violation check!)
     logic                 done;
+    logic                 miss_wait; // 1 once this load missed L1D during refill -> skip until refill_done!
     logic                 must_wait; // 1 from 256-bit Store-Set Wait Table (predicts alias -> wait dep_zero)
     logic [7:0]           pc_hash;   // load PC hash to train Store-Set Wait Table on violation
     logic                 is_fp;
@@ -392,11 +399,16 @@ module lsu (
     logic [1:0] hg, g_sel, g_lo_hi;
     logic       hi_v;
     for (int i = 0; i < LQ_SIZE; i++) begin
-      logic mmio_ok;
+      logic mmio_ok, hum_skip;
       mmio_ok = !lq[i].is_mmio ||
                 (sq_empty && !mmio_ld_busy_q && !s1_valid && !mb_active &&
                  mmio_rob_head_v && (lq[i].rob_idx == mmio_rob_head));
+      // During L1D Hit-Under-Miss (DC_REFILL_REQ), skip multi-beat & same-set entries so pick_idx
+      // seamlessly serves younger independent 1-beat loads! (Pure FFs only -> zero u_sys path!)
+      hum_skip = l1d_hum_ready && !lq[i].is_mmio &&
+                 (mb_active || (lq[i].max_beat != 2'd0) || (lq[i].addr[14:5] == l1d_miss_set));
       lq_can_issue[i] = lq[i].valid && lq[i].addr_ready && !lq[i].done &&
+                        !lq[i].miss_wait && !hum_skip &&
                         (!lq[i].must_wait || lq[i].dep_zero) && lq[i].xpage_zero &&
                         !s1_lq_oh_q[i] && mmio_ok;
     end
@@ -453,8 +465,10 @@ module lsu (
     s0_beat      = mb_active ? mb_beat : 2'd0;
     s0_word_addr = mb_active ? mb_word_addr_q : {lq[pick_idx].addr[31:2], 2'b00};
 
-    // Pause S0 when L1D is busy, MMIO load is in flight, or FP load would collide with x87_expand slow-path!
-    if (!mmio_ld_busy_q && (!l1d_busy || lq[s0_lq_idx].is_mmio) && !(exp_busy && lq[s0_lq_idx].is_fp)) begin
+    // Pause S0 when L1D is busy (unless MMIO or Hit-Under-Miss during DC_REFILL_REQ!),
+    // MMIO load is in flight, or FP load would collide with x87_expand slow-path!
+    if (!mmio_ld_busy_q && (!l1d_busy || lq[s0_lq_idx].is_mmio || (l1d_hum_ready && !mb_active)) &&
+        !(exp_busy && lq[s0_lq_idx].is_fp)) begin
       if (mb_active) begin
         // Wait for older cross-page stores to drain before issuing Beat 1/2 too!
         if (!s1_valid && lq[mb_lq_idx].xpage_zero) s0_issue = 1'b1;
@@ -941,6 +955,7 @@ module lsu (
       cnt_sq_forwards <= 32'd0;
       for (int i = 0; i < LQ_SIZE; i++) begin
         lq[i].valid      <= 1'b0;
+        lq[i].miss_wait  <= 1'b0;
         lq[i].sq_xpage   <= '0;
         lq[i].xpage_zero <= 1'b1;
       end
@@ -1079,10 +1094,17 @@ module lsu (
         end
       end
 
+      // Clear all LQ miss_wait flags on refill completion or whenever L1D returns to idle (0-deadlock!)
+      if (l1d_refill_done || !l1d_busy) begin
+        for (int i = 0; i < LQ_SIZE; i++) lq[i].miss_wait <= 1'b0;
+      end
+
       // 1. Register Dual AGU results (1 Load + 1 Store in parallel!)
-      if (agu_st_valid) begin
+      // Wide data/control fields gate on pure-FF `agu_*_en` (ZERO D-TLB delay on fanout-88 CE pins!);
+      // ONLY the single 1-bit `addr_ready` FF gates on `agu_*_valid`!
+      if (agu_st_en) begin
         if (sq[agu_st_sq_idx].valid && !(flush && flush_mask[sq[agu_st_sq_idx].rob_idx])) begin
-          sq[agu_st_sq_idx].addr_ready <= 1'b1;
+          sq[agu_st_sq_idx].addr_ready <= agu_st_valid;
           sq[agu_st_sq_idx].addr       <= agu_st_addr;
           sq[agu_st_sq_idx].addr_p3    <= agu_st_addr_p3;
           sq[agu_st_sq_idx].page_cross <= agu_st_cross;
@@ -1097,9 +1119,9 @@ module lsu (
           sq[agu_st_sq_idx].is_mmio    <= agu_st_is_mmio;
         end
       end
-      if (agu_ld_valid) begin
+      if (agu_ld_en) begin
         if (lq[agu_ld_lq_idx].valid && !(flush && flush_mask[lq[agu_ld_lq_idx].rob_idx])) begin
-          lq[agu_ld_lq_idx].addr_ready <= 1'b1;
+          lq[agu_ld_lq_idx].addr_ready <= agu_ld_valid;
           lq[agu_ld_lq_idx].addr       <= agu_ld_addr;
           lq[agu_ld_lq_idx].addr_hi_p1 <= agu_ld_addr_hi_p1;
           lq[agu_ld_lq_idx].page_cross <= agu_ld_cross;
@@ -1143,6 +1165,9 @@ module lsu (
             mb_hi_p1_q     <= mb_next_w[31:4] + 28'd1;
             mb_accum       <= s1_final_raw;
           end
+        end else if (!s1_is_mmio_q && !l1d_refill_done) begin
+          // Load missed L1D: park in miss_wait so HUM picker immediately serves younger LQ hits!
+          lq[s1_lq_idx].miss_wait <= 1'b1;
         end
       end
       // Clear multi-beat load state on branch/SMC flush even when s1_valid == 0
@@ -1306,6 +1331,7 @@ module lsu (
             lq[s].addr_ready <= 1'b0;
             lq[s].issued     <= 1'b0;
             lq[s].done       <= 1'b0;
+            lq[s].miss_wait  <= 1'b0;
           end
         end
 

@@ -72,8 +72,13 @@ module l1d_cache (
   input  logic [3:0]   st_hi_be,
   output logic         st_ack,          // 1 -> store committed into L1D
 
-  // Cache busy indicator (during scrub/refill/eviction)
+  // Cache busy indicator (during scrub/refill/eviction) + Non-Blocking Hit-Under-Miss (v6.2)
   output logic         busy,
+  output logic         hum_ready,       // 1 -> L1D in DC_REFILL_REQ, ready for Hit-Under-Miss loads!
+  output logic [9:0]   hum_miss_set,    // set index currently being refilled (block same-set HUM)
+  output logic         refill_done,     // 1-cycle pulse on DC_REFILL_WR -> clear LQ miss_wait!
+  output logic         hum_pf_valid,    // 1-cycle registered 2nd-miss MLP prefetch hint -> u_l2!
+  output logic [31:5]  hum_pf_addr,
 
   // Registered SMC snoop to L1I + L1I-miss dirty-line coherence probe
   output logic         snoop_valid,
@@ -93,11 +98,13 @@ module l1d_cache (
   input  logic         l2_ack,
   input  logic [255:0] l2_rdata,
 
-  // Performance Counters
+  // Performance Counters & Hardware PMU
   output logic [31:0]  cnt_ld_hits,
   output logic [31:0]  cnt_ld_misses,
   output logic [31:0]  cnt_st_hits,
-  output logic [31:0]  cnt_st_misses
+  output logic [31:0]  cnt_st_misses,
+  output logic         pmu_l1d_miss_cyc,
+  output logic         pmu_hum_hit
 );
   localparam int SETS     = 1024;
   localparam int IDX_BITS = 10; // addr[14:5]
@@ -406,13 +413,18 @@ module l1d_cache (
     ld_resp_rdata64 = {w_hi, w_lo};
   end
 
-  assign ld_resp_valid    = ld_s1_valid && (state == DC_IDLE);
+  assign ld_resp_valid    = ld_s1_valid && ((state == DC_IDLE) || (state == DC_REFILL_REQ) || (state == DC_REFILL_WR));
   assign ld_resp_hit      = ld_s1_any_hit;
   assign st_ack           = st_eff_hit || ((state == DC_REFILL_WR) && miss_is_st);
   // Only gate busy on ic_snoop_req once SQ is drained (sq_empty_in), preventing ABBA deadlock
   // where DMA/PTW holds sys_use_l1d=1 (masking SQ drain) while waiting in SM_IDLE for !l1d_busy!
   assign busy             = (state != DC_IDLE) || ld_s1_miss || st_s1_v_q ||
                             (ic_snoop_req && !ic_checked_q && sq_empty_in);
+  assign hum_ready        = (state == DC_REFILL_REQ);
+  assign hum_miss_set     = miss_addr_q[14:5];
+  assign refill_done      = (state == DC_REFILL_WR);
+  assign pmu_l1d_miss_cyc = (state != DC_IDLE) && (state != DC_RESET_SCRUB);
+  assign pmu_hum_hit      = ((state == DC_REFILL_REQ) || (state == DC_REFILL_WR)) && ld_s1_valid && ld_s1_any_hit;
   assign ic_snoop_checked = ic_checked_q;
   assign ic_snoop_hit_ack = (state == DC_IC_READ) || (state == DC_IC_WB_HIT);
   assign ic_snoop_rdata   = (state == DC_IC_WB_HIT) ? wb_data_q : miss_line_sel;
@@ -530,11 +542,16 @@ module l1d_cache (
       wb_addr_q       <= '0;
       snoop_valid     <= 1'b0;
       snoop_line_addr <= '0;
+      hum_pf_valid    <= 1'b0;
+      hum_pf_addr     <= '0;
       cnt_ld_hits     <= 32'd0;
       cnt_ld_misses   <= 32'd0;
       cnt_st_hits     <= 32'd0;
       cnt_st_misses   <= 32'd0;
     end else begin
+      // Clear 1-cycle HUM secondary-miss MLP prefetch hint
+      hum_pf_valid <= 1'b0;
+
       // Unconditionally complete in-flight background WB drain when L2 acks!
       if (wb_inflight_q && l2_ack) begin
         wb_inflight_q <= 1'b0;
@@ -661,24 +678,21 @@ module l1d_cache (
               byp_line = ld_req && st_eff_hit && (ld_addr[31:5] == st_eff_addr[31:5]);
               w_ld     = ld_addr[4:2];
               w_st     = st_eff_addr[4:2];
+              // Unconditional data latch (ZERO st_eff_hit/u_sys CE on 64 data FFs -> kills Path #2!)
+              ld_s1_byp_lo_data_q <= (w_st == w_ld) ? st_eff_wd  : st_eff_hwd;
+              ld_s1_byp_hi_data_q <= (w_st == w_ld) ? st_eff_hwd : st_eff_wd;
               if (byp_line && (w_st == w_ld)) begin
-                ld_s1_byp_lo_be_q   <= st_eff_be;
-                ld_s1_byp_lo_data_q <= st_eff_wd;
-                ld_s1_byp_hi_be_q   <= st_eff_hbe;
-                ld_s1_byp_hi_data_q <= st_eff_hwd;
+                ld_s1_byp_lo_be_q <= st_eff_be;
+                ld_s1_byp_hi_be_q <= st_eff_hbe;
               end else if (byp_line && (w_ld != 3'd7) && (w_st == (w_ld + 3'd1))) begin
-                ld_s1_byp_lo_be_q   <= 4'd0;
-                ld_s1_byp_lo_data_q <= 32'd0;
-                ld_s1_byp_hi_be_q   <= st_eff_be;
-                ld_s1_byp_hi_data_q <= st_eff_wd;
+                ld_s1_byp_lo_be_q <= 4'd0;
+                ld_s1_byp_hi_be_q <= st_eff_be;
               end else if (byp_line && (|st_eff_hbe) && ((w_st + 3'd1) == w_ld)) begin
-                ld_s1_byp_lo_be_q   <= st_eff_hbe;
-                ld_s1_byp_lo_data_q <= st_eff_hwd;
-                ld_s1_byp_hi_be_q   <= 4'd0;
-                ld_s1_byp_hi_data_q <= 32'd0;
+                ld_s1_byp_lo_be_q <= st_eff_hbe;
+                ld_s1_byp_hi_be_q <= 4'd0;
               end else begin
-                ld_s1_byp_lo_be_q   <= 4'd0;
-                ld_s1_byp_hi_be_q   <= 4'd0;
+                ld_s1_byp_lo_be_q <= 4'd0;
+                ld_s1_byp_hi_be_q <= 4'd0;
               end
             end
           end
@@ -702,6 +716,20 @@ module l1d_cache (
         end
 
         DC_REFILL_REQ: begin
+          // Non-Blocking Hit-Under-Miss (HUM): BRAM read ports are 100% idle during L2/DDR4 wait!
+          // Service younger out-of-order loads to other sets & emit 2nd-miss MLP prefetch hint -> u_l2!
+          if (ld_s1_valid) begin
+            if (ld_s1_any_hit) begin
+              cnt_ld_hits <= cnt_ld_hits + 32'd1;
+            end else if (!l2_ack && !(wb_v_q && (wb_addr_q == ld_s1_addr[31:5]))) begin
+              hum_pf_valid <= 1'b1;
+              hum_pf_addr  <= ld_s1_addr[31:5];
+            end
+          end
+          ld_s1_valid       <= ld_req && (ld_addr[14:5] != miss_addr_q[14:5]);
+          ld_s1_addr        <= ld_addr;
+          ld_s1_byp_lo_be_q <= 4'd0;
+          ld_s1_byp_hi_be_q <= 4'd0;
           if (l2_ack) begin
             refill_buf <= l2_rdata;
             state      <= DC_REFILL_WR;
@@ -709,6 +737,10 @@ module l1d_cache (
         end
 
         DC_REFILL_WR: begin
+          if (ld_s1_valid && ld_s1_any_hit) begin
+            cnt_ld_hits <= cnt_ld_hits + 32'd1;
+          end
+          ld_s1_valid <= 1'b0;
           if (miss_is_st) begin
             st_last_v_q    <= 1'b1;
             st_last_line_q <= miss_addr_q[31:5];

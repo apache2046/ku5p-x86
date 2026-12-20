@@ -122,7 +122,24 @@ def ut2_ddr4_bridge():
             "--top-module", "ku5p_ddr4_bridge", "-Mdir", "sim/obj_ddr4_br",
             "-o", "../tb_ddr4_bridge", "soc/ku5p_ddr4_bridge.sv", "sim/tb_ddr4_bridge.cpp",
         ], label="build tb_ddr4_bridge")
-    run_cmd([exe], must_contain="ALL 8/8", label="[UT2] tb_ddr4_bridge")
+    run_cmd([exe], must_contain="ALL 10/10", label="[UT2] tb_ddr4_bridge")
+
+
+def ut2b_l2_ddr4_pipe():
+    print("\n>>> [UT2b] Coupled L2(2-in-flight) + ROM/RAM Router + ku5p_ddr4_bridge Async UT")
+    exe = os.path.join(SIM, "tb_l2_ddr4_pipe")
+    deps = ["rtl/l2_uram_cache.sv", "soc/ku5p_ddr4_bridge.sv",
+            "sim/l2_ddr4_pipe_wrap.sv", "sim/tb_l2_ddr4_pipe.cpp"]
+    if needs_rebuild(exe, deps):
+        run_cmd([
+            "verilator", "--cc", "--exe", "--build", "-j", "0", "-O3", "--x-assign", "0",
+            "-DSIMULATION", "-Wall", "-Wno-UNUSEDSIGNAL", "-Wno-UNUSEDPARAM",
+            "--top-module", "l2_ddr4_pipe_wrap", "-Mdir", "sim/obj_l2_ddr4_pipe",
+            "-o", "../tb_l2_ddr4_pipe",
+            "rtl/l2_uram_cache.sv", "soc/ku5p_ddr4_bridge.sv",
+            "sim/l2_ddr4_pipe_wrap.sv", "sim/tb_l2_ddr4_pipe.cpp",
+        ], label="build tb_l2_ddr4_pipe")
+    run_cmd([exe], must_contain="ALL 3/3", label="[UT2b] tb_l2_ddr4_pipe")
 
 
 def ut3_udp_client():
@@ -229,6 +246,7 @@ def main():
     ut0_vivado_synth_safety_lint()
     ut1_len_dec()
     ut2_ddr4_bridge()
+    ut2b_l2_ddr4_pipe()
     ut3_udp_client()
     ut4_hdmi_av()
     ut5_udp_server()

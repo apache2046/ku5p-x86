@@ -248,9 +248,9 @@ module ku5p_pc_top #(
   wire pix_rst = !pix_rel_q[2];
 
   // ==========================================================================
-  // 4. DDR4 256-bit Cache-Line CDC Bridge (128 MiB Guest RAM)
+  // 4. DDR4 256-bit Full-Duplex Pipelined Cache-Line CDC Bridge (128 MiB RAM)
   // ==========================================================================
-  logic         ram_req, ram_wr, ram_ack;
+  logic         ram_req, ram_wr, ram_ack, ram_cmd_ack, ram_rd_valid;
   logic [26:5]  ram_addr;
   logic [255:0] ram_wdata, ram_rdata;
 
@@ -261,7 +261,10 @@ module ku5p_pc_top #(
     .ram_wr              (ram_wr),
     .ram_line_addr       (ram_addr),
     .ram_wdata           (ram_wdata),
+    .ram_pipe_en         (1'b1),
     .ram_ack             (ram_ack),
+    .ram_cmd_ack         (ram_cmd_ack),
+    .ram_rd_valid        (ram_rd_valid),
     .ram_rdata           (ram_rdata),
     .ui_clk              (ui_clk),
     .ui_rst              (ui_rst),
@@ -516,6 +519,8 @@ module ku5p_pc_top #(
   logic [1:0]         dbg_cpl;
   logic [6:0]         dbg_rob_head_op, dbg_rob_cnt;
   logic [15:0]        dbg_io_port;
+  logic               pmu_l1d_miss_cyc, pmu_hum_hit, pmu_l2_miss_cyc;
+  logic               pmu_tlb_walk_busy, pmu_uc_hit_cyc, pmu_flush_cyc;
 
   pc_soc_top #(
     .CLK_HZ        (real'(SOC_CLK_RATE)),
@@ -533,6 +538,9 @@ module ku5p_pc_top #(
     .ram_wdata              (ram_wdata),
     .ram_ack                (ram_ack),
     .ram_rdata              (ram_rdata),
+    .ram_pipe_en            (1'b1),
+    .ram_cmd_ack            (ram_cmd_ack),
+    .ram_rd_valid           (ram_rd_valid),
     .disk_sectors           (disk_sectors),
     .blk_rd_req             (blk_rd_req),
     .blk_wr_req             (blk_wr_req),
@@ -610,7 +618,13 @@ module ku5p_pc_top #(
     .dbg_sys_fault_vec      (dbg_sys_fault_vec),
     .dbg_sys_fault_err      (dbg_sys_fault_err),
     .dbg_sys_done_eip       (dbg_sys_done_eip),
-    .dbg_intr_ack           (dbg_intr_ack)
+    .dbg_intr_ack           (dbg_intr_ack),
+    .pmu_l1d_miss_cyc       (pmu_l1d_miss_cyc),
+    .pmu_hum_hit            (pmu_hum_hit),
+    .pmu_l2_miss_cyc        (pmu_l2_miss_cyc),
+    .pmu_tlb_walk_busy      (pmu_tlb_walk_busy),
+    .pmu_uc_hit_cyc         (pmu_uc_hit_cyc),
+    .pmu_flush_cyc          (pmu_flush_cyc)
   );
 
   // ==========================================================================
@@ -747,6 +761,14 @@ module ku5p_pc_top #(
   logic [31:0] pf_cr2_q  = 32'd0, pf_eip_q = 32'd0;
   logic [15:0] pf_err_q  = 16'd0;
   logic [31:0] last_sys_eip_q = 32'd0;
+  // Hardware Performance Monitoring Unit (PMU) 32-bit Cycle/Event Counters (Bank 5, magic 0x55A5)
+  logic [31:0] pmu_cyc_cnt_q  = 32'd0;
+  logic [31:0] pmu_l1d_miss_q = 32'd0;
+  logic [31:0] pmu_hum_hit_q  = 32'd0;
+  logic [31:0] pmu_l2_miss_q  = 32'd0;
+  logic [31:0] pmu_tlb_walk_q = 32'd0;
+  logic [31:0] pmu_uc_hit_q   = 32'd0;
+  logic [31:0] pmu_flush_q    = 32'd0;
 
   always_ff @(posedge clk_soc) begin
     if (soc_rst) begin
@@ -781,12 +803,26 @@ module ku5p_pc_top #(
       pf_eip_q         <= 32'd0;
       pf_err_q         <= 16'd0;
       last_sys_eip_q   <= 32'd0;
+      pmu_cyc_cnt_q    <= 32'd0;
+      pmu_l1d_miss_q   <= 32'd0;
+      pmu_hum_hit_q    <= 32'd0;
+      pmu_l2_miss_q    <= 32'd0;
+      pmu_tlb_walk_q   <= 32'd0;
+      pmu_uc_hit_q     <= 32'd0;
+      pmu_flush_q      <= 32'd0;
     end else begin
       ret_insn_cnt_q <= ret_insn_cnt_q +
                         {30'd0, {1'b0, dbg_ret_insn_v[0]} + {1'b0, dbg_ret_insn_v[1]} + {1'b0, dbg_ret_insn_v[2]}};
+      pmu_cyc_cnt_q  <= pmu_cyc_cnt_q  + 32'd1;
+      if (pmu_l1d_miss_cyc)  pmu_l1d_miss_q <= pmu_l1d_miss_q + 32'd1;
+      if (pmu_hum_hit)       pmu_hum_hit_q  <= pmu_hum_hit_q  + 32'd1;
+      if (pmu_l2_miss_cyc)   pmu_l2_miss_q  <= pmu_l2_miss_q  + 32'd1;
+      if (pmu_tlb_walk_busy) pmu_tlb_walk_q <= pmu_tlb_walk_q + 32'd1;
+      if (pmu_uc_hit_cyc)    pmu_uc_hit_q   <= pmu_uc_hit_q   + 32'd1;
+      if (pmu_flush_cyc)     pmu_flush_q    <= pmu_flush_q    + 32'd1;
       ram_req_prev_q <= ram_req;
-      if (ram_req && !ram_req_prev_q) ram_req_cnt_q <= ram_req_cnt_q + 16'd1;
-      if (ram_ack)                    ram_ack_cnt_q <= ram_ack_cnt_q + 16'd1;
+      if (ram_req && ram_cmd_ack)                       ram_req_cnt_q <= ram_req_cnt_q + 16'd1;
+      ram_ack_cnt_q <= ram_ack_cnt_q + {15'd0, ram_rd_valid} + {15'd0, (ram_req && ram_wr && ram_cmd_ack)};
       begin
         logic vs_rise, uniq_hit, sec_tick;
         vs_rise  = vid_ce && vid_vs && !vid_vs_prev_q;
@@ -911,6 +947,18 @@ module ku5p_pc_top #(
     {rtc_busy_50m, rtc_valid_50m, rtc_vl_50m, rtc_ack_err_50m, 4'd0, rtc_done_cnt_50m, 16'd0}
   };
 
+  // Bank 5: Live Hardware PMU Counters (magic 0x55A5, low 16b = SoC MHz x 10)
+  wire [255:0] jtag_bank5 = {
+    {16'h55A5, 16'(SOC_CLK_RATE / 100_000)},
+    pmu_flush_q,
+    pmu_uc_hit_q,
+    pmu_tlb_walk_q,
+    pmu_l2_miss_q,
+    pmu_hum_hit_q,
+    pmu_l1d_miss_q,
+    pmu_cyc_cnt_q
+  };
+
   wire bscan_cap, bscan_rst, bscan_sel, bscan_shf, bscan_tck_raw, bscan_tck, bscan_tdi, bscan_upd;
   logic [255:0] bscan_sr_q = 256'd0;
 
@@ -942,6 +990,7 @@ module ku5p_pc_top #(
           3'd2:    bscan_sr_q <= jtag_bank2;
           3'd3:    bscan_sr_q <= jtag_bank3;
           3'd4:    bscan_sr_q <= jtag_bank4;
+          3'd5:    bscan_sr_q <= jtag_bank5;
           default: bscan_sr_q <= jtag_bank0;
         endcase
       end else if (bscan_shf) begin

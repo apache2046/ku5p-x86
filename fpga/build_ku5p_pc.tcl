@@ -22,8 +22,8 @@ if {$fast_dbg} {
   set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "80454545"}]
   set incr_dcp [expr {[info exists ::env(INCR_DCP)]      ? $::env(INCR_DCP)      : ""}]
 } else {
-  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)] ? $::env(SOC_CLK_DIV_F) : "8.0"}]
-  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "138281250"}]
+  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)] ? $::env(SOC_CLK_DIV_F) : "7.5"}]
+  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "147500000"}]
   set incr_dcp [expr {[info exists ::env(INCR_DCP)]      ? $::env(INCR_DCP)      : ""}]
 }
 
@@ -226,21 +226,22 @@ report_utilization -file "${outdir}/route_util.rpt"
 report_utilization -hierarchical -hierarchical_depth 3 -file "${outdir}/route_hier.rpt"
 report_timing_summary -delay_type min_max -report_unconstrained -max_paths 20 -file "${outdir}/route_timing.rpt"
 report_clock_interaction -file "${outdir}/clock_interaction.rpt"
+report_bus_skew -file "${outdir}/bus_skew.rpt"
 
 set wns [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
 set whs [get_property SLACK [get_timing_paths -delay_type min -max_paths 1]]
 puts [format ">>> [clock format [clock seconds]] FINAL POST-ROUTE TIMING: WNS=%+.3f ns  WHS=%+.3f ns" $wns $whs]
 
-# Log worst-case routed datapath delays on DDR4 & UDP async CDC payload registers
-foreach {label filt} {
-  "DDR4 wf_fifo" "u_ddr4_bridge/wf_*"
-  "DDR4 rd_hold" "u_ddr4_bridge/rd_addr_hold_q*"
-  "DDR4 ui->soc" "u_ddr4_bridge/rdata_hold_ui*"
-  "UDP  soc->eth" "u_udp_client/req_*_q*"
-} {
-  set p [get_timing_paths -from [get_cells -quiet -hier -filter "NAME =~ $filt"] -delay_type max -max_paths 1 -quiet]
+# Log TRUE cross-clock routed datapath delays on DDR4 async CDC crossings (governed by set_max_delay -datapath_only!)
+set _c_ui  [get_clocks -of_objects [get_pins u_ddr4_0/c0_ddr4_ui_clk]]
+set _c_soc [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT0]]
+foreach {label fc tc} [list \
+  "DDR4 soc->ui" $_c_soc $_c_ui \
+  "DDR4 ui->soc" $_c_ui  $_c_soc \
+] {
+  set p [get_timing_paths -from $fc -to $tc -delay_type max -max_paths 1 -quiet]
   if {[llength $p] > 0} {
-    puts [format ">>> CDC DATAPATH (%s): max=%.3f ns" $label [get_property DATAPATH_DELAY $p]]
+    puts [format ">>> CDC CROSS-CLOCK (%s): max_datap=%.3f ns  slack=%+.3f ns" $label [get_property DATAPATH_DELAY $p] [get_property SLACK $p]]
   }
 }
 

@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
@@ -245,6 +246,7 @@ int main(int argc, char **argv) {
     bool trace_s3_io = false;
     bool trace_pci = false;
     bool fast_win98 = false;
+    bool pipe_ram = true;
     uint64_t report_every = 5'000'000;
     std::vector<ScheduledKey> kbd_events;
     std::vector<ScheduledKey> mouse_events;
@@ -264,6 +266,7 @@ int main(int argc, char **argv) {
         else if (a == "--trace-pci") trace_pci = true;
         else if (a == "--no-post") trace_post = false;
         else if (a == "--fast-win98") fast_win98 = true;
+        else if (a == "--no-pipe") pipe_ram = false;
         else if (a == "--key" && i + 1 < argc) {
             // Format: cycle:hexbyte (PS/2 Set 2 byte)
             std::string spec = argv[++i];
@@ -417,6 +420,9 @@ int main(int argc, char **argv) {
     dut->clk_audio = 0;
     dut->rst = 1;
     dut->ram_ack = 0;
+    dut->ram_pipe_en = pipe_ram ? 1 : 0;
+    dut->ram_cmd_ack = 0;
+    dut->ram_rd_valid = 0;
     for (int w = 0; w < 8; w++) dut->ram_rdata[w] = 0;
     dut->disk_sectors = disk.total_sectors;
     dut->blk_buf_we = 0;
@@ -449,12 +455,18 @@ int main(int argc, char **argv) {
     for (uint64_t i = 0; i < 16; i++) step_clk(i);
     dut->rst = 0;
 
-    // External RAM latency FSM
+    // External RAM latency FSM (legacy + pipelined ku5p_ddr4_bridge model)
     int ram_wait = 0;
     bool ram_active = false;
     bool ram_wr_q = false;
     uint32_t ram_line_q = 0;
     uint32_t ram_wbuf[8] = {0};
+    struct PipeRd {
+        uint64_t ret_cyc;
+        uint32_t data[8];
+    };
+    std::deque<PipeRd> pipe_rd_q;
+    bool pipe_cmd_ack_q = false;
 
     // Block Disk Transfer FSM (128 dwords = 512 bytes)
     enum { BLK_IDLE, BLK_RD_FILL, BLK_WR_DRAIN } blk_st = BLK_IDLE;
@@ -482,31 +494,52 @@ int main(int argc, char **argv) {
         // ---- Sample DUT outputs BEFORE rising edge ----
         // 1. RAM 256-bit cache-line interface
         dut->ram_ack = 0;
-        if (!ram_active) {
-            if (dut->ram_req) {
-                ram_active = true;
-                ram_wr_q = dut->ram_wr;
-                ram_line_q = dut->ram_addr; // [26:5] -> line index 0..4M-1
-                for (int w = 0; w < 8; w++) ram_wbuf[w] = dut->ram_wdata[w];
-                ram_wait = (ram_lat > 1) ? (ram_lat - 1) : 0;
-            }
-        }
-        if (ram_active) {
-            if (ram_wait > 0) {
-                ram_wait--;
-            } else {
-                if (ram_line_q < RAM_LINES) {
-                    size_t base = static_cast<size_t>(ram_line_q) * 8;
-                    if (ram_wr_q) {
-                        for (int w = 0; w < 8; w++) ram[base + w] = ram_wbuf[w];
-                    } else {
-                        for (int w = 0; w < 8; w++) dut->ram_rdata[w] = ram[base + w];
-                    }
-                } else {
-                    for (int w = 0; w < 8; w++) dut->ram_rdata[w] = 0xFFFFFFFFu;
+        dut->ram_pipe_en = pipe_ram ? 1 : 0;
+        dut->ram_cmd_ack = 0;
+        dut->ram_rd_valid = 0;
+        bool pipe_accept_now = false;
+        bool pipe_wr_now = false;
+        uint32_t pipe_line_now = 0;
+        uint32_t pipe_wbuf_now[8] = {0};
+        if (!pipe_ram) {
+            if (!ram_active) {
+                if (dut->ram_req) {
+                    ram_active = true;
+                    ram_wr_q = dut->ram_wr;
+                    ram_line_q = dut->ram_addr; // [26:5] -> line index 0..4M-1
+                    for (int w = 0; w < 8; w++) ram_wbuf[w] = dut->ram_wdata[w];
+                    ram_wait = (ram_lat > 1) ? (ram_lat - 1) : 0;
                 }
-                dut->ram_ack = 1;
-                ram_active = false;
+            }
+            if (ram_active) {
+                if (ram_wait > 0) {
+                    ram_wait--;
+                } else {
+                    if (ram_line_q < RAM_LINES) {
+                        size_t base = static_cast<size_t>(ram_line_q) * 8;
+                        if (ram_wr_q) {
+                            for (int w = 0; w < 8; w++) ram[base + w] = ram_wbuf[w];
+                        } else {
+                            for (int w = 0; w < 8; w++) dut->ram_rdata[w] = ram[base + w];
+                        }
+                    } else {
+                        for (int w = 0; w < 8; w++) dut->ram_rdata[w] = 0xFFFFFFFFu;
+                    }
+                    dut->ram_ack = 1;
+                    ram_active = false;
+                }
+            }
+        } else {
+            dut->ram_cmd_ack = pipe_cmd_ack_q ? 1 : 0;
+            if (!pipe_rd_q.empty() && cyc >= pipe_rd_q.front().ret_cyc) {
+                for (int w = 0; w < 8; w++) dut->ram_rdata[w] = pipe_rd_q.front().data[w];
+                dut->ram_rd_valid = 1;
+            }
+            if (dut->ram_req && !pipe_cmd_ack_q && (dut->ram_wr || pipe_rd_q.size() < 4)) {
+                pipe_accept_now = true;
+                pipe_wr_now = (dut->ram_wr != 0);
+                pipe_line_now = dut->ram_addr;
+                for (int w = 0; w < 8; w++) pipe_wbuf_now[w] = dut->ram_wdata[w];
             }
         }
 
@@ -597,6 +630,34 @@ int main(int argc, char **argv) {
 
         // ---- Rising + Falling Clock Edge ----
         step_clk(cyc);
+
+        if (pipe_ram) {
+            pipe_cmd_ack_q = false;
+            if (dut->ram_rd_valid && !pipe_rd_q.empty()) pipe_rd_q.pop_front();
+            if (pipe_accept_now) {
+                pipe_cmd_ack_q = true;
+                if (pipe_wr_now) {
+                    if (pipe_line_now < RAM_LINES) {
+                        size_t base = static_cast<size_t>(pipe_line_now) * 8;
+                        for (int w = 0; w < 8; w++) ram[base + w] = pipe_wbuf_now[w];
+                    }
+                } else {
+                    PipeRd pr{};
+                    uint64_t lat = (ram_lat > 1) ? static_cast<uint64_t>(ram_lat) : 2ULL;
+                    uint64_t target = cyc + lat;
+                    if (!pipe_rd_q.empty() && target < pipe_rd_q.back().ret_cyc + 2)
+                        target = pipe_rd_q.back().ret_cyc + 2;
+                    pr.ret_cyc = target;
+                    if (pipe_line_now < RAM_LINES) {
+                        size_t base = static_cast<size_t>(pipe_line_now) * 8;
+                        for (int w = 0; w < 8; w++) pr.data[w] = ram[base + w];
+                    } else {
+                        for (int w = 0; w < 8; w++) pr.data[w] = 0xFFFFFFFFu;
+                    }
+                    pipe_rd_q.push_back(pr);
+                }
+            }
+        }
 
         // ---- Observe DUT outputs AFTER clock edge ----
         uint8_t rv = dut->dbg_ret_insn_v;

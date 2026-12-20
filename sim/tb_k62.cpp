@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -83,6 +84,9 @@ static void zero_sys_inputs(Vx86_k62_top* dut) {
     dut->init_seg_lim[i]   = 0;
     dut->init_seg_flags[i] = 0;
   }
+  dut->mem_pipe_en    = 0;
+  dut->mem_cmd_ack    = 0;
+  dut->mem_rd_valid   = 0;
   dut->init_ldtr_sel   = 0;
   dut->init_ldtr_base  = 0;
   dut->init_ldtr_lim   = 0;
@@ -348,6 +352,7 @@ int main(int argc, char** argv) {
   uint64_t trace_limit = 0;
   bool     sys_mode_en = false;
   bool     mmio_test_en = false;
+  bool     pipe_mem_en  = false;
   uint32_t dump_addr   = 0;
   uint32_t dump_len    = 0;
   std::string trace_file;
@@ -393,6 +398,8 @@ int main(int argc, char** argv) {
       sys_mode_en = true;
     } else if (a == "--mmio-test") {
       mmio_test_en = true;
+    } else if (a == "--pipe") {
+      pipe_mem_en = true;
     } else if (a == "--dump-mem" && i + 1 < argc) {
       std::string s = argv[++i];
       auto pos = s.find(':');
@@ -452,6 +459,9 @@ int main(int argc, char** argv) {
   dut->cfg_fs_base   = seg_base[4];
   dut->cfg_gs_base   = seg_base[5];
   dut->mem_ack       = 0;
+  dut->mem_pipe_en   = pipe_mem_en ? 1 : 0;
+  dut->mem_cmd_ack   = 0;
+  dut->mem_rd_valid  = 0;
   for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = 0;
 
   // Reset for 4 cycles
@@ -506,12 +516,20 @@ int main(int argc, char** argv) {
   uint32_t mmio_ack_q      = 0;
   uint32_t mmio_rdata_q    = 0xFFFFFFFFu;
 
-  // Backing DDR4 latency state machine
+  // Backing DDR4 latency state machine (legacy OR 4-entry pipelined MIG model w/ --pipe)
   bool     mem_busy = false;
   uint32_t mem_cnt  = 0;
   bool     mem_is_w = false;
   uint32_t mem_line = 0;
   uint32_t mem_wbuf[8] = {0};
+  struct PipeRd {
+    uint64_t ret_cyc;
+    uint32_t data[8];
+  };
+  std::deque<PipeRd> pipe_rd_q;
+  bool     pipe_cmd_ack_q = false;
+  uint64_t pmu_l1d_miss = 0, pmu_hum_hit = 0, pmu_l2_miss = 0;
+  uint64_t pmu_tlb_walk = 0, pmu_uc_hit = 0, pmu_flush = 0;
 
   uint64_t total_cycles = 0;
   uint64_t traced_insns = 0;
@@ -535,22 +553,32 @@ int main(int argc, char** argv) {
 
   while (total_cycles < max_cycles) {
     // Prepare combinational inputs before rising edge
-    dut->mem_ack = 0;
-    if (mem_busy) {
-      if (mem_cnt == 1) {
-        uint64_t byte_addr = static_cast<uint64_t>(mem_line) << 5;
-        if (byte_addr + 32ULL <= mem.size()) {
-          if (mem_is_w) {
-            std::memcpy(mem.data() + byte_addr, mem_wbuf, 32);
+    dut->mem_ack      = 0;
+    dut->mem_cmd_ack  = 0;
+    dut->mem_rd_valid = 0;
+    if (!pipe_mem_en) {
+      if (mem_busy) {
+        if (mem_cnt == 1) {
+          uint64_t byte_addr = static_cast<uint64_t>(mem_line) << 5;
+          if (byte_addr + 32ULL <= mem.size()) {
+            if (mem_is_w) {
+              std::memcpy(mem.data() + byte_addr, mem_wbuf, 32);
+            } else {
+              uint32_t rbuf[8];
+              std::memcpy(rbuf, mem.data() + byte_addr, 32);
+              for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = rbuf[w];
+            }
           } else {
-            uint32_t rbuf[8];
-            std::memcpy(rbuf, mem.data() + byte_addr, 32);
-            for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = rbuf[w];
+            for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = 0;
           }
-        } else {
-          for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = 0;
+          dut->mem_ack = 1;
         }
-        dut->mem_ack = 1;
+      }
+    } else {
+      dut->mem_cmd_ack = pipe_cmd_ack_q ? 1 : 0;
+      if (!pipe_rd_q.empty() && total_cycles >= pipe_rd_q.front().ret_cyc) {
+        for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = pipe_rd_q.front().data[w];
+        dut->mem_rd_valid = 1;
       }
     }
 
@@ -568,6 +596,13 @@ int main(int argc, char** argv) {
     }
     dut->clk = 0;
     dut->eval();
+
+    bool pipe_accepted = false;
+    if (pipe_mem_en && dut->mem_req && !pipe_cmd_ack_q) {
+      if (dut->mem_wr || pipe_rd_q.size() < 4) {
+        pipe_accepted = true;
+      }
+    }
 
     if (sys_mode_en) {
       if (dut->ext_io_rd) {
@@ -614,6 +649,12 @@ int main(int argc, char** argv) {
     dut->clk = 1;
     dut->eval();
     total_cycles++;
+    if (dut->pmu_l1d_miss_cyc)  pmu_l1d_miss++;
+    if (dut->pmu_hum_hit)       pmu_hum_hit++;
+    if (dut->pmu_l2_miss_cyc)   pmu_l2_miss++;
+    if (dut->pmu_tlb_walk_busy) pmu_tlb_walk++;
+    if (dut->pmu_uc_hit_cyc)    pmu_uc_hit++;
+    if (dut->pmu_flush_cyc)     pmu_flush++;
 
     if (st_c_v) {
       for (int b = 0; b < 4; ++b) {
@@ -695,19 +736,45 @@ int main(int argc, char** argv) {
     }
 
     // Advance backing RAM FSM
-    if (mem_busy) {
-      if (mem_cnt == 1) {
-        mem_busy = false;
-        mem_cnt  = 0;
-      } else {
-        mem_cnt--;
+    if (!pipe_mem_en) {
+      if (mem_busy) {
+        if (mem_cnt == 1) {
+          mem_busy = false;
+          mem_cnt  = 0;
+        } else {
+          mem_cnt--;
+        }
+      } else if (req_now) {
+        mem_busy = true;
+        mem_cnt  = ddr_lat;
+        mem_is_w = wr_now;
+        mem_line = addr_now;
+        for (int w = 0; w < 8; ++w) mem_wbuf[w] = wdata_now[w];
       }
-    } else if (req_now) {
-      mem_busy = true;
-      mem_cnt  = ddr_lat;
-      mem_is_w = wr_now;
-      mem_line = addr_now;
-      for (int w = 0; w < 8; ++w) mem_wbuf[w] = wdata_now[w];
+    } else {
+      pipe_cmd_ack_q = false;
+      if (dut->mem_rd_valid && !pipe_rd_q.empty()) {
+        pipe_rd_q.pop_front();
+      }
+      if (pipe_accepted) {
+        pipe_cmd_ack_q = true;
+        uint64_t byte_addr = static_cast<uint64_t>(addr_now) << 5;
+        if (wr_now) {
+          if (byte_addr + 32ULL <= mem.size())
+            std::memcpy(mem.data() + byte_addr, wdata_now, 32);
+        } else {
+          PipeRd pr{};
+          uint64_t target = total_cycles + ddr_lat;
+          if (!pipe_rd_q.empty() && target < pipe_rd_q.back().ret_cyc + 4)
+            target = pipe_rd_q.back().ret_cyc + 4;
+          pr.ret_cyc = target;
+          if (byte_addr + 32ULL <= mem.size())
+            std::memcpy(pr.data, mem.data() + byte_addr, 32);
+          else
+            std::memset(pr.data, 0, 32);
+          pipe_rd_q.push_back(pr);
+        }
+      }
     }
 
     // Kernel bracket & optional retired-instruction trace
@@ -807,6 +874,13 @@ int main(int argc, char** argv) {
               dut->cnt_l1d_ld_hits, dut->cnt_l1d_ld_misses,
               dut->cnt_l1d_st_hits, dut->cnt_l1d_st_misses,
               dut->cnt_l2_hits, dut->cnt_l2_misses);
+  std::printf("PMU L1DM=%llu HUM=%llu L2M=%llu TLBW=%llu UCH=%llu FLUSH=%llu\n",
+              static_cast<unsigned long long>(pmu_l1d_miss),
+              static_cast<unsigned long long>(pmu_hum_hit),
+              static_cast<unsigned long long>(pmu_l2_miss),
+              static_cast<unsigned long long>(pmu_tlb_walk),
+              static_cast<unsigned long long>(pmu_uc_hit),
+              static_cast<unsigned long long>(pmu_flush));
   if (kernel_done) {
     uint32_t kc = k_end_cyc - k_start_cyc;
     uint32_t ki = k_end_insns - k_start_insns;

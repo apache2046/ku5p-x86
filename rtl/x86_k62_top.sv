@@ -98,6 +98,9 @@ module x86_k62_top #(
   output logic [255:0] mem_wdata,
   input  logic         mem_ack,
   input  logic [255:0] mem_rdata,
+  input  logic         mem_pipe_en,
+  input  logic         mem_cmd_ack,
+  input  logic         mem_rd_valid,
 
   // Status & Architectural Registers
   output logic         halted,
@@ -173,7 +176,14 @@ module x86_k62_top #(
   output logic [31:0]  cnt_l1d_st_misses,
   output logic [31:0]  cnt_l2_hits,
   output logic [31:0]  cnt_l2_misses,
-  output logic [31:0]  cnt_sq_forwards
+  output logic [31:0]  cnt_sq_forwards,
+  // Hardware PMU 1-bit Cycle/Event Probes (v6.2, zero critical-path cost!)
+  output logic         pmu_l1d_miss_cyc,
+  output logic         pmu_hum_hit,
+  output logic         pmu_l2_miss_cyc,
+  output logic         pmu_tlb_walk_busy,
+  output logic         pmu_uc_hit_cyc,
+  output logic         pmu_flush_cyc
 );
   import x86_k62_pkg::*;
 
@@ -258,7 +268,7 @@ module x86_k62_top #(
   logic [LQ_BITS:0]   lq_free_cnt;
   logic [SQ_BITS:0]   sq_free_cnt;
 
-  logic               agu_ld_valid, agu_st_valid;
+  logic               agu_ld_en, agu_ld_valid, agu_st_en, agu_st_valid;
   logic [LQ_BITS-1:0] agu_ld_lq_idx;
   logic [SQ_BITS-1:0] agu_st_sq_idx;
   logic [31:0]        agu_ld_addr, agu_st_addr, agu_st_addr_p3, agu_st_wdata;
@@ -284,6 +294,9 @@ module x86_k62_top #(
   logic [31:0]        l1d_ld_addr, l1d_ld_resp_rdata;
   logic [63:0]        l1d_ld_resp_rdata64;
   logic               l1d_st_req, l1d_st_ack, l1d_busy;
+  logic               l1d_hum_ready, l1d_refill_done, hum_pf_valid;
+  logic [9:0]         l1d_miss_set;
+  logic [31:5]        hum_pf_addr;
   logic [31:0]        l1d_st_addr, l1d_st_wdata, l1d_st_hi_wdata;
   logic [3:0]         l1d_st_be, l1d_st_hi_be;
 
@@ -339,6 +352,7 @@ module x86_k62_top #(
   logic [15:0]        mmu_if_pf_err;
   logic [31:0]        mmu_d_ld_vaddr, mmu_d_ld_paddr, mmu_d_st_vaddr, mmu_d_st_paddr;
   logic [19:0]        mmu_d_ld_pfn1, mmu_d_st_pfn1;
+  logic [19:0]        mmu_d_ld_pfn_p1, mmu_d_st_pfn_p1;
   logic               mmu_d_ld_cross, mmu_d_ld_ok, mmu_d_st_cross, mmu_d_st_ok;
   logic               mmu_dw_req, mmu_dw_is_wr, mmu_dw_is_cross, mmu_dw_busy, mmu_dw_done, mmu_dw_fault;
   logic [31:0]        mmu_dw_vaddr, mmu_dw_pf_cr2;
@@ -470,7 +484,7 @@ module x86_k62_top #(
   wire [31:0] br_addr    = br_is_ptw ? mmu_ptw_addr  : br_is_dma ? dma_addr  : sys_mem_addr;
   wire [31:0] br_wdata   = br_is_ptw ? mmu_ptw_wdata : br_is_dma ? dma_wdata : sys_mem_wdata;
   wire [3:0]  br_be      = br_is_ptw ? 4'b1111       : br_is_dma ? dma_be    : sys_mem_be;
-  wire        sys_use_l1d = br_req || (sm_st_q != SM_IDLE);
+  wire        sys_use_l1d = (br_req && !l1d_hum_ready) || (sm_st_q != SM_IDLE);
   wire [31:0] a20_mask = {11'h7FF, ~ext_a20m, 20'hFFFFF};
 
   // Mux LSU & sys_unit onto External MMIO Bus (mutually exclusive: sys_unit only runs when LSU drained!)
@@ -525,7 +539,7 @@ module x86_k62_top #(
       if (!dma_grant_q) begin
         // Require sq_empty so 8237 DMA (SB16) always sees all committed SQ stores in L1D!
         if (dma_req && sq_empty && !sys_unit_hold_l1d && !mmu_hold_l1d && !l1d_busy &&
-            !lsu_l1d_ld_req && !lsu_l1d_st_req && (sm_st_q == SM_IDLE))
+            !mmio_rob_head_v && !lsu_l1d_ld_req && !lsu_l1d_st_req && (sm_st_q == SM_IDLE))
           dma_grant_q <= 1'b1;
       end else if (dma_ack || !dma_req) begin
         dma_grant_q <= 1'b0;
@@ -728,6 +742,11 @@ module x86_k62_top #(
     .st_hi_be(l1d_st_hi_be),
     .st_ack(l1d_st_ack),
     .busy(l1d_busy),
+    .hum_ready(l1d_hum_ready),
+    .hum_miss_set(l1d_miss_set),
+    .refill_done(l1d_refill_done),
+    .hum_pf_valid(hum_pf_valid),
+    .hum_pf_addr(hum_pf_addr),
     .snoop_valid(smc_snoop_valid),
     .snoop_line_addr(smc_snoop_line_addr),
     .sq_empty_in(sq_empty),
@@ -745,7 +764,9 @@ module x86_k62_top #(
     .cnt_ld_hits(cnt_l1d_ld_hits),
     .cnt_ld_misses(cnt_l1d_ld_misses),
     .cnt_st_hits(cnt_l1d_st_hits),
-    .cnt_st_misses(cnt_l1d_st_misses)
+    .cnt_st_misses(cnt_l1d_st_misses),
+    .pmu_l1d_miss_cyc(pmu_l1d_miss_cyc),
+    .pmu_hum_hit(pmu_hum_hit)
   );
 
   (* keep_hierarchy = "yes" *)
@@ -757,6 +778,8 @@ module x86_k62_top #(
     .d_wdata(l1d_l2_wdata),
     .d_ack(l1d_l2_ack),
     .d_rdata(l1d_l2_rdata),
+    .hum_pf_valid(hum_pf_valid),
+    .hum_pf_addr(hum_pf_addr),
     .i_req(l1i_l2_req && l1d_ic_checked && !l1d_ic_hit_ack),
     .i_addr(l1i_l2_addr),
     .i_ack(l1i_l2_ack),
@@ -767,8 +790,12 @@ module x86_k62_top #(
     .mem_wdata(mem_wdata),
     .mem_ack(mem_ack),
     .mem_rdata(mem_rdata),
+    .mem_pipe_en(mem_pipe_en),
+    .mem_cmd_ack(mem_cmd_ack),
+    .mem_rd_valid(mem_rd_valid),
     .cnt_l2_hits(cnt_l2_hits),
-    .cnt_l2_misses(cnt_l2_misses)
+    .cnt_l2_misses(cnt_l2_misses),
+    .pmu_l2_miss_cyc(pmu_l2_miss_cyc)
   );
 
   (* keep_hierarchy = "yes" *)
@@ -923,11 +950,13 @@ module x86_k62_top #(
     .d_ld_ok(mmu_d_ld_ok),
     .d_ld_paddr(mmu_d_ld_paddr),
     .d_ld_pfn1(mmu_d_ld_pfn1),
+    .d_ld_pfn_p1(mmu_d_ld_pfn_p1),
     .d_st_vaddr(mmu_d_st_vaddr),
     .d_st_cross(mmu_d_st_cross),
     .d_st_ok(mmu_d_st_ok),
     .d_st_paddr(mmu_d_st_paddr),
     .d_st_pfn1(mmu_d_st_pfn1),
+    .d_st_pfn_p1(mmu_d_st_pfn_p1),
     .dw_req(mmu_dw_req),
     .dw_vaddr(mmu_dw_vaddr),
     .dw_is_wr(mmu_dw_is_wr),
@@ -953,7 +982,8 @@ module x86_k62_top #(
     .ptw_mem_wdata(mmu_ptw_wdata),
     .ptw_mem_ack(mmu_ptw_ack),
     .ptw_mem_rdata(mmu_ptw_rdata),
-    .mmu_hold_l1d(mmu_hold_l1d)
+    .mmu_hold_l1d(mmu_hold_l1d),
+    .pmu_tlb_walk_busy(pmu_tlb_walk_busy)
   );
 
   (* keep_hierarchy = "yes" *)
@@ -1024,7 +1054,8 @@ module x86_k62_top #(
     .uq_pop_cnt(uq_pop_cnt),
     .dbg_f1_pc(dbg_f1_pc),
     .dbg_fb_cnt(dbg_fb_cnt),
-    .dbg_uq_cnt(dbg_uq_cnt)
+    .dbg_uq_cnt(dbg_uq_cnt),
+    .pmu_uc_hit_cyc(pmu_uc_hit_cyc)
   );
 
   (* keep_hierarchy = "yes" *)
@@ -1078,12 +1109,14 @@ module x86_k62_top #(
     .alloc_sq_idx(alloc_sq_idx),
     .cur_sq_tail(cur_sq_tail),
     .sq_free_cnt(sq_free_cnt),
+    .agu_ld_en(agu_ld_en),
     .agu_ld_valid(agu_ld_valid),
     .agu_ld_lq_idx(agu_ld_lq_idx),
     .agu_ld_addr(agu_ld_addr),
     .agu_ld_addr_hi_p1(agu_ld_addr_hi_p1),
     .agu_ld_cross_out(agu_ld_cross),
     .agu_ld_pfn1(agu_ld_pfn1),
+    .agu_st_en(agu_st_en),
     .agu_st_valid(agu_st_valid),
     .agu_st_sq_idx(agu_st_sq_idx),
     .agu_st_addr(agu_st_addr),
@@ -1206,11 +1239,14 @@ module x86_k62_top #(
     .mmu_d_ld_ok(mmu_d_ld_ok),
     .mmu_d_ld_paddr(mmu_d_ld_paddr),
     .mmu_d_ld_pfn1(mmu_d_ld_pfn1),
+    .mmu_d_ld_pfn_p1(mmu_d_ld_pfn_p1),
     .mmu_d_st_vaddr(mmu_d_st_vaddr),
     .mmu_d_st_cross(mmu_d_st_cross),
     .mmu_d_st_ok(mmu_d_st_ok),
     .mmu_d_st_paddr(mmu_d_st_paddr),
     .mmu_d_st_pfn1(mmu_d_st_pfn1),
+    .mmu_d_st_pfn_p1(mmu_d_st_pfn_p1),
+    .mmio_ext_block(sys_unit_hold_l1d || mmu_hold_l1d || dma_req || dma_grant_q),
     .mmu_dw_req(mmu_dw_req),
     .mmu_dw_vaddr(mmu_dw_vaddr),
     .mmu_dw_is_wr(mmu_dw_is_wr),
@@ -1276,7 +1312,8 @@ module x86_k62_top #(
     .dbg_rob_head_pc(dbg_rob_head_pc),
     .dbg_rob_head_op(dbg_rob_head_op),
     .dbg_last_ret_next_pc(dbg_last_ret_next_pc),
-    .dbg_step_done(dbg_step_done)
+    .dbg_step_done(dbg_step_done),
+    .pmu_flush_cyc(pmu_flush_cyc)
   );
 
   wire        lsu_l1i_trk_v    = (l1i_f2_valid && l1i_f2_hit) || l1i_l2_req;
@@ -1326,12 +1363,14 @@ module x86_k62_top #(
     .alloc_sq_idx(alloc_sq_idx),
     .cur_sq_tail(cur_sq_tail),
     .sq_free_cnt(sq_free_cnt),
+    .agu_ld_en(agu_ld_en),
     .agu_ld_valid(agu_ld_valid),
     .agu_ld_lq_idx(agu_ld_lq_idx),
     .agu_ld_addr(agu_ld_addr & a20_mask),
     .agu_ld_addr_hi_p1(agu_ld_addr_hi_p1 & a20_mask[31:4]),
     .agu_ld_cross(agu_ld_cross),
     .agu_ld_pfn1(agu_ld_pfn1 & a20_mask[31:12]),
+    .agu_st_en(agu_st_en),
     .agu_st_valid(agu_st_valid),
     .agu_st_sq_idx(agu_st_sq_idx),
     .agu_st_addr(agu_st_addr & a20_mask),
@@ -1350,7 +1389,7 @@ module x86_k62_top #(
     .mem_viol_rob(mem_viol_rob),
     .l1d_ld_req(lsu_l1d_ld_req),
     .l1d_ld_addr(lsu_l1d_ld_addr),
-    .l1d_ld_resp_valid(sys_use_l1d ? 1'b0 : l1d_ld_resp_valid),
+    .l1d_ld_resp_valid((sm_st_q != SM_IDLE) ? 1'b0 : l1d_ld_resp_valid),
     .l1d_ld_resp_hit(l1d_ld_resp_hit),
     .l1d_ld_resp_rdata(l1d_ld_resp_rdata),
     .l1d_ld_resp_rdata64(l1d_ld_resp_rdata64),
@@ -1362,9 +1401,12 @@ module x86_k62_top #(
     .l1d_st_hi_be(lsu_l1d_st_hi_be),
     .l1d_st_ack(sys_use_l1d ? 1'b0 : l1d_st_ack),
     .l1d_busy(l1d_busy || sys_unit_hold_l1d || mmu_hold_l1d || dma_req || dma_grant_q || (sm_st_q != SM_IDLE)),
+    .l1d_hum_ready(l1d_hum_ready && (sm_st_q == SM_IDLE) && !sys_unit_hold_l1d && !mmu_hold_l1d && !dma_req && !dma_grant_q),
+    .l1d_miss_set(l1d_miss_set),
+    .l1d_refill_done(l1d_refill_done),
     .ext_mmio_en(ext_mmio_en),
     .mmio_rob_head(mmio_rob_head),
-    .mmio_rob_head_v(mmio_rob_head_v && !sys_unit_hold_l1d && !mmu_hold_l1d && !dma_req && !dma_grant_q),
+    .mmio_rob_head_v(mmio_rob_head_v),
     .mmio_req(lsu_mmio_req),
     .mmio_wr(lsu_mmio_wr),
     .mmio_addr(lsu_mmio_addr),

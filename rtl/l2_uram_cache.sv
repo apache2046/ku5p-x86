@@ -1,11 +1,13 @@
 // ============================================================================
-// l2_uram_cache.sv — 1 MiB 4-Way Speculative Parallel-Tag/URAM L2 (v6.1)
+// l2_uram_cache.sv — 1 MiB 4-Way Speculative Parallel-Tag/URAM L2 (v6.2)
 // - 3-Cycle L2 Read Hit (fires all 4 URAM ways speculatively w/ l2_tags BRAM).
-// - 1-Entry Non-Blocking Victim Writeback Buffer: demand misses go to S_MEM_RD
-//   IMMEDIATELY before dirty WB, draining the victim in S_IDLE (or 1-cycle
-//   posted-write on ku5p_ddr4_bridge) with exact RAW coherence check in S_IDLE!
-// - Upgraded 2-Stream Hit+Miss Trained L2->DDR4 Prefetcher with 2 independent
-//   pending slots (Src + Dst streams never clobber each other!).
+// - 1-Entry Non-Blocking Victim Writeback Buffer (demand misses go first!).
+// - Upgraded 2-Stream Miss+Prefetch-Hit Chained Prefetcher + High-Priority
+//   L1D Hit-Under-Miss 2nd-Demand-Miss Hint (`hum_pf_valid/addr`).
+// - True 2-In-Flight Pipelined DDR4 Reads (`mem_pipe_en=1`): while waiting for
+//   demand miss A in DDR4, probes l2_tags and launches secondary miss D or
+//   stream prefetch A+32B concurrently into DDR4 Bank #2, installing it in
+//   1 cycle via `S_BG_INSTALL` with exact strict in-order MIG return tracking!
 // ============================================================================
 module l2_uram_cache (
   input  logic         clk,
@@ -18,6 +20,10 @@ module l2_uram_cache (
   input  logic [255:0] d_wdata,
   output logic         d_ack,
   output logic [255:0] d_rdata,
+
+  // High-priority 2nd-Demand-Miss MLP Prefetch Hint from L1D Hit-Under-Miss
+  input  logic         hum_pf_valid,
+  input  logic [31:5]  hum_pf_addr,
 
   // L1I port
   input  logic         i_req,
@@ -32,10 +38,14 @@ module l2_uram_cache (
   output logic [255:0] mem_wdata,
   input  logic         mem_ack,
   input  logic [255:0] mem_rdata,
+  input  logic         mem_pipe_en,   // 1=split cmd_ack/rd_valid pipelined DDR4 bridge
+  input  logic         mem_cmd_ack,
+  input  logic         mem_rd_valid,
 
-  // Performance Counters
+  // Performance Counters & Hardware PMU
   output logic [31:0]  cnt_l2_hits,
-  output logic [31:0]  cnt_l2_misses
+  output logic [31:0]  cnt_l2_misses,
+  output logic         pmu_l2_miss_cyc
 );
   localparam int SETS     = 8192;
   localparam int IDX_BITS = 13; // addr[17:5]
@@ -62,9 +72,19 @@ module l2_uram_cache (
     S_EVICT_WB    = 4'd7, // Drain occupied WB buffer before replacing with new dirty victim
     S_WB_DRAIN    = 4'd8, // Background / RAW-hazard drain of 1-entry WB buffer
     S_MEM_RD      = 4'd9,
-    S_INSTALL     = 4'd10
+    S_INSTALL     = 4'd10,
+    S_BG_INSTALL  = 4'd11 // 1-cycle install of 2nd pipelined DDR4 read into URAM + tags!
   } state_t;
   state_t state;
+
+  typedef enum logic [2:0] {
+    BG_IDLE = 3'd0,
+    BG_TAG0 = 3'd1, // BRAM read cycle 1 (l2_tags -> tag_rd_r1)
+    BG_TAG1 = 3'd2, // BRAM OREG cycle 2 (tag_rd_r1 -> tag_rd_r2) + PLRU read
+    BG_CMP  = 3'd3, // Tag compare on valid tag_rd_r2!
+    BG_SEND = 3'd4
+  } bg_st_t;
+  bg_st_t bg_st_q;
 
   logic [IDX_BITS-1:0] scrub_cnt;
   logic                req_owner_d; // 1=L1D, 0=L1I
@@ -77,11 +97,25 @@ module l2_uram_cache (
   logic [255:0]        evict_line_q;
   logic [255:0]        fill_line_q;
   logic [2:0]          cur_plru_q;
+  logic [63:0]         req_tags_q;  // Latched tag word for req_addr_q (protected during bg tag probe!)
 
   // 1-Entry Non-Blocking L2 Victim Writeback Buffer
   logic                wb_v_q;
   logic [31:5]         wb_addr_q;
   logic [255:0]        wb_data_q;
+
+  // 2-In-Flight Pipelined DDR4 Read Tracking (`mem_pipe_en=1`)
+  logic                rd0_sent_q, rd0_done_q;
+  logic                bg_v_q, bg_data_v_q, bg_ahead_q;
+  logic [31:5]         bg_addr_q;
+  logic [1:0]          bg_way_q;
+  logic [2:0]          bg_plru_q;
+  logic [63:0]         bg_tags_q;
+  logic [255:0]        bg_data_q;
+
+  // High-Priority 1-Entry L1D Hit-Under-Miss 2nd-Demand-Miss Hint Buffer
+  logic                hum_q_v;
+  logic [31:5]         hum_q_addr;
 
   // Upgraded 2-Stream Miss + Prefetch-Hit Chained Prefetcher w/ 2 Independent Pending Slots
   // (Zero overhead on L2-hot workloads; continuously chains on cold DDR4 streams!)
@@ -93,8 +127,11 @@ module l2_uram_cache (
 
   wire d_wb_haz   = wb_v_q && (d_addr == wb_addr_q);
   wire i_wb_haz   = wb_v_q && (i_addr == wb_addr_q);
-  wire d_can_go   = d_req && !d_wb_haz;
-  wire i_can_go   = i_req && !i_wb_haz;
+  wire d_bg_haz   = bg_v_q && (d_addr[17:5] == bg_addr_q[17:5]);
+  wire i_bg_haz   = bg_v_q && (i_addr[17:5] == bg_addr_q[17:5]);
+  wire d_can_go   = d_req && !d_wb_haz && !d_bg_haz;
+  wire i_can_go   = i_req && !i_wb_haz && !i_bg_haz;
+  wire hum_can_go = hum_q_v && !(bg_v_q && (hum_q_addr[17:5] == bg_addr_q[17:5]));
   wire pf_pick1   = pf1_v_q && (!pf0_v_q || pf_rr_q);
   wire [31:5] pf_next_addr = pf_pick1 ? pf1_addr_q : pf0_addr_q;
 
@@ -103,9 +140,12 @@ module l2_uram_cache (
   logic                tag_we;
   logic [IDX_BITS-1:0] tag_widx;
   logic [63:0]         tag_wdata;
-  wire  [IDX_BITS-1:0] idle_idx = d_can_go ? d_addr[17:5] :
-                                  i_can_go ? i_addr[17:5] : pf_next_addr[17:5];
-  wire  [IDX_BITS-1:0] tag_ridx = (state == S_IDLE) ? idle_idx : req_addr_q[17:5];
+  wire  [IDX_BITS-1:0] idle_idx = d_can_go   ? d_addr[17:5] :
+                                  i_can_go   ? i_addr[17:5] :
+                                  hum_can_go ? hum_q_addr[17:5] : pf_next_addr[17:5];
+  wire  [IDX_BITS-1:0] tag_ridx = (state == S_IDLE) ? idle_idx :
+                                  ((state == S_MEM_RD) && (bg_st_q != BG_IDLE)) ? bg_addr_q[17:5] :
+                                  req_addr_q[17:5];
 
   always_ff @(posedge clk) begin
     if (tag_we) l2_tags[tag_widx] <= tag_wdata;
@@ -156,18 +196,20 @@ module l2_uram_cache (
     endcase
   end
 
-  // Unpack 4 ways from registered tag_rd_r2 & pre-registered cur_plru_q (pure FFs!)
+  // Unpack 4 ways from registered tag_rd_r2 & pre-registered cur_plru_q / bg_plru_q (pure FFs!)
   logic [3:0]          w_val, w_dir, w_hit;
   logic [TAG_BITS-1:0] w_tag [0:3];
   logic                any_hit;
   logic [1:0]          hit_way, victim_way;
+  wire  [TAG_BITS-1:0] cmp_tag_w  = ((state == S_MEM_RD) && (bg_st_q == BG_CMP)) ? bg_addr_q[31:18] : req_addr_q[31:18];
+  wire  [2:0]          cmp_plru_w = ((state == S_MEM_RD) && (bg_st_q == BG_CMP)) ? bg_plru_q        : cur_plru_q;
 
   always_comb begin
     for (int w = 0; w < 4; w++) begin
       w_tag[w] = tag_rd_r2[w*16 +: TAG_BITS];
       w_dir[w] = tag_rd_r2[w*16 + 14];
       w_val[w] = tag_rd_r2[w*16 + 15];
-      w_hit[w] = w_val[w] && (w_tag[w] == req_addr_q[31:18]);
+      w_hit[w] = w_val[w] && (w_tag[w] == cmp_tag_w);
     end
     any_hit  = |w_hit;
     hit_way  = w_hit[0] ? 2'd0 : w_hit[1] ? 2'd1 : w_hit[2] ? 2'd2 : 2'd3;
@@ -175,7 +217,7 @@ module l2_uram_cache (
     else if (!w_val[1]) victim_way = 2'd1;
     else if (!w_val[2]) victim_way = 2'd2;
     else if (!w_val[3]) victim_way = 2'd3;
-    else                victim_way = cur_plru_q[0] ? {1'b1, cur_plru_q[2]} : {1'b0, cur_plru_q[1]};
+    else                victim_way = cmp_plru_w[0] ? {1'b1, cmp_plru_w[2]} : {1'b0, cmp_plru_w[1]};
   end
 
   function automatic logic [2:0] next_plru(input logic [2:0] old_p, input logic [1:0] used_w);
@@ -204,17 +246,29 @@ module l2_uram_cache (
       end
       S_INSTALL: begin
         tag_we    = 1'b1;
+        tag_widx  = req_addr_q[17:5];
+        tag_wdata = req_tags_q;
         tag_wdata[sel_way_q*16 +: 16] = {1'b1, req_wr_q, req_addr_q[31:18]};
+      end
+      S_BG_INSTALL: begin
+        tag_we    = 1'b1;
+        tag_widx  = bg_addr_q[17:5];
+        tag_wdata = bg_tags_q;
+        tag_wdata[bg_way_q*16 +: 16] = {1'b1, 1'b0, bg_addr_q[31:18]};
       end
       default: ;
     endcase
   end
 
-  wire is_wb_st    = (state == S_EVICT_WB) || (state == S_WB_DRAIN);
-  assign mem_req   = is_wb_st || (state == S_MEM_RD);
-  assign mem_wr    = is_wb_st;
-  assign mem_addr  = is_wb_st ? wb_addr_q : req_addr_q;
-  assign mem_wdata = wb_data_q;
+  wire is_wb_st       = (state == S_EVICT_WB) || (state == S_WB_DRAIN);
+  wire is_rd0_cmd     = (state == S_MEM_RD) && !rd0_sent_q;
+  wire is_bg_cmd      = (state == S_MEM_RD) && (bg_st_q == BG_SEND);
+  wire wr_done_w      = mem_pipe_en ? mem_cmd_ack : mem_ack;
+  assign mem_req      = is_wb_st || is_rd0_cmd || is_bg_cmd;
+  assign mem_wr       = is_wb_st;
+  assign mem_addr     = is_wb_st ? wb_addr_q : is_bg_cmd ? bg_addr_q : req_addr_q;
+  assign mem_wdata    = wb_data_q;
+  assign pmu_l2_miss_cyc = (state == S_MEM_RD);
 
   assign d_rdata   = (state == S_URAM_RD2) ? uram_dout_sel : fill_line_q;
   assign i_rdata   = (state == S_URAM_RD2) ? uram_dout_sel : fill_line_q;
@@ -245,10 +299,24 @@ module l2_uram_cache (
       state         <= S_RESET_SCRUB;
 `endif
       scrub_cnt      <= '0;
+      bg_st_q        <= BG_IDLE;
       req_is_pf_q    <= 1'b0;
+      req_tags_q     <= 64'd0;
       wb_v_q         <= 1'b0;
       wb_addr_q      <= '0;
       wb_data_q      <= '0;
+      rd0_sent_q     <= 1'b0;
+      rd0_done_q     <= 1'b0;
+      bg_v_q         <= 1'b0;
+      bg_data_v_q    <= 1'b0;
+      bg_ahead_q     <= 1'b0;
+      bg_addr_q      <= '0;
+      bg_way_q       <= 2'd0;
+      bg_plru_q      <= 3'd0;
+      bg_tags_q      <= 64'd0;
+      bg_data_q      <= '0;
+      hum_q_v        <= 1'b0;
+      hum_q_addr     <= '0;
       pf0_v_q        <= 1'b0;
       pf1_v_q        <= 1'b0;
       pf_rr_q        <= 1'b0;
@@ -273,7 +341,26 @@ module l2_uram_cache (
     end else begin
       uram_en_q    <= 4'b0;
       uram_we_q    <= 4'b0;
-      uram_wdata_q <= (state == S_MEM_RD) ? mem_rdata : req_wdata_q;
+      uram_wdata_q <= (state == S_IDLE && bg_v_q && bg_data_v_q) ? bg_data_q :
+                      (state == S_MEM_RD) ? (rd0_done_q ? fill_line_q : mem_rdata) : req_wdata_q;
+
+      // Latch high-priority 2nd-Demand-Miss MLP hint from L1D Hit-Under-Miss in ANY state!
+      if (hum_pf_valid) begin
+        hum_q_v    <= 1'b1;
+        hum_q_addr <= hum_pf_addr;
+      end
+
+      // Capture background pipelined DDR4 read return whenever it arrives ahead of/outside S_MEM_RD!
+      if (mem_pipe_en && mem_rd_valid) begin
+        if (bg_ahead_q) begin
+          bg_data_v_q <= 1'b1;
+          bg_data_q   <= mem_rdata;
+          bg_ahead_q  <= 1'b0;
+        end else if ((state != S_MEM_RD) && bg_v_q && !bg_data_v_q) begin
+          bg_data_v_q <= 1'b1;
+          bg_data_q   <= mem_rdata;
+        end
+      end
 
       case (state)
         S_RESET_SCRUB: begin
@@ -283,7 +370,16 @@ module l2_uram_cache (
         end
 
         S_IDLE: begin
-          if (d_can_go) begin
+          // Priority 0: 1-cycle install of completed 2nd pipelined DDR4 read!
+          if (bg_v_q && bg_data_v_q) begin
+            uram_en_q      <= (4'b0001 << bg_way_q);
+            uram_we_q      <= (4'b0001 << bg_way_q);
+            uram_addr_w0_q <= bg_addr_q[17:5];
+            uram_addr_w1_q <= bg_addr_q[17:5];
+            uram_addr_w2_q <= bg_addr_q[17:5];
+            uram_addr_w3_q <= bg_addr_q[17:5];
+            state          <= S_BG_INSTALL;
+          end else if (d_can_go) begin
             req_owner_d    <= 1'b1;
             req_is_pf_q    <= 1'b0;
             req_wr_q       <= d_wr;
@@ -311,7 +407,20 @@ module l2_uram_cache (
           end else if (wb_v_q) begin
             // Drain pending dirty victim (either idle background or RAW-hazard priority!)
             state          <= S_WB_DRAIN;
-          end else if (pf0_v_q || pf1_v_q) begin
+          end else if (!d_req && !i_req && hum_can_go) begin
+            req_owner_d    <= 1'b0;
+            req_is_pf_q    <= 1'b1;
+            req_wr_q       <= 1'b0;
+            req_addr_q     <= hum_q_addr;
+            hum_q_v        <= 1'b0;
+            uram_en_q      <= 4'b1111;
+            uram_we_q      <= 4'b0000;
+            uram_addr_w0_q <= hum_q_addr[17:5];
+            uram_addr_w1_q <= hum_q_addr[17:5];
+            uram_addr_w2_q <= hum_q_addr[17:5];
+            uram_addr_w3_q <= hum_q_addr[17:5];
+            state          <= S_TAG_WAIT;
+          end else if (!d_req && !i_req && (pf0_v_q || pf1_v_q) && !(bg_v_q && (pf_next_addr[17:5] == bg_addr_q[17:5]))) begin
             req_owner_d    <= 1'b0;
             req_is_pf_q    <= 1'b1;
             req_wr_q       <= 1'b0;
@@ -395,6 +504,7 @@ module l2_uram_cache (
             end
           end else begin
             if (!req_is_pf_q) cnt_l2_misses <= cnt_l2_misses + 32'd1;
+            req_tags_q  <= tag_rd_r2;
             sel_way_q   <= victim_way;
             evict_tag_q <= w_tag[victim_way];
             if (w_val[victim_way] && w_dir[victim_way]) begin
@@ -404,7 +514,11 @@ module l2_uram_cache (
               uram_we_q <= (4'b0001 << victim_way);
               state     <= S_INSTALL;
             end else begin
-              state <= S_MEM_RD;
+              rd0_sent_q <= 1'b0;
+              rd0_done_q <= 1'b0;
+              bg_st_q    <= BG_IDLE;
+              bg_ahead_q <= mem_pipe_en && bg_v_q && !bg_data_v_q && !mem_rd_valid;
+              state      <= S_MEM_RD;
             end
           end
         end
@@ -428,7 +542,11 @@ module l2_uram_cache (
               uram_addr_w3_q <= req_addr_q[17:5];
               state          <= S_INSTALL;
             end else begin
-              state <= S_MEM_RD;
+              rd0_sent_q <= 1'b0;
+              rd0_done_q <= 1'b0;
+              bg_st_q    <= BG_IDLE;
+              bg_ahead_q <= mem_pipe_en && bg_v_q && !bg_data_v_q && !mem_rd_valid;
+              state      <= S_MEM_RD;
             end
           end else begin
             // WB buffer already full: drain old victim first, then stash new victim & proceed
@@ -437,7 +555,7 @@ module l2_uram_cache (
         end
 
         S_EVICT_WB: begin
-          if (mem_ack) begin
+          if (wr_done_w) begin
             // Old wb_v_q drained -> replace with new dirty victim & proceed immediately!
             wb_v_q    <= 1'b1;
             wb_addr_q <= {evict_tag_q, req_addr_q[17:5]};
@@ -451,34 +569,128 @@ module l2_uram_cache (
               uram_addr_w3_q <= req_addr_q[17:5];
               state          <= S_INSTALL;
             end else begin
-              state <= S_MEM_RD;
+              rd0_sent_q <= 1'b0;
+              rd0_done_q <= 1'b0;
+              bg_st_q    <= BG_IDLE;
+              bg_ahead_q <= mem_pipe_en && bg_v_q && !bg_data_v_q && !mem_rd_valid;
+              state      <= S_MEM_RD;
             end
           end
         end
 
         S_WB_DRAIN: begin
-          if (mem_ack) begin
+          if (wr_done_w) begin
             wb_v_q <= 1'b0;
             state  <= S_IDLE;
           end
         end
 
         S_MEM_RD: begin
-          if (mem_ack) begin
-            fill_line_q    <= mem_rdata;
-            uram_en_q      <= (4'b0001 << sel_way_q);
-            uram_we_q      <= (4'b0001 << sel_way_q);
-            uram_addr_w0_q <= req_addr_q[17:5];
-            uram_addr_w1_q <= req_addr_q[17:5];
-            uram_addr_w2_q <= req_addr_q[17:5];
-            uram_addr_w3_q <= req_addr_q[17:5];
-            state          <= S_INSTALL;
+          if (!mem_pipe_en) begin
+            if (mem_ack) begin
+              fill_line_q    <= mem_rdata;
+              uram_en_q      <= (4'b0001 << sel_way_q);
+              uram_we_q      <= (4'b0001 << sel_way_q);
+              uram_addr_w0_q <= req_addr_q[17:5];
+              uram_addr_w1_q <= req_addr_q[17:5];
+              uram_addr_w2_q <= req_addr_q[17:5];
+              uram_addr_w3_q <= req_addr_q[17:5];
+              state          <= S_INSTALL;
+            end
+          end else begin
+            logic rd0_arrives_now;
+            logic bg_sending_now;
+            rd0_arrives_now = mem_rd_valid && !bg_ahead_q && rd0_sent_q && !rd0_done_q;
+            bg_sending_now  = (bg_st_q == BG_SEND) && !mem_cmd_ack;
+
+            // Step 1: Launch primary demand read command into DDR4 bridge (1 cycle!)
+            if (!rd0_sent_q) begin
+              if (mem_cmd_ack) rd0_sent_q <= 1'b1;
+            end else begin
+              // Step 2: While primary demand miss is in DDR4, launch 2nd pipelined read (HUM or stream PF)!
+              case (bg_st_q)
+                BG_IDLE: begin
+                  if (!bg_v_q && !rd0_done_q && !rd0_arrives_now && (hum_q_v || pf0_v_q || pf1_v_q)) begin
+                    logic [31:5] cand;
+                    cand = hum_q_v ? hum_q_addr : pf_next_addr;
+                    if (hum_q_v) hum_q_v <= 1'b0;
+                    else begin
+                      if (pf_pick1) pf1_v_q <= 1'b0;
+                      else          pf0_v_q <= 1'b0;
+                      pf_rr_q <= ~pf_pick1;
+                    end
+                    if ((cand[17:5] != req_addr_q[17:5]) && !(wb_v_q && (cand == wb_addr_q))) begin
+                      bg_addr_q <= cand;
+                      bg_st_q   <= BG_TAG0;
+                    end
+                  end
+                end
+                BG_TAG0: begin
+                  bg_st_q <= BG_TAG1;
+                end
+                BG_TAG1: begin
+                  bg_plru_q <= l2_plru[bg_addr_q[17:5]];
+                  bg_st_q   <= BG_CMP;
+                end
+                BG_CMP: begin
+                  // Only issue 2nd pipelined read on a clean L2 miss (zero dirty eviction stall!)
+                  if (!any_hit && !(w_val[victim_way] && w_dir[victim_way]) && !rd0_done_q && !rd0_arrives_now) begin
+                    bg_tags_q <= tag_rd_r2;
+                    bg_way_q  <= victim_way;
+                    bg_st_q   <= BG_SEND;
+                  end else begin
+                    bg_st_q   <= BG_IDLE;
+                  end
+                end
+                BG_SEND: begin
+                  if (mem_cmd_ack) begin
+                    bg_v_q      <= 1'b1;
+                    bg_data_v_q <= 1'b0;
+                    bg_st_q     <= BG_IDLE;
+                  end
+                end
+                default: bg_st_q <= BG_IDLE;
+              endcase
+            end
+
+            // Step 3: Capture primary demand read data & install once any active BG_SEND handshake completes
+            if (rd0_arrives_now) begin
+              fill_line_q <= mem_rdata;
+              if (bg_sending_now) begin
+                rd0_done_q <= 1'b1;
+              end else begin
+                bg_st_q        <= BG_IDLE;
+                uram_en_q      <= (4'b0001 << sel_way_q);
+                uram_we_q      <= (4'b0001 << sel_way_q);
+                uram_addr_w0_q <= req_addr_q[17:5];
+                uram_addr_w1_q <= req_addr_q[17:5];
+                uram_addr_w2_q <= req_addr_q[17:5];
+                uram_addr_w3_q <= req_addr_q[17:5];
+                state          <= S_INSTALL;
+              end
+            end else if (rd0_done_q && !bg_sending_now) begin
+              bg_st_q        <= BG_IDLE;
+              uram_en_q      <= (4'b0001 << sel_way_q);
+              uram_we_q      <= (4'b0001 << sel_way_q);
+              uram_addr_w0_q <= req_addr_q[17:5];
+              uram_addr_w1_q <= req_addr_q[17:5];
+              uram_addr_w2_q <= req_addr_q[17:5];
+              uram_addr_w3_q <= req_addr_q[17:5];
+              state          <= S_INSTALL;
+            end
           end
         end
 
         S_INSTALL: begin
           l2_plru[req_addr_q[17:5]] <= next_plru(cur_plru_q, sel_way_q);
           state <= S_IDLE;
+        end
+
+        S_BG_INSTALL: begin
+          l2_plru[bg_addr_q[17:5]] <= next_plru(bg_plru_q, bg_way_q);
+          bg_v_q      <= 1'b0;
+          bg_data_v_q <= 1'b0;
+          state       <= S_IDLE;
         end
 
         default: state <= S_IDLE;

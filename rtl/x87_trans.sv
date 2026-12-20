@@ -176,7 +176,8 @@ module x87_trans (
     ST_F2XM1_PRE   = 5'd21, // Capture |a|*ln2 -> small-arg F2XM1 Horner
     ST_LOG2P1_PRE  = 5'd22, // Capture |a|*log2e -> small-arg FLOG2P1 Horner
     ST_NORM        = 5'd23, // 96-bit normalize + subnormal/exp check
-    ST_ROUND       = 5'd24  // Final ext80 rounding (single round_ext80) -> done=1
+    ST_ROUND_SH    = 5'd24, // Subnormal right-shift latch (decouples shared shifter from round_ext80!)
+    ST_ROUND       = 5'd25  // Final ext80 rounding (single round_ext80 from pure FFs!) -> done=1
   } st_t;
 
   st_t st_q, mul_ret_q, div_ret_q;
@@ -380,7 +381,7 @@ module x87_trans (
         sh_r_in_c  = cx_q;
         sh_r_amt_c = neg_he[6:0];
       end
-      ST_ROUND: begin
+      ST_ROUND_SH: begin
         sh_r_in_c  = $signed({17'd0, rnd_grs_q});
         sh_r_amt_c = rnd_rsh_c[6:0];
       end
@@ -1270,24 +1271,29 @@ module x87_trans (
             rnd_zero_q <= (fin_mag_q == 96'd0);
             rnd_bexp_q <= norm_bexp;
             rnd_grs_q  <= {norm_sh[95:32], norm_sh[31], norm_sh[30], |norm_sh[29:0]};
-            st_q       <= ST_ROUND;
+            st_q       <= ST_ROUND_SH;
           end
 
-          ST_ROUND: begin
-            logic [66:0] sub_mask, sub_grs, r_grs_in;
-            logic [15:0] r_exp_in;
+          ST_ROUND_SH: begin
+            logic [66:0] sub_mask, sub_grs;
             logic        lost;
             sub_mask = (67'd1 << rnd_rsh_c[6:0]) - 67'd1;
             lost     = (rnd_rsh_c >= 18'sd64) ? (|rnd_grs_q) : |(rnd_grs_q & sub_mask);
             sub_grs  = sh_r_out_c[66:0] | {66'd0, lost};
+            if (rnd_bexp_q <= 18'sd0)
+              rnd_grs_q <= sub_grs;
+            st_q <= ST_ROUND;
+          end
+
+          ST_ROUND: begin
+            logic [15:0] r_exp_in;
             r_exp_in = (rnd_bexp_q <= 18'sd0)     ? 16'd0 :
                        (rnd_bexp_q >= 18'sd32767) ? 16'd32767 : rnd_bexp_q[15:0];
-            r_grs_in = (rnd_bexp_q <= 18'sd0)     ? sub_grs : rnd_grs_q;
             fpcc_out <= fin_fpcc_q;
             if (rnd_zero_q || (rnd_bexp_q <= -18'sd64))
               res <= {rnd_sgn_q, 79'd0};
             else
-              res <= round_ext80(rnd_sgn_q, r_exp_in, r_grs_in, pc_q, rc_q);
+              res <= round_ext80(rnd_sgn_q, r_exp_in, rnd_grs_q, pc_q, rc_q);
             done <= 1'b1;
             st_q <= ST_IDLE;
           end
