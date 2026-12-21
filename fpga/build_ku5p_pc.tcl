@@ -15,25 +15,31 @@ set repo ".."
 set outdir [expr {[info exists ::env(OUT_DIR)] && $::env(OUT_DIR) ne "" ? $::env(OUT_DIR) : "out_pc_soc"}]
 file mkdir $outdir
 
-# Optional fast-debug mode (FAST_DBG=1 -> 80.45 MHz + RuntimeOptimized/Quick for rapid bring-up)
+# Optional fast-debug mode (FAST_DBG=1 -> 80.00 MHz + RuntimeOptimized/Quick for rapid bring-up)
 set fast_dbg [expr {[info exists ::env(FAST_DBG)] && $::env(FAST_DBG) ne "0" && $::env(FAST_DBG) ne ""}]
 if {$fast_dbg} {
-  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)] ? $::env(SOC_CLK_DIV_F) : "18.75"}]
-  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "80000000"}]
-  set incr_dcp [expr {[info exists ::env(INCR_DCP)]      ? $::env(INCR_DCP)      : ""}]
+  set soc_mult [expr {[info exists ::env(SOC_CLK_MULT_F)] ? $::env(SOC_CLK_MULT_F) : "30.0"}]
+  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)]  ? $::env(SOC_CLK_DIV_F)  : "18.75"}]
+  set soc_aud  [expr {[info exists ::env(SOC_AUD_DIV)]    ? $::env(SOC_AUD_DIV)    : "61"}]
+  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]   ? $::env(SOC_CLK_RATE)   : "80000000"}]
+  set incr_dcp [expr {[info exists ::env(INCR_DCP)]       ? $::env(INCR_DCP)       :
+                      ([info exists ::env(PROG)] && $::env(PROG) eq "INCR_REF" && [file exists "${outdir}/ref_v64_160m.dcp"]) ? "${outdir}/ref_v64_160m.dcp" : ""}]
 } else {
-  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)] ? $::env(SOC_CLK_DIV_F) : "9.375"}]
-  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]  ? $::env(SOC_CLK_RATE)  : "160000000"}]
-  set incr_dcp [expr {[info exists ::env(INCR_DCP)]      ? $::env(INCR_DCP)      : ""}]
+  set soc_mult [expr {[info exists ::env(SOC_CLK_MULT_F)] ? $::env(SOC_CLK_MULT_F) : "30.0"}]
+  set soc_div  [expr {[info exists ::env(SOC_CLK_DIV_F)]  ? $::env(SOC_CLK_DIV_F)  : "9.375"}]
+  set soc_aud  [expr {[info exists ::env(SOC_AUD_DIV)]    ? $::env(SOC_AUD_DIV)    : "61"}]
+  set soc_rate [expr {[info exists ::env(SOC_CLK_RATE)]   ? $::env(SOC_CLK_RATE)   : "160000000"}]
+  set incr_dcp [expr {[info exists ::env(INCR_DCP)]       ? $::env(INCR_DCP)       :
+                      ([info exists ::env(PROG)] && $::env(PROG) eq "INCR_REF" && [file exists "${outdir}/ref_v64_160m.dcp"]) ? "${outdir}/ref_v64_160m.dcp" : ""}]
 }
 
-set resume_opt   [expr {[info exists ::env(PROG)] && $::env(PROG) eq "INCR_OPT"}]
+set resume_opt   [expr {[info exists ::env(PROG)] && ($::env(PROG) eq "INCR_OPT" || $::env(PROG) eq "CLEAN_OPT")}]
 set resume_synth [expr {([info exists ::env(RESUME_SYNTH)] && $::env(RESUME_SYNTH) ne "0" && $::env(RESUME_SYNTH) ne "") ||
                         ([info exists ::env(PROG)] && $::env(PROG) eq "RESUME_SYNTH")}]
 if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
-  puts ">>> [clock format [clock seconds]] PROG=INCR_OPT: Opening existing ${outdir}/post_opt.dcp..."
+  puts ">>> [clock format [clock seconds]] PROG=$::env(PROG): Opening existing ${outdir}/post_opt.dcp..."
   open_checkpoint "${outdir}/post_opt.dcp"
-  if {$incr_dcp eq "" && [file exists "${outdir}/ref_prev_122m.dcp"]} {
+  if {$::env(PROG) eq "INCR_OPT" && $incr_dcp eq "" && [file exists "${outdir}/ref_prev_122m.dcp"]} {
     set incr_dcp "${outdir}/ref_prev_122m.dcp"
   }
 } elseif {$resume_synth && [file exists "${outdir}/post_synth.dcp"]} {
@@ -86,10 +92,14 @@ if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
 
   read_xdc "${repo}/fpga/atk_ku5_pc.xdc"
 
-  # Synthesize with -no_timing_driven (avoids Vivado 2025.2 pre-place single-thread hill-climbing blowup!)
-  puts ">>> [clock format [clock seconds]] Starting synth_design (ku5p_pc_top, -no_timing_driven)..."
-  synth_design -top ku5p_pc_top -part $part -flatten_hierarchy rebuilt -directive Default -no_timing_driven \
+  # v6.4: Compact -no_timing_driven synthesis (AreaOptimized_high cuts ~4-8K LUTs to keep KU5P <80% and prevent Route 35-447!)
+  set synth_dir [expr {[info exists ::env(SYNTH_DIR)] && $::env(SYNTH_DIR) ne "" ? $::env(SYNTH_DIR) :
+                       ([info exists ::env(PROG)] && $::env(PROG) eq "SYNTH_DEF") ? "Default" : "AreaOptimized_high"}]
+  puts ">>> [clock format [clock seconds]] Starting synth_design (ku5p_pc_top, dir=${synth_dir}, M=${soc_mult}, DIV=${soc_div}, AUD=${soc_aud}, rate=${soc_rate})..."
+  synth_design -top ku5p_pc_top -part $part -flatten_hierarchy rebuilt -directive $synth_dir -no_timing_driven \
+    -generic SOC_CLK_MULT_F=$soc_mult \
     -generic SOC_CLK_DIV_F=$soc_div \
+    -generic SOC_AUD_DIV=$soc_aud \
     -generic SOC_CLK_RATE=$soc_rate
 
   report_utilization -file "${outdir}/synth_util.rpt"
@@ -108,7 +118,14 @@ if {!$resume_opt} {
     opt_design -directive ExploreArea
   }
   report_utilization -file "${outdir}/opt_util.rpt"
+  report_utilization -hierarchical -hierarchical_depth 3 -file "${outdir}/opt_hier.rpt"
   write_checkpoint -force "${outdir}/post_opt.dcp"
+}
+
+if {([info exists ::env(SYNTH_ONLY)] && $::env(SYNTH_ONLY) ne "0" && $::env(SYNTH_ONLY) ne "") ||
+    ([info exists ::env(PROG)] && ($::env(PROG) eq "SYNTH_AREA" || $::env(PROG) eq "SYNTH_DEF"))} {
+  puts ">>> [clock format [clock seconds]] SYNTH_ONLY/PROG=$::env(PROG): Stopping after opt_design."
+  return
 }
 
 if {$fast_dbg} {

@@ -190,7 +190,7 @@ stage2:
     sti
 
     ; Wait for IRQ12 to collect ACK (0xFA) + 3 injected mouse bytes (0x09, 0x10, 0xF8) = 4 bytes!
-    mov cx, 200
+    mov cx, 600
 .wait_mouse:
     cmp word [mouse_cnt], 4
     jae .mouse_check
@@ -768,6 +768,94 @@ c8_smc_nop:
     cmp dword [edi + 3*640 + 0], 0x74757677
     jne fail_s3_wc_32
 
+    ; (4) v6.4 64-bit Unaligned Funnel-Shifted BitBLT (src_x=3 -> dst_x=8, w=37, h=2)
+    ;     + Unaligned Leading+Middle+Trailing BitBLT (src_x=5 -> dst_x=3, w=29, h=2)
+    ;     + Overlapping Same-Row BitBLT fallback (src_x=0 -> dst_x=4, w=16, h=1)
+    mov edi, 0xE0000000 + 220*640
+    xor ecx, ecx
+.c9_fill_src:
+    mov al, cl
+    add al, 0x21
+    mov [edi + ecx], al
+    mov ah, cl
+    xor ah, 0xA5
+    mov [edi + 640 + ecx], ah
+    inc ecx
+    cmp ecx, 64
+    jb .c9_fill_src
+    ; 4a) Funnel-shifted BitBLT: src=(3,220) -> dst=(8,230), w=37, h=2 (tests blt_sh_q=3 + cont_blt rc_hit!)
+    mov word [0xE1008136], 0x0067
+    mov word [0xE1008100], 220
+    mov word [0xE1008102], 3
+    mov word [0xE1008108], 230
+    mov word [0xE100810A], 8
+    mov word [0xE100814A], 36
+    mov word [0xE1008148], 1
+    mov word [0xE1008118], 0xC0F3
+.c9_blt4a:
+    mov ax, [0xE1009AE8]
+    test ax, 0x0200
+    jnz .c9_blt4a
+    mov esi, 0xE0000000 + 220*640 + 3
+    mov edi, 0xE0000000 + 230*640 + 8
+    xor ecx, ecx
+.c9_chk4a:
+    mov al, [esi + ecx]
+    cmp [edi + ecx], al
+    jne fail_s3_wc_32
+    mov al, [esi + 640 + ecx]
+    cmp [edi + 640 + ecx], al
+    jne fail_s3_wc_32
+    inc ecx
+    cmp ecx, 37
+    jb .c9_chk4a
+
+    ; 4b) Unaligned leading+middle+trailing BitBLT: src=(5,220) -> dst=(3,240), w=29, h=2
+    mov word [0xE1008100], 220
+    mov word [0xE1008102], 5
+    mov word [0xE1008108], 240
+    mov word [0xE100810A], 3
+    mov word [0xE100814A], 28
+    mov word [0xE1008148], 1
+    mov word [0xE1008118], 0xC0F3
+.c9_blt4b:
+    mov ax, [0xE1009AE8]
+    test ax, 0x0200
+    jnz .c9_blt4b
+    mov esi, 0xE0000000 + 220*640 + 5
+    mov edi, 0xE0000000 + 240*640 + 3
+    xor ecx, ecx
+.c9_chk4b:
+    mov al, [esi + ecx]
+    cmp [edi + ecx], al
+    jne fail_s3_wc_32
+    mov al, [esi + 640 + ecx]
+    cmp [edi + 640 + ecx], al
+    jne fail_s3_wc_32
+    inc ecx
+    cmp ecx, 29
+    jb .c9_chk4b
+
+    ; 4c) Streaming back-to-back Solid RectFill (w=64, h=2 @ (8,250) color=0x9E)
+    mov word [0xE1008136], 0x0027    ; FRGD_COLOR + SRC_COPY
+    mov word [0xE1008124], 0x009E
+    mov word [0xE1008100], 250
+    mov word [0xE1008102], 8
+    mov word [0xE100814A], 63
+    mov word [0xE1008148], 1
+    mov word [0xE1008118], 0x40F3
+.c9_fill4c:
+    mov ax, [0xE1009AE8]
+    test ax, 0x0200
+    jnz .c9_fill4c
+    mov edi, 0xE0000000 + 250*640 + 8
+    cmp dword [edi + 0], 0x9E9E9E9E
+    jne fail_s3_wc_32
+    cmp dword [edi + 60], 0x9E9E9E9E
+    jne fail_s3_wc_32
+    cmp dword [edi + 640 + 60], 0x9E9E9E9E
+    jne fail_s3_wc_32
+
     mov esi, msg_s3_wc
     call puts_e9_32
     mov esi, msg_pass
@@ -1064,10 +1152,10 @@ def main():
             f.write(b"\x00" * (512 * 2044))
 
         t0 = time.time()
-        # Inject 3-byte PS/2 mouse packet (0x09, 0x10, 0xF8) right after BIOS POST (~17.8M cyc)
+        # Inject 3-byte PS/2 mouse packet (0x09, 0x10, 0xF8) during .wait_mouse window (~13M..19M cyc)
         r = subprocess.run([
             TB_SOC, "--disk", img, "--dump-wav", wav,
-            "--mouse", "18000000:09", "--mouse", "18020000:10", "--mouse", "18040000:f8",
+            "--mouse", "15500000:09", "--mouse", "15520000:10", "--mouse", "15540000:f8",
             "--max-cycles", "25000000", "--report-every", "10000000", "--no-post",
         ], cwd=ROOT, capture_output=True, text=True)
         dt = time.time() - t0

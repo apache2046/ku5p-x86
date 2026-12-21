@@ -22,7 +22,11 @@ module x87_trans (
   input  logic [79:0] fb,       // ST(1)
   output logic        done,
   output logic [79:0] res,
-  output logic [3:0]  fpcc_out  // {C3, C2, C1, C0}
+  output logic [3:0]  fpcc_out,  // {C3, C2, C1, C0}
+  output logic        need_rnd,
+  output logic        rnd_sgn_out,
+  output logic [15:0] rnd_exp_out,
+  output logic [66:0] rnd_grs_out
 );
 
   // --------------------------------------------------------------------------
@@ -58,7 +62,7 @@ module x87_trans (
   localparam logic [79:0]  EXT80_3PI_4  = 80'h4000_96CB_E3F9_990E_91A8;
 
   // --------------------------------------------------------------------------
-  // Helper Functions (Single CLZ96 + Single round_ext80!)
+  // Helper Functions (v6.4: zero CLZ96, zero barrel shifters, shared DS_ROUND!)
   // --------------------------------------------------------------------------
   function automatic logic is_nan(input logic [79:0] v);
     return (&v[78:64]) && (v[62:0] != 63'd0);
@@ -77,64 +81,6 @@ module x87_trans (
     if (!is_nan(b)) return qa;
     if (a[62:0] >= b[62:0]) return qa;
     return qb;
-  endfunction
-
-  function automatic logic [6:0] clz96(input logic [95:0] x);
-    logic [6:0] c;
-    logic [95:0] t;
-    c = 7'd0; t = x;
-    if (t[95:32] == 64'd0) begin t = t << 64; c = c + 7'd64; end
-    if (t[95:64] == 32'd0) begin t = t << 32; c = c + 7'd32; end
-    if (t[95:80] == 16'd0) begin t = t << 16; c = c + 7'd16; end
-    if (t[95:88] == 8'd0)  begin t = t << 8;  c = c + 7'd8;  end
-    if (t[95:92] == 4'd0)  begin t = t << 4;  c = c + 7'd4;  end
-    if (t[95:94] == 2'd0)  begin t = t << 2;  c = c + 7'd2;  end
-    if (!t[95])            begin              c = c + 7'd1;  end
-    return c;
-  endfunction
-
-  function automatic logic [79:0] round_ext80(
-    input logic        sgn,
-    input logic [15:0] exp_in,
-    input logic [66:0] sig_grs,
-    input logic [1:0]  pc,
-    input logic [1:0]  rc
-  );
-    logic [63:0] mask, ulp, sig_masked;
-    logic        g, s, odd, disc, inc, to_inf;
-    logic [64:0] rnd_inc, rnd;
-    logic [15:0] fexp;
-    case (pc)
-      2'd0: begin
-        mask = 64'hFFFF_FF00_0000_0000; ulp = 64'h0000_0100_0000_0000;
-        odd = sig_grs[43]; g = sig_grs[42]; s = |sig_grs[41:0];
-      end
-      2'd2: begin
-        mask = 64'hFFFF_FFFF_FFFF_F800; ulp = 64'h0000_0000_0000_0800;
-        odd = sig_grs[14]; g = sig_grs[13]; s = |sig_grs[12:0];
-      end
-      default: begin
-        mask = 64'hFFFF_FFFF_FFFF_FFFF; ulp = 64'd1;
-        odd = sig_grs[3];  g = sig_grs[2];  s = |sig_grs[1:0];
-      end
-    endcase
-    sig_masked = sig_grs[66:3] & mask;
-    rnd_inc    = {1'b0, sig_masked} + {1'b0, ulp};
-    disc = g | s;
-    case (rc)
-      2'd0: inc = g & (odd | s);
-      2'd1: inc = disc & sgn;
-      2'd2: inc = disc & ~sgn;
-      default: inc = 1'b0;
-    endcase
-    rnd    = inc ? rnd_inc : {1'b0, sig_masked};
-    fexp   = exp_in + {15'd0, rnd[64]};
-    to_inf = (rc == 2'd0) || (rc == 2'd1 && sgn) || (rc == 2'd2 && !sgn);
-    if (fexp >= 16'd32767)
-      return to_inf ? {sgn, 15'h7FFF, 64'h8000_0000_0000_0000} : {sgn, 15'h7FFE, mask};
-    else
-      return {sgn, (rnd[64] || rnd[63]) ? fexp[14:0] : 15'd0,
-              rnd[64] ? 64'h8000_0000_0000_0000 : rnd[63:0]};
   endfunction
 
   // --------------------------------------------------------------------------
@@ -178,24 +124,22 @@ module x87_trans (
     ST_NORM        = 5'd23, // 96-bit normalize + subnormal/exp check
     ST_ROUND_SH    = 5'd24, // Subnormal right-shift latch (decouples shared shifter from round_ext80!)
     ST_ROUND       = 5'd25, // Final ext80 rounding (single round_ext80 from pure FFs!) -> done=1
-    ST_PREP_CMP    = 5'd26, // C6: pre-register 64b mag compare & exp diff before barrel shift!
-    ST_PREP_SH     = 5'd27, // C6: pre-register 84b barrel shift before ST_PREP add/sub!
-    ST_CORDIC_Y    = 5'd28  // Share single 84b right-shifter for CORDIC Y (-500 LUTs!)
+    ST_PREP_CMP    = 5'd26, // C6: pre-register 64b mag compare & exp diff before shift!
+    ST_PREP_SH     = 5'd27, // C6: launch serial 84b right-shift before ST_PREP add/sub!
+    ST_CORDIC_Y    = 5'd28, // Launch serial 84b right-shift for CORDIC Y & X
+    ST_NORM_SH     = 5'd29, // v6.4: Serial 16b/4b/1b 96-bit normalizer (deletes clz96 + 96b lshift!)
+    ST_SHR_RUN     = 5'd30  // v6.4: Serial 16b/4b/1b 84-bit arithmetic rshift + sticky (deletes 84b+67b barrel shifters!)
   } st_t;
 
-  st_t st_q, mul_ret_q, div_ret_q;
+  st_t st_q, mul_ret_q, div_ret_q, norm_ret_q, sh_ret_q;
 
   logic [2:0]         op_q;
-  logic [1:0]         pc_q, rc_q;
   logic [79:0]        fa_q, fb_q;
   logic               sa_q, sb_q;
   logic [63:0]        ma_q, mb_q;
   logic signed [17:0] ea_q, eb_q;
 
-  // FPREM state
-  logic [64:0]        rem_r_q;
-  logic [63:0]        rem_b_q;
-  logic [6:0]         rem_cnt_q;
+  // FPREM control state (rem_r/rem_b/rem_cnt shared with div_rem_q/div_den_q/div_cnt_q!)
   logic [2:0]         rem_q3_q;
   logic               rem_partial_q;
   logic signed [17:0] rem_exp_q;
@@ -205,10 +149,12 @@ module x87_trans (
   logic [83:0]        mul_lo_q;
   logic [6:0]         mul_cnt_q;
 
-  // Shared 80-bit Restoring Divider (div_rem / div_den -> div_quot[80:0])
+  // Shared 85-bit Restoring Divider & FPREM Shift-Subtractor
   logic [84:0]        div_rem_q, div_den_q;
   logic [80:0]        div_quot_q;
   logic [6:0]         div_cnt_q;
+  wire                div_ge_c   = (div_rem_q >= div_den_q);
+  wire [84:0]         div_rsub_c = div_ge_c ? (div_rem_q - div_den_q) : div_rem_q;
 
   // Shared Q4.80 CORDIC / BKM
   logic [1:0]         cd_mode_q; // 0=ROT, 1=VEC, 2=BKM_E, 3=BKM_L
@@ -295,102 +241,129 @@ module x87_trans (
     endcase
   end
 
-  // ROM prefetch address: aligned for ST_CORDIC (both 2-cyc ROT/VEC via ST_CORDIC_Y & 1-cyc BKM!)
-  assign rom_addr = (st_q == ST_CORDIC_Y) ? cd_idx_q :
-                    (st_q == ST_CORDIC)   ? (cd_idx_q + 7'd1) : 7'd0;
+  // ROM prefetch address: always aligned during ST_SHR_RUN -> ST_CORDIC!
+  assign rom_addr = cd_idx_q;
 
   // --------------------------------------------------------------------------
-  // Shared 96-Bit Left-Normalizer (used by ST_UNPACK_A/B, ST_EPS_NORM, ST_LOG2P1_NORM, ST_NORM)
+  // Serial 96-Bit Left-Normalizer & Serial 84-Bit Arithmetic Right-Shifter State
+  // (v6.4: deletes clz96 + 96b lshift + 84b rshift + 67b mask shifter -> -2.6K LUTs!)
   // --------------------------------------------------------------------------
-  wire [6:0]  norm_lz   = clz96(fin_mag_q);
-  wire [95:0] norm_sh   = fin_mag_q << norm_lz;
-  wire signed [17:0] norm_bexp = fin_exp_q + 18'sd15 - $signed({11'd0, norm_lz}) + 18'sd16383;
+  logic [6:0]         norm_lz_q;
+  logic               norm_rdy_q;
+  logic [6:0]         sh_amt_q;
+  logic               sh_stk_q;
+  logic               sh_rdy_q;
 
-  // --------------------------------------------------------------------------
-  // Single Shared 84-Bit Arithmetic/Logical Right-Shifter (C6: zero prep_swp->shift->add chain!)
-  // --------------------------------------------------------------------------
+  wire signed [17:0] norm_bexp = fin_exp_q + 18'sd15 - $signed({11'd0, norm_lz_q}) + 18'sd16383;
+
   logic               prep_swp_q;
   logic signed [17:0] prep_ed_q;
   logic [17:0]        neg_ea_q;
   logic [63:0]        prep_mbig_q, prep_msm_q;
   logic signed [83:0] sh_r_q;
-  logic [163:0]       ph_pr_c;
-  logic [80:0]        ph_rm81_c;
-  logic signed [17:0] ph_re_c;
-  logic signed [17:0] rnd_rsh_c;
 
-  logic signed [83:0] sh_r_in_c, sh_r_out_c;
-  logic [6:0]         sh_r_amt_c;
+  wire [163:0]        ph_pr_c   = {mul_hi_q[79:0], mul_lo_q[83:0]};
+  wire [80:0]         ph_rm81_c = ph_pr_c[160] ? ph_pr_c[160:80] : ph_pr_c[159:79];
+  wire signed [17:0]  ph_re_c   = ph_pr_c[160] ? -$signed({10'd0, ph_lz_q})
+                                               : (-$signed({10'd0, ph_lz_q}) - 18'sd1);
+  wire signed [17:0]  rnd_rsh_c = 18'sd1 - rnd_bexp_q;
 
+  // Unified 52-bit 2's complement chunk adder for ST_PH_ABS (replaces 4 separate 52b adders!)
+  logic [51:0] ph_abs_chunk_c;
   always_comb begin
-    logic [17:0] neg_he;
-    ph_pr_c     = {mul_hi_q[79:0], mul_lo_q[83:0]};
-    ph_rm81_c   = ph_pr_c[160] ? ph_pr_c[160:80] : ph_pr_c[159:79];
-    ph_re_c     = ph_pr_c[160] ? -$signed({10'd0, ph_lz_q})
-                               : (-$signed({10'd0, ph_lz_q}) - 18'sd1);
-    rnd_rsh_c   = 18'sd1 - rnd_bexp_q;
-    neg_he      = -horn_exp_q;
+    case (ph_lz_q[1:0])
+      2'd0:    ph_abs_chunk_c = mul_lo_q[71:20];
+      2'd1:    ph_abs_chunk_c = {mul_hi_q[39:0], mul_lo_q[83:72]};
+      2'd2:    ph_abs_chunk_c = mul_hi_q[91:40];
+      default: ph_abs_chunk_c = mul_hi_q[143:92];
+    endcase
+  end
+  wire [52:0] ph_abs_sum_c = {1'b0, ~ph_abs_chunk_c} + {52'd0, (ph_lz_q[1:0] == 2'd0) ? 1'b1 : sh_stk_q};
 
-    sh_r_in_c   = cx_q;
-    sh_r_amt_c  = cd_mode_q[1] ? (cd_idx_q + 7'd1) : cd_idx_q;
+  // Unified 3x 84-bit Add/Sub Units (replaces 16 separate 84b/96b adders/negators across FSM!)
+  logic [83:0] addA_a_c, addA_b_c;
+  logic        addA_sub_c;
+  always_comb begin
+    addA_a_c   = 84'(cx_q);
+    addA_b_c   = cd_mode_q[1] ? 84'(sh_r_q) : horn_base_q;
+    addA_sub_c = (cd_mode_q == 2'd0) ? !cz_q[83] : (cd_mode_q == 2'd1) ? cy_q[83] : 1'b0;
     case (st_q)
-      ST_PREP_SH: begin
+      ST_PREP: begin
         case (op_q)
-          3'd2, 3'd3: begin // FSIN / FCOS medium path
-            sh_r_in_c  = $signed({3'd0, ma_q, 17'd0});
-            sh_r_amt_c = {2'd0, 5'(neg_ea_q[4:0])};
+          3'd0, 3'd1: begin
+            addA_a_c   = {20'd0, mb_q};
+            addA_b_c   = {21'd0, ma_q[63:1]};
+            addA_sub_c = 1'b1;
           end
-          3'd4: begin // FPATAN medium/large ratio
-            sh_r_in_c  = $signed({3'd0, prep_msm_q, 17'd0});
-            sh_r_amt_c = {3'd0, prep_ed_q[3:0]};
+          3'd6: begin
+            addA_a_c   = 84'd0;
+            addA_b_c   = {20'd0, ma_q};
+            addA_sub_c = 1'b1;
           end
-          3'd5: begin // F2XM1 BKM E-mode
-            sh_r_in_c  = $signed({3'd0, ma_q, 17'd0});
-            sh_r_amt_c = (ea_q >= 18'sd0) ? 7'd0 : {2'd0, 5'(neg_ea_q[4:0])};
+          default: begin
+            addA_a_c   = (ea_q >= 18'sd0) ? {3'd0, ma_q, 17'd0} : Q80_ONE;
+            addA_b_c   = 84'(sh_r_q);
+            addA_sub_c = (ea_q >= 18'sd0) ? 1'b0 : fa_q[79];
           end
-          3'd7: begin // FLOG2P1
-            if (ea_q <= -18'sd11) begin
-              sh_r_in_c  = $signed({3'd0, ma_q, 17'd0});
-              sh_r_amt_c = neg_ea_q[6:0];
-            end else if (ea_q >= 18'sd0) begin
-              sh_r_in_c  = $signed(Q80_ONE);
-              sh_r_amt_c = {1'b0, ea_q[5:0]};
-            end else begin
-              sh_r_in_c  = $signed({3'd0, ma_q, 17'd0});
-              sh_r_amt_c = {3'd0, neg_ea_q[3:0]};
-            end
-          end
-          default: ;
         endcase
       end
-      ST_CORDIC_Y: begin
-        sh_r_in_c  = cy_q;
-        sh_r_amt_c = cd_idx_q;
+      ST_FPREM_FIN: begin
+        addA_a_c   = {20'd0, div_den_q[63:0]};
+        addA_b_c   = {20'd0, div_rem_q[63:0]};
+        addA_sub_c = 1'b1;
       end
-      ST_CORDIC: begin
-        sh_r_in_c  = cx_q;
-        sh_r_amt_c = cd_mode_q[1] ? (cd_idx_q + 7'd1) : cd_idx_q;
+      ST_HORN_STEP: begin
+        addA_a_c   = horn_coeff_c;
+        addA_b_c   = mul_q80_res;
+        addA_sub_c = horn_sub_q;
       end
-      ST_PH_POST: begin
-        sh_r_in_c  = $signed({3'd0, ph_rm81_c});
-        sh_r_amt_c = {2'd0, 5'(-ph_re_c)};
-      end
-      ST_F2XM1_PRE: begin
-        sh_r_in_c  = $signed(mul_q80_res);
-        sh_r_amt_c = neg_he[6:0];
+      ST_CORDIC_FIN: begin
+        case (cd_mode_q)
+          2'd0: begin
+            logic signed [83:0] rv;
+            rv         = ((op_q == 3'd3) ? ~quad_q[0] : quad_q[0]) ? cx_q : cy_q;
+            addA_a_c   = 84'd0;
+            addA_b_c   = 84'(rv);
+            addA_sub_c = rv[83];
+          end
+          2'd1: begin
+            addA_b_c   = 84'(cz_q);
+            if (!sa_q && !atan_swap_q)     begin addA_a_c = 84'd0;    addA_sub_c =  cz_q[83]; end
+            else if (!sa_q && atan_swap_q) begin addA_a_c = Q80_PI_2; addA_sub_c = !cz_q[83]; end
+            else if (sa_q && atan_swap_q)  begin addA_a_c = Q80_PI_2; addA_sub_c =  cz_q[83]; end
+            else                           begin addA_a_c = Q80_PI;   addA_sub_c = !cz_q[83]; end
+          end
+          2'd2: begin
+            addA_a_c   = 84'(cx_q);
+            addA_b_c   = Q80_ONE;
+            addA_sub_c = 1'b1;
+          end
+          default: begin
+            addA_a_c   = 84'd0;
+            addA_b_c   = {4'd0, cz_q[83] ? 80'd0 : cz_q[79:0]};
+            addA_sub_c = 1'b1;
+          end
+        endcase
       end
       ST_ATAN_QUAD: begin
-        sh_r_in_c  = cx_q;
-        sh_r_amt_c = neg_he[6:0];
-      end
-      ST_ROUND_SH: begin
-        sh_r_in_c  = $signed({17'd0, rnd_grs_q});
-        sh_r_amt_c = rnd_rsh_c[6:0];
+        logic [17:0] ne;
+        ne       = -horn_exp_q;
+        addA_b_c = (ne >= 18'd82) ? 84'd0 : 84'(sh_r_q);
+        if (!sa_q && atan_swap_q)     begin addA_a_c = Q80_PI_2; addA_sub_c = 1'b1; end
+        else if (sa_q && atan_swap_q) begin addA_a_c = Q80_PI_2; addA_sub_c = 1'b0; end
+        else                          begin addA_a_c = Q80_PI;   addA_sub_c = 1'b1; end
       end
       default: ;
     endcase
-    sh_r_out_c = sh_r_in_c >>> sh_r_amt_c;
   end
+  wire [83:0] addA_res_c = addA_sub_c ? (addA_a_c - addA_b_c) : (addA_a_c + addA_b_c);
+
+  wire        addB_sub_c = (cd_mode_q == 2'd0) ? cz_q[83] : !cy_q[83];
+  wire [83:0] addB_res_c = addB_sub_c ? (84'(cy_q) - 84'(sh_r_q)) : (84'(cy_q) + 84'(sh_r_q));
+
+  wire [83:0] addC_b_c   = cd_mode_q[1] ? {4'd0, rom_log2p_q} : {4'd0, rom_atan_q};
+  wire        addC_sub_c = cd_mode_q[1] ? 1'b1 : ((cd_mode_q == 2'd0) ? !cz_q[83] : cy_q[83]);
+  wire [83:0] addC_res_c = addC_sub_c ? (84'(cz_q) - addC_b_c) : (84'(cz_q) + addC_b_c);
 
   // --------------------------------------------------------------------------
   // Sequential FSM
@@ -399,11 +372,13 @@ module x87_trans (
     if (rst) begin
       st_q          <= ST_IDLE;
       done          <= 1'b0;
+      need_rnd      <= 1'b0;
+      rnd_sgn_out   <= 1'b0;
+      rnd_exp_out   <= 16'd0;
+      rnd_grs_out   <= 67'd0;
       res           <= 80'd0;
       fpcc_out      <= 4'd0;
       op_q          <= 3'd0;
-      pc_q          <= 2'd3;
-      rc_q          <= 2'd0;
       fa_q          <= 80'd0;
       fb_q          <= 80'd0;
       sa_q          <= 1'b0;
@@ -412,9 +387,6 @@ module x87_trans (
       mb_q          <= 64'd0;
       ea_q          <= 18'sd0;
       eb_q          <= 18'sd0;
-      rem_r_q       <= 65'd0;
-      rem_b_q       <= 64'd0;
-      rem_cnt_q     <= 7'd0;
       rem_q3_q      <= 3'd0;
       rem_partial_q <= 1'b0;
       rem_exp_q     <= 18'sd0;
@@ -428,6 +400,13 @@ module x87_trans (
       div_quot_q    <= 81'd0;
       div_cnt_q     <= 7'd0;
       div_ret_q     <= ST_IDLE;
+      norm_ret_q    <= ST_IDLE;
+      sh_ret_q      <= ST_IDLE;
+      norm_lz_q     <= 7'd0;
+      norm_rdy_q    <= 1'b0;
+      sh_amt_q      <= 7'd0;
+      sh_stk_q      <= 1'b0;
+      sh_rdy_q      <= 1'b0;
       cd_mode_q     <= 2'd0;
       cd_idx_q      <= 7'd0;
       cx_q          <= 84'sd0;
@@ -460,43 +439,98 @@ module x87_trans (
       prep_msm_q    <= 64'd0;
       sh_r_q        <= 84'sd0;
     end else begin
-      done <= 1'b0;
+      done     <= 1'b0;
+      need_rnd <= 1'b0;
       if (abort) begin
-        st_q <= ST_IDLE;
+        st_q       <= ST_IDLE;
+        norm_rdy_q <= 1'b0;
+        sh_rdy_q   <= 1'b0;
       end else begin
         case (st_q)
           // ------------------------------------------------------------------
           ST_IDLE: begin
             if (start) begin
               op_q       <= op_sel;
-              pc_q       <= pc_mode;
-              rc_q       <= rc_mode;
               fa_q       <= fa;
               fb_q       <= fb;
               fin_fpcc_q <= 4'd0;
               fin_mag_q  <= {fa[63:0], 32'd0};
+              norm_rdy_q <= 1'b0;
+              sh_rdy_q   <= 1'b0;
               st_q       <= ST_UNPACK_A;
             end
           end
 
           // ------------------------------------------------------------------
-          // ST_UNPACK_A / B: Share clz96 + 96b left-shifter to normalize fa & fb
+          // ST_NORM_SH & ST_SHR_RUN: Serial 16b/4b/1b 96b L-Norm & 84b A-RShift
+          // ------------------------------------------------------------------
+          ST_NORM_SH: begin
+            if ((fin_mag_q == 96'd0) || fin_mag_q[95]) begin
+              norm_rdy_q <= 1'b1;
+              st_q       <= norm_ret_q;
+            end else if (fin_mag_q[95:80] == 16'd0) begin
+              fin_mag_q <= {fin_mag_q[79:0], 16'd0};
+              norm_lz_q <= norm_lz_q + 7'd16;
+            end else if (fin_mag_q[95:92] == 4'd0) begin
+              fin_mag_q <= {fin_mag_q[91:0], 4'd0};
+              norm_lz_q <= norm_lz_q + 7'd4;
+            end else begin
+              fin_mag_q <= {fin_mag_q[94:0], 1'b0};
+              norm_lz_q <= norm_lz_q + 7'd1;
+            end
+          end
+
+          ST_SHR_RUN: begin
+            if (sh_amt_q == 7'd0) begin
+              sh_rdy_q <= 1'b1;
+              st_q     <= sh_ret_q;
+            end else if (sh_amt_q >= 7'd16) begin
+              sh_stk_q <= sh_stk_q | (|sh_r_q[15:0]);
+              sh_r_q   <= {{16{sh_r_q[83]}}, sh_r_q[83:16]};
+              sh_amt_q <= sh_amt_q - 7'd16;
+            end else if (sh_amt_q >= 7'd4) begin
+              sh_stk_q <= sh_stk_q | (|sh_r_q[3:0]);
+              sh_r_q   <= {{4{sh_r_q[83]}}, sh_r_q[83:4]};
+              sh_amt_q <= sh_amt_q - 7'd4;
+            end else begin
+              sh_stk_q <= sh_stk_q | sh_r_q[0];
+              sh_r_q   <= {sh_r_q[83], sh_r_q[83:1]};
+              sh_amt_q <= sh_amt_q - 7'd1;
+            end
+          end
+
+          // ------------------------------------------------------------------
+          // ST_UNPACK_A / B: Share ST_NORM_SH to normalize fa & fb
           // ------------------------------------------------------------------
           ST_UNPACK_A: begin
-            sa_q      <= fa_q[79];
-            ma_q      <= norm_sh[95:32];
-            ea_q      <= $signed({3'b0, (fa_q[78:64] == 15'd0) ? 15'd1 : fa_q[78:64]})
-                         - 18'sd16383 - $signed({11'd0, norm_lz});
-            fin_mag_q <= {fb_q[63:0], 32'd0};
-            st_q      <= ST_UNPACK_B;
+            if (!norm_rdy_q) begin
+              norm_lz_q  <= 7'd0;
+              norm_ret_q <= ST_UNPACK_A;
+              st_q       <= ST_NORM_SH;
+            end else begin
+              norm_rdy_q <= 1'b0;
+              sa_q       <= fa_q[79];
+              ma_q       <= fin_mag_q[95:32];
+              ea_q       <= $signed({3'b0, (fa_q[78:64] == 15'd0) ? 15'd1 : fa_q[78:64]})
+                            - 18'sd16383 - $signed({11'd0, norm_lz_q});
+              fin_mag_q  <= {fb_q[63:0], 32'd0};
+              st_q       <= ST_UNPACK_B;
+            end
           end
 
           ST_UNPACK_B: begin
-            sb_q <= fb_q[79];
-            mb_q <= norm_sh[95:32];
-            eb_q <= $signed({3'b0, (fb_q[78:64] == 15'd0) ? 15'd1 : fb_q[78:64]})
-                    - 18'sd16383 - $signed({11'd0, norm_lz});
-            st_q <= ST_PREP_CMP;
+            if (!norm_rdy_q) begin
+              norm_lz_q  <= 7'd0;
+              norm_ret_q <= ST_UNPACK_B;
+              st_q       <= ST_NORM_SH;
+            end else begin
+              norm_rdy_q <= 1'b0;
+              sb_q       <= fb_q[79];
+              mb_q       <= fin_mag_q[95:32];
+              eb_q       <= $signed({3'b0, (fb_q[78:64] == 15'd0) ? 15'd1 : fb_q[78:64]})
+                            - 18'sd16383 - $signed({11'd0, norm_lz_q});
+              st_q       <= ST_PREP_CMP;
+            end
           end
 
           ST_PREP_CMP: begin
@@ -511,14 +545,66 @@ module x87_trans (
           end
 
           ST_PREP_SH: begin
-            sh_r_q <= sh_r_out_c;
-            st_q   <= ST_PREP;
+            sh_stk_q <= 1'b0;
+            sh_ret_q <= ST_PREP;
+            case (op_q)
+              3'd2, 3'd3: begin // FSIN / FCOS medium path (-10 <= ea_q <= -2)
+                if ((ea_q <= -18'sd2) && (ea_q >= -18'sd10)) begin
+                  sh_r_q   <= $signed({3'd0, ma_q, 17'd0});
+                  sh_amt_q <= {2'd0, neg_ea_q[4:0]};
+                  st_q     <= ST_SHR_RUN;
+                end else begin
+                  st_q     <= ST_PREP;
+                end
+              end
+              3'd4: begin // FPATAN medium/large ratio (prep_ed_q < 11)
+                if (prep_ed_q < 18'sd11) begin
+                  sh_r_q   <= $signed({3'd0, prep_msm_q, 17'd0});
+                  sh_amt_q <= {3'd0, prep_ed_q[3:0]};
+                  st_q     <= ST_SHR_RUN;
+                end else begin
+                  st_q     <= ST_PREP;
+                end
+              end
+              3'd5: begin // F2XM1 BKM E-mode (ea_q > -11)
+                if (ea_q > -18'sd11) begin
+                  sh_r_q   <= $signed({3'd0, ma_q, 17'd0});
+                  sh_amt_q <= (ea_q >= 18'sd0) ? 7'd0 : {2'd0, neg_ea_q[4:0]};
+                  st_q     <= ST_SHR_RUN;
+                end else begin
+                  st_q     <= ST_PREP;
+                end
+              end
+              3'd7: begin // FLOG2P1
+                if (ea_q <= -18'sd11) begin
+                  if (neg_ea_q < 18'd82) begin
+                    sh_r_q   <= $signed({3'd0, ma_q, 17'd0});
+                    sh_amt_q <= neg_ea_q[6:0];
+                    st_q     <= ST_SHR_RUN;
+                  end else begin
+                    st_q     <= ST_PREP;
+                  end
+                end else if (ea_q >= 18'sd64) begin
+                  st_q <= ST_PREP;
+                end else if (ea_q >= 18'sd0) begin
+                  sh_r_q   <= $signed(Q80_ONE);
+                  sh_amt_q <= {1'b0, ea_q[5:0]};
+                  st_q     <= ST_SHR_RUN;
+                end else begin
+                  sh_r_q   <= $signed({3'd0, ma_q, 17'd0});
+                  sh_amt_q <= {3'd0, neg_ea_q[3:0]};
+                  st_q     <= ST_SHR_RUN;
+                end
+              end
+              default: st_q <= ST_PREP;
+            endcase
           end
 
           // ------------------------------------------------------------------
           // ST_PREP: Special cases + algorithm launch (uses pure-FF sh_r_q & prep_*_q!)
           // ------------------------------------------------------------------
           ST_PREP: begin
+            sh_rdy_q <= 1'b0;
             case (op_q)
               // ---- FPREM (0) & FPREM1 (1) ----
               3'd0, 3'd1: begin
@@ -535,24 +621,24 @@ module x87_trans (
                     if ((op_q == 3'd1) && (ed == -18'sd1) && (ma_q > mb_q)) begin
                       fin_sgn_q  <= ~fa_q[79];
                       fin_exp_q  <= eb_q;
-                      fin_mag_q  <= {15'd0, mb_q - (ma_q >> 1), 17'd0};
+                      fin_mag_q  <= {15'd0, addA_res_c[63:0], 17'd0};
                       fin_fpcc_q <= 4'b0010; // Q=1 -> C3=0, C2=0, C1=1, C0=0
                       st_q       <= ST_NORM;
                     end else begin
                       res <= fa_q; fpcc_out <= 4'd0; done <= 1'b1; st_q <= ST_IDLE;
                     end
                   end else if (ed >= 18'sd64) begin
-                    rem_r_q       <= {1'b0, ma_q};
-                    rem_b_q       <= mb_q;
-                    rem_cnt_q     <= 7'd64;
+                    div_rem_q     <= {21'd0, ma_q};
+                    div_den_q     <= {21'd0, mb_q};
+                    div_cnt_q     <= 7'd64;
                     rem_q3_q      <= 3'd0;
                     rem_partial_q <= 1'b1;
                     rem_exp_q     <= ea_q - 18'sd63;
                     st_q          <= ST_FPREM_LOOP;
                   end else begin
-                    rem_r_q       <= {1'b0, ma_q};
-                    rem_b_q       <= mb_q;
-                    rem_cnt_q     <= 7'(ed[5:0]) + 7'd1;
+                    div_rem_q     <= {21'd0, ma_q};
+                    div_den_q     <= {21'd0, mb_q};
+                    div_cnt_q     <= 7'(ed[5:0]) + 7'd1;
                     rem_q3_q      <= 3'd0;
                     rem_partial_q <= 1'b0;
                     rem_exp_q     <= eb_q;
@@ -718,7 +804,7 @@ module x87_trans (
                 end else if ((ea_q == -18'sd1) && (ma_q[62:53] == 10'h3FF)) begin
                   // a = 1 - eps (0 < eps < 2^-10) -> share clz96/sh_l96 in ST_EPS_NORM!
                   logic [63:0] eps_raw;
-                  eps_raw     = 64'd0 - ma_q;
+                  eps_raw     = addA_res_c[63:0];
                   fin_sgn_q   <= 1'b1;
                   fin_mag_q   <= {eps_raw, 32'd0};
                   horn_x_q    <= {4'd0, eps_raw, 16'd0};
@@ -769,14 +855,12 @@ module x87_trans (
                   cz_q      <= $signed(Q80_ONE);
                   st_q      <= ST_CORDIC;
                 end else if (ea_q >= 18'sd0) begin
-                  logic [83:0] v_sum;
-                  v_sum = {3'd0, ma_q, 17'd0} + 84'(sh_r_q);
-                  if (v_sum[81]) begin
+                  if (addA_res_c[81]) begin
                     log_e_q <= ea_q + 18'sd1;
-                    cx_q    <= $signed({1'b0, v_sum[83:1]});
+                    cx_q    <= $signed({1'b0, addA_res_c[83:1]});
                   end else begin
                     log_e_q <= ea_q;
-                    cx_q    <= $signed(v_sum);
+                    cx_q    <= $signed(addA_res_c);
                   end
                   cd_mode_q <= 2'd3;
                   cd_idx_q  <= 7'd0;
@@ -784,9 +868,7 @@ module x87_trans (
                   cz_q      <= $signed(Q80_ONE);
                   st_q      <= ST_CORDIC;
                 end else begin
-                  logic [83:0] v_q;
-                  v_q       = fa_q[79] ? (Q80_ONE - 84'(sh_r_q)) : (Q80_ONE + 84'(sh_r_q));
-                  fin_mag_q <= {12'd0, v_q};
+                  fin_mag_q <= {12'd0, addA_res_c};
                   cd_mode_q <= 2'd3;
                   cd_idx_q  <= 7'd0;
                   cy_q      <= 84'sd0;
@@ -798,45 +880,55 @@ module x87_trans (
           end
 
           // ------------------------------------------------------------------
-          // ST_EPS_NORM & ST_LOG2P1_NORM: Shared clz96 + 96b left-shifter
+          // ST_EPS_NORM & ST_LOG2P1_NORM: Share ST_NORM_SH
           // ------------------------------------------------------------------
           ST_EPS_NORM: begin
-            horn_exp_q <= (fin_sgn_q ? -18'sd1 : 18'sd0) - $signed({11'd0, norm_lz});
-            mul_hi_q   <= 144'd0;
-            mul_lo_q   <= {3'd0, norm_sh[95:32], 17'd0};
-            mul_b_q    <= {60'd0, Q80_LOG2E};
-            mul_cnt_q  <= 7'd84;
-            mul_ret_q  <= ST_LOG2P1_PRE;
-            st_q       <= ST_MUL_RUN;
+            if (!norm_rdy_q) begin
+              norm_lz_q  <= 7'd0;
+              norm_ret_q <= ST_EPS_NORM;
+              st_q       <= ST_NORM_SH;
+            end else begin
+              norm_rdy_q <= 1'b0;
+              horn_exp_q <= (fin_sgn_q ? -18'sd1 : 18'sd0) - $signed({11'd0, norm_lz_q});
+              mul_hi_q   <= 144'd0;
+              mul_lo_q   <= {3'd0, fin_mag_q[95:32], 17'd0};
+              mul_b_q    <= {60'd0, Q80_LOG2E};
+              mul_cnt_q  <= 7'd84;
+              mul_ret_q  <= ST_LOG2P1_PRE;
+              st_q       <= ST_MUL_RUN;
+            end
           end
 
           ST_LOG2P1_NORM: begin
-            log_e_q <= 18'sd15 - $signed({11'd0, norm_lz});
-            cx_q    <= $signed({3'd0, norm_sh[95:15]});
-            st_q    <= ST_CORDIC;
+            if (!norm_rdy_q) begin
+              norm_lz_q  <= 7'd0;
+              norm_ret_q <= ST_LOG2P1_NORM;
+              st_q       <= ST_NORM_SH;
+            end else begin
+              norm_rdy_q <= 1'b0;
+              log_e_q    <= 18'sd15 - $signed({11'd0, norm_lz_q});
+              cx_q       <= $signed({3'd0, fin_mag_q[95:15]});
+              st_q       <= ST_CORDIC;
+            end
           end
 
           // ------------------------------------------------------------------
-          // FPREM / FPREM1 Exact Shift-Subtract Loop
+          // FPREM / FPREM1 Exact Shift-Subtract Loop (shares div_rem/div_den/div_rsub!)
           // ------------------------------------------------------------------
           ST_FPREM_LOOP: begin
-            logic        ge;
-            logic [64:0] r_sub;
-            ge    = (rem_r_q >= {1'b0, rem_b_q});
-            r_sub = ge ? (rem_r_q - {1'b0, rem_b_q}) : rem_r_q;
-            rem_q3_q <= {rem_q3_q[1:0], ge};
-            if (rem_cnt_q == 7'd1) begin
-              rem_r_q <= r_sub;
-              st_q    <= ST_FPREM_FIN;
+            rem_q3_q <= {rem_q3_q[1:0], div_ge_c};
+            if (div_cnt_q == 7'd1) begin
+              div_rem_q <= div_rsub_c;
+              st_q      <= ST_FPREM_FIN;
             end else begin
-              rem_r_q   <= {r_sub[63:0], 1'b0};
-              rem_cnt_q <= rem_cnt_q - 7'd1;
+              div_rem_q <= {20'd0, div_rsub_c[63:0], 1'b0};
+              div_cnt_q <= div_cnt_q - 7'd1;
             end
           end
 
           ST_FPREM_FIN: begin
             if (rem_partial_q) begin
-              if (rem_r_q == 65'd0) begin
+              if (div_rem_q[64:0] == 65'd0) begin
                 logic signed [17:0] ed_rem;
                 logic [2:0] q_sh;
                 ed_rem = (ea_q - eb_q) - 18'sd63;
@@ -849,12 +941,12 @@ module x87_trans (
               end else begin
                 fin_sgn_q  <= sa_q;
                 fin_exp_q  <= rem_exp_q;
-                fin_mag_q  <= {15'd0, rem_r_q[63:0], 17'd0};
+                fin_mag_q  <= {15'd0, div_rem_q[63:0], 17'd0};
                 fin_fpcc_q <= 4'b0100; // C2=1
                 st_q       <= ST_NORM;
               end
             end else begin
-              if (rem_r_q == 65'd0) begin
+              if (div_rem_q[64:0] == 65'd0) begin
                 res      <= {sa_q, 79'd0};
                 fpcc_out <= {rem_q3_q[1], 1'b0, rem_q3_q[0], rem_q3_q[2]};
                 done     <= 1'b1;
@@ -863,12 +955,12 @@ module x87_trans (
                 logic        rnd_up;
                 logic [64:0] r2;
                 logic [2:0]  qf;
-                r2     = {rem_r_q[63:0], 1'b0};
-                rnd_up = (op_q == 3'd1) && ((r2 > {1'b0, rem_b_q}) || ((r2 == {1'b0, rem_b_q}) && rem_q3_q[0]));
+                r2     = {div_rem_q[63:0], 1'b0};
+                rnd_up = (op_q == 3'd1) && ((r2 > {1'b0, div_den_q[63:0]}) || ((r2 == {1'b0, div_den_q[63:0]}) && rem_q3_q[0]));
                 qf     = rnd_up ? (rem_q3_q + 3'd1) : rem_q3_q;
                 fin_sgn_q  <= rnd_up ? ~sa_q : sa_q;
                 fin_exp_q  <= rem_exp_q;
-                fin_mag_q  <= {15'd0, (rnd_up ? (rem_b_q - rem_r_q[63:0]) : rem_r_q[63:0]), 17'd0};
+                fin_mag_q  <= {15'd0, (rnd_up ? addA_res_c[63:0] : div_rem_q[63:0]), 17'd0};
                 fin_fpcc_q <= {qf[1], 1'b0, qf[0], qf[2]};
                 st_q       <= ST_NORM;
               end
@@ -892,15 +984,11 @@ module x87_trans (
           // Shared 80-Bit Restoring Divider
           // ------------------------------------------------------------------
           ST_DIV_RUN: begin
-            logic        ge;
-            logic [84:0] r_next;
-            ge     = (div_rem_q >= div_den_q);
-            r_next = ge ? (div_rem_q - div_den_q) : div_rem_q;
-            div_quot_q <= {div_quot_q[79:0], ge};
+            div_quot_q <= {div_quot_q[79:0], div_ge_c};
             if (div_cnt_q == 7'd1) begin
               if (div_ret_q == ST_HORN_R2) begin
                 logic [80:0] qfin;
-                qfin = {div_quot_q[79:0], ge};
+                qfin = {div_quot_q[79:0], div_ge_c};
                 if (horn_exp_q <= -18'sd40) begin
                   horn_base_q <= {3'd0, qfin};
                   cx_q        <= $signed({3'd0, qfin});
@@ -917,70 +1005,78 @@ module x87_trans (
                 end
               end else begin
                 logic [80:0] qfin;
-                qfin      = {div_quot_q[79:0], ge};
+                qfin      = {div_quot_q[79:0], div_ge_c};
                 fin_sgn_q <= 1'b1;
                 fin_exp_q <= 18'sd0;
                 fin_mag_q <= {15'd0, qfin};
                 st_q      <= ST_NORM;
               end
             end else begin
-              div_rem_q <= {r_next[83:0], 1'b0};
+              div_rem_q <= {div_rsub_c[83:0], 1'b0};
               div_cnt_q <= div_cnt_q - 7'd1;
             end
           end
 
           // ------------------------------------------------------------------
-          // Shared Q4.80 CORDIC (ROT/VEC, 2c/iter sharing sh_r_out_c!) & BKM (E/L, 1c/iter)
+          // Shared Q4.80 CORDIC (ROT/VEC) & BKM (E/L) via serial ST_SHR_RUN!
           // ------------------------------------------------------------------
           ST_CORDIC_Y: begin
-            sh_r_q <= sh_r_out_c; // cy_q >>> cd_idx_q
-            st_q   <= ST_CORDIC;
+            if (!sh_rdy_q) begin
+              sh_r_q   <= cy_q;
+              sh_amt_q <= cd_idx_q;
+              sh_stk_q <= 1'b0;
+              sh_ret_q <= ST_CORDIC_Y;
+              st_q     <= ST_SHR_RUN;
+            end else begin
+              horn_base_q <= 84'(sh_r_q); // save cy_q >>> cd_idx_q (horn_base_q idle in CORDIC!)
+              sh_r_q      <= cx_q;
+              sh_amt_q    <= cd_idx_q;
+              sh_stk_q    <= 1'b0;
+              sh_rdy_q    <= 1'b0;
+              sh_ret_q    <= ST_CORDIC;
+              st_q        <= ST_SHR_RUN;
+            end
           end
 
           ST_CORDIC: begin
-            logic signed [83:0] atk, l2k;
-            atk = {4'd0, rom_atan_q};
-            l2k = {4'd0, rom_log2p_q};
-            case (cd_mode_q)
-              2'd0: begin // Rotation CORDIC (FSIN/FCOS)
-                if (!cz_q[83]) begin
-                  cx_q <= cx_q - sh_r_q; cy_q <= cy_q + sh_r_out_c; cz_q <= cz_q - atk;
-                end else begin
-                  cx_q <= cx_q + sh_r_q; cy_q <= cy_q - sh_r_out_c; cz_q <= cz_q + atk;
-                end
-              end
-              2'd1: begin // Vectoring CORDIC (FPATAN)
-                if (!cy_q[83]) begin
-                  cx_q <= cx_q + sh_r_q; cy_q <= cy_q - sh_r_out_c; cz_q <= cz_q + atk;
-                end else begin
-                  cx_q <= cx_q - sh_r_q; cy_q <= cy_q + sh_r_out_c; cz_q <= cz_q - atk;
-                end
-              end
-              2'd2: begin // BKM E-mode (F2XM1)
-                if (cz_q >= l2k) begin
-                  cz_q <= cz_q - l2k;
-                  cx_q <= cx_q + sh_r_out_c;
-                end
-              end
-              default: begin // BKM L-mode (FLOG2 / FLOG2P1)
-                logic signed [83:0] nx;
-                nx = cx_q + sh_r_out_c;
-                if (nx <= $signed(Q80_TWO)) begin
-                  cx_q <= nx;
-                  cz_q <= cz_q - l2k;
-                end
-              end
-            endcase
-            if (cd_idx_q == 7'd79) begin
-              st_q <= ST_CORDIC_FIN;
+            if (!sh_rdy_q) begin
+              sh_r_q   <= cx_q;
+              sh_amt_q <= cd_idx_q + 7'd1;
+              sh_stk_q <= 1'b0;
+              sh_ret_q <= ST_CORDIC;
+              st_q     <= ST_SHR_RUN;
             end else begin
-              cd_idx_q <= cd_idx_q + 7'd1;
-              if (!cd_mode_q[1]) st_q <= ST_CORDIC_Y;
+              sh_rdy_q <= 1'b0;
+              case (cd_mode_q)
+                2'd0, 2'd1: begin // Rotation (FSIN/FCOS) & Vectoring (FPATAN) CORDIC
+                  cx_q <= $signed(addA_res_c);
+                  cy_q <= $signed(addB_res_c);
+                  cz_q <= $signed(addC_res_c);
+                end
+                2'd2: begin // BKM E-mode (F2XM1): cz_q >= l2k iff !addC_res_c[83]
+                  if (!addC_res_c[83]) begin
+                    cz_q <= $signed(addC_res_c);
+                    cx_q <= $signed(addA_res_c);
+                  end
+                end
+                default: begin // BKM L-mode (FLOG2 / FLOG2P1)
+                  if ($signed(addA_res_c) <= $signed(Q80_TWO)) begin
+                    cx_q <= $signed(addA_res_c);
+                    cz_q <= $signed(addC_res_c);
+                  end
+                end
+              endcase
+              if (cd_idx_q == 7'd79) begin
+                st_q <= ST_CORDIC_FIN;
+              end else begin
+                cd_idx_q <= cd_idx_q + 7'd1;
+                if (!cd_mode_q[1]) st_q <= ST_CORDIC_Y;
+              end
             end
           end
 
           // ------------------------------------------------------------------
-          // Serial Payne-Hanek Alignment, Abs, & CLZ+Norm (0 wide barrel shifters!)
+          // Serial Payne-Hanek Alignment, 4x52b Abs, & CLZ+Norm (0 wide carry/barrel!)
           // ------------------------------------------------------------------
           ST_PH_ALIGN: begin
             if (ph_lz_q == 8'd0) begin
@@ -995,20 +1091,34 @@ module x87_trans (
           end
 
           ST_PH_ABS: begin
-            logic [207:0] f_raw, f_abs;
-            f_raw = {mul_hi_q, mul_lo_q[83:20]};
-            if (f_raw[207]) begin
-              quad_q  <= quad_q + 2'd1;
-              r_sgn_q <= 1'b1;
-              f_abs    = 208'd0 - f_raw;
-            end else begin
-              r_sgn_q <= 1'b0;
-              f_abs    = f_raw;
-            end
-            mul_hi_q        <= f_abs[207:64];
-            mul_lo_q[83:20] <= f_abs[63:0];
-            ph_lz_q         <= 8'd0;
-            st_q            <= ST_PH_NORM;
+            // 4-cycle single-shared 52-bit chunked 2's complement negator (replaces 4x52b adders!)
+            case (ph_lz_q[1:0])
+              2'd0: begin
+                if (mul_hi_q[143]) begin
+                  quad_q  <= quad_q + 2'd1;
+                  r_sgn_q <= 1'b1;
+                  {sh_stk_q, mul_lo_q[71:20]} <= ph_abs_sum_c;
+                  ph_lz_q <= 8'd1;
+                end else begin
+                  r_sgn_q <= 1'b0;
+                  ph_lz_q <= 8'd0;
+                  st_q    <= ST_PH_NORM;
+                end
+              end
+              2'd1: begin
+                {sh_stk_q, mul_hi_q[39:0], mul_lo_q[83:72]} <= ph_abs_sum_c;
+                ph_lz_q <= 8'd2;
+              end
+              2'd2: begin
+                {sh_stk_q, mul_hi_q[91:40]} <= ph_abs_sum_c;
+                ph_lz_q <= 8'd3;
+              end
+              default: begin
+                mul_hi_q[143:92] <= ph_abs_sum_c[51:0];
+                ph_lz_q <= 8'd0;
+                st_q    <= ST_PH_NORM;
+              end
+            endcase
           end
 
           ST_PH_NORM: begin
@@ -1070,12 +1180,19 @@ module x87_trans (
                 mul_ret_q   <= ST_HORN_R2;
                 st_q        <= ST_MUL_RUN;
               end
+            end else if (!sh_rdy_q) begin
+              sh_r_q   <= $signed({3'd0, ph_rm81_c});
+              sh_amt_q <= {2'd0, 5'(-ph_re_c)};
+              sh_stk_q <= 1'b0;
+              sh_ret_q <= ST_PH_POST;
+              st_q     <= ST_SHR_RUN;
             end else begin
+              sh_rdy_q  <= 1'b0;
               cd_mode_q <= 2'd0; // ROT
               cd_idx_q  <= 7'd0;
               cx_q      <= $signed(Q80_K_INV);
               cy_q      <= 84'sd0;
-              cz_q      <= sh_r_out_c;
+              cz_q      <= sh_r_q;
               st_q      <= ST_CORDIC_Y;
             end
           end
@@ -1119,21 +1236,24 @@ module x87_trans (
           end
 
           ST_F2XM1_PRE: begin
-            logic [83:0] u_mag, u_q;
-            logic [17:0] neg_e;
-            u_mag = mul_q80_res;
-            neg_e = -horn_exp_q;
-            u_q   = (neg_e >= 18'd82) ? 84'd0 : 84'(sh_r_out_c);
-            horn_base_q <= u_mag;
-            horn_x_q    <= u_q;
             if (horn_exp_q <= -18'sd78) begin
-              fin_exp_q <= horn_exp_q;
-              fin_mag_q <= {12'd0, u_mag};
-              st_q      <= ST_NORM;
+              horn_base_q <= mul_q80_res;
+              fin_exp_q   <= horn_exp_q;
+              fin_mag_q   <= {12'd0, mul_q80_res};
+              st_q        <= ST_NORM;
+            end else if (!sh_rdy_q) begin
+              sh_r_q   <= $signed(mul_q80_res);
+              sh_amt_q <= 7'(-horn_exp_q);
+              sh_stk_q <= 1'b0;
+              sh_ret_q <= ST_F2XM1_PRE;
+              st_q     <= ST_SHR_RUN;
             end else begin
+              sh_rdy_q    <= 1'b0;
+              horn_base_q <= mul_q80_res;
+              horn_x_q    <= 84'(sh_r_q);
               horn_step_q <= 3'd0;
               mul_hi_q    <= 144'd0;
-              mul_lo_q    <= u_q;
+              mul_lo_q    <= 84'(sh_r_q);
               mul_b_q     <= {60'd0, Q80_INV_720};
               mul_cnt_q   <= 7'd84;
               mul_ret_q   <= ST_HORN_STEP;
@@ -1161,17 +1281,15 @@ module x87_trans (
           end
 
           ST_HORN_STEP: begin
-            logic [83:0] p_cur;
-            p_cur = horn_sub_q ? (horn_coeff_c - mul_q80_res) : (horn_coeff_c + mul_q80_res);
             if (horn_last_c) begin
               if (horn_kind_q == 3'd1) begin
                 fin_exp_q <= 18'sd0;
-                fin_mag_q <= {12'd0, p_cur};
+                fin_mag_q <= {12'd0, addA_res_c};
                 st_q      <= ST_NORM;
               end else begin
                 mul_hi_q  <= 144'd0;
                 mul_lo_q  <= horn_base_q;
-                mul_b_q   <= {60'd0, p_cur};
+                mul_b_q   <= {60'd0, addA_res_c};
                 mul_cnt_q <= 7'd84;
                 mul_ret_q <= ST_HORN_SCALE;
                 st_q      <= ST_MUL_RUN;
@@ -1180,7 +1298,7 @@ module x87_trans (
               horn_step_q <= horn_step_q + 3'd1;
               mul_hi_q    <= 144'd0;
               mul_lo_q    <= horn_x_q;
-              mul_b_q     <= {60'd0, p_cur};
+              mul_b_q     <= {60'd0, addA_res_c};
               mul_cnt_q   <= 7'd84;
               mul_ret_q   <= ST_HORN_STEP;
               st_q        <= ST_MUL_RUN;
@@ -1212,32 +1330,24 @@ module x87_trans (
                 raw_v = nc ? cx_q : cy_q;
                 fin_sgn_q  <= sgn_out ^ raw_v[83];
                 fin_exp_q  <= 18'sd0;
-                fin_mag_q  <= {12'd0, raw_v[83] ? 84'(-raw_v) : 84'(raw_v)};
+                fin_mag_q  <= {12'd0, addA_res_c};
                 fin_fpcc_q <= 4'd0;
                 st_q       <= ST_NORM;
               end
-              2'd1: begin // FPATAN Vectoring CORDIC -> quadrant reconstruction
-                logic [83:0] z_abs, q_res;
-                z_abs = cz_q[83] ? 84'(-cz_q) : 84'(cz_q);
-                if (!sa_q && !atan_swap_q)      q_res = z_abs;
-                else if (!sa_q && atan_swap_q)  q_res = Q80_PI_2 - z_abs;
-                else if (sa_q && atan_swap_q)   q_res = Q80_PI_2 + z_abs;
-                else                            q_res = Q80_PI   - z_abs;
+              2'd1: begin // FPATAN Vectoring CORDIC -> quadrant reconstruction via shared addA
                 fin_sgn_q <= sb_q;
                 fin_exp_q <= 18'sd0;
-                fin_mag_q <= {12'd0, q_res};
+                fin_mag_q <= {12'd0, addA_res_c};
                 st_q      <= ST_NORM;
               end
-              2'd2: begin // F2XM1 BKM E-mode: X = 2^|a|, F = X - 1
-                logic [83:0] f_pos;
-                f_pos = 84'(cx_q) - Q80_ONE;
+              2'd2: begin // F2XM1 BKM E-mode: X = 2^|a|, F = X - 1 via shared addA
                 if (!sa_q) begin
                   fin_sgn_q <= 1'b0;
                   fin_exp_q <= 18'sd0;
-                  fin_mag_q <= {12'd0, f_pos};
+                  fin_mag_q <= {12'd0, addA_res_c};
                   st_q      <= ST_NORM;
                 end else begin
-                  div_rem_q  <= {1'b0, f_pos};
+                  div_rem_q  <= {1'b0, addA_res_c};
                   div_den_q  <= {1'b0, 84'(cx_q)};
                   div_quot_q <= 81'd0;
                   div_cnt_q  <= 7'd81;
@@ -1253,13 +1363,11 @@ module x87_trans (
                   fin_exp_q <= 18'sd0;
                   fin_mag_q <= {log_e_q[15:0], z_frac};
                 end else begin
-                  logic [95:0] neg_tot;
                   logic [15:0] abs_e;
-                  abs_e   = 16'(-log_e_q);
-                  neg_tot = {abs_e, 80'd0} - {16'd0, z_frac};
+                  abs_e     = 16'(-log_e_q);
                   fin_sgn_q <= 1'b1;
                   fin_exp_q <= 18'sd0;
-                  fin_mag_q <= neg_tot;
+                  fin_mag_q <= {abs_e - {15'd0, (|z_frac)}, addA_res_c[79:0]};
                 end
                 st_q <= ST_NORM;
               end
@@ -1267,7 +1375,7 @@ module x87_trans (
           end
 
           // ------------------------------------------------------------------
-          // FPATAN Small-Ratio Quadrant Reconstruction
+          // FPATAN Small-Ratio Quadrant Reconstruction (uses serial ST_SHR_RUN + shared addA!)
           // ------------------------------------------------------------------
           ST_ATAN_QUAD: begin
             if (!sa_q && !atan_swap_q) begin
@@ -1277,39 +1385,57 @@ module x87_trans (
               st_q      <= ST_NORM;
             end else begin
               logic [17:0] neg_e;
-              logic [83:0] z_q, q_res;
               neg_e = -horn_exp_q;
-              z_q   = (neg_e >= 18'd82) ? 84'd0 : 84'(sh_r_out_c);
-              if (!sa_q && atan_swap_q)     q_res = Q80_PI_2 - z_q;
-              else if (sa_q && atan_swap_q) q_res = Q80_PI_2 + z_q;
-              else                          q_res = Q80_PI   - z_q;
-              fin_sgn_q <= sb_q;
-              fin_exp_q <= 18'sd0;
-              fin_mag_q <= {12'd0, q_res};
-              st_q      <= ST_NORM;
+              if (!sh_rdy_q && (neg_e < 18'd82)) begin
+                sh_r_q   <= cx_q;
+                sh_amt_q <= neg_e[6:0];
+                sh_stk_q <= 1'b0;
+                sh_ret_q <= ST_ATAN_QUAD;
+                st_q     <= ST_SHR_RUN;
+              end else begin
+                sh_rdy_q  <= 1'b0;
+                fin_sgn_q <= sb_q;
+                fin_exp_q <= 18'sd0;
+                fin_mag_q <= {12'd0, addA_res_c};
+                st_q      <= ST_NORM;
+              end
             end
           end
 
           // ------------------------------------------------------------------
-          // Shared 96-Bit Normalizer -> Single round_ext80 Rounder
+          // Serial 96-Bit Normalizer -> Serial Subnormal Shift -> Shared DS_ROUND
           // ------------------------------------------------------------------
           ST_NORM: begin
-            rnd_sgn_q  <= fin_sgn_q;
-            rnd_zero_q <= (fin_mag_q == 96'd0);
-            rnd_bexp_q <= norm_bexp;
-            rnd_grs_q  <= {norm_sh[95:32], norm_sh[31], norm_sh[30], |norm_sh[29:0]};
-            st_q       <= ST_ROUND_SH;
+            if (!norm_rdy_q) begin
+              norm_lz_q  <= 7'd0;
+              norm_ret_q <= ST_NORM;
+              st_q       <= ST_NORM_SH;
+            end else begin
+              norm_rdy_q <= 1'b0;
+              rnd_sgn_q  <= fin_sgn_q;
+              rnd_zero_q <= (fin_mag_q == 96'd0);
+              rnd_bexp_q <= norm_bexp;
+              rnd_grs_q  <= {fin_mag_q[95:32], fin_mag_q[31], fin_mag_q[30], |fin_mag_q[29:0]};
+              st_q       <= ST_ROUND_SH;
+            end
           end
 
           ST_ROUND_SH: begin
-            logic [66:0] sub_mask, sub_grs;
-            logic        lost;
-            sub_mask = (67'd1 << rnd_rsh_c[6:0]) - 67'd1;
-            lost     = (rnd_rsh_c >= 18'sd64) ? (|rnd_grs_q) : |(rnd_grs_q & sub_mask);
-            sub_grs  = sh_r_out_c[66:0] | {66'd0, lost};
-            if (rnd_bexp_q <= 18'sd0)
-              rnd_grs_q <= sub_grs;
-            st_q <= ST_ROUND;
+            if (!rnd_zero_q && (rnd_bexp_q <= 18'sd0) && (rnd_bexp_q > -18'sd64)) begin
+              if (!sh_rdy_q) begin
+                sh_r_q   <= $signed({17'd0, rnd_grs_q});
+                sh_amt_q <= rnd_rsh_c[6:0];
+                sh_stk_q <= 1'b0;
+                sh_ret_q <= ST_ROUND_SH;
+                st_q     <= ST_SHR_RUN;
+              end else begin
+                sh_rdy_q  <= 1'b0;
+                rnd_grs_q <= sh_r_q[66:0] | {66'd0, sh_stk_q};
+                st_q      <= ST_ROUND;
+              end
+            end else begin
+              st_q <= ST_ROUND;
+            end
           end
 
           ST_ROUND: begin
@@ -1317,10 +1443,15 @@ module x87_trans (
             r_exp_in = (rnd_bexp_q <= 18'sd0)     ? 16'd0 :
                        (rnd_bexp_q >= 18'sd32767) ? 16'd32767 : rnd_bexp_q[15:0];
             fpcc_out <= fin_fpcc_q;
-            if (rnd_zero_q || (rnd_bexp_q <= -18'sd64))
-              res <= {rnd_sgn_q, 79'd0};
-            else
-              res <= round_ext80(rnd_sgn_q, r_exp_in, rnd_grs_q, pc_q, rc_q);
+            if (rnd_zero_q || (rnd_bexp_q <= -18'sd64)) begin
+              res      <= {rnd_sgn_q, 79'd0};
+              need_rnd <= 1'b0;
+            end else begin
+              need_rnd    <= 1'b1;
+              rnd_sgn_out <= rnd_sgn_q;
+              rnd_exp_out <= r_exp_in;
+              rnd_grs_out <= rnd_grs_q;
+            end
             done <= 1'b1;
             st_q <= ST_IDLE;
           end

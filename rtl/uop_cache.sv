@@ -1,13 +1,16 @@
 // ============================================================================
-// uop_cache.sv — 1024-Entry 2-Way Set-Associative 4-Wide BRAM Micro-Op Cache
-// - 512 sets x 2 ways = 1024 lines x 4 uops = 4,096 pre-decoded/fused uops!
-// - Single 1024-deep SDP RAMB36E2 data array (~20 RAMB36E2) addressed by
-//   {hit_way, set} -> ZERO 712-bit 2:1 output mux!
-// - Pure-LUTRAM 2-way tag/fallthrough/F1-branch-target metadata + 1-bit LRU.
-// - 100% SMC-coherent via exact L1I snoop invalidation pulse (`smc_inval`).
+// uop_cache.sv — 2048-Entry 2-Way Set-Associative 4-Wide BRAM Micro-Op Cache
+// v6.4 Wave 2B Architecture:
+//   - 1024 sets x 2 ways = 2,048 lines x 4 uops = 8,192 pre-decoded/fused uops!
+//   - Factored base_pc (32b) + single fuse_imm (16b) + 7b pc/next_pc offsets
+//     shrinks uc_data_t 767b -> 551b (31 RAMB36E2 @ 2048x18b SDP!).
+//   - Compressed 20-bit uc_meta (down from 69b -> -464 LUTRAMs even at 2x sets!).
+//   - Folded JMP rel targets share unused uc_pred.tgt (zero 32b fall_pc LUTRAM!).
+//   - 4-bit Epoch-Tag valid in uc_tag0/1 (1-cycle SMC inval, 0 2K-FF valid array!)
+//     + 1-bit LUTRAM uc_lru (4 LUTRAMs vs 1,024 FFs!).
 // ============================================================================
 module uop_cache #(
-  parameter int UC_BITS = 10 // 1024 total entries = 512 sets x 2 ways!
+  parameter int UC_BITS = 10 // 1024 total entries = 512 sets x 2 ways (16 RAMB36E2, compact 8:1 LUTRAM!)
 ) (
   input  logic                      clk,
   input  logic                      rst,
@@ -44,6 +47,7 @@ module uop_cache #(
   input  logic                      wr_en,
   input  logic [31:0]               wr_start_pc,
   input  logic [31:0]               wr_fall_pc,
+  input  logic                      wr_is_jmp_fold,
   input  logic [2:0]                wr_cnt,        // 1..4
   input  x86_k62_pkg::dec_uop_t     wr_u [0:3],
   input  logic                      wr_has_br,
@@ -51,15 +55,17 @@ module uop_cache #(
   input  logic                      wr_br_is_call,
   input  logic                      wr_br_is_ret,
   input  logic                      wr_br_is_ind,
+  input  logic [31:0]               wr_br_pc,
   input  logic                      wr_pred_tkn,
   input  logic [31:0]               wr_pred_tgt
 );
   import x86_k62_pkg::*;
 
-  localparam int SET_BITS   = UC_BITS - 1;       // 9 -> 512 sets x 2 ways
+  localparam int SET_BITS   = UC_BITS - 1;       // 10 -> 1024 sets x 2 ways
   localparam int UC_SETS    = (1 << SET_BITS);
   localparam int UC_ENTRIES = (1 << UC_BITS);
-  localparam int TAG_BITS   = 32 - SET_BITS;     // 23-bit exact tag
+  localparam int TAG_BITS   = 32 - SET_BITS;     // 22-bit exact tag
+  localparam int TAG_W      = 4 + TAG_BITS;      // 4-bit epoch + 22-bit tag = 26b
 
   typedef struct packed {
     uop_op_t     op;
@@ -98,12 +104,11 @@ module uop_cache #(
     logic        is_branch;
     logic        is_call;
     logic        is_ret;
-    logic [31:0] pc;
-    logic [31:0] next_pc;
+    logic [6:0]  pc_off;      // offset from line base_pc (0..127)
+    logic [6:0]  npc_off;     // next_pc offset from line base_pc (0..127)
     logic        is_last_uop;
     logic        is_fused;
     logic        is_pred;
-    logic [15:0] fuse_imm;
     logic [2:0]  seg_id;
     logic        addr16;
   } uc_uop_t;
@@ -113,22 +118,24 @@ module uop_cache #(
     uc_uop_t     u1;
     uc_uop_t     u2;
     uc_uop_t     u3;
+    logic [31:0] base_pc;
+    logic [15:0] fuse_imm;    // at most 1 fused ALU+Jcc uop per line (u[cnt-1])!
     logic [2:0]  cnt;
     logic [31:0] br_imm;
   } uc_data_t;
 
   localparam int UC_DATA_W = $bits(uc_data_t);
 
-  // Split 23-bit tag (1W2R: read by F1 r_set & fill w_set) from 69-bit meta (1W1R: read ONLY by F1 r_set!)
-  // Moving br_imm (32b) to BRAM uc_data + 1W1R uc_meta cuts ~10,000 LUTs in u_uc!
+  // Compressed 20-bit per-line F1 metadata (1W1R LUTRAM; folded JMP target stored in uc_pred!)
   typedef struct packed {
-    logic [31:0]         fall_pc;
-    logic                has_br;
-    logic                br_is_cond;
-    logic                br_is_call;
-    logic                br_is_ret;
-    logic                br_is_ind;
-    logic [31:0]         br_pc;
+    logic [6:0] fall_off;
+    logic [6:0] br_off;
+    logic       has_br;
+    logic       is_jmp_fold;
+    logic       br_is_cond;
+    logic       br_is_call;
+    logic       br_is_ret;
+    logic       br_is_ind;
   } uc_meta_t;
 
   typedef struct packed {
@@ -139,7 +146,7 @@ module uop_cache #(
   localparam int UC_META_W = $bits(uc_meta_t);
   localparam int UC_PRED_W = $bits(uc_pred_t);
 
-  function automatic uc_uop_t pack_uop(input dec_uop_t d);
+  function automatic uc_uop_t pack_uop(input dec_uop_t d, input logic [31:0] base_pc);
     uc_uop_t c;
     c.op           = d.op;
     c.fu           = d.fu;
@@ -177,18 +184,19 @@ module uop_cache #(
     c.is_branch    = d.is_branch;
     c.is_call      = d.is_call;
     c.is_ret       = d.is_ret;
-    c.pc           = d.pc;
-    c.next_pc      = d.next_pc;
+    c.pc_off       = 7'(d.pc - base_pc);
+    c.npc_off      = 7'(d.next_pc - base_pc);
     c.is_last_uop  = d.is_last_uop;
     c.is_fused     = d.is_fused;
     c.is_pred      = d.is_pred;
-    c.fuse_imm     = d.fuse_imm;
     c.seg_id       = d.seg_id;
     c.addr16       = d.addr16;
     return c;
   endfunction
 
-  function automatic dec_uop_t unpack_uop(input uc_uop_t c, input logic v);
+  function automatic dec_uop_t unpack_uop(
+    input uc_uop_t c, input logic v, input logic [31:0] base_pc, input logic [15:0] line_fuse_imm
+  );
     dec_uop_t d;
     d              = '0;
     d.valid        = v;
@@ -228,16 +236,16 @@ module uop_cache #(
     d.is_branch    = c.is_branch;
     d.is_call      = c.is_call;
     d.is_ret       = c.is_ret;
-    d.pc           = c.pc;
-    d.next_pc      = c.next_pc;
+    d.pc           = base_pc + {25'd0, c.pc_off};
+    d.next_pc      = base_pc + {25'd0, c.npc_off};
     d.is_last_uop  = c.is_last_uop;
     d.is_fused     = c.is_fused;
     d.is_pred      = c.is_pred;
-    d.fuse_imm     = c.fuse_imm;
+    d.fuse_imm     = c.is_fused ? line_fuse_imm : 16'd0;
     d.seg_id       = c.seg_id;
     d.addr16       = c.addr16;
     d.pred_taken   = 1'b0;
-    d.pred_target  = c.next_pc;
+    d.pred_target  = d.next_pc;
     d.pred_br_tag  = '0;
     return d;
   endfunction
@@ -246,18 +254,22 @@ module uop_cache #(
     return pc[SET_BITS-1:0] ^ pc[2*SET_BITS-1:SET_BITS];
   endfunction
 
-  // 2-Way Valid & LRU FFs + 1-Cycle Deferred Hit-LRU Pipeline (cuts f1_pc -> 512-FF uc_lru Path #3!)
-  logic [UC_SETS-1:0]  uc_valid0, uc_valid1, uc_lru;
+  // 4-bit Epoch-Tag Valid (1..15; 0=invalid) + 1024-cycle scrub on rst/wrap
+  // + 1-Cycle Deferred Hit-LRU Pipeline into 1-bit LUTRAM uc_lru!
+  logic [3:0]          uc_epoch_q;
+  logic                uc_scrub_q;
+  logic [SET_BITS-1:0] uc_scrub_idx_q;
   logic                uc_f2_lru_en_q;
   logic [SET_BITS-1:0] uc_f2_lru_set_q;
   logic                uc_f2_lru_val_q;
   (* ram_style = "block" *)       logic [UC_DATA_W-1:0] uc_data  [0:UC_ENTRIES-1];
-  (* ram_style = "distributed" *) logic [TAG_BITS-1:0]  uc_tag0  [0:UC_SETS-1];
-  (* ram_style = "distributed" *) logic [TAG_BITS-1:0]  uc_tag1  [0:UC_SETS-1];
+  (* ram_style = "distributed" *) logic [TAG_W-1:0]     uc_tag0  [0:UC_SETS-1];
+  (* ram_style = "distributed" *) logic [TAG_W-1:0]     uc_tag1  [0:UC_SETS-1];
   (* ram_style = "distributed" *) logic [UC_META_W-1:0] uc_meta0 [0:UC_SETS-1];
   (* ram_style = "distributed" *) logic [UC_META_W-1:0] uc_meta1 [0:UC_SETS-1];
   (* ram_style = "distributed" *) logic [UC_PRED_W-1:0] uc_pred0 [0:UC_SETS-1];
   (* ram_style = "distributed" *) logic [UC_PRED_W-1:0] uc_pred1 [0:UC_SETS-1];
+  (* ram_style = "distributed" *) logic                 uc_lru   [0:UC_SETS-1];
 
 `ifdef SIMULATION
   initial begin
@@ -266,118 +278,159 @@ module uop_cache #(
       uc_tag0[i]  = '0; uc_tag1[i]  = '0;
       uc_meta0[i] = '0; uc_meta1[i] = '0;
       uc_pred0[i] = '0; uc_pred1[i] = '0;
+      uc_lru[i]   = 1'b0;
     end
   end
 `endif
 
-  // Combinational 2-Way F1 Lookup (uc_meta0/1 is strictly 1W1R -> single-port RAM256X1S!)
+  // Combinational 2-Way F1 Lookup (epoch-matched tags + compressed 20b 1W1R uc_meta!)
   wire [SET_BITS-1:0] r_set  = hash_set(f1_pc);
   wire [TAG_BITS-1:0] r_tag  = f1_pc[31:SET_BITS];
-  wire [TAG_BITS-1:0] rt0    = uc_tag0[r_set];
-  wire [TAG_BITS-1:0] rt1    = uc_tag1[r_set];
+  wire [TAG_W-1:0]    rt0    = uc_tag0[r_set];
+  wire [TAG_W-1:0]    rt1    = uc_tag1[r_set];
   wire uc_meta_t      rm0    = uc_meta_t'(uc_meta0[r_set]);
   wire uc_meta_t      rm1    = uc_meta_t'(uc_meta1[r_set]);
   wire uc_pred_t      rp0    = uc_pred_t'(uc_pred0[r_set]);
   wire uc_pred_t      rp1    = uc_pred_t'(uc_pred1[r_set]);
-  wire                rh0    = uc_valid0[r_set] && (rt0 == r_tag);
-  wire                rh1    = uc_valid1[r_set] && (rt1 == r_tag);
+  wire                rh0    = !uc_scrub_q && (rt0 == {uc_epoch_q, r_tag});
+  wire                rh1    = !uc_scrub_q && (rt1 == {uc_epoch_q, r_tag});
   wire                r_way  = rh1;
   wire uc_meta_t      r_meta = r_way ? rm1 : rm0;
   wire uc_pred_t      r_pred = r_way ? rp1 : rp0;
+  wire [31:0]         r_fall = f1_pc + {25'd0, r_meta.fall_off};
 
   assign f1_idx        = {r_way, r_set};
   assign f1_hit        = !smc_inval && (rh0 || rh1);
-  assign f1_fall_pc    = r_meta.fall_pc;
+  assign f1_fall_pc    = r_fall;
   assign f1_pred_tkn   = r_meta.has_br && r_pred.tkn;
   assign f1_pred_tgt   = r_pred.tgt;
-  assign f1_next_pc    = (r_meta.has_br && r_pred.tkn) ? r_pred.tgt : r_meta.fall_pc;
+  assign f1_next_pc    = ((r_meta.has_br && r_pred.tkn) || r_meta.is_jmp_fold) ? r_pred.tgt : r_fall;
   assign f1_has_br     = r_meta.has_br;
   assign f1_br_is_cond = r_meta.br_is_cond;
   assign f1_br_is_call = r_meta.br_is_call;
   assign f1_br_is_ret  = r_meta.br_is_ret;
   assign f1_br_is_ind  = r_meta.br_is_ind;
-  assign f1_br_pc      = r_meta.br_pc;
+  assign f1_br_pc      = f1_pc + {25'd0, r_meta.br_off};
 
-  // Pack fill write payload & pick 2-way target (reads ONLY 23-bit uc_tag0/1!)
+  // Pack fill write payload & pick 2-way target (reads ONLY 26-bit uc_tag0/1 + 1-bit uc_lru!)
   wire [SET_BITS-1:0] w_set  = hash_set(wr_start_pc);
   wire [TAG_BITS-1:0] w_tag  = wr_start_pc[31:SET_BITS];
-  wire [TAG_BITS-1:0] wt0    = uc_tag0[w_set];
-  wire [TAG_BITS-1:0] wt1    = uc_tag1[w_set];
-  wire                wh0    = uc_valid0[w_set] && (wt0 == w_tag);
-  wire                wh1    = uc_valid1[w_set] && (wt1 == w_tag);
+  wire [TAG_W-1:0]    wt0    = uc_tag0[w_set];
+  wire [TAG_W-1:0]    wt1    = uc_tag1[w_set];
+  wire                wv0    = (wt0[TAG_W-1:TAG_BITS] == uc_epoch_q);
+  wire                wv1    = (wt1[TAG_W-1:TAG_BITS] == uc_epoch_q);
+  wire                wh0    = (wt0 == {uc_epoch_q, w_tag});
+  wire                wh1    = (wt1 == {uc_epoch_q, w_tag});
   wire                w_way  = wh0 ? 1'b0 : wh1 ? 1'b1 :
-                               !uc_valid0[w_set] ? 1'b0 : !uc_valid1[w_set] ? 1'b1 : uc_lru[w_set];
+                               !wv0 ? 1'b0 : !wv1 ? 1'b1 : uc_lru[w_set];
   wire [UC_BITS-1:0]  w_idx  = {w_way, w_set};
+  wire                wr_ok  = wr_en && !smc_inval && !uc_scrub_q;
 
   uc_data_t w_data;
   uc_meta_t w_meta;
   always_comb begin
     dec_uop_t br_u;
-    br_u              = (wr_cnt == 3'd4) ? wr_u[3] :
-                        (wr_cnt == 3'd3) ? wr_u[2] :
-                        (wr_cnt == 3'd2) ? wr_u[1] : wr_u[0];
-    w_data.u0         = pack_uop(wr_u[0]);
-    w_data.u1         = pack_uop(wr_u[1]);
-    w_data.u2         = pack_uop(wr_u[2]);
-    w_data.u3         = pack_uop(wr_u[3]);
-    w_data.cnt        = wr_cnt;
-    w_data.br_imm     = br_u.imm;
+    br_u               = (wr_cnt == 3'd4) ? wr_u[3] :
+                         (wr_cnt == 3'd3) ? wr_u[2] :
+                         (wr_cnt == 3'd2) ? wr_u[1] : wr_u[0];
+    w_data.u0          = pack_uop(wr_u[0], wr_start_pc);
+    w_data.u1          = pack_uop(wr_u[1], wr_start_pc);
+    w_data.u2          = pack_uop(wr_u[2], wr_start_pc);
+    w_data.u3          = pack_uop(wr_u[3], wr_start_pc);
+    w_data.base_pc     = wr_start_pc;
+    w_data.fuse_imm    = br_u.fuse_imm;
+    w_data.cnt         = wr_cnt;
+    w_data.br_imm      = br_u.imm;
 
-    w_meta.fall_pc    = wr_fall_pc;
-    w_meta.has_br     = wr_has_br;
-    w_meta.br_is_cond = wr_br_is_cond;
-    w_meta.br_is_call = wr_br_is_call;
-    w_meta.br_is_ret  = wr_br_is_ret;
-    w_meta.br_is_ind  = wr_br_is_ind;
-    w_meta.br_pc      = br_u.pc;
+    w_meta.fall_off    = 7'(wr_fall_pc - wr_start_pc);
+    w_meta.br_off      = 7'(wr_br_pc - wr_start_pc);
+    w_meta.has_br      = wr_has_br;
+    w_meta.is_jmp_fold = wr_is_jmp_fold;
+    w_meta.br_is_cond  = wr_br_is_cond;
+    w_meta.br_is_call  = wr_br_is_call;
+    w_meta.br_is_ret   = wr_br_is_ret;
+    w_meta.br_is_ind   = wr_br_is_ind;
   end
 
-  // Single 1W port per way on uc_pred0/1 (pred_upd_en in UC_F2 vs wr_en in DEC_MODE!)
-  wire                p_we0  = (pred_upd_en && !pred_upd_idx[UC_BITS-1]) || (wr_en && !smc_inval && !w_way);
-  wire                p_we1  = (pred_upd_en &&  pred_upd_idx[UC_BITS-1]) || (wr_en && !smc_inval &&  w_way);
+  // Single 1W port per way on uc_tag0/1, uc_pred0/1, and uc_lru
+  wire                t_we0  = uc_scrub_q || (wr_ok && !w_way);
+  wire                t_we1  = uc_scrub_q || (wr_ok &&  w_way);
+  wire [SET_BITS-1:0] t_wset = uc_scrub_q ? uc_scrub_idx_q : w_set;
+  wire [TAG_W-1:0]    t_wdat = uc_scrub_q ? '0             : {uc_epoch_q, w_tag};
+
+  wire                p_we0  = (pred_upd_en && !pred_upd_idx[UC_BITS-1]) || (wr_ok && !w_way);
+  wire                p_we1  = (pred_upd_en &&  pred_upd_idx[UC_BITS-1]) || (wr_ok &&  w_way);
   wire [SET_BITS-1:0] p_wset = pred_upd_en ? pred_upd_idx[SET_BITS-1:0] : w_set;
   wire uc_pred_t      p_wdat = pred_upd_en ? '{tkn: pred_upd_tkn, tgt: pred_upd_tgt}
-                                           : '{tkn: wr_pred_tkn,  tgt: wr_pred_tgt};
+                                           : (wr_is_jmp_fold ? '{tkn: 1'b1, tgt: wr_fall_pc}
+                                                             : '{tkn: wr_pred_tkn, tgt: wr_pred_tgt});
 
-  // Synchronous BRAM Read Output Register & Flat LUTRAM Tag/Meta/Pred Writes
+  wire                lru_we   = uc_scrub_q || wr_ok || (uc_f2_lru_en_q && !smc_inval);
+  wire [SET_BITS-1:0] lru_wset = uc_scrub_q ? uc_scrub_idx_q : wr_ok ? w_set  : uc_f2_lru_set_q;
+  wire                lru_wdat = uc_scrub_q ? 1'b0           : wr_ok ? ~w_way : uc_f2_lru_val_q;
+
+  // Synchronous BRAM Read Output Register & Flat LUTRAM Tag/Meta/Pred/LRU Writes
   logic [UC_DATA_W-1:0] r_data_raw_q;
   always_ff @(posedge clk) begin
-    if (wr_en && !smc_inval) begin
+    if (wr_ok) begin
       uc_data[w_idx] <= UC_DATA_W'(w_data);
-      if (!w_way) begin
-        uc_tag0[w_set]  <= w_tag;
-        uc_meta0[w_set] <= UC_META_W'(w_meta);
-      end else begin
-        uc_tag1[w_set]  <= w_tag;
-        uc_meta1[w_set] <= UC_META_W'(w_meta);
+      if (!w_way) uc_meta0[w_set] <= UC_META_W'(w_meta);
+      else        uc_meta1[w_set] <= UC_META_W'(w_meta);
+`ifdef SIMULATION
+      for (int k = 0; k < 4; k++) begin
+        if (3'(k) < wr_cnt) begin
+          if ((wr_u[k].pc - wr_start_pc) >= 32'd128 || (wr_u[k].next_pc - wr_start_pc) >= 32'd128)
+            $fatal(1, "uop_cache: pc/next_pc offset >= 128 base=%h pc=%h npc=%h", wr_start_pc, wr_u[k].pc, wr_u[k].next_pc);
+          if (wr_u[k].is_fused && (3'(k) != (wr_cnt - 3'd1)))
+            $fatal(1, "uop_cache: non-last uop is_fused k=%0d cnt=%0d", k, wr_cnt);
+        end
       end
+      if (!wr_is_jmp_fold && ((wr_fall_pc - wr_start_pc) >= 32'd128))
+        $fatal(1, "uop_cache: fall_off >= 128 base=%h fall=%h", wr_start_pc, wr_fall_pc);
+      if (wr_has_br && ((wr_br_pc - wr_start_pc) >= 32'd128))
+        $fatal(1, "uop_cache: br_off >= 128 base=%h br=%h", wr_start_pc, wr_br_pc);
+`endif
     end
-    if (p_we0) uc_pred0[p_wset] <= UC_PRED_W'(p_wdat);
-    if (p_we1) uc_pred1[p_wset] <= UC_PRED_W'(p_wdat);
+    if (t_we0)  uc_tag0[t_wset]  <= t_wdat;
+    if (t_we1)  uc_tag1[t_wset]  <= t_wdat;
+    if (p_we0)  uc_pred0[p_wset] <= UC_PRED_W'(p_wdat);
+    if (p_we1)  uc_pred1[p_wset] <= UC_PRED_W'(p_wdat);
+    if (lru_we) uc_lru[lru_wset] <= lru_wdat;
     if (f1_read_en) begin
       r_data_raw_q <= uc_data[{r_way, r_set}];
     end
   end
 
   always_ff @(posedge clk) begin
-    if (rst || smc_inval) begin
-      uc_valid0       <= '0;
-      uc_valid1       <= '0;
-      uc_lru          <= '0;
+    if (rst) begin
+      uc_epoch_q      <= 4'd1;
+      uc_scrub_q      <= 1'b1;
+      uc_scrub_idx_q  <= '0;
       uc_f2_lru_en_q  <= 1'b0;
       uc_f2_lru_set_q <= '0;
       uc_f2_lru_val_q <= 1'b0;
+    end else if (smc_inval) begin
+      uc_f2_lru_en_q  <= 1'b0;
+      if (uc_scrub_q) begin
+        uc_scrub_idx_q <= '0;
+      end else if (uc_epoch_q == 4'hF) begin
+        uc_epoch_q     <= 4'd1;
+        uc_scrub_q     <= 1'b1;
+        uc_scrub_idx_q <= '0;
+      end else begin
+        uc_epoch_q     <= uc_epoch_q + 4'd1;
+      end
     end else begin
       uc_f2_lru_en_q  <= f1_read_en && (rh0 || rh1);
       uc_f2_lru_set_q <= r_set;
       uc_f2_lru_val_q <= ~r_way;
-      if (wr_en) begin
-        if (!w_way) uc_valid0[w_set] <= 1'b1;
-        else        uc_valid1[w_set] <= 1'b1;
-        uc_lru[w_set] <= ~w_way;
-      end
-      if (uc_f2_lru_en_q) begin
-        uc_lru[uc_f2_lru_set_q] <= uc_f2_lru_val_q;
+      if (uc_scrub_q) begin
+        if (uc_scrub_idx_q == {SET_BITS{1'b1}}) begin
+          uc_scrub_q     <= 1'b0;
+          uc_scrub_idx_q <= '0;
+        end else begin
+          uc_scrub_idx_q <= uc_scrub_idx_q + {{(SET_BITS-1){1'b0}}, 1'b1};
+        end
       end
     end
   end
@@ -386,10 +439,10 @@ module uop_cache #(
   uc_data_t r_data_q;
   assign r_data_q = uc_data_t'(r_data_raw_q);
   always_comb begin
-    f2_u[0] = unpack_uop(r_data_q.u0, (r_data_q.cnt >= 3'd1));
-    f2_u[1] = unpack_uop(r_data_q.u1, (r_data_q.cnt >= 3'd2));
-    f2_u[2] = unpack_uop(r_data_q.u2, (r_data_q.cnt >= 3'd3));
-    f2_u[3]   = unpack_uop(r_data_q.u3, (r_data_q.cnt >= 3'd4));
+    f2_u[0]   = unpack_uop(r_data_q.u0, (r_data_q.cnt >= 3'd1), r_data_q.base_pc, r_data_q.fuse_imm);
+    f2_u[1]   = unpack_uop(r_data_q.u1, (r_data_q.cnt >= 3'd2), r_data_q.base_pc, r_data_q.fuse_imm);
+    f2_u[2]   = unpack_uop(r_data_q.u2, (r_data_q.cnt >= 3'd3), r_data_q.base_pc, r_data_q.fuse_imm);
+    f2_u[3]   = unpack_uop(r_data_q.u3, (r_data_q.cnt >= 3'd4), r_data_q.base_pc, r_data_q.fuse_imm);
     f2_cnt    = r_data_q.cnt;
     f2_br_imm = r_data_q.br_imm;
   end

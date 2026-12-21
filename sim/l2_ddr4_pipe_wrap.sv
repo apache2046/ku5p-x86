@@ -44,15 +44,17 @@ module l2_ddr4_pipe_wrap (
   logic [255:0] cpu_mem_wdata, cpu_mem_rdata;
 
   logic [31:0]  unused_l2_hits, unused_l2_misses;
-  logic         unused_l2_pmu;
+  logic         unused_l2_pmu, unused_d_pf_miss;
   l2_uram_cache u_l2 (
     .clk             (soc_clk),
     .rst             (soc_rst),
     .d_req           (d_req),
     .d_wr            (d_wr),
+    .d_is_pf         (1'b0),
     .d_addr          (d_addr),
     .d_wdata         (d_wdata),
     .d_ack           (d_ack),
+    .d_pf_miss       (unused_d_pf_miss),
     .d_rdata         (d_rdata),
     .hum_pf_valid    (hum_pf_valid),
     .hum_pf_addr     (hum_pf_addr),

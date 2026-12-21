@@ -30,17 +30,17 @@ package x86_k62_pkg;
   localparam int unsigned IQ_ALU0_SZ  = 8;
   localparam int unsigned IQ_ALU1_SZ  = 8;
   localparam int unsigned IQ_ALU2_SZ  = 8;
-  localparam int unsigned IQ_FP_SZ    = 8;
+  localparam int unsigned IQ_FP_SZ    = 4;
   localparam int unsigned LQ_SIZE     = 16;
   localparam int unsigned LQ_BITS     = 4;
   localparam int unsigned SQ_SIZE     = 16;
   localparam int unsigned SQ_BITS     = 4;
 
-  // Branch Predictor parameters (BRAM 6-Table 128-bit TAGE-SC + 64-Loop + 3-Level ITTAGE + 32-LL-RAS!)
+  // Branch Predictor parameters (BRAM 7-Table 128-bit TAGE-SC-L + 4-Level ITTAGE + 32-Circ-RAS!)
   localparam int unsigned GHR_BITS    = 128;
-  localparam int unsigned PHT_BITS    = 12;  // 4096-entry Base Bimodal T0 (BRAM)
+  localparam int unsigned PHT_BITS    = 13;  // 8192-entry Base Bimodal T0 (1x RAMB18E2 TDP)
   localparam int unsigned BR_TAG_BITS = 5;   // 32-entry BPU snapshot buffer
-  localparam int unsigned RAS_SIZE    = 32;  // 32-entry Linked-List RAS (zero wrong-path corruption!)
+  localparam int unsigned RAS_SIZE    = 32;  // 32-entry Circular Stack RAS w/ Skadron TOS-val repair
   localparam int unsigned RAS_BITS    = 5;
 
   // Architectural register indices
@@ -409,8 +409,11 @@ package x86_k62_pkg;
     else if (u.fu == FU_LD)                            m.qtype = 4'd2;
     else if (u.fu == FU_ST)                            m.qtype = 4'd5;
     else if (u.fu == FU_FP)                            m.qtype = is_fp_p1 ? 4'd7 : 4'd3;
-    else if (u.op inside {UOP_FP_FLDCW, UOP_FP_FNSTCW, UOP_RCL, UOP_RCR,
-                          UOP_CLC, UOP_STC, UOP_CMC, UOP_BCD}) m.qtype = 4'd6;
+    else if ((u.op inside {UOP_FP_FLDCW, UOP_FP_FNSTCW, UOP_RCL, UOP_RCR,
+                           UOP_ROL, UOP_ROR, UOP_LAHF, UOP_SAHF, UOP_XCHG_HL,
+                           UOP_CLC, UOP_STC, UOP_CMC, UOP_BCD}) ||
+             ((u.op inside {UOP_SHL, UOP_SHR}) && u.has_base) ||
+             ((u.op == UOP_CDQ) && (u.cc[2:0] != 3'd0))) m.qtype = 4'd6;
     else                                               m.qtype = 4'd8;
     return m;
   endfunction

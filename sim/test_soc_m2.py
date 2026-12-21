@@ -511,8 +511,8 @@ pm32_lfb:
     mov esi, msg_lfb
     call puts_e9_32
 
-    ; Wait ~3M cycles (~2 full 60Hz frames) so S3 rasterizer captures 640x480 LFB output!
-    mov ecx, 1500000
+    ; Wait >=3.5M cycles (>2 full 60Hz frames even at 1.0 cyc/iter fused DEC+JNZ!)
+    mov ecx, 3500000
 .vid_spin:
     dec ecx
     jnz .vid_spin

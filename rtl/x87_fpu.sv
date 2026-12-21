@@ -608,9 +608,12 @@ module x87_fpu (
   wire                   is_p1_trans_req = req1_valid && (req1_op == UOP_FP_MISC) && req1_cc[3];
 
   // Shared Full x87 Remainder & Transcendental Sub-Engine (0 DSPs, <=0.5 ULP64!)
-  logic        trans_done;
+  // v6.4: shares DS_ROUND round_ext80() with FDIV/FSQRT (-450 LUTs!)
+  logic        trans_done, trans_need_rnd, trans_rnd_sgn;
   logic [79:0] trans_res;
   logic [3:0]  trans_fpcc;
+  logic [15:0] trans_rnd_exp;
+  logic [66:0] trans_rnd_grs;
   wire         trans_start = (ds_st == DS_IDLE) && is_p1_trans_req && !(flush && flush_mask[req1_rob_idx]);
   wire         trans_abort = (ds_st == DS_TRANS) && flush && flush_mask[ds_meta.rob_idx];
 
@@ -619,9 +622,13 @@ module x87_fpu (
     .start(trans_start), .op_sel(req1_cc[2:0]),
     .pc_mode(pc1_mode), .rc_mode(rc1_mode),
     .fa(f1_fa), .fb(f1_fb),
-    .done(trans_done), .res(trans_res), .fpcc_out(trans_fpcc)
+    .done(trans_done), .res(trans_res), .fpcc_out(trans_fpcc),
+    .need_rnd(trans_need_rnd), .rnd_sgn_out(trans_rnd_sgn),
+    .rnd_exp_out(trans_rnd_exp), .rnd_grs_out(trans_rnd_grs)
   );
-  logic               ds_sticky_q, ds_uf_q;
+  logic               ds_sticky_q, ds_rbit_q, ds_uf_q;
+  logic               ds_is_trans_rnd_q;
+  logic [3:0]         ds_trans_fpcc_q;
   logic               ds_rc_pend_q; // 1-cycle deferred FSQRT -> rc_b install from pure FF ds_wb.fdata!
   logic [14:0]        ds_rc_exp_q;
   logic signed [17:0] ds_exp;
@@ -635,10 +642,25 @@ module x87_fpu (
   logic signed [68:0] ds_rem69_q; // 1-cycle split between ga_prod & signed rem adjust!
   fp_cdb_t            ds_wb;
 
-  // Shared single clz64 + barrel shifter for rare subnormal FDIV/FSQRT (-700 LUTs & 0 CLZ on rom_addr!)
-  wire [63:0] sub_in   = (!ds_ash[63]) ? ds_ash[63:0] : ds_b;
-  wire [5:0]  sub_lz   = clz64(sub_in);
-  wire [63:0] sub_norm = sub_in << sub_lz;
+  // v6.4 Shared single clz64 + 64b left-shifter & single 64b right-shifter across
+  // DS_SUBNORM + DS_MISC_UNP + DS_MISC_FRND + DS_MISC (-2.0K LUTs, 0 extra cycles!)
+  wire [63:0]         fx_em_c     = {46'd0, ds_misc_ea_q[17] ? 18'(-ds_misc_ea_q) : ds_misc_ea_q};
+  wire [63:0]         sub_in      = (ds_st == DS_MISC_UNP) ? ds_misc_a[63:0] :
+                                    (ds_st == DS_MISC)     ? ((ds_misc_cc == 2'd0) ? ds_misc_imp_q[63:0] : fx_em_c) :
+                                    (!ds_ash[63]           ? ds_ash[63:0] : ds_b);
+  wire [5:0]          sub_lz      = clz64(sub_in);
+  wire [5:0]          sub_sh_amt  = ((ds_st == DS_MISC) && (ds_misc_cc == 2'd0)) ? ds_misc_fb_q : sub_lz;
+  wire [63:0]         sub_norm    = sub_in << sub_sh_amt;
+
+  wire signed [17:0]  misc_eb_unb_c = $signed({3'b0, ds_misc_b[78:64]}) - 18'sd16383;
+  wire signed [17:0]  misc_new_eb_c = ds_misc_ea_q + 18'sd16383 + ds_misc_ksc_q;
+  wire signed [17:0]  misc_rsh_s_c  = 18'sd1 - misc_new_eb_c;
+  wire [5:0]          misc_fb_c     = 6'd63 - ds_misc_ea_q[5:0];
+  wire [63:0]         misc_rsh_in_c = (ds_st == DS_MISC_UNP) ? ds_misc_b[63:0] : ds_misc_ma_q;
+  wire [5:0]          misc_rsh_am_c = (ds_st == DS_MISC_UNP)  ? (6'd63 - misc_eb_unb_c[5:0]) :
+                                      (ds_st == DS_MISC_FRND) ? misc_fb_c : misc_rsh_s_c[5:0];
+  wire [63:0]         misc_rsh_out  = misc_rsh_in_c >> misc_rsh_am_c;
+  wire [6:0]          misc_ma_tz_c  = ctz64_p3(ds_misc_ma_q);
 
   always_comb begin
     logic signed [17:0] sub_unb;
@@ -767,9 +789,12 @@ module x87_fpu (
       ds_wb.valid <= 1'b0; ds_wb.prd_en <= 1'b0; ds_wb.prd2_en <= 1'b0; ds_wb.fp_writes_cc <= 1'b0;
       ds_wb.fpcc <= '0; ds_wb.fpcc_dst <= '0; ds_wb.prd <= '0; ds_wb.idata <= '0; ds_wb.prd2 <= '0; ds_wb.idata2 <= '0;
       rc_ptr       <= 2'd0;
-      ds_rc_hit_q  <= 1'b0;
-      ds_rc_pend_q <= 1'b0;
-      ds_rc_exp_q  <= 15'd0;
+      ds_rc_hit_q       <= 1'b0;
+      ds_rc_pend_q      <= 1'b0;
+      ds_rc_exp_q       <= 15'd0;
+      ds_rbit_q         <= 1'b0;
+      ds_is_trans_rnd_q <= 1'b0;
+      ds_trans_fpcc_q   <= 4'd0;
       for (int k = 0; k < 4; k++) begin
         rc_v[k] <= 1'b0;
         rc_b[k] <= 64'd0;
@@ -906,15 +931,28 @@ module x87_fpu (
           if (flush && flush_mask[ds_meta.rob_idx]) begin
             ds_st <= DS_IDLE;
           end else if (trans_done) begin
-            ds_wb.valid        <= 1'b1;
-            ds_wb.rob_idx      <= ds_meta.rob_idx;
-            ds_wb.fprd         <= ds_meta.fprd;
-            ds_wb.fprd_en      <= ds_meta.fprd_en;
-            ds_wb.fdata        <= trans_res;
-            ds_wb.fpcc_dst     <= ds_fpcc_dst_q;
-            ds_wb.fp_writes_cc <= ds_fp_writes_cc_q;
-            ds_wb.fpcc         <= trans_fpcc;
-            ds_st              <= DS_IDLE;
+            if (trans_need_rnd) begin
+              ds_sgn            <= trans_rnd_sgn;
+              ds_exp            <= {2'b0, trans_rnd_exp};
+              ds_quot           <= trans_rnd_grs[66:2];
+              ds_sticky_q       <= trans_rnd_grs[1];
+              ds_rbit_q         <= trans_rnd_grs[0];
+              ds_uf_q           <= 1'b0;
+              ds_is_sqrt        <= 1'b0;
+              ds_is_trans_rnd_q <= 1'b1;
+              ds_trans_fpcc_q   <= trans_fpcc;
+              ds_st             <= DS_ROUND;
+            end else begin
+              ds_wb.valid        <= 1'b1;
+              ds_wb.rob_idx      <= ds_meta.rob_idx;
+              ds_wb.fprd         <= ds_meta.fprd;
+              ds_wb.fprd_en      <= ds_meta.fprd_en;
+              ds_wb.fdata        <= trans_res;
+              ds_wb.fpcc_dst     <= ds_fpcc_dst_q;
+              ds_wb.fp_writes_cc <= ds_fp_writes_cc_q;
+              ds_wb.fpcc         <= trans_fpcc;
+              ds_st              <= DS_IDLE;
+            end
           end
         end
 
@@ -922,23 +960,16 @@ module x87_fpu (
           if (flush && flush_mask[ds_meta.rob_idx]) begin
             ds_st <= DS_IDLE;
           end else begin
-            logic [5:0]         lza;
-            logic signed [17:0] eb_unb;
-            logic [63:0]        kb_mag;
-            lza = clz64(ds_misc_a[63:0]);
-            ds_misc_ma_q <= ds_misc_a[63:0] << lza;
+            // Share sub_lz/sub_norm & misc_rsh_out (-2.0K LUTs, 0 extra cycles!)
+            ds_misc_ma_q <= sub_norm;
             ds_misc_ea_q <= $signed({3'b0, (ds_misc_a[78:64] == 15'd0) ? 15'd1 : ds_misc_a[78:64]})
-                            - 18'sd16383 - $signed({12'd0, lza});
-            // C15: Pre-compute FSCALE k_sc in parallel during DS_MISC_UNP (+2.5 ns, 0 extra cycles!)
-            eb_unb = $signed({3'b0, ds_misc_b[78:64]}) - 18'sd16383;
-            if (is_zero(ds_misc_b) || (eb_unb < 18'sd0))
+                            - 18'sd16383 - $signed({12'd0, sub_lz});
+            if (is_zero(ds_misc_b) || (misc_eb_unb_c < 18'sd0))
               ds_misc_ksc_q <= 18'sd0;
-            else if (eb_unb >= 18'sd16)
+            else if (misc_eb_unb_c >= 18'sd16)
               ds_misc_ksc_q <= ds_misc_b[79] ? -18'sd40000 : 18'sd40000;
-            else begin
-              kb_mag = ds_misc_b[63:0] >> (6'd63 - eb_unb[5:0]);
-              ds_misc_ksc_q <= ds_misc_b[79] ? -$signed({2'b0, kb_mag[15:0]}) : $signed({2'b0, kb_mag[15:0]});
-            end
+            else
+              ds_misc_ksc_q <= ds_misc_b[79] ? -$signed({2'b0, misc_rsh_out[15:0]}) : $signed({2'b0, misc_rsh_out[15:0]});
             ds_st <= (ds_misc_cc == 2'd0) ? DS_MISC_FRND : DS_MISC;
           end
         end
@@ -947,19 +978,17 @@ module x87_fpu (
           if (flush && flush_mask[ds_meta.rob_idx]) begin
             ds_st <= DS_IDLE;
           end else begin
-            logic [5:0]  fb;
             logic [63:0] im;
             logic        sa, odd, g, st, inc;
             sa  = ds_misc_a[79];
-            fb  = 6'd63 - ds_misc_ea_q[5:0];
-            im  = ds_misc_ma_q >> fb;
+            im  = misc_rsh_out;
             odd = im[0];
-            g   = ds_misc_ma_q[fb - 6'd1];
-            st  = (fb == 6'd1) ? 1'b0 : |(ds_misc_ma_q << (7'd65 - {1'b0, fb}));
+            g   = ds_misc_ma_q[misc_fb_c - 6'd1];
+            st  = (misc_ma_tz_c < ({1'b0, misc_fb_c} + 7'd2));
             inc = (ds_meta.rc == 2'd0) ? (g & (odd | st)) :
                   (ds_meta.rc == 2'd1) ? (sa & (g | st)) :
                   (ds_meta.rc == 2'd2) ? (~sa & (g | st)) : 1'b0;
-            ds_misc_fb_q  <= fb;
+            ds_misc_fb_q  <= misc_fb_c;
             ds_misc_imp_q <= {1'b0, im} + {64'd0, inc};
             ds_st         <= DS_MISC;
           end
@@ -977,7 +1006,7 @@ module x87_fpu (
             ea_unb  = ds_misc_ea_q;
             mres    = ds_misc_a;
             case (ds_misc_cc)
-              2'd0: begin // FRNDINT (respecting ds_meta.rc)
+              2'd0: begin // FRNDINT (respecting ds_meta.rc; shares sub_norm left-shifter!)
                 if (is_nan(ds_misc_a)) begin
                   mres = ds_misc_a | 80'h0000_4000_0000_0000_0000;
                 end else if (is_inf(ds_misc_a) || is_zero(ds_misc_a) || (ea_unb >= 18'sd63)) begin
@@ -991,35 +1020,25 @@ module x87_fpu (
                         (ds_meta.rc == 2'd2) ? (~sa & (g | st)) : 1'b0;
                   mres = inc ? {sa, 15'h3FFF, 64'h8000_0000_0000_0000} : {sa, 79'd0};
                 end else begin
-                  logic [63:0] im_sh;
-                  im_sh = ds_misc_imp_q[63:0] << ds_misc_fb_q;
-                  if (ds_misc_imp_q[64] || (im_sh == 64'd0))
+                  if (ds_misc_imp_q[64] || (sub_norm == 64'd0))
                     mres = {sa, 15'(ea_unb + 18'sd16384), 64'h8000_0000_0000_0000};
                   else
-                    mres = {sa, 15'(ea_unb + 18'sd16383), im_sh};
+                    mres = {sa, 15'(ea_unb + 18'sd16383), sub_norm};
                 end
               end
-              2'd1: begin // FXTRACT_EXP -> unbiased exponent as ext80
+              2'd1: begin // FXTRACT_EXP -> unbiased exponent as ext80 (shares sub_lz/sub_norm!)
                 if (is_nan(ds_misc_a))       mres = ds_misc_a | 80'h0000_4000_0000_0000_0000;
                 else if (is_inf(ds_misc_a))  mres = {1'b0, 15'h7FFF, 64'h8000_0000_0000_0000};
                 else if (is_zero(ds_misc_a)) mres = {1'b1, 15'h7FFF, 64'h8000_0000_0000_0000};
                 else if (ea_unb == 18'sd0)   mres = 80'd0;
-                else begin
-                  logic        es;
-                  logic [63:0] em;
-                  logic [5:0]  ez;
-                  es   = ea_unb[17];
-                  em   = {46'd0, es ? 18'(-ea_unb) : ea_unb};
-                  ez   = clz64(em);
-                  mres = {es, 15'(15'd16446 - {9'd0, ez}), em << ez};
-                end
+                else                         mres = {ea_unb[17], 15'(15'd16446 - {9'd0, sub_lz}), sub_norm};
               end
               2'd2: begin // FXTRACT_SIG -> [1.0, 2.0) normalized significand
                 if (is_nan(ds_misc_a))                           mres = ds_misc_a | 80'h0000_4000_0000_0000_0000;
                 else if (is_inf(ds_misc_a) || is_zero(ds_misc_a)) mres = ds_misc_a;
                 else                                             mres = {sa, 15'h3FFF, ma_norm};
               end
-              default: begin // cc=3: FSCALE (a * 2^trunc(b))
+              default: begin // cc=3: FSCALE (a * 2^trunc(b); shares misc_rsh_out!)
                 if (is_nan(ds_misc_a) || is_nan(ds_misc_b)) begin
                   mres = pick_nan(ds_misc_a, ds_misc_b, 1'b0);
                 end else if (is_inf(ds_misc_b)) begin
@@ -1030,17 +1049,12 @@ module x87_fpu (
                 end else if (is_zero(ds_misc_a) || is_inf(ds_misc_a)) begin
                   mres = ds_misc_a;
                 end else begin
-                  logic signed [17:0] new_eb;
-                  new_eb = ea_unb + 18'sd16383 + ds_misc_ksc_q;
-                  if (new_eb >= 18'sd32767)
+                  if (misc_new_eb_c >= 18'sd32767)
                     mres = {sa, 15'h7FFF, 64'h8000_0000_0000_0000};
-                  else if (new_eb <= 18'sd0) begin
-                    logic signed [17:0] rsh_s;
-                    rsh_s = 18'sd1 - new_eb;
-                    mres  = (rsh_s >= 18'sd64) ? {sa, 79'd0} : {sa, 15'd0, ma_norm >> rsh_s[5:0]};
-                  end else begin
-                    mres = {sa, new_eb[14:0], ma_norm};
-                  end
+                  else if (misc_new_eb_c <= 18'sd0)
+                    mres = (misc_rsh_s_c >= 18'sd64) ? {sa, 79'd0} : {sa, 15'd0, misc_rsh_out};
+                  else
+                    mres = {sa, misc_new_eb_c[14:0], ma_norm};
                 end
               end
             endcase
@@ -1187,9 +1201,11 @@ module x87_fpu (
         DS_REM_ADJ: begin
           if (flush && flush_mask[ds_meta.rob_idx]) ds_st <= DS_IDLE;
           else begin
-            ds_quot     <= rem_q_out;
-            ds_sticky_q <= rem_sticky_out;
-            ds_st       <= DS_ROUND;
+            ds_quot           <= rem_q_out;
+            ds_sticky_q       <= rem_sticky_out;
+            ds_rbit_q         <= 1'b0;
+            ds_is_trans_rnd_q <= 1'b0;
+            ds_st             <= DS_ROUND;
           end
         end
 
@@ -1198,11 +1214,14 @@ module x87_fpu (
           if (!(flush && flush_mask[ds_meta.rob_idx])) begin
             logic [66:0] grs;
             logic [79:0] ds_rnd;
-            ds_wb.valid   <= 1'b1;
-            ds_wb.rob_idx <= ds_meta.rob_idx;
-            ds_wb.fprd    <= ds_meta.fprd;
-            ds_wb.fprd_en <= ds_meta.fprd_en;
-            grs    = {ds_quot[64:1], ds_quot[0], ds_sticky_q, 1'b0};
+            ds_wb.valid        <= 1'b1;
+            ds_wb.rob_idx      <= ds_meta.rob_idx;
+            ds_wb.fprd         <= ds_meta.fprd;
+            ds_wb.fprd_en      <= ds_meta.fprd_en;
+            ds_wb.fpcc_dst     <= ds_fpcc_dst_q;
+            ds_wb.fp_writes_cc <= ds_is_trans_rnd_q && ds_fp_writes_cc_q;
+            ds_wb.fpcc         <= ds_trans_fpcc_q;
+            grs    = {ds_quot, ds_sticky_q, ds_rbit_q};
             ds_rnd = round_ext80(ds_sgn, ds_exp[15:0], grs, ds_meta.pc, ds_meta.rc);
             if (ds_uf_q) begin
               ds_wb.fdata <= {ds_sgn, 79'd0};
@@ -1256,8 +1275,8 @@ module x87_fpu (
 
   always_comb begin
     logic        s, is_f64, is_int;
-    logic [63:0] m, sm, indef_v;
-    logic [6:0]  rsh;
+    logic [63:0] m, sm, indef_v, pk_m_rsh;
+    logic [6:0]  pk_rsh_eff, pk_tz;
     logic        lost;
 
     s      = pk1_val[79];
@@ -1265,9 +1284,14 @@ module x87_fpu (
     is_f64 = (pk1_fmt == 3'd1);
     is_int = (pk1_fmt == 3'd2) || (pk1_fmt == 3'd3) || (pk1_fmt == 3'd4);
 
+    // v6.4: Unified single 64b right-shifter + ctz64_p3 sticky (deletes 3 of 4 64b barrel shifters -> -1.0K LUTs!)
+    pk_rsh_eff = is_int ? pk1_rsh_int : pk1_rsh_fp;
+    pk_m_rsh   = (pk_rsh_eff >= 7'd64) ? 64'd0 : (m >> pk_rsh_eff[5:0]);
+    pk_tz      = ctz64_p3(m);
+
     p2_spec = 1'b0; p2_sval = 64'd0; p2_subnorm = 1'b0;
     p2_mag  = 64'd0; p2_eb  = 17'sd0; p2_odd = 1'b0; p2_g = 1'b0; p2_st = 1'b0;
-    sm = 64'd0; rsh = 7'd0; lost = 1'b0;
+    sm = 64'd0; lost = 1'b0;
     indef_v = (pk1_fmt == 3'd4) ? 64'h0000_0000_0000_8000 :
               (pk1_fmt == 3'd3) ? 64'h0000_0000_8000_0000 : 64'h8000_0000_0000_0000;
 
@@ -1285,11 +1309,10 @@ module x87_fpu (
       end else if (pk1_e_unb == -17'sd1) begin
         p2_mag = 64'd0; p2_g = m[63]; p2_st = |m[62:0]; p2_odd = 1'b0;
       end else begin
-        rsh    = pk1_rsh_int;
-        p2_mag = m >> rsh;
-        p2_odd = p2_mag[0];
-        p2_g   = (rsh == 7'd0) ? 1'b0 : m[6'(rsh - 7'd1)];
-        p2_st  = (rsh <= 7'd1) ? 1'b0 : |(m << (7'd65 - rsh));
+        p2_mag = pk_m_rsh;
+        p2_odd = pk_m_rsh[0];
+        p2_g   = (pk1_rsh_int == 7'd0) ? 1'b0 : m[6'(pk1_rsh_int - 7'd1)];
+        p2_st  = (pk_tz < (pk1_rsh_int + 7'd2));
       end
     end else begin
       p2_eb = pk1_e_biased;
@@ -1304,9 +1327,8 @@ module x87_fpu (
         p2_sval = is_f64 ? {s, 63'd0} : {32'd0, s, 31'd0};
       end else if (pk1_e_biased <= 17'sd0) begin
         p2_subnorm = 1'b1;
-        rsh  = pk1_rsh_fp;
-        sm   = (rsh >= 7'd64) ? 64'd0 : (m >> rsh);
-        lost = (rsh >= 7'd64) ? (|m)  : |(m << (7'd64 - rsh));
+        sm   = pk_m_rsh;
+        lost = (pk_tz < (pk1_rsh_fp + 7'd3));
         if (is_f64) begin
           p2_mag = {11'd0, sm[63:11]};
           p2_odd = sm[11]; p2_g = sm[10]; p2_st = (|sm[9:0]) | lost;
@@ -1412,11 +1434,12 @@ module x87_fpu (
   // Strict deterministic priority for add_wb (Pipe 0) & mul_wb (Pipe 1) enables
   // 100% collision-free 2-cycle-early wakeup + 3.0c back-to-back FADD/FMUL!
   // ==========================================================================
-  fp_cdb_t    wb0_q [0:3], wb1_q [0:7];
+  // v6.4: Shrink wb1_q 8 -> 4 entries (mul_wb & pack_wb are mutually exclusive -> max flight <= 4!)
+  fp_cdb_t    wb0_q [0:3], wb1_q [0:3];
   logic [2:0] wb0_cnt;
-  logic [3:0] wb1_cnt;
+  logic [2:0] wb1_cnt;
   logic [1:0] wb0_head, wb0_tail;
-  logic [2:0] wb1_head, wb1_tail;
+  logic [1:0] wb1_head, wb1_tail;
 
   // Flush gating kept ONLY on skid-FIFO pushes (u_be already flush-gates fp_wb0/fp_wb1!)
   wire p0_misc_v = misc_wb.valid && !(flush && flush_mask[misc_wb.rob_idx]);
@@ -1424,14 +1447,14 @@ module x87_fpu (
   wire p1_ds_v   = ds_wb.valid   && !(flush && flush_mask[ds_wb.rob_idx]);
 
   assign wb0_stall = (wb0_cnt >= 3'd2);
-  assign wb1_stall = (wb1_cnt >= 4'd3);
+  assign wb1_stall = (wb1_cnt >= 3'd2);
 
   // Pure-FF early wakeup & next-cycle EX->EX bypass tags (0 LUTs on FADD/FMUL!)
   wire wb0_next_empty = ((wb0_cnt == 3'd0) && !(add_wb.valid && misc_wb.valid)) ||
                         ((wb0_cnt == 3'd1) && !add_wb.valid && !misc_wb.valid);
   wire [1:0] p1_raw_cnt = {1'b0, mul_wb.valid} + {1'b0, pack_wb.valid} + {1'b0, ds_wb.valid};
-  wire wb1_next_empty = ((wb1_cnt == 4'd0) && (p1_raw_cnt <= 2'd1)) ||
-                        ((wb1_cnt == 4'd1) && (p1_raw_cnt == 2'd0));
+  wire wb1_next_empty = ((wb1_cnt == 3'd0) && (p1_raw_cnt <= 2'd1)) ||
+                        ((wb1_cnt == 3'd1) && (p1_raw_cnt == 2'd0));
 
   assign fp_wake0_v      = a1.valid && a1.fprd_en;
   assign fp_wake0_fprd   = a1.fprd;
@@ -1464,7 +1487,7 @@ module x87_fpu (
 
     if (mul_wb.valid) begin
       fp_wb1 = mul_wb;
-    end else if (wb1_cnt != 4'd0) begin
+    end else if (wb1_cnt != 3'd0) begin
       fp_wb1 = wb1_q[wb1_head];
     end else if (pack_wb.valid) begin
       fp_wb1 = pack_wb;
@@ -1478,13 +1501,11 @@ module x87_fpu (
   always_ff @(posedge clk) begin
     if (rst) begin
       wb0_cnt <= 3'd0; wb0_head <= 2'd0; wb0_tail <= 2'd0;
-      wb1_cnt <= 4'd0; wb1_head <= 3'd0; wb1_tail <= 3'd0;
+      wb1_cnt <= 3'd0; wb1_head <= 2'd0; wb1_tail <= 2'd0;
     end else begin
       // Invalidate any flushed entries sitting in skid FIFOs so they cannot leak post-flush!
       for (int i = 0; i < 4; i++) begin
         if (flush && flush_mask[wb0_q[i].rob_idx]) wb0_q[i].valid <= 1'b0;
-      end
-      for (int i = 0; i < 8; i++) begin
         if (flush && flush_mask[wb1_q[i].rob_idx]) wb1_q[i].valid <= 1'b0;
       end
 
@@ -1503,28 +1524,34 @@ module x87_fpu (
         end
         wb0_tail <= nt0;
         wb0_cnt  <= nc0;
+`ifdef SIMULATION
+        if (nc0 > 3'd4) $fatal(1, "x87_fpu: wb0_q overflow nc0=%0d", nc0);
+`endif
       end
 
       // Pipe 1 skid FIFO (mul_wb always bypasses directly to fp_wb1!)
       begin
-        logic [2:0] nt1;
-        logic [3:0] nc1;
+        logic [1:0] nt1;
+        logic [2:0] nc1;
         nt1 = wb1_tail; nc1 = wb1_cnt;
         if (mul_wb.valid) begin
           // mul_wb emitted directly on fp_wb1; queue pack_wb and/or ds_wb!
-          if (p1_pack_v) begin wb1_q[nt1] <= pack_wb; nt1 = nt1 + 3'd1; nc1 = nc1 + 4'd1; end
-          if (p1_ds_v)   begin wb1_q[nt1] <= ds_wb;   nt1 = nt1 + 3'd1; nc1 = nc1 + 4'd1; end
-        end else if (wb1_cnt != 4'd0) begin
-          wb1_head <= wb1_head + 3'd1;
-          nc1 = nc1 - 4'd1;
-          if (p1_pack_v) begin wb1_q[nt1] <= pack_wb; nt1 = nt1 + 3'd1; nc1 = nc1 + 4'd1; end
-          if (p1_ds_v)   begin wb1_q[nt1] <= ds_wb;   nt1 = nt1 + 3'd1; nc1 = nc1 + 4'd1; end
+          if (p1_pack_v) begin wb1_q[nt1] <= pack_wb; nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
+          if (p1_ds_v)   begin wb1_q[nt1] <= ds_wb;   nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
+        end else if (wb1_cnt != 3'd0) begin
+          wb1_head <= wb1_head + 2'd1;
+          nc1 = nc1 - 3'd1;
+          if (p1_pack_v) begin wb1_q[nt1] <= pack_wb; nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
+          if (p1_ds_v)   begin wb1_q[nt1] <= ds_wb;   nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
         end else if (pack_wb.valid) begin
           // pack_wb emitted directly on fp_wb1; queue ds_wb if valid!
-          if (p1_ds_v)   begin wb1_q[nt1] <= ds_wb;   nt1 = nt1 + 3'd1; nc1 = nc1 + 4'd1; end
+          if (p1_ds_v)   begin wb1_q[nt1] <= ds_wb;   nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
         end
         wb1_tail <= nt1;
         wb1_cnt  <= nc1;
+`ifdef SIMULATION
+        if (nc1 > 3'd4) $fatal(1, "x87_fpu: wb1_q overflow nc1=%0d", nc1);
+`endif
       end
     end
   end

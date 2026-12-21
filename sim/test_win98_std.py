@@ -1439,15 +1439,18 @@ start:
     jne fail_10b_popf
 
     ; ---- Subcase C: Paged 32-bit non-page-aligned CS.base straddling 4 KiB page ----
-    ; Identity-map 0..12 MiB (PD @ 0x50000, PT0..PT2 @ 0x51000..0x53000) to cover 2048-entry 4-way L2 S-TLB!
+    ; Identity-map 0..4 MiB (PD[0] -> PT0 @ 0x51000) + alias PD[2,4,6,8] -> PT1 @ 0x52000
+    ; so linear 0x901000, 0x1101000, 0x1901000, 0x2101000 all map to phys 0x301000 (evicts 8192-entry 4-way L2 S-TLB!)
     mov edi, 0x50000
     xor eax, eax
-    mov ecx, 4096
+    mov ecx, 3072
     cld
     rep stosd
     mov dword [0x50000], 0x51007    ; PD[0] -> PT0 (0x000000..0x3FFFFF)
-    mov dword [0x50004], 0x52007    ; PD[1] -> PT1 (0x400000..0x7FFFFF)
-    mov dword [0x50008], 0x53007    ; PD[2] -> PT2 (0x800000..0xBFFFFF)
+    mov dword [0x50008], 0x52007    ; PD[2] -> PT1 (0x800000..0xBFFFFF -> VA 0x901000)
+    mov dword [0x50010], 0x52007    ; PD[4] -> PT1 (0x1000000..0x13FFFFF -> VA 0x1101000)
+    mov dword [0x50018], 0x52007    ; PD[6] -> PT1 (0x1800000..0x1BFFFFF -> VA 0x1901000)
+    mov dword [0x50020], 0x52007    ; PD[8] -> PT1 (0x2000000..0x23FFFFF -> VA 0x2101000)
     mov ecx, 0
 .fill_pt:
     mov eax, ecx
@@ -1455,8 +1458,9 @@ start:
     or  eax, 0x07
     mov [0x51000 + ecx*4], eax
     inc ecx
-    cmp ecx, 2560                   ; 0x000000..0x9FFFFF identity mapped (covers 4-way 512-set L2 S-TLB!)
+    cmp ecx, 1024                   ; 0x000000..0x3FFFFF identity mapped
     jl .fill_pt
+    mov dword [0x52000 + 0x101*4], 0x00301007 ; alias PT1[0x101] -> phys 0x301000 (ret stub)
 
     mov eax, 0x50000
     mov cr3, eax
@@ -1503,7 +1507,7 @@ start:
     mov byte  [0x101002], 0xC3      ; ret
 
     ; Put 20 `C3` (ret) stubs at linear 0x102000..0x115000 (evicts 16-entry L1 I-TLB)
-    ; plus 4 S-TLB set-0x101 conflict stubs at 0x301000, 0x501000, 0x701000, 0x901000 (evicts 2048-entry 4-way L2 S-TLB!)
+    ; plus 4 S-TLB set-0x101 conflict aliases at 0x901000, 0x1101000, 0x1901000, 0x2101000 -> phys 0x301000!
     mov ecx, 0
 .gen_itlb_evict:
     mov eax, ecx
@@ -1513,9 +1517,6 @@ start:
     cmp ecx, 20
     jl .gen_itlb_evict
     mov byte [0x301000], 0xC3
-    mov byte [0x501000], 0xC3
-    mov byte [0x701000], 0xC3
-    mov byte [0x901000], 0xC3
 
     ; Put driver function in CS=0x18 at offset 0x16010 (linear 0x117000):
     ;   call 0x00000008  ; E8 <rel32>  (warm uop_cache!)
@@ -1546,15 +1547,15 @@ start:
     mov byte  [edi + 28], 0x49
     mov byte  [edi + 29], 0x75
     mov byte  [edi + 30], 0xF5
-    ; 4b) call 0x200010, 0x400010, 0x600010, 0x800010 (linear 0x301000, 0x501000, 0x701000, 0x901000)
+    ; 4b) call 0x800010, 0x1000010, 0x1800010, 0x2000010 (linear 0x901000, 0x1101000, 0x1901000, 0x2101000)
     mov byte  [edi + 31], 0xE8
-    mov dword [edi + 32], 0x00200010 - 0x16034
+    mov dword [edi + 32], 0x00800010 - 0x16034
     mov byte  [edi + 36], 0xE8
-    mov dword [edi + 37], 0x00400010 - 0x16039
+    mov dword [edi + 37], 0x01000010 - 0x16039
     mov byte  [edi + 41], 0xE8
-    mov dword [edi + 42], 0x00600010 - 0x1603E
+    mov dword [edi + 42], 0x01800010 - 0x1603E
     mov byte  [edi + 46], 0xE8
-    mov dword [edi + 47], 0x00800010 - 0x16043
+    mov dword [edi + 47], 0x02000010 - 0x16043
     ; 5) mov dword [0x51404], 0  (C7 05 04 14 05 00 00 00 00 00) -> unmap VA 0x101000 (PTE 0x101)!
     mov byte  [edi + 51], 0xC7
     mov byte  [edi + 52], 0x05
@@ -4898,13 +4899,326 @@ idtr:
     print(f"  PASS  [W25] v6.3 ITTAGE+ArchRAS+SpecTLB+32K-SMC-BM+ZeroFlushIO+StoreHUM ({misp_s})")
 
 
+# ============================================================================
+# [W26] v6.4 Zero-Flush PUSHFD/POPFD/Sreg/RDTSC + REP Trip-Count Predictor
+#       Verifies:
+#         A) OoO MOV r32/r16/m16, Sreg + PUSH Sreg (ES/CS/SS/DS/FS/GS) + same/changed MOV DS
+#         B) PUSHFD;CLI fast path, CLI;PUSHFD & STI;PUSHFD ordering (wait_if),
+#            zero-flush POPFD (DF unchanged), DF-change POPFD (DF 0->1->0)
+#         C) In-pipeline RDTSC monotonicity + exact flags/GPR preservation
+#         D) REP trip-count predictor: ECX=16 (4x), ECX=18 (4x->1x tail), ECX=0->12
+#            (livelock guard), under-predict (16->24), over-predict (16->5), varying counts
+# ============================================================================
+def test_w26_v64_zero_flush_sys_and_rep_pred():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+
+    ; --- Subtest A: OoO MOV r32/r16/m16, Sreg + PUSH Sreg + same/changed MOV Sreg ---
+    mov ax, 0x0010
+    mov fs, ax
+    mov gs, ax
+    ; Same-descriptor MOV DS, ax (zero-flush fast path!)
+    mov ds, ax
+    mov es, ax
+    ; MOV r32, Sreg (zero-extends selector to 32b)
+    mov eax, 0xDEAD0000
+    mov eax, ds
+    cmp eax, 0x00000010
+    jne fail_26a
+    ; MOV r16, Sreg (preserves upper 16b!)
+    mov ebx, 0xBEEF0000
+    mov bx, cs
+    cmp ebx, 0xBEEF0008
+    jne fail_26a
+    ; MOV m16, Sreg
+    mov dword [0x2E000], 0x11223344
+    mov [0x2E000], ss
+    cmp dword [0x2E000], 0x11220010
+    jne fail_26a
+    ; PUSH ES / CS / SS / DS / FS / GS -> verify exact 32-bit zero-extended stack slots
+    push es
+    push cs
+    push ss
+    push ds
+    push fs
+    push gs
+    pop eax
+    cmp eax, 0x00000010
+    jne fail_26a
+    pop eax
+    cmp eax, 0x00000010
+    jne fail_26a
+    pop eax
+    cmp eax, 0x00000010
+    jne fail_26a
+    pop eax
+    cmp eax, 0x00000010
+    jne fail_26a
+    pop eax
+    cmp eax, 0x00000008
+    jne fail_26a
+    pop eax
+    cmp eax, 0x00000010
+    jne fail_26a
+
+    ; Changed-descriptor MOV FS, 0x18 (base=0x1000) -> must flush & use new base!
+    mov dword [0x2E100], 0xA1B2C3D4
+    mov ax, 0x0018
+    mov fs, ax
+    mov eax, [fs:0x2D100]           ; 0x1000 + 0x2D100 = 0x2E100!
+    cmp eax, 0xA1B2C3D4
+    jne fail_26a
+    mov ax, 0x0010
+    mov fs, ax
+
+    ; --- Subtest B: PUSHFD/POPFD + CLI/STI Ordering + DF-Change Flush ---
+    ; 1) CLI; PUSHFD must observe IF=0; STI; PUSHFD must observe IF=1 (wait_if serialization!)
+    cli
+    pushfd
+    pop eax
+    test eax, 0x200
+    jnz fail_26b
+    ; PUSHFD; CLI idiom (Win98 spinlock): PUSHFD must observe OLD IF=1 before CLI!
+    sti
+    pushfd
+    cli
+    pop eax
+    test eax, 0x200
+    jz fail_26b
+    ; Verify CLI took effect right after PUSHFD
+    pushfd
+    pop ebx
+    test ebx, 0x200
+    jnz fail_26b
+
+    ; 2) Zero-flush POPFD (DF=0 -> DF=0) changing arithmetic flags (CF/ZF/SF/OF/PF) + IF=1
+    mov eax, 0x00000202 | 0x000008C5 ; IF=1, OF=1, SF=1, ZF=1, PF=1, CF=1, DF=0
+    push eax
+    popfd
+    jnc fail_26b
+    jnz fail_26b
+    jns fail_26b
+    jno fail_26b
+    jnp fail_26b
+    ; Immediately read back via PUSHFD -> MUST see IF=1 and all flags intact
+    pushfd
+    pop ecx
+    and ecx, 0x00000ED5
+    cmp ecx, 0x00000AC5             ; IF(200)+OF(800)+SF(80)+ZF(40)+PF(4)+CF(1) = 0xAC5, DF=0
+    jne fail_26b
+
+    ; 3) DF-changing POPFD (DF=0 -> DF=1 -> DF=0) + string direction check!
+    mov eax, 0x00000402             ; DF=1, IF=0
+    push eax
+    popfd
+    mov edi, 0x2E208
+    mov eax, 0x55667788
+    stosd                           ; DF=1 -> EDI becomes 0x2E204!
+    cmp edi, 0x2E204
+    jne fail_26b
+    mov eax, 0x00000002             ; DF=0
+    push eax
+    popfd
+    mov eax, 0x55667788
+    stosd                           ; DF=0 -> EDI becomes 0x2E208!
+    cmp edi, 0x2E208
+    jne fail_26b
+    cmp dword [0x2E208], 0x55667788
+    jne fail_26b
+    cmp dword [0x2E204], 0x55667788
+    jne fail_26b
+
+    ; --- Subtest C: In-Pipeline OoO RDTSC Monotonicity ---
+    rdtsc
+    mov esi, eax
+    mov edi, edx
+    ; Run some work
+    mov ecx, 16
+.tsc_spin:
+    add ebx, ecx
+    dec ecx
+    jnz .tsc_spin
+    rdtsc
+    cmp edx, edi
+    jb fail_26c
+    ja .tsc_ok
+    cmp eax, esi
+    jbe fail_26c
+.tsc_ok:
+
+    ; --- Subtest D: REP Trip-Count Predictor (4x, 4x->1x tail, 0->12 livelock, under/over, varying) ---
+    cld
+    ; D1) Constant ECX=16 (multiple of 4) repeated 12 times -> trains conf>=2 -> 0-flush!
+    mov edx, 12
+.rep16_loop:
+    mov edi, 0x2E400
+    mov eax, 0x12340000
+    add eax, edx
+    mov ecx, 16
+    rep stosd
+    cmp ecx, 0
+    jne fail_26d
+    cmp edi, 0x2E400 + 64
+    jne fail_26d
+    dec edx
+    jnz .rep16_loop
+    cmp dword [0x2E400], 0x12340001
+    jne fail_26d
+    cmp dword [0x2E43C], 0x12340001
+    jne fail_26d
+
+    ; D2) Non-multiple-of-4 ECX=18 (4*4 + 2 tail) on BOTH REP STOSD & REP MOVSD repeated 10 times!
+    mov dword [0x2E500 + 72], 0x99887766 ; sentinel right after 18 dwords
+    mov dword [0x2E600 + 72], 0x55443322 ; sentinel right after 18 dwords
+    mov edx, 10
+.rep18_loop:
+    mov edi, 0x2E500
+    mov eax, 0xABCD0000
+    add eax, edx
+    mov ecx, 18
+    rep stosd
+    cmp ecx, 0
+    jne fail_26d
+    cmp edi, 0x2E500 + 72
+    jne fail_26d
+    mov esi, 0x2E500
+    mov edi, 0x2E600
+    mov ecx, 18
+    rep movsd
+    cmp ecx, 0
+    jne fail_26d
+    cmp edi, 0x2E600 + 72
+    jne fail_26d
+    dec edx
+    jnz .rep18_loop
+    cmp dword [0x2E600 + 68], 0xABCD0001
+    jne fail_26d
+    cmp dword [0x2E500 + 72], 0x99887766 ; sentinel untouched!
+    jne fail_26d
+    cmp dword [0x2E600 + 72], 0x55443322 ; sentinel untouched!
+    jne fail_26d
+
+    ; D3) Livelock guard: train cnt=0 (4 times) then call SAME REP PC with ECX=12!
+    mov ebx, 0
+.rep0_then_12:
+    mov edi, 0x2E700
+    mov eax, 0x77770000
+    add eax, ebx
+    xor ecx, ecx
+    cmp ebx, 4
+    jb .do_rep0
+    mov ecx, 12
+.do_rep0:
+    rep stosd
+    cmp ecx, 0
+    jne fail_26d
+    inc ebx
+    cmp ebx, 7
+    jb .rep0_then_12
+    cmp dword [0x2E700], 0x77770006
+    jne fail_26d
+    cmp dword [0x2E700 + 44], 0x77770006
+    jne fail_26d
+
+    ; D4) Under-predict (16 -> 24) & Over-predict (16 -> 5) on same REP PC!
+    mov ebx, 0
+.rep_uo:
+    mov edi, 0x2E800
+    mov eax, 0x33330000
+    add eax, ebx
+    mov ecx, 16
+    cmp ebx, 4
+    jne .not_under
+    mov ecx, 24                     ; under-predict: 16 predicted, 8 more remain!
+.not_under:
+    cmp ebx, 5
+    jne .not_over
+    mov ecx, 5                      ; over-predict: 16 predicted, only 5 actual!
+.not_over:
+    rep stosd
+    cmp ecx, 0
+    jne fail_26d
+    inc ebx
+    cmp ebx, 6
+    jb .rep_uo
+    cmp dword [0x2E800 + 16], 0x33330005 ; 5th dword overwritten by ebx=5
+    jne fail_26d
+    cmp dword [0x2E800 + 20], 0x33330004 ; 6th dword still from ebx=4 (24 dwords)
+    jne fail_26d
+    cmp dword [0x2E800 + 92], 0x33330004 ; 24th dword from ebx=4!
+    jne fail_26d
+
+    ; D5) Back-to-back REP MOVSW + ADC CX,CX + REP MOVSB (ScanDisk memcpy idiom!):
+    ;     Train both P1 & P2 to trip_count=0 (conf>=2), then run with CX=12 (SHR->6)
+    ;     so P2 speculatively emits rep_exit_emit before P1's rep_exit_under redirects!
+    mov dword [0x2E900], 0xAABBCCDD
+    mov dword [0x2E904], 0x11223344
+    mov dword [0x2E908], 0x55667788
+    mov dword [0x2E940], 0
+    mov dword [0x2E944], 0
+    mov dword [0x2E948], 0
+    mov ecx, 0
+    call .d5_copy
+    mov ecx, 0
+    call .d5_copy
+    mov esi, 0x2E900
+    mov edi, 0x2E940
+    mov ecx, 12
+    call .d5_copy
+    cmp dword [0x2E940], 0xAABBCCDD
+    jne fail_26d
+    cmp dword [0x2E944], 0x11223344
+    jne fail_26d
+    cmp dword [0x2E948], 0x55667788
+    jne fail_26d
+    jmp .d5_done
+.d5_copy:
+    shr ecx, 1
+    rep movsw
+    adc ecx, ecx
+    rep movsb
+    ret
+.d5_done:
+
+    mov eax, 0xCAFE0026
+    xor edx, edx
+    EXIT_OK
+
+fail_26a: mov edx, 0x2601
+          EXIT_OK
+fail_26b: mov edx, 0x2602
+          EXIT_OK
+fail_26c: mov edx, 0x2603
+          EXIT_OK
+fail_26d: mov edx, 0x2604
+          EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000           ; 0x00
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+    dq 0x00CF92001000FFFF           ; 0x18 32-bit data, base=0x00001000
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w26_v64_sys_rep", asm, max_cycles=500000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0026, f"W26 failed: {regs}\n{out}"
+    print("  PASS  [W26] v6.4 Zero-Flush PUSHFD/POPFD/Sreg/RDTSC + REP Trip-Count Predictor")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W25) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W26) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -4930,7 +5244,8 @@ def main():
     test_w23_smc_shadow_paged_rep4_fwait()
     test_w24_hum_mlp_and_2k_stlb()
     test_w25_v63_bpu_spectlb_io_l1d_hum()
-    print("=== ALL 25/25 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w26_v64_zero_flush_sys_and_rep_pred()
+    print("=== ALL 26/26 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

@@ -140,12 +140,13 @@ module l1i_cache (
   };
 
   // F2 exact 4-way tag compare from pure BRAM OREGs (ZERO F1 tag-LUTRAM path!)
-  wire [3:0] hit_w = {
-    r_val_q[3] && (r_tag3 == f2_tag),
-    r_val_q[2] && (r_tag2 == f2_tag),
-    r_val_q[1] && (r_tag1 == f2_tag),
-    r_val_q[0] && (r_tag0 == f2_tag)
+  wire [3:0] tag_eq = {
+    (r_tag3 == f2_tag),
+    (r_tag2 == f2_tag),
+    (r_tag1 == f2_tag),
+    (r_tag0 == f2_tag)
   };
+  wire [3:0] hit_w = r_val_q & tag_eq;
   wire any_hit      = |hit_w;
   wire f2_snoop_hit = sn_s1_v_q && (sn_s1_idx_q == f2_idx) && (|(snoop_hit_w & hit_w));
   wire is_hit       = f2_req_q && any_hit && !f2_snoop_hit && (state == IC_IDLE);
@@ -274,11 +275,22 @@ module l1i_cache (
     end
   end
 
+  // 8 replicated 3-bit one-hot selects (dont_touch stops ExploreArea merging -> fo=32 each vs fo=259, -0.35 ns!)
+  logic [255:0] f2_line_w;
+  genvar gi;
+  generate
+    for (gi = 0; gi < 8; gi++) begin : g_l1i_mux
+      (* dont_touch = "true" *) wire [2:0] hw_rep = r_val_q[2:0] & tag_eq[2:0];
+      assign f2_line_w[gi*32 +: 32] = hw_rep[0] ? r_data0[gi*32 +: 32] :
+                                       hw_rep[1] ? r_data1[gi*32 +: 32] :
+                                       hw_rep[2] ? r_data2[gi*32 +: 32] :
+                                                   r_data3[gi*32 +: 32];
+    end
+  endgenerate
+
   assign f2_valid          = f2_req_q && (state == IC_IDLE) && !just_refilled;
   assign f2_hit            = is_hit;
-  assign f2_line           = hit_w[0] ? r_data0 :
-                             hit_w[1] ? r_data1 :
-                             hit_w[2] ? r_data2 : r_data3;
+  assign f2_line           = f2_line_w;
   assign f2_addr           = f2_addr_q;
   assign miss_busy         = (state != IC_IDLE) || (f2_req_q && !is_hit && !just_refilled);
   assign evict_inval_pulse = (state == IC_REFILL) && miss_evict_q;

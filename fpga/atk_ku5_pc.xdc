@@ -174,7 +174,7 @@ set_property LOC BUFGCE_DIV_X0Y5 [get_cells u_bufg_25x]
 set_property CLOCK_DELAY_GROUP hdmi_ser_grp [get_nets -of_objects [get_pins {u_bufg_5x/O u_bufg_25x/O}]]
 set_property USER_CLOCK_ROOT X0Y1           [get_nets -of_objects [get_pins {u_bufg_5x/O u_bufg_25x/O}]]
 
-# ── Center clk_soc root in X1Y2 (minimizes worst-case clock skew across X0..X2 / Y0..Y4) ──
+# ── Center clk_soc root in X1Y2 (true KU5P X0..X2 centroid; minimizes BRAM->CLB clock skew!) ──
 set_property USER_CLOCK_ROOT X1Y2 [get_nets -of_objects [get_pins u_bufg_soc/O]]
 
 # ── Allow DDR4 50 MHz addn_ui_clkout1 to drive both u_hdmi_mmcm & u_soc_mmcm via dedicated clock backbone ──

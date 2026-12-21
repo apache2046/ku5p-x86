@@ -638,8 +638,8 @@ module ega #(
     wire  [VA-1:0] cpu_ram_a = test_en ? VA'(test_a) : rd_st == 2'd1 ? latch_off : cpu_off;
     generate
     if (ET4000 || S3) begin : g_vram_et
-        // 1 MB: 128K rows of two 4-plane words (UltraRAM is 4K x 72)
-        (* ram_style = "ultra" *) logic [63:0] vram [0:131071];
+        // 1 MB: 128K rows of two 4-plane words (UltraRAM is 4K x 72; cascade_height=4 halves URAM cascade delay!)
+        (* ram_style = "ultra", cascade_height = 4 *) logic [63:0] vram [0:131071];
         logic [63:0] cpu_row, disp_row;
         logic        cpu_hi, disp_hi;
         // (UltraRAM: byte writes, no read in a write's cycle; S3: the

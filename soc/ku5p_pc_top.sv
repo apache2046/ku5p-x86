@@ -13,8 +13,10 @@
 //   - Status LEDs (G26/G25) + Quiet 25 kHz / 30% Fan PWM (AE18)
 // ============================================================================
 module ku5p_pc_top #(
-  parameter real         SOC_CLK_DIV_F = 9.375,          // 1500.0 / 9.375 = 160.000 MHz (integer VCO!)
-  parameter int          SOC_CLK_RATE  = 160_000_000,
+  parameter real         SOC_CLK_MULT_F = 30.0,          // 50 * 30 = 1500.0 MHz integer VCO (0 VCO frac jitter!)
+  parameter real         SOC_CLK_DIV_F  = 9.375,         // 1500.0 / 9.375 = 160.000 MHz (6.250 ns period)
+  parameter int          SOC_AUD_DIV    = 61,            // 1500.0 / 61 = 24.5902 MHz (+0.058% vs 24.576)
+  parameter int          SOC_CLK_RATE   = 160_000_000,
   parameter logic [31:0] FPGA_IP       = 32'h0A_0A_17_F6, // 10.10.23.246 (unused static IP in 10.10.20.0/22)
   parameter logic [31:0] HOST_IP       = 32'h0A_0A_15_63, // 10.10.21.99  (default, auto-learned on INFO)
   parameter string       BIOS_256_HEX  = "../soc/firmware/boot0_pci_256.hex",
@@ -123,9 +125,9 @@ module ku5p_pc_top #(
 
   // ==========================================================================
   // 2. Clock Generation:
-  //    u_soc_mmcm  : 50 MHz * 30.0 = 1500.000 MHz integer VCO (low-jitter!)
-  //                  CLKOUT0 / SOC_CLK_DIV_F (9.375 -> 160.000 MHz SoC)
-  //                  CLKOUT1 / 61            (-> 24.590 MHz OPL3 audio, +0.06%)
+  //    u_soc_mmcm  : 50 MHz * SOC_CLK_MULT_F (28.0 -> 1400 MHz integer VCO, 0 fractional jitter!)
+  //                  CLKOUT0 / SOC_CLK_DIV_F (8.0  -> 175.000 MHz SoC)
+  //                  CLKOUT1 / SOC_AUD_DIV   (57   -> 24.5614 MHz OPL3 audio, -0.059%)
   //    u_hdmi_mmcm : 50 MHz / 2 * 59.375 = 1484.375 MHz VCO
   //                  CLKOUT0 / 20.0 -> 74.21875 MHz pix_clk (CEA-861 720p60)
   //                  CLKOUT1 / 4    -> 371.09375 MHz (5x) & /2 -> 185.547 MHz (2.5x)
@@ -136,9 +138,9 @@ module ku5p_pc_top #(
     .BANDWIDTH        ("OPTIMIZED"),
     .CLKIN1_PERIOD    (20.0),
     .DIVCLK_DIVIDE    (1),
-    .CLKFBOUT_MULT_F  (30.0),
+    .CLKFBOUT_MULT_F  (SOC_CLK_MULT_F),
     .CLKOUT0_DIVIDE_F (SOC_CLK_DIV_F),
-    .CLKOUT1_DIVIDE   (61),
+    .CLKOUT1_DIVIDE   (SOC_AUD_DIV),
     .STARTUP_WAIT     ("FALSE")
   ) u_soc_mmcm (
     .CLKIN1   (clk_50m),

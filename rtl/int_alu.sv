@@ -115,19 +115,19 @@ module int_alu #(
     endcase
   end
 
-  // 1-cycle Barrel Shifter (8 / 16 / 32-bit exact x86 semantics + SHLD/SHRD via has_base=1!)
+  // 1-cycle Barrel Shifter (8 / 16 / 32-bit exact x86 semantics + EXT_ALU-only SHLD/SHRD/ROL/ROR/RCL/RCR!)
   logic [4:0]  sh_cnt;
   logic [31:0] sh_res;
   logic        sh_cf, sh_of;
   always_comb begin
-    sh_cnt = has_base ? imm[4:0] : b_raw[4:0];
+    sh_cnt = (EXT_ALU && has_base) ? imm[4:0] : b_raw[4:0];
     sh_res = a_lane;
     sh_cf  = old_flags[0];
     sh_of  = old_flags[5];
     if (sh_cnt != 5'd0) begin
       case (op)
         UOP_SHL: begin
-          if (has_base) begin
+          if (EXT_ALU && has_base) begin
             // SHLD dst(a_lane), src(b_lane), imm[4:0]
             if (width == W16) begin
               if (sh_cnt <= 5'd16) begin
@@ -166,7 +166,7 @@ module int_alu #(
           end
         end
         UOP_SHR: begin
-          if (has_base) begin
+          if (EXT_ALU && has_base) begin
             // SHRD dst(a_lane), src(b_lane), imm[4:0]
             if (width == W16) begin
               if (sh_cnt <= 5'd16) begin
@@ -228,50 +228,54 @@ module int_alu #(
           endcase
         end
         UOP_ROL: begin
-          case (width)
-            W8: begin
-              logic [2:0] r8;
-              r8     = sh_cnt[2:0];
-              sh_res = {24'd0, (r8 == 0) ? a_lane[7:0] : ((a_lane[7:0] << r8) | (a_lane[7:0] >> (4'd8 - {1'b0, r8})))};
-              sh_cf  = sh_res[0];
-              sh_of  = sh_res[7] ^ sh_cf;
-            end
-            W16: begin
-              logic [3:0] r16;
-              r16    = sh_cnt[3:0];
-              sh_res = {16'd0, (r16 == 0) ? a_lane[15:0] : ((a_lane[15:0] << r16) | (a_lane[15:0] >> (5'd16 - {1'b0, r16})))};
-              sh_cf  = sh_res[0];
-              sh_of  = sh_res[15] ^ sh_cf;
-            end
-            default: begin
-              sh_res = (a_lane << sh_cnt) | (a_lane >> (6'd32 - {1'b0, sh_cnt}));
-              sh_cf  = sh_res[0];
-              sh_of  = sh_res[31] ^ sh_cf;
-            end
-          endcase
+          if (EXT_ALU) begin
+            case (width)
+              W8: begin
+                logic [2:0] r8;
+                r8     = sh_cnt[2:0];
+                sh_res = {24'd0, (r8 == 0) ? a_lane[7:0] : ((a_lane[7:0] << r8) | (a_lane[7:0] >> (4'd8 - {1'b0, r8})))};
+                sh_cf  = sh_res[0];
+                sh_of  = sh_res[7] ^ sh_cf;
+              end
+              W16: begin
+                logic [3:0] r16;
+                r16    = sh_cnt[3:0];
+                sh_res = {16'd0, (r16 == 0) ? a_lane[15:0] : ((a_lane[15:0] << r16) | (a_lane[15:0] >> (5'd16 - {1'b0, r16})))};
+                sh_cf  = sh_res[0];
+                sh_of  = sh_res[15] ^ sh_cf;
+              end
+              default: begin
+                sh_res = (a_lane << sh_cnt) | (a_lane >> (6'd32 - {1'b0, sh_cnt}));
+                sh_cf  = sh_res[0];
+                sh_of  = sh_res[31] ^ sh_cf;
+              end
+            endcase
+          end
         end
         UOP_ROR: begin
-          case (width)
-            W8: begin
-              logic [2:0] r8;
-              r8     = sh_cnt[2:0];
-              sh_res = {24'd0, (r8 == 0) ? a_lane[7:0] : ((a_lane[7:0] >> r8) | (a_lane[7:0] << (4'd8 - {1'b0, r8})))};
-              sh_cf  = sh_res[7];
-              sh_of  = sh_res[7] ^ sh_res[6];
-            end
-            W16: begin
-              logic [3:0] r16;
-              r16    = sh_cnt[3:0];
-              sh_res = {16'd0, (r16 == 0) ? a_lane[15:0] : ((a_lane[15:0] >> r16) | (a_lane[15:0] << (5'd16 - {1'b0, r16})))};
-              sh_cf  = sh_res[15];
-              sh_of  = sh_res[15] ^ sh_res[14];
-            end
-            default: begin
-              sh_res = (a_lane >> sh_cnt) | (a_lane << (6'd32 - {1'b0, sh_cnt}));
-              sh_cf  = sh_res[31];
-              sh_of  = sh_res[31] ^ sh_res[30];
-            end
-          endcase
+          if (EXT_ALU) begin
+            case (width)
+              W8: begin
+                logic [2:0] r8;
+                r8     = sh_cnt[2:0];
+                sh_res = {24'd0, (r8 == 0) ? a_lane[7:0] : ((a_lane[7:0] >> r8) | (a_lane[7:0] << (4'd8 - {1'b0, r8})))};
+                sh_cf  = sh_res[7];
+                sh_of  = sh_res[7] ^ sh_res[6];
+              end
+              W16: begin
+                logic [3:0] r16;
+                r16    = sh_cnt[3:0];
+                sh_res = {16'd0, (r16 == 0) ? a_lane[15:0] : ((a_lane[15:0] >> r16) | (a_lane[15:0] << (5'd16 - {1'b0, r16})))};
+                sh_cf  = sh_res[15];
+                sh_of  = sh_res[15] ^ sh_res[14];
+              end
+              default: begin
+                sh_res = (a_lane >> sh_cnt) | (a_lane << (6'd32 - {1'b0, sh_cnt}));
+                sh_cf  = sh_res[31];
+                sh_of  = sh_res[31] ^ sh_res[30];
+              end
+            endcase
+          end
         end
         UOP_RCL: begin
           if (EXT_ALU) begin
@@ -450,22 +454,27 @@ module int_alu #(
     lea_res = cc[0] ? {16'd0, lea_raw[15:0]} : lea_raw;
   end
 
-  // Bit-Scan (BSF/BSR) & Bit-Test (BT/BTS/BTR/BTC) helper for UOP_CDQ subops (0 extra opcodes!)
+  // Bit-Scan (BSF/BSR) & Bit-Test (BT/BTS/BTR/BTC) helper for UOP_CDQ subops (EXT_ALU2-only!)
   logic [4:0]  bsf_idx, bsr_idx, bt_idx;
   logic        bt_cf;
   logic [31:0] bt_mask;
   always_comb begin
     bsf_idx = 5'd0;
-    for (int i = 31; i >= 0; i--) begin
-      if (b_lane[i]) bsf_idx = 5'(i);
-    end
     bsr_idx = 5'd0;
-    for (int i = 0; i < 32; i++) begin
-      if (b_lane[i]) bsr_idx = 5'(i);
+    bt_idx  = 5'd0;
+    bt_cf   = 1'b0;
+    bt_mask = 32'd0;
+    if (EXT_ALU) begin
+      for (int i = 31; i >= 0; i--) begin
+        if (b_lane[i]) bsf_idx = 5'(i);
+      end
+      for (int i = 0; i < 32; i++) begin
+        if (b_lane[i]) bsr_idx = 5'(i);
+      end
+      bt_idx  = (width == W16) ? {1'b0, b_raw[3:0]} : b_raw[4:0];
+      bt_cf   = a_lane[bt_idx];
+      bt_mask = 32'd1 << bt_idx;
     end
-    bt_idx  = (width == W16) ? {1'b0, b_raw[3:0]} : b_raw[4:0];
-    bt_cf   = a_lane[bt_idx];
-    bt_mask = 32'd1 << bt_idx;
   end
 
   // Select raw lane result and compute exact x86 flags
@@ -494,24 +503,29 @@ module int_alu #(
       UOP_MOVSX:
         lane_res = (width == W8) ? {{24{b_lane[7]}}, b_lane[7:0]} : {{16{b_lane[15]}}, b_lane[15:0]};
       UOP_CDQ: begin
-        case (cc[2:0])
-          3'd0: lane_res = (width == W16) ? {src2_full[31:16], {16{src1_full[15]}}}
-                                          : {32{src1_full[31]}};                                  // CWD / CDQ
-          3'd1: lane_res = (b_lane == 32'd0) ? a_lane : {27'd0, bsf_idx};                         // BSF
-          3'd2: lane_res = (b_lane == 32'd0) ? a_lane : {27'd0, bsr_idx};                         // BSR
-          3'd3: lane_res = {src1_full[7:0], src1_full[15:8], src1_full[23:16], src1_full[31:24]}; // BSWAP
-          3'd4: lane_res = a_lane;                                                                // BT
-          3'd5: lane_res = a_lane | bt_mask;                                                      // BTS
-          3'd6: lane_res = a_lane & ~bt_mask;                                                     // BTR
-          default: lane_res = a_lane ^ bt_mask;                                                   // BTC
-        endcase
+        if (EXT_ALU) begin
+          case (cc[2:0])
+            3'd0: lane_res = (width == W16) ? {src2_full[31:16], {16{src1_full[15]}}}
+                                            : {32{src1_full[31]}};                                  // CWD / CDQ
+            3'd1: lane_res = (b_lane == 32'd0) ? a_lane : {27'd0, bsf_idx};                         // BSF
+            3'd2: lane_res = (b_lane == 32'd0) ? a_lane : {27'd0, bsr_idx};                         // BSR
+            3'd3: lane_res = {src1_full[7:0], src1_full[15:8], src1_full[23:16], src1_full[31:24]}; // BSWAP
+            3'd4: lane_res = a_lane;                                                                // BT
+            3'd5: lane_res = a_lane | bt_mask;                                                      // BTS
+            3'd6: lane_res = a_lane & ~bt_mask;                                                     // BTR
+            default: lane_res = a_lane ^ bt_mask;                                                   // BTC
+          endcase
+        end else begin
+          lane_res = (width == W16) ? {src2_full[31:16], {16{src1_full[15]}}}
+                                    : {32{src1_full[31]}};                                          // CWD / CDQ only!
+        end
       end
       UOP_SETCC:
         lane_res = {31'd0, cc_hit};
       UOP_XCHG_HL:
-        lane_res = {src1_full[31:16], src1_full[7:0], src1_full[15:8]};
+        lane_res = EXT_ALU ? {src1_full[31:16], src1_full[7:0], src1_full[15:8]} : b_raw;
       UOP_LAHF:
-        lane_res = {src1_full[31:16], old_flags[4], old_flags[3], 1'b0, old_flags[2], 1'b0, old_flags[1], 1'b1, old_flags[0], src1_full[7:0]};
+        lane_res = EXT_ALU ? {src1_full[31:16], old_flags[4], old_flags[3], 1'b0, old_flags[2], 1'b0, old_flags[1], 1'b1, old_flags[0], src1_full[7:0]} : b_raw;
       UOP_MERGE_BYTE:
         lane_res = {24'd0, src2_full[7:0]};
       UOP_MERGE_WORD:
@@ -558,7 +572,7 @@ module int_alu #(
       UOP_SHL, UOP_SHR, UOP_SAR:
         new_flags = (sh_cnt == 5'd0) ? old_flags : {sh_of, f_sf, f_zf, 1'b0, f_pf, sh_cf};
       UOP_ROL, UOP_ROR, UOP_RCL, UOP_RCR:
-        new_flags = (sh_cnt == 5'd0) ? old_flags : {sh_of, old_flags[4:1], sh_cf};
+        new_flags = (!EXT_ALU || (sh_cnt == 5'd0)) ? old_flags : {sh_of, old_flags[4:1], sh_cf};
       UOP_CLC:
         new_flags = EXT_ALU ? {old_flags[5:1], 1'b0} : old_flags;
       UOP_STC:
@@ -568,14 +582,18 @@ module int_alu #(
       UOP_BCD:
         new_flags = EXT_ALU ? bcd_flg : old_flags;
       UOP_SAHF:
-        new_flags = {cc[0] ? 1'b0 : old_flags[5], src1_full[15], src1_full[14], src1_full[12], src1_full[10], src1_full[8]};
+        new_flags = EXT_ALU ? {cc[0] ? 1'b0 : old_flags[5], src1_full[15], src1_full[14], src1_full[12], src1_full[10], src1_full[8]} : old_flags;
       UOP_CDQ: begin
-        if (cc[2])
-          new_flags = {old_flags[5:1], bt_cf};
-        else if ((cc[1:0] == 2'd1) || (cc[1:0] == 2'd2))
-          new_flags = {old_flags[5:4], (b_lane == 32'd0), old_flags[2:0]};
-        else
+        if (EXT_ALU) begin
+          if (cc[2])
+            new_flags = {old_flags[5:1], bt_cf};
+          else if ((cc[1:0] == 2'd1) || (cc[1:0] == 2'd2))
+            new_flags = {old_flags[5:4], (b_lane == 32'd0), old_flags[2:0]};
+          else
+            new_flags = old_flags;
+        end else begin
           new_flags = old_flags;
+        end
       end
       default:
         new_flags = old_flags;
