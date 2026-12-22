@@ -2261,6 +2261,7 @@ module ooo_backend #(
   ckpt_t                disp_ckpt_val;
 
   logic alu_bal_tog;
+  logic [3:0] mul_hold_q;   // >0: multiplies are (or were just) waiting in IQ_ALU1, the only queue that can issue them
   // Pure-FF 3-way ALU load-balancing (cuts iq1_free/iq2_free -> p_route -> disp_accept by 6 LUTs!)
   logic [2:0] alu_r0_q, alu_r1_q, alu_r2_q;
 
@@ -3019,6 +3020,7 @@ module ooo_backend #(
       fp_top      <= 3'd0;
       alu_bal_tog <= 1'b0;
       alu_r0_q    <= 3'd6;
+      mul_hold_q  <= 4'd0;
       alu_r1_q    <= 3'd1;
       alu_r2_q    <= 3'd0;
 
@@ -3297,11 +3299,17 @@ module ooo_backend #(
       begin
         // Least-loaded-first permutation of the 3 ALU queues (ALU0 also carries every branch, so its
         // occupancy steers plain ALU uops to ALU1/ALU2). Lanes 0/1/2 get the 1st/2nd/3rd choice.
-        logic       le01, le02, le12;
+        logic       le01, le02, le12, mul1;
+        logic [3:0] f1e;
         logic [2:0] q1st, q2nd, q3rd;
         logic [3:0] f2nd, f3rd;
-        le12 = alu_bal_tog ? (iq1_free >= iq2_free) : (iq1_free > iq2_free);
-        le01 = (iq0_free > iq1_free);
+        // ALU1 is the only multiplier port: while multiplies are around it counts as 3 entries fuller
+        mul1 = 1'b0;
+        for (int i = 0; i < 8; i++) mul1 |= iq_alu1[i].valid && (iq_alu1[i].u.fu == FU_MUL);
+        mul_hold_q <= mul1 ? 4'd8 : (mul_hold_q != 4'd0) ? mul_hold_q - 4'd1 : 4'd0;
+        f1e  = (mul_hold_q == 4'd0) ? iq1_free : (iq1_free > 4'd3) ? (iq1_free - 4'd3) : 4'd0;
+        le12 = alu_bal_tog ? (f1e >= iq2_free) : (f1e > iq2_free);
+        le01 = (iq0_free > f1e);
         le02 = (iq0_free > iq2_free);
         if (le01 && le02) begin
           q1st = 3'd0; q2nd = le12 ? 3'd1 : 3'd6; q3rd = le12 ? 3'd6 : 3'd1;
