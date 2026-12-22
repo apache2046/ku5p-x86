@@ -264,6 +264,9 @@ module l1d_cache (
   logic [255:0]        ld_s1_data0, ld_s1_data1, ld_s1_data2, ld_s1_data3;
   logic [31:0]         ld_s1_byp_lo_data_q, ld_s1_byp_hi_data_q;
   logic [3:0]          ld_s1_byp_lo_be_q,   ld_s1_byp_hi_be_q;
+  // A store wrote this load's set in the cycle in which the load read all 4 ways: the bypass above repairs only the load's
+  // own line, so a victim line copied from this read could lack the store (it would be lost) -> read the victim again.
+  logic                ld_s1_st_col_q;
 
   wire [IDX_BITS-1:0] s1_idx        = ld_s1_addr[14:5];
   wire [TAG_BITS-1:0] s1_cmp_tag    = (state == DC_IC_PROBE2) ? ic_snoop_addr[31:15] : ld_s1_addr[31:15];
@@ -608,6 +611,7 @@ module l1d_cache (
       ld_s1_addr          <= 32'd0;
       ld_s1_byp_lo_be_q   <= 4'd0;
       ld_s1_byp_hi_be_q   <= 4'd0;
+      ld_s1_st_col_q      <= 1'b0;
       ld_s1_byp_lo_data_q <= 32'd0;
       ld_s1_byp_hi_data_q <= 32'd0;
       miss_is_sgb_q       <= 1'b0;
@@ -670,6 +674,7 @@ module l1d_cache (
       ld_s1_byp_hi_data_q <= byp_hi_d_c;
       ld_s1_byp_lo_be_q   <= byp_lo_be_c;
       ld_s1_byp_hi_be_q   <= byp_hi_be_c;
+      ld_s1_st_col_q      <= st_eff_hit && (st_eff_addr[14:5] == ld_addr[14:5]);
 
       snoop_valid     <= st_ack;
       snoop_line_addr <= st_eff_addr[31:5];
@@ -764,13 +769,14 @@ module l1d_cache (
               hum_ready_q     <= 1'b0;
               state           <= DC_WB_WAIT;
             end else begin
-              if (ld_s1_evict) begin
+              if (ld_s1_evict && !ld_s1_st_col_q) begin
                 wb_v_q        <= 1'b1;
                 wb_addr_q     <= {ld_s1_etag, ld_s1_addr[14:5]};
                 wb_data_q     <= ld_vic_data_c;
               end
-              hum_ready_q     <= !sys_use_l1d_in && !(ld_sgb_m && sgb_full_q);
-              state           <= (ld_sgb_m && sgb_full_q) ? DC_REFILL_WR : DC_REFILL_REQ;
+              hum_ready_q     <= !sys_use_l1d_in && !(ld_sgb_m && sgb_full_q) && !(ld_s1_evict && ld_s1_st_col_q);
+              state           <= (ld_s1_evict && ld_s1_st_col_q) ? DC_EVICT_RD :
+                                 (ld_sgb_m && sgb_full_q)        ? DC_REFILL_WR : DC_REFILL_REQ;
             end
           end else if (sgb_s1_v_q) begin
             // Install the SGB line: complete -> no L2 read; partial -> fetch and merge

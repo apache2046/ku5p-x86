@@ -423,6 +423,11 @@ module ooo_backend #(
   logic [1:0]  fp_prf_lvt [0:FPRF_SIZE-1];
   logic [3:0]  fpcc_prf [0:FPCC_SIZE-1];
   logic [15:0] fpcw_prf [0:FPCW_SIZE-1]; // 16-entry renamed x87 FPCW PRF (OoO FLDCW/FNSTCW!)
+`ifdef SIMULATION
+  logic [15:0] fpcw_reset /*verilator public_flat_rw*/ = 16'h037F;   // checkpoint runs start with the program's control word
+`else
+  localparam logic [15:0] fpcw_reset = 16'h037F;                     // ext80, nearest-even
+`endif
   logic [31:0] init_regs_q [0:7];        // reset/injected initial architectural GPR values (LVT=5)
 
 `ifdef SIMULATION
@@ -3088,7 +3093,7 @@ module ooo_backend #(
       cf_prf <= '0;
       for (int i = 0; i < FPRF_SIZE; i++) fp_prf_lvt[i]  <= 2'd0;
       for (int i = 0; i < FPCC_SIZE; i++) fpcc_prf[i]    <= 4'd0;
-      for (int i = 0; i < FPCW_SIZE; i++) fpcw_prf[i]    <= 16'h037F; // ext80, nearest-even
+      for (int i = 0; i < FPCW_SIZE; i++) fpcw_prf[i]    <= fpcw_reset;
 
       int_ready      <= {{(PRF_SIZE-ARCH_REGS){1'b0}}, {ARCH_REGS{1'b1}}};
       int_spec_ready <= {{(PRF_SIZE-ARCH_REGS){1'b0}}, {ARCH_REGS{1'b1}}};

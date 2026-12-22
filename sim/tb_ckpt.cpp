@@ -139,6 +139,7 @@ static uint16_t pit_latch = 0; static bool pit_latched = false; static int pit_r
 static uint8_t  pit_lo = 0; static int pit_wl = 0;
 static bool     irq_enable = true;
 static uint64_t irq_cyc = 0;
+static FILE*    stb = nullptr;
 static uint32_t ulin_lo = 0, ulin_hi = 0;
 static bool     det = false;           // --det: no IRQs, device time = retired instructions -> identical PC/store streams for every RTL variant
 static uint64_t st_cnt = 0, io_rds_det = 0;   // both are architectural (independent of uop fusion / fetch mode)
@@ -237,6 +238,7 @@ int main(int argc, char** argv) {
     else if (a == "--irq0-us") irq0_us = std::atof(nx().c_str());
     else if (a == "--no-irq") irq_enable = false;
     else if (a == "--irq-cyc") irq_cyc = std::strtoull(nx().c_str(), nullptr, 0);     // one timer interrupt every N cycles
+    else if (a == "--st-bin") stb = std::fopen(nx().c_str(), "wb");                    // every logged store: addr, be (hi<<4|lo), lo, hi (4 x u32)
     else if (a == "--ulin") { ulin_lo = hx(nx()); ulin_hi = hx(nx()); }                // store log/hash: only pages mapped in this linear range
     else if (a == "--det") { det = true; irq_enable = false; }
     else if (a == "--hash-log") hash_f = nx();
@@ -291,6 +293,10 @@ int main(int argc, char** argv) {
 
   dut->mem_ack = 0; dut->mem_pipe_en = 1; dut->mem_cmd_ack = 0; dut->mem_rd_valid = 0;
   for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = 0;
+#ifndef NO_FCW_INIT   // RTL before the presettable FPU control word
+  dut->eval();        // (runs the initial blocks first)
+  if (R.count("fcw")) dut->rootp->x86_k62_top__DOT__u_be__DOT__fpcw_reset = (uint16_t)R["fcw"][0];
+#endif
   dut->init_we = 0; dut->rst = 1;
   for (int i = 0; i < 4; ++i) { dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval(); }
   dut->rst = 0; dut->init_we = 1; dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval(); dut->init_we = 0;
@@ -399,6 +405,7 @@ int main(int argc, char** argv) {
       auto fold = [&](uint32_t v) { st_hash = (st_hash ^ v) * 1099511628211ULL; };
       auto mask = [](uint32_t d, uint32_t be) { uint32_t m = 0; for (int b = 0; b < 4; ++b) if (be & (1u << b)) m |= 0xFFu << (8 * b); return d & m; };
       fold(dut->dbg_st_commit_addr); fold(dut->dbg_st_commit_be | (dut->dbg_st_commit_hi_be << 4)); fold(mask(dut->dbg_st_commit_wdata, dut->dbg_st_commit_be)); fold(mask(dut->dbg_st_commit_hi_wdata, dut->dbg_st_commit_hi_be));
+      if (stb) { uint32_t w[4] = {dut->dbg_st_commit_addr, (uint32_t)(dut->dbg_st_commit_be | (dut->dbg_st_commit_hi_be << 4)), dut->dbg_st_commit_wdata, dut->dbg_st_commit_hi_wdata}; std::fwrite(w, 4, 4, stb); }
       if (++st_cnt % 5000 == 0) { st_hashes.push_back(st_hash); st_cycs.push_back(cyc); }
       if (stf && st_cnt >= st_from && st_cnt < st_from + 6000) std::fprintf(stf, "%llu %08x %x%x %08x %08x pc=%08x\n", (unsigned long long)st_cnt, dut->dbg_st_commit_addr, dut->dbg_st_commit_hi_be, dut->dbg_st_commit_be, mask(dut->dbg_st_commit_wdata, dut->dbg_st_commit_be), mask(dut->dbg_st_commit_hi_wdata, dut->dbg_st_commit_hi_be), last_pc);
     }
@@ -418,6 +425,7 @@ int main(int argc, char** argv) {
   if (pcf) std::fclose(pcf);
   if (!prof_f.empty()) { std::ofstream h(prof_f); for (auto& k : prof) h << std::hex << k.first << std::dec << " " << k.second.first << " " << k.second.second << "\n"; }
   if (brf) std::fclose(brf);
+  if (stb) std::fclose(stb);
   if (!hash_f.empty()) { std::ofstream h(hash_f); for (size_t i = 0; i < pc_hashes.size(); ++i) h << "P " << i << " " << std::hex << pc_hashes[i] << std::dec << "\n"; for (size_t i = 0; i < st_hashes.size(); ++i) h << "S " << i << " " << std::hex << st_hashes[i] << std::dec << " " << st_cycs[i] << "\n"; }
   uint64_t dc = cyc - base_cyc, di = c.v[C_INS] - c0.v[C_INS]; auto D = [&](int i) { return (double)(c.v[i] - c0.v[i]); };
   double ki = di / 1000.0;
