@@ -46,6 +46,17 @@ soc-build:
 		-DSIMULATION $(SOC_VFLAGS) --top-module pc_soc_top -Mdir soc/sim/obj_dir \
 		-o ../tb_pc_soc -f soc/soc_files.f soc/sim/tb_pc_soc.cpp
 
+# The drawing engine against the engine of an earlier revision: random commands, memories and registers compared
+S3_REF ?= 80144b0
+s3-accel-cmp:
+	mkdir -p soc/sim/s3_accel_cmp/obj_dir
+	git show $(S3_REF):soc/vendor/s3/s3_accel.sv | sed 's/^module s3_accel (/module s3_accel_ref (/' > soc/sim/s3_accel_cmp/obj_dir/ref.sv
+	verilator --cc --exe --build -j 4 -O3 -CFLAGS "-O3" -Wno-fatal -Wno-lint --timescale-override 1ns/1ps --top-module top \
+		-Mdir soc/sim/s3_accel_cmp/obj_dir -o ../tb_s3_accel soc/sim/s3_accel_cmp/top.sv soc/sim/s3_accel_cmp/obj_dir/ref.sv \
+		soc/vendor/s3/s3_accel.sv soc/sim/s3_accel_cmp/tb.cpp > /dev/null
+	soc/sim/s3_accel_cmp/tb_s3_accel 20000 1
+	soc/sim/s3_accel_cmp/tb_s3_accel 1 1 speed
+
 # Displayed columns of every Win98 S3 driver mode
 s3-crtc:
 	verilator --cc --exe --build -j 4 -O3 -Wno-fatal -Wno-lint --timescale-override 1ns/1ps --top-module top \

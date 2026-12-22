@@ -149,7 +149,7 @@ module s3_accel (
     // ---------------------------------------------------------------------
     // The engine's state
 
-    typedef enum logic [3:0] {
+    typedef enum logic [4:0] {
         E_IDLE,         // taking the FIFO's register writes
         E_REG,          // a register write's bytes, in turn
         E_START,        // a command's start
@@ -162,15 +162,16 @@ module s3_accel (
         E_WR,           // the write (into the row being gathered)
         E_NEXT,         // on to the next pixel
         E_FLUSH,        // the gathered row's write, then back (ret)
-        E_BLT_RD0,      // v6.4: 64-bit BitBLT low source row read
-        E_BLT_RD1,      // v6.4: 64-bit BitBLT high source row read (funnel shift)
-        E_BLT_WR        // v6.4: 64-bit BitBLT / Solid Fill streaming write
+        E_BLT_FA,       // a whole row (8 bytes): its first access
+        E_BLT_RD0,      // 64-bit low source row read
+        E_BLT_RD1,      // 64-bit high source row read (funnel shift)
+        E_BLT_RDD,      // 64-bit destination row read (the mixes that need it)
+        E_BLT_WR        // 64-bit streaming write
     } estate_t;
     estate_t st;
 
-    logic [63:0] blt_lo_q;              // low 64-bit row for unaligned funnel-shifted BitBLT
+    logic [63:0] blt_lo_q;              // the colour, the low source row, then the aligned source
     logic  [2:0] blt_sh_q;              // source byte alignment offset (0..7)
-    logic        blt_is_fill_q;         // 1 = streaming solid fill, 0 = streaming BitBLT
 
     logic  [1:0] lane;                  // E_REG: the byte
     logic  [3:0] reg_left;
@@ -325,6 +326,33 @@ module s3_accel (
     wire [39:0] bt = batch(batch_i, tr_n, tr_v);
 
     // ---------------------------------------------------------------------
+    // Whole rows of video memory (8 bytes, 4 or 8 pixels) at a time: rectangle fills, BitBLTs and 8 x 8 patterns, with
+    // every mix, in both X directions, while the row lies inside the rectangle and the scissors. At least the last pixel
+    // of each line is left to the pixel states, which also step to the next line.
+    logic        f_cmd_q;               // the command allows it (its registers do not change while it runs)
+    logic        f_skip;                // not this pixel: the source row is the destination row
+    logic [21:3] f_dw;                  // the destination row
+    logic [21:0] f_sa;                  // the source's first (leftmost) byte
+    wire         f_src = frgd_mix[6:5] == 2'd3;
+    wire         f_dst = !(frgd_mix[3:0] == 4'h1 || frgd_mix[3:0] == 4'h2 || frgd_mix[3:0] == 4'h4 || frgd_mix[3:0] == 4'h7);
+    wire  [12:0] f_n = px16 ? 13'd4 : 13'd8;
+    wire         f_al = dir_x ? (px16 ? px_x[1:0] == 2'd0 : px_x[2:0] == 3'd0) : (px16 ? &px_x[1:0] : &px_x[2:0]);
+    wire         f_edge = dir_x ? {1'b0, px_x} + f_n <= {1'b0, mf[4]} + 13'd1 : {1'b0, px_x} + 13'd1 >= {1'b0, mf[2]} + f_n;
+    wire         f_xok = op != 3'd6 || (dir_x ? {1'b0, cx} + f_n <= 13'h1000 : {1'b0, cx} >= f_n);
+    wire         f_go = f_edge && f_xok && 13'(sx) >= f_n;
+    // (the source's step: the next row, or the other half of the pattern's line, 8 pixels of 2 bytes)
+    wire  [18:0] f_si = op == 3'd7 ? (px16 ? (cx[2] ? -19'd1 : 19'd1) : 19'd0) : dir_x ? 19'd1 : -19'd1;
+    wire         f_same = f_dw == f_sa[21:3] || f_sa[2:0] != 3'd0 && f_dw == f_sa[21:3] + 19'd1;
+    always_ff @(posedge clk)
+        f_cmd_q <= (op == 3'd2 || op == 3'd6 || op == 3'd7) && !cmd_cpu && draw && pix_sel == 2'd0 && !mf[14][8] && !mf[14][5] &&
+                   (wrt_mask & pmask) == pmask && (!frgd_mix[6] || frgd_mix[6:5] == 2'd3 && op != 3'd2);
+    // The row to write: the source (the row just read, or the funnel's output) mixed with the destination (the row just read)
+    wire [63:0]  f_shr = 64'({m_rd, blt_lo_q} >> {st == E_BLT_RD1 ? blt_sh_q : 3'd0, 3'b000});
+    wire [63:0]  f_s = st == E_BLT_RD0 ? m_rd : f_shr;
+    wire [63:0]  f_v = {mix_fn(frgd_mix[3:0], f_s[63:48], m_rd[63:48]), mix_fn(frgd_mix[3:0], f_s[47:32], m_rd[47:32]),
+                        mix_fn(frgd_mix[3:0], f_s[31:16], m_rd[31:16]), mix_fn(frgd_mix[3:0], f_s[15:0], m_rd[15:0])};
+
+    // ---------------------------------------------------------------------
     // Register writes (a byte at port p)
 
     task automatic reg_write(logic [15:0] p, logic [7:0] v);
@@ -445,6 +473,29 @@ module s3_accel (
             px_wr <= 1; \
         end
 
+    // A whole row: its write (the position moves on), a read
+    `define S3_FWRITE \
+        begin \
+            m_req <= 1; \
+            m_we <= 1; \
+            m_a <= {f_dw, 3'd0}; \
+            m_be <= 8'hff; \
+            m_wd <= f_v; \
+            sx <= sx - $signed(f_n); \
+            cx <= op == 3'd7 ? {9'd0, dir_x ? cx[2:0] + f_n[2:0] : cx[2:0] - f_n[2:0]} : dir_x ? cx + f_n[11:0] : cx - f_n[11:0]; \
+            dx <= dir_x ? dx + f_n[11:0] : dx - f_n[11:0]; \
+            f_dw <= dir_x ? f_dw + 19'd1 : f_dw - 19'd1; \
+            f_sa[21:3] <= f_sa[21:3] + f_si; \
+            st <= E_BLT_WR; \
+        end
+    `define S3_FREAD(row, s) \
+        begin \
+            m_req <= 1; \
+            m_we <= 0; \
+            m_a <= {row, 3'd0}; \
+            st <= s; \
+        end
+
     // The pixel at address a of a row; a read the cached row has
     function automatic logic [15:0] row_px(logic [63:0] row, logic [21:0] a);
         return px16 ? row[16 * a[2:1] +: 16] : {8'd0, row[8 * a[2:0] +: 8]};
@@ -471,7 +522,7 @@ module s3_accel (
             rc_valid <= 0;
             blt_lo_q <= 64'd0;
             blt_sh_q <= 3'd0;
-            blt_is_fill_q <= 1'b0;
+            f_skip <= 0;
             cmd <= 0;
             advfunc <= 0;
             subsys_stat <= 0;
@@ -566,91 +617,19 @@ module s3_accel (
             end
             E_PIX: begin
                 // A pixel: in the scissors? its source?
-                logic [21:0] fa, dst_a;
-                logic [11:0] fstep;
-                logic        fill_fast_ok, blt_fast_ok;
-                fa    = px_addr(cx, cy);
-                dst_a = px_addr(dx, dy);
-                fstep = px16 ? 12'd4 : 12'd8;
                 fg <= (mix_dat & mix_mask) != 0;
-                fill_fast_ok = (op == 3'd2) && !cmd_cpu && !cpu_in && draw && dir_x &&
-                               (pix_sel == 2'd0) && !mf[14][8] && !mf[14][5] &&
-                               ((wrt_mask & pmask) == pmask) &&
-                               (frgd_mix[6:5] == 2'd0 || frgd_mix[6:5] == 2'd1) &&
-                               (frgd_mix[3:0] == 4'h1 || frgd_mix[3:0] == 4'h2 ||
-                                frgd_mix[3:0] == 4'h4 || frgd_mix[3:0] == 4'h7) &&
-                               (fa[2:0] == 3'd0) && (sx >= {1'b0, fstep}) &&
-                               in_clip(cx, cy) && (cx <= (12'hFFF - fstep)) &&
-                               ((cx + fstep - 12'd1) <= mf[4]);
-                // v6.4: 64-bit (8-byte) aligned & funnel-shifted Screen-to-Screen SRCCOPY BitBLT!
-                blt_fast_ok  = (op == 3'd6) && !cmd_cpu && !cpu_in && draw && dir_x &&
-                               (pix_sel == 2'd0) && !mf[14][8] && !mf[14][5] &&
-                               ((wrt_mask & pmask) == pmask) &&
-                               (frgd_mix[6:5] == 2'd3) && (frgd_mix[3:0] == 4'h7) &&
-                               (dst_a[2:0] == 3'd0) && (sx >= {1'b0, fstep}) &&
-                               in_clip(dx, dy) && (cx <= (12'hFFF - fstep)) && (dx <= (12'hFFF - fstep)) &&
-                               ((dx + fstep - 12'd1) <= mf[4]) &&
-                               !(dst_a[21:3] == fa[21:3]) &&
-                               !((fa[2:0] != 3'd0) && (dst_a[21:3] == (fa[21:3] + 19'd1)));
-                if (fill_fast_ok) begin
-                    if (wc_valid) begin
+                if (f_cmd_q && !f_skip && f_al && f_go && in_clip(px_x, px_y)) begin
+                    if (wc_valid)
                         `S3_FLUSH(E_PIX)
-                    end else begin
-                        logic [15:0] fs, fc;
-                        logic [63:0] frow;
-                        fs = (frgd_mix[6:5] == 2'd0) ? (bkgd_color & pmask) : (frgd_color & pmask);
-                        fc = mix_fn(frgd_mix[3:0], fs, 16'd0) & pmask;
-                        frow = px16 ? {4{fc[15:0]}} : {8{fc[7:0]}};
-                        m_req         <= 1;
-                        m_we          <= 1;
-                        m_a           <= {fa[21:3], 3'b000};
-                        m_be          <= 8'hFF;
-                        m_wd          <= frow;
-                        blt_lo_q      <= frow;
-                        blt_is_fill_q <= 1'b1;
-                        wc_valid      <= 1;
-                        wc_row        <= fa[21:3];
-                        wc_be         <= 8'hFF;
-                        wc_data       <= frow;
-                        cx            <= cx + fstep;
-                        dx            <= dx + fstep;
-                        sx            <= sx - {1'b0, fstep};
-                        st            <= E_BLT_WR;
-                    end
-                end else if (blt_fast_ok) begin
-                    if (wc_valid) begin
-                        `S3_FLUSH(E_PIX)
-                    end else begin
-                        blt_sh_q      <= fa[2:0];
-                        blt_is_fill_q <= 1'b0;
-                        if (rc_hit(fa)) begin
-                            if (fa[2:0] == 3'd0) begin
-                                m_req    <= 1;
-                                m_we     <= 1;
-                                m_a      <= {dst_a[21:3], 3'b000};
-                                m_be     <= 8'hFF;
-                                m_wd     <= rc_data;
-                                wc_valid <= 1;
-                                wc_row   <= dst_a[21:3];
-                                wc_be    <= 8'hFF;
-                                wc_data  <= rc_data;
-                                cx       <= cx + fstep;
-                                dx       <= dx + fstep;
-                                sx       <= sx - {1'b0, fstep};
-                                st       <= E_BLT_WR;
-                            end else begin
-                                blt_lo_q <= rc_data;
-                                m_req    <= 1;
-                                m_we     <= 0;
-                                m_a      <= {fa[21:3] + 19'd1, 3'b000};
-                                st       <= E_BLT_RD1;
-                            end
-                        end else begin
-                            m_req <= 1;
-                            m_we  <= 0;
-                            m_a   <= {fa[21:3], 3'b000};
-                            st    <= E_BLT_RD0;
-                        end
+                    else begin
+                        logic [15:0] c;
+                        logic [21:0] a;
+                        c = frgd_mix[5] ? frgd_color : bkgd_color;
+                        a = px_addr(px_x, px_y);
+                        blt_lo_q <= px16 ? {4{c}} : {8{c[7:0]}};
+                        f_dw <= a[21:3];
+                        f_sa <= dir_x ? src_a : src_a - (px16 ? 22'd6 : 22'd7);
+                        st <= E_BLT_FA;
                     end
                 end else if (!in_clip(px_x, px_y))
                     st <= E_NEXT;
@@ -757,120 +736,71 @@ module s3_accel (
                                 rc_data[8 * i +: 8] <= wc_data[8 * i +: 8];
                     st <= ret;
                 end
+            E_BLT_FA: begin
+                // (a source in the destination's own row: pixel by pixel)
+                blt_sh_q <= f_sa[2:0];
+                if (f_src && f_same) begin
+                    f_skip <= 1;
+                    st <= E_PIX;
+                end else if (f_src) begin
+                    if (f_sa[2:0] != 3'd0 && rc_hit(f_sa)) begin
+                        blt_lo_q <= rc_data;
+                        `S3_FREAD(f_sa[21:3] + 19'd1, E_BLT_RD1)
+                    end else
+                        `S3_FREAD(f_sa[21:3], E_BLT_RD0)
+                end else if (f_dst)
+                    `S3_FREAD(f_dw, E_BLT_RDD)
+                else
+                    `S3_FWRITE
+            end
             E_BLT_RD0:
                 if (m_ack) begin
-                    logic [21:0] dst_a;
-                    logic [11:0] fstep;
-                    dst_a = px_addr(dx, dy);
-                    fstep = px16 ? 12'd4 : 12'd8;
                     rc_valid <= 1;
-                    rc_row   <= m_a[21:3];
-                    rc_data  <= m_rd;
-                    if (blt_sh_q == 3'd0) begin
-                        m_req    <= 1;
-                        m_we     <= 1;
-                        m_a      <= {dst_a[21:3], 3'b000};
-                        m_be     <= 8'hFF;
-                        m_wd     <= m_rd;
-                        wc_valid <= 1;
-                        wc_row   <= dst_a[21:3];
-                        wc_be    <= 8'hFF;
-                        wc_data  <= m_rd;
-                        cx       <= cx + fstep;
-                        dx       <= dx + fstep;
-                        sx       <= sx - {1'b0, fstep};
-                        st       <= E_BLT_WR;
-                    end else begin
-                        blt_lo_q <= m_rd;
-                        m_req    <= 1;
-                        m_we     <= 0;
-                        m_a      <= {m_a[21:3] + 19'd1, 3'b000};
-                        st       <= E_BLT_RD1;
-                    end
+                    rc_row <= m_a[21:3];
+                    rc_data <= m_rd;
+                    blt_lo_q <= m_rd;
+                    if (blt_sh_q != 3'd0)
+                        `S3_FREAD(m_a[21:3] + 19'd1, E_BLT_RD1)
+                    else if (f_dst)
+                        `S3_FREAD(f_dw, E_BLT_RDD)
+                    else
+                        `S3_FWRITE
                 end
             E_BLT_RD1:
                 if (m_ack) begin
-                    logic [21:0]  dst_a;
-                    logic [11:0]  fstep;
-                    logic [127:0] pair_v;
-                    logic [63:0]  shifted;
-                    dst_a   = px_addr(dx, dy);
-                    fstep   = px16 ? 12'd4 : 12'd8;
-                    pair_v  = {m_rd, blt_lo_q} >> {blt_sh_q, 3'b000};
-                    shifted = pair_v[63:0];
-                    // Cache high source row -> next 8-byte chunk hits rc_hit in 0 cycles!
+                    // (the high row is the next step's low row, going right)
                     rc_valid <= 1;
-                    rc_row   <= m_a[21:3];
-                    rc_data  <= m_rd;
-                    m_req    <= 1;
-                    m_we     <= 1;
-                    m_a      <= {dst_a[21:3], 3'b000};
-                    m_be     <= 8'hFF;
-                    m_wd     <= shifted;
-                    wc_valid <= 1;
-                    wc_row   <= dst_a[21:3];
-                    wc_be    <= 8'hFF;
-                    wc_data  <= shifted;
-                    cx       <= cx + fstep;
-                    dx       <= dx + fstep;
-                    sx       <= sx - {1'b0, fstep};
-                    st       <= E_BLT_WR;
+                    rc_row <= m_a[21:3];
+                    rc_data <= m_rd;
+                    blt_lo_q <= f_shr;
+                    if (f_dst)
+                        `S3_FREAD(f_dw, E_BLT_RDD)
+                    else
+                        `S3_FWRITE
                 end
+            E_BLT_RDD:
+                if (m_ack)
+                    `S3_FWRITE
             E_BLT_WR:
                 if (m_ack) begin
-                    logic [21:0] fa, dst_a;
-                    logic [11:0] fstep;
-                    logic        cont_fill, cont_blt;
-                    fa    = px_addr(cx, cy);
-                    dst_a = px_addr(dx, dy);
-                    fstep = px16 ? 12'd4 : 12'd8;
-                    if (rc_valid && (rc_row == wc_row))
-                        rc_data <= wc_data;
-                    cont_fill = blt_is_fill_q && (fa[2:0] == 3'd0) && (sx >= {1'b0, fstep}) &&
-                                in_clip(cx, cy) && (cx <= (12'hFFF - fstep)) && ((cx + fstep - 12'd1) <= mf[4]);
-                    cont_blt  = !blt_is_fill_q && (dst_a[2:0] == 3'd0) && (sx >= {1'b0, fstep}) &&
-                                in_clip(dx, dy) && (cx <= (12'hFFF - fstep)) && (dx <= (12'hFFF - fstep)) &&
-                                ((dx + fstep - 12'd1) <= mf[4]) &&
-                                !(dst_a[21:3] == fa[21:3]) &&
-                                !((fa[2:0] != 3'd0) && (dst_a[21:3] == (fa[21:3] + 19'd1)));
-                    if (cont_fill) begin
-                        // Direct back-to-back 64-bit solid fill (skips E_PIX -> 2 cyc / 8B!)
-                        m_req    <= 1;
-                        m_we     <= 1;
-                        m_a      <= {fa[21:3], 3'b000};
-                        m_be     <= 8'hFF;
-                        m_wd     <= blt_lo_q;
-                        wc_valid <= 1;
-                        wc_row   <= fa[21:3];
-                        wc_be    <= 8'hFF;
-                        wc_data  <= blt_lo_q;
-                        cx       <= cx + fstep;
-                        dx       <= dx + fstep;
-                        sx       <= sx - {1'b0, fstep};
-                        st       <= E_BLT_WR;
-                    end else if (cont_blt) begin
-                        // Direct back-to-back 64-bit BitBLT (skips E_PIX -> 1 read + 1 write / 8B!)
-                        wc_valid <= 0;
-                        wc_be    <= 0;
-                        blt_sh_q <= fa[2:0];
-                        if ((fa[2:0] != 3'd0) && rc_hit(fa)) begin
-                            blt_lo_q <= rc_data;
-                            m_req    <= 1;
-                            m_we     <= 0;
-                            m_a      <= {fa[21:3] + 19'd1, 3'b000};
-                            st       <= E_BLT_RD1;
-                        end else begin
-                            m_req <= 1;
-                            m_we  <= 0;
-                            m_a   <= {fa[21:3], 3'b000};
-                            st    <= E_BLT_RD0;
-                        end
-                    end else begin
-                        m_req    <= 0;
-                        wc_valid <= 0;
-                        wc_be    <= 0;
-                        st       <= E_PIX;
-                    end
+                    if (rc_valid && rc_row == m_a[21:3])
+                        rc_data <= m_wd;
+                    if (!f_go) begin
+                        m_req <= 0;
+                        st <= E_PIX;
+                    end else if (!f_src) begin
+                        if (f_dst)
+                            `S3_FREAD(f_dw, E_BLT_RDD)
+                        else
+                            `S3_FWRITE
+                    end else if (op == 3'd7) begin
+                        m_req <= 0;     // (the distance to the pattern changes: checked again)
+                        st <= E_BLT_FA;
+                    end else if (blt_sh_q != 3'd0 && rc_hit(f_sa)) begin
+                        blt_lo_q <= rc_data;
+                        `S3_FREAD(f_sa[21:3] + 19'd1, E_BLT_RD1)
+                    end else
+                        `S3_FREAD(f_sa[21:3], E_BLT_RD0)
                 end
             E_NEXT: begin
                 // On: the mono bits, the CPU's pixels, the position
@@ -887,6 +817,7 @@ module s3_accel (
                 nerr = err_term;
                 row_end = 0;
                 done = 0;
+                f_skip <= 0;
                 mix_dat <= {mix_dat[30:0], 1'b1};
                 cpu_dat <= px16 ? cpu_dat >> 16 : cpu_dat >> 8;
                 if (op == 3'd1) begin
@@ -1029,7 +960,7 @@ module s3_accel (
         4'd4: w = {frgd_mix, bkgd_mix};
         4'd5: w = wrt_mask;
         4'd6: w = frgd_color;
-        4'd7: w = {4'(st), mf[1]};
+        4'd7: w = {4'(st), mf[1]};      // (the state's low bits)
         4'd8: w = {4'd0, mf[2]};
         4'd9: w = {4'd0, mf[3]};
         4'd10: w = {4'd0, mf[4]};
