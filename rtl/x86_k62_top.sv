@@ -235,7 +235,7 @@ module x86_k62_top #(
   logic [BR_TAG_BITS-1:0] ret_br_tag;
 
   // L1I/L1D <-> L2 URAM Cache
-  logic               l1i_l2_req, l1i_l2_ack;
+  logic               l1i_l2_req, l1i_l2_ack, l1i_dc_req;
   logic [31:5]        l1i_l2_addr;
   logic [255:0]       l1i_l2_rdata;
 
@@ -733,6 +733,11 @@ module x86_k62_top #(
     .ex_br(ex_br)
   );
 
+  // Write-back of the line that L1I is fetching (registered: the L1D probe that decides follows at least 2 cycles later)
+  logic l1i_dc_wb_line_q;
+  always_ff @(posedge clk)
+    l1i_dc_wb_line_q <= l1i_dc_req && l1d_l2_req && l1d_l2_wr && (l1d_l2_addr == l1i_l2_addr);
+
   (* keep_hierarchy = "yes" *)
   l1i_cache u_l1i (
     .clk(clk), .rst(rst),
@@ -755,8 +760,13 @@ module x86_k62_top #(
     .evict_line_out(l1i_evict_line),
     .l2_req(l1i_l2_req),
     .l2_addr(l1i_l2_addr),
-    .l2_ack(l1d_ic_hit_ack || l1i_l2_ack),
-    .l2_rdata(l1d_ic_hit_ack ? l1d_ic_rdata : l1i_l2_rdata),
+    .l2_ack(l1i_l2_ack),
+    .l2_rdata(l1i_l2_rdata),
+    .dc_req(l1i_dc_req),
+    .dc_checked(l1d_ic_checked),
+    .dc_hit_ack(l1d_ic_hit_ack),
+    .dc_rdata(l1d_ic_rdata),
+    .dc_wb_line(l1i_dc_wb_line_q),
     .cnt_hits(cnt_l1i_hits),
     .cnt_misses(cnt_l1i_misses)
   );
@@ -789,7 +799,7 @@ module x86_k62_top #(
     .snoop_valid(smc_snoop_valid),
     .snoop_line_addr(smc_snoop_line_addr),
     .sq_empty_in(!lsu_sq_hits_ic),
-    .ic_snoop_req(l1i_l2_req),
+    .ic_snoop_req(l1i_dc_req),
     .ic_snoop_addr(l1i_l2_addr),
     .ic_snoop_checked(l1d_ic_checked),
     .ic_snoop_hit_ack(l1d_ic_hit_ack),
@@ -823,7 +833,7 @@ module x86_k62_top #(
     .d_rdata(l1d_l2_rdata),
     .hum_pf_valid(hum_pf_valid),
     .hum_pf_addr(hum_pf_addr),
-    .i_req(l1i_l2_req && l1d_ic_checked && !l1d_ic_hit_ack),
+    .i_req(l1i_l2_req),
     .i_addr(l1i_l2_addr),
     .i_ack(l1i_l2_ack),
     .i_rdata(l1i_l2_rdata),
@@ -1404,8 +1414,8 @@ module x86_k62_top #(
     .pmu_flush_vec(pmu_flush_vec)
   );
 
-  wire        lsu_l1i_trk_v    = (l1i_f2_valid && l1i_f2_hit) || l1i_l2_req;
-  wire [31:5] lsu_l1i_trk_line = l1i_l2_req ? l1i_l2_addr : l1i_f2_addr[31:5];
+  wire        lsu_l1i_trk_v    = (l1i_f2_valid && l1i_f2_hit) || l1i_dc_req;
+  wire [31:5] lsu_l1i_trk_line = l1i_dc_req ? l1i_l2_addr : l1i_f2_addr[31:5];
 
   (* keep_hierarchy = "yes" *)
   lsu u_lsu (

@@ -841,8 +841,9 @@ module l1d_cache (
               hum_ready_q     <= !need_evict && !sys_use_l1d_in;
               state           <= need_evict ? DC_EVICT_RD : DC_REFILL_REQ;
             end
-          end else if (ic_snoop_req && !ic_checked_q && !st_req && !st_s1_v_q && !st_rep_q && sq_empty_in &&
+          end else if (ic_snoop_req && !ic_checked_q && !st_s1_v_q && !st_rep_q && sq_empty_in &&
                        !sgb_ic_match) begin
+            if (st_eff_hit) cnt_st_hits <= cnt_st_hits + 32'd1;
             ld_s1_valid <= 1'b0;
             pf_s1_v_q   <= 1'b0;
             hum_ready_q <= 1'b0;

@@ -58,11 +58,16 @@ module l1i_cache (
   output logic [31:5]  miss_line_out,
   output logic [31:5]  evict_line_out,
 
-  // Refill Interface to L2 Cache
+  // Refill: the L2 is read while the L1D is probed for a newer copy of the line
   output logic         l2_req,
   output logic [31:5]  l2_addr,
   input  logic         l2_ack,
   input  logic [255:0] l2_rdata,
+  output logic         dc_req,        // probe L1D (level, for the whole miss)
+  input  logic         dc_checked,    // probe finished (level); no copy unless dc_hit_ack was seen
+  input  logic         dc_hit_ack,    // pulse: dc_rdata is the line
+  input  logic [255:0] dc_rdata,
+  input  logic         dc_wb_line,    // pulse: L1D has just written this line back to L2 (an L2 copy read before is stale)
 
   // Performance Counters
   output logic [31:0]  cnt_hits,
@@ -98,6 +103,7 @@ module l1i_cache (
   logic [1:0]          miss_way_q;
   logic                miss_evict_q;
   logic                miss_snooped_q;
+  logic                l2_got_q, dc_got_q, l2_stale_q;
   logic [255:0]        refill_buf;
   logic                just_refilled;
   logic [31:5]         sn_fifo [0:3];
@@ -300,7 +306,8 @@ module l1i_cache (
   assign miss_active_out   = (state == IC_MISS_REQ) || (state == IC_REFILL) || just_refilled;
   assign miss_line_out     = miss_line_q;
   assign evict_line_out    = {miss_evict_tag_q, wr_idx};
-  assign l2_req            = (state == IC_MISS_REQ);
+  assign l2_req            = (state == IC_MISS_REQ) && !l2_got_q;
+  assign dc_req            = (state == IC_MISS_REQ);
   assign l2_addr           = miss_line_q;
 
   always_ff @(posedge clk) begin
@@ -320,6 +327,9 @@ module l1i_cache (
       miss_evict_q     <= 1'b0;
       miss_evict_tag_q <= '0;
       miss_snooped_q   <= 1'b0;
+      l2_got_q         <= 1'b0;
+      dc_got_q         <= 1'b0;
+      l2_stale_q       <= 1'b0;
       sn_head          <= 3'd0;
       sn_tail          <= 3'd0;
       snoop_v_q        <= 1'b0;
@@ -390,6 +400,9 @@ module l1i_cache (
               miss_snooped_q   <= (eff_snoop_v && (eff_snoop_addr == f2_addr_q[31:5])) ||
                                   (snoop_v_q   && (snoop_addr_q   == f2_addr_q[31:5])) ||
                                   (sn_s1_v_q   && ({sn_s1_tag_q, sn_s1_idx_q} == f2_addr_q[31:5]));
+              l2_got_q         <= 1'b0;
+              dc_got_q         <= 1'b0;
+              l2_stale_q       <= 1'b0;
               state            <= IC_MISS_REQ;
             end
           end else begin
@@ -400,9 +413,22 @@ module l1i_cache (
         end
 
         IC_MISS_REQ: begin
-          if (l2_ack) begin
-            refill_buf <= l2_rdata;
-            state      <= IC_REFILL;
+          if (dc_hit_ack)               refill_buf <= dc_rdata;
+          else if (l2_ack && !dc_got_q) refill_buf <= l2_rdata;
+          if (dc_hit_ack) dc_got_q   <= 1'b1;
+          if (l2_ack)     l2_got_q   <= 1'b1;
+          if (dc_wb_line) l2_stale_q <= 1'b1;
+          if (l2_got_q || l2_ack) begin
+            if (dc_got_q || dc_hit_ack) begin
+              state      <= IC_REFILL;
+            end else if (dc_checked) begin
+              if (l2_stale_q || dc_wb_line) begin
+                l2_got_q   <= 1'b0;     // written back behind our L2 read: read it again
+                l2_stale_q <= 1'b0;
+              end else begin
+                state      <= IC_REFILL;
+              end
+            end
           end
         end
 
