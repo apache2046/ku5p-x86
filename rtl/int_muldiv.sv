@@ -1,7 +1,8 @@
 // ============================================================================
 // int_muldiv.sv — Pipelined DSP48E2 Integer Multiply + Fast Radix-4 Divide
 // - MUL/IMUL: 3-cycle fully pipelined (1 op/cycle throughput), DSP48E2 mapped
-// - DIV/IDIV: Radix-4 restoring (2 quotient bits/cycle: 8 cyc W16, 16 cyc W32)
+// - DIV/IDIV: Radix-4 restoring, leading zeros skipped: 1 + ceil(quotient bits / 2) cycles for all widths
+// - DIV_PREP only latches the high half and never occupies the divider; DIV_R queues behind a running DIV_Q
 // ============================================================================
 module int_muldiv (
   input  logic                          clk,
@@ -23,7 +24,8 @@ module int_muldiv (
   input  logic [31:0]                   req_src1,   // operand A / dividend lo / old dst
   input  logic [31:0]                   req_src2,   // operand B / divisor
   input  logic [5:0]                    req_old_flags,
-  output logic                          div_busy,
+  output logic                          div_busy,    // a quotient / remainder / double shift is in progress
+  output logic                          prep_busy,   // completion of the last DIV_PREP not written back yet
 
   // Completion output (arbitrated onto CDB Port 1)
   output x86_k62_pkg::cdb_t             wb_out
@@ -177,8 +179,14 @@ module int_muldiv (
   logic [33:0] d_twice, d_thrice;
   logic [4:0]  d_steps;
 
-  // Immediate 1-cycle responses for DIV_PREP and DIV_R/IDIV_R
+  // Response register of the divider (Q, R, SHLD/SHRD CL)
   cdb_t fast_div_wb;
+  // DIV_PREP completion (ROB index only) and a DIV_R waiting for its quotient
+  logic                prep_v_q, rp_v_q, rp_prd_en_q, rp_w16_q;
+  logic [ROB_BITS-1:0] prep_rob_q, rp_rob_q;
+  logic [PRF_BITS-1:0] rp_prd_q;
+  logic [15:0]         rp_hi_q;
+  wire                 fd_free = !fast_div_wb.valid || !mul_wb_q.valid;
 
   // Radix-4 step: shift 2 bits from d_quot[31:30] into d_rem, compare against 1x/2x/3x divisor
   logic [33:0] trial_rem, next_rem;
@@ -200,7 +208,8 @@ module int_muldiv (
     end
   end
 
-  assign div_busy = (dstate != D_IDLE) || fast_div_wb.valid;
+  assign div_busy  = (dstate != D_IDLE) || fast_div_wb.valid || rp_v_q;
+  assign prep_busy = prep_v_q && (mul_wb_q.valid || fast_div_wb.valid);
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -208,18 +217,34 @@ module int_muldiv (
       div_hi_latch <= 32'd0;
       div_rem_cache<= 32'd0;
       fast_div_wb  <= '0;
+      prep_v_q     <= 1'b0;
+      rp_v_q       <= 1'b0;
     end else begin
+      if (prep_v_q && ((!mul_wb_q.valid && !fast_div_wb.valid) || (flush && flush_mask[prep_rob_q])))
+        prep_v_q <= 1'b0;
       if (fast_div_wb.valid && !mul_wb_q.valid)
         fast_div_wb <= '0;
       else if (fast_div_wb.valid && flush && flush_mask[fast_div_wb.rob_idx])
         fast_div_wb <= '0;
 
+      // Remainder: follows its quotient on the write-back port
+      if (rp_v_q && flush && flush_mask[rp_rob_q]) begin
+        rp_v_q <= 1'b0;
+      end else if (rp_v_q && (dstate == D_IDLE) && fd_free) begin
+        rp_v_q              <= 1'b0;
+        fast_div_wb         <= '0;
+        fast_div_wb.valid   <= 1'b1;
+        fast_div_wb.rob_idx <= rp_rob_q;
+        fast_div_wb.prd     <= rp_prd_q;
+        fast_div_wb.prd_en  <= rp_prd_en_q;
+        fast_div_wb.data    <= rp_w16_q ? {rp_hi_q, div_rem_cache[15:0]} : div_rem_cache;
+      end
+
       if (req_valid && !(flush && flush_mask[req_rob_idx])) begin
         if (req_op == UOP_DIV_PREP) begin
-          div_hi_latch        <= req_src1;
-          fast_div_wb         <= '0;
-          fast_div_wb.valid   <= 1'b1;
-          fast_div_wb.rob_idx <= req_rob_idx;
+          div_hi_latch <= req_src1;
+          prep_v_q     <= 1'b1;
+          prep_rob_q   <= req_rob_idx;
         end else if (req_op inside {UOP_SHLD_CL, UOP_SHRD_CL}) begin
           logic [4:0]  sc;
           logic [31:0] sr, a32, b32;
@@ -284,13 +309,12 @@ module int_muldiv (
           fast_div_wb.writes_cf    <= req_writes_cf;
           fast_div_wb.flags        <= (sc == 5'd0) ? req_old_flags : {sof, ssf, szf, 1'b0, spf, scf};
         end else if (req_op inside {UOP_DIV_R, UOP_IDIV_R}) begin
-          fast_div_wb         <= '0;
-          fast_div_wb.valid   <= 1'b1;
-          fast_div_wb.rob_idx <= req_rob_idx;
-          fast_div_wb.prd     <= req_prd;
-          fast_div_wb.prd_en  <= req_prd_en;
-          fast_div_wb.data    <= (req_width == W16) ? {req_src1[31:16], div_rem_cache[15:0]}
-                                                    : div_rem_cache;
+          rp_v_q      <= 1'b1;
+          rp_rob_q    <= req_rob_idx;
+          rp_prd_q    <= req_prd;
+          rp_prd_en_q <= req_prd_en;
+          rp_w16_q    <= (req_width == W16);
+          rp_hi_q     <= req_src1[31:16];
         end else if (req_op inside {UOP_DIV_Q, UOP_IDIV_Q}) begin
           logic is_s, init_ovf;
           logic num_neg, den_neg;
@@ -306,10 +330,7 @@ module int_muldiv (
             den_neg  = is_s && d8[7];
             num_mag  = {48'd0, num_neg ? (-n16) : n16};
             den_mag  = {24'd0, den_neg ? (-d8) : d8};
-            init_rem = {24'd0, num_mag[15:8]};
-            d_rem    <= init_rem;
-            d_quot   <= {num_mag[7:0], 24'd0};
-            d_steps  <= 5'd4;
+            init_rem = {24'd0, num_mag[15:8]};   // >= divisor: quotient overflow
           end else if (req_width == W16) begin
             logic [31:0] n32;
             logic [15:0] d16;
@@ -320,9 +341,6 @@ module int_muldiv (
             num_mag  = {32'd0, num_neg ? (-n32) : n32};
             den_mag  = {16'd0, den_neg ? (-d16) : d16};
             init_rem = {16'd0, num_mag[31:16]};
-            d_rem    <= init_rem;
-            d_quot   <= {num_mag[15:0], 16'd0};
-            d_steps  <= 5'd8;
           end else begin
             logic [63:0] n64;
             n64      = {div_hi_latch, req_src1};
@@ -331,10 +349,10 @@ module int_muldiv (
             num_mag  = num_neg ? (-n64) : n64;
             den_mag  = den_neg ? (-req_src2) : req_src2;
             init_rem = num_mag[63:32];
-            d_rem    <= init_rem;
-            d_quot   <= num_mag[31:0];
-            d_steps  <= 5'd16;
           end
+          d_rem    <= num_mag[63:32];
+          d_quot   <= num_mag[31:0];
+          d_steps  <= 5'd16;
           init_ovf = (den_mag == 32'd0) || (init_rem >= den_mag);
           if (init_ovf) begin
             fast_div_wb           <= '0;
@@ -355,9 +373,8 @@ module int_muldiv (
             d_divisor     <= den_mag;
             d_twice       <= {1'b0, den_mag, 1'b0};
             d_thrice      <= {1'b0, den_mag, 1'b0} + {2'b0, den_mag};
-            // Pure-FF CLZ Early-Exit for 32-bit dividends with upper 32b == 0 (cuts 16c -> 2..8c!)
-            dstate        <= ((req_width == W32) && (num_mag[63:32] == 32'd0))
-                             ? D_NORM : D_RUN;
+            // Dividend below 2^32 (always for W8/W16): skip the leading zero quotient digits
+            dstate        <= (num_mag[63:32] == 32'd0) ? D_NORM : D_RUN;
           end
         end
       end
@@ -436,8 +453,11 @@ module int_muldiv (
       wb_out = mul_wb_q;
     else if (fast_div_wb.valid)
       wb_out = fast_div_wb;
-    else
-      wb_out = '0;
+    else begin
+      wb_out         = '0;
+      wb_out.valid   = prep_v_q;
+      wb_out.rob_idx = prep_rob_q;
+    end
   end
 
 endmodule

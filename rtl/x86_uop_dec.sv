@@ -2670,7 +2670,8 @@ module x86_uop_dec #(
                   u[n] = mk_uop(reg_f[0] ? UOP_IDIV_Q : UOP_DIV_Q, FU_MUL);
                   u[n].width = w; u[n].rs1 = REG_EAX; u[n].rs2 = dsrc; u[n].rd = REG_EAX; n++;
                   u[n] = mk_uop(reg_f[0] ? UOP_IDIV_R : UOP_DIV_R, FU_MUL);
-                  u[n].width = w; u[n].rs1 = REG_EDX; u[n].rs2 = REG_EAX; // serialized after DIV_Q via EAX!
+                  u[n].width = w;                       // the divide unit returns the remainder right after DIV_Q
+                  if (w == W16) u[n].rs1 = REG_EDX;     // upper half is preserved
                   u[n].rd = REG_EDX; n++;
                   u_cnt = n;
                 end

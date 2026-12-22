@@ -397,7 +397,7 @@ module x86_k62_top #(
   logic [31:0]        live_seg_base_arr [0:5];
 
   // Backend <-> MulDiv
-  logic               muldiv_req_valid, muldiv_req_prd_en, muldiv_req_writes_flags, muldiv_req_writes_cf, muldiv_div_busy;
+  logic               muldiv_req_valid, muldiv_req_prd_en, muldiv_req_writes_flags, muldiv_req_writes_cf, muldiv_div_busy, muldiv_prep_busy;
   uop_op_t            muldiv_req_op;
   width_t             muldiv_req_width;
   logic [ROB_BITS-1:0] muldiv_req_rob_idx;
@@ -1236,6 +1236,7 @@ module x86_k62_top #(
     .muldiv_req_src2(muldiv_req_src2),
     .muldiv_req_old_flags(muldiv_req_old_flags),
     .muldiv_div_busy(muldiv_div_busy),
+    .muldiv_prep_busy(muldiv_prep_busy),
     .muldiv_wb(muldiv_wb),
     .fpu0_req_valid(fpu0_req_valid),
     .fpu0_req_op(fpu0_req_op),
@@ -1536,6 +1537,7 @@ module x86_k62_top #(
     .req_src2(muldiv_req_src2),
     .req_old_flags(muldiv_req_old_flags),
     .div_busy(muldiv_div_busy),
+    .prep_busy(muldiv_prep_busy),
     .wb_out(muldiv_wb)
   );
 

@@ -28,7 +28,10 @@ module iq_age_pick #(
   input  logic [N-1:0]  m0, m1, m2,   // slot targeted by dispatch lane 0 / 1 / 2 (lane 0 oldest)
   input  logic [N-1:0]  cand,
   output logic          v,
-  output logic [IB-1:0] idx
+  output logic [IB-1:0] idx,
+  // Optional in-order class (divides share one unit with internal state): ser_old[i] = no older member is waiting
+  input  logic [N-1:0]  ser,
+  output logic [N-1:0]  ser_old
 );
   logic [N-1:0][N-1:0] old_q;
   logic [N-1:0]        tgt, gnt;
@@ -44,6 +47,15 @@ module iq_age_pick #(
     v   = |cand;
     idx = '0;
     for (int i = 0; i < N; i++) idx |= gnt[i] ? IB'(i) : '0;
+  end
+  always_comb begin
+    for (int i = 0; i < N; i++) begin
+      ser_old[i] = 1'b1;
+      for (int j = 0; j < N; j++) begin
+        if (j < i)      ser_old[i] = ser_old[i] && !(ser[j] &&  old_q[j][i]);
+        else if (j > i) ser_old[i] = ser_old[i] && !(ser[j] && !old_q[i][j]);
+      end
+    end
   end
   always_ff @(posedge clk) begin
     for (int i = 0; i < N; i++) begin
@@ -183,6 +195,7 @@ module ooo_backend #(
   output logic [31:0]                      muldiv_req_src2,
   output logic [5:0]                       muldiv_req_old_flags,
   input  logic                             muldiv_div_busy,
+  input  logic                             muldiv_prep_busy,
   input  x86_k62_pkg::cdb_t                muldiv_wb,
 
   // Dual-Issue Full-Clock x87 FPU Interface (Port 3A: ADD/MISC, Port 3B: MUL/DIV/SQRT/PACK)
@@ -734,6 +747,7 @@ module ooo_backend #(
     logic     g2_flg;
     logic     g2_cf;
     logic     is_div;
+    logic     div_light; // IQ_ALU1: DIV_PREP / DIV_R do not need a free divider
   } iq_int_t;
 
   typedef struct packed {
@@ -881,7 +895,15 @@ module ooo_backend #(
   logic [15:0] spec_st_sbase_hi_p1_q;
   logic [3:0]  spec_st_len_m1_q;
   logic        exm_ld_from_spec_q, exm_st_from_spec_q;
-  wire         spec_any_active = spec_ld_v_q || spec_st_v_q || spec_mmu_busy_q;
+  // Second parking slot for loads: when a load misses the D-TLB, one more load may already be in the AGU behind it, very
+  // often to the same page (list walks, structure copies). It waits here instead of flushing at the ROB head.
+  logic        spec_ld2_v_q;
+  ex_int_t     spec_ld2_q;
+  logic [31:0] spec_ld2_va_q, spec_ld2_imm_px_q, spec_ld2_sbase_q, spec_ld2_sbase_px_q;
+  logic [15:0] spec_ld2_sbase_hi_p1_q;
+  logic [3:0]  spec_ld2_len_m1_q;
+  wire         spec_ld2_same_pg = (spec_ld2_va_q[31:12] == spec_ld_va_q[31:12]);
+  wire         spec_any_active = spec_ld_v_q || spec_ld2_v_q || spec_st_v_q || spec_mmu_busy_q;
   assign mmu_spec_d_req   = mmu_spec_d_req_q;
   assign mmu_spec_d_vaddr = mmu_spec_d_va_q;
   assign mmu_spec_d_wr    = mmu_spec_d_wr_q;
@@ -1101,6 +1123,7 @@ module ooo_backend #(
   // Pure FF registered flush_mask & busy signals (kills rob_head -> u_fpu & u_fpu -> u_be!)
   logic [ROB_SIZE-1:0]  flush_mask_q;
   logic [1:0]           ex1_div_hold, exf1_ds_hold;
+  logic                 muldiv_prep_busy_q;
   logic                 muldiv_busy_q, fpu_ds_busy_q, fpu0_stall_q, fpu1_stall_q;
   logic                 ld_s2_cancel_q; // pure-FF 2nd-gen speculative wakeup cancel (cuts u_l1d -> wake0..2!)
 
@@ -1538,12 +1561,14 @@ module ooo_backend #(
   wire        exm_ld_flushed    = init_we || (do_flush && flush_mask[exm_ld_q.u.rob_idx]);
   wire        exm_st_flushed    = init_we || (do_flush && flush_mask[exm_st_q.u.rob_idx]);
   wire        spec_ld_flushed   = init_we || (do_flush && flush_mask[spec_ld_q.u.rob_idx]);
+  wire        spec_ld2_flushed  = init_we || (do_flush && flush_mask[spec_ld2_q.u.rob_idx]);
   wire        spec_st_flushed   = init_we || (do_flush && flush_mask[spec_st_q.u.rob_idx]);
   wire        ld_miss_elig      = agu_ld_tlb_miss && !agu_ld_cross && !exm_ld_from_spec_q && !exm_ld_flushed;
   wire        st_miss_elig      = agu_st_tlb_miss && !agu_st_cross && !agu_st_is_probe && !exm_st_from_spec_q && !exm_st_flushed;
   wire        ld_park_take      = ld_miss_elig && !spec_ld_v_q;
   wire        st_park_take      = st_miss_elig && !spec_st_v_q;
-  wire        ld_spec_take      = ld_park_take;
+  wire        ld_park2_take     = ld_miss_elig && spec_ld_v_q && !spec_ld2_v_q;
+  wire        ld_spec_take      = ld_park_take || ld_park2_take;
   wire        st_spec_take      = st_park_take;
   assign agu_st_en        = exm_st_q.valid && !agu_st_is_probe;
   assign agu_st_valid     = exm_st_q.valid && !agu_st_is_probe && !agu_st_fault && !agu_st_tlb_miss &&
@@ -1978,16 +2003,18 @@ module ooo_backend #(
   assign sel0_v = pk_alu0_v && pipe_issue_en;
   assign sel0_i = pk_alu0_i;
 
-  // Select ready from IQ_ALU1 (pre-decoded is_div + local rob_head_iq1_q; pure-FF ld_s2_cancel_q!)
+  // Select ready from IQ_ALU1. Divide uops (PREP latches the high half, Q computes, R reads the cached remainder) and
+  // SHLD/SHRD CL share one unit with internal state: they issue in program order among themselves, but speculatively
+  // (a flush aborts a wrong-path divide via flush_mask; #DE is taken when the instruction reaches the ROB head).
   logic [7:0] alu1_cand;
+  logic [7:0] alu1_div_w, alu1_div_old;
+  always_comb for (int i = 0; i < 8; i++) alu1_div_w[i] = iq_alu1[i].valid && iq_alu1[i].is_div;
   always_comb begin
     logic       div_ok;
     div_ok = 1'b0;
     for (int i = 0; i < 8; i++) begin
       div_ok  = !iq_alu1[i].is_div ||
-                (!div_in_flight &&
-                 (sys_mode ? (scan_undone_v_q && (iq_alu1[i].u.rob_idx == scan_undone_idx_q))
-                           : (iq_alu1[i].u.rob_idx == rob_head_iq1_q)));
+                (alu1_div_old[i] && !muldiv_prep_busy_q && (iq_alu1[i].div_light || !div_in_flight));
       alu1_cand[i] = iq_alu1[i].valid && iq_alu1[i].rdy1 &&
                 iq_alu1[i].rdy2 && iq_alu1[i].rdy_flg && iq_alu1[i].rdy_cf && div_ok &&
                 !((iq_alu1[i].u.fu == FU_MUL) && aux_hi_q) &&
@@ -2355,13 +2382,19 @@ module ooo_backend #(
       vv_f0[i] = iq_fp0[i].valid; vv_f1[i] = iq_fp1[i].valid;
     end
   end
-  iq_age_pick #(.N(8), .IB(3)) u_age_alu0 (.clk(clk), .valid(vv_alu0), .m0(tg_alu0[7:0]), .m1(tg_alu0[15:8]), .m2(tg_alu0[23:16]), .cand(alu0_cand), .v(pk_alu0_v), .idx(pk_alu0_i));
-  iq_age_pick #(.N(8), .IB(3)) u_age_alu1 (.clk(clk), .valid(vv_alu1), .m0(tg_alu1[7:0]), .m1(tg_alu1[15:8]), .m2(tg_alu1[23:16]), .cand(alu1_cand), .v(pk_alu1_v), .idx(pk_alu1_i));
-  iq_age_pick #(.N(8), .IB(3)) u_age_alu2 (.clk(clk), .valid(vv_alu2), .m0(tg_alu2[7:0]), .m1(tg_alu2[15:8]), .m2(tg_alu2[23:16]), .cand(alu2_cand), .v(pk_alu2_v), .idx(pk_alu2_i));
-  iq_age_pick #(.N(8), .IB(3)) u_age_ld   (.clk(clk), .valid(vv_ld),   .m0(tg_ld[7:0]),   .m1(tg_ld[15:8]),   .m2(tg_ld[23:16]),   .cand(ld_cand),   .v(pk_ld_v),   .idx(pk_ld_i));
-  iq_age_pick #(.N(8), .IB(3)) u_age_st   (.clk(clk), .valid(vv_st),   .m0(tg_st[7:0]),   .m1(tg_st[15:8]),   .m2(tg_st[23:16]),   .cand(st_cand),   .v(pk_st_v),   .idx(pk_st_i));
-  iq_age_pick #(.N(IQ_FP_SZ), .IB(2)) u_age_f0 (.clk(clk), .valid(vv_f0), .m0(tg_f0[3:0]), .m1(tg_f0[7:4]), .m2(tg_f0[11:8]), .cand(fp0_cand), .v(pk_f0_v), .idx(pk_f0_i));
-  iq_age_pick #(.N(IQ_FP_SZ), .IB(2)) u_age_f1 (.clk(clk), .valid(vv_f1), .m0(tg_f1[3:0]), .m1(tg_f1[7:4]), .m2(tg_f1[11:8]), .cand(fp1_cand), .v(pk_f1_v), .idx(pk_f1_i));
+  wire [7:0] unused_so_alu0;
+  wire [7:0] unused_so_alu2;
+  wire [7:0] unused_so_ld;
+  wire [7:0] unused_so_st;
+  wire [IQ_FP_SZ-1:0] unused_so_f0;
+  wire [IQ_FP_SZ-1:0] unused_so_f1;
+  iq_age_pick #(.N(8), .IB(3)) u_age_alu0 (.clk(clk), .valid(vv_alu0), .m0(tg_alu0[7:0]), .m1(tg_alu0[15:8]), .m2(tg_alu0[23:16]), .cand(alu0_cand), .v(pk_alu0_v), .idx(pk_alu0_i), .ser(8'(0)), .ser_old(unused_so_alu0));
+  iq_age_pick #(.N(8), .IB(3)) u_age_alu1 (.clk(clk), .valid(vv_alu1), .m0(tg_alu1[7:0]), .m1(tg_alu1[15:8]), .m2(tg_alu1[23:16]), .cand(alu1_cand), .v(pk_alu1_v), .idx(pk_alu1_i), .ser(alu1_div_w), .ser_old(alu1_div_old));
+  iq_age_pick #(.N(8), .IB(3)) u_age_alu2 (.clk(clk), .valid(vv_alu2), .m0(tg_alu2[7:0]), .m1(tg_alu2[15:8]), .m2(tg_alu2[23:16]), .cand(alu2_cand), .v(pk_alu2_v), .idx(pk_alu2_i), .ser(8'(0)), .ser_old(unused_so_alu2));
+  iq_age_pick #(.N(8), .IB(3)) u_age_ld   (.clk(clk), .valid(vv_ld),   .m0(tg_ld[7:0]),   .m1(tg_ld[15:8]),   .m2(tg_ld[23:16]),   .cand(ld_cand),   .v(pk_ld_v),   .idx(pk_ld_i), .ser(8'(0)), .ser_old(unused_so_ld));
+  iq_age_pick #(.N(8), .IB(3)) u_age_st   (.clk(clk), .valid(vv_st),   .m0(tg_st[7:0]),   .m1(tg_st[15:8]),   .m2(tg_st[23:16]),   .cand(st_cand),   .v(pk_st_v),   .idx(pk_st_i), .ser(8'(0)), .ser_old(unused_so_st));
+  iq_age_pick #(.N(IQ_FP_SZ), .IB(2)) u_age_f0 (.clk(clk), .valid(vv_f0), .m0(tg_f0[3:0]), .m1(tg_f0[7:4]), .m2(tg_f0[11:8]), .cand(fp0_cand), .v(pk_f0_v), .idx(pk_f0_i), .ser(IQ_FP_SZ'(0)), .ser_old(unused_so_f0));
+  iq_age_pick #(.N(IQ_FP_SZ), .IB(2)) u_age_f1 (.clk(clk), .valid(vv_f1), .m0(tg_f1[3:0]), .m1(tg_f1[7:4]), .m2(tg_f1[11:8]), .cand(fp1_cand), .v(pk_f1_v), .idx(pk_f1_i), .ser(IQ_FP_SZ'(0)), .ser_old(unused_so_f1));
 
   // Compact clamped free counts — C6: ROB & all 6 FL counts are PURE FFs!
   wire [2:0] rob_cap    = rob_cap_q;
@@ -3260,6 +3293,9 @@ module ooo_backend #(
       agu_st_exc_v_q   <= 1'b0;  agu_st_exc_is_exc_q <= 1'b0; agu_st_exc_tlb_q <= 1'b0;
       agu_st_exc_cross_q <= 1'b0; agu_st_exc_rob_q <= '0; agu_st_exc_code_q <= 2'd0; agu_st_exc_va_q <= 32'd0;
       spec_ld_v_q <= 1'b0; spec_ld_rdy_q <= 1'b0; spec_ld_miss_q <= 1'b0;
+      spec_ld2_v_q <= 1'b0; spec_ld2_q <= '0;
+      spec_ld2_va_q <= 32'd0; spec_ld2_imm_px_q <= 32'd0; spec_ld2_sbase_q <= 32'd0; spec_ld2_sbase_px_q <= 32'd0;
+      spec_ld2_sbase_hi_p1_q <= 16'd0; spec_ld2_len_m1_q <= 4'd3;
       spec_st_v_q <= 1'b0; spec_st_rdy_q <= 1'b0; spec_st_miss_q <= 1'b0;
       spec_mmu_busy_q <= 1'b0; spec_mmu_killed_q <= 1'b0; spec_mmu_src_q <= 1'b0;
       mmu_spec_d_req_q  <= 1'b0; mmu_spec_d_wr_q <= 1'b0; mmu_spec_d_va_q <= 32'd0;
@@ -3310,6 +3346,7 @@ module ooo_backend #(
       ex1_div_hold     <= 2'b00;
       exf1_ds_hold     <= 2'b00;
       muldiv_busy_q    <= 1'b0;
+      muldiv_prep_busy_q <= 1'b0;
       fpu_ds_busy_q    <= 1'b0;
       fpu0_stall_q     <= 1'b0;
       fpu1_stall_q     <= 1'b0;
@@ -3490,6 +3527,7 @@ module ooo_backend #(
         endcase
       end
       muldiv_busy_q <= muldiv_div_busy;
+      muldiv_prep_busy_q <= muldiv_prep_busy;
       fpu_ds_busy_q <= fpu_divsqrt_busy;
       fpu0_stall_q  <= fpu_wb0_stall || (aux_cnt >= 4'd2);
       fpu1_stall_q  <= fpu_wb1_stall || (aux_cnt >= 4'd2);
@@ -3625,6 +3663,16 @@ module ooo_backend #(
         // 2. Park/Release spec_ld_q & spec_st_q (independent pipes -> simultaneous LD+ST miss OK!)
         //    0-CE payload capture: ~257 payload FFs gate ONLY on pure-FF !spec_*_v_q (ld_park_take requires !spec_ld_v_q!),
         //    eliminating u_mmu -> ld_park_take -> fo=257 CE pins (-1.2+ ns!)
+        if (!spec_ld2_v_q) begin
+          spec_ld2_q             <= '{valid: 1'b1, u: exm_ld_q.u, v1: exm_ld_a, v2: exm_ld_b,
+                                      vflg: 5'd0, vcf: 1'b0, byp1: 3'd0, byp2: 3'd0, bypf: 2'd0, bypc: 2'd0};
+          spec_ld2_va_q          <= agu_ld_lin_w;
+          spec_ld2_imm_px_q      <= exm_ld_imm_p16_q;
+          spec_ld2_sbase_q       <= exm_ld_sbase_q;
+          spec_ld2_sbase_hi_p1_q <= exm_ld_sbase_hi_p1_q;
+          spec_ld2_sbase_px_q    <= exm_ld_sbase_p16_q;
+          spec_ld2_len_m1_q      <= exm_ld_len_m1_q;
+        end
         if (!spec_ld_v_q) begin
           spec_ld_q             <= '{valid: 1'b1, u: exm_ld_q.u, v1: exm_ld_a, v2: exm_ld_b,
                                      vflg: 5'd0, vcf: 1'b0, byp1: 3'd0, byp2: 3'd0, bypf: 2'd0, bypc: 2'd0};
@@ -3634,10 +3682,24 @@ module ooo_backend #(
           spec_ld_sbase_hi_p1_q <= exm_ld_sbase_hi_p1_q;
           spec_ld_sbase_px_q    <= exm_ld_sbase_p16_q;
           spec_ld_len_m1_q      <= exm_ld_len_m1_q;
+        end else if (spec_ld2_v_q && (spec_ld_flushed || sld_miss_fire || spec_ld_rdy_q)) begin
+          // Slot 1 leaves: slot 2 moves up
+          spec_ld_q             <= spec_ld2_q;
+          spec_ld_va_q          <= spec_ld2_va_q;
+          spec_ld_imm_px_q      <= spec_ld2_imm_px_q;
+          spec_ld_sbase_q       <= spec_ld2_sbase_q;
+          spec_ld_sbase_hi_p1_q <= spec_ld2_sbase_hi_p1_q;
+          spec_ld_sbase_px_q    <= spec_ld2_sbase_px_q;
+          spec_ld_len_m1_q      <= spec_ld2_len_m1_q;
         end
+        if (spec_ld2_v_q && (spec_ld2_flushed || spec_ld_flushed || sld_miss_fire || spec_ld_rdy_q))
+          spec_ld2_v_q <= 1'b0;
+        else if (ld_park2_take)
+          spec_ld2_v_q <= 1'b1;
         if (spec_ld_v_q && (spec_ld_flushed || sld_miss_fire || spec_ld_rdy_q)) begin
-          spec_ld_v_q    <= 1'b0;
-          spec_ld_rdy_q  <= 1'b0;
+          // The page of slot 1 was just refilled: a slot 2 load to the same page replays at once, without its own probe
+          spec_ld_v_q    <= spec_ld2_v_q && !spec_ld2_flushed;
+          spec_ld_rdy_q  <= spec_ld2_v_q && !spec_ld2_flushed && spec_ld2_same_pg && spec_ld_rdy_q && !spec_ld_flushed;
           spec_ld_miss_q <= 1'b0;
         end else if (ld_park_take) begin
           spec_ld_v_q    <= 1'b1;
@@ -4135,7 +4197,7 @@ module ooo_backend #(
       if (sel0_ok) iq_alu0[sel0_i].valid <= 1'b0;
 
       ex1_q.valid  <= sel1_ok;
-      ex1_div_hold <= {ex1_div_hold[0], sel1_ok && iq_alu1[sel1_i].is_div};
+      ex1_div_hold <= {ex1_div_hold[0], sel1_ok && iq_alu1[sel1_i].is_div && (iq_alu1[sel1_i].u.op != UOP_DIV_PREP)};
       ex1_q.u      <= iq_alu1[sel1_i].u;
       ex1_q.v1     <= rr_int_a(iq_alu1[sel1_i].u.prs1);
       ex1_q.v2     <= iq_alu1[sel1_i].u.use_imm ? iq_alu1[sel1_i].u.imm : rr_int_a(iq_alu1[sel1_i].u.prs2);
@@ -5102,6 +5164,7 @@ module ooo_backend #(
               iq_alu1[s].rdy_cf  <= disp_rcf_ok[sel];
               iq_alu1[s].rdy_cw  <= 1'b1;
               iq_alu1[s].is_div  <= is_div_op(disp_u[sel].op);
+              iq_alu1[s].div_light <= disp_u[sel].op inside {UOP_DIV_PREP, UOP_DIV_R, UOP_IDIV_R};
             end
             // IQ_ALU2
             h0 = (iq2_fslot[0] == 3'(s)); h1 = (iq2_fslot[1] == 3'(s)); h2 = (iq2_fslot[2] == 3'(s));
