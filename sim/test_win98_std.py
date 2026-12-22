@@ -6773,13 +6773,119 @@ idtr:
     print("  PASS  [W34] REP MOVSD between overlapping segments: 49 distances, both directions, DS and FS as the source")
 
 
+def test_w35_device_read_once():
+    """
+    [W35] A device read happens once, whenever an interrupt arrives: the register counts its reads and returns the next number each time.
+    Reads by MOV, MOVZX, ADD and TEST with interrupts every few clocks, at every distance from the read. Fails with the original design: the interrupt
+    was taken between the bus access and the retirement, the instruction started again and read the next value.
+    """
+    asm = PM32_PROLOG + r"""
+N equ 400
+start:
+    ENTER_PM32
+    SET_IDT 0x20, isr35
+    mov dword [0x2C000], 0
+    mov dword [0x2C004], 3
+    mov word [0xE100BEE8], 0
+    xor ebx, ebx                    ; expected number of the next read
+    mov edi, 0xE100BEE8
+    mov esi, N
+    mov al, 9
+    out 0xF3, al
+    mov al, 0x20
+    out 0xF0, al
+    sti
+.l: movzx eax, word [edi]
+    lea ecx, [ebx+0]
+    and ecx, 15
+    or  ecx, 0xE000
+    cmp eax, ecx
+    jne fail_35_a
+    inc ebx
+    xor eax, eax
+    mov ax, [edi]
+    lea ecx, [ebx+0]
+    and ecx, 15
+    or  ecx, 0xE000
+    cmp eax, ecx
+    jne fail_35_b
+    inc ebx
+    xor ebp, ebp
+    add ebp, [edi]
+    lea ecx, [ebx+0]
+    and ecx, 15
+    or  ecx, 0xE000
+    cmp ebp, ecx
+    jne fail_35_c
+    inc ebx
+    test byte [edi], 1              ; (the number is odd in every round)
+    jz  fail_35_d
+    inc ebx
+    dec esi
+    jnz .l
+    cli
+    mov eax, [0xE100BEEC]
+    cmp eax, 4*N
+    jne fail_35_e
+    cmp dword [0x2C000], N/8        ; there were interrupts
+    jb  fail_35_f
+    mov ecx, [0x2C000]
+    xor edx, edx
+    mov eax, 0xCAFE0035
+    EXIT_OK
+
+isr35:
+    push eax
+    inc dword [0x2C000]
+    mov eax, [0x2C004]
+    add eax, 7
+    cmp eax, 250                    ; every distance from 3 to 249 clocks
+    jb  .k
+    sub eax, 247
+.k: mov [0x2C004], eax
+    out 0xF3, al
+    mov al, 0x20
+    out 0xF0, al
+    pop eax
+    iretd
+
+fail_35_a: mov edx, 0x3501
+    EXIT_OK
+fail_35_b: mov edx, 0x3502
+    EXIT_OK
+fail_35_c: mov edx, 0x3503
+    EXIT_OK
+fail_35_d: mov edx, 0x3504
+    EXIT_OK
+fail_35_e: mov edx, 0x3505
+    EXIT_OK
+fail_35_f: mov edx, 0x3506
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w35_device_read_once", asm, max_cycles=2000000, extra_args=["--mmio-test"])
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0035, f"W35 failed: {regs}"
+    print(f"  PASS  [W35] 1600 device reads, each exactly once, with {regs['ECX']} interrupts")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W34) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W35) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -6814,7 +6920,8 @@ def main():
     test_w32_long_operands_and_bcd()
     test_w33_segment_renaming()
     test_w34_rep_movs_overlap_across_segments()
-    print("=== ALL 34/34 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w35_device_read_once()
+    print("=== ALL 35/35 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":
