@@ -67,6 +67,23 @@ s3-accel-cmp:
 	soc/sim/s3_accel_cmp/tb_s3_accel 20000 1
 	soc/sim/s3_accel_cmp/tb_s3_accel 1 1 speed
 
+# The S3 with 4 MB (memory port, DDR4 bridge) against the 1 MB version (every clock of the raster) and an ideal drawing engine
+s3-big:
+	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module top -Mdir soc/sim/s3_big/obj_dir -o ../tb_s3_big \
+		soc/sim/s3_big/top.sv soc/vendor/s3/ega.sv soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_trio64.sv \
+		soc/vid_mem_port.sv soc/ku5p_ddr4_bridge.sv soc/sim/s3_big/tb.cpp > /dev/null
+	soc/sim/s3_big/tb_s3_big raster soc/sim/s3_crtc/modes.txt
+	soc/sim/s3_big/tb_s3_big engine soc/sim/s3_crtc/modes.txt 1 3000
+
+# The video side of the DDR4: all clients at random against a memory model; the HDMI scaler with its frame store
+vid-port:
+	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module vid_port_wrap -Mdir sim/obj_vid_port -o ../tb_vid_port \
+		soc/ku5p_ddr4_bridge.sv soc/vid_mem_port.sv sim/vid_port_wrap.sv sim/tb_vid_port.cpp > /dev/null
+	sim/tb_vid_port 1 2000000
+	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module vid_scaler_wrap -Mdir sim/obj_scaler -o ../tb_scaler \
+		soc/ku5p_ddr4_bridge.sv soc/vid_mem_port.sv soc/pc_video_scaler_720p.sv sim/vid_scaler_wrap.sv sim/tb_scaler.cpp > /dev/null
+	sim/tb_scaler 1
+
 # Displayed columns of every Win98 S3 driver mode
 s3-crtc:
 	verilator --cc --exe --build -j 4 -O3 -Wno-fatal -Wno-lint --timescale-override 1ns/1ps --top-module top \

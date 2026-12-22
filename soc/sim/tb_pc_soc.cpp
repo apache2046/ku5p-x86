@@ -441,6 +441,13 @@ int main(int argc, char **argv) {
     dut->phys_ps2_mousedat_in = 1;
     dut->phys_ps2_kbd_present = 0;
     dut->phys_ps2_mouse_present = 0;
+    dut->vm_room = 1;
+
+    // Video memory in DDR4 (the S3 with 4 MB; not used by the 1 MB version)
+    std::vector<uint8_t> vmem(4u << 20, 0);
+    int vr_wait = 0, sc_i = -1000, sc_n = 0;
+    uint32_t sc_ln = 0, sc_cl = 0;
+    bool sc_bk = false, sc_cu = false;
 
     auto step_clk = [&](uint64_t cyc) {
         dut->clk = 1;
@@ -626,6 +633,30 @@ int main(int argc, char **argv) {
             dut->mouse_inj_we = 1;
             dut->mouse_inj_data = mouse_events[mouse_pos].byte;
             mouse_pos++;
+        }
+
+        // 4. Video side of the DDR4: writes, row reads (8 clocks), display line and cursor row after 60 clocks, a beat a clock
+        dut->vr_done = 0; dut->sc_wr = 0; dut->sc_cur_wr = 0;
+        if (dut->vm_go) {
+            uint64_t d = dut->vm_wd;
+            for (int b = 0; b < 8; b++)
+                if (dut->vm_be >> b & 1) vmem[dut->vm_row * 8u + b] = uint8_t(d >> (8 * b));
+        }
+        if (dut->vr_req && ++vr_wait >= 8) {
+            uint64_t d;
+            std::memcpy(&d, &vmem[dut->vr_row * 8u], 8);
+            dut->vr_q = d; dut->vr_done = 1; vr_wait = 0;
+        }
+        if (dut->sc_go) {
+            sc_ln = dut->sc_line; sc_cl = dut->sc_cur_line; sc_n = dut->sc_beats; sc_bk = dut->sc_bank; sc_cu = dut->sc_cur; sc_i = -60;
+        } else if (sc_i > -1000) {
+            if (sc_i >= 0 && sc_i < sc_n) {
+                dut->sc_wr = 1; dut->sc_a = (sc_bk ? 256 : 0) | sc_i; std::memcpy(&dut->sc_d[0], &vmem[((sc_ln + sc_i) & 0x3FFFF) * 16u], 16);
+            } else if (sc_i == sc_n) {
+                if (sc_cu) { dut->sc_cur_wr = 1; std::memcpy(&dut->sc_d[0], &vmem[(sc_cl & 0x3FFFF) * 16u], 16); }
+                sc_i = -1001;
+            }
+            sc_i++;
         }
 
         // ---- Rising + Falling Clock Edge ----

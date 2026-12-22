@@ -17,7 +17,7 @@
 module udp_disk_hid_client #(
   parameter logic [47:0] FPGA_MAC        = 48'h02_4B_55_35_50_86,
   parameter logic [31:0] FPGA_IP         = 32'h0A_0A_17_F6, // 10.10.23.246 (same /22 LAN as Mac)
-  parameter logic [31:0] HOST_IP         = 32'h0A_0A_15_63, // 10.10.21.99  (default, auto-learned on INFO)
+  parameter logic [31:0] HOST_IP         = 32'h0A_0A_15_63, // 192.0.2.1  (default, auto-learned on INFO)
   parameter logic [15:0] UDP_PORT        = 16'd8650,
   parameter logic [27:0] DEFAULT_SECTORS = 28'd4194304,     // 2 GiB fallback
   parameter logic [23:0] RETRY_TICKS     = 24'd3_125_000    // ~25 ms @ 125 MHz (absorbs host USB/SSD jitter!)
@@ -57,6 +57,8 @@ module udp_disk_hid_client #(
   input  logic        vid_vs,
   /* verilator lint_off UNUSEDSIGNAL */
   input  logic [23:0] vid_rgb,
+  input  logic        vid_ilace = 1'b0,   // interlaced: this field has the rows 2n + vid_field, a picture is two fields
+  input  logic        vid_field = 1'b0,
   /* verilator lint_on UNUSEDSIGNAL */
   input  logic        aud_sample_valid,
   input  logic signed [23:0] aud_sample_l,
@@ -359,9 +361,11 @@ module udp_disk_hid_client #(
   logic [15:0] fb_tx_aud_peak_s_q, fb_tx_aud_nz_s_q;
 
   wire [15:0] vid_rgb565_w = {vid_rgb[23:19], vid_rgb[15:10], vid_rgb[7:3]};
+  logic       fb_2nd_q;                   // the second field of the picture
+  wire [10:0] fb_row_w = vid_ilace ? {fb_cur_y_q[9:0], vid_field} : fb_cur_y_q;
   wire        fb_in_window_w = (fb_st_q == FB_ACTIVE) &&
-                               (fb_cur_y_q >= fb_cap_ystart_q) &&
-                               ((fb_cap_yend_q == 11'd0) || (fb_cur_y_q <= fb_cap_yend_q));
+                               (fb_row_w >= fb_cap_ystart_q) &&
+                               ((fb_cap_yend_q == 11'd0) || (fb_row_w <= fb_cap_yend_q));
   wire        fb_wr_en_w = vid_ce && vid_de && fb_in_window_w && (fb_cur_x_q < 11'd1024);
 
   always_ff @(posedge soc_clk) begin
@@ -373,6 +377,7 @@ module udp_disk_hid_client #(
     if (soc_rst) begin
       fb_req_sync_s_q  <= 3'd0;
       fb_st_q          <= FB_IDLE;
+      fb_2nd_q         <= 1'b0;
       fb_bank_q        <= 1'b0;
       fb_vid_de_prev_q <= 1'b0;
       fb_vid_vs_prev_q <= 1'b0;
@@ -430,12 +435,15 @@ module udp_disk_hid_client #(
           aud_nz_acc_q     <= 16'd0;
           if (fb_st_q == FB_WAIT_VS) begin
             fb_bank_q <= 1'b0;
+            fb_2nd_q  <= 1'b0;
             fb_st_q   <= FB_ACTIVE;
+          end else if ((fb_st_q == FB_ACTIVE) && vid_ilace && !fb_2nd_q) begin
+            fb_2nd_q  <= 1'b1;
           end else if (fb_st_q == FB_ACTIVE) begin
             fb_tx_is_done_s_q  <= 1'b1;
             fb_tx_seq_s_q      <= fb_cap_seq_q;
             fb_tx_w_s_q        <= (fb_frame_w_q > 11'd1024) ? 11'd1024 : fb_frame_w_q;
-            fb_tx_h_s_q        <= fb_cur_y_q;
+            fb_tx_h_s_q        <= vid_ilace ? {fb_cur_y_q[9:0], 1'b0} : fb_cur_y_q;
             fb_tx_aud_peak_s_q <= aud_peak_acc_q;
             fb_tx_aud_nz_s_q   <= aud_nz_acc_q;
             fb_line_tog_s_q    <= ~fb_line_tog_s_q;
@@ -451,9 +459,9 @@ module udp_disk_hid_client #(
               fb_tx_is_done_s_q <= 1'b0;
               fb_tx_bank_s_q    <= fb_bank_q;
               fb_tx_seq_s_q     <= fb_cap_seq_q;
-              fb_tx_y_s_q       <= fb_cur_y_q;
+              fb_tx_y_s_q       <= fb_row_w;
               fb_tx_w_s_q       <= (fb_cur_x_q > 11'd1024) ? 11'd1024 : fb_cur_x_q;
-              fb_tx_h_s_q       <= fb_frame_h_q;
+              fb_tx_h_s_q       <= vid_ilace ? {fb_frame_h_q[9:0], 1'b0} : fb_frame_h_q;
               fb_line_tog_s_q   <= ~fb_line_tog_s_q;
               fb_bank_q         <= ~fb_bank_q;
             end

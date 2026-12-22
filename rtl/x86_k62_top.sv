@@ -55,9 +55,10 @@ module x86_k62_top #(
   // Posted LFB write port (registered; no handshake: ext_lfb_rdy = room for at least 4 more writes)
   input  logic         ext_lfb_en,
   input  logic [11:0]  ext_lfb_tag,
+  input  logic         ext_lfb_4m = 1'b0,   // the window has 4 MB: tag bits [11:2] count
   input  logic         ext_lfb_rdy,
   output logic         ext_lfb_v,
-  output logic [19:2]  ext_lfb_addr,
+  output logic [21:2]  ext_lfb_addr,
   output logic [31:0]  ext_lfb_wdata,
   output logic [3:0]   ext_lfb_be,
   // Coherent DMA Snoop Port (for SB16 8237 DMA / Floppy DMA -> coherent L1D/L2!)
@@ -535,7 +536,7 @@ module x86_k62_top #(
   logic lsu_lfb_post_v;
   always_ff @(posedge clk) begin
     ext_lfb_v     <= lsu_lfb_post_v && !rst;
-    ext_lfb_addr  <= lsu_mmio_addr[19:2];
+    ext_lfb_addr  <= lsu_mmio_addr[21:2];
     ext_lfb_wdata <= lsu_mmio_wdata;
     ext_lfb_be    <= lsu_mmio_be;
   end
@@ -1556,6 +1557,7 @@ module x86_k62_top #(
     .mmio_ack(sys_mem_mmio_req ? 1'b0 : ext_mmio_ack),
     .lfb_en(ext_lfb_en),
     .lfb_tag(ext_lfb_tag),
+    .lfb_4m(ext_lfb_4m),
     .lfb_rdy(ext_lfb_rdy),
     .lfb_post_v(lsu_lfb_post_v),
     .mmio_rdata(ext_mmio_rdata),

@@ -160,6 +160,7 @@ module ega #(
     input  wire [127:0] sc_d,
 
     // The raster
+    output logic        il_on, il_field,  // interlaced, and this field shows the rows 2n + il_field
     output logic        ce,             // dot clock enable
     output logic        hs,
     output logic        vs,
@@ -618,7 +619,7 @@ module ega #(
     end
 
     // Direct 32-bit LFB fast-path safety guard (100% identity VGA write/read pipeline)
-    assign lfb_fast_ok = S3 && !BIG && (write_mode == 2'd0) && !read_mode &&
+    assign lfb_fast_ok = S3 && (write_mode == 2'd0) && !read_mode &&
                          (map_mask == 4'hF) && (bit_mask == 8'hFF) &&
                          (en_set_reset == 4'h0) && (rot_count == 3'd0) && (rot_fn == 2'd0);
 
@@ -982,6 +983,8 @@ module ega #(
     wire         et_ilace = ET4000 && et_crtc[5][7];
     wire         ilace = et_ilace || S3 && s3_cr[6'h12][5];
     logic        field;
+    assign il_on = ilace;
+    assign il_field = field;
     logic        vs_mid;                // vsync, half a line later
     logic [4:0]  frame;                 // blink counter
 

@@ -79,6 +79,7 @@ if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
   read_verilog -sv "${repo}/soc/net/udp_disk_hid_client.sv"
   read_verilog -sv "${repo}/soc/pcf8563_rtc_bridge.sv"
   read_verilog -sv "${repo}/soc/ku5p_ddr4_bridge.sv"
+  read_verilog -sv "${repo}/soc/vid_mem_port.sv"
   read_verilog -sv "${repo}/soc/ku5p_pc_top.sv"
 
   # Vivado 2025.2-regenerated ATK-KU5 DDR4 MIG OOC checkpoint + official MIG XDC

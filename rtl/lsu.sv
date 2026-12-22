@@ -128,6 +128,7 @@ module lsu (
   // waiting for mmio_ack (address/data/be are the ones on mmio_*). lfb_rdy guarantees space for 3 more writes.
   input  logic                             lfb_en,
   input  logic [11:0]                      lfb_tag,
+  input  logic                             lfb_4m,
   input  logic                             lfb_rdy,
   output logic                             lfb_post_v,
   input  logic [31:0]                      mmio_rdata,
@@ -1157,7 +1158,7 @@ module lsu (
       last_st_v        <= 1'b0;
       // Page-crossing stores keep the acknowledged path (their second half may leave the LFB window)
       for (int s = 0; s < SQ_SIZE; s++)
-        sq[s].is_lfb <= sq[s].addr_ready && !sq[s].page_cross && (sq[s].addr[31:20] == lfb_tag);
+        sq[s].is_lfb <= sq[s].addr_ready && !sq[s].page_cross && (sq[s].addr[31:22] == lfb_tag[11:2]) && (lfb_4m || (sq[s].addr[21:20] == lfb_tag[1:0]));
       l1i_f1_req_q     <= l1i_f1_req_in;
       l1i_f1_line_q    <= l1i_f1_line_in;
       l1i_miss_act_q   <= l1i_miss_active_in;
