@@ -353,6 +353,7 @@ int main(int argc, char** argv) {
   bool     sys_mode_en = false;
   bool     mmio_test_en = false;
   bool     pipe_mem_en  = false;
+  FILE*    st_log      = nullptr;
   uint32_t dump_addr   = 0;
   uint32_t dump_len    = 0;
   std::string trace_file;
@@ -400,6 +401,8 @@ int main(int argc, char** argv) {
       mmio_test_en = true;
     } else if (a == "--pipe") {
       pipe_mem_en = true;
+    } else if (a == "--st-log" && i + 1 < argc) {   // every committed store: cycle, address, byte enables, data
+      st_log = std::fopen(argv[++i], "w");
     } else if (a == "--dump-mem" && i + 1 < argc) {
       std::string s = argv[++i];
       auto pos = s.find(':');
@@ -639,7 +642,7 @@ int main(int argc, char** argv) {
     bool     mmio_wr_now  = (dut->ext_mmio_wr != 0);
     uint32_t mmio_a_now   = dut->ext_mmio_addr;
     uint32_t mmio_wd_now  = dut->ext_mmio_wdata;
-    bool     st_c_v       = (dump_len > 0) && (dut->dbg_st_commit_v != 0);
+    bool     st_c_v       = (dump_len > 0 || st_log) && (dut->dbg_st_commit_v != 0);
     uint32_t st_c_a       = dut->dbg_st_commit_addr & ~3u;
     uint32_t st_c_lo      = dut->dbg_st_commit_wdata;
     uint32_t st_c_be      = dut->dbg_st_commit_be;
@@ -656,6 +659,8 @@ int main(int argc, char** argv) {
     if (dut->pmu_uc_hit_cyc)    pmu_uc_hit++;
     if (dut->pmu_flush_cyc)     pmu_flush++;
 
+    if (st_c_v && st_log)
+      std::fprintf(st_log, "%llu %08x %x%x %08x %08x\n", (unsigned long long)total_cycles, st_c_a, st_c_hb, st_c_be, st_c_lo, st_c_hi);
     if (st_c_v) {
       for (int b = 0; b < 4; ++b) {
         if ((st_c_be & (1u << b)) && (st_c_a + b < shadow.size()))

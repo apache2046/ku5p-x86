@@ -138,6 +138,8 @@ static uint64_t pit_next_cyc = 0;
 static uint16_t pit_latch = 0; static bool pit_latched = false; static int pit_rl = 0;
 static uint8_t  pit_lo = 0; static int pit_wl = 0;
 static bool     irq_enable = true;
+static uint64_t irq_cyc = 0;
+static uint32_t ulin_lo = 0, ulin_hi = 0;
 static bool     det = false;           // --det: no IRQs, device time = retired instructions -> identical PC/store streams for every RTL variant
 static uint64_t st_cnt = 0, io_rds_det = 0;   // both are architectural (independent of uop fusion / fetch mode)
 static uint64_t dev_time() { return det ? st_cnt * 16 + io_rds_det * 64 : cyc; }
@@ -234,6 +236,8 @@ int main(int argc, char** argv) {
     else if (a == "--ddr-lat") ddr_lat = std::atoi(nx().c_str());
     else if (a == "--irq0-us") irq0_us = std::atof(nx().c_str());
     else if (a == "--no-irq") irq_enable = false;
+    else if (a == "--irq-cyc") irq_cyc = std::strtoull(nx().c_str(), nullptr, 0);     // one timer interrupt every N cycles
+    else if (a == "--ulin") { ulin_lo = hx(nx()); ulin_hi = hx(nx()); }                // store log/hash: only pages mapped in this linear range
     else if (a == "--det") { det = true; irq_enable = false; }
     else if (a == "--hash-log") hash_f = nx();
     else if (a == "--br-trace") brf = std::fopen(nx().c_str(), "wb");
@@ -293,7 +297,15 @@ int main(int argc, char** argv) {
 
   std::deque<PipeRd> rdq; bool cmd_ack_q = false;
   uint32_t io_cnt = 0, mm_cnt = 0; bool io_ack_q = false, mm_ack_q = false; uint32_t io_rd_q = 0, mm_rd_q = 0;
-  pit_next_cyc = (uint64_t)(pit_reload / pit_ticks_per_cyc());
+  pit_next_cyc = irq_cyc ? irq_cyc : (uint64_t)(pit_reload / pit_ticks_per_cyc());
+  std::vector<bool> upg;   // --ulin: physical pages mapped in the linear range when the checkpoint was taken
+  if (ulin_hi > ulin_lo) {
+    upg.assign(mem.size() >> 12, false); uint32_t cr3 = (uint32_t)R["cr3"][0] & ~0xFFFu, n = 0;
+    auto rd = [&](uint32_t pa) { uint32_t v = 0; if (pa + 4 <= mem.size()) std::memcpy(&v, &mem[pa], 4); return v; };
+    for (uint32_t la = ulin_lo & ~0xFFFu; la < ulin_hi; la += 4096) { uint32_t d = rd(cr3 + ((la >> 22) << 2)); if (!(d & 1) || (d & 0x80)) continue;
+      uint32_t e = rd((d & ~0xFFFu) + (((la >> 12) & 1023) << 2)); if ((e & 5) == 5 && (e >> 12) < upg.size()) { upg[e >> 12] = true; ++n; } }
+    std::printf("ulin %08x-%08x: %u user pages\n", ulin_lo, ulin_hi, n);
+  }
   uint64_t base_cyc = 0, last_ret_cyc = 0; uint64_t insns = 0, uops0 = 0; bool measuring = false; uint32_t last_uops = 0;
   struct Ctr { uint64_t v[24]; } c0{}, c{}; std::memset(&c, 0, sizeof c);
   enum { C_INS, C_UOP, C_BR, C_MISP, C_L1IH, C_L1IM, C_L1DLM, C_L1DSM, C_L2H, C_L2M, C_SQF, P_L1DM, P_HUM, P_L2M, P_TLBW, P_UC, P_FL, F0, F1, F2, F3, F4, F5, F6 };
@@ -309,7 +321,7 @@ int main(int argc, char** argv) {
     dut->mem_cmd_ack = cmd_ack_q; dut->mem_rd_valid = 0;
     if (!rdq.empty() && cyc >= rdq.front().ret) { for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = rdq.front().d[w]; dut->mem_rd_valid = 1; }
     dut->ext_io_ack = io_ack_q; dut->ext_io_rdata = io_rd_q; dut->ext_mmio_ack = mm_ack_q; dut->ext_mmio_rdata = mm_rd_q;
-    if (irq_enable && cyc >= pit_next_cyc) { raise_irq(0); pit_next_cyc = cyc + (uint64_t)(pit_reload / pit_ticks_per_cyc()); }
+    if (irq_enable && cyc >= pit_next_cyc) { raise_irq(0); pit_next_cyc = cyc + (irq_cyc ? irq_cyc : (uint64_t)(pit_reload / pit_ticks_per_cyc())); }
     int vec = intr_vec(); dut->ext_intr = vec >= 0; if (vec >= 0) dut->ext_intr_vec = (uint8_t)vec;
     dut->clk = 0; dut->eval();
 
@@ -382,7 +394,8 @@ int main(int argc, char** argv) {
       }
       last_ret_cyc = cyc;
     }
-    if (dut->dbg_st_commit_v && !dut->rootp->x86_k62_top__DOT__mmu_hold_l1d) {   // committed stores (page-table A/D writes excluded)
+    if (dut->dbg_st_commit_v && !dut->rootp->x86_k62_top__DOT__mmu_hold_l1d &&   // committed stores (page-table A/D writes excluded)
+        (upg.empty() || ((dut->dbg_st_commit_addr >> 12) < upg.size() && upg[dut->dbg_st_commit_addr >> 12]))) {
       auto fold = [&](uint32_t v) { st_hash = (st_hash ^ v) * 1099511628211ULL; };
       auto mask = [](uint32_t d, uint32_t be) { uint32_t m = 0; for (int b = 0; b < 4; ++b) if (be & (1u << b)) m |= 0xFFu << (8 * b); return d & m; };
       fold(dut->dbg_st_commit_addr); fold(dut->dbg_st_commit_be | (dut->dbg_st_commit_hi_be << 4)); fold(mask(dut->dbg_st_commit_wdata, dut->dbg_st_commit_be)); fold(mask(dut->dbg_st_commit_hi_wdata, dut->dbg_st_commit_hi_be));

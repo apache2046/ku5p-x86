@@ -344,6 +344,80 @@ TESTS = {
         hlt
     """, [25]),
 
+    "fsqrt_then_divide_by_root": ("""
+        bits 32
+        org 0x10010
+        ; a / sqrt(x), sqrt(x) / sqrt(x), 1 / x right behind sqrt(x), for all precision and rounding modes: the divisor is the
+        ; ROUNDED root (its reciprocal must not be taken from the square-root iteration). 80-bit results are hashed.
+        mov edi, 0x20200
+        mov ebx, 0x811C9DC5
+        mov esi, 0x2545F491
+        xor ecx, ecx                    ; ecx = PC (bits 1:0) | RC (bits 3:2)
+    .mode:
+        mov eax, ecx
+        and eax, 3
+        cmp eax, 1
+        je .next_mode                   ; reserved precision
+        mov edx, ecx
+        shl edx, 8
+        or edx, 0x007F
+        mov [edi], dx
+        fldcw [edi]
+        mov ebp, 48
+    .val:
+        imul esi, esi, 0x41C64E6D       ; random double x in [1/16, 16), every 4th with an all-ones mantissa
+        add esi, 0x3039
+        mov eax, esi
+        rol eax, 13
+        mov [edi+8], eax
+        mov eax, esi
+        rol eax, 27
+        and eax, 0x007FFFFF
+        or  eax, 0x3FB00000
+        mov [edi+12], eax
+        test ebp, 3
+        jnz .plain
+        mov dword [edi+8], 0xFFFFFFFF
+        or  dword [edi+12], 0x000FFFFF
+    .plain:
+        fld qword [edi+8]
+        fsqrt
+        fld1
+        fdiv st0, st1                   ; 1 / root
+        fstp tword [edi+16]
+        fld qword [edi+8]
+        fdiv st0, st1                   ; x / root
+        fstp tword [edi+32]
+        fdivr qword [edi+8]             ; x / root again (cached divisor)
+        fstp tword [edi+48]
+        fld1
+        fdiv qword [edi+8]              ; 1 / x: for all-ones mantissas x and its root share the mantissa
+        fstp tword [edi+64]
+        mov edx, 16
+    .hash:
+        mov eax, [edi+edx]
+        xor ebx, eax
+        imul ebx, ebx, 0x01000193
+        mov eax, [edi+edx+4]
+        xor ebx, eax
+        imul ebx, ebx, 0x01000193
+        movzx eax, word [edi+edx+8]
+        xor ebx, eax
+        imul ebx, ebx, 0x01000193
+        add edx, 16
+        cmp edx, 80
+        jb .hash
+        dec ebp
+        jnz .val
+    .next_mode:
+        inc ecx
+        cmp ecx, 16
+        jb .mode
+        fninit
+        mov eax, ebx
+        hlt
+    """, [25]),
+
     "fldcw_ooo_stress": ("""
         bits 32
         org 0x10010

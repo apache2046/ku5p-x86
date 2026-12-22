@@ -1227,7 +1227,10 @@ module x87_fpu (
               ds_wb.fdata <= {ds_sgn, 79'd0};
             end else begin
               ds_wb.fdata  <= ds_rnd;
-              ds_rc_pend_q <= ds_is_sqrt;
+              // 1/sqrt(x) is the reciprocal of the ROUNDED root only to within one ulp of the result precision. The +-3 step
+              // remainder correction of a later FDIV covers that for 64 bits, round to nearest; with PC = 53/24 bits or a
+              // directed rounding mode it would not.
+              ds_rc_pend_q <= ds_is_sqrt && (ds_meta.pc != 2'd0) && (ds_meta.pc != 2'd2) && (ds_meta.rc == 2'd0);
               ds_rc_exp_q  <= ds_exp[14:0];
             end
           end
