@@ -5212,13 +5212,397 @@ idtr:
     print("  PASS  [W26] v6.4 Zero-Flush PUSHFD/POPFD/Sreg/RDTSC + REP Trip-Count Predictor")
 
 
+# ============================================================================
+# [W27] Descriptor cache coherence + REP under Windows segments (expand-down DS/ES, unequal bases, exact limit faults)
+#       + speculative divide on the wrong path + back-to-back D-TLB misses
+# ============================================================================
+def test_w27_desc_cache_rep_segments_spec_div():
+    asm = PM32_PROLOG + r"""
+%define FLT_CNT 0x2C000
+%define FLT_ECX 0x2C004
+%define FLT_ESI 0x2C008
+%define FLT_EDI 0x2C00C
+%define FLT_CR2 0x2C010
+%define RESUME  0x2C014
+%define FLT_ERR 0x2C018
+
+; load ES twice (fill + hit) and compare a dword behind it:  CHECK_ES expected, code
+%macro CHECK_ES 2
+    mov ax, 0x20
+    mov es, ax
+    mov es, ax
+    cmp dword [es:0x10], %1
+    mov edx, %2
+    jne fail
+%endmacro
+
+start:
+    ENTER_PM32
+    SET_IDT 0,  de_isr
+    SET_IDT 11, flt_isr
+    SET_IDT 13, flt_isr
+    SET_IDT 14, flt_isr
+    mov dword [FLT_CNT], 0
+    ; three data windows, told apart by the dword at +0x10
+    mov dword [0x50010], 0xAAAA0001
+    mov dword [0x51010], 0xAAAA0002
+    mov dword [0x52010], 0xAAAA0003
+    mov dword [0x53010], 0xAAAA0004
+    mov dword [0x54010], 0xAAAA0005
+    ; private GDT copies: 0x24000 (used), 0x25000 (second table), 0x28000 (another page to be mapped over 0x24000)
+    mov esi, gdt
+    mov edi, 0x24000
+    mov ecx, 16
+    rep movsd
+    mov esi, gdt
+    mov edi, 0x25000
+    mov ecx, 16
+    rep movsd
+    mov esi, gdt
+    mov edi, 0x28000
+    mov ecx, 16
+    rep movsd
+    mov word [0x25000+0x20+2], 0x3000        ; second table: base 0x53000
+    mov word [0x28000+0x20+2], 0x4000        ; remapped page: base 0x54000
+    lgdt [gdtr1]
+
+    ; ---- (A1) rewrite the cached descriptor with a dword / word / byte store
+    CHECK_ES 0xAAAA0001, 0x2701
+    mov word [0x24000+0x20+2], 0x1000        ; base 0x51000
+    mov es, ax                               ; directly behind the store
+    cmp dword [es:0x10], 0xAAAA0002
+    mov edx, 0x2702
+    jne fail
+    mov byte [0x24000+0x20+3], 0x20          ; base 0x52000
+    CHECK_ES 0xAAAA0003, 0x2703
+    ; ---- (A2) not present any more: must fault, not hit
+    and byte [0x24000+0x20+5], 0x7F
+    mov dword [RESUME], .np_done
+    mov es, ax
+    mov edx, 0x2704
+    jmp fail
+.np_done:
+    cmp dword [FLT_CNT], 1
+    mov edx, 0x2705
+    jne fail
+    or  byte [0x24000+0x20+5], 0x80
+    CHECK_ES 0xAAAA0003, 0x2706
+    ; ---- (A3) another table with the same selector
+    lgdt [gdtr2]
+    CHECK_ES 0xAAAA0004, 0x2707
+    lgdt [gdtr1]
+    CHECK_ES 0xAAAA0003, 0x2708
+
+    ; ---- paging: identity map 4 MiB, linear 0x100000 is an alias of physical 0x24000
+    mov ax, 0x10
+    mov es, ax
+    mov edi, 0x40000
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    mov dword [0x40000], 0x00041007
+    mov edi, 0x41000
+    mov eax, 7
+    mov ecx, 1024
+.pt: stosd
+    add eax, 0x1000
+    dec ecx
+    jnz .pt
+    mov dword [0x41000 + 0x100*4], 0x00024007
+    mov eax, 0x40000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+    jmp .pg
+.pg:
+    CHECK_ES 0xAAAA0003, 0x2709
+    ; ---- (A4) store through the alias mapping
+    mov word [0x100000+0x20+2], 0x0000       ; base 0x50000
+    CHECK_ES 0xAAAA0001, 0x270A
+    ; ---- (A5) the GDT page is mapped to other memory
+    mov dword [0x41000 + 0x24*4], 0x00028007
+    invlpg [0x24000]
+    CHECK_ES 0xAAAA0005, 0x270B
+    mov dword [0x41000 + 0x24*4], 0x00024007
+    mov eax, cr3
+    mov cr3, eax
+    CHECK_ES 0xAAAA0001, 0x270C
+
+    ; ---- (B1) REP MOVSD / STOSD, all lengths 0..41, expand-down DS and ES (selector 0x28, offsets above 0xEE60)
+    mov ax, 0x28
+    mov ds, ax
+    mov es, ax
+    xor ebx, ebx
+.len:
+    mov edi, 0x30000                         ; source pattern, cleared target
+    mov ecx, 48
+    lea eax, [ebx*4+0x5A000000]
+.fill: mov [edi], eax
+    mov dword [edi+0x1000], 0xEEEEEEEE
+    add eax, 0x10101
+    add edi, 4
+    dec ecx
+    jnz .fill
+    mov esi, 0x30000
+    mov edi, 0x31000
+    mov ecx, ebx
+    rep movsd
+    mov edx, 0x2711
+    test ecx, ecx
+    jnz fail
+    lea eax, [ebx*4+0x30000]
+    cmp esi, eax
+    jne fail
+    lea eax, [ebx*4+0x31000]
+    cmp edi, eax
+    jne fail
+    xor ecx, ecx
+.cmp: cmp ecx, ebx
+    jae .tail
+    mov eax, [0x30000+ecx*4]
+    cmp eax, [0x31000+ecx*4]
+    mov edx, 0x2712
+    jne fail
+    inc ecx
+    jmp .cmp
+.tail: cmp dword [0x31000+ebx*4], 0xEEEEEEEE
+    mov edx, 0x2713
+    jne fail
+    mov edi, 0x31000
+    mov ecx, ebx
+    mov eax, 0x77000000
+    or  eax, ebx
+    rep stosd
+    cmp dword [0x31000+ebx*4], 0xEEEEEEEE
+    mov edx, 0x2714
+    jne fail
+    test ebx, ebx
+    jz .next
+    cmp [0x31000+ebx*4-4], eax
+    mov edx, 0x2715
+    jne fail
+.next:
+    inc ebx
+    cmp ebx, 42
+    jb .len
+
+    ; ---- (B2) different bases: DS.base = 0x1000, ES.base = 0. Offsets are 0x1004 apart, linear addresses only 4:
+    ;           the copy must replicate the first dword
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov dword [0x33000], 0x12345678
+    mov dword [0x33004], 0
+    mov dword [0x33050], 0
+    mov ax, 0x18
+    mov ds, ax
+    mov esi, 0x32000
+    mov edi, 0x33004
+    mov ecx, 20
+    rep movsd
+    mov ax, 0x10
+    mov ds, ax
+    cmp dword [0x33050], 0x12345678
+    mov edx, 0x2721
+    jne fail
+
+    ; ---- (B3) segment limit inside a 4x group: ES limit 0x3106F, fault at every position of the group
+    xor ebx, ebx
+.lim:
+    mov dword [FLT_CNT], 0
+    mov dword [RESUME], .lim_f
+    mov ax, 0x30
+    mov es, ax
+    mov esi, 0x30000
+    lea edi, [ebx*4+0x31034]
+    mov ecx, 20
+    rep movsd
+    mov edx, 0x2731
+    jmp fail
+.lim_f:
+    mov edx, 0x2732
+    cmp dword [FLT_CNT], 1
+    jne fail
+    lea eax, [ebx+5]                         ; 15-ebx dwords fit
+    cmp [FLT_ECX], eax
+    mov edx, 0x2733
+    jne fail
+    cmp dword [FLT_EDI], 0x31070
+    mov edx, 0x2734
+    jne fail
+    mov eax, 15
+    sub eax, ebx
+    lea eax, [eax*4+0x30000]
+    cmp [FLT_ESI], eax
+    mov edx, 0x2735
+    jne fail
+    inc ebx
+    cmp ebx, 8
+    jb .lim
+    mov ax, 0x10
+    mov es, ax
+
+    ; ---- (C) divide by zero on the wrong path of an unpredictable branch must stay invisible
+    mov dword [FLT_CNT], 0
+    mov dword [0x2C020], 0
+    mov ebx, 0x1D872B41
+    mov ecx, 300
+.dv:
+    mov eax, ebx                             ; xorshift
+    shl eax, 13
+    xor ebx, eax
+    mov eax, ebx
+    shr eax, 17
+    xor ebx, eax
+    mov eax, ebx
+    shl eax, 5
+    xor ebx, eax
+    mov esi, ebx
+    and esi, 1                               ; divisor 0 or 1
+    jz .skip
+    mov eax, ebx
+    xor edx, edx
+    div esi
+    cmp eax, ebx
+    mov edx, 0x2741
+    jne fail
+.skip:
+    mov eax, ebx                             ; independent divide right behind it
+    and eax, 0xFFFF
+    xor edx, edx
+    mov esi, 10
+    div esi
+    imul eax, eax, 10
+    add eax, edx
+    mov edx, ebx
+    and edx, 0xFFFF
+    cmp eax, edx
+    mov edx, 0x2742
+    jne fail
+    dec ecx
+    jnz .dv
+    cmp dword [0x2C020], 0
+    mov edx, 0x2743
+    jne fail
+    ; a real one is taken once
+    mov dword [RESUME], .de_done
+    xor edx, edx
+    mov eax, 5
+    xor esi, esi
+    div esi
+    mov edx, 0x2744
+    jmp fail
+.de_done:
+    cmp dword [0x2C020], 1
+    mov edx, 0x2745
+    jne fail
+
+    ; ---- (D) two loads per page over 200 pages (each pair misses the D-TLB), then the second one faults
+    mov ebx, 0x200000
+    mov ecx, 200
+.pw: mov [ebx+0x40], ebx
+    mov [ebx+0x86], ecx
+    add ebx, 0x1000
+    dec ecx
+    jnz .pw
+    mov eax, cr3
+    mov cr3, eax
+    mov ebx, 0x200000
+    mov ecx, 200
+.pr: mov eax, [ebx+0x40]
+    mov esi, [ebx+0x86]
+    cmp eax, ebx
+    mov edx, 0x2751
+    jne fail
+    cmp esi, ecx
+    mov edx, 0x2752
+    jne fail
+    add ebx, 0x1000
+    dec ecx
+    jnz .pr
+    mov dword [0x41000 + 0x211*4], 0          ; page 0x211000 not present
+    mov eax, cr3
+    mov cr3, eax
+    mov dword [FLT_CNT], 0
+    mov dword [RESUME], .pf_done
+    mov eax, [0x210040]
+    mov esi, [0x211086]
+    mov edx, 0x2753
+    jmp fail
+.pf_done:
+    cmp dword [FLT_CR2], 0x211086
+    mov edx, 0x2754
+    jne fail
+    cmp eax, 0x210000
+    mov edx, 0x2755
+    jne fail
+
+    xor edx, edx
+    mov eax, 0xCAFE0027
+    EXIT_OK
+fail:
+    mov ax, 0x10
+    mov ds, ax
+    mov eax, 0xBAD00027
+    EXIT_OK
+
+flt_isr:                                      ; #NP / #GP / #PF: note the registers, continue at [RESUME]
+    mov [ss:FLT_ECX], ecx
+    mov [ss:FLT_ESI], esi
+    mov [ss:FLT_EDI], edi
+    pop dword [ss:FLT_ERR]
+    push eax
+    mov eax, cr2
+    mov [ss:FLT_CR2], eax
+    mov eax, [ss:RESUME]
+    mov [ss:esp+4], eax
+    pop eax
+    inc dword [ss:FLT_CNT]
+    iretd
+de_isr:
+    push eax
+    mov eax, [ss:RESUME]
+    mov [ss:esp+4], eax
+    pop eax
+    inc dword [ss:0x2C020]
+    iretd
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+    dq 0x00CF92001000FFFF           ; 0x18 data, base 0x00001000
+    dq 0x00CF92050000FFFF           ; 0x20 data, base 0x00050000 (rewritten by the test)
+    dq 0x004096000000EE60           ; 0x28 expand-down data as in Win32 processes: valid offsets 0xEE61..4G
+    dq 0x004392000000106F           ; 0x30 data, limit 0x3106F
+    dq 0
+gdtr:
+    dw 63
+    dd gdt
+gdtr1:
+    dw 63
+    dd 0x24000
+gdtr2:
+    dw 63
+    dd 0x25000
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w27_desc_rep_div", asm, max_cycles=900000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0027, f"W27 failed: {regs}\n{out}"
+    print("  PASS  [W27] Descriptor cache coherence + REP under Windows segments + speculative divide + paired D-TLB misses")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W26) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W27) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -5245,7 +5629,8 @@ def main():
     test_w24_hum_mlp_and_2k_stlb()
     test_w25_v63_bpu_spectlb_io_l1d_hum()
     test_w26_v64_zero_flush_sys_and_rep_pred()
-    print("=== ALL 26/26 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w27_desc_cache_rep_segments_spec_div()
+    print("=== ALL 27/27 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":
