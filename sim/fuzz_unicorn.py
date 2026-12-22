@@ -949,6 +949,57 @@ def gen_mem_conflict(rng):
     lines += emit_epilogue_hash(4)
     return "\n".join(lines)
 
+# ---------------------------------------------------------------------------
+# Category 11: Loads and stores spread over far more pages than the D-TLB holds, address and branch latencies all mixed,
+# branches that cannot be predicted: D-TLB misses (with --sys) coincide with flushes, forwarding and refills in every way.
+# ---------------------------------------------------------------------------
+def gen_tlb_storm(rng):
+    lines = emit_header(rng, init_scratch=True)
+    npg   = rng.choice([64, 128, 256, 512]); mask = npg * 0x1000 - 0x1000
+    base  = 0x100000
+    lines += [f"mov edi, 0x{base:x}", f"mov ecx, {npg}", f"mov eax, 0x{rng.getrandbits(32):08x}", ".fill:"]
+    for o in range(0, 32, 4):
+        lines += [f"mov [edi+{o + 0x100}], eax", "lea eax, [eax*4+eax+0x3039]"]
+    lines += ["add edi, 0x1000", "dec ecx", "jnz .fill"]
+    lines += [f"mov ebx, 0x{rng.getrandbits(32) | 1:08x}", "xor ebp, ebp", "xor esi, esi", "xor edi, edi", "xor edx, edx",
+              f"mov dword [0x21f00], {rng.randint(40, 90)}", ".loop:"]
+    lab = 0
+    A = ["esi", "edi", "edx"]                                    # address registers
+    for i in range(rng.randint(5, 9)):
+        lines += ["imul ebx, ebx, 1103515245", "add ebx, 12345"]
+        for a in rng.sample(A, rng.randint(1, 3)):               # new random pages, ready after a random number of steps
+            lines += [f"mov {a}, ebx", f"shr {a}, {rng.randint(4, 12)}", f"and {a}, 0x{mask:x}"] + [f"lea {a}, [{a}+{rng.choice([0, 4])}]"] * rng.randint(0, 6)
+        def mem():
+            a = rng.choice(A); o = 0x100 + rng.choice([0, 4, 8, 12, 16, 20]) + (rng.randint(1, 3) if rng.random() < 0.1 else 0)
+            if rng.random() < 0.03: o = 0xFFE                    # across the page boundary
+            return f"[{a}+0x{base + o:x}]"
+        def op():
+            k = rng.choices(["ld", "add", "st", "rmw", "ld8", "st8", "push", "fild", "alu"], weights=[24, 16, 16, 6, 6, 4, 5, 5, 8])[0]
+            if k == "ld":   return [f"mov eax, {mem()}", "add ebp, eax"]
+            if k == "add":  return [f"{rng.choice(['add', 'xor', 'sub'])} ebp, {mem()}"]
+            if k == "st":   return [f"mov {mem()}, ebp"]
+            if k == "rmw":  return [f"add dword {mem()}, ebx"]
+            if k == "ld8":  return [f"movzx eax, byte {mem()}", "add ebp, eax"]
+            if k == "st8":  return [f"mov byte {mem()}, bl"]
+            if k == "push": return [f"push dword {mem()}", "pop eax", "xor ebp, eax"]
+            if k == "fild": return [f"fild dword {mem()}", "fistp dword [0x21f10]", "add ebp, [0x21f10]"]
+            return ["rol ebp, 3", "imul eax, ebp, 77"]
+        for _ in range(rng.randint(1, 3)): lines += op()
+        lines += ["mov ecx, ebx", f"shr ecx, {rng.randint(16, 28)}"] + ["add ecx, 2"] * rng.randint(0, 7)
+        for _ in range(rng.randint(0, 2)): lines += op()
+        lines += ["test cl, 1", f"jnz .t{lab}"]
+        for _ in range(rng.randint(1, 3)): lines += op()
+        lines += [f"jmp .u{lab}", f".t{lab}:"]
+        for _ in range(rng.randint(0, 3)): lines += op()
+        lines += [f".u{lab}:"]; lab += 1
+    lines += ["dec dword [0x21f00]", "jnz .loop"]
+    lines += [f"mov esi, 0x{base:x}", f"mov ecx, {npg}", ".sum:"]
+    for o in range(0, 32, 4):
+        lines += [f"xor ebp, [esi+{o + 0x100}]", "imul ebp, ebp, 0x01000193"]
+    lines += ["add ebp, [esi+0xffc]", "add esi, 0x1000", "dec ecx", "jnz .sum", f"mov [0x{SCRATCH_BASE:x}], ebp", "xor eax, eax", "mov edx, 0x123"]
+    lines += emit_epilogue_hash(4)
+    return "\n".join(lines)
+
 CATEGORIES = {
     "int_alu":         (gen_int_alu,         45),
     "mul_div":         (gen_muldiv,          35),
@@ -960,9 +1011,173 @@ CATEGORIES = {
     "cache_thrash":    (gen_cache_thrash,    15),
     "win32_isa":       (gen_win32_isa,       30),
     "mem_conflict":    (gen_mem_conflict,    40),
+    "tlb_storm":       (gen_tlb_storm,       40),
 }
 
-def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True):
+# ---------------------------------------------------------------------------
+# System wrapper (--sys): the same programs run with paging on, scattered physical pages and a storm of interrupts whose
+# handler reloads segments and disturbs the TLBs (CR3 reload, INVLPG, D-TLB eviction by touching many pages). The result
+# has to be the one Unicorn computes without any of this.
+# ---------------------------------------------------------------------------
+SYS_SHIM = r"""
+bits 16
+org 0x1000
+    cli
+    xor ax, ax
+    mov ds, ax
+    mov ss, ax
+    mov sp, 0x7000
+    lgdt [gdtr]
+    mov eax, cr0
+    or  eax, 1
+    mov cr0, eax
+    jmp dword 0x0008:pm
+bits 32
+pm: mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov esp, 0x7000
+    cld
+    mov edi, IDT
+    xor eax, eax
+    mov ecx, 512
+    rep stosd
+    mov eax, isr
+    mov word [IDT+0x40*8], ax
+    mov word [IDT+0x40*8+2], 8
+    mov word [IDT+0x40*8+4], 0x8E00
+    shr eax, 16
+    mov word [IDT+0x40*8+6], ax
+    lidt [idtr]
+    mov edi, PD
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    mov edi, PD
+    mov eax, PT+7
+    mov ecx, 4
+.d: stosd
+    add eax, 0x1000
+    dec ecx
+    jnz .d
+    mov edi, PT
+    mov eax, 7
+    mov ecx, 4*1024
+.p: stosd
+    add eax, 0x1000
+    dec ecx
+    jnz .p
+    mov esi, remap              ; pairs: linear page, physical page
+.m: mov eax, [esi]
+    cmp eax, -1
+    je .mx
+    mov edx, [esi+4]
+    or  edx, 7
+    mov [PT+eax*4], edx
+    add esi, 8
+    jmp .m
+.mx:
+    mov eax, PD
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+    jmp .pg
+.pg:
+    mov al, 0x60
+    out 0xF3, al
+    mov al, 0x40
+    out 0xF0, al
+    mov esp, 0x90000
+    xor eax, eax
+    xor ecx, ecx
+    xor edx, edx
+    xor ebx, ebx
+    xor ebp, ebp
+    xor esi, esi
+    xor edi, edi
+    push dword 0x202
+    popfd
+    jmp dword 0x08:0x10010
+
+isr:
+    pushad
+    push ds
+    push es
+    cld
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov eax, [rnd]
+    imul eax, eax, 1664525
+    add eax, 1013904223
+    mov [rnd], eax
+    inc dword [cnt]
+    mov ecx, eax
+    shr ecx, 13
+    and ecx, 7
+    jmp [act+ecx*4]
+a_cr3:
+    mov edx, cr3
+    mov cr3, edx
+    jmp a_none
+a_inv:
+    invlpg [0x20000]
+    invlpg [0x21000]
+    invlpg [0x8F000]
+    jmp a_none
+a_evict:                        ; more pages than the D-TLB has entries; they stay in the second-level TLB
+    mov edx, eax
+    shr edx, 8
+    and edx, 0x7F000
+    mov ecx, 80
+.t: mov ebx, [0x800000+edx]
+    add edx, 0x1000
+    dec ecx
+    jnz .t
+a_none:
+    mov eax, [rnd]
+    shr eax, 24
+    or  al, DMIN
+    out 0xF3, al
+    mov al, 0x40
+    out 0xF0, al
+    pop es
+    pop ds
+    popad
+    iretd
+
+align 8
+act: dd a_none, a_evict, a_evict, a_cr3, a_inv, a_evict, a_none, a_evict
+rnd: dd RSEED
+cnt: dd 0
+gdt: dq 0
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr: dw 23
+    dd gdt
+idtr: dw 0x7FF
+    dd IDT
+IDT equ 0x8000
+PD  equ 0x700000
+PT  equ 0x701000
+remap:
+"""
+
+def sys_shim(seed):
+    rng = random.Random(seed ^ 0x5A5A)
+    head = f"%define RSEED 0x{rng.getrandbits(32) | 1:08x}\n%define DMIN {rng.choice([4, 8, 16, 32, 64])}\n"
+    m = []
+    if rng.random() < 0.75:                                   # scratch and stack pages anywhere in physical memory
+        phys = rng.sample(range(0x900, 0x1000), 18)
+        m = list(zip(list(range(0x20, 0x30)) + [0x8E, 0x8F], phys))
+    body = "\n".join(f"    dd 0x{a:x}, 0x{b << 12:x}" for a, b in m)
+    return head + SYS_SHIM + body + "\n    dd -1\n"
+
+def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True, sysmode=False):
     with tempfile.TemporaryDirectory() as td:
         asm_f = os.path.join(td, "t.asm")
         bin_f = os.path.join(td, "t.bin")
@@ -996,12 +1211,22 @@ def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True):
         uregs = [mu.reg_read(r) for r in REG_IDS]
 
         # Verilator RTL run
-        r = subprocess.run(
-            [TB, "--bin", bin_f, "--load", "10010", "--entry", "10010",
-             "--ddr-lat", str(ddr_lat if cat != "mem_conflict" else 6 + seed % 37), "--max-cycles", "900000"]
-            + (["--pipe"] if cat == "mem_conflict" and seed % 4 else []),
-            capture_output=True, text=True
-        )
+        lat = ["--ddr-lat", str(ddr_lat if cat != "mem_conflict" and not sysmode else 6 + seed % 37)]
+        if sysmode:
+            shim_f, prog_f = os.path.join(td, "shim"), os.path.join(td, "prog")
+            assert asm_text.rstrip().endswith("hlt")
+            for f, s in ((shim_f, sys_shim(seed)), (prog_f, asm_text.rstrip()[:-3] + "cli\nout 0xF4, al\nhlt\n")):
+                open(f + ".asm", "w").write(s)
+                p = subprocess.run(["nasm", "-f", "bin", f + ".asm", "-o", f + ".bin"], capture_output=True, text=True)
+                if p.returncode != 0:
+                    print(f"[ASM-ERR] {cat} seed={seed}:\n{p.stderr}")
+                    return False, 0
+            cmd = [TB, "--sys-mode", "--mode16", "--bin", shim_f + ".bin", "--load", "1000", "--entry", "1000", "--esp", "7000",
+                   "--extra", f"10010:{prog_f}.bin", "--max-cycles", "6000000"] + lat + (["--pipe"] if seed % 4 else [])
+        else:
+            cmd = [TB, "--bin", bin_f, "--load", "10010", "--entry", "10010", "--max-cycles", "900000"] + lat \
+                  + (["--pipe"] if cat == "mem_conflict" and seed % 4 else [])
+        r = subprocess.run(cmd, capture_output=True, text=True)
         m = re.search(
             r"REGS eax=([0-9a-f]{8}) ecx=([0-9a-f]{8}) edx=([0-9a-f]{8}) ebx=([0-9a-f]{8}) "
             r"esp=([0-9a-f]{8}) ebp=([0-9a-f]{8}) esi=([0-9a-f]{8}) edi=([0-9a-f]{8})",
@@ -1035,6 +1260,7 @@ def main():
     ap.add_argument("--cat", type=str, default="all", help="Single category or 'all'")
     ap.add_argument("--seed-base", type=int, default=1000)
     ap.add_argument("--stop-on-fail", action="store_true")
+    ap.add_argument("--sys", action="store_true", help="paging, scattered pages and TLB-disturbing interrupts around every program")
     args = ap.parse_args()
 
     cats = list(CATEGORIES.keys()) if args.cat == "all" else [args.cat]
@@ -1054,7 +1280,7 @@ def main():
             seed = args.seed_base + ci * 1000 + s
             rng = random.Random(seed)
             asm = fn(rng)
-            ok, ni = run_one(cat, seed, asm)
+            ok, ni = run_one(cat, seed, asm, sysmode=args.sys)
             total_tests += 1
             total_insns += ni
             c_insns += ni
