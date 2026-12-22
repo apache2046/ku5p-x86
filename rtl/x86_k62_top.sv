@@ -418,6 +418,15 @@ module x86_k62_top #(
   logic [PRF_BITS-1:0] fpu0_req_prd;
   logic [2:0]         fpu0_req_fp_top;
   logic [31:0]        fpu0_req_int_old;
+  logic [1:0]         fpu0_req_width, fpu1_req_width;
+  logic               fpu1_req_use_imm, fpu0_req_use_imm, fpu0_req_fnx, fpu1_req_fnx;
+  logic [7:0]         fpu0_req_imm8;
+  fp_cdb_t            fp_int1;
+  logic               fp_wake1m_v;
+  logic [FPRF_BITS-1:0] fp_wake1m_fprd;
+  logic               fpu_fp0_int_pend;
+  logic [3:0]         fpu_fp1_int_pend;
+  logic [7:0]         fpu1_req_imm8;
   logic [79:0]        fpu0_req_fa, fpu0_req_fb;
   logic [1:0]         fpu0_req_bypa, fpu0_req_bypb;
 
@@ -1264,6 +1273,10 @@ module x86_k62_top #(
     .fpu0_req_fp_top(fpu0_req_fp_top),
     .fpu0_req_fpcc_in(fpu0_req_fpcc_in),
     .fpu0_req_int_old(fpu0_req_int_old),
+    .fpu0_req_width(fpu0_req_width),
+    .fpu0_req_fnx(fpu0_req_fnx),
+    .fpu0_req_use_imm(fpu0_req_use_imm),
+    .fpu0_req_imm8(fpu0_req_imm8),
     .fpu0_req_fa(fpu0_req_fa),
     .fpu0_req_fb(fpu0_req_fb),
     .fpu0_req_bypa(fpu0_req_bypa),
@@ -1281,6 +1294,10 @@ module x86_k62_top #(
     .fpu1_req_prd_en(fpu1_req_prd_en),
     .fpu1_req_prd2(fpu1_req_prd2),
     .fpu1_req_prd2_en(fpu1_req_prd2_en),
+    .fpu1_req_width(fpu1_req_width),
+    .fpu1_req_use_imm(fpu1_req_use_imm),
+    .fpu1_req_fnx(fpu1_req_fnx),
+    .fpu1_req_imm8(fpu1_req_imm8),
     .fpu1_req_fa(fpu1_req_fa),
     .fpu1_req_fb(fpu1_req_fb),
     .fpu1_req_bypa(fpu1_req_bypa),
@@ -1288,6 +1305,8 @@ module x86_k62_top #(
     .fpu_divsqrt_busy(fpu_divsqrt_busy),
     .fpu_wb0_stall(fpu_wb0_stall),
     .fpu_wb1_stall(fpu_wb1_stall),
+    .fpu_fp0_int_pend(fpu_fp0_int_pend),
+    .fpu_fp1_int_pend(fpu_fp1_int_pend),
     .fp_wake0_v(fp_wake0_v),
     .fp_wake0_fprd(fp_wake0_fprd),
     .fp_wake0m_v(fp_wake0m_v),
@@ -1297,12 +1316,15 @@ module x86_k62_top #(
     .fp_wake1_v(fp_wake1_v),
     .fp_wake1_fprd(fp_wake1_fprd),
     .fp_wake1d_v(fp_wake1d_v),
+    .fp_wake1m_v(fp_wake1m_v),
+    .fp_wake1m_fprd(fp_wake1m_fprd),
     .fp_wake1d_fprd(fp_wake1d_fprd),
     .fp_s1_will_wb0(fp_s1_will_wb0),
     .fp_s1_fprd0(fp_s1_fprd0),
     .fp_s1_will_wb1(fp_s1_will_wb1),
     .fp_s1_fprd1(fp_s1_fprd1),
     .fp_wb0(fp_wb0),
+    .fp_int1(fp_int1),
     .fp_wb1(fp_wb1),
     .io_rd(be_io_rd),
     .io_wr(be_io_wr),
@@ -1572,6 +1594,10 @@ module x86_k62_top #(
     .req0_fp_top(fpu0_req_fp_top),
     .req0_fpcc_in(fpu0_req_fpcc_in),
     .req0_int_old(fpu0_req_int_old),
+    .req0_width(fpu0_req_width),
+    .req0_fnx(fpu0_req_fnx),
+    .req0_use_imm(fpu0_req_use_imm),
+    .req0_imm8(fpu0_req_imm8),
     .req0_fa(fpu0_req_fa),
     .req0_fb(fpu0_req_fb),
     .req0_bypa(fpu0_req_bypa),
@@ -1589,6 +1615,10 @@ module x86_k62_top #(
     .req1_prd_en(fpu1_req_prd_en),
     .req1_prd2(fpu1_req_prd2),
     .req1_prd2_en(fpu1_req_prd2_en),
+    .req1_width(fpu1_req_width),
+    .req1_use_imm(fpu1_req_use_imm),
+    .req1_fnx(fpu1_req_fnx),
+    .req1_imm8(fpu1_req_imm8),
     .req1_fa(fpu1_req_fa),
     .req1_fb(fpu1_req_fb),
     .req1_bypa(fpu1_req_bypa),
@@ -1596,6 +1626,8 @@ module x86_k62_top #(
     .divsqrt_busy(fpu_divsqrt_busy),
     .wb0_stall(fpu_wb0_stall),
     .wb1_stall(fpu_wb1_stall),
+    .fp0_int_pend(fpu_fp0_int_pend),
+    .fp1_int_pend(fpu_fp1_int_pend),
     .fp_wake0_v(fp_wake0_v),
     .fp_wake0_fprd(fp_wake0_fprd),
     .fp_wake0m_v(fp_wake0m_v),
@@ -1605,12 +1637,15 @@ module x86_k62_top #(
     .fp_wake1_v(fp_wake1_v),
     .fp_wake1_fprd(fp_wake1_fprd),
     .fp_wake1d_v(fp_wake1d_v),
+    .fp_wake1m_v(fp_wake1m_v),
+    .fp_wake1m_fprd(fp_wake1m_fprd),
     .fp_wake1d_fprd(fp_wake1d_fprd),
     .fp_s1_will_wb0(fp_s1_will_wb0),
     .fp_s1_fprd0(fp_s1_fprd0),
     .fp_s1_will_wb1(fp_s1_will_wb1),
     .fp_s1_fprd1(fp_s1_fprd1),
     .fp_wb0(fp_wb0),
+    .fp_int1(fp_int1),
     .fp_wb1(fp_wb1)
   );
 

@@ -1000,6 +1000,75 @@ def gen_tlb_storm(rng):
     lines += emit_epilogue_hash(4)
     return "\n".join(lines)
 
+# ---------------------------------------------------------------------------
+# Category 12: MMX: all 57 instructions with register, memory (aligned, unaligned, line- and page-crossing) and immediate
+# operands, boundary values for the saturating forms, integer <-> MMX dependencies, store forwarding, branches, x87 aliasing.
+# ---------------------------------------------------------------------------
+MMX_OPS = ("punpcklbw punpcklwd punpckldq packsswb pcmpgtb pcmpgtw pcmpgtd packuswb punpckhbw punpckhwd punpckhdq packssdw "
+           "pcmpeqb pcmpeqw pcmpeqd pmullw psubusb psubusw pand paddusb paddusw pandn pmulhw psubsb psubsw por paddsb paddsw "
+           "pxor pmaddwd psubb psubw psubd paddb paddw paddd").split()
+MMX_SH = "psrlw psrld psrlq psraw psrad psllw pslld psllq".split()
+
+def gen_mmx(rng, n_ops=110):
+    lines = emit_header(rng, init_scratch=True)
+    edge = [0x7fff, 0x8000, 0xffff, 0, 1, 0x00ff, 0x0100, 0x007f, 0x0080, 0xff80, 0xff7f, 0x7f7f, 0x8080, 0xfffe]
+    for o in range(0, 256, 4):                                       # half of the data: values around the saturation limits
+        if rng.random() < 0.5:
+            lines.append(f"mov dword [0x{SCRATCH_BASE + o:x}], 0x{rng.choice(edge) << 16 | rng.choice(edge):08x}")
+    lines += [f"mov dword [0x{a:x}], 0x{rng.getrandbits(32):08x}" for a in range(0x20ff0, 0x21010, 4)]
+    lines += [f"movq mm{i}, [0x{SCRATCH_BASE + 8 * rng.randrange(32):x}]" for i in range(8)]
+    lines += [f"mov dword [0x21f00], {rng.randint(3, 9)}", f"mov esi, 0x{SCRATCH_BASE:x}", "xor ebp, ebp", ".loop:"]
+    lab = 0
+    mm = lambda: f"mm{rng.randrange(8)}"
+    def mem(sz=8, st=False):
+        k = rng.random()
+        if k < 0.04: return f"[0x{0x21000 - rng.randint(1, sz - 1):x}]"                       # page-crossing
+        o = rng.randrange(0, 248 // sz) * sz if rng.random() < 0.8 else rng.randrange(0, 240)
+        if k < 0.6:  return f"[0x{SCRATCH_BASE + o:x}]"
+        if k < 0.8:  return f"[esi+{o}]"
+        return f"[esi+ebp*{rng.choice([1, 2, 4, 8])}+{o % 128}]"
+    for i in range(n_ops):
+        k = rng.choices(["rr", "rm", "shi", "shr", "ld", "st", "movd", "movdm", "mov", "int", "br", "fwd", "x87", "idiom", "idx"],
+                        weights=[34, 14, 10, 6, 7, 6, 7, 5, 4, 5, 4, 3, 2, 2, 3])[0]
+        if k == "rr":     lines.append(f"{rng.choice(MMX_OPS)} {mm()}, {mm()}")
+        elif k == "rm":   lines.append(f"{rng.choice(MMX_OPS)} {mm()}, {mem()}")
+        elif k == "shi":  lines.append(f"{rng.choice(MMX_SH)} {mm()}, {rng.choice([0, 1, 4, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 200, rng.randrange(64), rng.randrange(16)])}")
+        elif k == "shr":
+            c = mm(); op = rng.choice(MMX_SH)
+            if rng.random() < 0.5: lines += [f"mov ecx, {rng.choice([0, 1, 8, 15, 16, 31, 32, 63, 64, 65, rng.randrange(64)])}", f"movd {c}, ecx", f"{op} {mm()}, {c}"]
+            elif rng.random() < 0.5: lines += [f"mov dword [0x20180], {rng.randrange(70)}", f"mov dword [0x20184], {rng.choice([0, 0, 0, 1])}", f"{op} {mm()}, [0x20180]"]
+            else: lines.append(f"{op} {mm()}, {mm()}")                # random 64-bit count: normally out of range
+        elif k == "ld":   lines.append(f"movq {mm()}, {mem()}")
+        elif k == "st":   lines.append(f"movq {mem(st=True)}, {mm()}")
+        elif k == "movd": lines.append(rng.choice([f"movd {mm()}, {rng.choice(['eax', 'ebx', 'ecx', 'edx', 'edi'])}", f"movd {rng.choice(['eax', 'ebx', 'ecx', 'edx', 'edi'])}, {mm()}"]))
+        elif k == "movdm": lines.append(rng.choice([f"movd {mm()}, {mem(4)}", f"movd {mem(4)}, {mm()}"]))
+        elif k == "mov":
+            a, b = rng.randrange(8), rng.randrange(8)
+            lines.append(f"movq mm{a}, mm{b}" if rng.random() < 0.5 else f"db 0x0f, 0x7f, 0x{0xC0 | a << 3 | b:02x}")
+        elif k == "int":  lines += [f"{rng.choice(['add', 'xor', 'sub', 'imul'])} {rng.choice(['eax', 'ebx', 'edx', 'edi'])}, {rng.choice(['eax', 'ebx', 'ecx', 'edx', 'edi'])}"]
+        elif k == "br":                                                # depends on MMX data: mispredicts, so MMX work is flushed
+            lines += [f"movd eax, {mm()}", f"test al, {1 << rng.randrange(8)}", f"jz .s{lab}"]
+            lines += [f"{rng.choice(MMX_OPS)} {mm()}, {mm()}" for _ in range(rng.randint(1, 5))] + [f".s{lab}:"]; lab += 1
+        elif k == "fwd":                                               # store -> load forwarding of every width
+            o = 0x20190 + rng.randrange(0, 8)
+            lines += rng.choice([[f"mov [0x{o:x}], ebx", f"mov [0x{o + 4:x}], edx", f"movq {mm()}, [0x{o:x}]"], [f"movq [0x{o:x}], {mm()}", f"movq {mm()}, [0x{o + rng.choice([0, 0, 4]):x}]"],
+                                 [f"movq [0x{o:x}], {mm()}", f"mov eax, [0x{o + rng.choice([0, 4, 2]):x}]", "xor edi, eax"], [f"movd [0x{o:x}], {mm()}", f"movd {mm()}, [0x{o:x}]"]])
+        elif k == "x87":                                               # MMX registers are the significands of R0..R7
+            if rng.random() < 0.5:
+                lines += ["emms", "fninit", f"fild dword [0x{SCRATCH_BASE + 4 * rng.randrange(64):x}]", f"fild word [0x{SCRATCH_BASE + 2 * rng.randrange(128):x}]", "fmul st0, st1",
+                          "fistp qword [0x201a0]", "fstp st0", f"movq {mm()}, [0x201a0]"]
+            else:
+                lines += ["fninit", "fld1", "fldpi", "fldl2e", "movq [0x201b0], mm7", "paddd mm6, mm5", "movq [0x201b8], mm6"]
+        elif k == "idiom":
+            a = rng.randrange(8); lines.append(f"{rng.choice(['pxor', 'pcmpeqb', 'pcmpeqw', 'pcmpeqd', 'psubb', 'psubd', 'pandn', 'pcmpgtw', 'psubusb'])} mm{a}, mm{a}")
+        else:                                                          # address computed in an MMX register
+            lines += [f"movd ecx, {mm()}", "and ecx, 0xF8", f"{rng.choice(['movq', 'paddw', 'pxor'])} {mm()}, [0x{SCRATCH_BASE:x}+ecx]"]
+    lines += ["inc ebp", "and ebp, 7", "dec dword [0x21f00]", "jnz .loop"]
+    lines += [f"movq [0x{0x201c0 + 8 * i:x}], mm{i}" for i in range(8)]
+    lines += ["movq mm0, [0x20ff4]", "movq mm1, [0x20ffc]", "pxor mm0, mm1", "pxor mm0, [0x21004]", "movq [0x201a8], mm0", "emms", "xor ecx, ecx"]
+    lines += emit_epilogue_hash(128)
+    return "\n".join(lines)
+
 CATEGORIES = {
     "int_alu":         (gen_int_alu,         45),
     "mul_div":         (gen_muldiv,          35),
@@ -1012,6 +1081,7 @@ CATEGORIES = {
     "win32_isa":       (gen_win32_isa,       30),
     "mem_conflict":    (gen_mem_conflict,    40),
     "tlb_storm":       (gen_tlb_storm,       40),
+    "mmx":             (gen_mmx,             60),
 }
 
 # ---------------------------------------------------------------------------

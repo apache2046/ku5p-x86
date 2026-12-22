@@ -11,6 +11,7 @@ rtl/x87_expand.sv
 rtl/x87_divsqrt_rom.sv
 rtl/x87_trans_rom.sv
 rtl/x87_trans.sv
+rtl/mmx_unit.sv
 rtl/x87_fpu.sv
 rtl/lsu.sv
 rtl/x86_len_dec.sv

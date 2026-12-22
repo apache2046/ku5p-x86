@@ -31,6 +31,10 @@ module x87_fpu (
   input  logic [2:0]                       req0_fp_top,
   input  logic [3:0]                       req0_fpcc_in,
   input  logic [31:0]                      req0_int_old,
+  input  logic [1:0]                       req0_width,     // MMX element size
+  input  logic                             req0_fnx,       // MMX function group
+  input  logic                             req0_use_imm,
+  input  logic [7:0]                       req0_imm8,
   input  logic [79:0]                      req0_fa,
   input  logic [79:0]                      req0_fb,
   input  logic [1:0]                       req0_bypa, // 0=RF, 1=fp_wb0, 2=fp_wb1
@@ -50,6 +54,10 @@ module x87_fpu (
   input  logic                             req1_prd_en,
   input  logic [x86_k62_pkg::PRF_BITS-1:0] req1_prd2,
   input  logic                             req1_prd2_en,
+  input  logic [1:0]                       req1_width,     // MMX element size
+  input  logic                             req1_fnx,
+  input  logic                             req1_use_imm,   // MMX shift by imm8
+  input  logic [7:0]                       req1_imm8,
   input  logic [79:0]                      req1_fa,
   input  logic [79:0]                      req1_fb,
   input  logic [1:0]                       req1_bypa, // 0=RF, 1=fp_wb0, 2=fp_wb1
@@ -58,6 +66,8 @@ module x87_fpu (
   output logic                             divsqrt_busy,
   output logic                             wb0_stall,
   output logic                             wb1_stall,
+  output logic                             fp0_int_pend,  // integer result of pipe 0 on its way (after the issue register)
+  output logic [3:0]                       fp1_int_pend,  // number of integer results of pipe 1 on their way (upper bound)
   // Pure-FF Early Wakeup & Next-Cycle WB Bypass Tags -> u_be
   output logic                             fp_wake0_v,
   output logic [x86_k62_pkg::FPRF_BITS-1:0]fp_wake0_fprd,
@@ -67,6 +77,8 @@ module x87_fpu (
   output logic [x86_k62_pkg::FPCC_BITS-1:0]fp_wake_cc_dst,
   output logic                             fp_wake1_v,
   output logic [x86_k62_pkg::FPRF_BITS-1:0]fp_wake1_fprd,
+  output logic                             fp_wake1m_v,
+  output logic [x86_k62_pkg::FPRF_BITS-1:0]fp_wake1m_fprd,
   output logic                             fp_wake1d_v,
   output logic [x86_k62_pkg::FPRF_BITS-1:0]fp_wake1d_fprd,
   output logic                             fp_s1_will_wb0,
@@ -74,7 +86,8 @@ module x87_fpu (
   output logic                             fp_s1_will_wb1,
   output logic [x86_k62_pkg::FPRF_BITS-1:0]fp_s1_fprd1,
   output x86_k62_pkg::fp_cdb_t             fp_wb0,
-  output x86_k62_pkg::fp_cdb_t             fp_wb1
+  output x86_k62_pkg::fp_cdb_t             fp_wb1,
+  output x86_k62_pkg::fp_cdb_t             fp_int1         // integer results of pipe 1 (FST, FIST, MOVD, MOVQ stores)
 );
   import x86_k62_pkg::*;
 
@@ -199,7 +212,7 @@ module x87_fpu (
   // ==========================================================================
   fp_cdb_t misc_wb;
   wire is_misc_req = req0_valid && (
-    (req0_op inside {UOP_FP_MOV, UOP_FP_CONST, UOP_FP_CHS, UOP_FP_ABS, UOP_FP_CMP, UOP_FP_FNSTSW}) ||
+    (req0_op inside {UOP_FP_MOV, UOP_FP_CONST, UOP_FP_CHS, UOP_FP_ABS, UOP_FP_CMP, UOP_FP_FNSTSW, UOP_MMX_A}) ||
     ((req0_op == UOP_FP_MISC) && !req0_cc[3] && req0_cc[2])
   );
 
@@ -241,6 +254,10 @@ module x87_fpu (
     return {eq, 1'b0, 1'b0, lt};
   endfunction
 
+  // MMX: 1-cycle integer SIMD on the significands
+  wire [63:0] mxa_y;
+  mmx_simple u_mmx_a (.fn({req0_fnx, req0_cc}), .w(req0_width), .use_imm(req0_use_imm), .imm8(req0_imm8), .a(f0_fa[63:0]), .b(f0_fb[63:0]), .i32(req0_int_old), .y(mxa_y));
+
   always_ff @(posedge clk) begin
     if (rst) begin
       misc_wb <= '0;
@@ -260,6 +277,7 @@ module x87_fpu (
           UOP_FP_CONST: misc_wb.fdata <= fp_const_val(req0_cc[2:0]);
           UOP_FP_CHS:   misc_wb.fdata <= {~f0_fa[79], f0_fa[78:0]};
           UOP_FP_ABS:   misc_wb.fdata <= {1'b0, f0_fa[78:0]};
+          UOP_MMX_A:    misc_wb.fdata <= {16'hFFFF, mxa_y};
           UOP_FP_CMP: begin
             logic [3:0] cmp_c;
             cmp_c = eval_fp_cmp(f0_fa, req0_cc[0] ? 80'd0 : f0_fb);
@@ -444,10 +462,29 @@ module x87_fpu (
   //   Stage 2 (m2):     7-vector non-overlapping CSA + 128b sum + bit-127/126 norm
   //   Stage 3 (mul_wb): round & output -> 3.0c back-to-back!
   // ==========================================================================
-  wire is_mul_req = req1_valid && (req1_op == UOP_FP_MUL);
+  wire is_mmx1_req = req1_valid && (req1_op == UOP_MMX_M);
+  wire is_mmxm_req = is_mmx1_req && req1_fnx && (req1_cc <= MXM_MADD); // MMX multiplies travel through the FMUL pipeline as a "special value"
+  wire is_mx1_req  = is_mmx1_req && !is_mmxm_req;                      // the other operations take one cycle (mx1_wb)
+  wire is_mul_req  = (req1_valid && (req1_op == UOP_FP_MUL)) || is_mmxm_req;
 
   fp_pipe_t           m1, m2;
-  logic               m1_spec, m2_spec;
+  logic               m1_spec, m2_spec, m1_mx;
+  wire  [63:0]        mxm_y;
+  mmx_mul u_mmx_m (.clk(clk), .fn(req1_cc[1:0]), .a(f1_fa[63:0]), .b(f1_fb[63:0]), .y(mxm_y));
+  wire  [63:0]        mxb_y;
+  mmx_simple u_mmx_b (.fn({req1_fnx, req1_cc}), .w(req1_width), .use_imm(req1_use_imm), .imm8(req1_imm8), .a(f1_fa[63:0]), .b(f1_fb[63:0]), .i32(32'd0), .y(mxb_y));
+  fp_cdb_t            mx1_wb;
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      mx1_wb <= '0;
+    end else begin
+      mx1_wb.valid   <= is_mx1_req && !(flush && flush_mask[req1_rob_idx]);
+      mx1_wb.rob_idx <= req1_rob_idx;
+      mx1_wb.fprd    <= req1_fprd;
+      mx1_wb.fprd_en <= req1_fprd_en;
+      mx1_wb.fdata   <= {16'hFFFF, mxb_y};
+    end
+  end
   logic [79:0]        m1_sval, m2_sval;
   logic               m1_sgn, m2_sgn;
   logic signed [16:0] m1_exp, m2_exp;
@@ -511,10 +548,12 @@ module x87_fpu (
       end else if (is_zero(f1_fa) || is_zero(f1_fb)) begin
         m1_spec <= 1'b1; m1_sval <= {f1_fa[79]^f1_fb[79], 79'd0};
       end
+      m1_mx <= is_mmxm_req;
+      if (is_mmxm_req) m1_spec <= 1'b1;
 
       // Stage 2: CSA + 128b add + normalize bit 127/126 + GRS
       m2 <= m1; m2.valid <= m1.valid && !(flush && flush_mask[m1.rob_idx]);
-      m2_spec <= m1_spec; m2_sval <= m1_sval; m2_sgn <= m1_sgn;
+      m2_spec <= m1_spec; m2_sval <= m1_mx ? {16'hFFFF, mxm_y} : m1_sval; m2_sgn <= m1_sgn;
       if (m1_prod[127]) begin
         m2_exp <= m1_exp + 17'sd1;
         m2_sig <= {m1_prod[127:63], m1_prod[62], |m1_prod[61:0]};
@@ -1446,16 +1485,19 @@ module x87_fpu (
 
   // Flush gating kept ONLY on skid-FIFO pushes (u_be already flush-gates fp_wb0/fp_wb1!)
   wire p0_misc_v = misc_wb.valid && !(flush && flush_mask[misc_wb.rob_idx]);
-  wire p1_pack_v = pack_wb.valid && !(flush && flush_mask[pack_wb.rob_idx]);
+  wire p1_mx_v   = mx1_wb.valid  && !(flush && flush_mask[mx1_wb.rob_idx]);
   wire p1_ds_v   = ds_wb.valid   && !(flush && flush_mask[ds_wb.rob_idx]);
 
   assign wb0_stall = (wb0_cnt >= 3'd2);
   assign wb1_stall = (wb1_cnt >= 3'd2);
+  assign fp0_int_pend = (misc_wb.valid && misc_wb.prd_en) || (wb0_cnt != 3'd0);
+  assign fp1_int_pend = {3'd0, pk1_valid} + {3'd0, pk2_valid} + {3'd0, pack_wb.valid};
+  assign fp_int1      = pack_wb;
 
   // Pure-FF early wakeup & next-cycle EX->EX bypass tags (0 LUTs on FADD/FMUL!)
   wire wb0_next_empty = ((wb0_cnt == 3'd0) && !(add_wb.valid && misc_wb.valid)) ||
                         ((wb0_cnt == 3'd1) && !add_wb.valid && !misc_wb.valid);
-  wire [1:0] p1_raw_cnt = {1'b0, mul_wb.valid} + {1'b0, pack_wb.valid} + {1'b0, ds_wb.valid};
+  wire [1:0] p1_raw_cnt = {1'b0, mul_wb.valid} + {1'b0, mx1_wb.valid} + {1'b0, ds_wb.valid};
   wire wb1_next_empty = ((wb1_cnt == 3'd0) && (p1_raw_cnt <= 2'd1)) ||
                         ((wb1_cnt == 3'd1) && (p1_raw_cnt == 2'd0));
 
@@ -1468,7 +1510,9 @@ module x87_fpu (
 
   assign fp_wake1_v      = m1.valid && m1.fprd_en;
   assign fp_wake1_fprd   = m1.fprd;
-  assign fp_wake1d_v     = (ds_st == DS_ROUND) && ds_meta.fprd_en && !m2.valid && !pk2_valid && wb1_next_empty;
+  assign fp_wake1m_v     = is_mx1_req && req1_fprd_en && !m2.valid && wb1_next_empty;
+  assign fp_wake1m_fprd  = req1_fprd;
+  assign fp_wake1d_v     = (ds_st == DS_ROUND) && ds_meta.fprd_en && !m2.valid && !is_mx1_req && wb1_next_empty;
   assign fp_wake1d_fprd  = ds_meta.fprd;
 
   assign fp_s1_will_wb0  = a2.valid && a2.fprd_en;
@@ -1492,8 +1536,8 @@ module x87_fpu (
       fp_wb1 = mul_wb;
     end else if (wb1_cnt != 3'd0) begin
       fp_wb1 = wb1_q[wb1_head];
-    end else if (pack_wb.valid) begin
-      fp_wb1 = pack_wb;
+    end else if (mx1_wb.valid) begin
+      fp_wb1 = mx1_wb;
     end else if (ds_wb.valid) begin
       fp_wb1 = ds_wb;
     end else begin
@@ -1538,16 +1582,16 @@ module x87_fpu (
         logic [2:0] nc1;
         nt1 = wb1_tail; nc1 = wb1_cnt;
         if (mul_wb.valid) begin
-          // mul_wb emitted directly on fp_wb1; queue pack_wb and/or ds_wb!
-          if (p1_pack_v) begin wb1_q[nt1] <= pack_wb; nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
+          // mul_wb emitted directly on fp_wb1; queue mx1_wb and/or ds_wb!
+          if (p1_mx_v)   begin wb1_q[nt1] <= mx1_wb;  nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
           if (p1_ds_v)   begin wb1_q[nt1] <= ds_wb;   nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
         end else if (wb1_cnt != 3'd0) begin
           wb1_head <= wb1_head + 2'd1;
           nc1 = nc1 - 3'd1;
-          if (p1_pack_v) begin wb1_q[nt1] <= pack_wb; nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
+          if (p1_mx_v)   begin wb1_q[nt1] <= mx1_wb;  nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
           if (p1_ds_v)   begin wb1_q[nt1] <= ds_wb;   nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
-        end else if (pack_wb.valid) begin
-          // pack_wb emitted directly on fp_wb1; queue ds_wb if valid!
+        end else if (mx1_wb.valid) begin
+          // mx1_wb emitted directly on fp_wb1; queue ds_wb if valid!
           if (p1_ds_v)   begin wb1_q[nt1] <= ds_wb;   nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
         end
         wb1_tail <= nt1;

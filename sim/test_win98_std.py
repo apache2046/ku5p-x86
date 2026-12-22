@@ -5740,13 +5740,306 @@ idtr:
     print("  PASS  [W28] D-TLB misses parked while a mispredicted branch flushes the younger one")
 
 
+# ============================================================================
+# [W29] Many FP->integer results in the same few cycles: 64-bit FP stores, FCOMI, FNSTSW, IMUL and MUL all wait for one slow
+# divide / square root. The auxiliary write-back FIFO of v6.4 overflowed (lost write: wrong data or a hang). Every value is checked.
+# ============================================================================
+def test_w29_fp_int_writeback_burst():
+    import random
+    body, chk = [], 0
+    for v in range(24):
+        rng = random.Random(900 + v)
+        slow = rng.choice(["fdiv st0, st1", "fsqrt", "fdivr st0, st1"])
+        L = ["    fild dword [n144]", "    fild dword [n%d]" % rng.choice([144, 9, 16])] + ["    " + slow, "    fld st0", "    mov ecx, 0", "    mov ebx, 7"]
+        k = 0
+        for _ in range(rng.randint(12, 22)):
+            x = rng.random()
+            if x < 0.55: L.append(f"    fst qword [0x30000+{8 * k}]"); k += 1
+            elif x < 0.8: L += ["    fcomi st0, st1", "    adc ecx, 1"] if rng.random() < 0.5 else ["    fcomi st0, st1"]
+            else: L.append(rng.choice(["    imul edx, ebx, 77", "    imul esi, ebx, 5", "    fcom st1\n    fnstsw ax"]))
+        L += ["    fstp qword [0x31000]", "    fstp st0", "    fstp st0", f"    mov ecx, {k}", "    mov esi, 0x30000", f".c{v}:", "    mov eax, [esi]", "    cmp eax, [0x31000]", f"    mov edx, {0x2900 + v}", "    jne fail",
+              "    mov eax, [esi+4]", "    cmp eax, [0x31004]", "    jne fail", "    mov dword [esi], 0", "    mov dword [esi+4], 0", "    add esi, 8", "    dec ecx", f"    jnz .c{v}"]
+        body.append("\n".join(L))
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    fninit
+    mov dword [0x32000], 12
+.again:
+""" + "\n".join(body) + r"""
+    dec dword [0x32000]
+    jnz .again
+    xor edx, edx
+    mov eax, 0xCAFE0029
+    EXIT_OK
+fail:
+    mov eax, 0xDEAD0029
+    EXIT_OK
+align 8
+n144: dd 144
+n9:   dd 9
+n16:  dd 16
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw 23
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w29_aux_burst", asm, max_cycles=1500000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0029, f"W29 failed: {regs}\n{out}"
+    print("  PASS  [W29] bursts of FP->integer results (64-bit stores, FCOMI, FNSTSW) and multiplies on one write port")
+
+
+# ============================================================================
+# [W30] MMX as an operating system and a debugger see it: CPUID bit, #NM with CR0.TS / CR0.EM (lazy FPU switch), #UD for the undefined
+# encodings, TOP = 0, registers are the significands of R0..R7 with exponent FFFF, FNSAVE / FRSTOR of MMX state, 16-bit addressing.
+# (All data operations: category mmx of sim/fuzz_unicorn.py.)
+# ============================================================================
+def test_w30_mmx_architecture():
+    ud = [(0x60 | 0xC, 0xC1), (0x6D, 0xC1), (0x71, 0xC1), (0x71, 0xCA), (0x72, 0xDA), (0x73, 0xE2), (0x73, 0xC9), (0xD0, 0xC1), (0xD4, 0xC1), (0xD6, 0xC1), (0xD7, 0xC1), (0xDA, 0xC1), (0xDE, 0xC1),
+          (0xE0, 0xC1), (0xE3, 0xC1), (0xE4, 0xC1), (0xE6, 0xC1), (0xE7, 0xC1), (0xEA, 0xC1), (0xEE, 0xC1), (0xF0, 0xC1), (0xF4, 0xC1), (0xF6, 0xC1), (0xF7, 0xC1), (0xFB, 0xC1), (0x7A, 0xC1), (0x7C, 0xC1)]
+    uds = "\n".join(f"    mov dword [RESUME], .u{i}\n    db 0x0F, 0x{a:02X}, 0x{b:02X}, 0x05\n    mov edx, {0x3020 + i}\n    jmp fail\n.u{i}:" for i, (a, b) in enumerate(ud))
+    asm = PM32_PROLOG + r"""
+%define NM_CNT 0x2C000
+%define UD_CNT 0x2C004
+%define RESUME 0x2C008
+start:
+    ENTER_PM32
+    SET_IDT 7, nm_isr
+    SET_IDT 6, ud_isr
+    xor eax, eax
+    mov [NM_CNT], eax
+    mov [UD_CNT], eax
+    mov eax, 1
+    cpuid
+    test edx, 1 << 23
+    mov edx, 0x3001
+    jz fail
+    ; ---- lazy FPU switch: the first MMX instruction after TS := 1 traps, the handler clears TS and restores the state
+    fninit
+    mov dword [0x30000], 0x01234567
+    mov dword [0x30004], 0x89ABCDEF
+    movq mm0, [0x30000]
+    movq mm5, mm0
+    paddd mm5, mm5
+    fnsave [0x30100]                         ; also resets the FPU
+    mov eax, cr0
+    or eax, 8
+    mov cr0, eax
+    movq [0x30010], mm5                      ; #NM -> FRSTOR
+    cmp dword [NM_CNT], 1
+    mov edx, 0x3002
+    jne fail
+    cmp dword [0x30010], 0x02468ACE
+    mov edx, 0x3003
+    jne fail
+    cmp dword [0x30014], 0x13579BDE
+    jne fail
+    ; ---- FNSAVE image of an MMX state: TOP = 0, register 5 = significand + exponent FFFF
+    mov eax, [0x30104]
+    and eax, 0x3800
+    mov edx, 0x3004
+    jnz fail
+    cmp dword [0x30100+28+50], 0x02468ACE
+    mov edx, 0x3005
+    jne fail
+    cmp dword [0x30100+28+54], 0x13579BDE
+    jne fail
+    cmp word [0x30100+28+58], 0xFFFF
+    jne fail
+    ; ---- EMMS, MOVD and the immediate shifts trap as well; every kind once
+%macro TRAP 1+
+    mov eax, cr0
+    or eax, 8
+    mov cr0, eax
+    inc dword [0x2C00C]
+    %1
+    mov eax, [0x2C00C]
+    inc eax
+    cmp eax, [NM_CNT]
+    jne fail
+%endmacro
+    mov dword [0x2C00C], 0
+    mov edx, 0x3006
+    TRAP emms
+    TRAP movd mm1, ecx
+    TRAP movd ecx, mm1
+    TRAP psllw mm1, 3
+    TRAP movq [0x30020], mm1
+    TRAP paddb mm1, [0x30000]
+    TRAP pxor mm3, mm3
+    ; ---- x87 stack pointer: MMX sets TOP to 0, wherever it was; the register numbers are absolute
+    fninit
+    fld1
+    fldpi
+    fldz                                     ; TOP = 5: R7 = 1.0, R6 = pi, R5 = 0
+    movq [0x30030], mm7
+    fnstsw ax
+    test ax, 0x3800
+    mov edx, 0x3007
+    jnz fail
+    cmp dword [0x30034], 0x80000000
+    mov edx, 0x3008
+    jne fail
+    movq [0x30030], mm6
+    cmp dword [0x30034], 0xC90FDAA2
+    jne fail
+    cmp dword [0x30030], 0x2168C235
+    jne fail
+    emms
+    fld1                                     ; TOP 0 -> 7
+    fnstsw ax
+    and ax, 0x3800
+    cmp ax, 0x3800
+    mov edx, 0x3009
+    jne fail
+    fstp dword [0x30040]
+    cmp dword [0x30040], 0x3F800000
+    jne fail
+    ; ---- 16-bit addressing, segment override, base + index store
+    mov ebx, 0x3000
+    mov esi, 0x10
+    mov dword [0x3018], 0xCAFEBABE
+    mov dword [0x301C], 0x0BADF00D
+    a16 movq mm2, [bx+si+8]
+    mov edi, 0x30000
+    mov ecx, 0x10
+    movq [edi+ecx*4+8], mm2
+    cmp dword [0x30048], 0xCAFEBABE
+    mov edx, 0x300A
+    jne fail
+    cmp dword [0x3004C], 0x0BADF00D
+    jne fail
+    ; ---- undefined encodings
+""" + uds + f"""
+    cmp dword [UD_CNT], {len(ud)}
+""" + r"""
+    mov edx, 0x3010
+    jne fail
+    xor edx, edx
+    mov eax, 0xCAFE0030
+    EXIT_OK
+fail:
+    mov eax, 0xDEAD0030
+    EXIT_OK
+
+nm_isr:
+    push eax
+    inc dword [NM_CNT]
+    clts
+    cmp dword [NM_CNT], 1
+    jne .x
+    frstor [0x30100]
+.x: pop eax
+    iretd
+ud_isr:
+    inc dword [UD_CNT]
+    push eax
+    mov eax, [RESUME]
+    mov [esp+4], eax
+    pop eax
+    iretd
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw 23
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w30_mmx", asm, max_cycles=1500000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0030, f"W30 failed: {regs}\n{out}"
+    print("  PASS  [W30] MMX architecture: CPUID, #NM / #UD, x87 aliasing, FNSAVE / FRSTOR, addressing forms")
+
+
+# ============================================================================
+# [W31] Double shifts by CL next to multiplies. DIV_PREP (latches the count) only reports its completion; when IMUL and the first
+# SHLD CL kept the write-back port busy, the DIV_PREP of a second SHLD CL overwrote the waiting completion: the ROB head never finished.
+# Interrupts are off, so nothing can hide a hang. All results are compared with values computed here.
+# ============================================================================
+def test_w31_double_shift_cl_behind_imul():
+    import random
+    M = 0xFFFFFFFF
+    blocks = []
+    for v in range(40):
+        rng = random.Random(3100 + v)
+        cl, a, m = rng.randint(1, 31), rng.getrandbits(32), rng.getrandbits(15) | 1
+        d, s, e, f = (rng.getrandbits(32) for _ in range(4))
+        pad = [rng.choice(["", "    test ebp, ebp\n", "    nop\n", "    imul ebp, ebp, 3\n"]) for _ in range(4)]
+        op1, op2 = rng.choice(["shld", "shrd"]), rng.choice(["shld", "shrd"])
+        sh = lambda op, x, y: ((x << cl) | (y >> (32 - cl))) & M if op == "shld" else ((x >> cl) | (y << (32 - cl))) & M
+        d1, e1, a1 = d, e, a
+        for _ in range(6): a1 = (a1 * m) & M; d1 = sh(op1, d1, s); e1 = sh(op2, e1, f)
+        blocks.append(f"""
+    mov eax, 0x{a:x}
+    mov edx, 0x{d:x}
+    mov esi, 0x{s:x}
+    mov edi, 0x{e:x}
+    mov ebx, 0x{f:x}
+    mov ecx, {cl}
+    mov dword [0x30000], 6
+    align 16
+.v{v}:
+    imul eax, eax, 0x{m:x}
+{pad[0]}    {op1} edx, esi, cl
+{pad[1]}    {op2} edi, ebx, cl
+{pad[2]}    dec dword [0x30000]
+    jnz .v{v}
+    cmp eax, 0x{a1:x}
+    jne fail
+    cmp edx, 0x{d1:x}
+    jne fail
+    cmp edi, 0x{e1:x}
+    jne fail
+    inc dword [0x30004]""")
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    mov dword [0x30004], 0
+    mov ebp, 5
+""" + "\n".join(blocks) + r"""
+    xor edx, edx
+    mov eax, 0xCAFE0031
+    EXIT_OK
+fail:
+    mov edx, [0x30004]
+    or  edx, 0x3100
+    mov eax, 0xDEAD0031
+    EXIT_OK
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw 23
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w31_shld_cl", asm, max_cycles=300000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0031, f"W31 failed: {regs}\n{out}"
+    print("  PASS  [W31] SHLD / SHRD by CL next to multiplies: no lost completion")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W28) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W31) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -5775,7 +6068,10 @@ def main():
     test_w26_v64_zero_flush_sys_and_rep_pred()
     test_w27_desc_cache_rep_segments_spec_div()
     test_w28_dtlb_park_vs_flush()
-    print("=== ALL 28/28 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w29_fp_int_writeback_burst()
+    test_w30_mmx_architecture()
+    test_w31_double_shift_cl_behind_imul()
+    print("=== ALL 31/31 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

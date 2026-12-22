@@ -15,7 +15,7 @@ module x87_expand (
   input  logic [x86_k62_pkg::ROB_SIZE-1:0] flush_mask,
   input  logic        in_valid,
   input  logic        in_aligned0, // 1 when aligned single-beat -> fast path bypasses 96->64 shifter!
-  input  logic [2:0]  in_fmt,      // 0=fp32, 1=fp64, 2=int32, 3=int16, 4=int64
+  input  logic [2:0]  in_fmt,      // 0=fp32, 1=fp64, 2=int32, 3=int16, 4=int64, 5=MMX raw 64, 6=MMX raw 32 (zero-extended)
   input  logic [63:0] in_fast_data,// pre-shift s1_merged64 (zero s1_final_raw / s1_byte_off delay!)
   input  logic [63:0] in_data,     // full shifted s1_extracted64 (for rare unaligned / int / subnorm)
   input  logic [x86_k62_pkg::ROB_BITS-1:0]  in_rob,
@@ -49,8 +49,9 @@ module x87_expand (
   wire [7:0]  e32_in     = in_fast_data[30:23];
   wire        is_norm64  = (in_fmt == 3'd1) && (e64_in != 11'd0) && (e64_in != 11'h7FF);
   wire        is_norm32  = (in_fmt == 3'd0) && (e32_in != 8'd0)  && (e32_in != 8'hFF);
-  wire        in_is_fast = in_aligned0 && (is_norm64 || is_norm32);
-  wire [79:0] fast_ext80 = (in_fmt == 3'd1)
+  wire        is_raw     = in_fmt[2] && (in_fmt[1:0] != 2'd0);
+  wire        in_is_fast = in_aligned0 && (is_norm64 || is_norm32 || is_raw);
+  wire [79:0] fast_ext80 = is_raw ? {16'hFFFF, in_fast_data[63:32] & {32{in_fmt[0]}}, in_fast_data[31:0]} : (in_fmt == 3'd1)
                            ? {in_fast_data[63], e64_in[10], {4{~e64_in[10]}}, e64_in[9:0], 1'b1, in_fast_data[51:0], 11'd0}
                            : {in_fast_data[31], e32_in[7],  {7{~e32_in[7]}},  e32_in[6:0], 1'b1, in_fast_data[22:0], 40'd0};
 
@@ -125,7 +126,10 @@ module x87_expand (
     s0_mag_c      = mag64;
     s0_spec_v_c   = 1'b0;
     s0_spec_res_c = 80'd0;
-    if ((s0_fmt == 3'd1) && (s0_data[62:52] != 11'd0) && (s0_data[62:52] != 11'h7FF)) begin
+    if (s0_fmt[2] && (s0_fmt[1:0] != 2'd0)) begin // MMX raw 64 / 32 bits
+      s0_spec_v_c   = 1'b1;
+      s0_spec_res_c = {16'hFFFF, s0_data[63:32] & {32{s0_fmt[0]}}, s0_data[31:0]};
+    end else if ((s0_fmt == 3'd1) && (s0_data[62:52] != 11'd0) && (s0_data[62:52] != 11'h7FF)) begin
       s0_spec_v_c   = 1'b1;
       s0_spec_res_c = {s0_data[63], s0_data[62], {4{~s0_data[62]}}, s0_data[61:52], 1'b1, s0_data[51:0], 11'd0};
     end else if ((s0_fmt == 3'd0) && (s0_data[30:23] != 8'd0) && (s0_data[30:23] != 8'hFF)) begin

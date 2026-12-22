@@ -213,6 +213,10 @@ module ooo_backend #(
   output logic [2:0]                       fpu0_req_fp_top,
   output logic [3:0]                       fpu0_req_fpcc_in,
   output logic [31:0]                      fpu0_req_int_old,
+  output logic [1:0]                       fpu0_req_width,
+  output logic                             fpu0_req_fnx,
+  output logic                             fpu0_req_use_imm,
+  output logic [7:0]                       fpu0_req_imm8,
   output logic [79:0]                      fpu0_req_fa,
   output logic [79:0]                      fpu0_req_fb,
   output logic [1:0]                       fpu0_req_bypa,
@@ -231,6 +235,10 @@ module ooo_backend #(
   output logic                             fpu1_req_prd_en,
   output logic [x86_k62_pkg::PRF_BITS-1:0] fpu1_req_prd2,
   output logic                             fpu1_req_prd2_en,
+  output logic [1:0]                       fpu1_req_width,
+  output logic                             fpu1_req_fnx,
+  output logic                             fpu1_req_use_imm,
+  output logic [7:0]                       fpu1_req_imm8,
   output logic [79:0]                      fpu1_req_fa,
   output logic [79:0]                      fpu1_req_fb,
   output logic [1:0]                       fpu1_req_bypa,
@@ -239,6 +247,8 @@ module ooo_backend #(
   input  logic                             fpu_divsqrt_busy,
   input  logic                             fpu_wb0_stall,
   input  logic                             fpu_wb1_stall,
+  input  logic                             fpu_fp0_int_pend,
+  input  logic [3:0]                       fpu_fp1_int_pend,
   input  logic                             fp_wake0_v,
   input  logic [x86_k62_pkg::FPRF_BITS-1:0]fp_wake0_fprd,
   input  logic                             fp_wake0m_v,
@@ -247,6 +257,8 @@ module ooo_backend #(
   input  logic [x86_k62_pkg::FPCC_BITS-1:0]fp_wake_cc_dst,
   input  logic                             fp_wake1_v,
   input  logic [x86_k62_pkg::FPRF_BITS-1:0]fp_wake1_fprd,
+  input  logic                             fp_wake1m_v,
+  input  logic [x86_k62_pkg::FPRF_BITS-1:0]fp_wake1m_fprd,
   input  logic                             fp_wake1d_v,
   input  logic [x86_k62_pkg::FPRF_BITS-1:0]fp_wake1d_fprd,
   input  logic                             fp_s1_will_wb0,
@@ -255,6 +267,7 @@ module ooo_backend #(
   input  logic [x86_k62_pkg::FPRF_BITS-1:0]fp_s1_fprd1,
   input  x86_k62_pkg::fp_cdb_t             fp_wb0,
   input  x86_k62_pkg::fp_cdb_t             fp_wb1,
+  input  x86_k62_pkg::fp_cdb_t             fp_int1,
 
   // Simple Port I/O (ROB head, sys_mode == 0 fast path)
   output logic                             io_rd,
@@ -960,6 +973,37 @@ module ooo_backend #(
   wire sys_wb_any   = sys_wb_gpr_we || sys_wb_flg_we || sys_wb_cf_we;
   wire muldiv_byp_v = (aux_cnt == 4'd0) && !do_flush && !sys_wb_any && muldiv_wb.valid;
   wire fp0_byp_v    = (aux_cnt == 4'd0) && !do_flush && !sys_wb_any && !muldiv_wb.valid && fp_wb0.valid && fp_wb0.prd_en;
+  // Integer results of FP pipe 1 (FST, FIST, MOVD, MOVQ stores; 32 or 64 bits) have their own FIFO and output register: one entry per
+  // operation, a 64-bit result uses the write port in two cycles. fp1_int_stall_q throttles the issue with the exact number of results
+  // on the way, so it cannot overflow. (They used to share aux_q: a burst of 64-bit stores together with FNSTSW/FCOMI/IMUL results
+  // could overflow it and lose a write.) Lowest priority on the write port.
+  typedef struct packed {
+    logic [ROB_BITS-1:0] rob_idx;
+    logic [PRF_BITS-1:0] prd;
+    logic [PRF_BITS-1:0] prd2;
+    logic                prd2_en;
+    logic [63:0]         data;
+  } fpi_t;
+  localparam int unsigned FPI_W = $bits(fpi_t);
+  (* ram_style = "distributed" *) logic [FPI_W-1:0] fpi_mem [0:7];
+`ifdef SIMULATION
+  initial for (int i = 0; i < 8; i++) fpi_mem[i] = '0;
+`endif
+  logic [7:0]          fpi_val;                // entry not flushed
+  logic [ROB_BITS-1:0] fpi_rob [0:7];
+  logic [2:0]          fpi_head, fpi_tail;
+  logic [3:0]          fpi_cnt;
+  logic                fpo_v_q;                // output register: result that is written next
+  fpi_t                fpo_q;
+  logic                fp0_int_stall_q, fp1_int_stall_q;
+  wire  fpi_t          fpi_in      = '{rob_idx: fp_int1.rob_idx, prd: fp_int1.prd, prd2: fp_int1.prd2, prd2_en: fp_int1.prd2_en, data: {fp_int1.idata2, fp_int1.idata}};
+  wire                 fpi_arr     = fp_int1.valid;
+  wire                 fpi_ok      = !(do_flush && flush_mask[fp_int1.rob_idx]);
+  wire                 fpo_go      = fpo_v_q && (aux_cnt == 4'd0) && !muldiv_wb.valid && !(fp_wb0.valid && fp_wb0.prd_en) && !sys_wb_any && !do_flush;
+  wire                 fpo_free    = !fpo_v_q || (fpo_go && !fpo_q.prd2_en);
+  wire                 fpi_pop     = fpo_free && (fpi_cnt != 4'd0);
+  wire                 fpi_push    = fpi_arr && !(fpo_free && (fpi_cnt == 4'd0));
+  wire                 aux_idle    = (aux_cnt == 4'd0) && (fpi_cnt == 4'd0) && !fpo_v_q;
   aux_wb_t wb_aux_q;
   always_comb begin
     if (aux_cnt != 4'd0) begin
@@ -978,6 +1022,13 @@ module ooo_backend #(
         valid: 1'b1, is_sys: 1'b0, set_rob_done: 1'b1,
         rob_idx: fp_wb0.rob_idx, prd: fp_wb0.prd, prd_en: 1'b1,
         data: fp_wb0.idata, pflg_dst: '0, writes_flags: 1'b0,
+        pcf_dst: '0, writes_cf: 1'b0, flags: 6'd0
+      };
+    end else if (fpo_v_q) begin
+      wb_aux_q = '{
+        valid: 1'b1, is_sys: 1'b0, set_rob_done: !fpo_q.prd2_en,
+        rob_idx: fpo_q.rob_idx, prd: fpo_q.prd, prd_en: 1'b1,
+        data: fpo_q.data[31:0], pflg_dst: '0, writes_flags: 1'b0,
         pcf_dst: '0, writes_cf: 1'b0, flags: 6'd0
       };
     end else begin
@@ -1101,7 +1152,7 @@ module ooo_backend #(
                                mmu_dw_req_q || mmu_dw_busy;
   assign be_if_drained       = !halted && !do_flush && !init_we && !(dbg_step_mode && step_done_q) &&
                                (smc_st == SMC_IDLE) && (rob_cnt == '0) && sq_empty && !l1d_busy_in &&
-                               (aux_cnt == 4'd0) && !sys_q.valid && !sys_wb_pending_q &&
+                               aux_idle && !sys_q.valid && !sys_wb_pending_q &&
                                !spec_any_active &&
                                !sys_quiesce_q && !sys_u_active_q && !sys_u_req_v_q && !sys_unit_busy && !sys_unit_done &&
                                !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !mmu_if_pf_pulse &&
@@ -1154,7 +1205,7 @@ module ooo_backend #(
   // Pure-FF aux_q flush gate (1-cycle safe stall on rare do_flush -> cuts 64:1 flush_mask mux off w3_fen->flg_spec_ready!)
   wire w3_v   = !sys_wb_any && ((aux_cnt != 4'd0)
                 ? (aux_q[aux_head].valid && !(do_flush && !aux_q[aux_head].is_sys))
-                : (muldiv_byp_v || fp0_byp_v));
+                : (muldiv_byp_v || fp0_byp_v || fpo_go));
 
   wire w0_en  = w0_v && wb0_q.prd_en;
   wire w1_en  = w1_v && wb1_q.prd_en;
@@ -1603,6 +1654,10 @@ module ooo_backend #(
   assign fpu0_req_fp_top       = exf0_q.u.fp_top_snap;
   assign fpu0_req_fpcc_in      = exf0_q.fpcc;
   assign fpu0_req_int_old      = exf0_int_val;
+  assign fpu0_req_width        = exf0_q.u.width;
+  assign fpu0_req_fnx          = exf0_q.u.scale[0];
+  assign fpu0_req_use_imm      = exf0_q.u.use_imm;
+  assign fpu0_req_imm8         = exf0_q.u.imm[7:0];
   assign fpu0_req_fa           = exf0_q.fa;
   assign fpu0_req_fb           = exf0_q.fb;
   assign fpu0_req_bypa         = exf0_q.bypa;
@@ -1622,6 +1677,10 @@ module ooo_backend #(
   assign fpu1_req_prd_en       = exf1_q.u.prd_en;
   assign fpu1_req_prd2         = exf1_q.u.prd2;
   assign fpu1_req_prd2_en      = exf1_q.u.prd2_en;
+  assign fpu1_req_width        = exf1_q.u.width;
+  assign fpu1_req_fnx          = exf1_q.u.scale[0];
+  assign fpu1_req_use_imm      = exf1_q.u.use_imm;
+  assign fpu1_req_imm8         = exf1_q.u.imm[7:0];
   assign fpu1_req_fa           = exf1_q.fa;
   assign fpu1_req_fb           = exf1_q.fb;
   assign fpu1_req_bypa         = exf1_q.bypa;
@@ -1767,7 +1826,7 @@ module ooo_backend #(
                        !sys_q.valid && !sys_wb_pending_q &&
                        !sys_u_in_flight &&
                        !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !mmu_if_pf_pulse &&
-                       sq_empty && !l1d_busy_in && (aux_cnt == 4'd0) &&
+                       sq_empty && !l1d_busy_in && aux_idle &&
                        !ret_q[0].valid && !ret_q[1].valid && !ret_q[2].valid;
   wire sys_u_launch_intr  = sys_drain_rdy && sys_mode && sys_intr_ready &&
                             !mid_insn_q && !in_atomic_ret_q && !sys_h0_committed_se &&
@@ -1841,9 +1900,9 @@ module ooo_backend #(
         !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) begin
       case (rob_h0.op)
         UOP_IN:
-          if (aux_cnt <= 4'd4) sys_launch = 1'b1;
+          if (aux_cnt <= 4'd2) sys_launch = 1'b1;
         UOP_HLT, UOP_FAULT:
-          if (sq_empty && (aux_cnt == 4'd0) && !ret_q[0].valid && !ret_q[1].valid && !ret_q[2].valid)
+          if (sq_empty && aux_idle && !ret_q[0].valid && !ret_q[1].valid && !ret_q[2].valid)
             sys_launch = 1'b1;
         default:
           sys_launch = 1'b1;
@@ -2064,10 +2123,12 @@ module ooo_backend #(
       fp0_cand[i] = iq_fp0[i].valid &&
                     iq_fp0[i].rdy_fa && iq_fp0[i].rdy_fb &&
                     iq_fp0[i].rdy_cc && iq_fp0[i].rdy_int && iq_fp0[i].rdy_cw &&
+                    !(iq_fp0[i].u.prd_en && fp0_int_stall_q) &&
                     !(ld_s2_cancel_q && iq_fp0[i].g2_int);
       fp1_cand[i] = iq_fp1[i].valid &&
                     iq_fp1[i].rdy_fa && iq_fp1[i].rdy_fb &&
                     iq_fp1[i].rdy_cw &&
+                    !(iq_fp1[i].u.prd_en && fp1_int_stall_q) &&
                     (!iq_fp1[i].is_ds || !fp_divsqrt_in_flight);
     end
   end
@@ -2180,6 +2241,7 @@ module ooo_backend #(
            (fp_wake0_v  && (fp_wake0_fprd  == p)) ||
            (fp_wake0m_v && (fp_wake0m_fprd == p)) ||
            (fp_wake1_v  && (fp_wake1_fprd  == p)) ||
+           (fp_wake1m_v && (fp_wake1m_fprd == p)) ||
            (fp_wake1d_v && (fp_wake1d_fprd == p)) ||
            (ld_fp_ok    && ld_fp_wb.fprd_en && (ld_fp_wb.fprd == p)) ||
            (fp0_wb_ok   && fp_wb0.fprd_en   && (fp_wb0.fprd   == p)) ||
@@ -2560,7 +2622,8 @@ module ooo_backend #(
     dec_uop_t             du;
     ren_uop_t             ru;
     logic [3:0]           fp_s1_a, fp_s2_a, fp_d_a, s0_a, si_a;
-    logic [2:0]           after_push_top;
+    logic [2:0]           after_push_top, map_top;
+    logic                 is_mmx;
     logic [ROB_BITS-1:0]  this_rob;
     logic [FPRF_BITS-1:0] tmp_fp;
     logic                 tmp_fp_rdy;
@@ -2569,7 +2632,7 @@ module ooo_backend #(
 
     du = '0; ru = '0;
     fp_s1_a = 4'd0; fp_s2_a = 4'd0; fp_d_a = 4'd0; s0_a = 4'd0; si_a = 4'd0;
-    after_push_top = 3'd0; this_rob = '0; tmp_fp = '0; tmp_fp_rdy = 1'b0;
+    after_push_top = 3'd0; map_top = 3'd0; is_mmx = 1'b0; this_rob = '0; tmp_fp = '0; tmp_fp_rdy = 1'b0;
     raw1 = 1'b0; raw2 = 1'b0; raw_flg = 1'b0; raw_cf = 1'b0; raw_fpcc = 1'b0; raw_fpcw = 1'b0;
     r_base1 = '0; r_base2 = '0; r_base_d = '0; r_base_t1 = '0;
 
@@ -2711,9 +2774,11 @@ module ooo_backend #(
       end
 
       // 3-Wide Rolling x87 FP Source Read + Stack Mutation (FXCH / Push / Pop / Dst!)
-      fp_s1_a        = du.fp_src1_tmp ? 4'd8 : {1'b0, (cur_fp_top + du.fp_src1_st)};
-      fp_s2_a        = du.fp_src2_tmp ? 4'd8 : {1'b0, (cur_fp_top + du.fp_src2_st)};
-      after_push_top = du.fp_push ? (cur_fp_top - 3'd1) : cur_fp_top;
+      is_mmx         = (du.fp_pop == 2'd3);              // MMX: absolute register numbers, TOP := 0
+      map_top        = is_mmx ? 3'd0 : cur_fp_top;
+      fp_s1_a        = du.fp_src1_tmp ? 4'd8 : {1'b0, (map_top + du.fp_src1_st)};
+      fp_s2_a        = du.fp_src2_tmp ? 4'd8 : {1'b0, (map_top + du.fp_src2_st)};
+      after_push_top = du.fp_push ? (map_top - 3'd1) : map_top;
       fp_d_a         = du.fp_dst_tmp ? 4'd8 : {1'b0, (after_push_top + du.fp_dst_st)};
 
       ru.fprs1_en    = du.fp_src1_en;
@@ -2742,7 +2807,7 @@ module ooo_backend #(
         cur_fp_rat[fp_d_a] = alloc_fprd[k];
         cur_fp_rdy[fp_d_a] = 1'b0;
       end
-      cur_fp_top = after_push_top + {1'b0, du.fp_pop};
+      cur_fp_top = is_mmx ? 3'd0 : (after_push_top + {1'b0, du.fp_pop});
 
       for (int r = 0; r < ARCH_FPREGS; r++) snap_fp_rat[k][r] = cur_fp_rat[r];
       snap_fp_top[k] = cur_fp_top;
@@ -3355,6 +3420,9 @@ module ooo_backend #(
       fpu_ds_busy_q    <= 1'b0;
       fpu0_stall_q     <= 1'b0;
       fpu1_stall_q     <= 1'b0;
+      fp0_int_stall_q  <= 1'b0;
+      fp1_int_stall_q  <= 1'b0;
+      fpi_val <= 8'd0; fpi_head <= 3'd0; fpi_tail <= 3'd0; fpi_cnt <= 4'd0; fpo_v_q <= 1'b0;
 
       cnt_cycles        <= 32'd0;
       cnt_retired_insns <= 32'd0;
@@ -3534,8 +3602,12 @@ module ooo_backend #(
       muldiv_busy_q <= muldiv_div_busy;
       muldiv_prep_busy_q <= muldiv_prep_busy;
       fpu_ds_busy_q <= fpu_divsqrt_busy;
-      fpu0_stall_q  <= fpu_wb0_stall || (aux_cnt >= 4'd2);
-      fpu1_stall_q  <= fpu_wb1_stall || (aux_cnt >= 4'd2);
+      fpu0_stall_q  <= fpu_wb0_stall;
+      fpu1_stall_q  <= fpu_wb1_stall;
+      // Integer results: at most two of pipe 0 on the way (aux_q then stays below 8 entries for every arrival pattern of MUL/DIV, FNSTSW,
+      // FCOMI and IN); pipe 1: 9 places (FIFO + output register), minus one operation selected now and one in the next cycle
+      fp0_int_stall_q <= (aux_cnt >= 4'd2) || (exf0_q.valid && exf0_q.u.prd_en) || fpu_fp0_int_pend;
+      fp1_int_stall_q <= ({1'b0, fpi_cnt} + {4'd0, fpo_v_q} + {4'd0, exf1_q.valid && exf1_q.u.prd_en} + {1'b0, fpu_fp1_int_pend}) > 5'd7;
       aux_hi_q      <= (aux_cnt >= 4'd2);
 
       // 5 Clean One-Hot Registered LVT Updates for 5-Bank RAM64M8 int_prf (banks written below!)
@@ -4088,25 +4160,19 @@ module ooo_backend #(
 
       // Parallel-Prefix Flush-Decoupled Auxiliary WB Queue (v6.4 C8: 8 entries -> halves mux & crossbar!)
       begin
-        logic       ap0, ap1, ap2, ap3, ap4, aux_pop;
-        logic       av0, av1, av2, av3;
-        logic [2:0] aw0, aw1, aw2, aw3, aw4;
+        logic       ap0, ap1, ap4, aux_pop;
+        logic       av0, av1;
+        logic [2:0] aw0, aw1, aw4;
         logic [2:0] ap_tot;
         ap0    = muldiv_wb.valid && !muldiv_byp_v;
         ap1    = fp_wb0.valid && fp_wb0.prd_en && !fp0_byp_v;
-        ap2    = fp_wb1.valid && fp_wb1.prd_en;
-        ap3    = fp_wb1.valid && fp_wb1.prd2_en;
         ap4    = (sys_fire && sys_wb_en) || sys_u_aux_fire;
         av0    = !(do_flush && flush_mask[muldiv_wb.rob_idx]);
         av1    = !(do_flush && flush_mask[fp_wb0.rob_idx]);
-        av2    = !(do_flush && flush_mask[fp_wb1.rob_idx]);
-        av3    = av2;
         aw0    = aux_tail;
         aw1    = aux_tail + {2'd0, ap0};
-        aw2    = aux_tail + {1'b0, ({1'b0, ap0} + {1'b0, ap1})};
-        aw3    = aux_tail + {1'b0, ({1'b0, ap0} + {1'b0, ap1} + {1'b0, ap2})};
-        aw4    = aux_tail + ({2'd0, ap0} + {2'd0, ap1} + {2'd0, ap2} + {2'd0, ap3});
-        ap_tot = {2'd0, ap0} + {2'd0, ap1} + {2'd0, ap2} + {2'd0, ap3} + {2'd0, ap4};
+        aw4    = aux_tail + ({2'd0, ap0} + {2'd0, ap1});
+        ap_tot = {2'd0, ap0} + {2'd0, ap1} + {2'd0, ap4};
 
         aux_pop = (aux_cnt != 4'd0) && !sys_wb_any && !(do_flush && !aux_q[aux_head].is_sys);
         if (aux_pop) aux_head <= aux_head + 3'd1;
@@ -4118,31 +4184,24 @@ module ooo_backend #(
 `endif
 
         for (int i = 0; i < 8; i++) begin
-          logic m0, m1, m2, m3, m4;
+          logic m0, m1, m4;
           m0 = ap0 && (aw0 == 3'(i));
           m1 = ap1 && (aw1 == 3'(i));
-          m2 = ap2 && (aw2 == 3'(i));
-          m3 = ap3 && (aw3 == 3'(i));
           m4 = ap4 && (aw4 == 3'(i));
-          if (m0 || m1 || m2 || m3 || m4) begin
-            aux_q[i].valid        <= m0 ? av0 : m1 ? av1 : m2 ? av2 : m3 ? av3 : 1'b1;
+          if (m0 || m1 || m4) begin
+            aux_q[i].valid        <= m0 ? av0 : m1 ? av1 : 1'b1;
             aux_q[i].is_sys       <= m4;
-            aux_q[i].set_rob_done <= m2 ? !fp_wb1.prd2_en : 1'b1;
+            aux_q[i].set_rob_done <= 1'b1;
             aux_q[i].rob_idx      <= m0 ? muldiv_wb.rob_idx :
                                      m1 ? fp_wb0.rob_idx :
-                                     (m2 || m3) ? fp_wb1.rob_idx :
                                      sys_u_aux_fire ? sys_u_rob_idx_q : sys_q.rob_idx;
             aux_q[i].prd          <= m0 ? muldiv_wb.prd :
                                      m1 ? fp_wb0.prd :
-                                     m2 ? fp_wb1.prd :
-                                     m3 ? fp_wb1.prd2 :
                                      sys_u_temp_in_fire ? sys_u_prd_q : sys_q.prd;
             aux_q[i].prd_en       <= m0 ? muldiv_wb.prd_en :
                                      m4 ? !sys_u_popf_fire : 1'b1;
             aux_q[i].data         <= m0 ? muldiv_wb.data :
                                      m1 ? fp_wb0.idata :
-                                     m2 ? fp_wb1.idata :
-                                     m3 ? fp_wb1.idata2 :
                                      sys_u_temp_in_fire ? sys_io_in_masked : sys_wb_data;
             aux_q[i].pflg_dst     <= m0 ? muldiv_wb.pflg_dst : (m4 && sys_u_popf_fire) ? sys_u_pflg_q : '0;
             aux_q[i].writes_flags <= m0 ? muldiv_wb.writes_flags : (m4 && sys_u_popf_fire);
@@ -4153,6 +4212,32 @@ module ooo_backend #(
             aux_q[i].valid <= 1'b0;
           end
         end
+      end
+
+      // FP pipe 1 -> integer results: FIFO and output register
+      begin
+        if (fpo_go && fpo_q.prd2_en) begin         // first half written: move the second half down
+          fpo_q.prd        <= fpo_q.prd2;
+          fpo_q.data[31:0] <= fpo_q.data[63:32];
+          fpo_q.prd2_en    <= 1'b0;
+        end
+        if (fpo_free) begin
+          fpo_v_q <= fpi_pop ? (fpi_val[fpi_head] && !(do_flush && flush_mask[fpi_rob[fpi_head]])) : (fpi_arr && fpi_ok);
+          fpo_q   <= fpi_pop ? fpi_t'(fpi_mem[fpi_head]) : fpi_in;
+        end else if (do_flush && flush_mask[fpo_q.rob_idx]) begin
+          fpo_v_q <= 1'b0;
+        end
+        for (int i = 0; i < 8; i++) if (do_flush && flush_mask[fpi_rob[i]]) fpi_val[i] <= 1'b0;
+        if (fpi_push) begin
+          fpi_val[fpi_tail] <= fpi_ok;
+          fpi_rob[fpi_tail] <= fp_int1.rob_idx;
+        end
+        if (fpi_pop)  fpi_head <= fpi_head + 3'd1;
+        if (fpi_push) fpi_tail <= fpi_tail + 3'd1;
+        fpi_cnt <= fpi_cnt + {3'd0, fpi_push} - {3'd0, fpi_pop};
+`ifdef SIMULATION
+        if (fpi_push && !fpi_pop && (fpi_cnt == 4'd8)) $fatal(1, "fpi FIFO overflow!");
+`endif
       end
 
       // Set early speculative ready bits on non-spec ALU IS/RR + confirmed EX-stage spec-ALU + S1 L1D-hit + FPU!
@@ -4181,6 +4266,7 @@ module ooo_backend #(
         if (fp_wake0_v)   fp_ready[fp_wake0_fprd]    <= 1'b1;
         if (fp_wake0m_v)  fp_ready[fp_wake0m_fprd]   <= 1'b1;
         if (fp_wake1_v)   fp_ready[fp_wake1_fprd]    <= 1'b1;
+        if (fp_wake1m_v)  fp_ready[fp_wake1m_fprd]   <= 1'b1;
         if (fp_wake1d_v)  fp_ready[fp_wake1d_fprd]   <= 1'b1;
         if (fp_wake_cc_v) fpcc_ready[fp_wake_cc_dst] <= 1'b1;
       end
@@ -5298,6 +5384,7 @@ module ooo_backend #(
     rt_hi    = rob_tail[ROB_BITS-1:2];
     rt_hi_p1 = rt_hi + 1'b1;
     rt_lo    = rob_tail[1:0];
+    if (fpi_push) fpi_mem[fpi_tail] <= fpi_in;
     l0       = 2'd0 - rt_lo;
     l1       = 2'd1 - rt_lo;
     l2       = 2'd2 - rt_lo;

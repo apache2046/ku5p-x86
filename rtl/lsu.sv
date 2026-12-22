@@ -414,9 +414,9 @@ module lsu (
   function automatic logic [3:0] byte_size(input width_t w, input logic is_fp, input logic [2:0] fp_fmt);
     if (is_fp) begin
       case (fp_fmt)
-        3'd1, 3'd4: return 4'd8; // fp64, int64
+        3'd1, 3'd4, 3'd5: return 4'd8; // fp64, int64, MMX raw 64
         3'd3:       return 4'd2; // int16
-        default:    return 4'd4; // fp32, int32
+        default:    return 4'd4; // fp32, int32, MMX raw 32
       endcase
     end else begin
       case (w)
@@ -531,23 +531,22 @@ module lsu (
   logic               s0_is_q64;
   logic [1:0]         s0_beat, s0_max_beat;
 
-  // Pause S0 when L1D is busy, or when x87_expand slow-path is draining (rare FILD/subnorm)
+  // Pause S0 when L1D is busy. (No pause for the slow path of x87_expand (FILD, 0.0, unaligned): it is fully pipelined, and a fast
+  // load that would collide with it at the output register takes the slow path as well.)
   logic exp_busy;
   always_comb begin
     s0_issue     = 1'b0;
     s0_lq_idx    = mb_active ? mb_lq_idx : pick_idx;
     s0_is_q64    = mb_active ? 1'b0 : (lq[pick_idx].is_q64 && !lq[pick_idx].is_mmio);
     s0_max_beat  = mb_active ? mb_max_beat :
-                   ((lq[pick_idx].is_q64 && lq[pick_idx].is_mmio) ? 2'd1 : lq[pick_idx].max_beat);
+                   ((lq[pick_idx].is_q64 && lq[pick_idx].is_mmio && (lq[pick_idx].max_beat == 2'd0)) ? 2'd1 : lq[pick_idx].max_beat);
     s0_beat      = mb_active ? mb_beat : 2'd0;
     s0_word_addr = mb_active ? mb_word_addr_q : {lq[pick_idx].addr[31:2], 2'b00};
 
     // Pause S0 when L1D is busy (unless MMIO or Hit-Under-Miss during DC_REFILL_REQ!),
-    // MMIO load is in flight, rare cross-page store just resolved (1c while sq_xpage latches),
-    // or FP load would collide with x87_expand slow-path!
+    // MMIO load is in flight, or rare cross-page store just resolved (1c while sq_xpage latches)
     if (!mmio_ld_busy_q && !viol_chk_xpf_q &&
-        (!l1d_busy || lq[s0_lq_idx].is_mmio || (l1d_hum_eff && !mb_active)) &&
-        !(exp_busy && lq[s0_lq_idx].is_fp)) begin
+        (!l1d_busy || lq[s0_lq_idx].is_mmio || (l1d_hum_eff && !mb_active))) begin
       if (mb_active) begin
         // Wait for older cross-page stores to drain before issuing Beat 1/2 too!
         if (!s1_valid && lq[mb_lq_idx].xpage_zero) s0_issue = 1'b1;
@@ -836,10 +835,11 @@ module lsu (
   always_comb begin
     agu_ld_sz       = byte_size(lq[agu_ld_lq_idx].width, lq[agu_ld_lq_idx].is_fp, lq[agu_ld_lq_idx].cc[2:0]);
     agu_ld_is_q64   = (agu_ld_addr[4:2] != 3'b111) &&
-                      ((agu_ld_sz == 4'd8 && agu_ld_addr[1:0] == 2'd0) ||
+                      ((agu_ld_sz == 4'd8) ||
                        (agu_ld_sz <= 4'd4 && (({2'b0, agu_ld_addr[1:0]} + agu_ld_sz) > 4'd4)));
     agu_ld_end      = {2'b0, agu_ld_addr[1:0]} + agu_ld_sz - 4'd1;
-    agu_ld_max_beat = agu_ld_is_q64 ? 2'd0 : agu_ld_end[3:2];
+    // An unaligned 8-byte load covers three dwords: beat 0 reads the first two (is_q64), beat 2 the last one
+    agu_ld_max_beat = (agu_ld_is_q64 && !agu_ld_end[3]) ? 2'd0 : agu_ld_end[3:2];
   end
 
   // Pre-compute store width mask & word-cross flag at Store AGU write time
@@ -1268,11 +1268,11 @@ module lsu (
             end
           end else begin
             logic [31:0] mb_next_w;
-            mb_next_w      = (s1_word_addr[11:2] == 10'h3FF) ? {lq[s1_lq_idx].pfn1, 12'h000}
-                                                             : (s1_word_addr + 32'd4);
+            mb_next_w      = ((s1_word_addr[11:3] == 9'h1FF) && (s1_word_addr[2] || s1_is_q64)) ? {lq[s1_lq_idx].pfn1, 12'h000}
+                                                             : (s1_word_addr + (s1_is_q64 ? 32'd8 : 32'd4));
             mb_active      <= 1'b1;
             mb_lq_idx      <= s1_lq_idx;
-            mb_beat        <= s1_beat + 2'd1;
+            mb_beat        <= s1_is_q64 ? 2'd2 : (s1_beat + 2'd1);
             mb_max_beat    <= s1_max_beat;
             mb_word_addr_q <= mb_next_w;
             mb_hi_p1_q     <= mb_next_w[31:4] + 28'd1;

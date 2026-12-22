@@ -592,6 +592,10 @@ module fetch_decode #(
   dec_uop_t   d2_u0 [0:6], d2_u1 [0:6];
   logic [2:0] d2_n0, d2_n1;
 
+  // MMX operations alternate between the two FP pipes in program order (the choice is cached with the uop); stores (FP_PACK) and
+  // multiplies only run in pipe 1, so the next operation goes to pipe 0
+  logic       mx_pipe1_q;
+
   // u_dec0 / u_dec1 run completely independent of u_bpu (pred_* stamped in D2b!)
   x86_uop_dec #(.SIMPLE_ONLY(1'b0)) u_dec0 (
     .valid_in(d2_p0.valid), .pc(d2_p0.pc), .next_pc(d2_p0.next_pc),
@@ -604,7 +608,7 @@ module fetch_decode #(
     .pred_taken(1'b0), .pred_target(d2_p0.next_pc),
     .pred_br_tag('0),
     .df_flag(df_flag), .fpu_trap_nm(fe_fpu_nm_q), .fpu_trap_fwait(fe_fpu_fw_q),
-    .vm_mode(fe_vm_q), .tsc_trap(fe_tsc_trap_q), .u(d2_u0), .u_cnt(d2_n0)
+    .vm_mode(fe_vm_q), .tsc_trap(fe_tsc_trap_q), .mx_pipe1(mx_pipe1_q), .u(d2_u0), .u_cnt(d2_n0)
   );
 
   x86_uop_dec #(.SIMPLE_ONLY(1'b1)) u_dec1 (
@@ -618,7 +622,7 @@ module fetch_decode #(
     .pred_taken(1'b0), .pred_target(d2_p1.next_pc),
     .pred_br_tag('0),
     .df_flag(df_flag), .fpu_trap_nm(fe_fpu_nm_q), .fpu_trap_fwait(fe_fpu_fw_q),
-    .vm_mode(1'b0), .tsc_trap(1'b0), .u(d2_u1), .u_cnt(d2_n1)
+    .vm_mode(1'b0), .tsc_trap(1'b0), .mx_pipe1(1'b0), .u(d2_u1), .u_cnt(d2_n1)
   );
 
   dec_uop_t   d2_push_u [0:3];
@@ -1568,6 +1572,7 @@ module fetch_decode #(
       d3_bpu_tgt           <= 32'd0;
       d3_bpu_tag           <= '0;
       d3_from_dec          <= 1'b0;
+      mx_pipe1_q <= 1'b0;
       d3_cache_ok          <= 1'b0;
       d3_start_pc          <= 32'd0;
       d3_end_pc            <= 32'd0;
@@ -1667,6 +1672,11 @@ module fetch_decode #(
         logic        d2_df_str;
         d2_df_str  = !d2_p0.is_0f && (d2_p0.op inside {8'hA4, 8'hA5, 8'hAA, 8'hAB});
         for (int k = 0; k < 4; k++) d3_u[k] <= d2_push_u[k];
+        for (int k = 0; k < 4; k++)
+          if (3'(k) < d2_push_n) begin
+            if (d2_push_u[k].op == UOP_MMX_A)                             mx_pipe1_q <= 1'b1;
+            else if (d2_push_u[k].op inside {UOP_MMX_M, UOP_FP_PACK})     mx_pipe1_q <= 1'b0;
+          end
         d3_n        <= d2_push_n;
         d3_br_valid <= d2_br.br_valid;
         d3_bpu_tkn  <= eff_bpu_tkn;

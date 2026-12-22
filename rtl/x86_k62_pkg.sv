@@ -311,8 +311,18 @@ package x86_k62_pkg;
     UOP_BCD        = 7'd71,  // cc=0:DAA, 1:DAS, 2:AAA, 3:AAS, 4:AAM, 5:AAD (IQ_ALU2)
     UOP_FP_MISC    = 7'd72,  // Pipe0(4..7):FXAM/FP80_LD; Pipe1(0..3):FRNDINT/FXTRACT/FSCALE; Pipe1(8..15):FPREM/1/FSIN/FCOS/FPATAN/F2XM1/FLOG2/P1
     UOP_SYS_OP     = 7'd73,  // ROB-head serialized sys_unit op (subop in imm[5:0])
-    UOP_FAULT      = 7'd74   // precise architectural exception (vec=imm[4:0], err=imm[31:16])
+    UOP_FAULT      = 7'd74,  // precise architectural exception (vec=imm[4:0], err=imm[31:16])
+    // MMX: {scale[0], cc} = function (0 = MXA_*, 1 = MXM_*), width = element size, fp_pop = 3 (absolute register numbers, TOP := 0)
+    UOP_MMX_A      = 7'd75,  // FP pipe 0: everything except multiplies
+    UOP_MMX_M      = 7'd76   // FP pipe 1: everything except MOVD mm, r32
   } uop_op_t;
+
+  // Functions of UOP_MMX_A / UOP_MMX_M: arithmetic and logic (MXA_*), multiply / shift / pack / unpack (MXM_*)
+  localparam logic [3:0] MXA_ADD = 4'd0, MXA_ADDS = 4'd1, MXA_ADDUS = 4'd2, MXA_ZERO = 4'd3, MXA_SUB = 4'd4, MXA_SUBS = 4'd5,
+                         MXA_SUBUS = 4'd6, MXA_ONES = 4'd7, MXA_CMPEQ = 4'd8, MXA_CMPGT = 4'd9, MXA_AND = 4'd10, MXA_ANDN = 4'd11,
+                         MXA_OR = 4'd12, MXA_XOR = 4'd13, MXA_MOV = 4'd14, MXA_MOVD = 4'd15;
+  localparam logic [3:0] MXM_MULL = 4'd0, MXM_MULH = 4'd1, MXM_MADD = 4'd2, MXM_SLL = 4'd4, MXM_SRL = 4'd5, MXM_SRA = 4'd6,
+                         MXM_PKSSWB = 4'd8, MXM_PKSSDW = 4'd9, MXM_PKUSWB = 4'd10, MXM_UNPL = 4'd12, MXM_UNPH = 4'd13;
 
   // Packed flags: [5]=OF, [4]=SF, [3]=ZF, [2]=AF, [1]=PF, [0]=CF
   function automatic logic eval_cc(input logic [3:0] cc, input logic [5:0] flg);
@@ -363,7 +373,7 @@ package x86_k62_pkg;
     logic        fp_src2_tmp;  // 1 -> use FP_T (arch slot 8)
     logic        fp_dst_tmp;   // 1 -> write FP_T (arch slot 8)
     logic        fp_push;      // decrement fp_top BEFORE mapping fp_dst
-    logic [1:0]  fp_pop;       // increment fp_top AFTER mapping sources (0, 1, or 2)
+    logic [1:0]  fp_pop;       // increment fp_top AFTER mapping sources (0, 1, or 2); 3 = MMX: registers are absolute, fp_top := 0
     logic        fp_xchg;      // rename-only FXCH ST(0), ST(fp_src2_st)
     logic        fp_writes_cc; // writes FPCC (FCOM/FTST)
     logic        fp_reads_cc;  // reads FPCC (FNSTSW)
@@ -405,7 +415,7 @@ package x86_k62_pkg;
     m.is_ser   = (u.op == UOP_SYS_OP) &&
                  (sys_subop_t'(u.imm[5:0]) inside {SYS_MOV_TO_SEG, SYS_POP_SEG, SYS_LOAD_FAR});
     is_nop_l   = (u.op == UOP_NOP) || (u.fu == FU_SYS);
-    is_fp_p1   = (u.op inside {UOP_FP_MUL, UOP_FP_DIV, UOP_FP_SQRT, UOP_FP_PACK}) ||
+    is_fp_p1   = (u.op inside {UOP_FP_MUL, UOP_FP_DIV, UOP_FP_SQRT, UOP_FP_PACK, UOP_MMX_M}) ||
                  ((u.op == UOP_FP_MISC) && (u.cc[3] || !u.cc[2]));
     if (is_nop_l)                                      m.qtype = 4'd4;
     else if (u.fu == FU_BR)                            m.qtype = 4'd0;

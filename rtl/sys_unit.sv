@@ -2263,8 +2263,8 @@ module sys_unit #(
               end
               5'd2: begin
                 wb_gpr_idx  <= 3'd2; // EDX
-                // "ineI" for leaf 0; FPU(0) + PSE(3) + TSC(4) + CX8(8) + PGE(13) + CMOV(15) for leaf 1
-                wb_gpr_data <= (leaf == 32'd0) ? 32'h4965_6E69 : (leaf == 32'd1) ? 32'h0000_A119 : 32'd0;
+                // "ineI" for leaf 0; FPU(0) + PSE(3) + TSC(4) + CX8(8) + PGE(13) + CMOV(15) + MMX(23) for leaf 1
+                wb_gpr_data <= (leaf == 32'd0) ? 32'h4965_6E69 : (leaf == 32'd1) ? 32'h0080_A119 : 32'd0;
                 seq_step_q  <= 5'd3;
               end
               default: begin

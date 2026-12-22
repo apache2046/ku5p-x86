@@ -34,6 +34,7 @@ module x86_uop_dec #(
   input  logic                          fpu_trap_fwait,// CR0.TS && CR0.MP -> #NM on FWAIT (9B)
   input  logic                          vm_mode,    // EFLAGS.VM && CR0.PE -> V86 mode (PUSHF/POPF IOPL check)
   input  logic                          tsc_trap,   // CR0.PE && CR4.TSD && CPL!=0 -> RDTSC #GP(0)
+  input  logic                          mx_pipe1,   // FP pipe for the next MMX operation that both pipes can execute
 
   // Emits up to 7 uops statically; fetch_decode packs up to 3/cycle into UQ!
   output x86_k62_pkg::dec_uop_t         u [0:6],
@@ -259,6 +260,57 @@ module x86_uop_dec #(
     return x;
   endfunction
 
+  // MMX opcode map (0F xx with operands mm, mm/m64): {valid, MXM_* function, 32-bit memory operand, operands swapped, function, element size}
+  function automatic logic [9:0] mmx_tab(input logic [7:0] o);
+    case (o)
+      8'h60: return {4'b1110, MXM_UNPL,   W8};     // PUNPCKLBW
+      8'h61: return {4'b1110, MXM_UNPL,   W16};    // PUNPCKLWD
+      8'h62: return {4'b1110, MXM_UNPL,   W32};    // PUNPCKLDQ
+      8'h63: return {4'b1100, MXM_PKSSWB, W16};    // PACKSSWB
+      8'h64: return {4'b1001, MXA_CMPGT,  W8};     // PCMPGTB
+      8'h65: return {4'b1001, MXA_CMPGT,  W16};    // PCMPGTW
+      8'h66: return {4'b1001, MXA_CMPGT,  W32};    // PCMPGTD
+      8'h67: return {4'b1100, MXM_PKUSWB, W16};    // PACKUSWB
+      8'h68: return {4'b1100, MXM_UNPH,   W8};     // PUNPCKHBW
+      8'h69: return {4'b1100, MXM_UNPH,   W16};    // PUNPCKHWD
+      8'h6A: return {4'b1100, MXM_UNPH,   W32};    // PUNPCKHDQ
+      8'h6B: return {4'b1100, MXM_PKSSDW, W32};    // PACKSSDW
+      8'h74: return {4'b1000, MXA_CMPEQ,  W8};     // PCMPEQB
+      8'h75: return {4'b1000, MXA_CMPEQ,  W16};    // PCMPEQW
+      8'h76: return {4'b1000, MXA_CMPEQ,  W32};    // PCMPEQD
+      8'hD1: return {4'b1100, MXM_SRL,    W16};    // PSRLW
+      8'hD2: return {4'b1100, MXM_SRL,    W32};    // PSRLD
+      8'hD3: return {4'b1100, MXM_SRL,    W64};    // PSRLQ
+      8'hD5: return {4'b1100, MXM_MULL,   W16};    // PMULLW
+      8'hD8: return {4'b1000, MXA_SUBUS,  W8};     // PSUBUSB
+      8'hD9: return {4'b1000, MXA_SUBUS,  W16};    // PSUBUSW
+      8'hDB: return {4'b1000, MXA_AND,    W32};    // PAND
+      8'hDC: return {4'b1000, MXA_ADDUS,  W8};     // PADDUSB
+      8'hDD: return {4'b1000, MXA_ADDUS,  W16};    // PADDUSW
+      8'hDF: return {4'b1000, MXA_ANDN,   W32};    // PANDN
+      8'hE1: return {4'b1100, MXM_SRA,    W16};    // PSRAW
+      8'hE2: return {4'b1100, MXM_SRA,    W32};    // PSRAD
+      8'hE5: return {4'b1100, MXM_MULH,   W16};    // PMULHW
+      8'hE8: return {4'b1000, MXA_SUBS,   W8};     // PSUBSB
+      8'hE9: return {4'b1000, MXA_SUBS,   W16};    // PSUBSW
+      8'hEB: return {4'b1000, MXA_OR,     W32};    // POR
+      8'hEC: return {4'b1000, MXA_ADDS,   W8};     // PADDSB
+      8'hED: return {4'b1000, MXA_ADDS,   W16};    // PADDSW
+      8'hEF: return {4'b1000, MXA_XOR,    W32};    // PXOR
+      8'hF1: return {4'b1100, MXM_SLL,    W16};    // PSLLW
+      8'hF2: return {4'b1100, MXM_SLL,    W32};    // PSLLD
+      8'hF3: return {4'b1100, MXM_SLL,    W64};    // PSLLQ
+      8'hF5: return {4'b1100, MXM_MADD,   W16};    // PMADDWD
+      8'hF8: return {4'b1000, MXA_SUB,    W8};     // PSUBB
+      8'hF9: return {4'b1000, MXA_SUB,    W16};    // PSUBW
+      8'hFA: return {4'b1000, MXA_SUB,    W32};    // PSUBD
+      8'hFC: return {4'b1000, MXA_ADD,    W8};     // PADDB
+      8'hFD: return {4'b1000, MXA_ADD,    W16};    // PADDW
+      8'hFE: return {4'b1000, MXA_ADD,    W32};    // PADDD
+      default: return 10'd0;
+    endcase
+  endfunction
+
   width_t op_w, sp_w, addr_w;
 
   // Build ROB-head system uop (subop in imm[5:0], treg in [8:6], aux in [11:9],
@@ -285,12 +337,14 @@ module x86_uop_dec #(
     logic        bmod, sext, is_cmp, is_carry, is_copy;
     logic        by_cl, by_1, is_rot, is_rc, imm_nz;
     logic        sh_r_flg, sh_r_cf, sh_w_flg;
+    logic [9:0]  mx;
+    logic        mx_imm, mx_known;
     width_t      w, sw, cw, xw;
     uop_op_t     aop, sop, uop_un, uop_id;
     sys_subop_t  g6_op, g7_op;
     n = 3'd0; d3 = 3'd0; s3 = 3'd0; lseg = 3'd0;
     bcc = 4'd0; r3 = 4'd0; msrc = 4'd0; dsrc = 4'd0; tgt = 4'd0;
-    fmt = 2'd0; step_b = 32'd0;
+    fmt = 2'd0; step_b = 32'd0; mx = 10'd0; mx_imm = 1'b0; mx_known = 1'b0;
     bmod = 1'b0; sext = 1'b0; is_cmp = 1'b0; is_carry = 1'b0; is_copy = 1'b0;
     by_cl = 1'b0; by_1 = 1'b0; is_rot = 1'b0; is_rc = 1'b0; imm_nz = 1'b0;
     sh_r_flg = 1'b0; sh_r_cf = 1'b0; sh_w_flg = 1'b0;
@@ -916,9 +970,87 @@ module x86_uop_dec #(
           end
 
           default: if (!SIMPLE_ONLY) begin
-            u[0]     = mk_uop(UOP_FAULT, FU_SYS);
-            u[0].imm = {27'd0, EXC_UD};
-            u_cnt    = 3'd1;
+            // MMX: registers are the significands of x87 R0..R7 (absolute numbers); fp_pop = 3 makes rename set TOP := 0
+            mx       = mmx_tab(op);
+            mx_imm   = !is_mem && ((op == 8'h71) || (op == 8'h72) || (op == 8'h73)) &&
+                       ((reg_f == 3'd2) || ((reg_f == 3'd4) && (op != 8'h73)) || (reg_f == 3'd6));
+            mx_known = mx[9] || mx_imm || (op inside {8'h6E, 8'h6F, 8'h77, 8'h7E, 8'h7F});
+            if (!mx_known) begin
+              u[0]     = mk_uop(UOP_FAULT, FU_SYS);
+              u[0].imm = {27'd0, EXC_UD};
+              u_cnt    = 3'd1;
+            end else if (fpu_trap_nm) begin
+              u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
+            end else if (op == 8'h77) begin // EMMS (this design keeps no x87 tag word)
+              u[0] = mk_uop(UOP_NOP, FU_ALU); u_cnt = 3'd1;
+            end else if (mx_imm) begin // PSRLx / PSRAx / PSLLx mm, imm8
+              u[0]            = mk_uop(mx_pipe1 ? UOP_MMX_M : UOP_MMX_A, FU_FP);
+              u[0].scale      = 2'd1;
+              u[0].cc         = (reg_f == 3'd2) ? MXM_SRL : (reg_f == 3'd4) ? MXM_SRA : MXM_SLL;
+              u[0].width      = (op == 8'h71) ? W16 : (op == 8'h72) ? W32 : W64;
+              u[0].use_imm    = 1'b1; u[0].imm = {24'd0, imm[7:0]};
+              u[0].fp_src1_en = 1'b1; u[0].fp_src1_st = rm;
+              u[0].fp_dst_en  = 1'b1; u[0].fp_dst_st  = rm; u[0].fp_pop = 2'd3;
+              u_cnt           = 3'd1;
+            end else if (mx[9]) begin // two-operand form
+              n = 3'd0;
+              if (is_mem) begin
+                u[n]            = mk_ld(REG_NONE, W32, 1'b0, 1'b0, REG_NONE, 32'd0);
+                u[n].op         = UOP_LD_FP; u[n].cc = mx[7] ? 4'd6 : 4'd5; // raw 32 / raw 64 bits -> FP_T
+                u[n].fp_dst_en  = 1'b1; u[n].fp_dst_tmp = 1'b1; n++;
+              end
+              u[n]              = mk_uop((mx_pipe1 || (mx[8] && (mx[5:2] <= MXM_MADD))) ? UOP_MMX_M : UOP_MMX_A, FU_FP);
+              u[n].scale        = {1'b0, mx[8]};
+              u[n].cc           = mx[5:2];
+              u[n].width        = width_t'(mx[1:0]);
+              u[n].fp_src1_en   = 1'b1; u[n].fp_src2_en = 1'b1;
+              if (mx[6]) begin  // PCMPGT computes src - dst
+                u[n].fp_src1_tmp = is_mem; u[n].fp_src1_st = is_mem ? 3'd0 : rm; u[n].fp_src2_st = reg_f;
+              end else begin
+                u[n].fp_src2_tmp = is_mem; u[n].fp_src2_st = is_mem ? 3'd0 : rm; u[n].fp_src1_st = reg_f;
+              end
+              if (!is_mem && (reg_f == rm) && !mx[8] && (mx[5:2] inside {MXA_XOR, MXA_ANDN, MXA_SUB, MXA_SUBS, MXA_SUBUS, MXA_CMPGT, MXA_CMPEQ})) begin
+                // result does not depend on the register: 0 (all ones for PCMPEQ), no source operand to wait for
+                u[n].cc         = (mx[5:2] == MXA_CMPEQ) ? MXA_ONES : MXA_ZERO;
+                u[n].fp_src1_en = 1'b0; u[n].fp_src2_en = 1'b0;
+              end
+              u[n].fp_dst_en    = 1'b1; u[n].fp_dst_st = reg_f; u[n].fp_pop = 2'd3; n++;
+              u_cnt             = n;
+            end else if ((op == 8'h6E) || (op == 8'h6F)) begin // MOVD mm, r/m32 / MOVQ mm, mm/m64
+              if (is_mem) begin
+                u[0]            = mk_ld(REG_NONE, W32, 1'b0, 1'b0, REG_NONE, 32'd0);
+                u[0].op         = UOP_LD_FP; u[0].cc = op[0] ? 4'd5 : 4'd6;
+              end else begin
+                u[0]            = mk_uop((op[0] && mx_pipe1) ? UOP_MMX_M : UOP_MMX_A, FU_FP);
+                u[0].cc         = op[0] ? MXA_MOV : MXA_MOVD;
+                u[0].fp_src2_en = op[0]; u[0].fp_src2_st = rm;
+                if (!op[0]) u[0].rs1 = {1'b0, rm};
+              end
+              u[0].fp_dst_en    = 1'b1; u[0].fp_dst_st = reg_f; u[0].fp_pop = 2'd3;
+              u_cnt             = 3'd1;
+            end else if ((op == 8'h7F) && !is_mem) begin // MOVQ mm, mm (store form)
+              u[0]              = mk_uop(mx_pipe1 ? UOP_MMX_M : UOP_MMX_A, FU_FP);
+              u[0].cc           = MXA_MOV;
+              u[0].fp_src2_en   = 1'b1; u[0].fp_src2_st = reg_f;
+              u[0].fp_dst_en    = 1'b1; u[0].fp_dst_st  = rm; u[0].fp_pop = 2'd3;
+              u_cnt             = 3'd1;
+            end else begin // MOVD r/m32, mm / MOVQ m64, mm: raw significand -> integer register(s) -> store(s)
+              n = 3'd0;
+              if (is_mem && need_lea) begin u[n] = mk_lea(REG_T2); n++; end
+              u[n]              = mk_uop(UOP_FP_PACK, FU_FP);
+              u[n].cc           = op[0] ? 4'd5 : 4'd13; // low 64 bits -> T0 + T1 / low 32 bits -> rd (cc[3] = no second destination)
+              u[n].fp_src1_en   = 1'b1; u[n].fp_src1_st = reg_f; u[n].fp_pop = 2'd3;
+              u[n].rd           = is_mem ? REG_T0 : {1'b0, rm}; n++;
+              if (is_mem) begin
+                u[n]            = mk_st(REG_T0, 1'b0, W32, need_lea, REG_T2, 32'd0); n++;
+                if (op[0]) begin
+                  u[n]          = mk_st(REG_T1, 1'b0, W32, need_lea, REG_T2, 32'd4);
+                  if (!need_lea) u[n].imm = ea_disp + 32'd4;
+                  n++;
+                end
+              end
+              u_cnt             = n;
+            end
           end
         endcase
       end else begin

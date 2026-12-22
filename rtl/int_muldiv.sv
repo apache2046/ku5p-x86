@@ -209,7 +209,9 @@ module int_muldiv (
   end
 
   assign div_busy  = (dstate != D_IDLE) || fast_div_wb.valid || rp_v_q;
-  assign prep_busy = prep_v_q && (mul_wb_q.valid || fast_div_wb.valid);
+  // Also busy in the cycle in which a DIV_PREP arrives: the next one is selected before prep_v_q shows, and its completion would
+  // overwrite prep_rob_q while the write-back port is taken (IMUL, SHLD CL, SHLD CL: the ROB entry of the first PREP never finished)
+  assign prep_busy = (req_valid && (req_op == UOP_DIV_PREP)) || (prep_v_q && (mul_wb_q.valid || fast_div_wb.valid));
 
   always_ff @(posedge clk) begin
     if (rst) begin

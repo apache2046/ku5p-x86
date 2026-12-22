@@ -114,7 +114,7 @@ module x86_len_dec #(
     has_modrm    = (!LIGHT_ONLY && is_0f)
                          ? ((op[7:4] != 4'h8) && (op[7:3] != 5'b1100_1) &&
                             !(op inside {8'h06, 8'h08, 8'h09, 8'h0B, 8'h30, 8'h31, 8'h32,
-                                         8'hA0, 8'hA1, 8'hA2, 8'hA8, 8'hA9, 8'hAA, 8'hFF}))
+                                         8'h77, 8'hA0, 8'hA1, 8'hA2, 8'hA8, 8'hA9, 8'hAA, 8'hFF}))
                          : ((pfx_len == 2'd0) ? in_mrm_1b[0] :
                             (pfx_len == 2'd1) ? in_mrm_1b[1] : in_mrm_1b[2]);
     imm_len      = 3'd0;
@@ -188,6 +188,19 @@ module x86_len_dec #(
         end
         8'b1100_1???: begin // 0F C8..CF BSWAP r32 (no ModR/M)
           if (LIGHT_ONLY) is_serial = 1'b1;
+        end
+        // MMX (slot 0 only: LIGHT_ONLY never gets here)
+        // mm, mm/m64 (undefined codes in these rows: #UD by the uop decoder)
+        8'b0110_????:        is_multi_uop = (mod != 2'b11) && (op[3:1] != 3'b111); // 0F 60..6F; MOVD / MOVQ loads are one uop
+        8'h74, 8'h75, 8'h76: is_multi_uop = (mod != 2'b11);
+        8'b1101_????:        is_multi_uop = (mod != 2'b11);
+        8'b1110_????:        is_multi_uop = (mod != 2'b11);
+        8'b1111_????:        is_multi_uop = (mod != 2'b11);
+        8'h71, 8'h72, 8'h73: imm_len = 3'd1; // shift by imm8
+        8'h77: begin end                     // EMMS
+        8'h7E, 8'h7F: begin                  // MOVD r/m32, mm / MOVQ mm/m64, mm (store: pack + 1..2 stores, + LEA for base+index)
+          is_multi_uop = (mod != 2'b11);
+          is_serial    = (mod != 2'b11);
         end
         default: begin // Undefined 0F xx -> #UD (slot 0 serial only!)
           is_multi_uop = 1'b1;
