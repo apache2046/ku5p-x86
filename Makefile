@@ -46,6 +46,13 @@ soc-build:
 		-DSIMULATION $(SOC_VFLAGS) --top-module pc_soc_top -Mdir soc/sim/obj_dir \
 		-o ../tb_pc_soc -f soc/soc_files.f soc/sim/tb_pc_soc.cpp
 
+# Displayed columns of every Win98 S3 driver mode
+s3-crtc:
+	verilator --cc --exe --build -j 4 -O3 -Wno-fatal -Wno-lint --timescale-override 1ns/1ps --top-module top \
+		-Mdir soc/sim/s3_crtc/obj_dir -o ../tb_s3_crtc soc/sim/s3_crtc/top.sv soc/vendor/s3/ega.sv \
+		soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_trio64.sv soc/sim/s3_crtc/tb.cpp > /dev/null
+	soc/sim/s3_crtc/tb_s3_crtc soc/sim/s3_crtc/modes.txt
+
 ut:
 	python3 sim/run_ut_suite.py
 

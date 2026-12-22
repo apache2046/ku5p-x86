@@ -985,6 +985,10 @@ module ega #(
     logic        vs_mid;                // vsync, half a line later
     logic [4:0]  frame;                 // blink counter
 
+    logic        s3_hb_at_de;           // S3: horizontal blank start equal to display end
+    always_ff @(posedge clk)
+        s3_hb_at_de <= S3 && {s3_cr[6'h2d][2], crtc[2]} == {s3_cr[6'h2d][1], crtc[1]};
+
     // Cursor rows. EGA (MartyPC's update_cursor_data): end is one past the
     // last row; start > end gives a split cursor. VGA: start to end, none
     // when start > end or 0Ah bit 5 set.
@@ -1129,7 +1133,9 @@ module ega #(
                 // (ET4000: horizontal blank and sync start bit 8, CRTC 3Fh bits 2,
                 // 4; its blank a character later: the BIOS's 1024 x 768 starts
                 // it at the display end, 7Fh, and shows all 1024 dots)
-                if (nhc == {ET4000 && et_crtc3f[2] || S3 && s3_cr[6'h2d][2], crtc[2]} + 9'(ET4000))
+                // (S3: its Windows driver sets blank start = display end for 320 x 200/240 x 8 and for one 800 x 600 x 8
+                // timing: all displayed characters are shown, the blank follows them)
+                if (nhc == {ET4000 && et_crtc3f[2] || S3 && s3_cr[6'h2d][2], crtc[2]} + 9'(ET4000 || s3_hb_at_de))
                     nhb = 1;
                 else if (hblank && (VGA ? nhc[5:0] == {crtc[5][7], crtc[3][4:0]}
                                         : nhc[4:0] == crtc[3][4:0]))

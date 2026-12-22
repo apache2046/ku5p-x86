@@ -49,3 +49,6 @@ fpga/ip/
 .DS_Store
 Thumbs.db
 .build/
+
+soc/sim/s3_crtc/obj_dir/
+soc/sim/s3_crtc/tb_s3_crtc
