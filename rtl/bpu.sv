@@ -1290,4 +1290,8 @@ module bpu (
     end
   end
 
+`ifdef PERF_PROBE
+  `include "perf_probe_bpu.svh"
+`endif
+
 endmodule

@@ -38,6 +38,8 @@ extern "C" void perf_add(int id, int n) { pp[id & 255] += n; }
 extern "C" void perf_set_fe(int r) { pp_fe = r; }
 extern "C" int  perf_fe_reason() { return pp_fe; }
 extern "C" void perf_flush_kind(int) {}
+static FILE* brf = nullptr;
+extern "C" void perf_branch(int pc, int flags, int info) { if (brf && pp_on) { uint32_t r[2] = {(uint32_t)pc, (uint32_t)flags | ((uint32_t)info << 6)}; std::fwrite(r, 4, 2, brf); } }
 struct SysStat { uint64_t n = 0, cyc = 0, inval = 0; std::map<uint32_t, uint64_t> pcs; };
 static std::map<int, SysStat> g_sys;
 extern "C" void perf_sys(int op, int ev, int c, int inval, int pc) { auto& s = g_sys[op == 63 || op >= 56 ? 1000 + op * 100 + ev : op]; ++s.n; s.cyc += c; s.inval += inval != 0; ++s.pcs[(uint32_t)pc]; }
@@ -208,6 +210,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-irq") irq_enable = false;
     else if (a == "--det") { det = true; irq_enable = false; }
     else if (a == "--hash-log") hash_f = nx();
+    else if (a == "--br-trace") brf = std::fopen(nx().c_str(), "wb");
     else if (a == "--st-log") { stf = std::fopen(nx().c_str(), "w"); st_from = std::strtoull(nx().c_str(), 0, 0); }
     else if (a == "--mhz") g_mhz = std::atof(nx().c_str());
     else if (a == "--pc-trace") { pc_f = nx(); pc_n = std::strtoull(nx().c_str(), 0, 0); }
@@ -353,6 +356,7 @@ int main(int argc, char** argv) {
   }
   if (cyc >= max_cyc) status = "MAXCYC";
   if (pcf) std::fclose(pcf);
+  if (brf) std::fclose(brf);
   if (!hash_f.empty()) { std::ofstream h(hash_f); for (size_t i = 0; i < pc_hashes.size(); ++i) h << "P " << i << " " << std::hex << pc_hashes[i] << std::dec << "\n"; for (size_t i = 0; i < st_hashes.size(); ++i) h << "S " << i << " " << std::hex << st_hashes[i] << std::dec << "\n"; }
   uint64_t dc = cyc - base_cyc, di = c.v[C_INS] - c0.v[C_INS]; auto D = [&](int i) { return (double)(c.v[i] - c0.v[i]); };
   double ki = di / 1000.0;
