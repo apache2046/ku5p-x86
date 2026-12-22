@@ -390,6 +390,7 @@ package x86_k62_pkg;
     logic       is_prd2;
     logic       is_fldcw;
     logic       is_ckpt;
+    logic        is_ser;    // MOV/POP Sreg, Lxx: dispatch stops behind it -> no pipeline flush needed
   } uq_meta_t;
 
   function automatic uq_meta_t calc_uq_meta(input dec_uop_t u);
@@ -400,6 +401,8 @@ package x86_k62_pkg;
     m.is_prd2  = (u.op == UOP_FP_PACK) && (u.cc inside {4'd1, 4'd2, 4'd5});
     m.is_fldcw = (u.op == UOP_FP_FLDCW);
     m.is_ckpt  = u.is_branch || (u.op inside {UOP_CLD, UOP_STD});
+    m.is_ser   = (u.op == UOP_SYS_OP) &&
+                 (sys_subop_t'(u.imm[5:0]) inside {SYS_MOV_TO_SEG, SYS_POP_SEG, SYS_LOAD_FAR});
     is_nop_l   = (u.op == UOP_NOP) || (u.fu == FU_SYS);
     is_fp_p1   = (u.op inside {UOP_FP_MUL, UOP_FP_DIV, UOP_FP_SQRT, UOP_FP_PACK}) ||
                  ((u.op == UOP_FP_MISC) && (u.cc[3] || !u.cc[2]));

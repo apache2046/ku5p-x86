@@ -56,6 +56,7 @@ module sys_unit #(
   input  logic [31:0]           req_imm,        // packed subop/reg/aux/flags/imm16
   input  logic [31:0]           req_pc,         // faulting/current instruction EIP
   input  logic [31:0]           req_next_pc,    // next instruction EIP
+  input  logic                  req_no_younger, // op is alone in the ROB -> segment loads need no pipeline flush
   // Architectural state snapshots from ooo_backend
   input  logic [31:0]           arch_gpr [0:7],
   input  logic [5:0]            arch_spazo_cf,  // {OF, SF, ZF, AF, PF, CF}
@@ -84,6 +85,8 @@ module sys_unit #(
   output logic [3:0]            mem_be,
   input  logic                  mem_ack,
   input  logic [31:0]           mem_rdata,
+  input  logic [31:0]           mem_rdata_hi,   // dword at mem_addr+4 (same 32B line, valid with mem_rd64_ok)
+  input  logic                  mem_rd64_ok,    // RAM (not MMIO) access
 
   // MMU Translation & TLB Flush Interface
   output logic                  mmu_flush_all,
@@ -415,9 +418,31 @@ module sys_unit #(
   logic        freg_done_q;
   logic [2:0]  fenv_top_q;
   logic [63:0] freg_buf_q;
+  logic        m_cross_c;
   logic        m_supv_q;        // 1 -> current S_MEM_GO access is Supervisor (GDT/LDT/IDT/TSS/Ring0 stack)
   logic [31:0] m_lo_paddr_q;
   logic [31:0] m_hi_paddr_q;
+  logic        noyng_q, flat_save_q; // op alone in the ROB / all-flat segment state before the op
+  logic        desc64_q;             // current read is an 8-byte aligned descriptor -> take both dwords at once
+  // 4-entry translation latch for GDT/LDT/IDT/TSS/stack pages: hits skip the S_MEM_TR round trip through u_mmu
+  localparam int TL_N = 4;
+  logic [TL_N-1:0] tl_v, tl_wr, tl_us;
+  logic [19:0]     tl_vpn [0:TL_N-1];
+  logic [19:0]     tl_pfn [0:TL_N-1];
+  logic [1:0]      tl_rr_q;
+  wire             m_user_c   = !m_supv_q && (cpl_q == 2'd3);
+  wire             m_xpage_c  = m_cross_c && (m_addr_q[11:2] == 10'h3FF);
+  logic [TL_N-1:0] tl_same;
+  logic            tl_hit;
+  logic [19:0]     tl_pfn_c;
+  always_comb begin
+    tl_hit = 1'b0; tl_pfn_c = 20'd0;
+    for (int e = 0; e < TL_N; e++) begin
+      tl_same[e] = tl_v[e] && (tl_vpn[e] == m_addr_q[31:12]);   // at most one entry per page
+      if (tl_same[e] && (!m_wr_q || tl_wr[e]) && (!m_user_c || tl_us[e])) tl_hit = 1'b1;
+      tl_pfn_c |= tl_same[e] ? tl_pfn[e] : 20'd0;
+    end
+  end
   logic [7:0]  aam_q_q, aam_r_q, aam_n_q;
   logic [3:0]  aam_cnt_q;
 
@@ -432,7 +457,6 @@ module sys_unit #(
   // Helper task-like functions for byte-enable / shift alignment in S_MEM_*
   logic [3:0]  m_lo_be_c, m_hi_be_c;
   logic [31:0] m_lo_wd_c, m_hi_wd_c;
-  logic        m_cross_c;
   always_comb begin
     logic [7:0] raw_be;
     logic [63:0] raw_wd;
@@ -535,6 +559,10 @@ module sys_unit #(
       seg_chk_fault_c = (cs_end_off > {1'b0, cs_lim});
     end
   end
+
+  // REP decode uses the all-flat fast path: uops already queued behind a non-flushing segment load were
+  // decoded with the old state, which is only wrong when flat -> non-flat.
+  wire fin_redir_c = fin_redir_q || (noyng_q && flat_save_q && !seg_is_flat_out);
 
   // Helper to assemble unaligned read data from m_lo_rdata_q & mem_rdata
   function automatic logic [31:0] merge_rd(input logic [31:0] lo, input logic [31:0] hi, input logic [1:0] off, input logic [2:0] sz);
@@ -668,6 +696,11 @@ module sys_unit #(
       fenv_top_q     <= 3'd0;
       freg_buf_q     <= 64'd0;
       m_supv_q       <= 1'b0;
+      tl_v           <= '0;
+      tl_rr_q        <= 2'd0;
+      desc64_q       <= 1'b0;
+      noyng_q        <= 1'b0;
+      flat_save_q    <= 1'b0;
       m_lo_paddr_q   <= 32'd0;
       m_hi_paddr_q   <= 32'd0;
       mmu_flush_all    <= 1'b0;
@@ -717,6 +750,7 @@ module sys_unit #(
       mmu_invlpg_en    <= 1'b0;
       done          <= 1'b0;
       seg_chk_fault_q <= seg_chk_fault_c;
+      if (mmu_flush_all || mmu_flush_global || mmu_invlpg_en) tl_v <= '0;
       done_redirect <= 1'b0;
       done_inval_uc  <= 1'b0;
       done_flush_bpu <= 1'b0;
@@ -741,6 +775,7 @@ module sys_unit #(
         from_v86_q   <= 1'b0;
         to_v86_q     <= 1'b0;
         st_q         <= S_IDLE;
+        tl_v         <= '0;
         // Also propagate SPAZO/CF/DF into ooo_backend PRFs!
         wb_flg_we    <= 1'b1;
         wb_cf_we     <= 1'b1;
@@ -779,6 +814,9 @@ module sys_unit #(
               fin_bpu_q      <= 1'b0;
               fin_halt_q     <= 1'b0;
               fin_eip_q      <= req_next_pc;
+              noyng_q        <= req_no_younger;
+              flat_save_q    <= seg_is_flat_out;
+              desc64_q       <= 1'b0;
               last_faulted_q <= 1'b0;
               in_fault_q     <= 1'b0;
               fault_cnt_q    <= 2'd0;
@@ -1286,14 +1324,15 @@ module sys_unit #(
                   // Real / V86 Mode: update selector & base = sel<<4 (preserve RM limit/flags!)
                   seg_q[aux_sel_q].sel  <= sel;
                   seg_q[aux_sel_q].base <= {12'd0, sel, 4'd0};
-                  if (aux_sel_q == SEG_SS) int_shadow_q <= 2'd1;
+                  if (aux_sel_q == SEG_SS) int_shadow_q <= noyng_q ? 2'd2 : 2'd1; // non-flushing: own retire pulse counts too
                   if (op_q == SYS_LOAD_FAR) begin
                     wb_gpr_we   <= 1'b1;
                     wb_gpr_idx  <= treg_q;
                     wb_gpr_data <= op32_q ? v1_q : {arch_gpr[treg_q][31:16], v1_q[15:0]};
                   end
-                  fin_redir_q <= (aux_sel_q == SEG_SS) || (op_q == SYS_LOAD_FAR) ||
-                                 (sel != seg_q[aux_sel_q].sel) || ({12'd0, sel, 4'd0} != seg_q[aux_sel_q].base);
+                  fin_redir_q <= !noyng_q &&
+                                 ((aux_sel_q == SEG_SS) || (op_q == SYS_LOAD_FAR) ||
+                                  (sel != seg_q[aux_sel_q].sel) || ({12'd0, sel, 4'd0} != seg_q[aux_sel_q].base));
                   st_q        <= S_FINISH;
                 end else if (sel[15:2] == 14'd0) begin
                   if (aux_sel_q == SEG_SS) begin
@@ -1311,7 +1350,7 @@ module sys_unit #(
                       wb_gpr_idx  <= treg_q;
                       wb_gpr_data <= op32_q ? v1_q : {arch_gpr[treg_q][31:16], v1_q[15:0]};
                     end
-                    fin_redir_q <= (op_q == SYS_LOAD_FAR) || (nul_d != seg_q[aux_sel_q]);
+                    fin_redir_q <= !noyng_q && ((op_q == SYS_LOAD_FAR) || (nul_d != seg_q[aux_sel_q]));
                     st_q        <= S_FINISH;
                   end
                 end else begin
@@ -1594,7 +1633,23 @@ module sys_unit #(
           // Shared Linear Memory Access Subroutine (handles unaligned 1/2/4B + Paging!)
           // ==================================================================
           S_MEM_GO: begin
-            if (!pg_w) begin
+            seg_chk_done_q <= 1'b0;
+            if (seg_chk_done_q && seg_chk_fault_q) begin
+              // Stack push/pop limit check (computed in S_PUSH_WAIT / S_POP_WAIT) failed -> #SS(0)
+              m_supv_q  <= 1'b0;
+              vec_num_q <= {3'd0, EXC_SS}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
+              in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
+              last_fvec_q <= EXC_SS; last_ferr_q <= 16'd0;
+              st_q <= S_VEC_START;
+            end else if (pg_w && tl_hit && !(m_wr_q && m_xpage_c)) begin
+              m_lo_paddr_q <= {tl_pfn_c, m_addr_q[11:0]};
+              mem_req      <= 1'b1;
+              mem_wr       <= m_wr_q;
+              mem_addr     <= {tl_pfn_c, m_addr_q[11:2], 2'b00};
+              mem_wdata    <= m_lo_wd_c;
+              mem_be       <= m_lo_be_c;
+              st_q         <= S_MEM_WAIT;
+            end else if (!pg_w) begin
               mem_req   <= 1'b1;
               mem_wr    <= m_wr_q;
               mem_addr  <= {m_addr_q[31:2], 2'b00};
@@ -1627,6 +1682,14 @@ module sys_unit #(
               end
               st_q        <= S_VEC_START;
             end else if (mmu_sys_ack) begin
+              logic [1:0] tl_i;
+              tl_i = tl_same[0] ? 2'd0 : tl_same[1] ? 2'd1 : tl_same[2] ? 2'd2 : tl_same[3] ? 2'd3 : tl_rr_q;
+              tl_v[tl_i]   <= 1'b1;
+              tl_vpn[tl_i] <= m_addr_q[31:12];
+              tl_pfn[tl_i] <= mmu_sys_paddr[31:12];
+              tl_wr[tl_i]  <= m_wr_q;
+              tl_us[tl_i]  <= m_user_c;
+              if (!(|tl_same)) tl_rr_q <= tl_rr_q + 2'd1;
               mmu_sys_req  <= 1'b0;
               m_lo_paddr_q <= mmu_sys_paddr;
               if (m_wr_q && m_cross_c && (m_addr_q[11:2] == 10'h3FF)) begin
@@ -1676,7 +1739,15 @@ module sys_unit #(
           end
 
           S_MEM_WAIT: begin
-            if (mem_ack) begin
+            if (mem_ack && desc64_q && mem_rd64_ok) begin
+              // Whole 8-byte descriptor in one L1D access
+              desc64_q  <= 1'b0;
+              m_supv_q  <= 1'b0;
+              d_lo_q    <= mem_rdata;
+              m_rdata_q <= mem_rdata_hi;
+              st_q      <= desc_ret_q;
+            end else if (mem_ack) begin
+              desc64_q     <= 1'b0;
               m_lo_rdata_q <= mem_rdata;
               if (m_cross_c) begin
                 st_q <= S_MEM_HI_GO;
@@ -1794,6 +1865,7 @@ module sys_unit #(
               st_q <= S_VEC_START;
             end else begin
               d_addr_q  <= tbase + idx_b;
+              desc64_q  <= (tbase[2:0] == 3'd0);
               m_wr_q    <= 1'b0;
               m_addr_q  <= tbase + idx_b;
               m_size_q  <= 3'd4;
@@ -1832,28 +1904,17 @@ module sys_unit #(
             sz        = stk_is32_q ? 32'd4 : 32'd2;
             nsp       = stk_seg_q.flags[7] ? (stk_sp_q - sz) : {stk_sp_q[31:16], stk_sp_q[15:0] - sz[15:0]};
             eff_sp    = stk_seg_q.flags[7] ? nsp : {16'd0, nsp[15:0]};
-            // C13: unconditional m_wdata_q capture (breaks seg_chk_fault_c -> m_wdata_q/CE!)
-            m_wdata_q <= stk_val_q;
             // When pushing to Ring-0 TSS SS0 from V86 (cross_priv_q==1), check SS0 under PM rules (!vm)!
-            if (!seg_chk_done_q) begin
-              seg_chk_done_q <= 1'b1;
-            end else begin
-              seg_chk_done_q <= 1'b0;
-              if (seg_chk_fault_q) begin
-                vec_num_q <= {3'd0, EXC_SS}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
-                in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_SS; last_ferr_q <= 16'd0;
-                st_q <= S_VEC_START;
-              end else begin
-                stk_sp_q  <= nsp;
-                m_wr_q    <= 1'b1;
-                m_addr_q  <= stk_seg_q.base + eff_sp;
-                m_size_q  <= stk_is32_q ? 3'd4 : 3'd2;
-                m_supv_q  <= (stk_seg_q.flags[10:9] != 2'd3);
-                mem_ret_q <= stk_ret_q;
-                st_q      <= S_MEM_GO;
-              end
-            end
+            // The limit check is registered this cycle and evaluated in S_MEM_GO (0 extra cycles).
+            m_wdata_q      <= stk_val_q;
+            seg_chk_done_q <= 1'b1;
+            stk_sp_q       <= nsp;
+            m_wr_q         <= 1'b1;
+            m_addr_q       <= stk_seg_q.base + eff_sp;
+            m_size_q       <= stk_is32_q ? 3'd4 : 3'd2;
+            m_supv_q       <= (stk_seg_q.flags[10:9] != 2'd3);
+            mem_ret_q      <= stk_ret_q;
+            st_q           <= S_MEM_GO;
           end
 
           S_POP_WAIT: begin
@@ -1861,25 +1922,14 @@ module sys_unit #(
             sz     = stk_is32_q ? 32'd4 : 32'd2;
             eff_sp = stk_seg_q.flags[7] ? stk_sp_q : {16'd0, stk_sp_q[15:0]};
             nsp    = stk_seg_q.flags[7] ? (stk_sp_q + sz) : {stk_sp_q[31:16], stk_sp_q[15:0] + sz[15:0]};
-            if (!seg_chk_done_q) begin
-              seg_chk_done_q <= 1'b1;
-            end else begin
-              seg_chk_done_q <= 1'b0;
-              if (seg_chk_fault_q) begin
-                vec_num_q <= {3'd0, EXC_SS}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
-                in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_SS; last_ferr_q <= 16'd0;
-                st_q <= S_VEC_START;
-              end else begin
-                stk_sp_q  <= nsp;
-                m_wr_q    <= 1'b0;
-                m_addr_q  <= stk_seg_q.base + eff_sp;
-                m_size_q  <= stk_is32_q ? 3'd4 : 3'd2;
-                m_supv_q  <= (stk_seg_q.flags[10:9] != 2'd3);
-                mem_ret_q <= stk_ret_q;
-                st_q      <= S_MEM_GO;
-              end
-            end
+            seg_chk_done_q <= 1'b1;
+            stk_sp_q       <= nsp;
+            m_wr_q         <= 1'b0;
+            m_addr_q       <= stk_seg_q.base + eff_sp;
+            m_size_q       <= stk_is32_q ? 3'd4 : 3'd2;
+            m_supv_q       <= (stk_seg_q.flags[10:9] != 2'd3);
+            mem_ret_q      <= stk_ret_q;
+            st_q           <= S_MEM_GO;
           end
 
           // ==================================================================
@@ -1894,9 +1944,9 @@ module sys_unit #(
             if (!pe_w || vm_w) begin
               seg_q[aux_sel_q].sel  <= sel;
               seg_q[aux_sel_q].base <= {12'd0, sel, 4'd0};
-              if (aux_sel_q == SEG_SS) int_shadow_q <= 2'd1;
+              if (aux_sel_q == SEG_SS) int_shadow_q <= noyng_q ? 2'd2 : 2'd1;
               cur_esp_q   <= stk_sp_q;
-              fin_redir_q <= 1'b1;
+              fin_redir_q <= !noyng_q;
               st_q        <= S_WRITE_ESP;
             end else if (sel[15:2] == 14'd0) begin
               if (aux_sel_q == SEG_SS) begin
@@ -1907,7 +1957,7 @@ module sys_unit #(
               end else begin
                 seg_q[aux_sel_q] <= '{sel: sel, base: 32'd0, limit_raw: 20'd0, flags: 16'd0};
                 cur_esp_q   <= stk_sp_q;
-                fin_redir_q <= 1'b1;
+                fin_redir_q <= !noyng_q;
                 st_q        <= S_WRITE_ESP;
               end
             end else begin
@@ -1972,11 +2022,13 @@ module sys_unit #(
 
           S_LOAD_SEG_FIN: begin
             seg_q[aux_sel_q] <= cand_ss_q;
-            if (aux_sel_q == SEG_SS) begin
-              int_shadow_q <= 2'd1;
-            end
-            fin_redir_q <= (aux_sel_q == SEG_SS) || (op_q == SYS_LOAD_FAR) || upd_esp_q ||
-                           (cand_ss_q != seg_q[aux_sel_q]);
+            // Alone in the ROB (dispatch is held behind segment loads): no younger uop has used the old
+            // segment/ESP, so only a changed SS.B (decode context) still needs the flush.
+            if (aux_sel_q == SEG_SS)
+              int_shadow_q <= (noyng_q && (cand_ss_q.flags[7] == seg_q[SEG_SS].flags[7])) ? 2'd2 : 2'd1;
+            fin_redir_q <= noyng_q ? ((aux_sel_q == SEG_SS) && (cand_ss_q.flags[7] != seg_q[SEG_SS].flags[7]))
+                                   : ((aux_sel_q == SEG_SS) || (op_q == SYS_LOAD_FAR) || upd_esp_q ||
+                                      (cand_ss_q != seg_q[aux_sel_q]));
             if (op_q == SYS_LOAD_FAR) begin
               wb_gpr_we   <= 1'b1;
               wb_gpr_idx  <= treg_q;
@@ -3487,7 +3539,14 @@ module sys_unit #(
             wb_gpr_we   <= 1'b1;
             wb_gpr_idx  <= 3'd4; // ESP
             wb_gpr_data <= cur_esp_q;
-            st_q        <= S_FINISH;
+            done           <= 1'b1;
+            done_redirect  <= fin_redir_c;
+            done_eip       <= fin_eip_q;
+            done_inval_uc  <= fin_inval_q;
+            done_flush_bpu <= fin_bpu_q;
+            done_set_halt  <= fin_halt_q;
+            seg_chk_done_q <= 1'b0;
+            st_q           <= S_IDLE;
           end
 
           S_AAM_DIV: begin
@@ -3521,14 +3580,13 @@ module sys_unit #(
 
           S_FINISH: begin
             done           <= 1'b1;
-            done_redirect  <= fin_redir_q;
+            done_redirect  <= fin_redir_c;
             done_eip       <= fin_eip_q;
             done_inval_uc  <= fin_inval_q;
             done_flush_bpu <= fin_bpu_q;
             done_set_halt  <= fin_halt_q;
             st_q           <= S_IDLE;
-      seg_chk_done_q <= 1'b0;
-      seg_chk_fault_q <= 1'b0;
+            seg_chk_done_q <= 1'b0;
           end
 
           default: st_q <= S_IDLE;

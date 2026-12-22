@@ -240,7 +240,7 @@ module x86_k62_top #(
   logic               l1d_ic_checked, l1d_ic_hit_ack;
   logic [255:0]       l1d_ic_rdata;
   logic               smc_full_flush, smc_uc_inval, st_ready_smc, sq_smc_inval;
-  logic               uc_ctx_switch;
+  logic               uc_ctx_switch, sys_req_no_younger;
   logic [6:0]         bpu_ctx_gen;
   logic [ROB_SIZE-1:0] sq_smc_rob_mask;
 
@@ -481,7 +481,7 @@ module x86_k62_top #(
     SM_LD_DONE = 3'd5
   } sm_st_t;
   sm_st_t      sm_st_q;
-  logic [31:0] br_rdata_q;
+  logic [31:0] br_rdata_q, br_rdata_hi_q;
   logic        sys_l1d_ld_req, sys_l1d_st_req, br_ack;
   wire         eff_sys_mode  = SYS_MODE_CONST  ? SYS_MODE_VAL : sys_mode;
   wire         eff_init_we   = ENABLE_INIT_DBG ? init_we      : 1'b0;
@@ -577,7 +577,8 @@ module x86_k62_top #(
         end
         SM_LD_S1: begin
           if (l1d_ld_resp_valid && l1d_ld_resp_hit) begin
-            br_rdata_q <= l1d_ld_resp_rdata;
+            br_rdata_q    <= l1d_ld_resp_rdata;
+            br_rdata_hi_q <= l1d_ld_resp_rdata64[63:32];
             sm_st_q    <= SM_LD_DONE;
           end else begin
             sm_st_q    <= SM_LD_MISS;
@@ -855,6 +856,7 @@ module x86_k62_top #(
     .req_imm(sys_req_imm),
     .req_pc(sys_req_pc),
     .req_next_pc(sys_req_next_pc),
+    .req_no_younger(sys_req_no_younger),
     .arch_gpr(arch_regs),
     .arch_spazo_cf(arch_spazo_cf),
     .arch_fpcw(arch_fpcw),
@@ -879,6 +881,8 @@ module x86_k62_top #(
     .mem_be(sys_mem_be),
     .mem_ack(sys_mem_ack),
     .mem_rdata(sys_mem_rdata),
+    .mem_rdata_hi(br_rdata_hi_q),
+    .mem_rd64_ok(!sys_mem_mmio_req),
     .mmu_flush_all(sys_mmu_flush_all),
     .mmu_flush_global(sys_mmu_flush_global),
     .mmu_invlpg_en(sys_mmu_invlpg_en),
@@ -1131,6 +1135,7 @@ module x86_k62_top #(
     .smc_full_flush_out(smc_full_flush),
     .smc_uc_inval_out(smc_uc_inval),
     .uc_ctx_switch_out(uc_ctx_switch),
+    .sys_req_no_younger(sys_req_no_younger),
     .bpu_mode_flush_out(bpu_mode_flush),
     .bpu_arch_restore_out(bpu_arch_restore),
     .ret_br_valid_out(ret_br_valid),

@@ -48,3 +48,4 @@ fpga/ip/
 # OS junk
 .DS_Store
 Thumbs.db
+.build/

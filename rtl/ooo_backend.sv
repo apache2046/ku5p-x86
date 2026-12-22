@@ -97,6 +97,7 @@ module ooo_backend #(
   output logic                             smc_full_flush_out,
   output logic                             smc_uc_inval_out,
   output logic                             uc_ctx_switch_out,
+  output logic                             sys_req_no_younger, // launched op is alone in the ROB (dispatch held behind it)
   output logic                             bpu_mode_flush_out,
   output logic                             bpu_arch_restore_out,
   output logic                             ret_br_valid_out,
@@ -1021,6 +1022,8 @@ module ooo_backend #(
   assign mmu_dw_is_cross = mmu_dw_cross_q;
   assign sys_req_pf_cr2  = sys_u_req_pf_cr2_q;
   assign dbg_step_done = step_done_q && !ret_q[0].valid && !ret_q[1].valid && !ret_q[2].valid;
+  logic        sys_u_noyng_q;
+  assign       sys_req_no_younger = sys_u_noyng_q;
   logic        sys_u_active_q, sys_u_is_exc_intr_q, sys_u_is_temp_io_q, sys_u_is_temp_in_q, sys_u_in_merge_q, sys_u_is_popf_q;
   logic [ROB_BITS-1:0] sys_u_rob_idx_q;
   logic [PRF_BITS-1:0] sys_u_prd_q;
@@ -2262,6 +2265,9 @@ module ooo_backend #(
   logic [2:0] alu_r0_q, alu_r1_q, alu_r2_q;
 
   // Step 10a: Per-lane static decode & unconditional prefix sums (parallel!)
+  logic       ser_pend_q;       // a segment-load uop is in the ROB: hold dispatch until it completes
+  logic       sys_u_is_ser_q;
+  logic [2:0] p_ser;
   logic [2:0] p_val, p_prd, p_prd2, p_flg, p_cf, p_fprd, p_fpcc, p_fpcw, p_ckpt, p_ld, p_st;
   logic [1:0] p_nprd [0:2];
   logic [2:0] p_route [0:2];
@@ -2362,6 +2368,7 @@ module ooo_backend #(
       p_fpcc[k]   = uq_in[k].fp_writes_cc;
       p_fpcw[k]   = uq_meta_in[k].is_fldcw;
       p_ckpt[k]   = uq_meta_in[k].is_ckpt;
+      p_ser[k]    = uq_meta_in[k].is_ser;
       p_ld[k]     = (uq_meta_in[k].qtype == 4'd2);
       p_st[k]     = (uq_meta_in[k].qtype == 4'd5) && (uq_in[k].cc != 4'd15);
       p_route[k]  = uq_meta_in[k].qtype[3]
@@ -2449,7 +2456,8 @@ module ooo_backend #(
                    (cum_iqs[k]   <= iqs_cap)    &&
                    (cum_iqf0[k]  <= iqf0_cap)   &&
                    (cum_iqf1[k]  <= iqf1_cap)   &&
-                   (cum_cf[k]    <= cffl_cap);
+                   (cum_cf[k]    <= cffl_cap)   &&
+                   !ser_pend_q && !((k >= 1) && p_ser[0]) && !((k == 2) && p_ser[1]);
       lane_ok[k] = ok_g0_v[k] && ok_g1_v[k] && ok_g2_v[k];
     end
 
@@ -3089,6 +3097,9 @@ module ooo_backend #(
       sys_u_active_q     <= 1'b0;
       sys_u_is_exc_intr_q<= 1'b0;
       sys_u_is_temp_io_q <= 1'b0;
+      sys_u_is_ser_q     <= 1'b0;
+      sys_u_noyng_q      <= 1'b0;
+      ser_pend_q         <= 1'b0;
       sys_u_is_temp_in_q <= 1'b0;
       sys_u_in_merge_q   <= 1'b0;
       sys_u_rob_idx_q    <= '0;
@@ -3770,6 +3781,10 @@ module ooo_backend #(
         in_atomic_ret_q <= ret_next_mid_insn && (in_atomic_ret_q || scan_ok_q || ret_inline4_c);
       end
 
+      if (init_we || do_flush)                                                 ser_pend_q <= 1'b0;
+      else if ((disp_accept[0] && p_ser[0]) || (disp_accept[1] && p_ser[1]) ||
+               (disp_accept[2] && p_ser[2]))                                   ser_pend_q <= 1'b1;
+      else if (sys_unit_done && sys_u_is_ser_q)                                ser_pend_q <= 1'b0;
       sys_u_req_v_q <= 1'b0;
       if (init_we || do_flush || sys_u_launch_any || mmu_dw_launch)
         sys_quiesce_q <= 1'b0;
@@ -3835,6 +3850,8 @@ module ooo_backend #(
         sys_u_req_npc_q   <= rob_h0.next_pc;
         sys_u_req_ehas_q  <= 1'b0;
         sys_u_is_popf_q   <= 1'b0;
+        sys_u_is_ser_q    <= 1'b0;
+        sys_u_noyng_q     <= (rob_cnt == (ROB_BITS+1)'(1));
         if (sys_u_launch_intr) begin
           sys_u_req_subop_q   <= SYS_EXT_INTR;
           sys_u_req_imm_q     <= {26'd0, SYS_EXT_INTR};
@@ -3903,7 +3920,9 @@ module ooo_backend #(
           sys_u_req_eerr_q    <= 16'd0;
           sys_u_is_exc_intr_q <= 1'b0;
           sys_u_is_temp_io_q  <= (su_sub inside {SYS_CLI, SYS_STI, SYS_FNCLEX, SYS_FWAIT, SYS_MOV_TO_SEG}) ||
+                                 ((su_sub inside {SYS_POP_SEG, SYS_LOAD_FAR}) && (rob_cnt == (ROB_BITS+1)'(1))) ||
                                  su_popf_fast;
+          sys_u_is_ser_q      <= (su_sub inside {SYS_MOV_TO_SEG, SYS_POP_SEG, SYS_LOAD_FAR});
           sys_u_is_temp_in_q  <= 1'b0;
           sys_u_is_popf_q     <= su_popf_fast;
           sys_u_in_merge_q    <= 1'b0;
