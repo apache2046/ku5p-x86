@@ -5596,13 +5596,157 @@ idtr:
     print("  PASS  [W27] Descriptor cache coherence + REP under Windows segments + speculative divide + paired D-TLB misses")
 
 
+# ============================================================================
+# [W28] D-TLB misses around mispredicted branches: an older load misses the D-TLB in the very cycle in which the flush removes the
+#       younger load that is parked in front of it. 64 combinations of address and branch latency; the same code runs without
+#       paging first (reference sums). A lost parked load stops every later load and store (found on the board as a hang).
+# ============================================================================
+def test_w28_dtlb_park_vs_flush():
+    asm = PM32_PROLOG + r"""
+; VAR n, m: B (older load, address ready after n steps), a random branch (resolved after m steps), A (younger loads on both paths)
+%macro VAR 2
+    mov ecx, 60
+%%l:
+    imul ebx, ebx, 1103515245
+    add ebx, 12345
+    mov edi, ebx
+    shr edi, 11
+    and edi, 0x1FF000
+    mov esi, ebx
+    shr esi, 7
+    and esi, 0x1FF000
+%rep %1
+    lea esi, [esi+4]
+%endrep
+    mov edx, ebx
+    shr edx, 24
+%rep %2
+    add edx, 2
+%endrep
+    add ebp, [0x400000+esi]
+    test dl, 1
+    jnz %%x
+    add ebp, [0x400100+edi]
+    add ebp, [0x400180+edi]
+    jmp %%y
+%%x:
+    add ebp, [0x400200+edi]
+    xor ebp, [0x400280+edi]
+%%y:
+    mov [0x400300+edi], ebp
+    dec ecx
+    jnz %%l
+    mov eax, [sumi]
+    mov edx, [sump]
+    mov [edx+eax*4], ebp
+    inc dword [sumi]
+%endmacro
+
+start:
+    ENTER_PM32
+    mov dword [sump], 0x30000
+    call init
+    call run
+    ; page directory 0x40000, page tables 0x41000 / 0x42000: identity map of 8 MiB
+    mov edi, 0x40000
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    mov dword [0x40000], 0x00041007
+    mov dword [0x40004], 0x00042007
+    mov edi, 0x41000
+    mov eax, 7
+    mov ecx, 2048
+.pt: stosd
+    add eax, 0x1000
+    dec ecx
+    jnz .pt
+    mov eax, 0x40000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+    jmp .pg
+.pg:
+    mov dword [sump], 0x32000
+    call init
+    call run
+    mov esi, 0x30000
+    mov edi, 0x32000
+    mov ecx, 64
+    repe cmpsd
+    mov edx, 0x2801
+    jne fail
+    xor edx, edx
+    mov eax, 0xCAFE0028
+    EXIT_OK
+fail:
+    mov eax, 0xDEAD0028
+    EXIT_OK
+
+init:                                   ; the same data and the same random numbers for both passes
+    mov edi, 0x400000
+    mov eax, 0x9E3779B9
+    mov ecx, 512
+.i: mov [edi], eax
+    lea eax, [eax*5+0x1234567]
+    mov [edi+0x100], eax
+    lea eax, [eax*5+0x1234567]
+    mov [edi+0x180], eax
+    mov [edi+0x200], ecx
+    mov [edi+0x280], eax
+    mov dword [edi+0x300], 0
+%assign k 1
+%rep 7
+    mov [edi+k*4], eax
+%assign k k+1
+%endrep
+    add edi, 0x1000
+    dec ecx
+    jnz .i
+    mov dword [sumi], 0
+    ret
+
+run:
+    mov ebx, 0x12345678
+    xor ebp, ebp
+%assign n 0
+%rep 8
+%assign m 0
+%rep 8
+    VAR n, m
+%assign m m+1
+%endrep
+%assign n n+1
+%endrep
+    ret
+
+align 8
+sumi: dd 0
+sump: dd 0
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw 23
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w28_dtlb_park", asm, max_cycles=1500000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0028, f"W28 failed: {regs}\n{out}"
+    print("  PASS  [W28] D-TLB misses parked while a mispredicted branch flushes the younger one")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W27) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W28) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -5630,7 +5774,8 @@ def main():
     test_w25_v63_bpu_spectlb_io_l1d_hum()
     test_w26_v64_zero_flush_sys_and_rep_pred()
     test_w27_desc_cache_rep_segments_spec_div()
-    print("=== ALL 27/27 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w28_dtlb_park_vs_flush()
+    print("=== ALL 28/28 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

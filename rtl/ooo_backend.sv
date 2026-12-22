@@ -1570,7 +1570,7 @@ module ooo_backend #(
   wire        spec_st_flushed   = init_we || (do_flush && flush_mask[spec_st_q.u.rob_idx]);
   wire        ld_miss_elig      = agu_ld_tlb_miss && !agu_ld_cross && !exm_ld_from_spec_q && !exm_ld_flushed;
   wire        st_miss_elig      = agu_st_tlb_miss && !agu_st_cross && !agu_st_is_probe && !exm_st_from_spec_q && !exm_st_flushed;
-  wire        ld_park_take      = ld_miss_elig && !spec_ld_v_q;
+  wire        ld_park_take      = ld_miss_elig && !spec_ld_v_q && !spec_ld2_v_q;
   wire        st_park_take      = st_miss_elig && !spec_st_v_q;
   wire        ld_park2_take     = ld_miss_elig && spec_ld_v_q && !spec_ld2_v_q;
   wire        ld_spec_take      = ld_park_take || ld_park2_take;
@@ -3620,11 +3620,12 @@ module ooo_backend #(
       if (w3_v && wb_aux_q.set_rob_done) rob_done_v[wb_aux_q.rob_idx] <= 1'b1;
       // 1-cycle FF pipeline for rare AGU fault / TLB-miss / probe completion (incl. direct spec_ld/st S-TLB misses!)
       begin
-        logic ld_exm_exc_v, st_exm_exc_v, sld_miss_fire, sst_miss_fire;
+        logic ld_exm_exc_v, st_exm_exc_v, sld_miss_fire, sst_miss_fire, sld_free;
         ld_exm_exc_v  = exm_ld_q.valid && (agu_ld_fault || (agu_ld_tlb_miss && !ld_spec_take)) && !exm_ld_flushed;
         st_exm_exc_v  = exm_st_q.valid && (agu_st_fault || (agu_st_tlb_miss && !st_spec_take) || agu_st_is_probe) && !exm_st_flushed;
         sld_miss_fire = spec_ld_v_q && spec_ld_miss_q && !spec_ld_flushed && !ld_exm_exc_v;
         sst_miss_fire = spec_st_v_q && spec_st_miss_q && !spec_st_flushed && !st_exm_exc_v;
+        sld_free      = !spec_ld_v_q || spec_ld_flushed || sld_miss_fire || spec_ld_rdy_q; // slot 1 is empty or leaves
 
         agu_ld_exc_v_q     <= ld_exm_exc_v || sld_miss_fire;
         agu_ld_exc_rob_q   <= ld_exm_exc_v ? exm_ld_q.u.rob_idx : spec_ld_q.u.rob_idx;
@@ -3678,7 +3679,7 @@ module ooo_backend #(
           spec_ld2_sbase_px_q    <= exm_ld_sbase_p16_q;
           spec_ld2_len_m1_q      <= exm_ld_len_m1_q;
         end
-        if (!spec_ld_v_q) begin
+        if (!spec_ld_v_q && !spec_ld2_v_q) begin
           spec_ld_q             <= '{valid: 1'b1, u: exm_ld_q.u, v1: exm_ld_a, v2: exm_ld_b,
                                      vflg: 5'd0, vcf: 1'b0, byp1: 3'd0, byp2: 3'd0, bypf: 2'd0, bypc: 2'd0};
           spec_ld_va_q          <= agu_ld_lin_w;
@@ -3687,8 +3688,8 @@ module ooo_backend #(
           spec_ld_sbase_hi_p1_q <= exm_ld_sbase_hi_p1_q;
           spec_ld_sbase_px_q    <= exm_ld_sbase_p16_q;
           spec_ld_len_m1_q      <= exm_ld_len_m1_q;
-        end else if (spec_ld2_v_q && (spec_ld_flushed || sld_miss_fire || spec_ld_rdy_q)) begin
-          // Slot 1 leaves: slot 2 moves up
+        end else if (spec_ld2_v_q && sld_free) begin
+          // Slot 1 leaves, or was flushed in the cycle in which slot 2 was filled: slot 2 moves up
           spec_ld_q             <= spec_ld2_q;
           spec_ld_va_q          <= spec_ld2_va_q;
           spec_ld_imm_px_q      <= spec_ld2_imm_px_q;
@@ -3697,14 +3698,14 @@ module ooo_backend #(
           spec_ld_sbase_px_q    <= spec_ld2_sbase_px_q;
           spec_ld_len_m1_q      <= spec_ld2_len_m1_q;
         end
-        if (spec_ld2_v_q && (spec_ld2_flushed || spec_ld_flushed || sld_miss_fire || spec_ld_rdy_q))
+        if (spec_ld2_v_q && (spec_ld2_flushed || sld_free))
           spec_ld2_v_q <= 1'b0;
         else if (ld_park2_take)
           spec_ld2_v_q <= 1'b1;
-        if (spec_ld_v_q && (spec_ld_flushed || sld_miss_fire || spec_ld_rdy_q)) begin
+        if ((spec_ld_v_q || spec_ld2_v_q) && sld_free) begin
           // The page of slot 1 was just refilled: a slot 2 load to the same page replays at once, without its own probe
           spec_ld_v_q    <= spec_ld2_v_q && !spec_ld2_flushed;
-          spec_ld_rdy_q  <= spec_ld2_v_q && !spec_ld2_flushed && spec_ld2_same_pg && spec_ld_rdy_q && !spec_ld_flushed;
+          spec_ld_rdy_q  <= spec_ld2_v_q && !spec_ld2_flushed && spec_ld2_same_pg && spec_ld_v_q && spec_ld_rdy_q && !spec_ld_flushed;
           spec_ld_miss_q <= 1'b0;
         end else if (ld_park_take) begin
           spec_ld_v_q    <= 1'b1;
