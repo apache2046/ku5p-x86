@@ -1069,6 +1069,45 @@ def gen_mmx(rng, n_ops=110):
     lines += emit_epilogue_hash(128)
     return "\n".join(lines)
 
+# ---------------------------------------------------------------------------
+# Category 13: Short loops over 3 to 8 pages that share one set of the first-level data TLB (64 sets, 2 ways). Loads are ready at once, stores
+# wait for their data (x87, multiplications): younger loads run ahead and evict the translation of the older store. Nothing but the forward
+# progress rule of the TLB keeps such a loop going; with --sys half of the programs have no interrupts that would help by chance.
+# ---------------------------------------------------------------------------
+def gen_tlb_ways(rng):
+    lines = emit_header(rng, init_scratch=True)
+    n = rng.choice([3, 3, 3, 4, 4, 5, 6, 8]); s = rng.randrange(0x40); P = [0x100000 + 0x40000 * k + 0x1000 * s for k in range(n)]
+    lines += [f"mov eax, 0x{rng.getrandbits(32):08x}"]
+    for p in P:
+        lines += [f"mov edi, 0x{p:x}", "mov ecx, 32", f".f{p:x}:", "mov [edi], eax", "lea eax, [eax*4+eax+0x3039]", "add edi, 4", "dec ecx", f"jnz .f{p:x}"]
+        lines += [f"mov dword [0x{p + 0xffc:x}], eax", f"mov dword [0x{p + 0x1000:x}], ecx"]
+    lines += ["fninit", f"mov ebx, 0x{rng.getrandbits(32) | 1:08x}", "xor ebp, ebp"]
+    for lp in range(rng.randint(3, 6)):
+        lines += [f"mov dword [0x21f00], {rng.randint(8, 50)}", f"mov esi, 0x{rng.choice(P):x}", f"mov edi, 0x{rng.choice(P):x}", f".l{lp}:"]
+        def m(k=8):
+            o = rng.randrange(0, 128 // k) * k + (rng.randint(1, 3) if rng.random() < 0.08 and k > 1 else 0)
+            if rng.random() < 0.03: o = 0x1000 - k // 2                           # across the page boundary
+            return f"[{rng.choice([f'0x{rng.choice(P):x}'] * 3 + ['esi', 'edi'])}+0x{min(o, 0x1000 - k // 2):x}]"
+        for _ in range(rng.randint(2, 7)):
+            k = rng.choice(["fp", "fp", "fp", "fpd", "ld", "ld", "ld", "st", "rmw", "pushpop", "movs", "xchg", "cx8", "imul"])
+            if k == "fp":        lines += [f"fild dword {m(4)}", f"fild dword {m(4)}", rng.choice(["faddp st1", "fmulp st1", "fsubp st1"]), f"fistp qword {m(8)}"]
+            elif k == "fpd":     lines += [f"fild dword {m(4)}", "fabs", "fsqrt", f"fild dword {m(4)}", "fld1", "faddp st1", "fdivp st1", f"fstp {rng.choice(['qword ' + m(8), 'dword ' + m(4)])}"]
+            elif k == "ld":      lines += [f"{rng.choice(['add', 'xor', 'sub'])} ebp, {m(4)}" for _ in range(rng.randint(1, 4))]
+            elif k == "st":      lines += ["imul ebp, ebp, 0x01000193"] * rng.randint(0, 3) + [f"mov {m(4)}, ebp"]
+            elif k == "rmw":     lines += [f"add dword {m(4)}, ebp"]
+            elif k == "pushpop": lines += [f"push dword {m(4)}", f"pop dword {m(4)}"]
+            elif k == "movs":    lines += ["push esi", "push edi", f"add esi, {4 * rng.randrange(8)}", f"add edi, {4 * rng.randrange(8)}", "movsd", "pop edi", "pop esi"]
+            elif k == "xchg":    lines += ["mov eax, ebp", f"xchg eax, {m(4)}", "add ebp, eax"]
+            elif k == "cx8":     lines += ["mov eax, ebp", "mov edx, ebx", "mov ecx, ebp", f"cmpxchg8b {m(8)}", "xor ebp, edx"]
+            else:                lines += [f"imul eax, {m(4)}, 77", "add ebp, eax"]
+        if rng.random() < 0.4: lines += ["test ebp, 1", f"jz .s{lp}", f"mov esi, 0x{rng.choice(P):x}", f"xor ebp, {m(4)}", f".s{lp}:"]
+        lines += ["dec dword [0x21f00]", f"jnz .l{lp}"]
+    for p in P:
+        lines += [f"mov esi, 0x{p:x}", "mov ecx, 34", f".h{p:x}:", "xor ebp, [esi]", "imul ebp, ebp, 0x01000193", "add esi, 4", "dec ecx", f"jnz .h{p:x}", f"add ebp, [0x{p + 0xffc:x}]", f"xor ebp, [0x{p + 0x1000:x}]"]
+    lines += [f"mov [0x{SCRATCH_BASE:x}], ebp", "xor eax, eax", "mov edx, 0x123"]
+    lines += emit_epilogue_hash(4)
+    return "\n".join(lines)
+
 CATEGORIES = {
     "int_alu":         (gen_int_alu,         45),
     "mul_div":         (gen_muldiv,          35),
@@ -1082,6 +1121,7 @@ CATEGORIES = {
     "mem_conflict":    (gen_mem_conflict,    40),
     "tlb_storm":       (gen_tlb_storm,       40),
     "mmx":             (gen_mmx,             60),
+    "tlb_ways":        (gen_tlb_ways,        60),
 }
 
 # ---------------------------------------------------------------------------
@@ -1169,7 +1209,7 @@ pm: mov ax, 0x10
     xor ebp, ebp
     xor esi, esi
     xor edi, edi
-    push dword 0x202
+    push dword IFLAGS
     popfd
     jmp dword 0x08:0x10010
 
@@ -1237,9 +1277,9 @@ PT  equ 0x701000
 remap:
 """
 
-def sys_shim(seed):
+def sys_shim(seed, irq=True):
     rng = random.Random(seed ^ 0x5A5A)
-    head = f"%define RSEED 0x{rng.getrandbits(32) | 1:08x}\n%define DMIN {rng.choice([4, 8, 16, 32, 64])}\n"
+    head = f"%define RSEED 0x{rng.getrandbits(32) | 1:08x}\n%define DMIN {rng.choice([4, 8, 16, 32, 64])}\n%define IFLAGS {'0x202' if irq else '2'}\n"
     m = []
     if rng.random() < 0.75:                                   # scratch and stack pages anywhere in physical memory
         phys = rng.sample(range(0x900, 0x1000), 18)
@@ -1285,7 +1325,7 @@ def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True, sysmode=False):
         if sysmode:
             shim_f, prog_f = os.path.join(td, "shim"), os.path.join(td, "prog")
             assert asm_text.rstrip().endswith("hlt")
-            for f, s in ((shim_f, sys_shim(seed)), (prog_f, asm_text.rstrip()[:-3] + "cli\nout 0xF4, al\nhlt\n")):
+            for f, s in ((shim_f, sys_shim(seed, cat != "tlb_ways" or seed % 2 == 0)), (prog_f, asm_text.rstrip()[:-3] + "cli\nout 0xF4, al\nhlt\n")):
                 open(f + ".asm", "w").write(s)
                 p = subprocess.run(["nasm", "-f", "bin", f + ".asm", "-o", f + ".bin"], capture_output=True, text=True)
                 if p.returncode != 0:
