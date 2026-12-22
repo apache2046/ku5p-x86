@@ -1277,7 +1277,8 @@ module fetch_decode #(
   wire uc_f1_raw_req   = !rst && !redirect_valid && !uc_fill_busy &&
                          uc_mode_q && uc_f1_hit_eff && (uq_cnt <= 5'd6);
   wire uc_f1_can_req   = uc_f1_raw_req && !uc_bpu_override;
-  wire uc_f1_miss      = !rst && !redirect_valid && !uc_bpu_override && !uc_fill_busy &&
+  // A UC miss may start its L1I fetch while the last DEC line is still draining into the UC (saves 3-4 cycles per miss)
+  wire uc_f1_miss      = !rst && !redirect_valid && !uc_bpu_override &&
                          uc_mode_q && !uc_f1_hit_eff;
   assign uc_f1_read_en = uc_f1_raw_req;
 
@@ -1396,7 +1397,7 @@ module fetch_decode #(
       f1_pc_early_c = d2_nonbr_next_pc_w;
     end else if (uc_mode_q) begin
       if (uc_f1_raw_req)                     f1_pc_early_c = uc_f1_next_pc;
-      else if (!uc_fill_busy && !uc_f1_hit_eff && !l1i_miss_busy && if_tlb_ok)
+      else if (!uc_f1_hit_eff && !l1i_miss_busy && if_tlb_ok)
                                              f1_pc_early_c = f1_next_pc;
     end else begin
       if (l1i_f2_valid && f2_meta_valid && !l1i_f2_hit)
