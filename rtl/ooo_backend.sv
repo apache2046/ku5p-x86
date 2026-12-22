@@ -1957,9 +1957,9 @@ module ooo_backend #(
   logic       sel0_v, sel1_v, sel2_v, sel_ld_v, sel_st_v, self0_v, self1_v;
   logic       pk_alu0_v, pk_alu1_v, pk_alu2_v, pk_ld_v, pk_st_v, pk_f0_v, pk_f1_v;
   logic [2:0] pk_alu0_i, pk_alu1_i, pk_alu2_i, pk_ld_i, pk_st_i;
-  logic [1:0] pk_f0_i, pk_f1_i;
+  logic [2:0] pk_f0_i, pk_f1_i;
   logic [2:0] sel0_i, sel1_i, sel2_i, sel_ld_i, sel_st_i;
-  logic [1:0] self0_i, self1_i;
+  logic [2:0] self0_i, self1_i;
 
   function automatic logic is_div_op(input uop_op_t o);
     return (o inside {UOP_DIV_PREP, UOP_DIV_Q, UOP_IDIV_Q, UOP_DIV_R, UOP_IDIV_R,
@@ -2208,10 +2208,10 @@ module ooo_backend #(
   // 9. Free-Slot Counters & 3-Slot Finders for Split IQs (C12: 2-LUT popcount + parallel lsb8/msb8!)
   // --------------------------------------------------------------------------
   logic [3:0] iq0_free, iq1_free, iq2_free, iql_free, iqs_free;
-  logic [2:0] iqf0_free, iqf1_free;
+  logic [3:0] iqf0_free, iqf1_free;
   logic [2:0] iq0_fslot [0:2], iq1_fslot [0:2], iq2_fslot [0:2];
   logic [2:0] iql_fslot [0:2], iqs_fslot [0:2];
-  logic [1:0] iqf0_fslot [0:2], iqf1_fslot [0:2];
+  logic [2:0] iqf0_fslot [0:2], iqf1_fslot [0:2];
 
   function automatic logic [3:0] popcnt8(input logic [7:0] m);
     logic [2:0] lo, hi;
@@ -2246,9 +2246,9 @@ module ooo_backend #(
 
   always_comb begin
     logic [7:0] m0, m1, m2, ml, ms;
-    logic [3:0] mf0, mf1;
+    logic [7:0] mf0, mf1;
     logic [8:0] f0, f1, f2, fl, fs;
-    logic [5:0] ff0, ff1;
+    logic [8:0] ff0, ff1;
     for (int i = 0; i < 8; i++) begin
       m0[i]  = !iq_alu0[i].valid;
       m1[i]  = !iq_alu1[i].valid;
@@ -2262,17 +2262,17 @@ module ooo_backend #(
     end
     iq0_free  = popcnt8(m0);  iq1_free  = popcnt8(m1);  iq2_free  = popcnt8(m2);
     iql_free  = popcnt8(ml);  iqs_free  = popcnt8(ms);
-    iqf0_free = popcnt4(mf0); iqf1_free = popcnt4(mf1);
+    iqf0_free = popcnt8(mf0); iqf1_free = popcnt8(mf1);
     f0  = find_fslots3(m0);  f1  = find_fslots3(m1);  f2  = find_fslots3(m2);
     fl  = find_fslots3(ml);  fs  = find_fslots3(ms);
-    ff0 = find_fslots3_4(mf0); ff1 = find_fslots3_4(mf1);
+    ff0 = find_fslots3(mf0); ff1 = find_fslots3(mf1);
     iq0_fslot[0]  = f0[2:0];  iq0_fslot[1]  = f0[5:3];  iq0_fslot[2]  = f0[8:6];
     iq1_fslot[0]  = f1[2:0];  iq1_fslot[1]  = f1[5:3];  iq1_fslot[2]  = f1[8:6];
     iq2_fslot[0]  = f2[2:0];  iq2_fslot[1]  = f2[5:3];  iq2_fslot[2]  = f2[8:6];
     iql_fslot[0]  = fl[2:0];  iql_fslot[1]  = fl[5:3];  iql_fslot[2]  = fl[8:6];
     iqs_fslot[0]  = fs[2:0];  iqs_fslot[1]  = fs[5:3];  iqs_fslot[2]  = fs[8:6];
-    iqf0_fslot[0] = ff0[1:0]; iqf0_fslot[1] = ff0[3:2]; iqf0_fslot[2] = ff0[5:4];
-    iqf1_fslot[0] = ff1[1:0]; iqf1_fslot[1] = ff1[3:2]; iqf1_fslot[2] = ff1[5:4];
+    iqf0_fslot[0] = ff0[2:0]; iqf0_fslot[1] = ff0[5:3]; iqf0_fslot[2] = ff0[8:6];
+    iqf1_fslot[0] = ff1[2:0]; iqf1_fslot[1] = ff1[5:3]; iqf1_fslot[2] = ff1[8:6];
   end
 
   // --------------------------------------------------------------------------
@@ -2358,7 +2358,7 @@ module ooo_backend #(
     return {a2, a1, a0};
   endfunction
   logic [23:0] tg_alu0, tg_alu1, tg_alu2, tg_ld, tg_st;
-  logic [11:0] tg_f0, tg_f1;
+  logic [23:0] tg_f0, tg_f1;
   logic [7:0]  vv_alu0, vv_alu1, vv_alu2, vv_ld, vv_st;
   logic [IQ_FP_SZ-1:0] vv_f0, vv_f1;
   always_comb begin
@@ -2377,8 +2377,8 @@ module ooo_backend #(
     tg_alu2 = slot_tgt8(r2, iq2_fslot[0], iq2_fslot[1], iq2_fslot[2]);
     tg_ld   = slot_tgt8(rl, iql_fslot[0], iql_fslot[1], iql_fslot[2]);
     tg_st   = slot_tgt8(rs, iqs_fslot[0], iqs_fslot[1], iqs_fslot[2]);
-    tg_f0   = slot_tgt4(rf0, iqf0_fslot[0], iqf0_fslot[1], iqf0_fslot[2]);
-    tg_f1   = slot_tgt4(rf1, iqf1_fslot[0], iqf1_fslot[1], iqf1_fslot[2]);
+    tg_f0   = slot_tgt8(rf0, iqf0_fslot[0], iqf0_fslot[1], iqf0_fslot[2]);
+    tg_f1   = slot_tgt8(rf1, iqf1_fslot[0], iqf1_fslot[1], iqf1_fslot[2]);
     for (int i = 0; i < 8; i++) begin
       vv_alu0[i] = iq_alu0[i].valid; vv_alu1[i] = iq_alu1[i].valid; vv_alu2[i] = iq_alu2[i].valid;
       vv_ld[i]   = iq_ld[i].valid;   vv_st[i]   = iq_st[i].valid;
@@ -2398,8 +2398,8 @@ module ooo_backend #(
   iq_age_pick #(.N(8), .IB(3)) u_age_alu2 (.clk(clk), .valid(vv_alu2), .m0(tg_alu2[7:0]), .m1(tg_alu2[15:8]), .m2(tg_alu2[23:16]), .cand(alu2_cand), .v(pk_alu2_v), .idx(pk_alu2_i), .ser(8'(0)), .ser_old(unused_so_alu2));
   iq_age_pick #(.N(8), .IB(3)) u_age_ld   (.clk(clk), .valid(vv_ld),   .m0(tg_ld[7:0]),   .m1(tg_ld[15:8]),   .m2(tg_ld[23:16]),   .cand(ld_cand),   .v(pk_ld_v),   .idx(pk_ld_i), .ser(8'(0)), .ser_old(unused_so_ld));
   iq_age_pick #(.N(8), .IB(3)) u_age_st   (.clk(clk), .valid(vv_st),   .m0(tg_st[7:0]),   .m1(tg_st[15:8]),   .m2(tg_st[23:16]),   .cand(st_cand),   .v(pk_st_v),   .idx(pk_st_i), .ser(8'(0)), .ser_old(unused_so_st));
-  iq_age_pick #(.N(IQ_FP_SZ), .IB(2)) u_age_f0 (.clk(clk), .valid(vv_f0), .m0(tg_f0[3:0]), .m1(tg_f0[7:4]), .m2(tg_f0[11:8]), .cand(fp0_cand), .v(pk_f0_v), .idx(pk_f0_i), .ser(IQ_FP_SZ'(0)), .ser_old(unused_so_f0));
-  iq_age_pick #(.N(IQ_FP_SZ), .IB(2)) u_age_f1 (.clk(clk), .valid(vv_f1), .m0(tg_f1[3:0]), .m1(tg_f1[7:4]), .m2(tg_f1[11:8]), .cand(fp1_cand), .v(pk_f1_v), .idx(pk_f1_i), .ser(IQ_FP_SZ'(0)), .ser_old(unused_so_f1));
+  iq_age_pick #(.N(IQ_FP_SZ), .IB(3)) u_age_f0 (.clk(clk), .valid(vv_f0), .m0(tg_f0[7:0]), .m1(tg_f0[15:8]), .m2(tg_f0[23:16]), .cand(fp0_cand), .v(pk_f0_v), .idx(pk_f0_i), .ser(IQ_FP_SZ'(0)), .ser_old(unused_so_f0));
+  iq_age_pick #(.N(IQ_FP_SZ), .IB(3)) u_age_f1 (.clk(clk), .valid(vv_f1), .m0(tg_f1[7:0]), .m1(tg_f1[15:8]), .m2(tg_f1[23:16]), .cand(fp1_cand), .v(pk_f1_v), .idx(pk_f1_i), .ser(IQ_FP_SZ'(0)), .ser_old(unused_so_f1));
 
   // Compact clamped free counts — C6: ROB & all 6 FL counts are PURE FFs!
   wire [2:0] rob_cap    = rob_cap_q;
@@ -2416,8 +2416,8 @@ module ooo_backend #(
   wire [1:0] iq2_cap    = (|iq2_free[3:2])               ? 2'd3 : iq2_free[1:0];
   wire [1:0] iql_cap    = (|iql_free[3:2])               ? 2'd3 : iql_free[1:0];
   wire [1:0] iqs_cap    = (|iqs_free[3:2])               ? 2'd3 : iqs_free[1:0];
-  wire [1:0] iqf0_cap   = iqf0_free[2]                   ? 2'd3 : iqf0_free[1:0];
-  wire [1:0] iqf1_cap   = iqf1_free[2]                   ? 2'd3 : iqf1_free[1:0];
+  wire [1:0] iqf0_cap   = (iqf0_free[3] || iqf0_free[2]) ? 2'd3 : iqf0_free[1:0];
+  wire [1:0] iqf1_cap   = (iqf1_free[3] || iqf1_free[2]) ? 2'd3 : iqf1_free[1:0];
 
   always_comb begin
     for (int k = 0; k < 3; k++) begin
@@ -5247,7 +5247,7 @@ module ooo_backend #(
             logic h0, h1, h2, m0, m1, m2, we;
             logic [1:0] sel;
             // IQ_FP0
-            h0 = (iqf0_fslot[0] == 2'(s)); h1 = (iqf0_fslot[1] == 2'(s)); h2 = (iqf0_fslot[2] == 2'(s));
+            h0 = (iqf0_fslot[0] == 3'(s)); h1 = (iqf0_fslot[1] == 3'(s)); h2 = (iqf0_fslot[2] == 3'(s));
             m0 = rf0[0] && h0;
             m1 = rf0[1] && (rf0[0] ? h1 : h0);
             m2 = rf0[2] && ((rf0[0] && rf0[1]) ? h2 : (rf0[0] || rf0[1]) ? h1 : h0);
@@ -5266,7 +5266,7 @@ module ooo_backend #(
               iq_fp0[s].is_ds    <= 1'b0;
             end
             // IQ_FP1
-            h0 = (iqf1_fslot[0] == 2'(s)); h1 = (iqf1_fslot[1] == 2'(s)); h2 = (iqf1_fslot[2] == 2'(s));
+            h0 = (iqf1_fslot[0] == 3'(s)); h1 = (iqf1_fslot[1] == 3'(s)); h2 = (iqf1_fslot[2] == 3'(s));
             m0 = rf1[0] && h0;
             m1 = rf1[1] && (rf1[0] ? h1 : h0);
             m2 = rf1[2] && ((rf1[0] && rf1[1]) ? h2 : (rf1[0] || rf1[1]) ? h1 : h0);

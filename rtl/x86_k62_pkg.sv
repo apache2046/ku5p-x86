@@ -30,7 +30,7 @@ package x86_k62_pkg;
   localparam int unsigned IQ_ALU0_SZ  = 8;
   localparam int unsigned IQ_ALU1_SZ  = 8;
   localparam int unsigned IQ_ALU2_SZ  = 8;
-  localparam int unsigned IQ_FP_SZ    = 4;
+  localparam int unsigned IQ_FP_SZ    = 8;
   localparam int unsigned LQ_SIZE     = 16;
   localparam int unsigned LQ_BITS     = 4;
   localparam int unsigned SQ_SIZE     = 16;
