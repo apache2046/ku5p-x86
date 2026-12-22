@@ -1039,6 +1039,7 @@ module x86_k62_top #(
     .flush_global(init_we || sys_mmu_flush_global),
     .invlpg_en(sys_mmu_invlpg_en),
     .invlpg_vaddr(sys_mmu_invlpg_vaddr),
+    .ret_insn(ret_insn_pulse),
     .if_vaddr(mmu_if_vaddr),
     .if_utlb_hit(mmu_if_utlb_hit),
     .if_paddr(mmu_if_paddr),

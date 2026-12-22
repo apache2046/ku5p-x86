@@ -74,6 +74,7 @@ module mmu_tlb (
   input  logic [31:0] dw_vaddr,
   input  logic        dw_is_wr,
   input  logic        dw_is_cross,
+  input  logic        ret_insn,       // an instruction retires in this clock
   output logic        dw_busy,
   output logic        dw_done,        // 1-cycle pulse (succeeded or faulted)
   output logic        dw_fault,       // 1 with dw_done -> #PF!
@@ -147,6 +148,7 @@ module mmu_tlb (
   logic [L1T_BITS-1:0] l1t_scrub_i_q;
   // Registered install port (S-TLB hit / PTW commit -> next cycle LUTRAM write)
   logic                ins_i_q, ins_d_q;
+  logic                ins_dw_q;                // ... for the instruction at the ROB head
   logic [19:0]         ins_vpn_q, ins_pfn_q;
   logic                ins_u_q, ins_rw_q, ins_dty_q;
   // 1-cycle lagged hit tracking for LRU (0 ps on the EXM / F1 paths)
@@ -438,9 +440,38 @@ module mmu_tlb (
   wire                 ix_h1     = (ix_t1.ep == l1t_ep_q) && (ix_t1.tag == ins_vpn_q[19 -: L1T_TAG]);
   wire                 ix_v0     = (ix_t0.ep == l1t_ep_q);
   wire                 ix_v1     = (ix_t1.ep == l1t_ep_q);
+  // Forward progress: after a walk at the ROB head everything starts again there, and younger loads that run ahead could evict the new entry
+  // before the head instruction (a store waits for its data) gets to use it, every time. So the entries of the last two walks stay until an
+  // instruction has retired: nothing else replaces them.
+  logic [1:0]          pr_v_q, pr_w_q;
+  logic [L1T_BITS-1:0] pr_i_q [0:1];
+  logic                prog_q;
+  wire [1:0]           pr_m      = {pr_v_q[1] && (pr_i_q[1] == ins_i), pr_v_q[0] && (pr_i_q[0] == ins_i)} & {2{ins_d_q}};
+  wire                 pr_0      = |(pr_m & ~pr_w_q);      // way 0 of this set is held
+  wire                 pr_1      = |(pr_m &  pr_w_q);
+  wire                 ins_lru   = ins_d_q ? dt_lru_q[ins_i] : it_lru_q[ins_i];
   wire                 ins_way   = ix_h0 ? 1'b0 : ix_h1 ? 1'b1 : !ix_v0 ? 1'b0 : !ix_v1 ? 1'b1 :
-                                   (ins_d_q ? dt_lru_q[ins_i] : it_lru_q[ins_i]);
-  wire                 ins_go    = (ins_i_q || ins_d_q) && !l1t_flush && !l1t_scrub_q;
+                                   (pr_0 && !pr_1) ? 1'b1 : (pr_1 && !pr_0) ? 1'b0 : ins_lru;
+  wire                 ins_full  = pr_0 && pr_1 && !ix_h0 && !ix_h1 && !ins_dw_q;
+  wire                 ins_go    = (ins_i_q || (ins_d_q && !ins_full)) && !l1t_flush && !l1t_scrub_q;
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      pr_v_q    <= 2'b00;
+      pr_w_q    <= 2'b00;
+      pr_i_q[0] <= '0;
+      pr_i_q[1] <= '0;
+      prog_q    <= 1'b0;
+    end else begin
+      prog_q <= ret_insn;
+      if (l1t_flush || l1t_scrub_q || prog_q) pr_v_q <= 2'b00;
+      if (ins_go && ins_d_q && ins_dw_q && !(ins_way ? pr_1 : pr_0)) begin
+        pr_v_q    <= {pr_v_q[0] && !prog_q, 1'b1};
+        pr_w_q    <= {pr_w_q[0], ins_way};
+        pr_i_q[1] <= pr_i_q[0];
+        pr_i_q[0] <= ins_i;
+      end
+    end
+  end
   wire [L1T_BITS-1:0]  l1t_wi    = l1t_scrub_q ? l1t_scrub_i_q : ins_i;
   wire l1t_tag_t       l1t_wt    = l1t_scrub_q ? '0 : '{ep: l1t_ep_q, tag: ins_vpn_q[19 -: L1T_TAG], u: ins_u_q};
   wire l1t_dat_t       l1t_wd    = '{rw: ins_rw_q, d: ins_dty_q, pfn: ins_pfn_q, pfn_p1: ins_pfn_q + 20'd1};
@@ -604,6 +635,7 @@ module mmu_tlb (
       fl4m_q           <= 1'b0;
       ins_i_q          <= 1'b0;
       ins_d_q          <= 1'b0;
+      ins_dw_q         <= 1'b0;
       if_chk_v_q       <= 1'b0;
       if_chk_va_q      <= 32'd0;
       if_mreq_q        <= 1'b0;
@@ -667,6 +699,7 @@ module mmu_tlb (
       // L1 TLB install port: 1-cycle valid pulses (set below), free-running payload
       ins_i_q <= 1'b0;
       ins_d_q <= 1'b0;
+      ins_dw_q <= 1'b0;
       fl4m_q  <= 1'b0;
 
       // Background 2048-cycle S-TLB scrub (only on reset, G-flush w/ globals, or 15th CR3 wrap!)
@@ -828,6 +861,7 @@ module mmu_tlb (
             stlb_saved_plru_q <= stlb_rplru_q;
             if (!w_cross_q && stlb_dw_ok_c) begin
               ins_d_q             <= 1'b1;
+              ins_dw_q            <= 1'b1;
               dw_done             <= 1'b1;
               dw_busy_q           <= 1'b0;
               pw_q                <= PW_IDLE;
@@ -856,6 +890,7 @@ module mmu_tlb (
             if (stlb_dw_ok_c) begin
               cross_entry_t ce;
               ins_d_q             <= 1'b1;
+              ins_dw_q            <= 1'b1;
               ce                  = '{valid: 1'b1, vpn0: w_vaddr_q[31:12], pfn1: stlb_e_c.pfn,
                                       u1: stlb_e_c.u, rw1: stlb_e_c.rw, d1: stlb_e_c.d};
               if (cross_exist_c) cross_q[cross_exist_i_c] <= ce;
@@ -1285,7 +1320,7 @@ module mmu_tlb (
               if (cli_q == CLI_IF) begin
                 ins_i_q <= 1'b1;
               end else begin
-                if (cli_q == CLI_DW) ins_d_q <= 1'b1;
+                if (cli_q == CLI_DW) begin ins_d_q <= 1'b1; ins_dw_q <= 1'b1; end
                 if (w_cross_q) begin
                   cross_entry_t ce;
                   ce = '{valid: 1'b1, vpn0: w_vaddr_q[31:12], pfn1: p1_pfn_q,
