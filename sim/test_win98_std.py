@@ -6608,13 +6608,178 @@ idtr:
     print("  PASS  [W33] renamed segment registers: stack size switches, late descriptor stores, shared FPU control pool, precise faults, far returns")
 
 
+# ============================================================================
+# [W34] REP MOVSD between two segments with different bases whose linear ranges overlap by every distance from -24 to +24 bytes, forward and
+#       backward, the source through DS or an FS override: the fast path (4 dwords read, then 4 written) must see the overlap in the linear
+#       addresses. Reference: the same copy with single MOVs on the same data.
+# ============================================================================
+def test_w34_rep_movs_overlap_across_segments():
+    asm = PM32_PROLOG + r"""
+%define BUF   0x30000
+%define SAVE  0x32000
+%define N     37
+start:
+    ENTER_PM32
+    cld
+    xor edx, edx                    ; errors
+    mov dword [ss:0x2F000], -24     ; k
+.k:
+    ; FS = DS(copy) = 0x18: base BUF + k; ES = 0x20: base BUF - 0x100
+    mov eax, [ss:0x2F000]
+    add eax, BUF
+    mov [ss:gdt + 0x18 + 2], ax
+    shr eax, 16
+    mov [ss:gdt + 0x18 + 4], al
+    mov [ss:gdt + 0x18 + 7], ah
+    mov dword [ss:0x2F004], 0       ; variant: bit 0 = DF, bit 1 = through DS
+.v:
+    call init
+    ; the reference: single moves
+    call setup
+    mov ebx, 4
+    test byte [ss:0x2F004], 1
+    jz .r
+    neg ebx
+.r: mov eax, [fs:esi]
+    mov [es:edi], eax
+    add esi, ebx
+    add edi, ebx
+    dec ecx
+    jnz .r
+    mov [ss:0x2F008], esi
+    mov [ss:0x2F00C], edi
+    call save
+    call init
+    ; the string instruction
+    call setup
+    test byte [ss:0x2F004], 1
+    jz .up
+    std
+.up:
+    test byte [ss:0x2F004], 2
+    jnz .ds
+    fs rep movsd
+    jmp .done
+.ds:
+    rep movsd
+.done:
+    cld
+    test ecx, ecx
+    jz .c0
+    inc edx
+.c0:
+    cmp esi, [ss:0x2F008]
+    je .c1
+    inc edx
+.c1:
+    cmp edi, [ss:0x2F00C]
+    je .c2
+    inc edx
+.c2:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ecx, 0x800 / 4
+    xor esi, esi
+.cmp:
+    mov eax, [BUF + esi*4]
+    cmp eax, [SAVE + esi*4]
+    je .same
+    inc edx
+    test edi, edi
+    jz .same
+    mov eax, [ss:0x2F000]
+    mov [ss:0x2F010], eax           ; the last k and variant that failed
+    mov eax, [ss:0x2F004]
+    mov [ss:0x2F014], eax
+.same:
+    inc esi
+    dec ecx
+    jnz .cmp
+    inc dword [ss:0x2F004]
+    cmp dword [ss:0x2F004], 4
+    jne .v
+    inc dword [ss:0x2F000]
+    cmp dword [ss:0x2F000], 25
+    jne .k
+
+    mov ebx, [ss:0x2F010]
+    mov ecx, [ss:0x2F014]
+    mov eax, 0xCAFE0034
+    EXIT_OK
+
+init:                               ; a pattern without repeated dwords
+    push eax
+    push ecx
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ecx, 0x800
+.i: mov al, cl
+    imul eax, eax, 29
+    add al, ch
+    mov [BUF - 1 + ecx], al
+    dec ecx
+    jnz .i
+    pop ecx
+    pop eax
+    ret
+save:
+    push eax
+    push ecx
+    mov ax, 0x10
+    mov ds, ax
+    mov ecx, 0x800 / 4
+.s: mov eax, [BUF - 4 + ecx*4]
+    mov [SAVE - 4 + ecx*4], eax
+    dec ecx
+    jnz .s
+    pop ecx
+    pop eax
+    ret
+setup:                              ; linear: source BUF + k + 0x400, destination BUF + 0x400
+    mov ax, 0x18
+    mov fs, ax
+    mov ds, ax
+    mov ax, 0x20
+    mov es, ax
+    mov esi, 0x400
+    mov edi, 0x500
+    mov ecx, N
+    test byte [ss:0x2F004], 1
+    jz .fwd
+    add esi, (N - 1) * 4
+    add edi, (N - 1) * 4
+.fwd:
+    ret
+
+align 4
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+    dq 0x00CF92000000FFFF           ; 0x18 source (base rewritten)
+    dq 0x00CF9202FF00FFFF           ; 0x20 destination, base 0x0002FF00
+gdtr:
+    dw 39
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w34_overlap", asm, max_cycles=9000000)
+    k = regs["EBX"] - (1 << 32) if regs["EBX"] >> 31 else regs["EBX"]
+    assert regs["EAX"] == 0xCAFE0034 and regs["EDX"] == 0, f"W34 failed: {regs['EDX']} differences, the last at distance {k}, variant {regs['ECX']}\n{out}"
+    print("  PASS  [W34] REP MOVSD between overlapping segments: 49 distances, both directions, DS and FS as the source")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W33) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W34) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -6648,7 +6813,8 @@ def main():
     test_w31_double_shift_cl_behind_imul()
     test_w32_long_operands_and_bcd()
     test_w33_segment_renaming()
-    print("=== ALL 33/33 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w34_rep_movs_overlap_across_segments()
+    print("=== ALL 34/34 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":
