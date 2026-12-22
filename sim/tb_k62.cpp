@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "Vx86_k62_top.h"
+#include "lfb_card.h"
 #include "verilated.h"
 
 struct ExtraFile {
@@ -352,6 +353,7 @@ int main(int argc, char** argv) {
   uint64_t trace_limit = 0;
   bool     sys_mode_en = false;
   bool     mmio_test_en = false;
+  LfbCard  card;
   bool     pipe_mem_en  = false;
   FILE*    st_log      = nullptr;
   uint32_t dump_addr   = 0;
@@ -397,6 +399,10 @@ int main(int argc, char** argv) {
       trace_file = argv[++i];
     } else if (a == "--sys-mode") {
       sys_mode_en = true;
+    } else if (a == "--card" && i + 1 < argc) {   // a display card with frame buffer and drawing engine (lfb_card.h)
+      card.init(std::stoull(argv[++i], nullptr, 10));
+    } else if (a == "--card-noline") {            // ... without line reads: every read of the frame buffer is a device access
+      card.line = false;
     } else if (a == "--mmio-test") {
       mmio_test_en = true;
     } else if (a == "--pipe") {
@@ -596,6 +602,7 @@ int main(int argc, char** argv) {
         dut->ext_mmio_ack   = mmio_ack_q;
         dut->ext_mmio_rdata = mmio_rdata_q;
       }
+      if (card.on) card.drive(dut);
     }
     dut->clk = 0;
     dut->eval();
@@ -622,7 +629,13 @@ int main(int argc, char** argv) {
         } else if (p == 0xF2) {
           v = a20m_state ? 1u : 0u;
         }
+        if (card.on && card.io_mine(p)) {
+          if (card.io_ok()) v = (p == 0x304) ? card.rd32(0x48) : card.io_rd(p); else dut->ext_io_ack = 0;
+        }
         dut->ext_io_rdata = v;
+        dut->eval();
+      } else if (dut->ext_io_wr && card.on && card.io_mine(dut->ext_io_port) && !card.io_ok()) {
+        dut->ext_io_ack = 0;
         dut->eval();
       }
     }
@@ -649,9 +662,20 @@ int main(int argc, char** argv) {
     uint32_t st_c_hi      = dut->dbg_st_commit_hi_wdata;
     uint32_t st_c_hb      = dut->dbg_st_commit_hi_be;
 
+    bool io_ack_now = dut->ext_io_ack != 0;
+    struct { bool pv, rq, mq, mw; uint32_t pa, pd, line, row, ma, md; uint8_t pbe, mbe; } cn = { dut->ext_lfb_v != 0, dut->ext_lfb_rreq != 0, dut->ext_mmio_req != 0, dut->ext_mmio_wr != 0,
+      dut->ext_lfb_addr, dut->ext_lfb_wdata, dut->ext_lfb_rline, dut->ext_lfb_rrow, dut->ext_mmio_addr, dut->ext_mmio_wdata, (uint8_t)dut->ext_lfb_be, (uint8_t)dut->ext_mmio_be };
+
     dut->clk = 1;
     dut->eval();
     total_cycles++;
+    if (card.on) {
+      if (io_ack_now && card.io_mine(io_port_now)) {
+        if (io_rd_now) card.io_rd(io_port_now);                // (the side effect of the read)
+        if (io_wr_now) card.io_wr(io_port_now, io_wdata_now);
+      }
+      card.step(cn.pv, cn.pa, cn.pd, cn.pbe, cn.rq, cn.line, cn.row, cn.mq, cn.mw, cn.ma, cn.md, cn.mbe);
+    }
     if (dut->pmu_l1d_miss_cyc)  pmu_l1d_miss++;
     if (dut->pmu_hum_hit)       pmu_hum_hit++;
     if (dut->pmu_l2_miss_cyc)   pmu_l2_miss++;
@@ -854,6 +878,7 @@ int main(int argc, char** argv) {
   std::printf("STATUS=%s CYCLES=%u INSNS=%u UOPS=%u IPC=%.4f UPC=%.4f\n",
               clean_halt ? "HALT" : (deadlock ? "DEADLOCK" : "TIMEOUT"),
               cyc, insns, uops, ipc, upc);
+  if (card.on) card.report();
   std::printf("REGS eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x\n",
               dut->arch_eax, dut->arch_ecx, dut->arch_edx, dut->arch_ebx,
               dut->arch_esp, dut->arch_ebp, dut->arch_esi, dut->arch_edi);
