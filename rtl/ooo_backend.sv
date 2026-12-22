@@ -117,7 +117,7 @@ module ooo_backend #(
   output logic                             ret_br_valid_out,
   output logic [x86_k62_pkg::BR_TAG_BITS-1:0] ret_br_tag_out,
   output logic [x86_k62_pkg::ROB_SIZE-1:0] lsu_flush_mask,
-  output logic [x86_k62_pkg::LQ_BITS:0]    lsu_ckpt_lq_tail,
+  output logic [x86_k62_pkg::LQ_PB-1:0]    lsu_ckpt_lq_tail,
   output logic [x86_k62_pkg::SQ_BITS:0]    lsu_ckpt_sq_tail,
 
   output logic [2:0]                       alloc_ld_en,
@@ -131,7 +131,7 @@ module ooo_backend #(
   output logic [x86_k62_pkg::FPRF_BITS-1:0]alloc_ld_fprd  [0:2],
   output logic                             alloc_ld_fprd_en[0:2],
   input  logic [x86_k62_pkg::LQ_BITS-1:0]  alloc_lq_idx   [0:2],
-  input  logic [x86_k62_pkg::LQ_BITS:0]    cur_lq_tail,
+  input  logic [x86_k62_pkg::LQ_PB-1:0]    cur_lq_tail,
   input  logic [x86_k62_pkg::LQ_BITS:0]    lq_free_cnt,
 
   output logic [2:0]                       alloc_st_en,
@@ -608,7 +608,7 @@ module ooo_backend #(
     logic [FPRF_BITS:0]                fp_fl_head;
     logic [FPCC_BITS:0]                fpcc_fl_head;
     logic [FPCW_BITS:0]                fpcw_fl_head;
-    logic [LQ_BITS:0]                  lq_tail;
+    logic [LQ_PB-1:0]                  lq_tail;
     logic [SQ_BITS:0]                  sq_tail;
   } ckpt_t;
 
@@ -2781,7 +2781,7 @@ module ooo_backend #(
       if (p_fpcw[k]) begin ru.pfpcw_dst = alloc_fpcw[k];                         end
 
       // LSU LQ/SQ indices directly from parallel pre_ld / pre_st!
-      ru.lq_idx = LQ_BITS'(cur_lq_tail + (LQ_BITS+1)'(pre_ld[k]));
+      ru.lq_idx = LQ_BITS'(cur_lq_tail + LQ_PB'(pre_ld[k]));
       ru.sq_idx = SQ_BITS'(cur_sq_tail + (SQ_BITS+1)'(pre_st[k]));
       ru.seg_id = du.seg_id;
       ru.addr16 = du.addr16;
@@ -2829,7 +2829,7 @@ module ooo_backend #(
       snap_ckpt[k].fp_fl_head   = fp_fl_head   + (FPRF_BITS+1)'(cum_fprd[k]);
       snap_ckpt[k].fpcc_fl_head = fpcc_fl_head + (FPCC_BITS+1)'(cum_fpcc[k]);
       snap_ckpt[k].fpcw_fl_head = fpcw_fl_head + (FPCW_BITS+1)'(cum_fpcw[k]);
-      snap_ckpt[k].lq_tail      = cur_lq_tail  + (LQ_BITS+1)'(cum_ld[k]);
+      snap_ckpt[k].lq_tail      = cur_lq_tail  + LQ_PB'(cum_ld[k]);
       snap_ckpt[k].sq_tail      = cur_sq_tail  + (SQ_BITS+1)'(cum_st[k]);
 
       // Drive LSU alloc ports (gated cleanly by disp_accept[k])

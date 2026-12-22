@@ -46,6 +46,16 @@ soc-build:
 		-DSIMULATION $(SOC_VFLAGS) --top-module pc_soc_top -Mdir soc/sim/obj_dir \
 		-o ../tb_pc_soc -f soc/soc_files.f soc/sim/tb_pc_soc.cpp
 
+# The x87 transcendental unit against an earlier revision: random operands, every output bit compared
+TRANS_REF ?= 80144b0
+trans-cmp:
+	mkdir -p sim/trans_cmp/obj_dir
+	git show $(TRANS_REF):rtl/x87_trans.sv | sed 's/^module x87_trans (/module x87_trans_ref (/' > sim/trans_cmp/obj_dir/ref.sv
+	verilator --cc --exe --build -j 4 -O3 -CFLAGS "-O3" -Wno-fatal -Wno-lint --timescale-override 1ns/1ps --top-module top \
+		-Mdir sim/trans_cmp/obj_dir -o ../tb_trans sim/trans_cmp/top.sv sim/trans_cmp/obj_dir/ref.sv rtl/x87_trans_rom.sv \
+		rtl/x87_trans.sv sim/trans_cmp/tb.cpp > /dev/null
+	sim/trans_cmp/tb_trans 10000 1
+
 # The drawing engine against the engine of an earlier revision: random commands, memories and registers compared
 S3_REF ?= 80144b0
 s3-accel-cmp:

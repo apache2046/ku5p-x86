@@ -15,7 +15,7 @@ module lsu (
   input  logic                             flush,
   input  logic                             smc_full_flush,
   input  logic [x86_k62_pkg::ROB_SIZE-1:0] flush_mask,
-  input  logic [x86_k62_pkg::LQ_BITS:0]    ckpt_lq_tail,
+  input  logic [x86_k62_pkg::LQ_PB-1:0]    ckpt_lq_tail,
   input  logic [x86_k62_pkg::SQ_BITS:0]    ckpt_sq_tail,
   // Exact 4-Way L1I Shadow Tag Mirror + 32K-Page BRAM Evicted-Code Bitmap (0% false-positive SMC!)
   input  logic                             l1i_f1_req_in,
@@ -48,7 +48,7 @@ module lsu (
   input  logic [x86_k62_pkg::FPRF_BITS-1:0]alloc_ld_fprd [0:2],
   input  logic                             alloc_ld_fprd_en[0:2],
   output logic [x86_k62_pkg::LQ_BITS-1:0]  alloc_lq_idx  [0:2],
-  output logic [x86_k62_pkg::LQ_BITS:0]    cur_lq_tail,
+  output logic [x86_k62_pkg::LQ_PB-1:0]    cur_lq_tail,
   output logic [x86_k62_pkg::LQ_BITS:0]    lq_free_cnt,
 
   input  logic [2:0]                       alloc_st_en,
@@ -182,7 +182,10 @@ module lsu (
   } lq_entry_t;
 
   lq_entry_t lq [0:LQ_SIZE-1];
-  logic [LQ_BITS:0] lq_head, lq_tail;
+  logic [LQ_PB-1:0] lq_head, lq_tail;
+  // An entry is only needed until its load is done and every older store address has been compared with it. It is freed then,
+  // in order, up to three per cycle, without waiting for the commit. lq_rel_q[i]: entry i may go (or was killed in place).
+  logic [LQ_SIZE-1:0] lq_rel_q;
   // Store-Set Wait Table (13 ms epoch), indexed by load PC hash. ssit = 1: this load once ran ahead of an older store to
   // the same address. ssit_mem remembers WHICH store (PC hash) so that the load only waits for that one; a load that
   // conflicts with more than one store falls back to waiting for every older unresolved store (all = 1).
@@ -330,7 +333,16 @@ module lsu (
   assign cur_sq_tail = sq_tail;
 
   // Single-subtractor free counts: SIZE - (tail - head) = (head ^ SIZE) - tail (1 CARRY8!)
-  assign lq_free_cnt = {~lq_head[LQ_BITS], lq_head[LQ_BITS-1:0]} - lq_tail;
+  assign lq_free_cnt = {~lq_head[LQ_BITS], lq_head[LQ_BITS-1:0]} - lq_tail[LQ_BITS:0];
+  wire [LQ_BITS:0]   lq_occ  = lq_tail[LQ_BITS:0] - lq_head[LQ_BITS:0];
+  wire [LQ_BITS-1:0] lq_h0   = lq_head[LQ_BITS-1:0];
+  wire [LQ_BITS-1:0] lq_h1   = lq_head[LQ_BITS-1:0] + LQ_BITS'(1);
+  wire [LQ_BITS-1:0] lq_h2   = lq_head[LQ_BITS-1:0] + LQ_BITS'(2);
+  wire               lq_rel0 = !flush && lq_rel_q[lq_h0] && (lq_occ != '0);
+  wire               lq_rel1 = lq_rel0 && lq_rel_q[lq_h1] && (|lq_occ[LQ_BITS:1]);
+  wire               lq_rel2 = lq_rel1 && lq_rel_q[lq_h2] && ((|lq_occ[LQ_BITS:2]) || (&lq_occ[1:0]));
+  // Branch flush: loads younger than the branch may have left the queue already; then the head goes back with the tail
+  wire [LQ_PB-1:0]   lq_ckpt_d = ckpt_lq_tail - lq_head;
   assign sq_free_cnt = {~sq_head[SQ_BITS], sq_head[SQ_BITS-1:0]} - sq_tail;
   assign sq_empty    = (sq_head == sq_commit_ptr);
 
@@ -362,7 +374,7 @@ module lsu (
   logic [2:0]         ld_dep_zero_c;
   logic [2:0]         ld_xpage_zero_c;
   always_comb begin
-    logic [LQ_BITS:0]   lt;
+    logic [LQ_PB-1:0]   lt;
     logic [SQ_BITS:0]   st;
     logic [SQ_SIZE-1:0] cur_dep, cur_older, cur_xpage;
     logic               cur_dep_z, cur_xp_z;
@@ -995,6 +1007,7 @@ module lsu (
       sq_tail         <= '0;
       sq_commit_ptr   <= '0;
       lq_hum_same_q   <= '0;
+      lq_rel_q        <= '0;
       l1d_hum_d1_q    <= 1'b0;
       s1_valid        <= 1'b0;
       s1_lq_oh_q      <= '0;
@@ -1191,6 +1204,7 @@ module lsu (
           lq[i].sq_dep     <= agu_st_valid ? nd_with : nd_no;
           lq[i].dep_zero   <= agu_st_valid ? lq_dz_with_st_c[i] : lq_dz_no_st_c[i];
           lq[i].sq_older   <= lq[i].sq_older & ~lq_old_clr_m_c;
+          lq_rel_q[i]      <= !lq[i].valid || (lq[i].done && (lq[i].sq_dep == '0));
           lq[i].sq_xpage   <= set_xp ? (nx_base | st_bit_prev_m) : nx_base;
           lq[i].xpage_zero <= (nx_base == '0) && !set_xp;
         end
@@ -1368,15 +1382,11 @@ module lsu (
         sq_commit_ptr <= sq_commit_ptr + (SQ_BITS+1)'(ret_st_cnt);
       end
 
-      // 5. ROB Load Retire (free LQ head entries)
-      if (ret_ld_cnt != 2'd0) begin
-        for (int k = 0; k < 3; k++) begin
-          if (2'(k) < ret_ld_cnt) begin
-            lq[LQ_BITS'(lq_head + (LQ_BITS+1)'(k))].valid <= 1'b0;
-          end
-        end
-        lq_head <= lq_head + (LQ_BITS+1)'(ret_ld_cnt);
-      end
+      // 5. Free LQ head entries (independent of the commit)
+      for (int i = 0; i < LQ_SIZE; i++)
+        if ((lq_rel0 && (lq_h0 == LQ_BITS'(i))) || (lq_rel1 && (lq_h1 == LQ_BITS'(i))) || (lq_rel2 && (lq_h2 == LQ_BITS'(i))))
+          lq[i].valid <= 1'b0;
+      lq_head <= lq_head + {(LQ_PB-2)'(0), lq_rel1, lq_rel0 && (!lq_rel1 || lq_rel2)};
 
       // 6. Drain Committed Store from SQ Head into L1D Port B OR Uncached MMIO Bus
       if (sq_drain_step) begin
@@ -1432,6 +1442,7 @@ module lsu (
             lq[s].issued     <= 1'b0;
             lq[s].done       <= 1'b0;
             lq[s].miss_wait  <= 1'b0;
+            lq_rel_q[s]      <= 1'b0;
           end
         end
 
@@ -1458,12 +1469,13 @@ module lsu (
 
         if (flush) begin
           for (int i = 0; i < LQ_SIZE; i++) begin
-            if (lq[i].valid && flush_mask[lq[i].rob_idx]) lq[i].valid <= 1'b0;
+            if (smc_full_flush || flush_mask[lq[i].rob_idx]) lq[i].valid <= 1'b0;
           end
           for (int i = 0; i < SQ_SIZE; i++) begin
             if (sq[i].valid && !sq[i].committed && flush_mask[sq[i].rob_idx]) sq[i].valid <= 1'b0;
           end
-          lq_tail <= smc_full_flush ? (lq_head + (LQ_BITS+1)'(ret_ld_cnt)) : ckpt_lq_tail;
+          lq_tail <= smc_full_flush ? lq_head : ckpt_lq_tail;
+          if (!smc_full_flush && lq_ckpt_d[LQ_PB-1]) lq_head <= ckpt_lq_tail;
           sq_tail <= smc_full_flush ? (sq_commit_ptr + (SQ_BITS+1)'(ret_st_cnt)) : ckpt_sq_tail;
         end else begin
           logic [1:0] n_ld, n_st;
@@ -1502,7 +1514,7 @@ module lsu (
               sq[s].valid <= 1'b1;
             end
           end
-          lq_tail <= lq_tail + (LQ_BITS+1)'(n_ld);
+          lq_tail <= lq_tail + LQ_PB'(n_ld);
           sq_tail <= sq_tail + (SQ_BITS+1)'(n_st);
         end
       end

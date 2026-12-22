@@ -273,7 +273,7 @@ module x86_k62_top #(
   // Backend <-> LSU
   logic               lsu_flush;
   logic [ROB_SIZE-1:0] lsu_flush_mask;
-  logic [LQ_BITS:0]   lsu_ckpt_lq_tail, cur_lq_tail;
+  logic [LQ_PB-1:0]   lsu_ckpt_lq_tail, cur_lq_tail;
   logic [SQ_BITS:0]   lsu_ckpt_sq_tail, cur_sq_tail;
   logic [2:0]         alloc_ld_en, alloc_st_en;
   logic [ROB_BITS-1:0] alloc_ld_rob [0:2], alloc_st_rob [0:2];

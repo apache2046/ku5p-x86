@@ -33,6 +33,7 @@ package x86_k62_pkg;
   localparam int unsigned IQ_FP_SZ    = 8;
   localparam int unsigned LQ_SIZE     = 16;
   localparam int unsigned LQ_BITS     = 4;
+  localparam int unsigned LQ_PB       = LQ_BITS + 3;  // LQ pointer width: entries are freed before commit, so a flush may go back up to 64 loads
   localparam int unsigned SQ_SIZE     = 16;
   localparam int unsigned SQ_BITS     = 4;
 
