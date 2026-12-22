@@ -46,8 +46,8 @@ if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
   puts ">>> [clock format [clock seconds]] RESUME_SYNTH=1: Opening existing ${outdir}/post_synth.dcp..."
   open_checkpoint "${outdir}/post_synth.dcp"
 } else {
-  set_param general.maxThreads 2
-  set_param synth.maxThreads 2
+  set_param general.maxThreads 8
+  set_param synth.maxThreads 4
   set_part $part
 
   puts ">>> [clock format [clock seconds]] Reading ku5p-x86 Standalone PC SoC RTL (SOC_CLK_DIV_F=${soc_div}, rate=${soc_rate})..."
@@ -108,7 +108,7 @@ if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
   write_checkpoint -force "${outdir}/post_synth.dcp"
 }
 
-set_param general.maxThreads 4
+set_param general.maxThreads 8
 if {!$resume_opt} {
   if {$fast_dbg} {
     puts ">>> [clock format [clock seconds]] FAST_DBG=1: Running opt_design (RuntimeOptimized)..."
