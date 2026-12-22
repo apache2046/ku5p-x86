@@ -115,240 +115,71 @@ module int_alu #(
     endcase
   end
 
-  // 1-cycle Barrel Shifter (8 / 16 / 32-bit exact x86 semantics + EXT_ALU-only SHLD/SHRD/ROL/ROR/RCL/RCR!)
-  logic [4:0]  sh_cnt;
+  // 1-cycle shifter. Every shift and rotate of 8, 16 and 32 bits is a shift of the 64 bits sh_x to the right: by n, or by 32 - n for an operation to
+  // the left. One bit more on each side of the result gives the carry. Narrow rotates repeat their bits, those through the carry with a period of 9 or 17,
+  // so that a count above the width needs nothing extra; SHLD / SHRD of 16 bits with a count above 16 go on with the destination, like the processors do.
+  logic [4:0]  sh_cnt, sh_s;
+  logic        sh_left, sh_cf, sh_of;
+  logic [63:0] sh_x;
+  logic [40:0] sh_y1;               // after the shift by 0, 8, 16, 24
+  logic [34:0] sh_y2;               // ... by 0, 2, 4, 6
+  logic [33:0] sh_y;                // {above, result, below}
   logic [31:0] sh_res;
-  logic        sh_cf, sh_of;
   always_comb begin
+    logic [16:0] w17;
+    logic [8:0]  w9;
+    logic [31:0] a_rep, a_sx;
+    logic        a_msb, r_msb, r_msb1, r_top;
+    w17    = {old_flags[0], a_lane[15:0]};
+    w9     = {old_flags[0], a_lane[7:0]};
+    a_rep  = (width == W8) ? {4{a_lane[7:0]}} : (width == W16) ? {2{a_lane[15:0]}} : a_lane;
+    a_msb  = (width == W8) ? a_lane[7] : (width == W16) ? a_lane[15] : a_lane[31];
+    a_sx   = (width == W8) ? {{24{a_lane[7]}}, a_lane[7:0]} : (width == W16) ? {{16{a_lane[15]}}, a_lane[15:0]} : a_lane;
     sh_cnt = (EXT_ALU && has_base) ? imm[4:0] : b_raw[4:0];
-    sh_res = a_lane;
-    sh_cf  = old_flags[0];
-    sh_of  = old_flags[5];
-    if (sh_cnt != 5'd0) begin
+    sh_left = (op == UOP_SHL) || (op == UOP_ROL) || (op == UOP_RCL);
+    sh_s   = sh_left ? (5'd0 - sh_cnt) : sh_cnt;
+    case (op)
+      UOP_SHL: sh_x = {a_lane, 32'd0};
+      UOP_SAR: sh_x = {{32{a_msb}}, a_sx};
+      default: sh_x = {32'd0, a_lane};                                      // SHR
+    endcase
+    if (EXT_ALU) begin
       case (op)
-        UOP_SHL: begin
-          if (EXT_ALU && has_base) begin
-            // SHLD dst(a_lane), src(b_lane), imm[4:0]
-            if (width == W16) begin
-              if (sh_cnt <= 5'd16) begin
-                sh_res = {16'd0, (a_lane[15:0] << sh_cnt) |
-                          ((sh_cnt == 5'd16) ? b_lane[15:0] : (b_lane[15:0] >> (5'd16 - sh_cnt)))};
-                sh_cf  = a_lane[5'd16 - sh_cnt];
-                sh_of  = sh_res[15] ^ a_lane[15];
-              end else begin
-                logic [4:0] c2;
-                c2     = sh_cnt - 5'd16;
-                sh_res = {16'd0, (b_lane[15:0] << c2) | (a_lane[15:0] >> (5'd16 - c2))};
-                sh_cf  = b_lane[5'd16 - c2];
-                sh_of  = sh_res[15] ^ a_lane[15];
-              end
-            end else begin
-              sh_res = (a_lane << sh_cnt) | (b_lane >> (6'd32 - {1'b0, sh_cnt}));
-              sh_cf  = a_lane[5'(6'd32 - {1'b0, sh_cnt})];
-              sh_of  = sh_res[31] ^ a_lane[31];
-            end
-          end else begin
-            sh_res = a_lane << sh_cnt;
-            case (width)
-              W8: begin
-                sh_cf = (sh_cnt <= 5'd8) ? a_lane[5'd8 - sh_cnt] : 1'b0;
-                sh_of = sh_res[7] ^ sh_cf;
-              end
-              W16: begin
-                sh_cf = (sh_cnt <= 5'd16) ? a_lane[5'd16 - sh_cnt] : 1'b0;
-                sh_of = sh_res[15] ^ sh_cf;
-              end
-              default: begin
-                sh_cf = a_lane[5'(6'd32 - {1'b0, sh_cnt})];
-                sh_of = sh_res[31] ^ sh_cf;
-              end
-            endcase
-          end
-        end
-        UOP_SHR: begin
-          if (EXT_ALU && has_base) begin
-            // SHRD dst(a_lane), src(b_lane), imm[4:0]
-            if (width == W16) begin
-              if (sh_cnt <= 5'd16) begin
-                sh_res = {16'd0, (a_lane[15:0] >> sh_cnt) |
-                          ((sh_cnt == 5'd16) ? b_lane[15:0] : (b_lane[15:0] << (5'd16 - sh_cnt)))};
-                sh_cf  = a_lane[sh_cnt - 5'd1];
-                sh_of  = sh_res[15] ^ a_lane[15];
-              end else begin
-                logic [4:0] c2;
-                c2     = sh_cnt - 5'd16;
-                sh_res = {16'd0, (b_lane[15:0] >> c2) | (a_lane[15:0] << (5'd16 - c2))};
-                sh_cf  = b_lane[c2 - 5'd1];
-                sh_of  = sh_res[15] ^ a_lane[15];
-              end
-            end else begin
-              sh_res = (a_lane >> sh_cnt) | (b_lane << (6'd32 - {1'b0, sh_cnt}));
-              sh_cf  = a_lane[sh_cnt - 5'd1];
-              sh_of  = sh_res[31] ^ a_lane[31];
-            end
-          end else begin
-            sh_res = a_lane >> sh_cnt;
-            case (width)
-              W8: begin
-                sh_cf = (sh_cnt <= 5'd8) ? a_lane[sh_cnt - 5'd1] : 1'b0;
-                sh_of = a_lane[7];
-              end
-              W16: begin
-                sh_cf = (sh_cnt <= 5'd16) ? a_lane[sh_cnt - 5'd1] : 1'b0;
-                sh_of = a_lane[15];
-              end
-              default: begin
-                sh_cf = a_lane[sh_cnt - 5'd1];
-                sh_of = a_lane[31];
-              end
-            endcase
-          end
-        end
-        UOP_SAR: begin
-          case (width)
-            W8: begin
-              logic signed [7:0] s8;
-              s8     = $signed(a_lane[7:0]);
-              sh_res = {24'd0, (sh_cnt >= 5'd8) ? {8{s8[7]}} : 8'(s8 >>> sh_cnt)};
-              sh_cf  = (sh_cnt <= 5'd8) ? a_lane[sh_cnt - 5'd1] : a_lane[7];
-              sh_of  = 1'b0;
-            end
-            W16: begin
-              logic signed [15:0] s16;
-              s16    = $signed(a_lane[15:0]);
-              sh_res = {16'd0, (sh_cnt >= 5'd16) ? {16{s16[15]}} : 16'(s16 >>> sh_cnt)};
-              sh_cf  = (sh_cnt <= 5'd16) ? a_lane[sh_cnt - 5'd1] : a_lane[15];
-              sh_of  = 1'b0;
-            end
-            default: begin
-              sh_res = $unsigned($signed(a_lane) >>> sh_cnt);
-              sh_cf  = a_lane[sh_cnt - 5'd1];
-              sh_of  = 1'b0;
-            end
-          endcase
-        end
-        UOP_ROL: begin
-          if (EXT_ALU) begin
-            case (width)
-              W8: begin
-                logic [2:0] r8;
-                r8     = sh_cnt[2:0];
-                sh_res = {24'd0, (r8 == 0) ? a_lane[7:0] : ((a_lane[7:0] << r8) | (a_lane[7:0] >> (4'd8 - {1'b0, r8})))};
-                sh_cf  = sh_res[0];
-                sh_of  = sh_res[7] ^ sh_cf;
-              end
-              W16: begin
-                logic [3:0] r16;
-                r16    = sh_cnt[3:0];
-                sh_res = {16'd0, (r16 == 0) ? a_lane[15:0] : ((a_lane[15:0] << r16) | (a_lane[15:0] >> (5'd16 - {1'b0, r16})))};
-                sh_cf  = sh_res[0];
-                sh_of  = sh_res[15] ^ sh_cf;
-              end
-              default: begin
-                sh_res = (a_lane << sh_cnt) | (a_lane >> (6'd32 - {1'b0, sh_cnt}));
-                sh_cf  = sh_res[0];
-                sh_of  = sh_res[31] ^ sh_cf;
-              end
-            endcase
-          end
-        end
-        UOP_ROR: begin
-          if (EXT_ALU) begin
-            case (width)
-              W8: begin
-                logic [2:0] r8;
-                r8     = sh_cnt[2:0];
-                sh_res = {24'd0, (r8 == 0) ? a_lane[7:0] : ((a_lane[7:0] >> r8) | (a_lane[7:0] << (4'd8 - {1'b0, r8})))};
-                sh_cf  = sh_res[7];
-                sh_of  = sh_res[7] ^ sh_res[6];
-              end
-              W16: begin
-                logic [3:0] r16;
-                r16    = sh_cnt[3:0];
-                sh_res = {16'd0, (r16 == 0) ? a_lane[15:0] : ((a_lane[15:0] >> r16) | (a_lane[15:0] << (5'd16 - {1'b0, r16})))};
-                sh_cf  = sh_res[15];
-                sh_of  = sh_res[15] ^ sh_res[14];
-              end
-              default: begin
-                sh_res = (a_lane >> sh_cnt) | (a_lane << (6'd32 - {1'b0, sh_cnt}));
-                sh_cf  = sh_res[31];
-                sh_of  = sh_res[31] ^ sh_res[30];
-              end
-            endcase
-          end
-        end
-        UOP_RCL: begin
-          if (EXT_ALU) begin
-            case (width)
-              W8: begin
-                logic [3:0] r9;
-                logic [8:0] w9, rot9;
-                r9     = (sh_cnt >= 5'd27) ? 4'(sh_cnt - 5'd27) :
-                         (sh_cnt >= 5'd18) ? 4'(sh_cnt - 5'd18) :
-                         (sh_cnt >= 5'd9)  ? 4'(sh_cnt - 5'd9)  : sh_cnt[3:0];
-                w9     = {old_flags[0], a_lane[7:0]};
-                rot9   = (r9 == 4'd0) ? w9 : ((w9 << r9) | (w9 >> (4'd9 - r9)));
-                sh_res = {24'd0, rot9[7:0]};
-                sh_cf  = rot9[8];
-                sh_of  = rot9[7] ^ rot9[8];
-              end
-              W16: begin
-                logic [4:0]  r17;
-                logic [16:0] w17, rot17;
-                r17    = (sh_cnt >= 5'd17) ? (sh_cnt - 5'd17) : sh_cnt;
-                w17    = {old_flags[0], a_lane[15:0]};
-                rot17  = (r17 == 5'd0) ? w17 : ((w17 << r17) | (w17 >> (5'd17 - r17)));
-                sh_res = {16'd0, rot17[15:0]};
-                sh_cf  = rot17[16];
-                sh_of  = rot17[15] ^ rot17[16];
-              end
-              default: begin
-                logic [32:0] w33, rot33;
-                w33    = {old_flags[0], a_lane};
-                rot33  = (w33 << sh_cnt) | (w33 >> (6'd33 - {1'b0, sh_cnt}));
-                sh_res = rot33[31:0];
-                sh_cf  = rot33[32];
-                sh_of  = rot33[31] ^ rot33[32];
-              end
-            endcase
-          end
-        end
-        UOP_RCR: begin
-          if (EXT_ALU) begin
-            case (width)
-              W8: begin
-                logic [3:0] r9;
-                logic [8:0] w9, rot9;
-                r9     = (sh_cnt >= 5'd27) ? 4'(sh_cnt - 5'd27) :
-                         (sh_cnt >= 5'd18) ? 4'(sh_cnt - 5'd18) :
-                         (sh_cnt >= 5'd9)  ? 4'(sh_cnt - 5'd9)  : sh_cnt[3:0];
-                w9     = {old_flags[0], a_lane[7:0]};
-                rot9   = (r9 == 4'd0) ? w9 : ((w9 >> r9) | (w9 << (4'd9 - r9)));
-                sh_res = {24'd0, rot9[7:0]};
-                sh_cf  = rot9[8];
-                sh_of  = rot9[7] ^ rot9[6];
-              end
-              W16: begin
-                logic [4:0]  r17;
-                logic [16:0] w17, rot17;
-                r17    = (sh_cnt >= 5'd17) ? (sh_cnt - 5'd17) : sh_cnt;
-                w17    = {old_flags[0], a_lane[15:0]};
-                rot17  = (r17 == 5'd0) ? w17 : ((w17 >> r17) | (w17 << (5'd17 - r17)));
-                sh_res = {16'd0, rot17[15:0]};
-                sh_cf  = rot17[16];
-                sh_of  = rot17[15] ^ rot17[14];
-              end
-              default: begin
-                logic [32:0] w33, rot33;
-                w33    = {old_flags[0], a_lane};
-                rot33  = (w33 >> sh_cnt) | (w33 << (6'd33 - {1'b0, sh_cnt}));
-                sh_res = rot33[31:0];
-                sh_cf  = rot33[32];
-                sh_of  = rot33[31] ^ rot33[30];
-              end
-            endcase
-          end
-        end
+        UOP_SHL: if (has_base) sh_x = (width == W16) ? {16'd0, a_lane[15:0], b_lane[15:0], a_lane[15:0]} : {a_lane, b_lane};      // SHLD
+        UOP_SHR: if (has_base) sh_x = (width == W16) ? {16'd0, a_lane[15:0], b_lane[15:0], a_lane[15:0]} : {b_lane, a_lane};      // SHRD
+        UOP_ROL, UOP_ROR: sh_x = {a_rep, a_rep};
+        UOP_RCL: sh_x = (width == W8)  ? {23'd0, w9, w9, w9, w9, w9[8:4]} :
+                        (width == W16) ? {15'd0, w17, w17, w17[16:2]} : {a_lane, old_flags[0], a_lane[31:1]};
+        UOP_RCR: sh_x = (width == W8)  ? {19'd0, w9, w9, w9, w9, w9} :
+                        (width == W16) ? {13'd0, w17, w17, w17} : {a_lane[30:0], old_flags[0], a_lane};
+        default: ;
+      endcase
+    end
+    for (int j = 0; j < 41; j++) begin
+      case (sh_s[4:3])
+        2'd0:    sh_y1[j] = (j == 0) ? 1'b0 : sh_x[(j - 1) & 63];           // (sh_x with one 0 below)
+        2'd1:    sh_y1[j] = sh_x[j + 7];
+        2'd2:    sh_y1[j] = sh_x[j + 15];
+        default: sh_y1[j] = sh_x[j + 23];
+      endcase
+    end
+    for (int j = 0; j < 35; j++) sh_y2[j] = sh_y1[j + 2 * int'(sh_s[2:1])];
+    sh_y   = sh_s[0] ? sh_y2[34:1] : sh_y2[33:0];
+    r_msb  = (width == W8) ? sh_y[8] : (width == W16) ? sh_y[16] : sh_y[32];
+    r_msb1 = (width == W8) ? sh_y[7] : (width == W16) ? sh_y[15] : sh_y[31];
+    r_top  = (width == W8) ? sh_y[9] : (width == W16) ? sh_y[17] : sh_y[33];
+    sh_res = (sh_cnt == 5'd0) ? a_lane : sh_y[32:1];
+    case (op)                                                               // (the flags of a count of 0 are not used)
+      UOP_SHL: begin sh_cf = r_top; sh_of = (EXT_ALU && has_base) ? (r_msb ^ a_msb) : (r_msb ^ r_top); end
+      UOP_SAR: begin sh_cf = sh_y[0]; sh_of = 1'b0; end
+      default: begin sh_cf = sh_y[0]; sh_of = (EXT_ALU && has_base) ? (r_msb ^ a_msb) : a_msb; end
+    endcase
+    if (EXT_ALU) begin
+      case (op)
+        UOP_ROL: begin sh_cf = sh_y[1]; sh_of = r_msb ^ sh_y[1]; end
+        UOP_ROR: begin sh_cf = r_msb;   sh_of = r_msb ^ r_msb1; end
+        UOP_RCL: begin sh_cf = r_top;   sh_of = r_msb ^ r_top; end
+        UOP_RCR: begin sh_cf = sh_y[0]; sh_of = r_msb ^ r_msb1; end
         default: ;
       endcase
     end

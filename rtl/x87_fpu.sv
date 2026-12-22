@@ -768,56 +768,39 @@ module x87_fpu (
                                      ? ($signed({ds_ash[4:0], 64'd0}) - $signed(ga_prod[68:0]))
                                      : ($signed(rem_xrad69_c)         - $signed(ga_prod[68:0]));
 
-  // Exact signed remainder correction in DS_REM_ADJ from pure FF ds_rem69_q!
+  // Correction in DS_REM_ADJ: the candidate q is at most 3 too high or too low. The remainders for q-1, q-2, q-3 and q+1, q+2, q+3 are formed at the
+  // same time; the signs tell which q is right, and the result is exact if its remainder is 0. Division: the remainder changes by the divisor b for
+  // every step. Square root: (q+k)^2 = q^2 + 2kq + k^2, so that it changes by 2q-1, 4q-4 (down) and 2q+1, 4q+4 (up; 3 steps do not happen).
+  // Down, the constants 1 and 4 are not subtracted but compared with; up, -(2q+1) = ~(2q) and -(4q+4) = ~(4q+3).
   logic [64:0] rem_q_out;
   logic        rem_sticky_out;
   always_comb begin
-    logic signed [68:0] rem69, b_pos, b_pos2, b_pos3, b_neg, b_neg2;
-    logic signed [68:0] dm1, dm2, dp1, dp2, r_adj;
-    rem69  = ds_rem69_q; b_pos = 69'sd0; b_pos2 = 69'sd0; b_pos3 = 69'sd0; b_neg = 69'sd0; b_neg2 = 69'sd0;
-    dm1    = 69'sd0; dm2   = 69'sd0; dp1    = 69'sd0; dp2   = 69'sd0;
-    r_adj  = 69'sd0;
-    rem_q_out = 65'd0; rem_sticky_out = 1'b0;
-    if (!ds_is_sqrt) begin
-      b_pos  = $signed({5'd0, ds_b});
-      b_pos2 = $signed({4'd0, ds_b, 1'b0});
-      b_pos3 = b_pos2 + b_pos;
-      b_neg  = -b_pos;
-      b_neg2 = -b_pos2;
-      if (rem69 < b_neg2) begin
-        rem_q_out = ds_qcand - 65'd3; r_adj = rem69 + b_pos3;
-      end else if (rem69 < b_neg) begin
-        rem_q_out = ds_qcand - 65'd2; r_adj = rem69 + b_pos2;
-      end else if (rem69 < 69'sd0) begin
-        rem_q_out = ds_qcand - 65'd1; r_adj = rem69 + b_pos;
-      end else if (rem69 >= b_pos3) begin
-        rem_q_out = ds_qcand + 65'd3; r_adj = rem69 - b_pos3;
-      end else if (rem69 >= b_pos2) begin
-        rem_q_out = ds_qcand + 65'd2; r_adj = rem69 - b_pos2;
-      end else if (rem69 >= b_pos) begin
-        rem_q_out = ds_qcand + 65'd1; r_adj = rem69 - b_pos;
-      end else begin
-        rem_q_out = ds_qcand;         r_adj = rem69;
-      end
-      rem_sticky_out = (r_adj != 69'sd0);
+    logic [69:0] r70, d1, d2, d3, u1, u2, u3;
+    logic [65:0] b3;
+    logic        d1_hi0, d2_hi0, d1_neg;
+    logic [2:0]  adj;               // two's complement
+    r70    = {ds_rem69_q[68], ds_rem69_q};
+    b3     = {2'd0, ds_b} + {1'b0, ds_b, 1'b0};
+    d1     = r70 + (ds_is_sqrt ? {4'd0, ds_qcand, 1'b0}  : {6'd0, ds_b});
+    d2     = r70 + (ds_is_sqrt ? {3'd0, ds_qcand, 2'b00} : {5'd0, ds_b, 1'b0});
+    d3     = r70 + {4'd0, b3};
+    u1     = r70 + (ds_is_sqrt ? {4'hF, ~ds_qcand, 1'b1} : {6'h3F, ~ds_b})       + 70'(!ds_is_sqrt);
+    u2     = r70 + (ds_is_sqrt ? {3'h7, ~ds_qcand, 2'b00} : {5'h1F, ~ds_b, 1'b1}) + 70'(!ds_is_sqrt);
+    u3     = r70 + {4'hF, ~b3} + 70'd1;
+    d1_hi0 = (d1[69:1] == '0);
+    d2_hi0 = (d2[69:3] == '0);
+    d1_neg = d1[69] || (ds_is_sqrt && d1_hi0 && !d1[0]);          // remainder for q-1 below 0
+    if (r70[69]) begin
+      if (!ds_is_sqrt && d2[69]) begin adj = 3'b101; rem_sticky_out = (d3 != '0); end
+      else if (d1_neg)           begin adj = 3'b110; rem_sticky_out = !(d2_hi0 && (d2[2:0] == (ds_is_sqrt ? 3'd4 : 3'd0))); end
+      else                       begin adj = 3'b111; rem_sticky_out = !(d1_hi0 && (d1[0] == ds_is_sqrt)); end
     end else begin
-      dm1    = $signed({3'd0, ds_qcand, 1'b0}) - 69'sd1;
-      dm2    = $signed({2'd0, ds_qcand, 2'b00}) - 69'sd4;
-      dp1    = $signed({3'd0, ds_qcand, 1'b0}) + 69'sd1;
-      dp2    = $signed({2'd0, ds_qcand, 2'b00}) + 69'sd4;
-      if (rem69 < -dm1) begin
-        rem_q_out = ds_qcand - 65'd2; r_adj = rem69 + dm2;
-      end else if (rem69 < 69'sd0) begin
-        rem_q_out = ds_qcand - 65'd1; r_adj = rem69 + dm1;
-      end else if (rem69 >= dp2) begin
-        rem_q_out = ds_qcand + 65'd2; r_adj = rem69 - dp2;
-      end else if (rem69 >= dp1) begin
-        rem_q_out = ds_qcand + 65'd1; r_adj = rem69 - dp1;
-      end else begin
-        rem_q_out = ds_qcand;         r_adj = rem69;
-      end
-      rem_sticky_out = (r_adj != 69'sd0);
+      if (!ds_is_sqrt && !u3[69]) begin adj = 3'b011; rem_sticky_out = (u3 != '0); end
+      else if (!u2[69])           begin adj = 3'b010; rem_sticky_out = (u2 != '0); end
+      else if (!u1[69])           begin adj = 3'b001; rem_sticky_out = (u1 != '0); end
+      else                        begin adj = 3'b000; rem_sticky_out = (r70 != '0); end
     end
+    rem_q_out = ds_qcand + {{62{adj[2]}}, adj};
   end
 
   assign divsqrt_busy = (ds_st != DS_IDLE) && (ds_st != DS_ROUND);

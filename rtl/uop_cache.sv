@@ -183,6 +183,7 @@ module uop_cache #(
 
   // Fill Port (from DEC_MODE Line Builder — mutually exclusive with UC_F2!)
   input  logic                      wr_en,
+  input  logic [31:0]               wr_pre_pc,     // wr_start_pc of the next clock (the tag copy of the fill side is block RAM)
   input  logic [31:0]               wr_start_pc,
   input  logic [31:0]               wr_fall_pc,
   input  logic                      wr_is_jmp_fold,
@@ -280,9 +281,12 @@ module uop_cache #(
     logic       xpage;
   } uc_meta_t;
 
+  // Only the low bits of a target are kept, the others are those of the line. A target further away is wrong in F1; F2 compares it with the target of
+  // the branch predictor and corrects it (one clock). Lines whose folded jump goes that far are not kept: nothing would correct them.
+  localparam int PT_BITS = 22;
   typedef struct packed {
-    logic        tkn;
-    logic [31:0] tgt;
+    logic               tkn;
+    logic [PT_BITS-1:0] tgt;
   } uc_pred_t;
 
   localparam int UC_META_W = $bits(uc_meta_t);
@@ -415,9 +419,15 @@ module uop_cache #(
   wire [TAG_BITS-1:0] r_tag  = f1_pc[31:SET_BITS];
   wire [SET_BITS-1:0] w_set  = hash_set(wr_start_pc);
   wire [TAG_BITS-1:0] w_tag  = wr_start_pc[31:SET_BITS];
-  localparam int WTAG_W = 10;
-  wire [26:0]         w_tag27 = 27'(w_tag);
-  wire [WTAG_W-1:0]   w_hash = {1'b1, w_tag27[8:0] ^ w_tag27[17:9] ^ w_tag27[26:18] ^ {gen, 2'd0}};
+  localparam int WTAG_W = 18;                    // {valid, hash of 17 bits}: a wrong match (it costs a line) is rare
+  wire [33:0]         w_tag34 = 34'({gen, w_tag});
+  wire [WTAG_W-1:0]   w_hash = {1'b1, w_tag34[16:0] ^ w_tag34[33:17]};
+  // The copy is read one clock ahead; what is written in that clock to the same set goes around it
+  wire [SET_BITS-1:0] w_pset = hash_set(wr_pre_pc);
+  logic               wf_v_q;                    // this set was written in the last clock
+  logic [WAYS-1:0]    wf_we_q;
+  logic [WTAG_W-1:0]  wf_d_q;                    // (a way gets this, or 0 if it is only invalidated)
+  logic [WAYS-1:0]    wf_m_q;
   logic [WAYS-1:0]    rh, wh, wv;
   logic [WAYS-1:0]    t_we, p_we, m_we;
   uc_meta_t           rm [0:WAYS-1];
@@ -428,7 +438,9 @@ module uop_cache #(
   uc_meta_t            w_meta;
   for (genvar w = 0; w < WAYS; w++) begin : g_way
     (* ram_style = "distributed" *) logic [TAG_W-1:0]     tag_m  [0:UC_SETS-1];
-    (* ram_style = "distributed" *) logic [WTAG_W-1:0]    tagw_m [0:UC_SETS-1]; // fill-side {valid, hash} copy
+    (* ram_style = "block" *)       logic [WTAG_W-1:0]    tagw_m [0:UC_SETS-1]; // fill-side {valid, hash} copy
+    logic [WTAG_W-1:0] tw_q;
+    wire  [WTAG_W-1:0] tw = (wf_v_q && wf_we_q[w]) ? (wf_m_q[w] ? wf_d_q : '0) : tw_q;
     (* ram_style = "distributed" *) logic [UC_META_W-1:0] meta_m [0:UC_SETS-1];
     (* ram_style = "distributed" *) logic [UC_PRED_W-1:0] pred_m [0:UC_SETS-1];
 `ifdef SIMULATION
@@ -440,17 +452,24 @@ module uop_cache #(
     assign rm[w] = uc_meta_t'(meta_m[r_set]);
     assign rp[w] = uc_pred_t'(pred_m[r_set]);
     // Lines of other (still live) contexts are kept: only never-written/scrubbed ways are free
-    assign wv[w] = tagw_m[w_set][WTAG_W-1];
-    assign wh[w] = (tagw_m[w_set] == w_hash);
+    assign wv[w] = tw[WTAG_W-1];
+    assign wh[w] = (tw == w_hash);
     always_ff @(posedge clk) begin
       // A way whose hash also matches but is not the chosen one is invalidated -> never two ways with one PC
       if (t_we[w]) begin
         tag_m[t_wset]  <= m_we[w] ? {gen, w_tag} : '0;
         tagw_m[t_wset] <= m_we[w] ? w_hash       : '0;
       end
+      tw_q <= tagw_m[w_pset];
       if (m_we[w]) meta_m[w_set]  <= UC_META_W'(w_meta);
       if (p_we[w]) pred_m[p_wset] <= UC_PRED_W'(p_wdat);
     end
+  end
+  always_ff @(posedge clk) begin
+    wf_v_q  <= !uc_scrub_q && (t_wset == w_pset);
+    wf_we_q <= t_we;
+    wf_m_q  <= m_we;
+    wf_d_q  <= w_hash;
   end
   wire                r_hit  = (|rh) && !uc_scrub_q && !scrub_start;
   wire [WAY_BITS-1:0] r_way  = {rh[3] | rh[2], rh[3] | rh[1]};   // at most one way can match {gen, pc}
@@ -470,7 +489,7 @@ module uop_cache #(
   assign f1_hit        = !smc_inval && r_hit;
   assign f1_fall_pc    = r_fall;
   assign f1_pred_tkn   = r_meta.has_br && (r_meta.br_is_cond ? f1_dir : r_pred.tkn);
-  assign f1_pred_tgt   = (r_meta.has_br && r_meta.br_is_ret) ? f1_ras : r_pred.tgt;
+  assign f1_pred_tgt   = (r_meta.has_br && r_meta.br_is_ret) ? f1_ras : {f1_pc[31:PT_BITS], r_pred.tgt};
   assign f1_next_pc    = (f1_pred_tkn || r_meta.is_jmp_fold) ? f1_pred_tgt : r_fall;
   assign f1_has_br     = r_meta.has_br;
   assign f1_xpage      = r_meta.xpage;
@@ -479,6 +498,15 @@ module uop_cache #(
   assign f1_br_is_ret  = r_meta.br_is_ret;
   assign f1_br_is_ind  = r_meta.br_is_ind;
   assign f1_br_pc      = f1_pc + {25'd0, r_meta.br_off};
+
+`ifdef SIMULATION
+  logic [31:0] wr_pre_q;
+  always_ff @(posedge clk) begin
+    wr_pre_q <= wr_pre_pc;
+    if (!rst && wr_en && (wr_pre_q != wr_start_pc)) $fatal(1, "uop_cache: the tag copy was read for another line");
+    if (!rst && (rh != (rh & (~rh + 4'd1)))) $fatal(1, "uop_cache: two ways with one address %h", f1_pc);
+  end
+`endif
 
   // Pack fill write payload & pick the target way (same-tag > free > tree-PLRU)
   wire [2:0]          w_plru = uc_lru[w_set];
@@ -495,7 +523,8 @@ module uop_cache #(
     else             w_way = w_plru[0] ? {1'b1, w_plru[2]} : {1'b0, w_plru[1]};
   end
   wire [UC_BITS-1:0]  w_idx  = {w_way, w_set};
-  wire                wr_ok  = wr_en && !smc_inval && !scrub_start && !uc_scrub_q;
+  wire                wr_far = wr_is_jmp_fold && (wr_fall_pc[31:PT_BITS] != wr_start_pc[31:PT_BITS]);
+  wire                wr_ok  = wr_en && !wr_far && !smc_inval && !scrub_start && !uc_scrub_q;
 
   uc_data_t w_data;
   always_comb begin
@@ -533,9 +562,9 @@ module uop_cache #(
   end
   assign t_wset = uc_scrub_q ? uc_scrub_idx_q : w_set;
   assign p_wset = pred_upd_en ? pred_upd_idx[SET_BITS-1:0] : w_set;
-  assign p_wdat = pred_upd_en ? '{tkn: pred_upd_tkn, tgt: pred_upd_tgt}
-                              : (wr_is_jmp_fold ? '{tkn: 1'b1, tgt: wr_fall_pc}
-                                                : '{tkn: wr_pred_tkn, tgt: wr_br_is_cond ? w_data.br_imm : wr_pred_tgt});   // conditional: always the taken target
+  assign p_wdat = pred_upd_en ? '{tkn: pred_upd_tkn, tgt: PT_BITS'(pred_upd_tgt)}
+                              : (wr_is_jmp_fold ? '{tkn: 1'b1, tgt: PT_BITS'(wr_fall_pc)}
+                                                : '{tkn: wr_pred_tkn, tgt: PT_BITS'(wr_br_is_cond ? w_data.br_imm : wr_pred_tgt)});   // conditional: always the taken target
 
   wire                lru_we   = uc_scrub_q || wr_ok || (uc_f2_lru_en_q && !smc_inval);
   wire [SET_BITS-1:0] lru_wset = uc_scrub_q ? uc_scrub_idx_q : wr_ok ? w_set : uc_f2_lru_set_q;
