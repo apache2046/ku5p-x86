@@ -82,6 +82,65 @@ module uc_ctx #(
   end
 endmodule
 
+// ----------------------------------------------------------------------------
+// uc_dir — direction of the conditional branch that ends a uop cache line, in time for the address of the next line (F1)
+//   TAGE answers one stage later (F2) and every difference costs a fetch bubble. The line used to repeat its last prediction, which is wrong twice
+//   per loop and always for alternating branches. Now: 2-bit counters by address, 2-bit counters by address and the last HIST conditional branches,
+//   and a 2-bit chooser by address. They learn the final prediction of F2, not the outcome, because that is what F1 has to anticipate.
+// ----------------------------------------------------------------------------
+module uc_dir #(
+  parameter int BITS = 11,
+  parameter int HIST = 8
+) (
+  input  logic            clk,
+  input  logic [31:0]     f1_pc,
+  input  logic [HIST-1:0] f1_hist,     // directions of the last conditional branches, [0] = newest, including the one in F2
+  output logic            f1_dir,
+  input  logic            f2_v,        // the line read in the last cycle is in F2 and ends with a conditional branch
+  input  logic            f2_tkn,      // its final prediction
+  input  logic            fill_v,      // a line with a conditional branch was built: start with its prediction
+  input  logic [31:0]     fill_pc,
+  input  logic            fill_tkn
+);
+  (* ram_style = "distributed" *) logic [3:0] tba [0:(1 << BITS)-1];   // {chooser, counter by address}
+  (* ram_style = "distributed" *) logic [1:0] tbh [0:(1 << BITS)-1];   // counter by address and history
+`ifdef SIMULATION
+  initial for (int i = 0; i < (1 << BITS); i++) begin tba[i] = 4'b01_01; tbh[i] = 2'b01; end
+`endif
+  function automatic logic [BITS-1:0] ah(input logic [31:0] p); return p[BITS-1:0] ^ BITS'(p[21:BITS]); endfunction
+  function automatic logic [1:0] cnt(input logic [1:0] c, input logic up); return up ? {c[1] | c[0], c[1] | ~c[0]} : {c[1] & c[0], c[1] & ~c[0]}; endfunction
+
+  wire  [BITS-1:0] ia = ah(f1_pc);
+  logic [BITS-1:0] ih;
+  always_comb begin
+    ih = ia;
+    for (int k = 0; k < HIST; k++) ih[BITS-1-k] = ia[BITS-1-k] ^ f1_hist[k];
+  end
+  wire [3:0] ra = tba[ia];
+  wire [1:0] rh = tbh[ih];
+  assign f1_dir = ra[3] ? rh[1] : ra[1];
+
+  // F2: the final prediction arrives; the write is one cycle later (counters may be two cycles old, which is harmless)
+  logic [BITS-1:0] ia_q, ih_q, ia_qq, ih_qq;
+  logic [3:0]      ra_q, ra_qq;
+  logic [1:0]      rh_q, rh_qq;
+  logic            v_q, t_q, new_q;
+  always_ff @(posedge clk) begin
+    ia_q  <= ia;   ih_q  <= ih;   ra_q  <= ra;   rh_q  <= rh;
+    ia_qq <= f2_v ? ia_q : ah(fill_pc);
+    ih_qq <= ih_q; rh_qq <= rh_q;
+    ra_qq <= ra_q;
+    v_q   <= f2_v || fill_v;
+    new_q <= !f2_v;
+    t_q   <= f2_v ? f2_tkn : fill_tkn;
+    if (v_q) begin
+      tba[ia_qq] <= new_q ? {2'b01, t_q, ~t_q}                          // new line: weakly in the predicted direction, chooser weakly on the address
+                          : {(ra_qq[1] != rh_qq[1]) ? cnt(ra_qq[3:2], rh_qq[1] == t_q) : ra_qq[3:2], cnt(ra_qq[1:0], t_q)};
+      if (!new_q) tbh[ih_qq] <= cnt(rh_qq, t_q);
+    end
+  end
+endmodule
+
 module uop_cache #(
   parameter int UC_BITS = 11, // 2048 lines = 512 sets x 4 ways x 4 uops (31 RAMB36E2 @ 2048x18b)
   parameter int GEN_W   = 7
@@ -108,13 +167,15 @@ module uop_cache #(
   output logic                      f1_br_is_ret,
   output logic                      f1_br_is_ind,
   output logic [31:0]               f1_br_pc,
+  input  logic                      f1_dir,        // direction of the conditional branch at the end of the line (uc_dir)
+  input  logic [31:0]               f1_ras,        // top of the return stack, including the call / return in F2
 
   // F2 Registered Data Output (arrives 1 cycle after f1_read_en!)
   output x86_k62_pkg::dec_uop_t     f2_u [0:3],
   output logic [2:0]                f2_cnt,        // 1..4
   output logic [31:0]               f2_br_imm,
 
-  // F2 Dynamic Branch Prediction Update (updates F1 target/taken LUTRAM on UC_F2!)
+  // F2 update of the stored target: only indirect jumps and calls need it (conditional: fixed target + uc_dir, returns: f1_ras)
   input  logic                      pred_upd_en,
   input  logic [UC_BITS-1:0]        pred_upd_idx,
   input  logic                      pred_upd_tkn,
@@ -408,9 +469,9 @@ module uop_cache #(
   assign f1_idx        = {r_way, r_set};
   assign f1_hit        = !smc_inval && r_hit;
   assign f1_fall_pc    = r_fall;
-  assign f1_pred_tkn   = r_meta.has_br && r_pred.tkn;
-  assign f1_pred_tgt   = r_pred.tgt;
-  assign f1_next_pc    = ((r_meta.has_br && r_pred.tkn) || r_meta.is_jmp_fold) ? r_pred.tgt : r_fall;
+  assign f1_pred_tkn   = r_meta.has_br && (r_meta.br_is_cond ? f1_dir : r_pred.tkn);
+  assign f1_pred_tgt   = (r_meta.has_br && r_meta.br_is_ret) ? f1_ras : r_pred.tgt;
+  assign f1_next_pc    = (f1_pred_tkn || r_meta.is_jmp_fold) ? f1_pred_tgt : r_fall;
   assign f1_has_br     = r_meta.has_br;
   assign f1_xpage      = r_meta.xpage;
   assign f1_br_is_cond = r_meta.br_is_cond;
@@ -474,7 +535,7 @@ module uop_cache #(
   assign p_wset = pred_upd_en ? pred_upd_idx[SET_BITS-1:0] : w_set;
   assign p_wdat = pred_upd_en ? '{tkn: pred_upd_tkn, tgt: pred_upd_tgt}
                               : (wr_is_jmp_fold ? '{tkn: 1'b1, tgt: wr_fall_pc}
-                                                : '{tkn: wr_pred_tkn, tgt: wr_pred_tgt});
+                                                : '{tkn: wr_pred_tkn, tgt: wr_br_is_cond ? w_data.br_imm : wr_pred_tgt});   // conditional: always the taken target
 
   wire                lru_we   = uc_scrub_q || wr_ok || (uc_f2_lru_en_q && !smc_inval);
   wire [SET_BITS-1:0] lru_wset = uc_scrub_q ? uc_scrub_idx_q : wr_ok ? w_set : uc_f2_lru_set_q;

@@ -258,6 +258,8 @@ module x86_k62_top #(
   logic [31:5]        stk_line0, stk_line1;
   logic               mmu_itlb_chg;
   logic [6:0]         bpu_ctx_gen;
+  logic [7:0]         bpu_hist;
+  logic [31:0]        bpu_ras_top;
   logic [2:0]         sq_smc_next;
 
   // Frontend <-> Backend
@@ -717,6 +719,8 @@ module x86_k62_top #(
     .bpu_flush(bpu_mode_flush || init_we),
     .bpu_ftb_flush(smc_any_snoop_pulse || smc_uc_inval),
     .ctx_gen(bpu_ctx_gen),
+    .f1_hist(bpu_hist),
+    .f1_ras_top(bpu_ras_top),
     .bpu_arch_restore(bpu_arch_restore),
     .ret_br_valid(ret_br_valid),
     .ret_br_tag(ret_br_tag),
@@ -1122,6 +1126,8 @@ module x86_k62_top #(
     .uc_evict_inval(uc_cam_evict_inval),
     .ctx_switch(uc_ctx_switch),
     .bpu_ctx_gen(bpu_ctx_gen),
+    .bpu_hist(bpu_hist),
+    .bpu_ras_top(bpu_ras_top),
     .bpu_f1_pc(bpu_f1_pc),
     .bpu_f1_ftb_hit(bpu_f1_ftb_hit),
     .bpu_f1_pred_taken(bpu_f1_pred_taken),

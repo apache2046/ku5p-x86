@@ -66,6 +66,8 @@ module fetch_decode #(
 
   // Branch Predictor Interface
   output logic [6:0]                       bpu_ctx_gen,      // context generation mixed into the FTB tag
+  input  logic [7:0]                       bpu_hist,         // last conditional branches ([0] = newest)
+  input  logic [31:0]                      bpu_ras_top,      // return stack after the branch in F2 / D2
   output logic [31:0]                      bpu_f1_pc,
   input  logic                             bpu_f1_ftb_hit,
   input  logic                             bpu_f1_pred_taken,
@@ -265,6 +267,21 @@ module fetch_decode #(
   );
   assign bpu_ctx_gen = uc_gen;
 
+  // Fast direction of the conditional branch at the end of the line in F1. The branch in F2 is not in the history yet: its F1 prediction stands in
+  // (when F2 decides otherwise this lookup is dropped anyway)
+  logic uc_f1_dir;
+  uc_dir u_dir (
+    .clk      (clk),
+    .f1_pc    (eff_f1_pc),
+    .f1_hist  ((uc_f2_valid && uc_f2_has_br && uc_f2_br_is_cond) ? {bpu_hist[6:0], uc_f2_pred_tkn} : bpu_hist),
+    .f1_dir   (uc_f1_dir),
+    .f2_v     (uc_f2_valid && uc_f2_has_br && uc_f2_br_is_cond && !redirect_valid),
+    .f2_tkn   (bpu_d_pred_taken),
+    .fill_v   (uc_wr_en && uc_c_has_br && uc_c_br_cond),
+    .fill_pc  (uc_c_start_pc),
+    .fill_tkn (uc_c_pred_tkn)
+  );
+
   uop_cache #(.UC_BITS(UC_BITS), .GEN_W(UC_GEN_W)) u_uc (
     .clk           (clk),
     .rst           (rst),
@@ -286,6 +303,8 @@ module fetch_decode #(
     .f1_br_is_ret  (uc_f1_br_is_ret),
     .f1_br_is_ind  (uc_f1_br_is_ind),
     .f1_br_pc      (uc_f1_br_pc),
+    .f1_dir        (uc_f1_dir),
+    .f1_ras        (bpu_ras_top),
     .f2_u          (uc_f2_u),
     .f2_cnt        (uc_f2_cnt),
     .f2_br_imm     (uc_f2_br_imm),
@@ -1657,7 +1676,7 @@ module fetch_decode #(
       end
 
       // 1-cycle registered UC prediction update capture (pure FF -> zero u_bpu -> u_uc path!)
-      uc_upd_en_q  <= !smc_inval && !uc_evict_inval && uc_f2_valid && uc_f2_has_br;
+      uc_upd_en_q  <= !smc_inval && !uc_evict_inval && uc_f2_valid && uc_f2_has_br && uc_f2_br_is_ind;
       uc_upd_idx_q <= uc_f2_idx;
 
       // ---- 2. UC_F2 / D2a -> D2b Latch (`uc_f2_valid` and `d2_p0.valid` mutually exclusive!) ----

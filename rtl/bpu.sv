@@ -86,6 +86,8 @@ module bpu (
 
   // F1 Fetch-Time Prediction (combinational, drives next-cycle F1 PC)
   input  logic [31:0]                        f1_pc,
+  output logic [7:0]                         f1_hist,        // last conditional branches ([0] = newest)
+  output logic [31:0]                        f1_ras_top,     // return stack after the branch in the decode stage
   output logic                               f1_ftb_hit,
   output logic                               f1_pred_taken,
   output logic [31:0]                        f1_pred_target,
@@ -710,6 +712,8 @@ module bpu (
                                        d_is_ret  ? d_ras_top_m1 : d_ras_top;
 
   assign d_br_tag = br_alloc_ptr;
+  assign f1_hist    = ghr[7:0];
+  assign f1_ras_top = d_br_valid ? d_ras_tos_next : d_ras_top;
 
   wire [31:0] d_tgt_if_taken = d_is_ret ? d_ras_top       :
                                d_is_ind ? d_ind_tgt       : d_direct_target;
