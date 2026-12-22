@@ -68,93 +68,56 @@ module x87_expand (
   logic [ROB_BITS-1:0]  s0_rob, s1_rob;
   logic [FPRF_BITS-1:0] s0_fprd, s1_fprd;
 
-  // Stage s0 outputs latched into s1 (cuts 64-bit CARRY8 negator off clz64+shl64 -> +1.5 ns!)
-  logic                 s1_sgn_q, s1_spec_v_q;
+  // Stage s0: sign, exponent and 64-bit magnitude for every format; stage s1 normalises. Numbers that need no shift have the top bit set.
+  logic                 s1_sgn_q, s1_zero_q, s1_raw_q;
   logic [14:0]          s1_base_exp_q;
   logic [63:0]          s1_mag_q;
-  logic [79:0]          s1_spec_res_q;
 
-  logic                 s0_sgn_c, s0_spec_v_c;
+  logic                 s0_sgn_c, s0_zero_c, s0_raw_c;
   logic [14:0]          s0_base_exp_c;
   logic [63:0]          s0_mag_c;
-  logic [79:0]          s0_spec_res_c;
 
   always_comb begin
-    logic        sgn, is_inf_nan, frac_nz;
-    logic [63:0] raw_in, mag64;
-    logic [14:0] base_exp;
-    sgn        = 1'b0;
-    is_inf_nan = 1'b0;
-    frac_nz    = 1'b0;
-    raw_in     = 64'd0;
-    base_exp   = 15'd0;
+    logic        neg;
+    logic [63:0] raw_in;
+    logic [10:0] e64;
+    logic [7:0]  e32;
+    e64           = s0_data[62:52];
+    e32           = s0_data[30:23];
+    neg           = 1'b0;
+    s0_raw_c      = s0_fmt[2] && (s0_fmt[1:0] != 2'd0);       // MMX 64 / 32 bits: as it is
+    s0_sgn_c      = 1'b1;
+    s0_base_exp_c = 15'h7FFF;
+    raw_in        = {s0_data[63:32] & {32{s0_fmt[0]}}, s0_data[31:0]};
     case (s0_fmt)
-      3'd0: begin // zero, Inf, NaN, or subnormal fp32
-        sgn        = s0_data[31];
-        is_inf_nan = (s0_data[30:23] == 8'hFF);
-        frac_nz    = (s0_data[22:0] != 23'd0);
-        raw_in     = {1'b0, s0_data[22:0], 40'd0};
-        base_exp   = 15'd16257;
+      3'd0: begin // fp32: subnormal numbers have the exponent of 1 and no leading one; NaNs become quiet
+        s0_sgn_c      = s0_data[31];
+        s0_base_exp_c = (&e32) ? 15'h7FFF : (e32 == 8'd0) ? 15'd16257 : {e32[7], {7{~e32[7]}}, e32[6:0]};
+        raw_in        = {(e32 != 8'd0), s0_data[22] || ((&e32) && (s0_data[22:0] != 23'd0)), s0_data[21:0], 40'd0};
       end
-      3'd1: begin // zero, Inf, NaN, or subnormal fp64
-        sgn        = s0_data[63];
-        is_inf_nan = (s0_data[62:52] == 11'h7FF);
-        frac_nz    = (s0_data[51:0] != 52'd0);
-        raw_in     = {1'b0, s0_data[51:0], 11'd0};
-        base_exp   = 15'd15361;
+      3'd1: begin // fp64
+        s0_sgn_c      = s0_data[63];
+        s0_base_exp_c = (&e64) ? 15'h7FFF : (e64 == 11'd0) ? 15'd15361 : {e64[10], {4{~e64[10]}}, e64[9:0]};
+        raw_in        = {(e64 != 11'd0), s0_data[51] || ((&e64) && (s0_data[51:0] != 52'd0)), s0_data[50:0], 11'd0};
       end
-      3'd2: begin // signed int32
-        sgn      = s0_data[31];
-        raw_in   = {{32{s0_data[31]}}, s0_data[31:0]};
-        base_exp = 15'd16446;
+      3'd2, 3'd3, 3'd4: begin // int32, int16, int64
+        neg           = (s0_fmt == 3'd2) ? s0_data[31] : (s0_fmt == 3'd3) ? s0_data[15] : s0_data[63];
+        s0_sgn_c      = neg;
+        s0_base_exp_c = 15'd16446;
+        raw_in        = (s0_fmt == 3'd2) ? {{32{s0_data[31]}}, s0_data[31:0]} : (s0_fmt == 3'd3) ? {{48{s0_data[15]}}, s0_data[15:0]} : s0_data;
       end
-      3'd4: begin // signed int64
-        sgn      = s0_data[63];
-        raw_in   = s0_data;
-        base_exp = 15'd16446;
-      end
-      default: begin // signed int16
-        sgn      = s0_data[15];
-        raw_in   = {{48{s0_data[15]}}, s0_data[15:0]};
-        base_exp = 15'd16446;
-      end
+      default: ;
     endcase
-
-    mag64         = ((s0_fmt >= 3'd2) && sgn) ? (-raw_in) : raw_in;
-    s0_sgn_c      = sgn;
-    s0_base_exp_c = base_exp;
-    s0_mag_c      = mag64;
-    s0_spec_v_c   = 1'b0;
-    s0_spec_res_c = 80'd0;
-    if (s0_fmt[2] && (s0_fmt[1:0] != 2'd0)) begin // MMX raw 64 / 32 bits
-      s0_spec_v_c   = 1'b1;
-      s0_spec_res_c = {16'hFFFF, s0_data[63:32] & {32{s0_fmt[0]}}, s0_data[31:0]};
-    end else if ((s0_fmt == 3'd1) && (s0_data[62:52] != 11'd0) && (s0_data[62:52] != 11'h7FF)) begin
-      s0_spec_v_c   = 1'b1;
-      s0_spec_res_c = {s0_data[63], s0_data[62], {4{~s0_data[62]}}, s0_data[61:52], 1'b1, s0_data[51:0], 11'd0};
-    end else if ((s0_fmt == 3'd0) && (s0_data[30:23] != 8'd0) && (s0_data[30:23] != 8'hFF)) begin
-      s0_spec_v_c   = 1'b1;
-      s0_spec_res_c = {s0_data[31], s0_data[30], {7{~s0_data[30]}}, s0_data[29:23], 1'b1, s0_data[22:0], 40'd0};
-    end else if (is_inf_nan) begin
-      s0_spec_v_c   = 1'b1;
-      if (s0_fmt == 3'd1)
-        s0_spec_res_c = {sgn, 15'h7FFF, 1'b1, (frac_nz ? (s0_data[51] | 1'b1) : 1'b0), s0_data[50:0], 11'd0};
-      else
-        s0_spec_res_c = {sgn, 15'h7FFF, 1'b1, (frac_nz ? (s0_data[22] | 1'b1) : 1'b0), s0_data[21:0], 40'd0};
-    end else if (mag64 == 64'd0) begin
-      s0_spec_v_c   = 1'b1;
-      s0_spec_res_c = {(s0_fmt <= 3'd1) ? sgn : 1'b0, 79'd0};
-    end
+    s0_zero_c = (raw_in == 64'd0) && !s0_raw_c;
+    s0_mag_c  = (raw_in ^ {64{neg}}) + {63'd0, neg};
   end
 
   // Stage s1: pure FF s1_mag_q -> clz64 + shl64 -> out_ext80_q!
   logic [79:0] s1_res_c;
   always_comb begin
     logic [5:0]  lz;
-    logic [63:0] norm_m;
-    lz       = clz64(s1_mag_q);
-    norm_m   = s1_mag_q << lz;
-    s1_res_c = s1_spec_v_q ? s1_spec_res_q : {s1_sgn_q, s1_base_exp_q - {9'd0, lz}, norm_m};
+    lz       = clz64(s1_mag_q) & {6{!s1_raw_q}};
+    s1_res_c = {s1_sgn_q, (s1_base_exp_q - {9'd0, lz}) & {15{!s1_zero_q}}, s1_mag_q << lz};
   end
 
   // Pure-FF output registers (ZERO synchronous reset on out_ext80_q -> kills /R path!)
@@ -189,8 +152,8 @@ module x87_expand (
       s1_sgn_q      <= s0_sgn_c;
       s1_base_exp_q <= s0_base_exp_c;
       s1_mag_q      <= s0_mag_c;
-      s1_spec_v_q   <= s0_spec_v_c;
-      s1_spec_res_q <= s0_spec_res_c;
+      s1_zero_q     <= s0_zero_c;
+      s1_raw_q      <= s0_raw_c;
       s1_rob        <= s0_rob;
       s1_fprd       <= s0_fprd;
 

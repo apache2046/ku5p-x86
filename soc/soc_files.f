@@ -13,6 +13,7 @@ rtl/x87_trans_rom.sv
 rtl/x87_trans.sv
 rtl/mmx_unit.sv
 rtl/x87_fpu.sv
+rtl/lfb_rbuf.sv
 rtl/lsu.sv
 rtl/x86_len_dec.sv
 rtl/x86_uop_dec.sv

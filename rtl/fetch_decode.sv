@@ -313,6 +313,7 @@ module fetch_decode #(
     .pred_upd_tkn  (uc_pred_upd_tkn),
     .pred_upd_tgt  (uc_pred_upd_tgt),
     .wr_en          (uc_wr_en),
+    .wr_pre_pc      (uc_b_start_pc),
     .wr_start_pc    (uc_c_start_pc),
     .wr_fall_pc     (uc_c_next_pc),
     .wr_is_jmp_fold (uc_c_jmp_fold),

@@ -226,7 +226,7 @@ int main(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
   std::string ram_f, regs_f, br_f, pc_f, hash_f, prof_f;
   uint64_t n_insns = 10'000'000, n_warm = 2'000'000, max_cyc = ~0ULL;
-  uint32_t ddr_lat = 25; double irq0_us = 0; bool quiet = false; uint32_t io_lat = 4, mmio_wlat = 1, mmio_rlat = 8; bool lfb_post = true; // write: 2 cycles per dword = 304 MB/s as measured on the board (S3BENCH LFB write)
+  uint32_t ddr_lat = 25; double irq0_us = 0; bool quiet = false; uint32_t io_lat = 4, mmio_wlat = 1, mmio_rlat = 8, line_lat = 6; bool lfb_post = true, lfb_line = true; // write: 2 cycles per dword = 304 MB/s as measured on the board (S3BENCH LFB write)
   uint64_t pc_n = 0, st_from = 0; FILE* stf = nullptr; FILE* mmf = nullptr;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -252,6 +252,8 @@ int main(int argc, char** argv) {
     else if (a == "--io-hist") verbose_io = true;
     else if (a == "--quiet") quiet = true;
     else if (a == "--no-post") lfb_post = false;
+    else if (a == "--no-line") lfb_line = false;
+    else if (a == "--line-lat") line_lat = std::atoi(nx().c_str());
     else if (a == "--mmio-wlat") mmio_wlat = std::atoi(nx().c_str());
     else if (a == "--mmio-rlat") mmio_rlat = std::atoi(nx().c_str());
     else if (a == "--mmio-log") mmf = std::fopen(nx().c_str(), "wb");                  // every device read: cycle, PC, address, byte enables (4 x u32)
@@ -273,6 +275,7 @@ int main(int argc, char** argv) {
   dut->ext_io_rdata = 0; dut->ext_mmio_rdata = 0;
 #ifndef NO_LFB_POST
   dut->ext_lfb_en = lfb_post; dut->ext_lfb_tag = 0xFC0; dut->ext_lfb_rdy = 1;
+  dut->ext_lfb_rv = 0; int ln_cnt = -1; uint32_t ln_line = 0, ln_row = 0; uint64_t ln_t = 0, ln_n = 0;   // line reads: the first row <line_lat> cycles after the pulse
 #endif
   dut->cfg_es_base = dut->cfg_cs_base = dut->cfg_ss_base = dut->cfg_ds_base = dut->cfg_fs_base = dut->cfg_gs_base = 0;
   dut->entry_pc = r1("eip"); dut->init_gpr_en = 1;
@@ -330,6 +333,11 @@ int main(int argc, char** argv) {
     // ---- drive inputs ----
     dut->mem_cmd_ack = cmd_ack_q; dut->mem_rd_valid = 0;
     if (!rdq.empty() && cyc >= rdq.front().ret) { for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = rdq.front().d[w]; dut->mem_rd_valid = 1; }
+#ifndef NO_LFB_POST
+    dut->ext_lfb_rd_en = lfb_line;     // (here: the first eval() gives the ports their default values)
+    dut->ext_lfb_rv = 0;
+    if (ln_cnt >= 0 && cyc >= ln_t) { uint32_t ix = (ln_line & 0x7FFF) * 8 + ((ln_row + ln_cnt) & 3) * 2; dut->ext_lfb_rv = 1; dut->ext_lfb_rdata = (uint64_t)lfb[ix + 1] << 32 | lfb[ix]; if (++ln_cnt == 4) ln_cnt = -1; }
+#endif
     dut->ext_io_ack = io_ack_q; dut->ext_io_rdata = io_rd_q; dut->ext_mmio_ack = mm_ack_q; dut->ext_mmio_rdata = mm_rd_q;
     if (irq_enable && cyc >= pit_next_cyc) { raise_irq(0); pit_next_cyc = cyc + (irq_cyc ? irq_cyc : (uint64_t)(pit_reload / pit_ticks_per_cyc())); }
     int vec = intr_vec(); dut->ext_intr = vec >= 0; if (vec >= 0) dut->ext_intr_vec = (uint8_t)vec;
@@ -377,6 +385,9 @@ int main(int argc, char** argv) {
 #ifndef NO_LFB_POST   // RTL before the posted LFB write port
     if (dut->ext_lfb_v) { uint32_t m = 0, be = dut->ext_lfb_be; for (int b = 0; b < 4; ++b) if (be & (1 << b)) m |= 0xFFu << (8 * b);
       uint32_t& w = lfb[(dut->ext_lfb_addr & 0x3FFFF)]; w = (w & ~m) | (dut->ext_lfb_wdata & m); ++mmio_wrs; }
+#endif
+#ifndef NO_LFB_POST
+    if (dut->ext_lfb_rreq) { if (ln_cnt >= 0) { std::printf("second line read\n"); return 1; } ln_cnt = 0; ln_line = dut->ext_lfb_rline; ln_row = dut->ext_lfb_rrow; ln_t = cyc + line_lat; ++ln_n; }
 #endif
     if (mm_ack_q) mm_ack_q = false;
     else if (mreq) {
@@ -441,7 +452,7 @@ int main(int argc, char** argv) {
   if (!quiet) {
     std::printf("  flush/kI=%.2f cond=%.2f ret=%.2f ind=%.2f rep=%.2f mmu=%.2f viol=%.2f sys=%.2f | br/kI=%.1f misp=%.2f%%\n", D(P_FL) / ki, D(F0) / ki, D(F1) / ki, D(F2) / ki, D(F3) / ki, D(F4) / ki, D(F5) / ki, D(F6) / ki, D(C_BR) / ki, 100 * D(C_MISP) / std::max(1.0, D(C_BR)));
     std::printf("  per-cycle%%: UC=%.1f L1Dbusy=%.1f L2mem=%.1f TLBwalk=%.1f | /kI: L1Imiss=%.2f L1Dldmiss=%.2f L1Dstmiss=%.2f L2miss=%.2f SQfwd=%.1f\n", 100 * D(P_UC) / dc, 100 * D(P_L1DM) / dc, 100 * D(P_L2M) / dc, 100 * D(P_TLBW) / dc, D(C_L1IM) / ki, D(C_L1DLM) / ki, D(C_L1DSM) / ki, D(C_L2M) / ki, D(C_SQF) / ki);
-    std::printf("  devices: io_rd=%llu io_wr=%llu mmio_rd=%llu mmio_wr=%llu irqs=%llu pit_reload=%u\n", (unsigned long long)io_rds, (unsigned long long)io_wrs, (unsigned long long)mmio_rds, (unsigned long long)mmio_wrs, (unsigned long long)irqs_taken, pit_reload);
+    std::printf("  devices: line_rd=%llu io_rd=%llu io_wr=%llu mmio_rd=%llu mmio_wr=%llu irqs=%llu pit_reload=%u\n", (unsigned long long)ln_n, (unsigned long long)io_rds, (unsigned long long)io_wrs, (unsigned long long)mmio_rds, (unsigned long long)mmio_wrs, (unsigned long long)irqs_taken, pit_reload);
     pp[250] = (int64_t)di; perf_report();
     if (verbose_io) { std::vector<std::pair<uint64_t, uint32_t>> h; for (auto& k : io_hist) h.push_back({k.second, k.first}); std::sort(h.rbegin(), h.rend()); for (size_t i = 0; i < h.size() && i < 24; ++i) std::printf("    %s %04x : %llu\n", (h[i].second >> 16) ? "OUT" : "IN ", h[i].second & 0xFFFF, (unsigned long long)h[i].first); }
   }

@@ -134,6 +134,9 @@ module sys_unit #(
   output logic [79:0]           wb_fp_data,
   output logic                  wb_fp_st_we,
   output logic [2:0]            wb_fp_top,
+  input  logic [7:0]            arch_fp_tag,    // x87 registers that hold a value
+  output logic                  wb_fp_tag_we,
+  output logic [7:0]            wb_fp_tag,
   output logic [3:0]            wb_fp_cc,
 
   // Completion & Control Outputs
@@ -367,7 +370,8 @@ module sys_unit #(
     S_CX8_CHK_HI    = 7'd64, // Atomic cross-page CMPXCHG8B page-1 write permission check
     S_ENTER_SEQ     = 7'd65, // ENTER alloc16, nest>=2 sequencer (zero sq_xpage deadlock!)
     S_ENTER_RD      = 7'd66, // ENTER display read continuation
-    S_FBCD          = 7'd67  // FBLD / FBSTP
+    S_FBCD          = 7'd67, // FBLD / FBSTP
+    S_FTAG          = 7'd68  // FNSTENV / FNSAVE: the classes of the registers for the tag word
   } st_t;
 
   st_t st_q, mem_ret_q, desc_ret_q, stk_ret_q;
@@ -578,6 +582,15 @@ module sys_unit #(
   logic [3:0]  aam_cnt_q;
 
   assign fp_ridx          = arch_fp_top + freg_idx_q;
+  // Its data a clock later (every use is at least two clocks behind the last change of the index)
+  logic [79:0] fpr_q;
+  always_ff @(posedge clk) fpr_q <= arch_fp_rdata;
+`ifdef SIMULATION
+  always_ff @(posedge clk)
+    if (!rst && (((st_q == S_FREG_SEQ) && (op_q == SYS_FSAVE) && !freg_done_q) || ((st_q == S_FBCD) && (op_q == SYS_FBSTP) && (seq_step_q == 5'd0) && seg_chk_done_q)) && (fpr_q != arch_fp_rdata))
+      $fatal(1, "sys_unit: floating point register read too early");
+`endif
+  logic [15:0] ftagw_q;               // tag word: 00 = valid, 01 = zero, 10 = denormal, infinity, NaN, MMX, 11 = empty
   assign mmu_sys_no_alloc = (op_q == SYS_IN_OP);
 
   assign busy           = (st_q != S_IDLE);
@@ -826,6 +839,8 @@ module sys_unit #(
       wb_fp_idx      <= 3'd0;
       wb_fp_data     <= 80'd0;
       wb_fp_st_we    <= 1'b0;
+      wb_fp_tag_we   <= 1'b0;
+      wb_fp_tag      <= 8'd0;
       wb_fp_top      <= 3'd0;
       wb_fp_cc       <= 4'd0;
       freg_idx_q     <= 3'd0;
@@ -870,6 +885,15 @@ module sys_unit #(
       tss_esp_addr_q <= 32'd0;
       cpuid_leaf_q   <= 32'd0;
     end else begin
+      // Writes of the segment registers: the state machine sets these in the clock of the write, the data are put together once at its end
+      logic [5:0]  sw_we;               // ES, SS, DS, FS, GS: write from the common source
+      logic [5:0]  sw_zero;             // ... clear
+      logic        sw_ci, sw_cand;      // common source: load that retires; cand_ss_q; otherwise a selector
+      logic        sw_rm;               // ... of real mode: base = selector * 16, limit and flags stay (else: null, everything else 0)
+      logic [15:0] sw_sel;
+      logic        sw_v86;              // all six for the way into V86 mode
+      logic        sc_cand, sc_rm;      // CS: cand_cs_q; a selector of real mode
+      logic [15:0] sc_sel;
       tsc_q        <= tsc_q + 64'd1;
       nmi_prev_q   <= ext_nmi;
       if (ext_nmi && !nmi_prev_q) nmi_latched_q <= 1'b1;
@@ -886,6 +910,7 @@ module sys_unit #(
       wb_fpcw_we    <= 1'b0;
       wb_fp_we      <= 1'b0;
       wb_fp_st_we   <= 1'b0;
+      wb_fp_tag_we  <= 1'b0;
       mmu_flush_all    <= 1'b0;
       mmu_flush_global <= 1'b0;
       mmu_invlpg_en    <= 1'b0;
@@ -905,8 +930,19 @@ module sys_unit #(
         pair_push_q <= (!gate_is32_q || ((l[1:0] == 2'd0) && (l[4:2] != 3'd1))) && (stk_seg_q.flags[7] || (|stk_sp_q[15:3]));
         pair_pop_q  <= (l[1:0] == 2'd0) && (l[4:2] != 3'd7) && (stk_seg_q.flags[7] || !(&stk_sp_q[15:3]));
       end
+      sw_we   = 6'd0;
+      sw_zero = 6'd0;
+      sw_ci   = 1'b0;
+      sw_cand = 1'b0;
+      sw_rm   = 1'b0;
+      sw_sel  = 16'd0;
+      sw_v86  = 1'b0;
+      sc_cand = 1'b0;
+      sc_rm   = 1'b0;
+      sc_sel  = 16'd0;
       if (seg_ci_valid) begin
-        seg_q[seg_ci_idx] <= seg_ci_desc;
+        sw_we[seg_ci_idx] = 1'b1;
+        sw_ci             = 1'b1;
         if (seg_ci_idx == SEG_SS) int_shadow_q <= 2'd1;    // no interrupt before the instruction behind MOV / POP SS has retired
       end
 
@@ -1478,8 +1514,7 @@ module sys_unit #(
                   st_q <= S_VEC_START;
                 end else if (!pe_w || vm_w) begin
                   // Real / V86 Mode: update selector & base = sel<<4 (preserve RM limit/flags!)
-                  seg_q[aux_sel_q].sel  <= sel;
-                  seg_q[aux_sel_q].base <= {12'd0, sel, 4'd0};
+                  sw_we[aux_sel_q] = 1'b1; sw_rm = 1'b1; sw_sel = sel;
                   sd_q[aux_sel_q]       <= 1'b1;
                   if (aux_sel_q == SEG_SS) int_shadow_q <= 2'd1;
                   if (op_q == SYS_LOAD_FAR) begin
@@ -1497,9 +1532,7 @@ module sys_unit #(
                     last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                     st_q <= S_VEC_START;
                   end else begin
-                    seg_desc_t nul_d;
-                    nul_d = '{sel: sel, base: 32'd0, limit_raw: 20'd0, flags: 16'd0};
-                    seg_q[aux_sel_q] <= nul_d;
+                    sw_we[aux_sel_q] = 1'b1; sw_sel = sel;
                     sd_q[aux_sel_q]  <= 1'b1;
                     if (op_q == SYS_LOAD_FAR) begin
                       wb_gpr_we   <= 1'b1;
@@ -1543,8 +1576,7 @@ module sys_unit #(
                     seq_step_q   <= 5'd8; // push old_CS then next_pc
                     st_q         <= S_FAR_PUSH_SEQ;
                   end else begin
-                    seg_q[SEG_CS].sel  <= v2_q[15:0];
-                    seg_q[SEG_CS].base <= {12'd0, v2_q[15:0], 4'd0};
+                    sc_rm = 1'b1; sc_sel = v2_q[15:0];
                     sd_q[SEG_CS]       <= 1'b1;
                     fin_eip_q          <= op32_q ? v1_q : {16'd0, v1_q[15:0]};
                     fin_redir_q        <= 1'b1;
@@ -1685,6 +1717,8 @@ module sys_unit #(
                 wb_fpcw_we   <= 1'b1;
                 wb_fpcw_data <= 16'h037F;
                 wb_fp_st_we  <= 1'b1;
+                wb_fp_tag_we <= 1'b1;
+                wb_fp_tag    <= 8'd0;
                 wb_fp_top    <= 3'd0;
                 wb_fp_cc     <= 4'd0;
                 st_q         <= S_FINISH;
@@ -2129,8 +2163,7 @@ module sys_unit #(
             new_esp_q <= stk_sp_q;
             upd_esp_q <= 1'b1;
             if (!pe_w || vm_w) begin
-              seg_q[aux_sel_q].sel  <= sel;
-              seg_q[aux_sel_q].base <= {12'd0, sel, 4'd0};
+              sw_we[aux_sel_q] = 1'b1; sw_rm = 1'b1; sw_sel = sel;
               sd_q[aux_sel_q]       <= 1'b1;
               if (aux_sel_q == SEG_SS) int_shadow_q <= 2'd1;
               cur_esp_q   <= stk_sp_q;
@@ -2143,7 +2176,7 @@ module sys_unit #(
                 last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                 st_q <= S_VEC_START;
               end else begin
-                seg_q[aux_sel_q] <= '{sel: sel, base: 32'd0, limit_raw: 20'd0, flags: 16'd0};
+                sw_we[aux_sel_q] = 1'b1; sw_sel = sel;
                 sd_q[aux_sel_q]  <= 1'b1;
                 cur_esp_q   <= stk_sp_q;
                 fin_redir_q <= 1'b1;
@@ -2210,7 +2243,7 @@ module sys_unit #(
           end
 
           S_LOAD_SEG_FIN: begin
-            seg_q[aux_sel_q] <= cand_ss_q;
+            sw_we[aux_sel_q] = 1'b1; sw_cand = 1'b1;
             sd_q[aux_sel_q]  <= 1'b1;
             if (aux_sel_q == SEG_SS) int_shadow_q <= 2'd1;
             fin_redir_q <= 1'b1;
@@ -2948,18 +2981,15 @@ module sys_unit #(
                 st_q       <= S_PUSH_WAIT;
               end
               default: begin // 11: Commit CS, SS, ESP, EFLAGS, CPL & jump!
-                seg_q[SEG_CS] <= cand_cs_q;
+                sc_cand = 1'b1;
                 sd_q[SEG_CS]  <= 1'b1;
                 if (cross_priv_q) begin
-                  seg_q[SEG_SS] <= cand_ss_q;
+                  sw_we[SEG_SS] = 1'b1; sw_cand = 1'b1;
                   sd_q[SEG_SS]  <= 1'b1;
                   cpl_q         <= new_cpl_q;
                   if (from_v86_q) begin
                     // Nullify DS/ES/FS/GS on V86 -> Ring 0 transition!
-                    seg_q[SEG_DS] <= '0;
-                    seg_q[SEG_ES] <= '0;
-                    seg_q[SEG_FS] <= '0;
-                    seg_q[SEG_GS] <= '0;
+                    sw_zero[SEG_DS] = 1'b1; sw_zero[SEG_ES] = 1'b1; sw_zero[SEG_FS] = 1'b1; sw_zero[SEG_GS] = 1'b1;
                     sd_q[SEG_ES] <= 1'b1; sd_q[SEG_DS] <= 1'b1; sd_q[SEG_FS] <= 1'b1; sd_q[SEG_GS] <= 1'b1;
                   end
                 end
@@ -3020,8 +3050,7 @@ module sys_unit #(
                                                 : {stk_sp_q[31:16], stk_sp_q[15:0] + imm16_q};
                   stk_sp_q <= sp_adj;
                   if (!pe_w || vm_w) begin
-                    seg_q[SEG_CS].sel  <= m_rdata_q[15:0];
-                    seg_q[SEG_CS].base <= {12'd0, m_rdata_q[15:0], 4'd0};
+                    sc_rm = 1'b1; sc_sel = m_rdata_q[15:0];
                     sd_q[SEG_CS]       <= 1'b1;
                     cur_esp_q          <= sp_adj;
                     fin_eip_q          <= tgt_eip_q;
@@ -3049,8 +3078,7 @@ module sys_unit #(
                   wb_flg_data        <= {ne[11], ne[7], ne[6], ne[4], ne[2], ne[0]};
                   wb_df_we           <= 1'b1;
                   wb_df_data         <= ne[10];
-                  seg_q[SEG_CS].sel  <= tgt_cs_sel_q;
-                  seg_q[SEG_CS].base <= {12'd0, tgt_cs_sel_q, 4'd0};
+                  sc_rm = 1'b1; sc_sel = tgt_cs_sel_q;
                   sd_q[SEG_CS]       <= 1'b1;
                   cur_esp_q          <= stk_sp_q;
                   fin_eip_q          <= tgt_eip_q;
@@ -3122,12 +3150,7 @@ module sys_unit #(
                   wb_df_we      <= 1'b1;
                   wb_df_data    <= ne[10];
                   cpl_q         <= 2'd3;
-                  seg_q[SEG_CS] <= mk_rm_seg(tgt_cs_sel_q,     1'b1, 1'b1);
-                  seg_q[SEG_SS] <= mk_rm_seg(new_ss_sel_q,     1'b0, 1'b1);
-                  seg_q[SEG_ES] <= mk_rm_seg(v86_es_q,         1'b0, 1'b1);
-                  seg_q[SEG_DS] <= mk_rm_seg(v86_ds_q,         1'b0, 1'b1);
-                  seg_q[SEG_FS] <= mk_rm_seg(v86_fs_q,         1'b0, 1'b1);
-                  seg_q[SEG_GS] <= mk_rm_seg(m_rdata_q[15:0],  1'b0, 1'b1);
+                  sw_v86 = 1'b1;
                   sd_q          <= 6'h3F;
                   cur_esp_q     <= new_esp_q;
                   fin_eip_q     <= {16'd0, tgt_eip_q[15:0]};
@@ -3226,7 +3249,7 @@ module sys_unit #(
           end
 
           S_RETF_FIN: begin
-            seg_q[SEG_CS] <= cand_cs_q;
+            sc_cand = 1'b1;
             sd_q[SEG_CS]  <= 1'b1;
             if (is_iret_q) begin
               logic [31:0] ne;
@@ -3240,7 +3263,7 @@ module sys_unit #(
             end
             if (cross_priv_q) begin
               logic [31:0] outer_esp;
-              seg_q[SEG_SS] <= cand_ss_q;
+              sw_we[SEG_SS] = 1'b1; sw_cand = 1'b1;
               sd_q          <= 6'h3F;
               cpl_q         <= new_cpl_q;
               // Nullify ES/DS/FS/GS if non-conforming and DPL < new_cpl!
@@ -3249,7 +3272,7 @@ module sys_unit #(
                   logic is_conf;
                   is_conf = seg_q[s].flags[15] && seg_q[s].flags[14];
                   if ((seg_q[s].sel[15:2] != 14'd0) && !is_conf && (seg_q[s].flags[10:9] < new_cpl_q))
-                    seg_q[s] <= '0;
+                    sw_zero[s] = 1'b1;
                 end
               end
               // 16-bit outer RETF/IRET to 16-bit SS (B=0) preserves ESP[31:16]!
@@ -3595,7 +3618,8 @@ module sys_unit #(
                 end else if (is_st) begin
                   m_wr_q <= 1'b1; m_addr_q <= seg_q[mseg_q].base + ea; m_size_q <= step_sz[2:0];
                   m_wdata_q <= {16'hFFFF, arch_fpcw};
-                  seq_step_q <= 5'd1; mem_ret_q <= S_FENV_SEQ; st_q <= S_MEM_GO;
+                  freg_idx_q <= 3'd0; bcnt_q <= 7'd0;
+                  seq_step_q <= 5'd1; mem_ret_q <= S_FTAG; st_q <= S_MEM_GO;
                 end else begin
                   m_wr_q <= 1'b0; m_addr_q <= seg_q[mseg_q].base + ea; m_size_q <= step_sz[2:0];
                   seq_step_q <= 5'd1; mem_ret_q <= S_FENV_SEQ; st_q <= S_MEM_GO;
@@ -3609,7 +3633,7 @@ module sys_unit #(
                 m_addr_q  <= seg_q[mseg_q].base + ea + off_b;
                 m_size_q  <= step_sz[2:0];
                 m_wdata_q <= (seq_step_q == 5'd1) ? {16'hFFFF, sw16} :
-                             (seq_step_q == 5'd2) ? 32'hFFFF_0000    : 32'd0;
+                             (seq_step_q == 5'd2) ? {16'hFFFF, ftagw_q} : 32'd0;
                 seq_step_q <= seq_step_q + 5'd1;
                 mem_ret_q  <= S_FENV_SEQ;
                 st_q       <= S_MEM_GO;
@@ -3658,11 +3682,20 @@ module sys_unit #(
                 seq_step_q   <= 5'd2;
                 mem_ret_q    <= S_FENV_SEQ;
                 st_q         <= S_MEM_GO;
-              end else begin
+              end else if (seq_step_q == 5'd2) begin
                 wb_fp_st_we  <= 1'b1;
                 wb_fp_top    <= m_rdata_q[13:11];
                 wb_fp_cc     <= {m_rdata_q[14], m_rdata_q[10:8]};
                 fenv_top_q   <= m_rdata_q[13:11];
+                m_wr_q       <= 1'b0;                          // the tag word
+                m_addr_q     <= start_lin + (step_sz << 1);
+                m_size_q     <= step_sz[2:0];
+                seq_step_q   <= 5'd4;
+                mem_ret_q    <= S_FENV_SEQ;
+                st_q         <= S_MEM_GO;
+              end else begin
+                wb_fp_tag_we <= 1'b1;
+                for (int i = 0; i < 8; i++) wb_fp_tag[i] <= !(m_rdata_q[2*i] && m_rdata_q[2*i+1]);
                 if (op_q == SYS_FRSTOR) begin
                   freg_idx_q   <= 3'd0;
                   freg_chunk_q <= 2'd0;
@@ -3678,6 +3711,21 @@ module sys_unit #(
             end
           end
 
+          S_FTAG: begin // fpr_q: the register of a clock ago
+            logic [2:0] ph;
+            ph = arch_fp_top + freg_idx_q - 3'd1;
+            if (bcnt_q != 7'd0)
+              ftagw_q[{ph, 1'b0} +: 2] <= !arch_fp_tag[ph]                                             ? 2'b11 :
+                                          (fpr_q[78:0] == 79'd0)                                       ? 2'b01 :
+                                          ((fpr_q[78:64] == 15'd0) || (&fpr_q[78:64]) || !fpr_q[63]) ? 2'b10 : 2'b00;
+            freg_idx_q <= freg_idx_q + 3'd1;
+            bcnt_q     <= bcnt_q + 7'd1;
+            if (bcnt_q == 7'd8) begin
+              freg_idx_q <= 3'd0;
+              st_q       <= S_FENV_SEQ;
+            end
+          end
+
           S_FREG_SEQ: begin
             logic [31:0] ea, reg_base, chunk_off;
             ea        = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
@@ -3689,6 +3737,8 @@ module sys_unit #(
                 wb_fpcw_we   <= 1'b1;
                 wb_fpcw_data <= 16'h037F;
                 wb_fp_st_we  <= 1'b1;
+                wb_fp_tag_we <= 1'b1;
+                wb_fp_tag    <= 8'd0;
                 wb_fp_top    <= 3'd0;
                 wb_fp_cc     <= 4'd0;
                 st_q         <= S_FINISH;
@@ -3697,15 +3747,15 @@ module sys_unit #(
                 m_addr_q <= seg_q[mseg_q].base + ea + reg_base + chunk_off;
                 if (freg_chunk_q == 2'd0) begin
                   m_size_q     <= 3'd4;
-                  m_wdata_q    <= arch_fp_rdata[31:0];
+                  m_wdata_q    <= fpr_q[31:0];
                   freg_chunk_q <= 2'd1;
                 end else if (freg_chunk_q == 2'd1) begin
                   m_size_q     <= 3'd4;
-                  m_wdata_q    <= arch_fp_rdata[63:32];
+                  m_wdata_q    <= fpr_q[63:32];
                   freg_chunk_q <= 2'd2;
                 end else begin
                   m_size_q     <= 3'd2;
-                  m_wdata_q    <= {16'd0, arch_fp_rdata[79:64]};
+                  m_wdata_q    <= {16'd0, fpr_q[79:64]};
                   freg_chunk_q <= 2'd0;
                   if (freg_idx_q == 3'd7) freg_done_q <= 1'b1;
                   else                    freg_idx_q  <= freg_idx_q + 3'd1;
@@ -3769,17 +3819,17 @@ module sys_unit #(
                     st_q <= S_VEC_START;
                   end else if (op_q == SYS_FBSTP) begin
                     // Integer part = significand >> (16446 - exponent); at least 2^60 is more than 18 digits
-                    bsgn_q <= arch_fp_rdata[79];
-                    binv_q <= (arch_fp_rdata[78:64] >= 15'd16443);
+                    bsgn_q <= fpr_q[79];
+                    binv_q <= (fpr_q[78:64] >= 15'd16443);
                     bgrd_q <= 1'b0;
-                    if (arch_fp_rdata[78:64] < 15'd16381) begin   // less than 1/4
+                    if (fpr_q[78:64] < 15'd16381) begin   // less than 1/4
                       freg_buf_q <= 64'd0;
-                      bstk_q     <= |arch_fp_rdata[63:0];
+                      bstk_q     <= |fpr_q[63:0];
                       bcnt_q     <= 7'd0;
                     end else begin
-                      freg_buf_q <= arch_fp_rdata[63:0];
+                      freg_buf_q <= fpr_q[63:0];
                       bstk_q     <= 1'b0;
-                      bcnt_q     <= 7'(15'd16446 - arch_fp_rdata[78:64]);
+                      bcnt_q     <= 7'(15'd16446 - fpr_q[78:64]);
                     end
                     seq_step_q <= 5'd1;
                   end else begin
@@ -3827,6 +3877,8 @@ module sys_unit #(
               end
               5'd6: begin // FBSTP: pop
                 wb_fp_st_we <= 1'b1;
+                wb_fp_tag_we <= 1'b1;
+                wb_fp_tag   <= arch_fp_tag & ~(8'd1 << arch_fp_top);
                 wb_fp_top   <= arch_fp_top + 3'd1;
                 wb_fp_cc    <= arch_fpcc;
                 st_q        <= S_FINISH;
@@ -3866,6 +3918,8 @@ module sys_unit #(
                   wb_fp_idx   <= arch_fp_top - 3'd1;
                   wb_fp_data  <= {bsgn_q, freg_buf_q[63] ? bexp_q : 15'd0, freg_buf_q};
                   wb_fp_st_we <= 1'b1;
+                  wb_fp_tag_we <= 1'b1;
+                  wb_fp_tag   <= arch_fp_tag | (8'd1 << (arch_fp_top - 3'd1));
                   wb_fp_top   <= arch_fp_top - 3'd1;
                   wb_fp_cc    <= arch_fpcc;
                   st_q        <= S_FINISH;
@@ -3934,6 +3988,42 @@ module sys_unit #(
           default: st_q <= S_IDLE;
         endcase
       end
+
+      begin
+        seg_desc_t d, c;
+        logic [15:0] vs [0:5];
+        d = sw_ci   ? seg_ci_desc :
+            sw_cand ? cand_ss_q   : '{sel: sw_sel, base: sw_rm ? {12'd0, sw_sel, 4'd0} : 32'd0, limit_raw: 20'd0, flags: 16'd0};
+        c = sc_cand ? cand_cs_q : mk_rm_seg(sw_v86 ? tgt_cs_sel_q : sc_sel, 1'b1, 1'b1);
+        vs[SEG_ES] = v86_es_q; vs[SEG_CS] = 16'd0;    vs[SEG_SS] = new_ss_sel_q;
+        vs[SEG_DS] = v86_ds_q; vs[SEG_FS] = v86_fs_q; vs[SEG_GS] = m_rdata_q[15:0];
+        for (int i = 0; i < 6; i++) begin
+          if (3'(i) == SEG_CS) begin
+            if (sc_cand || sc_rm || sw_v86) begin
+              seg_q[i].sel  <= c.sel;
+              seg_q[i].base <= c.base;
+            end
+            if (sc_cand || sw_v86) begin
+              seg_q[i].limit_raw <= c.limit_raw;
+              seg_q[i].flags     <= c.flags;
+            end
+          end else if (sw_v86)
+            seg_q[i] <= mk_rm_seg(vs[i], 1'b0, 1'b1);
+          else if (sw_zero[i])
+            seg_q[i] <= '0;
+          else if (sw_we[i]) begin
+            seg_q[i].sel  <= d.sel;
+            seg_q[i].base <= d.base;
+            if (!sw_rm) begin
+              seg_q[i].limit_raw <= d.limit_raw;
+              seg_q[i].flags     <= d.flags;
+            end
+          end
+        end
+      end
+`ifdef SIMULATION
+      if (sw_ci && (sw_cand || sw_rm || (|sw_zero) || sw_v86 || (seg_ci_idx == SEG_CS))) $fatal(1, "sys_unit: a segment load retires while the unit writes segment registers");
+`endif
     end
   end
 

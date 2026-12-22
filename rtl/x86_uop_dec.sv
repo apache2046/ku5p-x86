@@ -480,7 +480,7 @@ module x86_uop_dec #(
             u_cnt    = 3'd1;
           end
 
-          8'h1F: begin // 0F 1F /0 Multi-byte NOP r/m
+          8'b0001_1???: begin // 0F 18..1F r/m: no operation on the P6 (programs use PREFETCHT1 without looking at CPUID)
             u[0]  = mk_uop(UOP_NOP, FU_ALU);
             u_cnt = 3'd1;
           end
@@ -1008,8 +1008,8 @@ module x86_uop_dec #(
               u_cnt    = 3'd1;
             end else if (fpu_trap_nm) begin
               u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
-            end else if (op == 8'h77) begin // EMMS (this design keeps no x87 tag word)
-              u[0] = mk_uop(UOP_NOP, FU_ALU); u_cnt = 3'd1;
+            end else if (op == 8'h77) begin // EMMS: all tags empty (the push together with pop = 3 says so, TOP becomes 0)
+              u[0] = mk_uop(UOP_NOP, FU_ALU); u[0].fp_push = 1'b1; u[0].fp_pop = 2'd3; u_cnt = 3'd1;
             end else if (mx_imm) begin // PSRLx / PSRAx / PSLLx mm, imm8
               u[0]            = mk_uop(mx_pipe1 ? UOP_MMX_M : UOP_MMX_A, FU_FP);
               u[0].scale      = 2'd1;
@@ -2346,7 +2346,7 @@ module x86_uop_dec #(
                   u[0] = mk_uop(UOP_NOP, FU_ALU); u[0].fp_push = 1'b1; u_cnt = 3'd1;
                 end
                 8'hF7: begin // FINCSTP
-                  u[0] = mk_uop(UOP_NOP, FU_ALU); u[0].fp_pop = 2'd1; u_cnt = 3'd1;
+                  u[0] = mk_uop(UOP_NOP, FU_ALU); u[0].fp_pop = 2'd1; u[0].fp_src2_tmp = 1'b1; u_cnt = 3'd1;    // (the tag stays)
                 end
                 8'hF8: if (!SIMPLE_ONLY) begin // FPREM: ST(0) = trunc_rem(ST(0), ST(1))
                   u[0] = mk_uop(UOP_FP_MISC, FU_FP);
@@ -2546,6 +2546,13 @@ module x86_uop_dec #(
               endcase
             end else begin
               case (reg_f)
+                3'd0: begin // FFREE ST(i): push and pop together: only the tag of ST(i) changes
+                  u[0]            = mk_uop(UOP_NOP, FU_ALU);
+                  u[0].fp_push    = 1'b1;
+                  u[0].fp_pop     = 2'd1;
+                  u[0].fp_src2_st = rm;
+                  u_cnt           = 3'd1;
+                end
                 3'd1: begin // DD C8..CF: undocumented alias of FXCH ST(i)
                   u[0]            = mk_uop(UOP_NOP, FU_ALU);
                   u[0].fp_xchg    = 1'b1;
@@ -2628,7 +2635,7 @@ module x86_uop_dec #(
               u[1]  = mk_sys(reg_f[1] ? SYS_FBSTP : SYS_FBLD, 3'd0, 3'd0, 1'b1, 16'd0);
               u[1].rs1 = REG_T0; u[1].seg_id = eff_mrm_seg; u[1].addr16 = addr16;
               u_cnt = 3'd2;
-            end else if (!is_mem && reg_f == 3'd0) begin // DF C0..C7: FFREEP ST(i) (tags are not kept: only the pop is left)
+            end else if (!is_mem && reg_f == 3'd0) begin // DF C0..C7: FFREEP ST(i) (like FSTP ST(0))
               u[0]        = mk_uop(UOP_NOP, FU_ALU);
               u[0].fp_pop = 2'd1;
               u_cnt       = 3'd1;

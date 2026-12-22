@@ -41,6 +41,12 @@ module pc_s3_pci_bridge #(
   input  logic [21:2] lfb_addr,
   input  logic [31:0] lfb_wdata,
   input  logic [3:0]  lfb_be,
+  // Line reads (a pulse, one at a time, after the writes posted before it): 4 rows of 8 bytes, beginning with lfb_rrow, ascending modulo 4
+  input  logic        lfb_rreq,
+  input  logic [21:5] lfb_rline,
+  input  logic [1:0]  lfb_rrow,
+  output logic        lfb_rv,
+  output logic [63:0] lfb_rdata,
 
   // Native S3 Trio64V+ raster outputs
   output logic        vid_ce,
@@ -237,10 +243,39 @@ module pc_s3_pci_bridge #(
   assign lfb_en  = s3_lfb_wc_en_q && !init_active;
   assign lfb_tag = {s3_lfb_wc_bar_hi_q, 6'd0};
 
+  // Line read: waits for the writes before it; nothing else begins until its last row has come
+  logic        lr_pend_q, lr_act_q;
+  logic [1:0]  lr_cnt_q;
+  logic [18:0] lr_row_q;
+  wire         lr_ack;
+  wire         lr_go         = lr_pend_q && wc_all_idle && (st_q == ST_IDLE) && !init_active;
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      lr_pend_q <= 1'b0;
+      lr_act_q  <= 1'b0;
+      lr_cnt_q  <= 2'd0;
+      lr_row_q  <= 19'd0;
+    end else begin
+      if (lfb_rreq) begin
+        lr_pend_q <= 1'b1;
+        lr_row_q  <= {(S3_MB > 1) ? lfb_rline[21:20] : 2'd0, lfb_rline[19:5], lfb_rrow};
+      end else if (lr_ack) begin
+        lr_pend_q <= 1'b0;
+        lr_act_q  <= 1'b1;
+        lr_cnt_q  <= 2'd0;
+      end
+      if (lfb_rv) begin
+        lr_cnt_q <= lr_cnt_q + 2'd1;
+        if (lr_cnt_q == 2'd3) lr_act_q <= 1'b0;
+      end
+    end
+  end
+  wire         lr_any        = lfb_rreq || lr_pend_q || lr_act_q;
+
   // Combiner: merge into the open qword, or close it and open a new one
   wire [18:0]  lfb_row   = {(S3_MB > 1) ? lfb_addr[21:20] : 2'd0, lfb_addr[19:3]};
   wire         wc_same   = wc_open_v && (wc_open_row == lfb_row);
-  wire         wc_push   = wc_open_v && (lfb_v ? !wc_same : ((&wc_open_be) || (wc_age_q == 3'd7) || req));
+  wire         wc_push   = wc_open_v && (lfb_v ? !wc_same : ((&wc_open_be) || (wc_age_q == 3'd7) || req || lr_pend_q));
   wire [7:0]   lfb_be8   = lfb_addr[2] ? {lfb_be, 4'b0000} : {4'b0000, lfb_be};
   always_ff @(posedge clk) begin
     if (wc_push) wc_fifo[wc_wptr_q[4:0]] <= {wc_open_row, wc_open_be, wc_open_data};
@@ -259,7 +294,7 @@ module pc_s3_pci_bridge #(
       if (s3_wc_ack) wc_rptr_q <= wc_rptr_q + 6'd1;
       wc_drain_q <= s3_wc_ack;            // 1-cycle S3 URAM write pipeline
       // At most 4 writes are under way when lfb_rdy falls; not ready around any other access (it may move the window)
-      lfb_rdy    <= (wc_cnt <= 6'd24) && !req && !ack && (st_q == ST_IDLE) && !init_active;
+      lfb_rdy    <= (wc_cnt <= 6'd24) && !req && !ack && !lr_any && (st_q == ST_IDLE) && !init_active;
       wc_age_q   <= lfb_v ? 3'd0 : (wc_age_q + 3'(wc_age_q != 3'd7));
       if (lfb_v) begin
         wc_open_v   <= 1'b1;
@@ -304,7 +339,7 @@ module pc_s3_pci_bridge #(
 
       case (st_q)
         ST_IDLE: begin
-          if (req && !ack && !init_active && wc_all_idle) begin
+          if (req && !ack && !init_active && wc_all_idle && !lr_any) begin
             q_is_io     <= is_io;
             q_we        <= we;
             q_addr      <= addr;
@@ -526,6 +561,11 @@ module pc_s3_pci_bridge #(
     .dbg_a     (8'd0),
     .dbg_q     (),
 
+    .lr_go           (lr_go),
+    .lr_row          (lr_row_q),
+    .lr_ack          (lr_ack),
+    .lr_v            (lfb_rv),
+    .lr_q            (lfb_rdata),
     .lfb_wc_en_q     (s3_lfb_wc_en_q),
     .lfb_wc_bar_hi_q (s3_lfb_wc_bar_hi_q),
     .wc_req          (wc_drain_req),

@@ -339,10 +339,12 @@ module ooo_backend #(
   output logic [x86_k62_pkg::ROB_BITS-1:0] mmio_rob_head,
   output logic                             mmio_rob_head_v,
   input  logic                             dev_ld_go,      // pulse: the device read of the instruction at the ROB head has left for the bus
+  output logic                             rob_has_sys,     // an instruction for the system unit is in the ROB (one clock late)
   output logic [5:0]                       arch_spazo_cf,
   output logic [15:0]                      arch_fpcw,
   output logic [3:0]                       arch_fpcc,
   output logic [2:0]                       arch_fp_top,
+  output logic [7:0]                       arch_fp_tag,    // the x87 registers that hold a value
   input  logic [2:0]                       sys_fp_ridx,
   output logic [79:0]                      arch_fp_rdata,
   output logic                             ret_insn_pulse,
@@ -375,6 +377,8 @@ module ooo_backend #(
   input  logic [79:0]                      sys_wb_fp_data,
   input  logic                             sys_wb_fp_st_we,
   input  logic [2:0]                       sys_wb_fp_top,
+  input  logic                             sys_wb_fp_tag_we,
+  input  logic [7:0]                       sys_wb_fp_tag,
   input  logic [3:0]                       sys_wb_fp_cc,
 
   // Status, Architectural State & Performance Counters
@@ -732,6 +736,7 @@ module ooo_backend #(
     logic                 fp_xchg;
     logic [2:0]           fp_xchg_si;
     logic [2:0]           fp_new_top;
+    logic [2:0]           fp_tg;          // x87 tags: registers popped (0..2), 3 = MMX: all valid, 4 = EMMS: all empty, 5 = FFREE: fp_xchg_si
     logic [FPCC_BITS-1:0] fpcc_dst;
     logic [FPCC_BITS-1:0] old_fpcc;
     logic                 fp_writes_cc;
@@ -911,6 +916,7 @@ module ooo_backend #(
     logic                 fp_xchg;
     logic [2:0]           fp_xchg_si;
     logic [2:0]           fp_new_top;
+    logic [2:0]           fp_tg;          // x87 tags: registers popped (0..2), 3 = MMX: all valid, 4 = EMMS: all empty, 5 = FFREE: fp_xchg_si
     logic                 fp_writes_cc;
     logic [FPCC_BITS-1:0] fpcc_dst;
     logic [FPCC_BITS-1:0] old_fpcc;
@@ -1125,6 +1131,7 @@ module ooo_backend #(
   logic [FPCW_BITS-1:0] aret_fpcw_rat;
   logic [FPCW_BITS-1:0] aret_seg_rat  [0:4];
   logic [2:0]           aret_fp_top;
+  logic [7:0]           aret_fp_tag;
   logic [31:0]          last_ret_next_pc_q;
 
   // Hardware Self-Modifying Code (SMC) ROB-Head Drain & Refetch FSM
@@ -1164,6 +1171,7 @@ module ooo_backend #(
   assign arch_fpcw     = fpcw_prf[aret_fpcw_rat];
   assign arch_fpcc     = fpcc_prf[aret_fpcc_rat];
   assign arch_fp_top   = aret_fp_top;
+  assign arch_fp_tag   = aret_fp_tag;
   assign dbg_last_ret_next_pc = last_ret_next_pc_q;
   assign seg_ci_valid  = ret_q[0].valid && ret_q[0].is_seg;
   assign seg_ci_idx    = ret_q[0].seg_id;
@@ -1962,6 +1970,7 @@ module ooo_backend #(
                                  !(rob_h0_exc || scan_exc_q)));
   assign mmio_rob_head    = mmio_rob_head_q;
   assign mmio_rob_head_v  = mmio_rob_head_v_q;
+  always_ff @(posedge clk) rob_has_sys <= |(rob_valid_v & rob_sys_v);
   assign pmu_flush_cyc    = do_flush;
   assign pmu_flush_vec    = pmu_flush_vec_q;
   wire rep4_pf_downgrade  = mmu_dw_done && mmu_dw_fault && rob_h0_is_rep4;
@@ -3150,6 +3159,8 @@ module ooo_backend #(
         fp_dst_a: fp_d_a, fp_xchg: du.fp_xchg,
         fp_xchg_si: ru.fp_top_snap + du.fp_src2_st,
         fp_new_top: cur_fp_top,
+        fp_tg: is_mmx ? (du.fp_push ? 3'd4 : 3'd3) : (du.fp_push && (du.fp_pop != 2'd0)) ? 3'd5 :
+               ((du.op == UOP_NOP) && du.fp_src2_tmp) ? 3'd0 : {1'b0, du.fp_pop},
         fpcc_dst: ru.fpcc_dst, old_fpcc: disp_old_fpcc[k], fp_writes_cc: ru.fp_writes_cc,
         pfpcw_dst: ru.pfpcw_dst, old_pfpcw: disp_old_pfpcw[k], writes_fpcw: p_fpcw[k],
         prs1: ru.prs1, prs1_en: ru.prs1_en, prs2: ru.prs2, prs2_en: ru.prs2_en,
@@ -3484,6 +3495,7 @@ module ooo_backend #(
         aret_seg_rat[s] <= FPCW_BITS'(s + 1);
       end
       aret_fp_top        <= 3'd0;
+      aret_fp_tag        <= 8'd0;
       last_ret_next_pc_q <= init_entry_pc;
       smc_st             <= SMC_IDLE;
       smc_wait_cnt       <= 2'd0;
@@ -5119,7 +5131,7 @@ module ooo_backend #(
               writes_cf: re.writes_cf, pcf_dst: re.pcf_dst, old_pcf: re.old_pcf,
               fprd_en: re.fprd_en, fprd: re.fprd, old_fprd: re.old_fprd,
               fp_dst_a: re.fp_dst_a, fp_xchg: re.fp_xchg,
-              fp_xchg_si: re.fp_xchg_si, fp_new_top: re.fp_new_top,
+              fp_xchg_si: re.fp_xchg_si, fp_new_top: re.fp_new_top, fp_tg: re.fp_tg,
               fp_writes_cc: re.fp_writes_cc, fpcc_dst: re.fpcc_dst, old_fpcc: re.old_fpcc,
               writes_fpcw: re.writes_fpcw, is_seg: (re.op == UOP_SEGLD), seg_id: re.seg_id, pfpcw_dst: re.pfpcw_dst, old_pfpcw: re.old_pfpcw,
               has_ckpt: re.has_ckpt, ckpt_id: re.ckpt_id,
@@ -5328,6 +5340,24 @@ module ooo_backend #(
         if (ret_q[0].valid && ret_q[0].writes_fpcw && !ret_q[0].is_seg) aret_fpcw_rat <= ret_q[0].pfpcw_dst;
         if (ret_q[0].valid && ret_q[0].is_seg) aret_seg_rat[seg_slot(ret_q[0].seg_id)] <= ret_q[0].pfpcw_dst;
 
+        begin
+          logic [7:0] tg;
+          logic [2:0] p1, p2;
+          tg = aret_fp_tag;
+          for (int k = 0; k < 3; k++) begin
+            p1 = ret_q[k].fp_new_top - 3'd1;
+            p2 = ret_q[k].fp_new_top - 3'd2;
+            if (ret_q[k].valid) begin
+              if (ret_q[k].fprd_en && !ret_q[k].fp_dst_a[3])          tg[ret_q[k].fp_dst_a[2:0]] = 1'b1;
+              if ((ret_q[k].fp_tg == 3'd1) || (ret_q[k].fp_tg == 3'd2)) tg[p1] = 1'b0;
+              if (ret_q[k].fp_tg == 3'd2)                             tg[p2] = 1'b0;
+              if (ret_q[k].fp_tg == 3'd5)                             tg[ret_q[k].fp_xchg_si] = 1'b0;
+              if (ret_q[k].fp_tg == 3'd3)                             tg = 8'hFF;
+              if (ret_q[k].fp_tg == 3'd4)                             tg = 8'h00;
+            end
+          end
+          aret_fp_tag <= sys_wb_fp_tag_we ? sys_wb_fp_tag : tg;
+        end
         if (sys_wb_fp_st_we)     aret_fp_top <= sys_wb_fp_top;
         else if (ret_q[2].valid) aret_fp_top <= ret_q[2].fp_new_top;
         else if (ret_q[1].valid) aret_fp_top <= ret_q[1].fp_new_top;

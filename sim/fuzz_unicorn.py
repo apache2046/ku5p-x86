@@ -1107,6 +1107,70 @@ def gen_tlb_ways(rng):
     lines += emit_epilogue_hash(4)
     return "\n".join(lines)
 
+# ---------------------------------------------------------------------------
+# Category: smc_storm. Many small routines that share sets of the instruction cache (it misses all the time), lines and pages with each other and with
+# data. Their immediates and jump targets are rewritten in every size, copied from templates (like a program loader), XORed in place, at any distance from
+# the misses of other lines. A lost or late invalidation executes an old instruction and changes EAX.
+# ---------------------------------------------------------------------------
+def gen_smc_storm(rng):
+    lines = emit_header(rng, init_scratch=True)
+    # kinds: bytes and the fields that may be rewritten (offset, size)
+    i32 = lambda: list(rng.getrandbits(32).to_bytes(4, "little")); i8 = lambda: rng.randrange(1, 32)
+    def make(kind):
+        if kind == 0: return [0x05] + i32() + [0xC3], [(1, 4)]                                               # add eax, imm32
+        if kind == 1: return [0x83, 0xC0, i8(), 0xC3], [(2, 1)]                                              # add eax, imm8
+        if kind == 2: return [0x35] + i32() + [0xC1, 0xC0, i8(), 0xC3], [(1, 4)]                             # xor eax, imm32 / rol eax, imm8
+        if kind == 3: return [0x8D, 0x84, 0x18] + i32() + [0xC3], [(3, 4)]                                   # lea eax, [eax+ebx+disp32]
+        if kind == 4: return [0xA8, i8(), 0x74, 0x05, 0x05] + i32() + [0xC3], [(1, 1), (5, 4)]               # test al, imm8 / jz / add eax, imm32
+        if kind == 5: return [0x69, 0xC0] + i32() + [0xC3], [(2, 4)]                                         # imul eax, eax, imm32
+        return [0x90] * (kind - 5) + [0x05] + i32() + [0x90] * (kind % 3) + [0xC3], [(kind - 4, 4)]          # ... behind and before NOPs
+    n = rng.choice([6, 8, 12, 16, 24]); ways = rng.choice([4, 5, 6, 8]); sets = [rng.randrange(512) for _ in range(rng.choice([1, 2, 3]))]; R = []; used = set()
+    while len(R) < n:
+        a = 0x100000 + rng.randrange(ways) * 0x4000 + rng.choice(sets) * 32 + rng.choice([0, 0, 32, 64])
+        if a in used: a = 0x100000 + rng.randrange(1, 60) * 0x1000 - rng.choice([32, 32, 16, 3])             # a page end
+        if any(abs(a - b) < 32 for b in used): continue
+        used.add(a); k = rng.randrange(12); code, f = make(k); d = rng.randrange(0, max(1, 28 - len(code))) if rng.random() < 0.5 else 0
+        if a & 31: d = 0
+        R.append((a + d, k, code, f, a + 28 if not a & 31 else None, 0x180000 + 32 * len(R)))
+    for (a, k, code, f, dat, tp) in R:                                                                       # the templates, then copies of them
+        c = (code + [0x90] * 32)[:32]
+        lines += [f"mov dword [0x{tp + i:x}], 0x{int.from_bytes(bytes(c[i:i + 4]), 'little'):08x}" for i in range(0, 32, 4)]
+        lines += [f"mov esi, 0x{tp:x}", f"mov edi, 0x{a:x}", f"mov ecx, {len(code)}", "rep movsb"] + ([f"mov dword [0x{dat:x}], 0x{rng.getrandbits(32):08x}"] if dat else [])
+    lines += [f"mov eax, 0x{rng.getrandbits(32):08x}", f"mov ebx, 0x{rng.getrandbits(32) | 1:08x}"]
+    def delay(r): return [f"mov {r[0]}, {r[1]}"] + [f"lea {r[0]}, [{r[0]}+0]"] * (rng.randrange(30) if rng.random() < 0.5 else 0)
+    def fill(): return ["nop"] * (rng.randrange(12) if rng.random() < 0.5 else 0)
+    def call(q=None):
+        a = (q or rng.choice(R))[0]; k = rng.random()
+        if k < 0.6: return [f"call 0x{a:x}"]
+        if k < 0.8: return [f"mov edx, 0x{a:x}", "call edx"]
+        return [f"mov dword [0x21f10], 0x{a:x}", "call dword [0x21f10]"]
+    def mod(q):
+        a, kd, code, f, dat, tp = q; o, z = rng.choice(f); s = 1 if z == 1 else rng.choice([4, 4, 4, 2, 1]); o += rng.randrange(z - s + 1); reg = {1: "bl", 2: "bx", 4: "ebx"}[s]
+        v = ["imul ebx, ebx, 0x01000193", "add ebx, 0x3039"]
+        if kd == 1 or (kd == 4 and z == 1): v += ["and ebx, 0x7fffff7f"]
+        k = rng.random()
+        if k < 0.55: return v + delay(("edi", f"0x{a:x}")) + [f"mov [edi+{o}], {reg}"]
+        if k < 0.75: return v + [f"mov [0x{a + o:x}], {reg}"]
+        if k < 0.88: return v + [f"{rng.choice(['xor', 'add'])} [0x{a + o:x}], {reg}"]
+        same = [p for p in R if p[1] == kd]; w = rng.choice(same); src = rng.choice([w[0], tp])               # copy a routine of the same kind, or its template
+        return ["push ecx", f"mov esi, 0x{src:x}", f"mov edi, 0x{a:x}", f"mov ecx, {len(code)}", "rep movsb", "pop ecx"] if src != a else call(q)
+    for lp in range(rng.randint(2, 4)):
+        hot = rng.sample(R, min(len(R), rng.randint(2, 10)))
+        lines += [f"mov dword [0x21f00], {rng.randint(6, 40)}", f".l{lp}:"]
+        for _ in range(rng.randint(3, 10)):
+            k = rng.random(); q = rng.choice(hot)
+            if k < 0.50: lines += mod(q) + fill() + (call() if rng.random() < 0.6 else []) + call(q)
+            elif k < 0.70: lines += call(q)
+            elif k < 0.80 and q[4]: lines += [f"add [0x{q[4]:x}], ebx", f"add eax, [0x{q[4]:x}]"]              # data in the line of a routine
+            elif k < 0.90: lines += mod(q) + mod(rng.choice(hot)) + call(q)
+            else: lines += [f"xor eax, [0x{q[0]:x}]", "test eax, 4", f"jz .s{lp}_{len(lines)}", *call(), f".s{lp}_{len(lines)}:"]
+        lines += ["dec dword [0x21f00]", f"jnz .l{lp}"]
+    for q in R: lines += call(q) + [f"xor eax, [0x{q[0]:x}]"]
+    lines += [f"mov [0x{SCRATCH_BASE:x}], eax", "mov esi, 0", "mov edi, 0", "mov edx, 0x123", "xor ecx, ecx"]
+    lines += emit_epilogue_hash(4)
+    return "\n".join(lines)
+
+
 CATEGORIES = {
     "int_alu":         (gen_int_alu,         45),
     "mul_div":         (gen_muldiv,          35),
@@ -1121,6 +1185,7 @@ CATEGORIES = {
     "tlb_storm":       (gen_tlb_storm,       40),
     "mmx":             (gen_mmx,             60),
     "tlb_ways":        (gen_tlb_ways,        60),
+    "smc_storm":       (gen_smc_storm,       80),
 }
 
 # ---------------------------------------------------------------------------
