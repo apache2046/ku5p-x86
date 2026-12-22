@@ -378,6 +378,8 @@ module x86_k62_top #(
   logic [79:0]        arch_fp_rdata;
   logic               sys_wb_fp_we, sys_wb_fp_st_we;
   logic [2:0]         sys_wb_fp_idx, sys_wb_fp_top;
+  logic               sys_wb_fp_tag_we;
+  logic [7:0]         sys_wb_fp_tag, arch_fp_tag;
   logic [79:0]        sys_wb_fp_data;
   logic [3:0]         sys_wb_fp_cc;
   logic [31:0]        sys_req_pf_cr2;
@@ -988,7 +990,7 @@ module x86_k62_top #(
     .wb_fp_idx(sys_wb_fp_idx),
     .wb_fp_data(sys_wb_fp_data),
     .wb_fp_st_we(sys_wb_fp_st_we),
-    .wb_fp_top(sys_wb_fp_top),
+    .wb_fp_top(sys_wb_fp_top), .wb_fp_tag_we(sys_wb_fp_tag_we), .wb_fp_tag(sys_wb_fp_tag), .arch_fp_tag(arch_fp_tag),
     .wb_fp_cc(sys_wb_fp_cc),
     .busy(sys_unit_busy),
     .done(sys_unit_done),
@@ -1456,7 +1458,7 @@ module x86_k62_top #(
     .sys_wb_fp_idx(sys_wb_fp_idx),
     .sys_wb_fp_data(sys_wb_fp_data),
     .sys_wb_fp_st_we(sys_wb_fp_st_we),
-    .sys_wb_fp_top(sys_wb_fp_top),
+    .sys_wb_fp_top(sys_wb_fp_top), .sys_wb_fp_tag_we(sys_wb_fp_tag_we), .sys_wb_fp_tag(sys_wb_fp_tag), .arch_fp_tag(arch_fp_tag),
     .sys_wb_fp_cc(sys_wb_fp_cc),
     .halted(halted),
     .arch_regs(arch_regs),

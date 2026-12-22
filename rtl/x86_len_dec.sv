@@ -184,7 +184,7 @@ module x86_len_dec #(
           is_multi_uop = 1'b1;
           is_serial    = 1'b1;
         end
-        8'h1F: begin // 0F 1F /0 Multi-byte NOP r/m
+        8'b0001_1???: begin // 0F 18..1F r/m: no operation on the P6 (PREFETCHNTA / T0..T2, multi-byte NOP)
         end
         8'b1100_1???: begin // 0F C8..CF BSWAP r32 (no ModR/M)
           if (LIGHT_ONLY) is_serial = 1'b1;

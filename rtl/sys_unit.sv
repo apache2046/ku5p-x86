@@ -134,6 +134,9 @@ module sys_unit #(
   output logic [79:0]           wb_fp_data,
   output logic                  wb_fp_st_we,
   output logic [2:0]            wb_fp_top,
+  input  logic [7:0]            arch_fp_tag,    // x87 registers that hold a value
+  output logic                  wb_fp_tag_we,
+  output logic [7:0]            wb_fp_tag,
   output logic [3:0]            wb_fp_cc,
 
   // Completion & Control Outputs
@@ -367,7 +370,8 @@ module sys_unit #(
     S_CX8_CHK_HI    = 7'd64, // Atomic cross-page CMPXCHG8B page-1 write permission check
     S_ENTER_SEQ     = 7'd65, // ENTER alloc16, nest>=2 sequencer (zero sq_xpage deadlock!)
     S_ENTER_RD      = 7'd66, // ENTER display read continuation
-    S_FBCD          = 7'd67  // FBLD / FBSTP
+    S_FBCD          = 7'd67, // FBLD / FBSTP
+    S_FTAG          = 7'd68  // FNSTENV / FNSAVE: the classes of the registers for the tag word
   } st_t;
 
   st_t st_q, mem_ret_q, desc_ret_q, stk_ret_q;
@@ -578,6 +582,15 @@ module sys_unit #(
   logic [3:0]  aam_cnt_q;
 
   assign fp_ridx          = arch_fp_top + freg_idx_q;
+  // Its data a clock later (every use is at least two clocks behind the last change of the index)
+  logic [79:0] fpr_q;
+  always_ff @(posedge clk) fpr_q <= arch_fp_rdata;
+`ifdef SIMULATION
+  always_ff @(posedge clk)
+    if (!rst && (((st_q == S_FREG_SEQ) && (op_q == SYS_FSAVE) && !freg_done_q) || ((st_q == S_FBCD) && (op_q == SYS_FBSTP) && (seq_step_q == 5'd0) && seg_chk_done_q)) && (fpr_q != arch_fp_rdata))
+      $fatal(1, "sys_unit: floating point register read too early");
+`endif
+  logic [15:0] ftagw_q;               // tag word: 00 = valid, 01 = zero, 10 = denormal, infinity, NaN, MMX, 11 = empty
   assign mmu_sys_no_alloc = (op_q == SYS_IN_OP);
 
   assign busy           = (st_q != S_IDLE);
@@ -826,6 +839,8 @@ module sys_unit #(
       wb_fp_idx      <= 3'd0;
       wb_fp_data     <= 80'd0;
       wb_fp_st_we    <= 1'b0;
+      wb_fp_tag_we   <= 1'b0;
+      wb_fp_tag      <= 8'd0;
       wb_fp_top      <= 3'd0;
       wb_fp_cc       <= 4'd0;
       freg_idx_q     <= 3'd0;
@@ -895,6 +910,7 @@ module sys_unit #(
       wb_fpcw_we    <= 1'b0;
       wb_fp_we      <= 1'b0;
       wb_fp_st_we   <= 1'b0;
+      wb_fp_tag_we  <= 1'b0;
       mmu_flush_all    <= 1'b0;
       mmu_flush_global <= 1'b0;
       mmu_invlpg_en    <= 1'b0;
@@ -1701,6 +1717,8 @@ module sys_unit #(
                 wb_fpcw_we   <= 1'b1;
                 wb_fpcw_data <= 16'h037F;
                 wb_fp_st_we  <= 1'b1;
+                wb_fp_tag_we <= 1'b1;
+                wb_fp_tag    <= 8'd0;
                 wb_fp_top    <= 3'd0;
                 wb_fp_cc     <= 4'd0;
                 st_q         <= S_FINISH;
@@ -3600,7 +3618,8 @@ module sys_unit #(
                 end else if (is_st) begin
                   m_wr_q <= 1'b1; m_addr_q <= seg_q[mseg_q].base + ea; m_size_q <= step_sz[2:0];
                   m_wdata_q <= {16'hFFFF, arch_fpcw};
-                  seq_step_q <= 5'd1; mem_ret_q <= S_FENV_SEQ; st_q <= S_MEM_GO;
+                  freg_idx_q <= 3'd0; bcnt_q <= 7'd0;
+                  seq_step_q <= 5'd1; mem_ret_q <= S_FTAG; st_q <= S_MEM_GO;
                 end else begin
                   m_wr_q <= 1'b0; m_addr_q <= seg_q[mseg_q].base + ea; m_size_q <= step_sz[2:0];
                   seq_step_q <= 5'd1; mem_ret_q <= S_FENV_SEQ; st_q <= S_MEM_GO;
@@ -3614,7 +3633,7 @@ module sys_unit #(
                 m_addr_q  <= seg_q[mseg_q].base + ea + off_b;
                 m_size_q  <= step_sz[2:0];
                 m_wdata_q <= (seq_step_q == 5'd1) ? {16'hFFFF, sw16} :
-                             (seq_step_q == 5'd2) ? 32'hFFFF_0000    : 32'd0;
+                             (seq_step_q == 5'd2) ? {16'hFFFF, ftagw_q} : 32'd0;
                 seq_step_q <= seq_step_q + 5'd1;
                 mem_ret_q  <= S_FENV_SEQ;
                 st_q       <= S_MEM_GO;
@@ -3663,11 +3682,20 @@ module sys_unit #(
                 seq_step_q   <= 5'd2;
                 mem_ret_q    <= S_FENV_SEQ;
                 st_q         <= S_MEM_GO;
-              end else begin
+              end else if (seq_step_q == 5'd2) begin
                 wb_fp_st_we  <= 1'b1;
                 wb_fp_top    <= m_rdata_q[13:11];
                 wb_fp_cc     <= {m_rdata_q[14], m_rdata_q[10:8]};
                 fenv_top_q   <= m_rdata_q[13:11];
+                m_wr_q       <= 1'b0;                          // the tag word
+                m_addr_q     <= start_lin + (step_sz << 1);
+                m_size_q     <= step_sz[2:0];
+                seq_step_q   <= 5'd4;
+                mem_ret_q    <= S_FENV_SEQ;
+                st_q         <= S_MEM_GO;
+              end else begin
+                wb_fp_tag_we <= 1'b1;
+                for (int i = 0; i < 8; i++) wb_fp_tag[i] <= !(m_rdata_q[2*i] && m_rdata_q[2*i+1]);
                 if (op_q == SYS_FRSTOR) begin
                   freg_idx_q   <= 3'd0;
                   freg_chunk_q <= 2'd0;
@@ -3683,6 +3711,21 @@ module sys_unit #(
             end
           end
 
+          S_FTAG: begin // fpr_q: the register of a clock ago
+            logic [2:0] ph;
+            ph = arch_fp_top + freg_idx_q - 3'd1;
+            if (bcnt_q != 7'd0)
+              ftagw_q[{ph, 1'b0} +: 2] <= !arch_fp_tag[ph]                                             ? 2'b11 :
+                                          (fpr_q[78:0] == 79'd0)                                       ? 2'b01 :
+                                          ((fpr_q[78:64] == 15'd0) || (&fpr_q[78:64]) || !fpr_q[63]) ? 2'b10 : 2'b00;
+            freg_idx_q <= freg_idx_q + 3'd1;
+            bcnt_q     <= bcnt_q + 7'd1;
+            if (bcnt_q == 7'd8) begin
+              freg_idx_q <= 3'd0;
+              st_q       <= S_FENV_SEQ;
+            end
+          end
+
           S_FREG_SEQ: begin
             logic [31:0] ea, reg_base, chunk_off;
             ea        = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
@@ -3694,6 +3737,8 @@ module sys_unit #(
                 wb_fpcw_we   <= 1'b1;
                 wb_fpcw_data <= 16'h037F;
                 wb_fp_st_we  <= 1'b1;
+                wb_fp_tag_we <= 1'b1;
+                wb_fp_tag    <= 8'd0;
                 wb_fp_top    <= 3'd0;
                 wb_fp_cc     <= 4'd0;
                 st_q         <= S_FINISH;
@@ -3702,15 +3747,15 @@ module sys_unit #(
                 m_addr_q <= seg_q[mseg_q].base + ea + reg_base + chunk_off;
                 if (freg_chunk_q == 2'd0) begin
                   m_size_q     <= 3'd4;
-                  m_wdata_q    <= arch_fp_rdata[31:0];
+                  m_wdata_q    <= fpr_q[31:0];
                   freg_chunk_q <= 2'd1;
                 end else if (freg_chunk_q == 2'd1) begin
                   m_size_q     <= 3'd4;
-                  m_wdata_q    <= arch_fp_rdata[63:32];
+                  m_wdata_q    <= fpr_q[63:32];
                   freg_chunk_q <= 2'd2;
                 end else begin
                   m_size_q     <= 3'd2;
-                  m_wdata_q    <= {16'd0, arch_fp_rdata[79:64]};
+                  m_wdata_q    <= {16'd0, fpr_q[79:64]};
                   freg_chunk_q <= 2'd0;
                   if (freg_idx_q == 3'd7) freg_done_q <= 1'b1;
                   else                    freg_idx_q  <= freg_idx_q + 3'd1;
@@ -3774,17 +3819,17 @@ module sys_unit #(
                     st_q <= S_VEC_START;
                   end else if (op_q == SYS_FBSTP) begin
                     // Integer part = significand >> (16446 - exponent); at least 2^60 is more than 18 digits
-                    bsgn_q <= arch_fp_rdata[79];
-                    binv_q <= (arch_fp_rdata[78:64] >= 15'd16443);
+                    bsgn_q <= fpr_q[79];
+                    binv_q <= (fpr_q[78:64] >= 15'd16443);
                     bgrd_q <= 1'b0;
-                    if (arch_fp_rdata[78:64] < 15'd16381) begin   // less than 1/4
+                    if (fpr_q[78:64] < 15'd16381) begin   // less than 1/4
                       freg_buf_q <= 64'd0;
-                      bstk_q     <= |arch_fp_rdata[63:0];
+                      bstk_q     <= |fpr_q[63:0];
                       bcnt_q     <= 7'd0;
                     end else begin
-                      freg_buf_q <= arch_fp_rdata[63:0];
+                      freg_buf_q <= fpr_q[63:0];
                       bstk_q     <= 1'b0;
-                      bcnt_q     <= 7'(15'd16446 - arch_fp_rdata[78:64]);
+                      bcnt_q     <= 7'(15'd16446 - fpr_q[78:64]);
                     end
                     seq_step_q <= 5'd1;
                   end else begin
@@ -3832,6 +3877,8 @@ module sys_unit #(
               end
               5'd6: begin // FBSTP: pop
                 wb_fp_st_we <= 1'b1;
+                wb_fp_tag_we <= 1'b1;
+                wb_fp_tag   <= arch_fp_tag & ~(8'd1 << arch_fp_top);
                 wb_fp_top   <= arch_fp_top + 3'd1;
                 wb_fp_cc    <= arch_fpcc;
                 st_q        <= S_FINISH;
@@ -3871,6 +3918,8 @@ module sys_unit #(
                   wb_fp_idx   <= arch_fp_top - 3'd1;
                   wb_fp_data  <= {bsgn_q, freg_buf_q[63] ? bexp_q : 15'd0, freg_buf_q};
                   wb_fp_st_we <= 1'b1;
+                  wb_fp_tag_we <= 1'b1;
+                  wb_fp_tag   <= arch_fp_tag | (8'd1 << (arch_fp_top - 3'd1));
                   wb_fp_top   <= arch_fp_top - 3'd1;
                   wb_fp_cc    <= arch_fpcc;
                   st_q        <= S_FINISH;

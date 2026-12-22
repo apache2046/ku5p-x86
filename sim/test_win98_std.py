@@ -6879,13 +6879,167 @@ idtr:
     print(f"  PASS  [W35] 1600 device reads, each exactly once, with {regs['ECX']} interrupts")
 
 
+def test_w36_code_store_vs_icache_refill():
+    """
+    [W36] A routine is modified and called again while the instruction cache is filling another line: the invalidation must not get lost when it
+    compares its tags in the clock in which the refill is written. Refills from the L2, from dirty lines of the L1D and from memory, at every distance.
+    Fails when the refill can wait for the end of the L1D probe but only the clock of the L2 answer is kept free of snoops.
+    """
+    asm = PM32_PROLOG + r"""
+R equ 0x180000
+start:
+    ENTER_PM32
+    mov edi, 0x100000               ; 8 lines of one set (they hit the L2 only), 4 sets
+    mov ecx, 8
+.i: mov eax, 0x90C39090
+    mov [edi+0x40], eax
+    mov [edi+0x80], eax
+    mov [edi+0xC0], eax
+    mov [edi+0x100], eax
+    add edi, 0x4000
+    dec ecx
+    jnz .i
+    mov byte [R], 0xB8              ; mov eax, imm32 / ret
+    mov dword [R+1], 0
+    mov byte [R+5], 0xC3
+    mov eax, R
+    call eax
+    xor ebx, ebx
+    mov ebp, 0x200000               ; lines nobody has touched yet
+    mov esi, 3
+.round:
+%assign k 0
+%rep 6
+%assign c 0
+%rep 30
+    inc ebx
+    mov dword [ebp], 0x90C39090     ; a new line, dirty in the L1D
+    mov edi, R
+    times c lea edi, [edi+0]
+    mov [edi+1], ebx                ; modifies the routine
+    times k nop
+%if (c % 5) == 4
+    call ebp
+%else
+    call 0x100000 + (c % 8) * 0x4000 + 0x40 * (1 + (c / 8) % 4)
+%endif
+    call edi
+    cmp eax, ebx
+    jne fail_36
+    add ebp, 0x2020
+%assign c c+1
+%endrep
+%assign k k+2
+%endrep
+    dec esi
+    jnz .round
+    xor edx, edx
+    mov ecx, ebx
+    mov eax, 0xCAFE0036
+    EXIT_OK
+
+fail_36: mov edx, 0x3601
+    mov ecx, ebx
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w36_code_store_vs_icache_refill", asm, max_cycles=3000000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0036, f"W36 failed: {regs}"
+    print(f"  PASS  [W36] {regs['ECX']} modifications of a routine during refills of the instruction cache")
+
+
+def test_w37_hint_nops():
+    """
+    [W37] 0F 18 .. 0F 1F with a ModR/M byte do nothing, as on the P6: all /0../7, registers and every addressing form, prefixes, addresses in pages that
+    do not exist (no #PF, no #UD). The x87 FFT code of Prime95 uses PREFETCHT1 with ESP as a data pointer: #UD there ended in a "stack fault".
+    """
+    lines = []
+    for op in range(0x18, 0x20):
+        for r in range(8):
+            lines += [f"db 0x0F, 0x{op:02X}, 0x{0x03 | r << 3:02X}", f"db 0x0F, 0x{op:02X}, 0x{0x43 | r << 3:02X}, 0x7F", f"db 0x0F, 0x{op:02X}, 0x{0x85 | r << 3:02X}\n    dd 0x00123456", f"db 0x0F, 0x{op:02X}, 0x{0x44 | r << 3:02X}, 0xB3, 0x10",
+                      f"db 0x0F, 0x{op:02X}, 0x{0x84 | r << 3:02X}, 0x8B\n    dd 0x7FFFFFFF", f"db 0x0F, 0x{op:02X}, 0x{0x05 | r << 3:02X}\n    dd 0xFFFFF000", f"db 0x0F, 0x{op:02X}, 0x{0xC1 | r << 3:02X}", f"db 0x66, 0x0F, 0x{op:02X}, 0x{0x04 | r << 3:02X}, 0x24", "add esi, 1"]
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    mov edi, 0x40000                ; paging: 4 MB mapped, nothing above
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    mov dword [0x40000], 0x41007
+    mov edi, 0x41000
+    mov eax, 7
+    mov ecx, 1024
+.p: stosd
+    add eax, 0x1000
+    dec ecx
+    jnz .p
+    mov eax, 0x40000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+    jmp .q
+.q: xor esi, esi
+    mov ebx, 0x90000000
+    mov ebp, 0x70000000
+    mov ecx, 0x1234
+    mov eax, 0x5555AAAA
+    mov edx, 3
+.l:
+""" + "\n".join("    " + l for l in lines) + r"""
+    dec edx
+    jnz near .l
+    cmp esi, 3*64
+    jne fail_37
+    cmp ebx, 0x90000000
+    jne fail_37
+    cmp ebp, 0x70000000
+    jne fail_37
+    cmp ecx, 0x1234
+    jne fail_37
+    cmp eax, 0x5555AAAA
+    jne fail_37
+    xor edx, edx
+    mov eax, 0xCAFE0037
+    EXIT_OK
+fail_37: mov edx, 0x3701
+    EXIT_OK
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w37_hint_nops", asm, max_cycles=400000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0037, f"W37 failed: {regs}"
+    print("  PASS  [W37] 0F 18..1F: 512 forms of the P6 hint NOPs, no fault")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W35) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W37) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -6921,7 +7075,9 @@ def main():
     test_w33_segment_renaming()
     test_w34_rep_movs_overlap_across_segments()
     test_w35_device_read_once()
-    print("=== ALL 35/35 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w36_code_store_vs_icache_refill()
+    test_w37_hint_nops()
+    print("=== ALL 37/37 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

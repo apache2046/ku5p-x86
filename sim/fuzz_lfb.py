@@ -10,7 +10,7 @@ engine (rectangles with XOR); the program itself makes a checksum of the memory.
 
   python3 sim/fuzz_lfb.py [--soc] [--tb sim/tb_k62] [--seeds 200] [--base 1] [--jobs 4]
 """
-import argparse, concurrent.futures as cf, multiprocessing as mp, os, random, re, subprocess, sys, tempfile, zlib
+import argparse, multiprocessing as mp, os, random, re, subprocess, sys, tempfile, zlib
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_HOOK_CODE, UC_HOOK_INSN
 from unicorn.x86_const import *
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -286,8 +286,8 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("--tb", default=os.path.join(ROOT, "sim", "tb_k62")); ap.add_argument("--seeds", type=int, default=200); ap.add_argument("--base", type=int, default=1); ap.add_argument("--jobs", type=int, default=4); ap.add_argument("--noline", action="store_true", help="without the read buffer"); ap.add_argument("--soc", action="store_true", help="in the SoC simulator"); ap.add_argument("--only", default="", help="only these operations")
     a = ap.parse_args(); bad = tot = 0; T = [0, 0, 0]; ONLY += [x for x in a.only.split(',') if x]
     if a.soc and a.tb.endswith('tb_k62'): a.tb = os.path.join(ROOT, 'soc', 'sim', 'tb_pc_soc')
-    with cf.ProcessPoolExecutor(a.jobs, mp_context=mp.get_context('fork')) as ex:
-        for s, b, n, c in ex.map(one_soc if a.soc else one, [(a.tb, s, ["--card-noline"] if a.noline else []) for s in range(a.base, a.base + a.seeds)], chunksize=2):
+    with mp.get_context('fork').Pool(a.jobs, maxtasksperchild=8) as ex:          # (new processes: every Unicorn instance makes fork slower)
+        for s, b, n, c in ex.imap(one_soc if a.soc else one, [(a.tb, s, ["--card-noline"] if a.noline else []) for s in range(a.base, a.base + a.seeds)], chunksize=2):
             tot += n; x = re.findall(r"=(\d+)", c)
             for i, v in enumerate(x[:3]): T[i] += int(v)
             if b: bad += 1; print(f"  FAIL seed {s} ({n} instructions): {b[:260]}", flush=True) if bad <= 12 else None

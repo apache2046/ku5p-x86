@@ -110,7 +110,9 @@ module l1i_cache (
   logic [2:0]          sn_head, sn_tail;
   wire                 sn_empty = (sn_head == sn_tail);
   wire                 sn_full  = ((sn_tail[1:0] == sn_head[1:0]) && (sn_tail[2] != sn_head[2]));
-  // Suppress snoop launch on l2_ack so Port B & val_mem write port are 100% free on IC_REFILL!
+  // The refill and an invalidation use the same write ports (valid bits, tags, mirror of the LSU). A snoop that compares its tags in the first clock of
+  // IC_REFILL goes first, the refill waits this clock; no snoop starts in IC_REFILL, so it is one clock at most. (Not starting snoops with the answer
+  // of the L2 is not enough: the refill may also wait for the end of the L1D probe.)
   wire                 sn_can_run = (state == IC_IDLE) || ((state == IC_MISS_REQ) && !l2_ack);
   wire                 sn_pop     = sn_can_run && !sn_empty;
 
@@ -161,7 +163,7 @@ module l1i_cache (
   wire f1_bram_en   = (state == IC_IDLE) && !miss_busy;
 
   // TDP BRAM Tag Arrays (4 x 512x18b = 4 RAMB18E2 = 2.0 RAMB36E2 total!)
-  wire                tag_we_en = (state == IC_REFILL);
+  wire                tag_we_en = (state == IC_REFILL) && !sn_s1_v_q;     // refill_go
   wire [IDX_BITS-1:0] tag_pb_idx = tag_we_en ? wr_idx : snoop_idx;
   tdp_bram_l1i_tag u_tag0 (.clk(clk), .en_a(f1_bram_en), .addr_a(f1_idx), .dout_a(r_tag0),
                            .we_b(tag_we_en && (miss_way_q == 2'd0)), .addr_b(tag_pb_idx), .din_b(wr_tag), .dout_b(sn_tag0_q));
@@ -196,6 +198,7 @@ module l1i_cache (
   wire [1:0] hit_way_enc = hit_w[0] ? 2'd0 : hit_w[1] ? 2'd1 : hit_w[2] ? 2'd2 : 2'd3;
   wire [1:0] plru_vic_w  = plru_victim(r_plru_q);
 
+  wire refill_go = (state == IC_REFILL) && !sn_s1_v_q;
   wire snoop_matches_refill = miss_snooped_q ||
                               (snoop_v_q && (snoop_addr_q == miss_line_q)) ||
                               (!sn_empty && (sn_fifo[sn_head[1:0]] == miss_line_q)) ||
@@ -222,7 +225,7 @@ module l1i_cache (
       v_we = 1'b1; v_wi = scrub_cnt; v_wd = 4'd0;
       p_we = 1'b1; p_wi = scrub_cnt; p_wd = 3'd0;
       m_we = 4'hF; m_wi = scrub_cnt; m_wd = '0;
-    end else if (state == IC_REFILL) begin
+    end else if (refill_go) begin
       v_we = 1'b1;
       v_wi = wr_idx;
       v_wd = val_at_wr;
@@ -261,7 +264,7 @@ module l1i_cache (
 
   // Synchronous BRAM data ports + single-write LUTRAM val/plru
   always_ff @(posedge clk) begin
-    if (state == IC_REFILL) begin
+    if (refill_go) begin
       case (miss_way_q)
         2'd0:    data_w0[wr_idx] <= refill_buf;
         2'd1:    data_w1[wr_idx] <= refill_buf;
@@ -299,7 +302,7 @@ module l1i_cache (
   assign f2_line           = f2_line_w;
   assign f2_addr           = f2_addr_q;
   assign miss_busy         = (state != IC_IDLE) || (f2_req_q && !is_hit && !just_refilled);
-  assign evict_inval_pulse = (state == IC_REFILL) && miss_evict_q;
+  assign evict_inval_pulse = refill_go && miss_evict_q;
   assign meta_we_out       = m_we;
   assign meta_wi_out       = m_wi;
   assign meta_wd_out       = m_wd;
@@ -352,7 +355,7 @@ module l1i_cache (
       sn_s1_tag_q   <= snoop_tag;
       sn_s1_val_q   <= sn_val_c;
 
-      smc_inval_pulse <= (|snoop_hit_w) || ((state == IC_REFILL) && snoop_matches_refill);
+      smc_inval_pulse <= (|snoop_hit_w) || (refill_go && snoop_matches_refill);
 
       // Lossless 4-entry snoop FIFO: push whenever snoop_v_q is NOT directly bypassed!
       if (snoop_v_q && (!sn_can_run || !sn_empty) && !sn_full) begin
@@ -364,7 +367,7 @@ module l1i_cache (
       end
 
       // Track any snoop hitting miss_line_q while L1I miss is in flight (prevents stale L2 refill!)
-      if ((state == IC_MISS_REQ) &&
+      if (((state == IC_MISS_REQ) || (state == IC_REFILL)) &&
           ((eff_snoop_v && (eff_snoop_addr == miss_line_q)) ||
            (snoop_v_q   && (snoop_addr_q   == miss_line_q)) ||
            (sn_s1_v_q   && ({sn_s1_tag_q, sn_s1_idx_q} == miss_line_q)))) begin
@@ -432,7 +435,7 @@ module l1i_cache (
           end
         end
 
-        IC_REFILL: begin
+        IC_REFILL: if (!sn_s1_v_q) begin
           f2_req_q      <= 1'b0;
           just_refilled <= 1'b1;
           state         <= IC_IDLE;
