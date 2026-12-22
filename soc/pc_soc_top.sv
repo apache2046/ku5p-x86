@@ -14,7 +14,8 @@ module pc_soc_top #(
   parameter logic [27:0] CLOCK_RATE_HZ = 28'd100_000_000,
   parameter string       BIOS_256_HEX  = "soc/firmware/boot0_pci_256.hex",
   parameter string       VBIOS_256_HEX = "soc/firmware/64V1506_256.hex",
-  parameter string       VBIOS_32_HEX  = "soc/firmware/64V1506.hex"
+  parameter string       VBIOS_32_HEX  = "soc/firmware/64V1506.hex",
+  parameter int          S3_MB         = 1      // video memory of the S3: 1 (URAM) or 4 (with vid_mem_port outside)
 ) (
   input  logic        clk,
   input  logic        clk_audio,   // 24.576 MHz for OPL3 FM synth (or clk in sim)
@@ -70,6 +71,33 @@ module pc_soc_top #(
   output logic        vid_vs,
   output logic        vid_de,
   output logic [23:0] vid_rgb,
+  output logic        vid_ilace, vid_field,
+
+  // Video memory past the first megabyte and the display lines (S3_MB = 4: vid_mem_port; S3_MB = 1: leave open)
+  output logic        vm_go,
+  output logic [18:0] vm_row,
+  output logic [7:0]  vm_be,
+  output logic [63:0] vm_wd,
+  input  logic        vm_room   = 1'b1,
+  output logic        vr_req,
+  output logic [18:0] vr_row,
+  input  logic [63:0] vr_q      = 64'd0,
+  input  logic        vr_done   = 1'b0,
+  output logic        sc_go,
+  output logic        sc_cur,
+  output logic [21:4] sc_cur_line,
+  output logic [21:4] sc_line,
+  output logic [8:0]  sc_beats,
+  output logic        sc_bank,
+  input  logic        sc_wr     = 1'b0,
+  input  logic [8:0]  sc_a      = 9'd0,
+  input  logic        sc_cur_wr = 1'b0,
+  input  logic [127:0] sc_d     = 128'd0,
+  output logic        ov_go,
+  output logic [21:4] ov_line,
+  output logic [8:0]  ov_beats,
+  output logic        ov_bank,
+  input  logic        ov_wr     = 1'b0,
 
   // Mixed 24-bit 48 kHz Stereo Audio (feeds HDMI Audio Packets & Sim WAV capture)
   output logic        aud_sample_valid,
@@ -270,7 +298,7 @@ module pc_soc_top #(
   logic [3:0]  cpu_mmio_be;
   logic        cpu_lfb_en, cpu_lfb_rdy, cpu_lfb_v;   // posted LFB writes (CPU store queue -> S3 write combiner)
   logic [11:0] cpu_lfb_tag;
-  logic [19:2] cpu_lfb_addr;
+  logic [21:2] cpu_lfb_addr;
   logic [31:0] cpu_lfb_wdata;
   logic [3:0]  cpu_lfb_be;
 
@@ -355,6 +383,7 @@ module pc_soc_top #(
     .ext_mmio_rdata  (cpu_mmio_rdata),
     .ext_lfb_en      (cpu_lfb_en),
     .ext_lfb_tag     (cpu_lfb_tag),
+    .ext_lfb_4m      (S3_MB > 1),
     .ext_lfb_rdy     (cpu_lfb_rdy),
     .ext_lfb_v       (cpu_lfb_v),
     .ext_lfb_addr    (cpu_lfb_addr),
@@ -582,7 +611,8 @@ module pc_soc_top #(
 
   pc_s3_pci_bridge #(
     .CLK_HZ    (CLK_HZ),
-    .VBIOS_HEX (VBIOS_32_HEX)
+    .VBIOS_HEX (VBIOS_32_HEX),
+    .S3_MB     (S3_MB)
   ) u_s3_pci (
     .clk      (clk),
     .rst      (rst),
@@ -607,6 +637,12 @@ module pc_soc_top #(
     .vid_vs   (vid_vs),
     .vid_de   (vid_de),
     .vid_rgb  (vid_rgb),
+    .vid_ilace(vid_ilace), .vid_field(vid_field),
+    .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
+    .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
+    .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats), .sc_bank(sc_bank),
+    .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
+    .ov_go(ov_go), .ov_line(ov_line), .ov_beats(ov_beats), .ov_bank(ov_bank), .ov_wr(ov_wr),
     .s3_irq   (s3_irq_w)
   );
 

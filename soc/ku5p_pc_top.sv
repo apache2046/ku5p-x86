@@ -17,8 +17,8 @@ module ku5p_pc_top #(
   parameter real         SOC_CLK_DIV_F  = 9.375,         // 1500.0 / 9.375 = 160.000 MHz (6.250 ns period)
   parameter int          SOC_AUD_DIV    = 61,            // 1500.0 / 61 = 24.5902 MHz (+0.058% vs 24.576)
   parameter int          SOC_CLK_RATE   = 160_000_000,
-  parameter logic [31:0] FPGA_IP       = 32'h0A_0A_17_F6, // 10.10.23.246 (unused static IP in 10.10.20.0/22)
-  parameter logic [31:0] HOST_IP       = 32'h0A_0A_15_63, // 10.10.21.99  (default, auto-learned on INFO)
+  parameter logic [31:0] FPGA_IP       = 32'h0A_0A_17_F6, // 10.10.23.246 (unused static IP in 192.0.2.1/22)
+  parameter logic [31:0] HOST_IP       = 32'h0A_0A_15_63, // 192.0.2.1  (default, auto-learned on INFO)
   parameter string       BIOS_256_HEX  = "../soc/firmware/boot0_pci_256.hex",
   parameter string       VBIOS_256_HEX = "../soc/firmware/64V1506_256.hex",
   parameter string       VBIOS_32_HEX  = "../soc/firmware/64V1506.hex"
@@ -256,6 +256,11 @@ module ku5p_pc_top #(
   logic [26:5]  ram_addr;
   logic [255:0] ram_wdata, ram_rdata;
 
+  logic         v_rst, vw_valid, vw_ready, vq_valid, vq_ready, vd_valid;
+  logic [18:0]  vw_addr, vq_addr;
+  logic [255:0] vw_data, vd_data;
+  logic [31:0]  vw_be;
+
   ku5p_ddr4_bridge u_ddr4_bridge (
     .soc_clk             (clk_soc),
     .soc_rst             (soc_rst),
@@ -281,7 +286,47 @@ module ku5p_pc_top #(
     .app_rd_data         (app_rd_data),
     .app_rd_data_valid   (app_rd_data_valid),
     .app_rdy             (app_rdy),
-    .app_wdf_rdy         (app_wdf_rdy)
+    .app_wdf_rdy         (app_wdf_rdy),
+    .v_rst               (v_rst),
+    .vw_valid            (vw_valid),
+    .vw_addr             (vw_addr),
+    .vw_data             (vw_data),
+    .vw_be               (vw_be),
+    .vw_ready            (vw_ready),
+    .vq_valid            (vq_valid),
+    .vq_addr             (vq_addr),
+    .vq_ready            (vq_ready),
+    .vd_valid            (vd_valid),
+    .vd_data             (vd_data)
+  );
+
+  // Video side of the DDR4: the S3's 4 MB and the frame store of the HDMI output
+  logic         vm_go, vm_room, vr_req, vr_done, sc_go, sc_cur, sc_bank, sc_wr, sc_cur_wr;
+  logic [18:0]  vm_row, vr_row;
+  logic [7:0]   vm_be;
+  logic [63:0]  vm_wd, vr_q;
+  logic [21:4]  sc_cur_line, sc_line;
+  logic [8:0]   sc_beats, sc_a;
+  logic [127:0] sc_d;
+  logic         ov_go, ov_bank, ov_wr;
+  logic [21:4]  ov_line;
+  logic [8:0]   ov_beats;
+  logic         fw_v, fw_rdy, fr_go, fr_v, fr_rdy;
+  logic [17:0]  fw_line, fr_line;
+  logic [255:0] fw_d, fr_d;
+  logic [6:0]   fr_n, fr_i;
+  vid_mem_port u_vid_mem (
+    .clk(clk_soc), .rst(soc_rst),
+    .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
+    .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
+    .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats), .sc_bank(sc_bank),
+    .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
+    .ov_go(ov_go), .ov_line(ov_line), .ov_beats(ov_beats), .ov_bank(ov_bank), .ov_wr(ov_wr),
+    .fw_v(fw_v), .fw_line(fw_line), .fw_d(fw_d), .fw_rdy(fw_rdy),
+    .fr_go(fr_go), .fr_line(fr_line), .fr_n(fr_n), .fr_v(fr_v), .fr_i(fr_i), .fr_d(fr_d), .fr_rdy(fr_rdy),
+    .ui_clk(ui_clk), .ui_rst(v_rst),
+    .vw_valid(vw_valid), .vw_addr(vw_addr), .vw_data(vw_data), .vw_be(vw_be), .vw_ready(vw_ready),
+    .vq_valid(vq_valid), .vq_addr(vq_addr), .vq_ready(vq_ready), .vd_valid(vd_valid), .vd_data(vd_data)
   );
 
   // ==========================================================================
@@ -363,6 +408,7 @@ module ku5p_pc_top #(
 
   logic               vid_ce, vid_hs, vid_vs, vid_de;
   logic [23:0]        vid_rgb;
+  logic               vid_ilace, vid_field;
   logic               aud_sample_valid;
   logic signed [23:0] aud_sample_l, aud_sample_r;
 
@@ -395,6 +441,8 @@ module ku5p_pc_top #(
     .vid_de          (vid_de),
     .vid_vs          (vid_vs),
     .vid_rgb         (vid_rgb),
+    .vid_ilace       (vid_ilace),
+    .vid_field       (vid_field),
     .aud_sample_valid(aud_sample_valid),
     .aud_sample_l    (aud_sample_l),
     .aud_sample_r    (aud_sample_r),
@@ -530,7 +578,8 @@ module ku5p_pc_top #(
     .CLOCK_RATE_HZ (28'(SOC_CLK_RATE)),
     .BIOS_256_HEX  (BIOS_256_HEX),
     .VBIOS_256_HEX (VBIOS_256_HEX),
-    .VBIOS_32_HEX  (VBIOS_32_HEX)
+    .VBIOS_32_HEX  (VBIOS_32_HEX),
+    .S3_MB         (4)
   ) u_pc_soc (
     .clk                    (clk_soc),
     .clk_audio              (clk_audio),
@@ -577,6 +626,12 @@ module ku5p_pc_top #(
     .vid_vs                 (vid_vs),
     .vid_de                 (vid_de),
     .vid_rgb                (vid_rgb),
+    .vid_ilace(vid_ilace), .vid_field(vid_field),
+    .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
+    .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
+    .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats), .sc_bank(sc_bank),
+    .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
+    .ov_go(ov_go), .ov_line(ov_line), .ov_beats(ov_beats), .ov_bank(ov_bank), .ov_wr(ov_wr),
     .aud_sample_valid       (aud_sample_valid),
     .aud_sample_l           (aud_sample_l),
     .aud_sample_r           (aud_sample_r),
@@ -636,6 +691,7 @@ module ku5p_pc_top #(
   // ==========================================================================
   logic [6:0][31:0] hdmi_stats_nc;
   logic [63:0]      hdmi_scaler_info;
+  logic [31:0]      hdmi_frame_crc;
 
   pc_hdmi_av u_hdmi_av (
     .src_clk          (clk_soc),
@@ -644,6 +700,8 @@ module ku5p_pc_top #(
     .src_de           (vid_de),
     .src_vs           (vid_vs),
     .src_rgb          (vid_rgb),
+    .src_ilace(vid_ilace), .src_field(vid_field), .fw_v(fw_v), .fw_line(fw_line), .fw_d(fw_d), .fw_rdy(fw_rdy), .fr_go(fr_go), .fr_line(fr_line), .fr_n(fr_n),
+    .fr_v(fr_v), .fr_i(fr_i), .fr_d(fr_d), .fr_rdy(fr_rdy), .frame_crc(hdmi_frame_crc),
     .aud_sample_valid (aud_sample_valid),
     .aud_sample_l     (aud_sample_l),
     .aud_sample_r     (aud_sample_r),
@@ -997,6 +1055,13 @@ module ku5p_pc_top #(
     pmu_fl_cond_q
   };
 
+  // Bank 7: HDMI output (magic 0x55A7): CRC-32 of the source pixels of the last frame sent (compare with a screenshot)
+  wire [255:0] jtag_bank7 = {
+    {16'h55A7, 16'd0},
+    192'd0,
+    hdmi_frame_crc
+  };
+
   wire bscan_cap, bscan_rst, bscan_sel, bscan_shf, bscan_tck_raw, bscan_tck, bscan_tdi, bscan_upd;
   logic [255:0] bscan_sr_q = 256'd0;
 
@@ -1030,6 +1095,7 @@ module ku5p_pc_top #(
           3'd4:    bscan_sr_q <= jtag_bank4;
           3'd5:    bscan_sr_q <= jtag_bank5;
           3'd6:    bscan_sr_q <= jtag_bank6;
+          3'd7:    bscan_sr_q <= jtag_bank7;
           default: bscan_sr_q <= jtag_bank0;
         endcase
       end else if (bscan_shf) begin

@@ -21,9 +21,10 @@
 // foreground or background mix (the colour registers, CPU data, display
 // memory), selected per pixel by the mono bits (PIX_CNTL: always the
 // foreground, CPU data, or display memory against RD_MASK); the 16 mixes,
-// WRT_MASK, the scissors, the colour compare (MULT_MISC bit 8). Not yet:
-// short-stroke vectors, polygons, reads through the pixel transfer, 24-
-// and 32-bit colour, the source and destination bases (1 MB).
+// WRT_MASK, the scissors, the colour compare (MULT_MISC bit 8), the source
+// and destination bases (MULT_MISC2, MULT_MISC: whole megabytes). 8, 16 and
+// 32 bits a pixel. Not yet: short-stroke vectors, polygons, reads through
+// the pixel transfer, packed 24-bit colour.
 //
 // Video memory: m_req a row's read (m_a's row of 8 bytes, m_rd) or write
 // (m_be its bytes: the pixels gathered there), m_ack when done.
@@ -79,7 +80,7 @@ module s3_accel (
     logic [11:0] cur_x, cur_y, maj_axis;
     logic signed [15:0] desty_axstp, destx_distp, err_term;
     logic [15:0] cmd, short_stroke;
-    logic [15:0] bkgd_color, frgd_color, wrt_mask, rd_mask, color_cmp;
+    logic [31:0] bkgd_color, frgd_color, wrt_mask, rd_mask, color_cmp;
     logic  [7:0] bkgd_mix, frgd_mix, advfunc, subsys_stat;
     logic [15:0] subsys_cntl;
     logic [11:0] mf [0:15];             // the multifunction registers
@@ -88,9 +89,16 @@ module s3_accel (
     // The pixel size (bytes), the screen width (CR50, CR31 bit 1)
     // Register quasi-static display-mode px16/pitch locally to cut s3_cr -> DSP48E2 -> m_wd/CE (-1.17 ns!)
     wire         px16_c = cr50[5:4] == 2'd1;
-    logic [12:0] pitch_c;
-    logic        px16;
-    logic [12:0] pitch;                 // bytes a line (registered)
+    wire         px32_c = cr50[5:4] == 2'd3;
+    logic [13:0] pitch_c;
+    logic        px16, px32;            // (neither: 8 bits)
+    logic [13:0] pitch;                 // bytes a line (registered)
+    // The bases, in megabytes: MULT_MISC2 has priority over MULT_MISC
+    logic  [1:0] sbase, dbase;
+    always_ff @(posedge clk) begin
+        sbase <= mf[13][6:4] != 0 ? mf[13][5:4] : mf[14][3:2];
+        dbase <= mf[13][2:0] != 0 ? mf[13][1:0] : mf[14][1:0];
+    end
     always_comb begin
         logic [11:0] w;
         case ({cr50[7:6], cr50[0]})
@@ -103,14 +111,16 @@ module s3_accel (
         3'b110:  w = 12'd1280;
         default: w = 12'd1024;
         endcase
-        pitch_c = px16_c ? {w, 1'b0} : {1'b0, w};
+        pitch_c = px32_c ? {w, 2'b00} : px16_c ? {1'b0, w, 1'b0} : {2'b00, w};
     end
     always_ff @(posedge clk) begin
         if (rst) begin
             px16  <= 1'b0;
-            pitch <= 13'd1024;
+            px32  <= 1'b0;
+            pitch <= 14'd1024;
         end else begin
             px16  <= px16_c;
+            px32  <= px32_c;
             pitch <= pitch_c;
         end
     end
@@ -185,7 +195,9 @@ module s3_accel (
     logic signed [12:0] sx, sy;         // pixels left in the row, rows left
     logic [11:0] cx, cy, dx, dy;        // source (or the position), destination
     logic [21:0] pattern;               // the pattern's origin (bytes)
-    logic [15:0] src_dat, dst_dat, old_dst;
+    logic [31:0] src_dat, dst_dat, old_dst;
+    logic        hw_v;                  // 32 bits a pixel from 16-bit transfers: the low half is here
+    logic [15:0] hw_q;
     logic [21:0] w_a;                   // the pixel's address
     // The writes gathered into one row of video memory (8 bytes), written
     // when a pixel falls in another row, before a read of the row, and
@@ -215,7 +227,7 @@ module s3_accel (
     // 32-bit byte-packed bus takes bytes)
     wire [31:0] mix_mask = bus == 2'd1 ? 32'h8000 : bus == 2'd2 ? 32'h80000000 : 32'h80;
     wire        mono = (pix_sel == 2'b10 || cmd[1]) && !(frgd_mix[6:5] == 2'd2 && bkgd_mix[6:5] == 2'd2);
-    wire [15:0] pmask = px16 ? 16'hffff : 16'h00ff;
+    wire [31:0] pmask = px32 ? 32'hffffffff : px16 ? 32'h0000ffff : 32'h000000ff;
 
     // The scissors (top, left, bottom, right); MULT_MISC bit 5: outside
     // them instead
@@ -225,15 +237,19 @@ module s3_accel (
 
     // A pixel's byte address
     function automatic logic [21:0] px_addr(logic [11:0] x, logic [11:0] y);
-        return 22'(y * pitch) + (px16 ? {9'd0, x, 1'b0} : {10'd0, x});
+        return 22'(y * pitch) + (px32 ? {8'd0, x, 2'b00} : px16 ? {9'd0, x, 1'b0} : {10'd0, x});
+    endfunction
+    // (the destination's, with its base)
+    function automatic logic [21:0] px_dst(logic [11:0] x, logic [11:0] y);
+        return px_addr(x, y) + {dbase, 20'd0};
     endfunction
 
     // The mixes (86Box's MIX_READ)
-    function automatic logic [15:0] mix_fn(logic [3:0] f, logic [15:0] s, logic [15:0] d);
+    function automatic logic [31:0] mix_fn(logic [3:0] f, logic [31:0] s, logic [31:0] d);
         case (f)
         4'h0: return ~d;
-        4'h1: return 16'h0000;
-        4'h2: return 16'hffff;
+        4'h1: return 32'h00000000;
+        4'h2: return 32'hffffffff;
         4'h3: return d;
         4'h4: return ~s;
         4'h5: return s ^ d;
@@ -255,18 +271,20 @@ module s3_accel (
     logic       fg;
     wire  [1:0] src_sel = fg ? frgd_mix[6:5] : bkgd_mix[6:5];
     wire  [3:0] mix_f = fg ? frgd_mix[3:0] : bkgd_mix[3:0];
-    wire [15:0] cpu_px = px16 ? cpu_dat[15:0] : {8'd0, cpu_dat[7:0]};
+    wire [31:0] cpu_px = cpu_dat & pmask;
     // (the destination of this pixel: the position for lines and
     // rectangles, the destination for BitBLT and patterns)
     wire        two = op == 3'd6 || op == 3'd7;
     wire [11:0] px_x = two ? dx : cx;
     wire [11:0] px_y = two ? dy : cy;
     // (the source: the position for BitBLT; for patterns, its 8 x 8 cell)
-    wire [21:0] src_l = 22'((op == 3'd7 ? {9'd0, cy[2:0]} : cy) * pitch) + (op == 3'd7 ? pattern : 22'd0);
-    wire [21:0] src_a = src_l + (op == 3'd7 ? (px16 ? {18'd0, cx[2:0], 1'b0} : {19'd0, cx[2:0]}) : (px16 ? {9'd0, cx, 1'b0} : {10'd0, cx}));
+    wire [21:0] src_l = 22'((op == 3'd7 ? {9'd0, cy[2:0]} : cy) * pitch) + (op == 3'd7 ? pattern : 22'd0) + {sbase, 20'd0};
+    wire [11:0] src_x = op == 3'd7 ? {9'd0, cx[2:0]} : cx;
+    wire [21:0] src_a = src_l + (px32 ? {8'd0, src_x, 2'b00} : px16 ? {9'd0, src_x, 1'b0} : {10'd0, src_x});
     // (the source of the first pixel of the destination's row of memory)
-    wire [12:0] src_x0 = op == 3'd7 ? (px16 ? {10'd0, cx[2], 2'b00} : 13'd0) : {1'b0, cx} - (px16 ? {11'd0, px_x[1:0]} : {10'd0, px_x[2:0]});
-    wire [21:0] src_a0 = src_l + (px16 ? {{8{src_x0[12]}}, src_x0, 1'b0} : {{9{src_x0[12]}}, src_x0});
+    wire [12:0] src_x0 = op == 3'd7 ? (px32 ? {10'd0, cx[2:1], 1'b0} : px16 ? {10'd0, cx[2], 2'b00} : 13'd0) :
+                                      {1'b0, cx} - (px32 ? {12'd0, px_x[0]} : px16 ? {11'd0, px_x[1:0]} : {10'd0, px_x[2:0]});
+    wire [21:0] src_a0 = src_l + (px32 ? {{7{src_x0[12]}}, src_x0, 2'b00} : px16 ? {{8{src_x0[12]}}, src_x0, 1'b0} : {{9{src_x0[12]}}, src_x0});
 
     // A pixel transfer's batches (86Box's s3_accel_out_pixtrans_w/_l):
     // {mono, the count, the data} for batch i of a transfer of n bytes
@@ -321,6 +339,12 @@ module s3_accel (
         // Pixels: as many as the bytes hold
         if (!m && px16)
             c = c >> 1;
+        // (32 bits a pixel: a doubleword is one, whatever the bus; words in pairs: E_BATCH)
+        if (!m && px32) begin
+            ok = i == 0 && n == 3'd4;
+            c = 6'd1;
+            d = v;
+        end
         return {ok && c != 0, m, c, d};
     endfunction
     wire [2:0] q_n = q_be == 4'hf ? 3'd4 : q_be[1:0] == 2'b11 || q_be[3:2] == 2'b11 ? 3'd2 : 3'd1;
@@ -360,15 +384,16 @@ module s3_accel (
         f_vsrc_q <= f_two && frgd_mix[6:5] == 2'd3;
         f_mpat_q <= op == 3'd7 && vram_mask;
         f_cpu_q  <= cmd_cpu;
-        f_cmd_q  <= ok && (op == 3'd2 && (cmd_cpu ? cf && cb && dir_x : cf) ||
+        // (a mono pattern in display memory: not with 32 bits a pixel)
+        f_cmd_q  <= ok && !(px32 && vram_mask) && (op == 3'd2 && (cmd_cpu ? cf && cb && dir_x : cf) ||
                            f_two && !cmd_cpu && (vram_mask ? op == 3'd7 && cf && cb : cf || frgd_mix[6:5] == 2'd3));
         f_dst_q  <= mix_dst(frgd_mix[3:0]) && frgd_mix[3:0] != 4'h3 ||
                     (cmd_cpu || vram_mask) && mix_dst(bkgd_mix[3:0]) && bkgd_mix[3:0] != 4'h3;
     end
     // The step: g_n pixels, at the row's pixels g_lo..g_hi; registered (the position changes at least two clocks before
     // g_*_q are used)
-    wire   [2:0] g_off = px16 ? {1'b0, px_x[1:0]} : px_x[2:0];
-    wire   [3:0] g_av  = dir_x ? (px16 ? 4'd4 : 4'd8) - {1'b0, g_off} : {1'b0, g_off} + 4'd1;
+    wire   [2:0] g_off = px32 ? {2'b00, px_x[0]} : px16 ? {1'b0, px_x[1:0]} : px_x[2:0];
+    wire   [3:0] g_av  = dir_x ? (px32 ? 4'd2 : px16 ? 4'd4 : 4'd8) - {1'b0, g_off} : {1'b0, g_off} + 4'd1;
     wire         g_end = sx[12:3] == 10'd0 && {1'b0, sx[2:0]} < g_av;           // the line ends in this row
     wire   [3:0] g_nl  = g_end ? {1'b0, sx[2:0]} + 4'd1 : g_av;
     wire   [3:0] g_n   = f_cpu_q && count < {2'b0, g_nl} ? count[3:0] : g_nl;   // (at most the batch's bits)
@@ -389,7 +414,7 @@ module s3_accel (
         g_end_q <= g_end;
         for (int b = 0; b < 8; b++) begin
             logic [2:0] j;
-            j = px16 ? 3'(b >> 1) : 3'(b);
+            j = px32 ? 3'(b >> 2) : px16 ? 3'(b >> 1) : 3'(b);
             g_be_q[b] <= j >= g_lo && j <= g_hi;
             mm_q[b]   <= f_cpu_q ? g_al[3'd7 - j] : f_mpat_q ? pl_q[px16 ? {cx[2], j[1:0]} : j] : 1'b1;
         end
@@ -402,32 +427,38 @@ module s3_accel (
     wire         f_xok = x_ok(px_x) && (op != 3'd6 || x_ok(cx));
     wire         f_go = f_edge && f_xok;
     // (the source's step: the next row, or the other half of the pattern's line, 8 pixels of 2 bytes)
-    wire  [18:0] f_si = op == 3'd7 ? (px16 ? (cx[2] ? -19'd1 : 19'd1) : 19'd0) : dir_x ? 19'd1 : -19'd1;
+    // (32 bits a pixel: the next quarter of it, round)
+    wire  [18:0] f_si = op == 3'd7 ? (px32 ? (dir_x ? (cx[2:1] == 2'd3 ? -19'd3 : 19'd1) : (cx[2:1] == 2'd0 ? 19'd3 : -19'd1)) :
+                                      px16 ? (cx[2] ? -19'd1 : 19'd1) : 19'd0) : dir_x ? 19'd1 : -19'd1;
     wire         f_same = f_dw == f_sa[21:3] || f_sa[2:0] != 3'd0 && f_dw == f_sa[21:3] + 19'd1;
     // The row to write. Colours from display memory: the source (the row just read, or the funnel's output) mixed with the
     // destination (the row just read). Colour registers: every bit of the result is 0, 1, D or ~D, chosen by the mono bit
     wire [63:0]  f_shr = 64'({m_rd, blt_lo_q} >> {st == E_BLT_RD1 ? blt_sh_q : 3'd0, 3'b000});
     wire [63:0]  f_s = st == E_BLT_RD0 ? m_rd : f_shr;
-    logic [15:0] fg_a, fg_x, bg_a, bg_x;                // result = (D & a) ^ x
+    logic [31:0] fg_a, fg_x, bg_a, bg_x;                // result = (D & a) ^ x
     always_ff @(posedge clk) begin
-        logic [15:0] cf, cb;
+        logic [31:0] cf, cb;
         cf = frgd_mix[5] ? frgd_color : bkgd_color;
         cb = bkgd_mix[5] ? frgd_color : bkgd_color;
-        if (!px16) begin
+        if (!px16 && !px32) begin
             cf[15:8] = cf[7:0];
             cb[15:8] = cb[7:0];
         end
-        fg_x <= mix_fn(frgd_mix[3:0], cf, 16'h0000);
-        fg_a <= mix_fn(frgd_mix[3:0], cf, 16'h0000) ^ mix_fn(frgd_mix[3:0], cf, 16'hffff);
-        bg_x <= mix_fn(bkgd_mix[3:0], cb, 16'h0000);
-        bg_a <= mix_fn(bkgd_mix[3:0], cb, 16'h0000) ^ mix_fn(bkgd_mix[3:0], cb, 16'hffff);
+        if (!px32) begin
+            cf[31:16] = cf[15:0];
+            cb[31:16] = cb[15:0];
+        end
+        fg_x <= mix_fn(frgd_mix[3:0], cf, 32'h00000000);
+        fg_a <= mix_fn(frgd_mix[3:0], cf, 32'h00000000) ^ mix_fn(frgd_mix[3:0], cf, 32'hffffffff);
+        bg_x <= mix_fn(bkgd_mix[3:0], cb, 32'h00000000);
+        bg_a <= mix_fn(bkgd_mix[3:0], cb, 32'h00000000) ^ mix_fn(bkgd_mix[3:0], cb, 32'hffffffff);
     end
     logic [63:0] f_v;
     logic  [7:0] f_be;
     always_comb begin
         for (int i = 0; i < 64; i++)
-            f_v[i] = f_vsrc_q && !f_mpat_q ? 1'(mix_fn(frgd_mix[3:0], {15'd0, f_s[i]}, {15'd0, m_rd[i]})) :
-                     mm_q[i >> 3] ? (m_rd[i] & fg_a[i & 15]) ^ fg_x[i & 15] : (m_rd[i] & bg_a[i & 15]) ^ bg_x[i & 15];
+            f_v[i] = f_vsrc_q && !f_mpat_q ? 1'(mix_fn(frgd_mix[3:0], {31'd0, f_s[i]}, {31'd0, m_rd[i]})) :
+                     mm_q[i >> 3] ? (m_rd[i] & fg_a[i & 31]) ^ fg_x[i & 31] : (m_rd[i] & bg_a[i & 31]) ^ bg_x[i & 31];
         // (the mix D leaves the pixel as it is: not written)
         for (int b = 0; b < 8; b++)
             f_be[b] = g_be_q[b] && (mm_q[b] ? frgd_mix[3:0] != 4'h3 : bkgd_mix[3:0] != 4'h3);
@@ -443,6 +474,20 @@ module s3_accel (
 
     // ---------------------------------------------------------------------
     // Register writes (a byte at port p)
+
+    // The colours and masks have 32 bits: MULT_MISC bit 9 writes them whole; else bit 4 selects the half and turns with
+    // each half written (as 86Box)
+    function automatic logic [31:0] col_wr(logic [31:0] o, logic [1:0] l, logic [7:0] v);
+        logic hi;
+        hi = mf[14][9] ? l[1] : px32 && mf[14][4];
+        col_wr = o;
+        if (!l[1] || mf[14][9] || px32)
+            col_wr[{hi, l[0], 3'd0} +: 8] = v;
+    endfunction
+    task automatic rsf(logic [1:0] l);
+        if (l[0] && !mf[14][9] && (!l[1] || px32))
+            mf[14][4] <= !mf[14][4];
+    endtask
 
     task automatic reg_write(logic [15:0] p, logic [7:0] v);
         case (p)
@@ -468,16 +513,11 @@ module s3_accel (
         16'h9ae9: cmd[15:8] <= v;
         16'h9ee8: short_stroke[7:0] <= v;
         16'h9ee9: short_stroke[15:8] <= v;
-        16'ha2e8: bkgd_color[7:0] <= v;
-        16'ha2e9: bkgd_color[15:8] <= v;
-        16'ha6e8: frgd_color[7:0] <= v;
-        16'ha6e9: frgd_color[15:8] <= v;
-        16'haae8: wrt_mask[7:0] <= v;
-        16'haae9: wrt_mask[15:8] <= v;
-        16'haee8: rd_mask[7:0] <= v;
-        16'haee9: rd_mask[15:8] <= v;
-        16'hb2e8: color_cmp[7:0] <= v;
-        16'hb2e9: color_cmp[15:8] <= v;
+        16'ha2e8, 16'ha2e9, 16'ha2ea, 16'ha2eb: begin bkgd_color <= col_wr(bkgd_color, p[1:0], v); rsf(p[1:0]); end
+        16'ha6e8, 16'ha6e9, 16'ha6ea, 16'ha6eb: begin frgd_color <= col_wr(frgd_color, p[1:0], v); rsf(p[1:0]); end
+        16'haae8, 16'haae9, 16'haaea, 16'haaeb: begin wrt_mask <= col_wr(wrt_mask, p[1:0], v); rsf(p[1:0]); end
+        16'haee8, 16'haee9, 16'haeea, 16'haeeb: begin rd_mask <= col_wr(rd_mask, p[1:0], v); rsf(p[1:0]); end
+        16'hb2e8, 16'hb2e9, 16'hb2ea, 16'hb2eb: begin color_cmp <= col_wr(color_cmp, p[1:0], v); rsf(p[1:0]); end
         16'hb6e8: bkgd_mix <= v;
         16'hbae8: frgd_mix <= v;
         16'hbee8, 16'hbeea: mf_cntl[7:0] <= v;
@@ -521,10 +561,15 @@ module s3_accel (
         16'h8118: return 16'h9ae8 | 16'(p[0]);
         16'h811c: return 16'h9ee8 | 16'(p[0]);
         16'h8120: return 16'ha2e8 | 16'(p[0]);
+        16'h8122: return 16'ha2ea | 16'(p[0]);
         16'h8124: return 16'ha6e8 | 16'(p[0]);
+        16'h8126: return 16'ha6ea | 16'(p[0]);
         16'h8128: return 16'haae8 | 16'(p[0]);
+        16'h812a: return 16'haaea | 16'(p[0]);
         16'h812c: return 16'haee8 | 16'(p[0]);
+        16'h812e: return 16'haeea | 16'(p[0]);
         16'h8130: return 16'hb2e8 | 16'(p[0]);
+        16'h8132: return 16'hb2ea | 16'(p[0]);
         16'h8134: return 16'hb6e8 | 16'(p[0]);
         16'h8136: return 16'hbae8 | 16'(p[0]);
         16'h814a: return 16'h96e8 | 16'(p[0]);
@@ -550,8 +595,11 @@ module s3_accel (
     // Into the row being gathered: pixel value v at address a
     `define S3_GATHER(a, v) \
         begin \
-            if (px16) begin \
-                wc_data[16 * (a[2:1]) +: 16] <= (v); \
+            if (px32) begin \
+                wc_data[32 * (a[2]) +: 32] <= (v); \
+                wc_be[4 * (a[2]) +: 4] <= 4'b1111; \
+            end else if (px16) begin \
+                wc_data[16 * (a[2:1]) +: 16] <= 16'(v); \
                 wc_be[2 * (a[2:1]) +: 2] <= 2'b11; \
             end else begin \
                 wc_data[8 * (a[2:0]) +: 8] <= 8'(v); \
@@ -596,8 +644,8 @@ module s3_accel (
         end
 
     // The pixel at address a of a row; a read the cached row has
-    function automatic logic [15:0] row_px(logic [63:0] row, logic [21:0] a);
-        return px16 ? row[16 * a[2:1] +: 16] : {8'd0, row[8 * a[2:0] +: 8]};
+    function automatic logic [31:0] row_px(logic [63:0] row, logic [21:0] a);
+        return px32 ? row[32 * a[2] +: 32] : px16 ? {16'd0, row[16 * a[2:1] +: 16]} : {24'd0, row[8 * a[2:0] +: 8]};
     endfunction
     function automatic logic rc_hit(logic [21:0] a);
         return rc_valid && rc_row == a[21:3];
@@ -640,8 +688,8 @@ module s3_accel (
             subsys_cntl <= 0;
             frgd_mix <= 0;
             bkgd_mix <= 0;
-            wrt_mask <= 16'hffff;
-            rd_mask <= 16'hffff;
+            wrt_mask <= 32'hffffffff;
+            rd_mask <= 32'hffffffff;
             for (int i = 0; i < 16; i++)
                 mf[i] <= 0;
             mf[3] <= 12'hfff;
@@ -695,6 +743,7 @@ module s3_accel (
                 cpu_in <= 0;
                 mix_dat <= 32'hffffffff;
                 cpu_dat <= 0;
+                hw_v <= 0;
                 count <= 0;
                 cx <= cur_x;
                 cy <= cur_y;
@@ -719,7 +768,20 @@ module s3_accel (
             end
             E_BATCH: begin
                 // The transfer's next batch (or back for the next transfer)
-                if (bt[39] && batch_i < 3'd4) begin
+                if (px32 && !mono && tr_n == 3'd2 && batch_i == 0) begin
+                    // (half a pixel)
+                    hw_q <= tr_v[15:0];
+                    hw_v <= !hw_v;
+                    if (hw_v) begin
+                        cpu_in <= 1;
+                        count <= 6'd1;
+                        mix_dat <= 32'hffffffff;
+                        cpu_dat <= {tr_v[15:0], hw_q};
+                        batch_i <= 3'd1;
+                        st <= E_PIX;
+                    end else
+                        st <= running ? E_WAIT : E_IDLE;
+                end else if (bt[39] && batch_i < 3'd4) begin
                     cpu_in <= 1;
                     count <= bt[37:32];
                     mix_dat <= bt[38] ? bt[31:0] : 32'hffffffff;
@@ -739,7 +801,7 @@ module s3_accel (
                         `S3_FLUSH(E_PIX)
                     else begin
                         logic [21:0] a;
-                        a = px_addr(px_x, px_y);
+                        a = px_dst(px_x, px_y);
                         f_dw <= a[21:3];
                         f_sa <= src_a0;
                         st <= E_BLT_FA;
@@ -761,7 +823,7 @@ module s3_accel (
             E_SRC:
                 // (from the cached row, or read: then cached)
                 if (!m_req || m_ack) begin
-                    logic [15:0] px;
+                    logic [31:0] px;
                     px = row_px(m_req ? m_rd : rc_data, m_a);
                     if (m_req) begin
                         rc_valid <= 1;
@@ -782,27 +844,27 @@ module s3_accel (
                     ;
                 else if (op == 3'd1 && !in_clip(px_x, px_y))
                     st <= E_NEXT;
-                else if (need_dst && wc_valid && wc_row == 19'(px_addr(px_x, px_y) >> 3))
+                else if (need_dst && wc_valid && wc_row == 19'(px_dst(px_x, px_y) >> 3))
                     `S3_FLUSH(E_DST)
                 else begin
-                logic [15:0] s;
+                logic [31:0] s;
                 case (src_sel)
                 2'd0: s = bkgd_color & pmask;
                 2'd1: s = frgd_color & pmask;
                 2'd2: s = cpu_px;
-                default: s = two ? (vram_mask ? 16'(((src_dat & rd_mask & pmask) == (rd_mask & pmask))) : src_dat)
-                                 : 16'd0;
+                default: s = two ? (vram_mask ? 32'(((src_dat & rd_mask & pmask) == (rd_mask & pmask))) : src_dat)
+                                 : 32'd0;
                 endcase
                 src_dat <= s;
-                w_a <= px_addr(px_x, px_y);
+                w_a <= px_dst(px_x, px_y);
                 if (mf[14][8] && ((s == (color_cmp & pmask)) != mf[14][7]))
                     st <= E_NEXT;       // (compare: not updated)
                 else if (!need_dst) begin
                     // (into the row at once when it is the one gathered)
                     logic [21:0] a;
-                    a = px_addr(px_x, px_y);
+                    a = px_dst(px_x, px_y);
                     old_dst <= 0;
-                    dst_dat <= mix_fn(mix_f, s, 16'd0);
+                    dst_dat <= mix_fn(mix_f, s, 32'd0);
                     if ((draw || op == 3'd1) && !(op == 3'd1 && cmd[3] && cmd[2] && sy == 0)) begin
                         if (wc_valid && wc_row != a[21:3]) begin
                             m_req <= 1;
@@ -814,19 +876,19 @@ module s3_accel (
                             pl_v <= 0;
                             wc_be <= 0;
                         end
-                        `S3_GATHER(a, mix_fn(mix_f, s, 16'd0) & pmask)
+                        `S3_GATHER(a, mix_fn(mix_f, s, 32'd0) & pmask)
                     end
                     st <= E_NEXT;
                 end else begin
-                    m_req <= !rc_hit(px_addr(px_x, px_y));
+                    m_req <= !rc_hit(px_dst(px_x, px_y));
                     m_we <= 0;
-                    m_a <= px_addr(px_x, px_y);
+                    m_a <= px_dst(px_x, px_y);
                     st <= E_DSTW;
                 end
                 end
             E_DSTW:
                 if (!m_req || m_ack) begin
-                    logic [15:0] px;
+                    logic [31:0] px;
                     px = row_px(m_req ? m_rd : rc_data, m_a) & pmask;
                     if (m_req) begin
                         rc_valid <= 1;
@@ -957,7 +1019,7 @@ module s3_accel (
                 f_skip <= 0;
                 f_grp <= 0;
                 mix_dat <= 32'(({mix_dat, 8'hff} << n) >> 8);
-                cpu_dat <= px16 ? cpu_dat >> 16 : cpu_dat >> 8;
+                cpu_dat <= px32 ? 32'd0 : px16 ? cpu_dat >> 16 : cpu_dat >> 8;
                 if (op == 3'd1) begin
                     if (sy == 0)
                         done = 1;
@@ -1097,8 +1159,8 @@ module s3_accel (
         4'd2: w = n_clip;
         4'd3: w = cmd;
         4'd4: w = {frgd_mix, bkgd_mix};
-        4'd5: w = wrt_mask;
-        4'd6: w = frgd_color;
+        4'd5: w = wrt_mask[15:0];
+        4'd6: w = frgd_color[15:0];
         4'd7: w = {4'(st), mf[1]};      // (the state's low bits)
         4'd8: w = {4'd0, mf[2]};
         4'd9: w = {4'd0, mf[3]};
@@ -1106,7 +1168,7 @@ module s3_accel (
         4'd11: w = {4'd0, mf[10]};
         4'd12: w = {4'd0, mf[14]};
         4'd13: w = {advfunc, cr50};
-        4'd14: w = {3'd0, pitch};
+        4'd14: w = {2'd0, pitch};
         default: w = {4'd0, cur_y};
         endcase
         dbg_q = dbg_a[0] ? w[15:8] : w[7:0];
@@ -1170,14 +1232,24 @@ module s3_accel (
         16'h9ae9: return {5'd0, f_empty, busy, 1'b0};
         16'ha2e8: return bkgd_color[7:0];
         16'ha2e9: return bkgd_color[15:8];
+        16'ha2ea: return bkgd_color[23:16];
+        16'ha2eb: return bkgd_color[31:24];
         16'ha6e8: return frgd_color[7:0];
         16'ha6e9: return frgd_color[15:8];
+        16'ha6ea: return frgd_color[23:16];
+        16'ha6eb: return frgd_color[31:24];
         16'haae8: return wrt_mask[7:0];
         16'haae9: return wrt_mask[15:8];
+        16'haaea: return wrt_mask[23:16];
+        16'haaeb: return wrt_mask[31:24];
         16'haee8: return rd_mask[7:0];
         16'haee9: return rd_mask[15:8];
+        16'haeea: return rd_mask[23:16];
+        16'haeeb: return rd_mask[31:24];
         16'hb2e8: return color_cmp[7:0];
         16'hb2e9: return color_cmp[15:8];
+        16'hb2ea: return color_cmp[23:16];
+        16'hb2eb: return color_cmp[31:24];
         16'hb6e8: return bkgd_mix;
         16'hbae8: return frgd_mix;
         16'hbee8, 16'hbeea: return rd_sel[7:0];

@@ -14,7 +14,8 @@
 // ============================================================================
 module pc_s3_pci_bridge #(
   parameter real   CLK_HZ       = 100.0e6,
-  parameter string VBIOS_HEX    = "soc/firmware/64V1506.hex"
+  parameter string VBIOS_HEX    = "soc/firmware/64V1506.hex",
+  parameter int    S3_MB        = 1      // video memory: 1, or 4 (past the first megabyte in DDR4)
 ) (
   input  logic        clk,
   input  logic        rst,
@@ -34,10 +35,10 @@ module pc_s3_pci_bridge #(
 
   // Posted LFB writes straight from the CPU store queue (no handshake; the CPU only posts while lfb_rdy)
   output logic        lfb_en,      // LFB window mapped & linear 8/16 bpp fast mode active
-  output logic [11:0] lfb_tag,     // paddr[31:20] of the 1 MiB window
+  output logic [11:0] lfb_tag,     // paddr[31:20] of the window (S3_MB = 4: only [31:22] count)
   output logic        lfb_rdy,
   input  logic        lfb_v,
-  input  logic [19:2] lfb_addr,
+  input  logic [21:2] lfb_addr,
   input  logic [31:0] lfb_wdata,
   input  logic [3:0]  lfb_be,
 
@@ -47,6 +48,33 @@ module pc_s3_pci_bridge #(
   output logic        vid_vs,
   output logic        vid_de,
   output logic [23:0] vid_rgb,
+  output logic        vid_ilace, vid_field,
+
+  // Video memory past the first megabyte and the display lines (S3_MB = 4: vid_mem_port; S3_MB = 1: leave open)
+  output logic        vm_go,
+  output logic [18:0] vm_row,
+  output logic [7:0]  vm_be,
+  output logic [63:0] vm_wd,
+  input  logic        vm_room   = 1'b1,
+  output logic        vr_req,
+  output logic [18:0] vr_row,
+  input  logic [63:0] vr_q      = 64'd0,
+  input  logic        vr_done   = 1'b0,
+  output logic        sc_go,
+  output logic        sc_cur,
+  output logic [21:4] sc_cur_line,
+  output logic [21:4] sc_line,
+  output logic [8:0]  sc_beats,
+  output logic        sc_bank,
+  input  logic        sc_wr     = 1'b0,
+  input  logic [8:0]  sc_a      = 9'd0,
+  input  logic        sc_cur_wr = 1'b0,
+  input  logic [127:0] sc_d     = 128'd0,
+  output logic        ov_go,
+  output logic [21:4] ov_line,
+  output logic [8:0]  ov_beats,
+  output logic        ov_bank,
+  input  logic        ov_wr     = 1'b0,
   output logic        s3_irq
 );
   // --------------------------------------------------------------------------
@@ -189,11 +217,11 @@ module pc_s3_pci_bridge #(
   // Posted LFB writes: 1-entry 64-bit open combiner + 32-entry LUTRAM FIFO -> S3 URAM (1 qword per cycle).
   // Every other access to this bridge waits for wc_all_idle, i.e. until all earlier LFB writes are in video memory.
   logic        wc_open_v;
-  logic [16:0] wc_open_row;
+  logic [18:0] wc_open_row;
   logic [7:0]  wc_open_be;
   logic [63:0] wc_open_data;
   logic [2:0]  wc_age_q;           // the open entry is closed after 7 cycles without a new write, or by any other request
-  (* ram_style = "distributed" *) logic [88:0] wc_fifo [0:31];
+  (* ram_style = "distributed" *) logic [90:0] wc_fifo [0:31];
   logic [5:0]  wc_wptr_q, wc_rptr_q;
   logic        wc_drain_q;
 
@@ -201,7 +229,7 @@ module pc_s3_pci_bridge #(
   wire         wc_fifo_empty = (wc_wptr_q == wc_rptr_q);
   wire         wc_all_idle   = !lfb_v && !wc_open_v && wc_fifo_empty && !wc_drain_q;
   wire         wc_drain_req  = !wc_fifo_empty;
-  wire [16:0]  wc_drain_row;
+  wire [18:0]  wc_drain_row;
   wire [7:0]   wc_drain_be;
   wire [63:0]  wc_drain_data;
   assign {wc_drain_row, wc_drain_be, wc_drain_data} = wc_fifo[wc_rptr_q[4:0]];
@@ -210,14 +238,15 @@ module pc_s3_pci_bridge #(
   assign lfb_tag = {s3_lfb_wc_bar_hi_q, 6'd0};
 
   // Combiner: merge into the open qword, or close it and open a new one
-  wire         wc_same   = wc_open_v && (wc_open_row == lfb_addr[19:3]);
+  wire [18:0]  lfb_row   = {(S3_MB > 1) ? lfb_addr[21:20] : 2'd0, lfb_addr[19:3]};
+  wire         wc_same   = wc_open_v && (wc_open_row == lfb_row);
   wire         wc_push   = wc_open_v && (lfb_v ? !wc_same : ((&wc_open_be) || (wc_age_q == 3'd7) || req));
   wire [7:0]   lfb_be8   = lfb_addr[2] ? {lfb_be, 4'b0000} : {4'b0000, lfb_be};
   always_ff @(posedge clk) begin
     if (wc_push) wc_fifo[wc_wptr_q[4:0]] <= {wc_open_row, wc_open_be, wc_open_data};
     if (rst) begin
       wc_open_v    <= 1'b0;
-      wc_open_row  <= 17'd0;
+      wc_open_row  <= 19'd0;
       wc_open_be   <= 8'd0;
       wc_open_data <= 64'd0;
       wc_age_q     <= 3'd0;
@@ -234,7 +263,7 @@ module pc_s3_pci_bridge #(
       wc_age_q   <= lfb_v ? 3'd0 : (wc_age_q + 3'(wc_age_q != 3'd7));
       if (lfb_v) begin
         wc_open_v   <= 1'b1;
-        wc_open_row <= lfb_addr[19:3];
+        wc_open_row <= lfb_row;
         wc_open_be  <= wc_same ? (wc_open_be | lfb_be8) : lfb_be8;
         for (int b = 0; b < 8; b++)
           if (lfb_be8[b]) wc_open_data[b*8 +: 8] <= lfb_wdata[(b % 4)*8 +: 8];
@@ -426,7 +455,7 @@ module pc_s3_pci_bridge #(
   // --------------------------------------------------------------------------
   s3_trio64 #(
     .CLK_HZ (CLK_HZ),
-    .S3_MB  (1)
+    .S3_MB  (S3_MB)
   ) u_s3 (
     .clk       (clk),
     .rst       (rst),
@@ -457,27 +486,35 @@ module pc_s3_pci_bridge #(
     .rdata     (s3_rdata),
     .irq       (s3_irq),
 
-    // On-chip 1 MiB URAM only (no DDR VRAM mirror needed!)
-    .vm_go     (),
-    .vm_row    (),
-    .vm_be     (),
-    .vm_wd     (),
-    .vm_room   (1'b1),
-    .vr_req    (),
-    .vr_row    (),
-    .vr_q      (64'd0),
-    .vr_done   (1'b0),
-    .sc_go     (),
-    .sc_cur    (),
-    .sc_cur_line(),
-    .sc_line   (),
-    .sc_beats  (),
-    .sc_bank   (),
+    // The first megabyte is in URAM; every write goes to DDR4, too, from where the enhanced modes are displayed (S3_MB = 4)
+    .vm_go     (vm_go),
+    .vm_row    (vm_row),
+    .vm_be     (vm_be),
+    .vm_wd     (vm_wd),
+    .vm_room   (vm_room),
+    .vr_req    (vr_req),
+    .vr_row    (vr_row),
+    .vr_q      (vr_q),
+    .vr_done   (vr_done),
+    .sc_go     (sc_go),
+    .sc_cur    (sc_cur),
+    .sc_cur_line(sc_cur_line),
+    .sc_line   (sc_line),
+    .sc_beats  (sc_beats),
+    .sc_bank   (sc_bank),
     .sc_start  (),
-    .sc_wr     (1'b0),
-    .sc_a      (9'd0),
-    .sc_cur_wr (1'b0),
-    .sc_d      (128'd0),
+    .sc_wr     (sc_wr),
+    .sc_a      (sc_a),
+    .sc_cur_wr (sc_cur_wr),
+    .sc_d      (sc_d),
+    .ov_go     (ov_go),
+    .ov_line   (ov_line),
+    .ov_beats  (ov_beats),
+    .ov_bank   (ov_bank),
+    .ov_wr     (ov_wr),
+
+    .il_on     (vid_ilace),
+    .il_field  (vid_field),
 
     .ce        (vid_ce),
     .hs        (vid_hs),

@@ -160,6 +160,19 @@ module ega #(
     input  wire [127:0] sc_d,
 
     // The raster
+    output logic        il_on, il_field,  // interlaced, and this field shows the rows 2n + il_field
+    // S3: the streams processor's primary stream (CR67 bits 3-2 = 3): the buffer shown, the bytes a line, the format
+    input  wire  [21:0] sp_fb,
+    input  wire  [11:0] sp_stride,
+    input  wire   [2:0] sp_fmt,
+    output logic        sp_on,
+    // ... its secondary stream (s3_overlay): the raster for it, its dots, the colour key on the primary one (8184h)
+    output logic        ov_ln_go, ov_ln_first, ov_ln_start, ov_dot, ov_de,
+    output logic [10:0] ov_ln_y, ov_x,
+    input  wire         ov_v,
+    input  wire  [23:0] ov_rgb,
+    input  wire         ov_keyed,
+    input  wire  [31:0] ov_key,
     output logic        ce,             // dot clock enable
     output logic        hs,
     output logic        vs,
@@ -618,7 +631,7 @@ module ega #(
     end
 
     // Direct 32-bit LFB fast-path safety guard (100% identity VGA write/read pipeline)
-    assign lfb_fast_ok = S3 && !BIG && (write_mode == 2'd0) && !read_mode &&
+    assign lfb_fast_ok = S3 && (write_mode == 2'd0) && !read_mode &&
                          (map_mask == 4'hF) && (bit_mask == 8'hFF) &&
                          (en_set_reset == 4'h0) && (rot_count == 3'd0) && (rot_fn == 2'd0);
 
@@ -633,6 +646,9 @@ module ega #(
     wire           lb_on = BIG && s3_enh && ac_mode[0];
     logic [19:2]   lb_start;
     logic          lb_bank;
+    logic [1:0]    lb_dw;               // the first doubleword of the line in its beat
+    logic [23:0]   tc_px;
+    logic [10:0]   px;                  // the dot in the line (below)
     logic [1:0]  rd_st;                 // read: 1 data read, 2 latch read, 3 DDR's row
     logic        rd_big;                // read: the row is DDR's
     wire  [VA-1:0] cpu_ram_a = test_en ? VA'(test_a) : rd_st == 2'd1 ? latch_off : cpu_off;
@@ -674,20 +690,26 @@ module ega #(
         end
         assign cpu_q = cpu_hi ? rd_row[63:32] : rd_row[31:0];
         logic [63:0] lb_row;
+        // (32 bits a dot: the dot's doubleword in the line buffer, two clocks after the dot before)
+        wire   [9:0] tc_i = px[9:0] + 10'(lb_dw);
         if (BIG) begin : g_lb
             (* ram_style = "block" *) logic [127:0] lb [0:511];
             logic [127:0] lb_q;
             logic         lb_half;
-            wire    [7:0] beat = 8'(20'(disp_a) >> 2) - 8'(lb_start);
+            wire    [7:0] beat = s3_tc ? tc_i[9:2] : 8'(20'(disp_a) >> 2) - 8'(lb_start);
+            logic   [1:0] tc_l;
             always_ff @(posedge clk) begin
                 if (sc_wr)
                     lb[sc_a] <= sc_d;
                 lb_q <= lb[{lb_bank, beat}];
                 lb_half <= disp_a[1];
+                tc_l <= tc_i[1:0];
             end
+            assign tc_px = lb_q[{tc_l, 5'd0} +: 24];
             assign lb_row = lb_half ? lb_q[127:64] : lb_q[63:0];
         end else begin : g_no_lb
             assign lb_row = 0;
+            assign tc_px = 0;
         end
         wire [63:0] disp_r = lb_on ? lb_row : disp_row;
         assign disp_q = disp_hi ? disp_r[63:32] : disp_r[31:0];
@@ -705,6 +727,7 @@ module ega #(
             disp_q <= vram[disp_a];
         assign disp_q64 = {32'd0, disp_q};
         assign eng_q = 0;
+        assign tc_px = 0;
         assign vm_go = 0;
         assign vm_row = 0;
         assign vm_be = 0;
@@ -855,7 +878,8 @@ module ega #(
     logic        s3_dce;
     always_ff @(posedge clk) begin
         logic [31:0] st;
-        st = misc[3:2] == 2'd0 ? ET_INC[0] : misc[3:2] == 2'd1 ? ET_INC[1] : s3_pll_step;
+        // (SR15 bit 4: the PLL's clock by two, the driver's modes below 640 x 480; not with SR18 bit 7)
+        st = misc[3:2] == 2'd0 ? ET_INC[0] : misc[3:2] == 2'd1 ? ET_INC[1] : misc[3:2] == 2'd3 && s3_sr[21][4] && !s3_sr[24][7] ? s3_pll_step >> 1 : s3_pll_step;
         // S3 Trio64V+ integrated 16-bit RAMDAC runs at 1x DCLK (800x600x16 -> 60.68 Hz!)
         s3_step <= st;
         {s3_dce, s3_phase} <= {1'b0, s3_phase} + {1'b0, s3_step};
@@ -883,7 +907,9 @@ module ega #(
     // dot takes two bytes, so a character's 8 bytes are 4 dots
     // (S3: CR67's colour mode 3, 15 bits, or 5, 16 bits, in the enhanced
     // modes)
-    wire [3:0] s3_cmode = s3_cr[6'h37][7:4];
+    wire [3:0] s3_cmode = !sp_on ? s3_cr[6'h37][7:4] : sp_fmt == 3'd7 ? 4'd13 : {1'b0, sp_fmt};
+    // (mode 13: 32 bits a dot, 8 dots a character as with 8 bits; from the line buffer only)
+    wire       s3_tc = BIG && et_hires8 && s3_cmode == 4'd13;
     assign     s3_hicolor = S3 && et_hires8 && (s3_cmode == 4'd3 || s3_cmode == 4'd5);
     wire       hicolor = ET4000 && et_hires8 && sc_ctrl[7] || s3_hicolor;
     wire       hc_g6 = S3 ? s3_cmode == 4'd5 : sc_ctrl[6];
@@ -933,16 +959,21 @@ module ega #(
             lcmp = {2'b0, crtc[7][4], crtc[24]};
             htot = 9'(crtc[0]) + 9'd1;
         end
+    // (S3: the streams processor shows the picture in the enhanced modes: its registers instead of the CRTC's; the
+    // Windows driver has it on in its DirectDraw modes from 640 x 400 up and flips pages there)
+    always_ff @(posedge clk)
+        sp_on <= S3 && s3_cr[6'h37][3:2] == 2'b11 && s3_enh && ac_mode[0] && !rst;
     wire [1:0] hskew = crtc[5][6:5];    // horizontal retrace delay
     wire [1:0] deskew = crtc[3][6:5];   // display enable skew
-    wire [VA-1:0] start_a = VA'({BIG ? s3_maext[3:2] : 2'b00,
+    wire [VA-1:0] start_a = sp_on ? VA'(sp_fb[21:2]) :
+                            VA'({BIG ? s3_maext[3:2] : 2'b00,
                                  ET4000 ? et_crtc[3][1:0] : S3 ? s3_maext[1:0] : 2'b00,
                                  crtc[12], crtc[13]}) + (VGA ? VA'(crtc[8][6:5]) : VA'(0));
     // A row's memory: twice the offset (ET4000: its bit 8 in CRTC 3Fh; S3:
     // bits 8-9 in CR51 bits 4-5, else bit 8 in CR43 bit 2)
     wire [1:0] ofs_hi = ET4000 ? {1'b0, et_crtc3f[7]} :
                         !S3 ? 2'b00 : s3_cr[6'h21][5:4] != 0 ? s3_cr[6'h21][5:4] : {1'b0, s3_cr[6'h13][2]};
-    wire [VA-1:0] row_step = VA'({ofs_hi, crtc[19], 1'b0});
+    wire [VA-1:0] row_step = sp_on ? VA'(sp_stride[11:2]) : VA'({ofs_hi, crtc[19], 1'b0});
     // ET4000: the linear address for 256 colours with doubleword
     // addressing (mode 13h, the Tseng modes; byte mode, Mode X, keeps the
     // VGA's); with the attribute controller's 8-bit mode clear, the
@@ -982,6 +1013,8 @@ module ega #(
     wire         et_ilace = ET4000 && et_crtc[5][7];
     wire         ilace = et_ilace || S3 && s3_cr[6'h12][5];
     logic        field;
+    assign il_on = ilace;
+    assign il_field = field;
     logic        vs_mid;                // vsync, half a line later
     logic [4:0]  frame;                 // blink counter
 
@@ -1271,13 +1304,17 @@ module ega #(
                 nl = {nl[9:0], vc == vt ? !field : field};
             j = nl - hc_y + 11'(s3_cr[6'h1f][5:0]);
             hc_buf_vis <= hc_on && nl >= hc_y && j < 11'd64;
+            ov_ln_y <= nl;
+            ov_ln_first <= vc == vt;
             hc_line_a <= {s3_cr[6'h1c][3:0], s3_cr[6'h1d], 6'd0} + 18'(j[5:0]);
             hc_pend <= S3 && !BIG ? 2'd2 : 2'd0;
         end else if (fst == 3'd7 && !cclk)
             hc_pend <= hc_pend - 1'b1;
         if (BIG && sc_cur_wr)
             hc_buf <= sc_d;
+        ov_ln_go <= hblank_rise && !rst;
     end
+    assign ov_ln_start = cclk && hc == htot;
 
     // S3 past 1 MB: at the blank, the next line (as the CRTC will have it:
     // the check above) and the cursor's 16 bytes, from DDR. A clock on, as
@@ -1296,7 +1333,7 @@ module ega #(
             sc_next = 0;
     end
     wire [9:0] sc_de = 10'({S3 && s3_cr[6'h2d][1], crtc[1]}) + 10'd1;      // characters of 8 bytes
-    wire [9:0] sc_want = (sc_de + 10'd1) / 2 + 10'd1;      // and an odd start
+    wire [9:0] sc_want = s3_tc ? {sc_de[8:0], 1'b0} + 10'd1 : (sc_de + 10'd1) / 2 + 10'd1;      // and an odd start
     always_ff @(posedge clk) begin
         sc_go <= BIG && hblank_rise;
         if (rst) begin
@@ -1313,6 +1350,7 @@ module ega #(
                 sc_seen <= 0;
                 lb_bank <= sc_fill;
                 lb_start <= 18'(20'(sc_row) >> 2);
+                lb_dw <= sc_row[1:0];
             end
         end
     end
@@ -1480,14 +1518,13 @@ module ega #(
     // colours (the DAC's entries, or 15/16-bit; one looked up a clock)
     logic [127:0] hc_cur;
     logic        hc_cur_vis, hc_sel;
-    logic [10:0] px;
     logic [23:0] hc_fg_rgb, hc_bg_rgb;
     always_ff @(posedge clk) begin
         hc_sel <= !hc_sel;
         if (hc_sel)
-            hc_fg_rgb <= hicolor ? hc_rgb(s3_hc_fg[15:0], hc_g6) : dac_rgb(dac[s3_hc_fg[7:0]]);
+            hc_fg_rgb <= s3_tc ? s3_hc_fg : hicolor ? hc_rgb(s3_hc_fg[15:0], hc_g6) : dac_rgb(dac[s3_hc_fg[7:0]]);
         else
-            hc_bg_rgb <= hicolor ? hc_rgb(s3_hc_bg[15:0], hc_g6) : dac_rgb(dac[s3_hc_bg[7:0]]);
+            hc_bg_rgb <= s3_tc ? s3_hc_bg : hicolor ? hc_rgb(s3_hc_bg[15:0], hc_g6) : dac_rgb(dac[s3_hc_bg[7:0]]);
     end
     // The cursor's dot here: 0 none, 1 background, 2 foreground, 3 inverted
     logic [1:0] hc_dot;
@@ -1504,33 +1541,65 @@ module ega #(
             hc_dot = !aw[~i[3:0]] ? (xw[~i[3:0]] ? 2'd2 : 2'd1) : xw[~i[3:0]] ? 2'd3 : 2'd0;
     end
 
+    // The dot goes through three clocks: the picture's colour; the colour key; the overlay, the cursor and the blanking
+    logic        ce1, hs1, vs1, blank1, active1, dark1, kb1;
+    logic        ce2, hs2, vs2, blank2, active2, dark2, key2, ov2;
+    logic  [1:0] hc1, hc2;
+    logic [23:0] c1, c2, ov2_rgb, kdep, kmsk;
+    wire   [2:0] kcut = ~ov_key[26:24];                 // (the key's bits that count: 7 less these)
+    assign ov_dot = dce;
+    assign ov_de = of.de && !of.blank;
+    assign ov_x = px;
     always_ff @(posedge clk) begin
-        ce <= dce;
+        // (the bits a dot really has)
+        kdep <= s3_tc ? 24'hffffff : !hicolor ? 24'hfcfcfc : hc_g6 ? 24'hf8fcf8 : 24'hf8f8f8;
+        kmsk <= {3{8'(8'hff << kcut)}};
+        ce1 <= dce && !rst;
         if (dce) begin
             logic [23:0] c;
-            hs <= hsync;
+            hs1 <= hsync;
             // Interlaced: the vsync ending field 0 (field 1 next) half a line late
-            vs <= ilace && !field ? vs_mid : vsync;
-            blank <= of.blank; active <= of.de && !of.blank;
+            vs1 <= ilace && !field ? vs_mid : vsync;
+            blank1 <= of.blank; active1 <= of.de && !of.blank;
             if (hicolor && of.de)
                 c = hc_rgb({s_dots[{dot[1:0], 1'b1}], s_dots[{dot[1:0], 1'b0}]}, hc_g6);
+            else if (s3_tc && of.de)
+                c = tc_px;
             else if (VGA)
                 c = dac_rgb(dac[cidx & dac_mask]);
             else
                 c = to_rgb(c6, misc[7]);
-            case (hc_dot)
-            2'd1: c = hc_bg_rgb;
-            2'd2: c = hc_fg_rgb;
-            2'd3: c = ~c;
-            default: ;
-            endcase
-            rgb <= of.blank || screen_off ? 24'd0 : c;
+            c1 <= c;
+            kb1 <= hicolor ? s_dots[{dot[1:0], 1'b1}][7] : cidx[7];
+            hc1 <= hc_dot;
+            dark1 <= of.blank || screen_off;
             // (S3: the cursor)
             px <= of.de ? px + 1'b1 : 11'd0;
             if (!of.de) begin
                 hc_cur <= hc_buf;
                 hc_cur_vis <= hc_buf_vis;
             end
+        end
+        {ce2, hs2, vs2, blank2, active2, dark2, hc2, c2} <= {ce1 && !rst, hs1, vs1, blank1, active1, dark1, hc1, c1};
+        ov2 <= ov_v;
+        ov2_rgb <= ov_rgb;
+        // (without a key, the dot's top bit: 0 shows the overlay)
+        key2 <= !ov_keyed || (ov_key[28] ? (((c1 & kdep) ^ ov_key[23:0]) & kmsk) == 0 : !kb1);
+        ce <= ce2 && !rst;
+        if (ce2) begin
+            logic [23:0] c;
+            hs <= hs2;
+            vs <= vs2;
+            blank <= blank2;
+            active <= active2;
+            c = ov2 && key2 ? ov2_rgb : c2;
+            case (hc2)
+            2'd1: c = hc_bg_rgb;
+            2'd2: c = hc_fg_rgb;
+            2'd3: c = ~c;
+            default: ;
+            endcase
+            rgb <= dark2 ? 24'd0 : c;
         end
     end
 

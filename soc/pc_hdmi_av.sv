@@ -13,6 +13,20 @@ module pc_hdmi_av_core (
   input  logic               src_de,
   input  logic               src_vs,
   input  logic [23:0]        src_rgb,
+  input  logic               src_ilace = 1'b0,
+  input  logic               src_field = 1'b0,
+  // Frame store (vid_mem_port, src_clk)
+  output logic               fw_v,
+  output logic [17:0]        fw_line,
+  output logic [255:0]       fw_d,
+  input  logic               fw_rdy,
+  output logic               fr_go,
+  output logic [17:0]        fr_line,
+  output logic [6:0]         fr_n,
+  input  logic               fr_v,
+  input  logic [6:0]         fr_i,
+  input  logic [255:0]       fr_d,
+  output logic               fr_rdy,
   input  logic               aud_sample_valid,
   input  logic signed [23:0] aud_sample_l,
   input  logic signed [23:0] aud_sample_r,
@@ -23,7 +37,8 @@ module pc_hdmi_av_core (
   input  logic [4:0]         diag_status = 5'd0,
   output logic [29:0]        symbols,
   output logic [6:0][31:0]   hdmi_stats,
-  output logic [63:0]        scaler_info
+  output logic [63:0]        scaler_info,
+  output logic [31:0]        frame_crc
 );
   // ---- 1. Dual-Clock S3 -> CEA-861 1280x720p60 Framebuffer Scaler ----
   logic [10:0] hdmi_x;
@@ -38,6 +53,8 @@ module pc_hdmi_av_core (
     .src_de      (src_de),
     .src_vs      (src_vs),
     .src_rgb     (src_rgb),
+    .src_ilace(src_ilace), .src_field(src_field), .fw_v(fw_v), .fw_line(fw_line), .fw_d(fw_d), .fw_rdy(fw_rdy), .fr_go(fr_go), .fr_line(fr_line), .fr_n(fr_n),
+    .fr_v(fr_v), .fr_i(fr_i), .fr_d(fr_d), .fr_rdy(fr_rdy), .frame_crc(frame_crc),
     .pix_clk     (pix_clk),
     .pix_rst     (pix_rst),
     .diag_status (diag_status),
@@ -165,6 +182,20 @@ module pc_hdmi_av (
   input  logic               src_de,
   input  logic               src_vs,
   input  logic [23:0]        src_rgb,
+  input  logic               src_ilace = 1'b0,
+  input  logic               src_field = 1'b0,
+  // Frame store (vid_mem_port, src_clk)
+  output logic               fw_v,
+  output logic [17:0]        fw_line,
+  output logic [255:0]       fw_d,
+  input  logic               fw_rdy,
+  output logic               fr_go,
+  output logic [17:0]        fr_line,
+  output logic [6:0]         fr_n,
+  input  logic               fr_v,
+  input  logic [6:0]         fr_i,
+  input  logic [255:0]       fr_d,
+  output logic               fr_rdy,
   input  logic               aud_sample_valid,
   input  logic signed [23:0] aud_sample_l,
   input  logic signed [23:0] aud_sample_r,
@@ -179,7 +210,8 @@ module pc_hdmi_av (
   output logic [2:0]         tmds_data_p,
   output logic [2:0]         tmds_data_n,
   output logic [6:0][31:0]   hdmi_stats,
-  output logic [63:0]        scaler_info
+  output logic [63:0]        scaler_info,
+  output logic [31:0]        frame_crc
 );
   logic [29:0] symbols;
 
@@ -190,6 +222,8 @@ module pc_hdmi_av (
     .src_de           (src_de),
     .src_vs           (src_vs),
     .src_rgb          (src_rgb),
+    .src_ilace(src_ilace), .src_field(src_field), .fw_v(fw_v), .fw_line(fw_line), .fw_d(fw_d), .fw_rdy(fw_rdy), .fr_go(fr_go), .fr_line(fr_line), .fr_n(fr_n),
+    .fr_v(fr_v), .fr_i(fr_i), .fr_d(fr_d), .fr_rdy(fr_rdy), .frame_crc(frame_crc),
     .aud_sample_valid (aud_sample_valid),
     .aud_sample_l     (aud_sample_l),
     .aud_sample_r     (aud_sample_r),
