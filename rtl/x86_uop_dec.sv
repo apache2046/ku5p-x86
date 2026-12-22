@@ -1151,6 +1151,14 @@ module x86_uop_dec #(
             u_cnt             = 3'd1;
           end
 
+          8'hD6: if (!SIMPLE_ONLY) begin // SALC (undocumented, on every Intel processor): AL = CF ? FF : 00, flags unchanged
+            u[0]          = mk_uop(UOP_SBB, FU_ALU);
+            u[0].width    = W8;
+            u[0].rs1      = REG_EAX; u[0].rs2 = REG_EAX; u[0].rd = REG_EAX;
+            u[0].reads_cf = 1'b1;
+            u_cnt         = 3'd1;
+          end
+
           // PUSH / POP Segment Registers (06/07 ES, 0E CS, 16/17 SS, 1E/1F DS)
           // v6.4: PUSH Sreg runs 100% in-pipeline (OoO ALU2 RD_SREG + ST + SUB ESP -> 0 flush, UC-cacheable!)
           8'h06, 8'h0E, 8'h16, 8'h1E: if (!SIMPLE_ONLY) begin
@@ -2075,6 +2083,14 @@ module x86_uop_dec #(
                 u[0].fp_writes_cc = 1'b1;
                 u[0].fp_pop       = 2'd2;
                 u_cnt = 3'd1;
+              end else if ((reg_f == 3'd2) && (op != 8'hD8) || (reg_f == 3'd3) && (op == 8'hDC)) begin
+                // Undocumented aliases: DC D0..D7 = FCOM ST(i), DC D8..DF and DE D0..D7 = FCOMP ST(i)
+                u[0]              = mk_uop(UOP_FP_CMP, FU_FP);
+                u[0].fp_src1_en   = 1'b1; u[0].fp_src1_st = 3'd0;
+                u[0].fp_src2_en   = 1'b1; u[0].fp_src2_st = rm;
+                u[0].fp_writes_cc = 1'b1;
+                u[0].fp_pop       = (reg_f[0] || (op == 8'hDE)) ? 2'd1 : 2'd0;
+                u_cnt             = 3'd1;
               end else if (op == 8'hD8) begin
                 // D8 reg: dst = ST(0), src1 = ST(0), src2 = ST(rm) (reversed for SUBR/DIVR)
                 case (reg_f)
@@ -2198,6 +2214,17 @@ module x86_uop_dec #(
                 u[0].fp_xchg    = 1'b1;
                 u[0].fp_src2_st = rm;
                 u_cnt           = 3'd1;
+              end else if (modrm[5:3] == 3'd3) begin // D9 D8..DF: undocumented alias of FSTP ST(i)
+                if (rm == 3'd0) begin
+                  u[0]        = mk_uop(UOP_NOP, FU_ALU);
+                  u[0].fp_pop = 2'd1;
+                end else begin
+                  u[0]            = mk_uop(UOP_FP_MOV, FU_FP);
+                  u[0].fp_src1_en = 1'b1; u[0].fp_src1_st = 3'd0;
+                  u[0].fp_dst_en  = 1'b1; u[0].fp_dst_st  = rm;
+                  u[0].fp_pop     = 2'd1;
+                end
+                u_cnt             = 3'd1;
               end else case (modrm)
                 8'hD0: begin // FNOP
                   u[0] = mk_uop(UOP_NOP, FU_ALU); u_cnt = 3'd1;
@@ -2510,6 +2537,12 @@ module x86_uop_dec #(
               endcase
             end else begin
               case (reg_f)
+                3'd1: begin // DD C8..CF: undocumented alias of FXCH ST(i)
+                  u[0]            = mk_uop(UOP_NOP, FU_ALU);
+                  u[0].fp_xchg    = 1'b1;
+                  u[0].fp_src2_st = rm;
+                  u_cnt           = 3'd1;
+                end
                 3'd2, 3'd3: begin // FST / FSTP ST(i)
                   if (reg_f == 3'd3 && rm == 3'd0) begin
                     // FSTP ST(0) (DD D8): 0-cycle rename-only stack pop! (6,895 ops in ray96!)
@@ -2581,6 +2614,31 @@ module x86_uop_dec #(
               if (!need_lea) u[n].imm = ea_disp + 32'd4;
               n++;
               u_cnt           = n;
+            end else if (!SIMPLE_ONLY && is_mem && (reg_f == 3'd4 || reg_f == 3'd6)) begin // FBLD / FBSTP m80bcd
+              u[0]  = mk_lea(REG_T0);
+              u[1]  = mk_sys(reg_f[1] ? SYS_FBSTP : SYS_FBLD, 3'd0, 3'd0, 1'b1, 16'd0);
+              u[1].rs1 = REG_T0; u[1].seg_id = eff_mrm_seg; u[1].addr16 = addr16;
+              u_cnt = 3'd2;
+            end else if (!is_mem && reg_f == 3'd0) begin // DF C0..C7: FFREEP ST(i) (tags are not kept: only the pop is left)
+              u[0]        = mk_uop(UOP_NOP, FU_ALU);
+              u[0].fp_pop = 2'd1;
+              u_cnt       = 3'd1;
+            end else if (!is_mem && reg_f == 3'd1) begin // DF C8..CF: undocumented alias of FXCH ST(i)
+              u[0]            = mk_uop(UOP_NOP, FU_ALU);
+              u[0].fp_xchg    = 1'b1;
+              u[0].fp_src2_st = rm;
+              u_cnt           = 3'd1;
+            end else if (!is_mem && (reg_f == 3'd2 || reg_f == 3'd3)) begin // DF D0..DF: undocumented aliases of FSTP ST(i)
+              if (rm == 3'd0) begin
+                u[0]        = mk_uop(UOP_NOP, FU_ALU);
+                u[0].fp_pop = 2'd1;
+              end else begin
+                u[0]            = mk_uop(UOP_FP_MOV, FU_FP);
+                u[0].fp_src1_en = 1'b1; u[0].fp_src1_st = 3'd0;
+                u[0].fp_dst_en  = 1'b1; u[0].fp_dst_st  = rm;
+                u[0].fp_pop     = 2'd1;
+              end
+              u_cnt             = 3'd1;
             end else if (!is_mem && modrm == 8'hE0) begin // FNSTSW AX
               u[0]             = mk_uop(UOP_FP_FNSTSW, FU_FP);
               u[0].width       = W16;

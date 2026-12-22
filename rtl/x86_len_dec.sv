@@ -368,6 +368,7 @@ module x86_len_dec #(
         // AAM (D4), AAD (D5), XLAT (D7)
         8'hD4, 8'hD5: begin imm_len = 3'd1; is_serial = 1'b1; end
         8'hD7: begin is_multi_uop = 1'b1; is_serial = 1'b1; end
+        8'hD6: is_serial = 1'b1; // SALC (undocumented): decoded in slot 0 only
         // x87 FPU (D8..DF): Slot 0 only when LIGHT_ONLY=1 (trims 630 lines from u_dec1!)
         8'b1101_1???: begin
           if (LIGHT_ONLY) begin
@@ -378,7 +379,7 @@ module x86_len_dec #(
             if ((op == 8'hD9 && (reg_f >= 3'd4)) ||
                 (op == 8'hDB && (reg_f == 3'd5 || reg_f == 3'd7)) ||
                 (op == 8'hDD && (reg_f == 3'd2 || reg_f == 3'd3 || reg_f >= 3'd4)) ||
-                (op == 8'hDF && (reg_f == 3'd7)) ||
+                (op == 8'hDF && (reg_f == 3'd7 || reg_f == 3'd4 || reg_f == 3'd6)) ||
                 ((op == 8'hD9 || op == 8'hDB || op == 8'hDF) && (reg_f == 3'd2 || reg_f == 3'd3) && rm == 3'd4 && sib[5:3] != 3'd4))
               is_serial = 1'b1;
           end else begin

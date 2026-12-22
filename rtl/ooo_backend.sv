@@ -4341,7 +4341,7 @@ module ooo_backend #(
         ld_ed      = ld_pm && !ld_tp[3] && ld_tp[2];
         if (iq_ld[sel_ld_i].u.op == UOP_LD_FP) begin
           case (iq_ld[sel_ld_i].u.cc[2:0])
-            3'd1, 3'd4: ld_lm1 = 4'd7;
+            3'd1, 3'd4, 3'd5: ld_lm1 = 4'd7; // fp64, int64, MMX raw 64
             3'd3:       ld_lm1 = 4'd1;
             default:    ld_lm1 = 4'd3;
           endcase

@@ -6033,13 +6033,269 @@ idtr:
     print("  PASS  [W31] SHLD / SHRD by CL next to multiplies: no lost completion")
 
 
+# ============================================================================
+# [W32] 8- and 10-byte FPU / MMX operands across pages whose frames are not contiguous, with a missing second page and at the segment
+# limit; FBLD / FBSTP (missing up to v6.4: silently ignored, although the Borland and Delphi libraries print numbers with FBSTP);
+# undocumented x87 aliases and SALC.
+# ============================================================================
+def test_w32_long_operands_and_bcd():
+    x = []                                                        # every way in which an 8-byte operand can straddle the page boundary
+    for i, o in enumerate(range(0xFF8, 0x1000)):
+        x.append(f"""
+    mov edx, {0x3200 + i}
+    movq mm0, [0x{0x60000 + o:x}]
+    movq [0x30000], mm0
+    mov esi, 0x30000
+    mov edi, 0x30100 + {o - 0xFF8}
+    mov ecx, 8
+    repe cmpsb
+    jne fail
+    movq mm1, [0x{0x30200 + 8 * i:x}]                    ; store across the boundary, read back through the identity-mapped frames
+    movq [0x{0x60000 + o:x}], mm1
+    mov esi, 0x64FF8
+    mov edi, 0x30300
+    movsd
+    movsd
+    mov esi, 0x62000
+    movsd
+    movsd
+    mov eax, [0x{0x30200 + 8 * i:x}]
+    mov ebx, [0x{0x30204 + 8 * i:x}]
+    cmp eax, [0x{0x30300 + o - 0xFF8:x}]
+    jne fail
+    cmp ebx, [0x{0x30304 + o - 0xFF8:x}]
+    jne fail
+    FILLP""")
+    y = []
+    for i, o in enumerate((0x2FFF7, 0x2FFF8, 0x2FFF9, 0x2FFFC, 0x2FFFF)):   # FS limit = 2FFFF
+        ok = o + 7 <= 0x2FFFF
+        y.append(f"""
+    mov edx, {0x3220 + i}
+    mov dword [RESUME], .g{i}
+    mov ebx, [GP_CNT]
+    movq mm2, [fs:0x{o:x}]
+.g{i}:
+    sub ebx, [GP_CNT]
+    cmp ebx, {0 if ok else -1}
+    jne fail""")
+    asm = PM32_PROLOG + r"""
+%define PF_CNT 0x2C000
+%define GP_CNT 0x2C004
+%define RESUME 0x2C008
+%macro FILLP 0                                       ; frames 64000 and 62000 are linear pages 60000 and 61000
+    mov esi, 0x30100
+    mov edi, 0x64FF8
+    mov ecx, 2
+    rep movsd
+    mov edi, 0x62000
+    mov ecx, 2
+    rep movsd
+%endmacro
+%macro CC 1                                          ; condition codes and TOP of the status word
+    fnstsw ax
+    and eax, 0x7F00
+    cmp eax, %1
+    jne fail
+%endmacro
+start:
+    ENTER_PM32
+    SET_IDT 14, pf_isr
+    SET_IDT 13, gp_isr
+    xor eax, eax
+    mov [PF_CNT], eax
+    mov [GP_CNT], eax
+    mov dword [0x67010], 0x00005907                  ; BCD operand in the page that is missing later
+    mov dword [0x67014], 0
+    mov word  [0x67018], 0
+    ; page table: identity, but 60000 -> 64000, 61000 -> 62000, 66000 -> 66000, 67000 not present
+    mov edi, 0x41000
+    mov eax, 3
+    mov ecx, 1024
+.pt: stosd
+    add eax, 0x1000
+    dec ecx
+    jnz .pt
+    mov dword [0x41000+0x60*4], 0x64003
+    mov dword [0x41000+0x61*4], 0x62003
+    mov dword [0x41000+0x67*4], 0
+    mov dword [0x40000], 0x41003
+    mov eax, 0x40000
+    mov cr3, eax
+    mov eax, cr0
+    or eax, 0x80000000
+    mov cr0, eax
+    jmp .on
+.on:
+    mov edi, 0x30100
+    mov eax, 0x03020100
+    mov ecx, 4
+.f1: stosd
+    add eax, 0x04040404
+    dec ecx
+    jnz .f1
+    mov edi, 0x30200
+    mov eax, 0x9E3779B9
+    mov ecx, 16
+.f2: stosd
+    imul eax, eax, 0x01000193
+    dec ecx
+    jnz .f2
+    FILLP
+    emms
+""" + "\n".join(x) + r"""
+    ; ---- segment limit: an 8-byte load needs its last byte inside
+    mov ax, 0x18
+    mov fs, ax
+""" + "\n".join(y) + r"""
+    ; ---- FBSTP into a missing second page: restarted once, one pop, right digits
+    emms
+    fninit
+    fldpi
+    fild dword [n1]
+    mov edx, 0x3230
+    fbstp [0x66FFB]
+    cmp dword [PF_CNT], 1
+    jne fail
+    CC 0x3800
+    cmp dword [0x66FFB], 0x23456789
+    jne fail
+    cmp dword [0x66FFF], 0x00000001
+    mov edx, 0x3231
+    jne fail
+    cmp word [0x67003], 0x8000
+    jne fail
+    ; ---- FBLD across the boundary, then exact arithmetic with it
+    mov edx, 0x3232
+    fbld [0x66FFB]
+    CC 0x3000
+    fild dword [n1]
+    fcompp
+    CC 0x7800                                        ; equal (C3), TOP = 7
+    fcomp st0
+    ; ---- a missing first page of FBLD
+    mov dword [0x41000+0x67*4], 0
+    invlpg [0x67000]
+    mov edx, 0x3233
+    fbld [0x67010]
+    cmp dword [PF_CNT], 2
+    jne fail
+    CC 0x7800
+    fistp dword [0x30000]
+    cmp dword [0x30000], 5907
+    jne fail
+    ; ---- too large and infinite: packed BCD indefinite
+    mov edx, 0x3234
+    fild dword [n1]
+    fmul st0, st0
+    fmul st0, st0                                    ; 1.7e32
+    fbstp [0x30010]
+    cmp dword [0x30010], 0
+    jne fail
+    cmp dword [0x30014], 0xC0000000
+    jne fail
+    cmp word [0x30018], 0xFFFF
+    jne fail
+    ; ---- undocumented aliases. ST0 = 1, ST1 = 2, ST2 = 3
+    fninit
+    push dword 3
+    fild dword [esp]
+    push dword 2
+    fild dword [esp]
+    push dword 1
+    fild dword [esp]
+    add esp, 12
+    mov edx, 0x3240
+    db 0xDC, 0xD1                                    ; FCOM ST1: 1 < 2
+    CC 0x2900
+    db 0xDD, 0xCA                                    ; FXCH ST2: 3 2 1
+    db 0xDC, 0xD1                                    ; FCOM ST1: 3 > 2
+    CC 0x2800
+    db 0xDF, 0xC9                                    ; FXCH ST1: 2 3 1
+    mov edx, 0x3241
+    db 0xD9, 0xDA                                    ; FSTP ST2: 3 2
+    CC 0x3000
+    fist dword [0x30000]
+    cmp dword [0x30000], 3
+    jne fail
+    db 0xDF, 0xD1                                    ; FSTP ST1: 3
+    CC 0x3800
+    fist dword [0x30000]
+    cmp dword [0x30000], 3
+    jne fail
+    fld1                                             ; 1 3
+    mov edx, 0x3242
+    db 0xDE, 0xD1                                    ; FCOMP ST1: 1 < 3
+    CC 0x3900
+    fld1
+    db 0xDC, 0xD9                                    ; FCOMP ST1: 1 < 3
+    CC 0x3900
+    fld1
+    db 0xDF, 0xC0                                    ; FFREEP ST0
+    CC 0x3900
+    fistp dword [0x30000]
+    cmp dword [0x30000], 3
+    jne fail
+    ; ---- SALC: AL = CF ? FF : 00, flags and the rest of EAX unchanged
+    mov edx, 0x3250
+    mov eax, 0x12345678
+    cmp eax, 0x20000000                              ; CF = 1, SF = 1
+    db 0xD6
+    jnc fail
+    jns fail
+    cmp eax, 0x123456FF
+    jne fail
+    cmp eax, eax                                     ; CF = 0, ZF = 1
+    db 0xD6
+    jne fail
+    jc fail
+    cmp eax, 0x12345600
+    jne fail
+    xor edx, edx
+    mov eax, 0xCAFE0032
+    EXIT_OK
+fail:
+    mov eax, 0xDEAD0032
+    EXIT_OK
+
+pf_isr:                                              ; maps page 67000 (frame 67000) and restarts
+    add esp, 4
+    inc dword [PF_CNT]
+    mov dword [0x41000+0x67*4], 0x67003
+    iretd
+gp_isr:
+    add esp, 4
+    inc dword [GP_CNT]
+    push eax
+    mov eax, [RESUME]
+    mov [esp+4], eax
+    pop eax
+    iretd
+align 8
+n1: dd -123456789
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+    dq 0x004292000000FFFF                            ; FS: base 0, limit 2FFFF, byte granular
+gdtr:
+    dw 31
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w32_long_operands", asm, max_cycles=400000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0032, f"W32 failed: {regs}\n{out}"
+    print("  PASS  [W32] 8/10-byte operands across scattered / missing pages and at the limit, FBLD / FBSTP, x87 aliases, SALC")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W31) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W32) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -6071,7 +6327,8 @@ def main():
     test_w29_fp_int_writeback_burst()
     test_w30_mmx_architecture()
     test_w31_double_shift_cl_behind_imul()
-    print("=== ALL 31/31 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w32_long_operands_and_bcd()
+    print("=== ALL 32/32 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

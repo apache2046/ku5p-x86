@@ -353,7 +353,8 @@ module sys_unit #(
     S_CX8_CHK_LO    = 7'd63, // Atomic cross-page CMPXCHG8B page-0 write permission check
     S_CX8_CHK_HI    = 7'd64, // Atomic cross-page CMPXCHG8B page-1 write permission check
     S_ENTER_SEQ     = 7'd65, // ENTER alloc16, nest>=2 sequencer (zero sq_xpage deadlock!)
-    S_ENTER_RD      = 7'd66  // ENTER display read continuation
+    S_ENTER_RD      = 7'd66, // ENTER display read continuation
+    S_FBCD          = 7'd67  // FBLD / FBSTP
   } st_t;
 
   st_t st_q, mem_ret_q, desc_ret_q, stk_ret_q;
@@ -413,7 +414,26 @@ module sys_unit #(
   logic [1:0]  freg_chunk_q;
   logic        freg_done_q;
   logic [2:0]  fenv_top_q;
-  logic [63:0] freg_buf_q;
+  logic [63:0] freg_buf_q;       // FRSTOR: lower 64 bits of a register; FBLD / FBSTP: the integer
+  // FBLD / FBSTP: 18 BCD digits <-> integer, one bit per cycle ("double dabble" and its inverse)
+  logic [71:0] bcd_q, bcd_l, bcd_r;
+  logic [6:0]  bcnt_q;
+  logic [14:0] bexp_q;
+  logic        bsgn_q, bgrd_q, bstk_q, binv_q; // sign, guard bit, sticky bit, not representable in 18 digits
+  always_comb begin
+    logic [3:0]  d;
+    logic [71:0] s;
+    s = {1'b0, bcd_q[71:1]};
+    for (int k = 0; k < 18; k++) begin
+      d = bcd_q[4*k +: 4]; bcd_l[4*k +: 4] = (d >= 4'd5) ? (d + 4'd3) : d;   // before a shift to the left
+      d = s[4*k +: 4];     bcd_r[4*k +: 4] = d[3] ? (d - 4'd3) : d;           // after a shift to the right
+    end
+  end
+  // Rounding of the integer part (RC = 0: nearest even, 1: down, 2: up, 3: toward zero)
+  wire         binc = (arch_fpcw[11:10] == 2'd0) ? (bgrd_q && (bstk_q || freg_buf_q[0])) :
+                      (arch_fpcw[11:10] == 2'd1) ? (bsgn_q && (bgrd_q || bstk_q)) :
+                      (arch_fpcw[11:10] == 2'd2) ? (!bsgn_q && (bgrd_q || bstk_q)) : 1'b0;
+  wire  [60:0] bint_rnd = freg_buf_q[60:0] + {60'd0, binc};
   logic        m_cross_c;
   logic        m_supv_q;        // 1 -> current S_MEM_GO access is Supervisor (GDT/LDT/IDT/TSS/Ring0 stack)
   logic [31:0] m_lo_paddr_q;
@@ -562,6 +582,13 @@ module sys_unit #(
         cs_off = cs_ea;
         cs_lm1 = cs_is_save ? (op32_q ? 8'd107 : 8'd93) : (op32_q ? 8'd27 : 8'd13);
         cs_wr  = (op_q == SYS_FSTENV) || (op_q == SYS_FSAVE);
+        cs_vm  = vm_w;
+      end
+      S_FBCD: begin
+        cs_seg = seg_q[mseg_q];
+        cs_off = cs_ea;
+        cs_lm1 = 8'd9;
+        cs_wr  = (op_q == SYS_FBSTP);
         cs_vm  = vm_w;
       end
       default: ;
@@ -1562,7 +1589,7 @@ module sys_unit #(
               end
 
               // ---- FSTENV / FLDENV / FSAVE / FRSTOR (Win98 VMM lazy x87 context!) ----
-              SYS_FSTENV, SYS_FLDENV, SYS_FSAVE, SYS_FRSTOR: begin
+              SYS_FSTENV, SYS_FLDENV, SYS_FSAVE, SYS_FRSTOR, SYS_FBLD, SYS_FBSTP: begin
                 if (cr0_q[3] || cr0_q[2]) begin
                   vec_num_q <= {3'd0, EXC_NM}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
@@ -1570,7 +1597,8 @@ module sys_unit #(
                   st_q <= S_VEC_START;
                 end else begin
                   seq_step_q <= 5'd0;
-                  st_q       <= S_FENV_SEQ;
+                  freg_idx_q <= 3'd0;
+                  st_q       <= (op_q inside {SYS_FBLD, SYS_FBSTP}) ? S_FBCD : S_FENV_SEQ;
                 end
               end
 
@@ -3561,6 +3589,130 @@ module sys_unit #(
                 end
               end
             end
+          end
+
+          // ==================================================================
+          // FBLD / FBSTP m80bcd: bytes 0..8 = 18 BCD digits, bit 79 = sign
+          // ==================================================================
+          S_FBCD: begin
+            logic [31:0] ba;
+            ba = seg_q[mseg_q].base + (ma16_q ? {16'd0, v1_q[15:0]} : v1_q);
+            case (seq_step_q)
+              5'd0: begin // segment check, then take ST(0) (FBSTP) or read the first dword (FBLD)
+                if (!seg_chk_done_q) begin
+                  seg_chk_done_q <= 1'b1;
+                end else begin
+                  seg_chk_done_q <= 1'b0;
+                  if (seg_chk_fault_q) begin
+                    vec_num_q <= {3'd0, (mseg_q == SEG_SS) ? EXC_SS : EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
+                    in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
+                    last_fvec_q <= (mseg_q == SEG_SS) ? EXC_SS : EXC_GP; last_ferr_q <= 16'd0;
+                    st_q <= S_VEC_START;
+                  end else if (op_q == SYS_FBSTP) begin
+                    // Integer part = significand >> (16446 - exponent); at least 2^60 is more than 18 digits
+                    bsgn_q <= arch_fp_rdata[79];
+                    binv_q <= (arch_fp_rdata[78:64] >= 15'd16443);
+                    bgrd_q <= 1'b0;
+                    if (arch_fp_rdata[78:64] < 15'd16381) begin   // less than 1/4
+                      freg_buf_q <= 64'd0;
+                      bstk_q     <= |arch_fp_rdata[63:0];
+                      bcnt_q     <= 7'd0;
+                    end else begin
+                      freg_buf_q <= arch_fp_rdata[63:0];
+                      bstk_q     <= 1'b0;
+                      bcnt_q     <= 7'(15'd16446 - arch_fp_rdata[78:64]);
+                    end
+                    seq_step_q <= 5'd1;
+                  end else begin
+                    m_wr_q <= 1'b0; m_addr_q <= ba; m_size_q <= 3'd4;
+                    seq_step_q <= 5'd8; mem_ret_q <= S_FBCD; st_q <= S_MEM_GO;
+                  end
+                end
+              end
+              5'd1: begin // FBSTP: shift the fraction out, then round
+                if (binv_q) begin
+                  seq_step_q <= 5'd3;
+                end else if (bcnt_q != 7'd0) begin
+                  freg_buf_q <= {1'b0, freg_buf_q[63:1]};
+                  bgrd_q     <= freg_buf_q[0];
+                  bstk_q     <= bstk_q | bgrd_q;
+                  bcnt_q     <= bcnt_q - 7'd1;
+                end else begin
+                  freg_buf_q <= {3'd0, bint_rnd};
+                  binv_q     <= bint_rnd[60];
+                  bcd_q      <= 72'd0;
+                  bcnt_q     <= 7'd60;
+                  seq_step_q <= 5'd2;
+                end
+              end
+              5'd2: begin // FBSTP: 60 bits to BCD, most significant bit first
+                if (bcnt_q != 7'd0) begin
+                  bcd_q      <= {bcd_l[70:0], freg_buf_q[59]};
+                  binv_q     <= binv_q | bcd_l[71];
+                  freg_buf_q <= {freg_buf_q[62:0], 1'b0};
+                  bcnt_q     <= bcnt_q - 7'd1;
+                end else begin
+                  seq_step_q <= 5'd3;
+                end
+              end
+              5'd3, 5'd4, 5'd5: begin // FBSTP: write; "packed BCD indefinite" (FFFF C000 0000 0000 0000) when it does not fit
+                m_wr_q     <= 1'b1;
+                m_addr_q   <= ba + ((seq_step_q == 5'd3) ? 32'd0 : (seq_step_q == 5'd4) ? 32'd4 : 32'd8);
+                m_size_q   <= (seq_step_q == 5'd5) ? 3'd2 : 3'd4;
+                m_wdata_q  <= (seq_step_q == 5'd3) ? (binv_q ? 32'd0 : bcd_q[31:0]) :
+                              (seq_step_q == 5'd4) ? (binv_q ? 32'hC000_0000 : bcd_q[63:32]) :
+                                                     {16'd0, binv_q ? 16'hFFFF : {bsgn_q, 7'd0, bcd_q[71:64]}};
+                seq_step_q <= seq_step_q + 5'd1;
+                mem_ret_q  <= S_FBCD;
+                st_q       <= S_MEM_GO;
+              end
+              5'd6: begin // FBSTP: pop
+                wb_fp_st_we <= 1'b1;
+                wb_fp_top   <= arch_fp_top + 3'd1;
+                wb_fp_cc    <= arch_fpcc;
+                st_q        <= S_FINISH;
+              end
+              5'd8, 5'd9: begin // FBLD: next dword / the last word
+                if (seq_step_q == 5'd8) bcd_q[31:0]  <= m_rdata_q;
+                else                    bcd_q[63:32] <= m_rdata_q;
+                m_wr_q     <= 1'b0;
+                m_addr_q   <= ba + ((seq_step_q == 5'd8) ? 32'd4 : 32'd8);
+                m_size_q   <= (seq_step_q == 5'd8) ? 3'd4 : 3'd2;
+                seq_step_q <= seq_step_q + 5'd1;
+                mem_ret_q  <= S_FBCD;
+                st_q       <= S_MEM_GO;
+              end
+              5'd10: begin
+                bcd_q[71:64] <= m_rdata_q[7:0];
+                bsgn_q       <= m_rdata_q[15];
+                bexp_q       <= 15'd16446;
+                bcnt_q       <= 7'd64;
+                seq_step_q   <= 5'd11;
+              end
+              5'd11: begin // FBLD: BCD to binary, least significant bit first
+                if (bcnt_q != 7'd0) begin
+                  bcd_q      <= bcd_r;
+                  freg_buf_q <= {bcd_q[0], freg_buf_q[63:1]};
+                  bcnt_q     <= bcnt_q - 7'd1;
+                end else begin
+                  seq_step_q <= 5'd12;
+                end
+              end
+              default: begin // FBLD: normalise and push
+                if (!freg_buf_q[63] && (freg_buf_q != 64'd0)) begin
+                  freg_buf_q <= {freg_buf_q[62:0], 1'b0};
+                  bexp_q     <= bexp_q - 15'd1;
+                end else begin
+                  wb_fp_we    <= 1'b1;
+                  wb_fp_idx   <= arch_fp_top - 3'd1;
+                  wb_fp_data  <= {bsgn_q, freg_buf_q[63] ? bexp_q : 15'd0, freg_buf_q};
+                  wb_fp_st_we <= 1'b1;
+                  wb_fp_top   <= arch_fp_top - 3'd1;
+                  wb_fp_cc    <= arch_fpcc;
+                  st_q        <= S_FINISH;
+                end
+              end
+            endcase
           end
 
           // ==================================================================
