@@ -77,6 +77,8 @@ pm: mov ax, 16
     mov ebp, edi
     mov esi, ecx
     xor ebx, ebx
+    test ecx, ecx                   ; (a mode the BIOS does not know)
+    jz .n
 .w: imul eax, ebx, 0x9E3779B1       ; dword n = (n x 0x9E3779B1) ^ (n >> 7) ^ mode x 0x01010101
     mov edx, ebx
     shr edx, 7
@@ -99,7 +101,9 @@ pm: mov ax, 16
 .k: add ebx, 37
     cmp ebx, esi
     jb .r
-    mov [0x8204], edi
+    jmp short .e
+.n: xor edi, edi
+.e: mov [0x8204], edi
     mov esi, 0x8000                 ; the mode's description, the results: to the debug port
     mov ecx, 0x208
     mov dx, 0xE9

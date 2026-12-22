@@ -475,8 +475,9 @@ module s3_accel (
     // ---------------------------------------------------------------------
     // Register writes (a byte at port p)
 
-    // The colours and masks have 32 bits: MULT_MISC bit 9 writes them whole; else bit 4 selects the half and turns with
-    // each half written (as 86Box)
+    // The colours and masks have 32 bits: MULT_MISC bit 9 writes them whole; else, with 32 bits a pixel, bit 4 selects the
+    // half and turns with each half written (86Box turns it with 8 and 16 bits a pixel too, where it has no meaning; here
+    // the register then stays as the driver wrote it)
     function automatic logic [31:0] col_wr(logic [31:0] o, logic [1:0] l, logic [7:0] v);
         logic hi;
         hi = mf[14][9] ? l[1] : px32 && mf[14][4];
@@ -485,7 +486,7 @@ module s3_accel (
             col_wr[{hi, l[0], 3'd0} +: 8] = v;
     endfunction
     task automatic rsf(logic [1:0] l);
-        if (l[0] && !mf[14][9] && (!l[1] || px32))
+        if (px32 && l[0] && !mf[14][9])
             mf[14][4] <= !mf[14][4];
     endtask
 

@@ -68,5 +68,6 @@ int main(int argc, char** argv) { Verilated::commandArgs(argc, argv); int n = ar
         run(T); cnt[e.bpp]++;
         if (cpu) { for (int j = 0; j < 9000; j++) tick(); reset(); for (int j = 0; j < 8; j++) tick(); } else idle(what);
         if (!cpu) { U g[4] = { rreg(0x86e8), rreg(0x82e8), rreg(0x8ee8), rreg(0x8ae8) }, x[4] = { e.cx, e.cy, op >= 6 ? e.ex : g[2], op >= 6 ? e.ey : g[3] }; for (int k = 0; k < 4; k++) if ((g[k] ^ x[k]) & 0xfff) { std::printf("REGISTER %d: %04x, model %04x after %s\n", k, g[k], x[k], what); return 1; } }
+        if (!cpu) { static const int RS[7] = { 1, 2, 3, 4, 10, 14, 13 }, RI[7] = { 1, 2, 3, 4, 5, 6, 10 }; for (int k = 0; k < 7; k++) { w16(0xbee8, 0xf000 | RI[k]); for (int j = 0; j < 8; j++) tick(); U g = rreg(0xbee8), x = RS[k] << 12 | e.mf[RS[k]]; if (g != x) { std::printf("REGISTER BEE8 index %d: %04x, model %04x after %s\n", RI[k], g, x, what); return 1; } } }
         if (std::memcmp(A.data(), M.data(), MS)) { int c = 0; U f = 0; for (U a = 0; a < MS; a++) if (A[a] != M[a]) { if (!c++) f = a; } std::printf("MEMORY: %d bytes differ, first %06x: engine %02x model %02x after %s\n", c, f, A[f], M[f], what); return 1; } }
     std::printf("%d commands equal to the model (%d with 8, %d with 16, %d with 32 bits a pixel), %llu clocks\n", n, cnt[1], cnt[2], cnt[4], (unsigned long long)cyc); return 0; }
