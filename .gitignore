@@ -59,5 +59,6 @@ sim/trans_cmp/tb_trans
 
 soc/sim/s3_big/obj_dir/
 soc/sim/s3_big/tb_s3_big
+soc/sim/s3_accel_cmp/obj_model/
 sim/tb_scaler
 sim/tb_vid_port

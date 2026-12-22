@@ -93,6 +93,11 @@ module pc_soc_top #(
   input  logic [8:0]  sc_a      = 9'd0,
   input  logic        sc_cur_wr = 1'b0,
   input  logic [127:0] sc_d     = 128'd0,
+  output logic        ov_go,
+  output logic [21:4] ov_line,
+  output logic [8:0]  ov_beats,
+  output logic        ov_bank,
+  input  logic        ov_wr     = 1'b0,
 
   // Mixed 24-bit 48 kHz Stereo Audio (feeds HDMI Audio Packets & Sim WAV capture)
   output logic        aud_sample_valid,
@@ -637,6 +642,7 @@ module pc_soc_top #(
     .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
     .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats), .sc_bank(sc_bank),
     .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
+    .ov_go(ov_go), .ov_line(ov_line), .ov_beats(ov_beats), .ov_bank(ov_bank), .ov_wr(ov_wr),
     .s3_irq   (s3_irq_w)
   );
 

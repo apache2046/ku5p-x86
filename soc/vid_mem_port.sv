@@ -4,6 +4,7 @@
 //   vm_*  every write of the S3's video memory (64-bit rows): gathered into 32-byte lines
 //   vr_*  reads of video memory past the first megabyte (CPU and drawing engine), one row at a time: 8-line read buffer with prefetch
 //   sc_*  the next display line and the cursor row of the enhanced modes, into the S3's line buffer
+//   ov_*  the next line of its overlay, into the overlay's line buffer (the data on sc_a, sc_d)
 //   fw_*  the frame store of the HDMI output: lines written by the capture side
 //   fr_*  and rows of it read back for the output
 //
@@ -94,6 +95,11 @@ module vid_mem_port #(
   output logic [8:0]   sc_a,
   output logic         sc_cur_wr,
   output logic [127:0] sc_d,
+  input  logic         ov_go    = 1'b0,
+  input  logic [21:4]  ov_line  = 18'd0,
+  input  logic [8:0]   ov_beats = 9'd0,
+  input  logic         ov_bank  = 1'b0,
+  output logic         ov_wr,
 
   // HDMI frame store
   input  logic         fw_v,
@@ -206,7 +212,7 @@ module vid_mem_port #(
   // --------------------------------------------------------------------------
   // 2. Reads: requesters -> FIFO; at most 16 lines on the way (the size of the answer FIFO)
   // --------------------------------------------------------------------------
-  typedef enum logic [1:0] {O_SC = 2'd0, O_CUR = 2'd1, O_VR = 2'd2, O_FR = 2'd3} own_t;
+  typedef enum logic [2:0] {O_SC = 3'd0, O_CUR = 3'd1, O_VR = 3'd2, O_FR = 3'd3, O_OV = 3'd4} own_t;
   typedef struct packed {
     own_t       own;
     logic       ep;                       // display / frame store: request generation, older ones are dropped
@@ -226,6 +232,11 @@ module vid_mem_port #(
   logic [16:0] sc_ln, cu_ln;
   logic [7:0]  sc_i, sc_n;                // lines requested / wanted
   logic [8:0]  sc_nb;
+  // 2a'. Overlay line
+  logic        ov_act, ov_ep, ov_half, ov_bk;
+  logic [16:0] ov_ln;
+  logic [7:0]  ov_i, ov_n;
+  logic [8:0]  ov_nb;
   // 2b. Frame store
   logic        fr_act, fr_ep;
   logic [17:0] fr_ln;
@@ -263,14 +274,16 @@ module vid_mem_port #(
   wire         go_vr   = rd_ok && vr_need && !ck_dep && rb_free;
   wire         go_cu   = rd_ok && !go_vr && cu_act;
   wire         go_sc   = rd_ok && !go_vr && !cu_act && sc_act;
-  wire         go_fr   = rd_ok && !go_vr && !cu_act && !sc_act && fr_act;
-  wire         go_pf   = rd_ok && !vr_need && !cu_act && !sc_act && !fr_act && (pf_k != 3'd0) && !pf_have && rb_free;
-  assign rq_we = go_vr || go_cu || go_sc || go_fr || go_pf;
+  wire         go_ov   = rd_ok && !go_vr && !cu_act && !sc_act && ov_act;
+  wire         go_fr   = rd_ok && !go_vr && !cu_act && !sc_act && !ov_act && fr_act;
+  wire         go_pf   = rd_ok && !vr_need && !cu_act && !sc_act && !ov_act && !fr_act && (pf_k != 3'd0) && !pf_have && rb_free;
+  assign rq_we = go_vr || go_cu || go_sc || go_ov || go_fr || go_pf;
   always_comb begin
     tg_wd = '{own: O_VR, ep: 1'b0, idx: {5'd0, rb_nx}};
     rq_wd = {2'b00, go_vr ? vl : pf_ln};
     if (go_cu)      begin tg_wd = '{own: O_CUR, ep: sc_ep, idx: 8'd0};         rq_wd = {2'b00, cu_ln}; end
     else if (go_sc) begin tg_wd = '{own: O_SC,  ep: sc_ep, idx: sc_i};         rq_wd = {2'b00, sc_ln}; end
+    else if (go_ov) begin tg_wd = '{own: O_OV,  ep: ov_ep, idx: ov_i};         rq_wd = {2'b00, ov_ln}; end
     else if (go_fr) begin tg_wd = '{own: O_FR,  ep: fr_ep, idx: {1'b0, fr_k}}; rq_wd = {1'b1, fr_ln}; end
   end
   afifo #(.W(19), .LD(4)) u_rq (.wclk(clk), .wrst(rst), .we(rq_we), .wd(rq_wd), .full(rq_full), .wcnt(rq_cnt),
@@ -285,32 +298,37 @@ module vid_mem_port #(
   // Answers: a display line takes two clocks (two beats of the line buffer), the others one
   logic       ds_2nd;
   wire        an_v  = !ds_empty;
-  wire        an_sc = an_v && (tg.own == O_SC) && (tg.ep == sc_ep);
-  wire [8:0]  sc_b0 = {tg.idx, 1'b0} - {8'd0, sc_half};       // beat number of the line's first half (-1: before the display line)
+  wire        an_ov = an_v && (tg.own == O_OV) && (tg.ep == ov_ep);
+  wire        an_ln = an_v && (tg.own == O_SC) && (tg.ep == sc_ep) || an_ov;
+  wire        ln_h  = an_ov ? ov_half : sc_half;
+  wire [8:0]  sc_b0 = {tg.idx, 1'b0} - {8'd0, ln_h};          // beat number of the line's first half (-1: before the display line)
+  wire        ln_wr = an_ln && !(!ds_2nd && (tg.idx == 8'd0) && ln_h) && ((sc_b0 + {8'd0, ds_2nd}) < (an_ov ? ov_nb : sc_nb));
   wire        an_fr = an_v && (tg.own == O_FR) && (tg.ep == fr_ep);
-  assign ds_re = an_v && (an_sc ? ds_2nd : an_fr ? fr_rdy : 1'b1);
+  assign ds_re = an_v && (an_ln ? ds_2nd : an_fr ? fr_rdy : 1'b1);
   assign fr_v  = an_fr;
   assign fr_i  = tg.idx[6:0];
   assign fr_d  = ds_rd;
 
   always_ff @(posedge clk) begin
     // display line and cursor: registered towards the line buffer
-    sc_wr     <= an_sc && !(!ds_2nd && (tg.idx == 8'd0) && sc_half) && ((sc_b0 + {8'd0, ds_2nd}) < sc_nb);
-    sc_a      <= {sc_bk, 8'(sc_b0 + {8'd0, ds_2nd})};
+    sc_wr     <= ln_wr && !an_ov;
+    ov_wr     <= ln_wr && an_ov;
+    sc_a      <= {an_ov ? ov_bk : sc_bk, 8'(sc_b0 + {8'd0, ds_2nd})};
     sc_cur_wr <= an_v && (tg.own == O_CUR) && (tg.ep == sc_ep);
     sc_d      <= ((tg.own == O_CUR) ? cu_half : ds_2nd) ? ds_rd[255:128] : ds_rd[127:0];
     if (an_v && (tg.own == O_VR)) rb_d[tg.idx[2:0]] <= ds_rd;
     if (rq_we) tg_mem[tg_wp] <= tg_wd;
     vr_q <= rb_d[vr_slot][64*vr_row[1:0] +: 64];
     if (rst) begin
-      {sc_act, sc_ep, cu_act, fr_act, fr_ep, ds_2nd, vr_done, vl_dir, sc_wr, sc_cur_wr} <= '0;
+      {sc_act, sc_ep, cu_act, fr_act, fr_ep, ds_2nd, vr_done, vl_dir, sc_wr, sc_cur_wr, ov_wr, ov_act, ov_ep, ov_half, ov_bk} <= '0;
+      ov_i <= 8'd0; ov_n <= 8'd0; ov_nb <= 9'd0;
       rb_v <= 8'd0; rb_p <= 8'd0; rb_x <= 8'd0; rb_nx <= 3'd0; pf_k <= 3'd0; fly <= 5'd0; tg_wp <= 4'd0; tg_rp <= 4'd0;
       sc_i <= 8'd0; sc_n <= 8'd0; sc_nb <= 9'd0; sc_half <= 1'b0; sc_bk <= 1'b0; cu_half <= 1'b0; fr_k <= 7'd0; fr_cnt <= 7'd0; vl_last <= 17'd0;
     end else begin
       fly <= fly + {4'd0, rq_we} - {4'd0, ds_re};
       if (rq_we) tg_wp <= tg_wp + 4'd1;
       if (ds_re) tg_rp <= tg_rp + 4'd1;
-      ds_2nd <= an_sc && !ds_2nd;
+      ds_2nd <= an_ln && !ds_2nd;
 
       // display line
       if (sc_go) begin
@@ -325,7 +343,7 @@ module vid_mem_port #(
         cu_act  <= sc_cur;
         cu_ln   <= sc_cur_line[21:5];
         cu_half <= sc_cur_line[4];
-        ds_2nd  <= 1'b0;
+        if (!an_ov) ds_2nd <= 1'b0;
       end else begin
         if (go_cu) cu_act <= 1'b0;
         if (go_sc) begin
@@ -333,6 +351,23 @@ module vid_mem_port #(
           sc_ln <= sc_ln + 17'd1;
           if (8'(sc_i + 8'd1) == sc_n) sc_act <= 1'b0;
         end
+      end
+
+      // overlay line
+      if (ov_go) begin
+        ov_ep   <= !ov_ep;
+        ov_act  <= (ov_beats != 9'd0);
+        ov_ln   <= ov_line[21:5];
+        ov_half <= ov_line[4];
+        ov_bk   <= ov_bank;
+        ov_nb   <= ov_beats;
+        ov_i    <= 8'd0;
+        ov_n    <= 8'((10'(ov_beats) + 10'(ov_line[4]) + 10'd1) >> 1);
+        if (an_ov) ds_2nd <= 1'b0;
+      end else if (go_ov) begin
+        ov_i  <= ov_i + 8'd1;
+        ov_ln <= ov_ln + 17'd1;
+        if (8'(ov_i + 8'd1) == ov_n) ov_act <= 1'b0;
       end
 
       // frame store

@@ -70,6 +70,11 @@ module pc_s3_pci_bridge #(
   input  logic [8:0]  sc_a      = 9'd0,
   input  logic        sc_cur_wr = 1'b0,
   input  logic [127:0] sc_d     = 128'd0,
+  output logic        ov_go,
+  output logic [21:4] ov_line,
+  output logic [8:0]  ov_beats,
+  output logic        ov_bank,
+  input  logic        ov_wr     = 1'b0,
   output logic        s3_irq
 );
   // --------------------------------------------------------------------------
@@ -502,6 +507,11 @@ module pc_s3_pci_bridge #(
     .sc_a      (sc_a),
     .sc_cur_wr (sc_cur_wr),
     .sc_d      (sc_d),
+    .ov_go     (ov_go),
+    .ov_line   (ov_line),
+    .ov_beats  (ov_beats),
+    .ov_bank   (ov_bank),
+    .ov_wr     (ov_wr),
 
     .il_on     (vid_ilace),
     .il_field  (vid_field),

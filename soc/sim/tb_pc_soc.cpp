@@ -117,11 +117,19 @@ struct FrameCapture {
         std::fclose(f);
     }
 
-    void tick(bool ce, bool de, bool vs, uint32_t rgb, uint64_t cyc) {
+    // (interlaced: rows 2n + field, a picture is two fields)
+    bool field_seen = false;
+    void tick(bool ce, bool de, bool vs, uint32_t rgb, uint64_t cyc, bool ilace = false, bool field = false) {
         if (!ce) return;
+        if (vs && !prev_vs && ilace && !field_seen) {
+            field_seen = true;
+            sx = 0; sy = 0; in_line = false; prev_vs = vs;
+            return;
+        }
+        if (vs && !prev_vs) field_seen = false;
         if (vs && !prev_vs) {
             if (width > 0 && sy > 0) {
-                height = sy;
+                height = ilace ? 2 * sy : sy;
                 frames++;
                 bool mode_chg = (width != last_w || height != last_h);
                 if (mode_chg || (frames % 10 == 0) || (snap_every > 0 && (frames % snap_every == 0))) {
@@ -146,8 +154,9 @@ struct FrameCapture {
             in_line = false;
             nonzero_pixels = 0;
         } else if (de) {
-            if (sx < MAX_W && sy < MAX_H) {
-                size_t idx = (static_cast<size_t>(sy) * MAX_W + sx) * 3;
+            int row = ilace ? 2 * sy + field : sy;
+            if (sx < MAX_W && row < MAX_H) {
+                size_t idx = (static_cast<size_t>(row) * MAX_W + sx) * 3;
                 uint8_t r = (rgb >> 16) & 0xFF;
                 uint8_t g = (rgb >> 8) & 0xFF;
                 uint8_t b = rgb & 0xFF;
@@ -448,6 +457,9 @@ int main(int argc, char **argv) {
     int vr_wait = 0, sc_i = -1000, sc_n = 0;
     uint32_t sc_ln = 0, sc_cl = 0;
     bool sc_bk = false, sc_cu = false;
+    int ov_i = -1000, ov_n = 0;
+    uint32_t ov_ln = 0;
+    bool ov_bk = false;
 
     auto step_clk = [&](uint64_t cyc) {
         dut->clk = 1;
@@ -636,7 +648,7 @@ int main(int argc, char **argv) {
         }
 
         // 4. Video side of the DDR4: writes, row reads (8 clocks), display line and cursor row after 60 clocks, a beat a clock
-        dut->vr_done = 0; dut->sc_wr = 0; dut->sc_cur_wr = 0;
+        dut->vr_done = 0; dut->sc_wr = 0; dut->sc_cur_wr = 0; dut->ov_wr = 0;
         if (dut->vm_go) {
             uint64_t d = dut->vm_wd;
             for (int b = 0; b < 8; b++)
@@ -657,6 +669,14 @@ int main(int argc, char **argv) {
                 sc_i = -1001;
             }
             sc_i++;
+        }
+        if (dut->ov_go) {
+            ov_ln = dut->ov_line; ov_n = dut->ov_beats; ov_bk = dut->ov_bank; ov_i = -60;
+        } else if (ov_i > -1000 && sc_i <= -1000) {
+            if (ov_i >= 0 && ov_i < ov_n) {
+                dut->ov_wr = 1; dut->sc_a = (ov_bk ? 256 : 0) | ov_i; std::memcpy(&dut->sc_d[0], &vmem[((ov_ln + ov_i) & 0x3FFFF) * 16u], 16);
+            } else if (ov_i == ov_n) ov_i = -1001;
+            ov_i++;
         }
 
         // ---- Rising + Falling Clock Edge ----
@@ -784,7 +804,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        video.tick(dut->vid_ce, dut->vid_de, dut->vid_vs, dut->vid_rgb, cyc);
+        video.tick(dut->vid_ce, dut->vid_de, dut->vid_vs, dut->vid_rgb, cyc, dut->vid_ilace, dut->vid_field);
 
         if (dut->aud_sample_valid) {
             wav.push(static_cast<int32_t>(dut->aud_sample_l),

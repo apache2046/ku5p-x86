@@ -9,6 +9,7 @@ module vid_port_wrap (
   input  logic vr_req, input logic [18:0] vr_row, output logic [63:0] vr_q, output logic vr_done,
   input  logic sc_go, sc_cur, input logic [17:0] sc_cur_line, sc_line, input logic [8:0] sc_beats, input logic sc_bank,
   output logic sc_wr, output logic [8:0] sc_a, output logic sc_cur_wr, output logic [127:0] sc_d,
+  input  logic ov_go, input logic [17:0] ov_line, input logic [8:0] ov_beats, input logic ov_bank, output logic ov_wr,
   input  logic fw_v, input logic [17:0] fw_line, input logic [255:0] fw_d, output logic fw_rdy,
   input  logic fr_go, input logic [17:0] fr_line, input logic [6:0] fr_n, output logic fr_v, output logic [6:0] fr_i, output logic [255:0] fr_d, input logic fr_rdy,
   // controller

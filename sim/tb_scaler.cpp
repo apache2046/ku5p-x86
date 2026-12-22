@@ -31,14 +31,14 @@ static uint32_t expect(const Pic& p, int x, int y) {
   int c = (x - l) / m.sx, r = (y - t) / m.sy; if (m.h > 720) r += r / 15; uint16_t v = px(m.ilace ? 7 : p.k, c, r);
   uint32_t R = v >> 11, G = v >> 5 & 63, B = v & 31; return (R << 3 | R >> 2) << 16 | (G << 2 | G >> 4) << 8 | (B << 3 | B >> 2);
 }
-static uint32_t last_crc = 0; static bool have_crc = false;
+static uint32_t last_crc = 0; static bool have_crc = false; static int crc_ok = 0;
 static void frame_end(int skip) {
   if (skip > 0) return;
   int l = -1; for (int i = (int)done.size() - 1; i >= 0 && l < 0; i--) { bool eq = true; for (int s = 0; s < 4000 && eq; s++) { int x = rnd() % 1280, y = rnd() % 720; eq = img[y * 1280 + x] == expect(done[i], x, y); } if (eq) l = i; }
   if (l < 0) { const Pic& p = done.back(); int n = 0, fx = -1, fy = -1; for (int y = 0; y < 720; y++) for (int x = 0; x < 1280; x++) if (img[y * 1280 + x] != expect(p, x, y)) { if (!n++) fx = x, fy = y; } BAD("%s: the frame is none of the last %zu pictures; %d pixels differ from the newest, first at %d,%d: %06x expected %06x", M[p.m].name, done.size(), n, fx, fy, img[fy * 1280 + fx], expect(p, fx, fy)); return; }
   const Pic& p = done[l]; int n = 0; uint32_t c = ~0u; const Mode& m = M[p.m];
   for (int y = 0; y < 720; y++) for (int x = 0; x < 1280; x++) { uint32_t e = expect(p, x, y); if (img[y * 1280 + x] != e && !n++) BAD("%s: picture %u, pixel %d,%d: %06x expected %06x", m.name, p.k, x, y, img[y * 1280 + x], e); if (x >= (1280 - m.ew) / 2 && x < (1280 - m.ew) / 2 + m.ew && y >= (720 - m.eh) / 2 && y < (720 - m.eh) / 2 + m.eh) c = crc16(c, (uint16_t)((e >> 19 & 31) << 11 | (e >> 10 & 63) << 5 | (e >> 3 & 31))); }
-  if (!n) frames_ok++; if (l + 3 < (int)done.size()) frames_old++;             // (a 75 Hz source gets 2.25 pictures ahead) last_crc = ~c; have_crc = true;
+  if (!n) frames_ok++; if (l + 3 < (int)done.size()) frames_old++;             last_crc = ~c; have_crc = true;    // (a 75 Hz source gets 2.25 pictures ahead)
 }
 struct Rd { uint8_t b[32]; uint64_t at; }; static std::deque<Rd> rq; static bool wd_v = false; static uint8_t wd_b[32]; static uint32_t wd_m; static uint64_t now_ui = 0;
 int main(int argc, char** argv) {
@@ -75,10 +75,11 @@ int main(int argc, char** argv) {
       if (up && !d->pix_rst) {
         if (d->hdmi_de) { if (d->hdmi_x < 1280 && d->hdmi_y < 720) img[d->hdmi_y * 1280 + d->hdmi_x] = d->hdmi_rgb; prev_de_frame = true; }
         else if (prev_de_frame && d->hdmi_y == 720) { prev_de_frame = false; if (!done.empty()) frame_end(skip); skip--; crc_seen = 0; }
-        else if (d->hdmi_y == 723 && have_crc && !crc_seen) { crc_seen = 1; have_crc = false; if (d->frame_crc != last_crc) BAD("CRC %08x expected %08x", d->frame_crc, last_crc); }
+        else if (d->hdmi_y == 723 && have_crc && !crc_seen) { crc_seen = 1; have_crc = false; if (d->frame_crc != last_crc) BAD("CRC %08x expected %08x", d->frame_crc, last_crc); else crc_ok++; }
       }
       d->pix_clk = up; d->eval();
     }
   }
-  std::printf("%s: %d frames equal to a complete source picture, %d of them older than the fourth newest\n", errors || frames_ok < 30 || frames_old ? "FAIL" : "PASS", frames_ok, frames_old); return errors != 0 || frames_ok < 30 || frames_old;
+  bool bad = errors || frames_ok < 30 || frames_old || crc_ok < frames_ok - 2;   // (the last frame's CRC may come after the end)
+  std::printf("%s: %d frames equal to a complete source picture, %d of them older than the fourth newest; CRC equal %d times\n", bad ? "FAIL" : "PASS", frames_ok, frames_old, crc_ok); return bad;
 }

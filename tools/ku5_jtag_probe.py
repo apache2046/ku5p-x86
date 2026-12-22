@@ -277,6 +277,15 @@ class FtdiJtag:
         b6 = _dr256(0xA55A0000)  # capture Bank 6, restore Bank 0
         return b0, b4, b5, b6
 
+    def read_hdmi_bank(self) -> tuple[list[int], list[int]]:
+        """Read Banks 4 (geometry) and 7 (0x55A7: CRC-32 of the last HDMI frame)."""
+        self.reset_to_idle()
+        self.shift_ir(IR_USER4)
+        self.shift_dr(0xA55A0040, 256)
+        r4 = self.shift_dr(0xA55A0070, 256)
+        r7 = self.shift_dr(0xA55A0000, 256)
+        return tuple([(r >> (32 * i)) & 0xFFFFFFFF for i in range(8)] for r in (r4, r7))
+
     def write_rtc(self, dt: datetime.datetime) -> list[int]:
         """Write datetime into onboard battery-backed PCF8563 + live u_rtc, then read back."""
         def _bcd(v: int) -> int:
@@ -451,6 +460,18 @@ def decode_video_fps(b4: list[int]) -> dict | None:
     }
 
 
+def picture_crc(path: str, scale_x: int, scale_y: int) -> int:
+    """CRC-32 the HDMI output must report for this source picture: RGB565, little endian, enlarged, more than 720 rows without every 16th."""
+    import zlib
+    import numpy as np
+    from PIL import Image
+    a = np.asarray(Image.open(path).convert("RGB")).astype(np.uint16)
+    v = (a[..., 0] >> 3) << 11 | (a[..., 1] >> 2) << 5 | a[..., 2] >> 3
+    if v.shape[0] > 720:
+        v = v[[r + r // 15 for r in range(720)]]
+    return zlib.crc32(np.repeat(np.repeat(v, scale_y, 0), scale_x, 1).astype("<u2").tobytes())
+
+
 def decode_rtc(b4: list[int]):
     w0, w1, w2, _, _, _, _, w7 = b4
     magic = (w7 >> 16) & 0xFFFF
@@ -530,13 +551,16 @@ def main():
     ap.add_argument("--set-rtc", default=None, help="Set onboard PCF8563 RTC ('now' or 'YYYY-MM-DD HH:MM:SS')")
     ap.add_argument("--watch", type=int, default=0, help="Poll USER4 telemetry for N seconds")
     ap.add_argument("--soft-reset", action="store_true", help="Pulse JTAG soft-reset on u_pc_soc")
+    ap.add_argument("--hdmi", nargs="?", const="", default=None, metavar="PICTURE",
+                    help="CRC-32 of the picture on the HDMI connector; with a screenshot of a still picture: compare them")
     ap.add_argument("--ctrl", default=None, help="Write 16-bit hex control word (magic 0xA55A_xxxx)")
     args = ap.parse_args()
 
     jtag = FtdiJtag()
     try:
         if args.idcode or (not args.dump and not args.xray and not args.read_rtc and args.fps == 0 and args.pmu == 0
-                           and args.set_rtc is None and not args.watch and not args.soft_reset and args.ctrl is None):
+                           and args.set_rtc is None and not args.watch and not args.soft_reset and args.ctrl is None
+                           and args.hdmi is None):
             idcode = jtag.read_idcode()
             print(f"JTAG IDCODE = 0x{idcode:08X} (PID=0x{jtag.pid:04X})")
         if args.set_rtc is not None:
@@ -628,6 +652,16 @@ def main():
                     fl_line = fmt_flush_breakdown(fa, fb, dc, d_ins)
                     if fl_line:
                         print(fl_line)
+        if args.hdmi is not None:
+            b4, b7 = jtag.read_hdmi_bank()
+            v = decode_video_fps(b4)
+            if (b7[7] >> 16) != 0x55A7 or v is None:
+                print("HDMI CRC (Bank 7) unavailable (legacy bitstream)")
+            else:
+                print(f"HDMI: source {v['src_w']}x{v['src_h']}, shown {v['disp_w']}x{v['disp_h']}, CRC-32 {b7[0]:08x}")
+                if args.hdmi:
+                    e = picture_crc(args.hdmi, max(1, v["disp_w"] // max(1, v["src_w"])), max(1, v["disp_h"] // max(1, v["src_h"])))
+                    print(f"      {args.hdmi}: {e:08x} -> {'EQUAL' if e == b7[0] else 'DIFFERENT'}")
         if args.soft_reset:
             jtag.user4_xfer(0xA55A0001)
             time.sleep(0.05)

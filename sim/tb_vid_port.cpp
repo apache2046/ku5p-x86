@@ -48,14 +48,14 @@ static void ui_drive() {
 struct Guest { bool req = false, wr = false; uint32_t a = 0; std::deque<std::pair<uint32_t, std::vector<uint8_t>>> rd; uint8_t w[32]; } g;
 struct Eng { int st = 0, n = 0, dir = 1, gap = 0; uint32_t src = 0, dst = 0; uint8_t buf[8]; bool copy = false; uint64_t t0 = 0; } e;
 static uint64_t vm_last[1 << 17];                                      // time of the last write of a line
-struct Scan { bool on = false, cur = false, cur_seen = false; uint32_t line = 0, cl = 0; int beats = 0, seen = 0, bank = 0; uint64_t t0 = 0, done = 0; std::vector<bool> got; } s;
+struct Scan { bool on = false, cur = false, cur_seen = false; uint32_t line = 0, cl = 0; int beats = 0, seen = 0, bank = 0; uint64_t t0 = 0, done = 0; std::vector<bool> got; } s, o;                                          // (o: the overlay's line)
 struct Fst { bool on = false; uint32_t line = 0; int n = 0, k = 0; uint64_t t0 = 0; std::deque<std::pair<uint32_t, std::vector<uint8_t>>> w; } f;
-static uint64_t fs_last[1 << 18], c_vr = 0, c_vrt = 0, c_sc = 0, c_sct = 0, c_fr = 0, c_g = 0, c_frt = 0;
+static uint64_t fs_last[1 << 18], c_vr = 0, c_vrt = 0, c_sc = 0, c_sct = 0, c_ov = 0, c_ovt = 0, c_fr = 0, c_g = 0, c_frt = 0;
 static int room_low = 0;
 
 static void clear_models() {
   // after a reset: everything that was on the way may or may not be in memory: take the memory as it is
-  g = Guest(); e = Eng(); s = Scan(); f = Fst();
+  g = Guest(); e = Eng(); s = Scan(); o = Scan(); f = Fst();
   std::memcpy(guest.data(), &dram[0], guest.size()); std::memcpy(vram.data(), &dram[1u << 27], vram.size()); std::memcpy(fstore.data(), &dram[(1u << 27) + (8u << 20)], fstore.size());
 }
 static void check_soc() {                                              // before the edge
@@ -67,9 +67,13 @@ static void check_soc() {                                              // before
   }
   if (d->sc_wr) {
     int b = d->sc_a & 255; if (!s.on) BAD("display data without a request"); else { if ((d->sc_a >> 8) != (uint32_t)s.bank) BAD("display bank"); if (b >= s.beats) BAD("display beat %d of %d", b, s.beats);
-      else { if (s.got[b]) BAD("display beat %d twice", b); s.got[b] = true; s.seen++; if (std::memcmp(&d->sc_d[0], &vram[((s.line + b) & 0x3FFFF) * 16u], 16)) BAD("display line %x beat %d", s.line, b); } }
+      else { if (s.got[b]) BAD("display beat %d twice", b); s.got[b] = true; s.seen++; if (vm_last[((s.line + b) & 0x3FFFF) >> 1] < s.t0 && std::memcmp(&d->sc_d[0], &vram[((s.line + b) & 0x3FFFF) * 16u], 16)) BAD("display line %x beat %d", s.line, b); } }
   }
-  if (d->sc_cur_wr) { if (!s.on || !s.cur) BAD("cursor data without a request"); s.cur_seen = true; if (std::memcmp(&d->sc_d[0], &vram[s.cl * 16u], 16)) BAD("cursor row %x", s.cl); }
+  if (d->ov_wr) {
+    int b = d->sc_a & 255; if (!o.on) BAD("overlay data without a request"); else { if ((d->sc_a >> 8) != (uint32_t)o.bank) BAD("overlay bank"); if (b >= o.beats) BAD("overlay beat %d of %d", b, o.beats);
+      else { if (o.got[b]) BAD("overlay beat %d twice", b); o.got[b] = true; o.seen++; if (vm_last[((o.line + b) & 0x3FFFF) >> 1] < o.t0 && std::memcmp(&d->sc_d[0], &vram[((o.line + b) & 0x3FFFF) * 16u], 16)) BAD("overlay line %x beat %d", o.line, b); } }
+  }
+  if (d->sc_cur_wr) { if (!s.on || !s.cur) BAD("cursor data without a request"); s.cur_seen = true; if (vm_last[s.cl >> 1] < s.t0 && std::memcmp(&d->sc_d[0], &vram[s.cl * 16u], 16)) BAD("cursor row %x", s.cl); }
   if (d->fr_v && d->fr_rdy) { if (!f.on) BAD("frame store data without a request"); else { if (d->fr_i != (uint32_t)f.k) BAD("frame store line %d, expected %d", d->fr_i, f.k);
       if (std::memcmp(&d->fr_d[0], &fstore[((f.line + f.k) & 0x3FFFF) * 32u], 32)) BAD("frame store line %x", f.line + f.k); if (++f.k == f.n) { f.on = false; c_fr++; c_frt += now_soc - f.t0; } } }
   if (d->fw_v && d->fw_rdy) { uint32_t l = f.w.front().first; std::memcpy(&fstore[l * 32u], f.w.front().second.data(), 32); fs_last[l] = now_soc; f.w.pop_front(); }
@@ -100,6 +104,12 @@ static void drive_soc() {                                              // after 
     s = Scan(); s.beats = one_in(8) ? 0 : 1 + rnd() % (one_in(3) ? 256 : 64); s.line = rnd() & 0x3FFFF; if (s.line + s.beats > 0x3FFFF) s.line -= 300; s.cur = one_in(2); s.cl = rnd() & 0x3FFFF; s.bank = rnd() & 1; s.got.assign(256, false);
     if (quiet(vm_last, s.line >> 1, s.beats / 2 + 2) && quiet(vm_last, s.cl >> 1, 1)) { s.on = true; s.t0 = now_soc; d->sc_go = 1; d->sc_line = s.line; d->sc_beats = s.beats; d->sc_cur = s.cur; d->sc_cur_line = s.cl; d->sc_bank = s.bank; }
   }
+  // overlay lines, often right behind a display line
+  if (d->ov_go) d->ov_go = 0;
+  else if (!o.on && !d->sc_go && one_in(s.on ? 12 : 400)) {
+    o = Scan(); o.beats = 1 + rnd() % 100; o.line = rnd() & 0x3FFFF; if (o.line + o.beats > 0x3FFFF) o.line -= 300; o.bank = rnd() & 1; o.got.assign(256, false);
+    if (quiet(vm_last, o.line >> 1, o.beats / 2 + 2)) { o.on = true; o.t0 = now_soc; d->ov_go = 1; d->ov_line = o.line; d->ov_beats = o.beats; d->ov_bank = o.bank; }
+  }
   // frame store
   if (f.w.size() < 6 && one_in(30)) { uint32_t l = rnd() & 0x3FFFF; if (!f.on || l < f.line || l >= f.line + f.n) { std::vector<uint8_t> b(32); for (auto& x : b) x = rnd(); f.w.push_back({l, b}); } }
   d->fw_v = !f.w.empty(); if (d->fw_v) { d->fw_line = f.w.front().first; std::memcpy(&d->fw_d[0], f.w.front().second.data(), 32); }
@@ -117,6 +127,8 @@ static void soc_edge(bool rst) {
   if (done) { d->vr_req = 0; if (e.st == 3) e.copy = true; else { e.src = (e.src + e.dir) & 0x7FFFF; if (--e.n <= 0) e.st = 0; } if (e.st == 3) e.src = (e.src + e.dir) & 0x7FFFF; }
   drive_soc(); d->eval();
   if (s.on && !d->sc_go && s.seen == s.beats && (!s.cur || s.cur_seen)) { s.on = false; c_sc++; c_sct += now_soc - s.t0; }
+  if (o.on && !d->ov_go && o.seen == o.beats) { o.on = false; c_ov++; c_ovt += now_soc - o.t0; }
+  if (o.on && now_soc - o.t0 > 20000) { BAD("overlay line stuck: %d of %d", o.seen, o.beats); o.on = false; }
   if (s.on && now_soc - s.t0 > 20000) { BAD("display line stuck: %d of %d", s.seen, s.beats); s.on = false; }
   if (f.on && now_soc - f.t0 > 20000) { BAD("frame store stuck"); f.on = false; }
   if (d->vr_req && now_soc - e.t0 > 20000) { BAD("video read stuck"); std::exit(1); }
@@ -129,22 +141,22 @@ static void run(uint64_t clocks, bool rst) {
     else { nx_s += t_soc; if (!d->soc_clk) soc_edge(rst); else { d->soc_clk = 0; d->eval(); } }
   }
 }
-static void quiesce() { d->ram_req = d->vm_go = d->vr_req = d->sc_go = d->fw_v = d->fr_go = 0; d->fr_rdy = 1; }
+static void quiesce() { d->ram_req = d->vm_go = d->vr_req = d->sc_go = d->ov_go = d->fw_v = d->fr_go = 0; d->fr_rdy = 1; }
 int main(int argc, char** argv) {
   uint64_t seed = argc > 1 ? strtoull(argv[1], 0, 0) : 1, N = argc > 2 ? strtoull(argv[2], 0, 0) : 2000000; rs ^= seed * 0x2545F4914F6CDD1DULL; for (int i = 0; i < 10; i++) rnd();
   d = new D; for (auto& b : dram) b = 0; for (uint32_t i = 0; i < (16u << 20); i++) dram[(1u << 27) + i] = rnd(); for (uint32_t i = 0; i < (4u << 20); i++) dram[i] = rnd();
   quiesce(); d->soc_rst = d->ui_rst = 1; d->init_calib_complete = 0; d->eval(); run(40, true); d->ui_rst = 0; run(20, true); d->init_calib_complete = 1; run(200, true); clear_models(); d->soc_rst = 0; run(10, true);
   int resets = 0; uint64_t left = N;
   while (left) {
-    uint64_t n = left > 200000 ? 60000 + rnd() % 120000 : left; stall = rnd() % 4 ? 2 + rnd() % 6 : 0; run(n, false); left -= n; if (!left) break;
-    if (one_in(2)) { quiesce(); d->soc_rst = 1; d->eval(); run(400, true); clear_models(); d->soc_rst = 0; d->eval(); run(4, true); resets++; }
+    uint64_t n = left > 200000 ? 60000 + rnd() % 120000 : left; stall = rnd() % 4 ? 2 + rnd() % 6 : 0; run(n, false); left -= n; if (!left) { run(1, true); break; }   // (one more clock: the inputs set last)
+    if (one_in(2)) { run(1, true); quiesce(); d->soc_rst = 1; d->eval(); run(400, true); clear_models(); d->soc_rst = 0; d->eval(); run(4, true); resets++; }
   }
   // drain and compare all of the memory
   e.st = 0; for (int i = 0; i < 3000; i++) { quiesce(); if (g.req) { d->ram_req = 1; } nx_s += t_soc; }
   quiesce(); d->soc_clk = 0; d->eval(); run(3000, true);
   uint64_t dv = 0, df = 0; for (uint32_t i = 0; i < vram.size(); i++) dv += vram[i] != dram[(1u << 27) + i]; for (uint32_t i = 0; i < fstore.size(); i++) df += fstore[i] != dram[(1u << 27) + (8u << 20) + i];
   if (dv) BAD("%llu bytes of the video memory differ", (unsigned long long)dv); if (df) BAD("%llu bytes of the frame store differ", (unsigned long long)df);
-  std::printf("%s seed %llu: %llu clocks, %d resets, controller %llu reads %llu writes | guest reads %llu | video rows read %llu, avg %.1f clocks | display lines %llu, avg %.0f clocks | frame store rows %llu, avg %.0f clocks\n", errors ? "FAIL" : "PASS",
-              (unsigned long long)seed, (unsigned long long)N, resets, (unsigned long long)n_rd, (unsigned long long)n_wr, (unsigned long long)c_g, (unsigned long long)c_vr, c_vr ? (double)c_vrt / c_vr : 0, (unsigned long long)c_sc, c_sc ? (double)c_sct / c_sc : 0, (unsigned long long)c_fr, c_fr ? (double)c_frt / c_fr : 0);
+  std::printf("%s seed %llu: %llu clocks, %d resets, controller %llu reads %llu writes | guest reads %llu | video rows read %llu, avg %.1f clocks | display lines %llu, avg %.0f clocks | overlay lines %llu, avg %.0f clocks | frame store rows %llu, avg %.0f clocks\n", errors ? "FAIL" : "PASS",
+              (unsigned long long)seed, (unsigned long long)N, resets, (unsigned long long)n_rd, (unsigned long long)n_wr, (unsigned long long)c_g, (unsigned long long)c_vr, c_vr ? (double)c_vrt / c_vr : 0, (unsigned long long)c_sc, c_sc ? (double)c_sct / c_sc : 0, (unsigned long long)c_ov, c_ov ? (double)c_ovt / c_ov : 0, (unsigned long long)c_fr, c_fr ? (double)c_frt / c_fr : 0);
   return errors != 0;
 }

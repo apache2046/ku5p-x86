@@ -308,6 +308,9 @@ module ku5p_pc_top #(
   logic [21:4]  sc_cur_line, sc_line;
   logic [8:0]   sc_beats, sc_a;
   logic [127:0] sc_d;
+  logic         ov_go, ov_bank, ov_wr;
+  logic [21:4]  ov_line;
+  logic [8:0]   ov_beats;
   logic         fw_v, fw_rdy, fr_go, fr_v, fr_rdy;
   logic [17:0]  fw_line, fr_line;
   logic [255:0] fw_d, fr_d;
@@ -318,6 +321,7 @@ module ku5p_pc_top #(
     .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
     .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats), .sc_bank(sc_bank),
     .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
+    .ov_go(ov_go), .ov_line(ov_line), .ov_beats(ov_beats), .ov_bank(ov_bank), .ov_wr(ov_wr),
     .fw_v(fw_v), .fw_line(fw_line), .fw_d(fw_d), .fw_rdy(fw_rdy),
     .fr_go(fr_go), .fr_line(fr_line), .fr_n(fr_n), .fr_v(fr_v), .fr_i(fr_i), .fr_d(fr_d), .fr_rdy(fr_rdy),
     .ui_clk(ui_clk), .ui_rst(v_rst),
@@ -627,6 +631,7 @@ module ku5p_pc_top #(
     .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
     .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats), .sc_bank(sc_bank),
     .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
+    .ov_go(ov_go), .ov_line(ov_line), .ov_beats(ov_beats), .ov_bank(ov_bank), .ov_wr(ov_wr),
     .aud_sample_valid       (aud_sample_valid),
     .aud_sample_l           (aud_sample_l),
     .aud_sample_r           (aud_sample_r),

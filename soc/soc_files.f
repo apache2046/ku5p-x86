@@ -75,6 +75,7 @@ soc/vendor/pc_chipset/sound/sound.v
 // Vendor S3 Trio64V+ GPU (1 MiB URAM288 VRAM + 2D Accelerator)
 soc/vendor/s3/ega.sv
 soc/vendor/s3/s3_accel.sv
+soc/vendor/s3/s3_overlay.sv
 soc/vendor/s3/s3_trio64.sv
 
 // ku5p-x86 Standalone PC SoC modules

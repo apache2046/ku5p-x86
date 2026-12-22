@@ -84,6 +84,12 @@ module s3_trio64 #(
     input  wire   [8:0] sc_a,
     input  wire         sc_cur_wr,
     input  wire [127:0] sc_d,
+    // The overlay's lines (the data on sc_a, sc_d)
+    output logic        ov_go,
+    output logic [21:4] ov_line,
+    output logic  [8:0] ov_beats,
+    output logic        ov_bank,
+    input  wire         ov_wr,
 
     // The raster
     output logic        il_on, il_field,
@@ -216,12 +222,85 @@ module s3_trio64 #(
     assign cr40 = s3_cfg[23:16];
 
     // ---------------------------------------------------------------------
+    typedef enum logic [3:0] { S_IDLE, S_BYTE, S_READ, S_DONE, S_ENG, S_VIO, S_VRD, S_LFB_RD1, S_LFB_RD2, S_LFB_VR } state_t;
+    state_t     st;
+
+    // The streams processor's registers (MMIO 8180h-81FFh): written at once, not through the engine's FIFO. sp_ram has
+    // them all for reads
+    wire         sp_hit = mmio_hit && mem_addr[15:7] == 9'h103;
+    wire         sp_we = st == S_IDLE && req && !done && sp_hit && we;
+    wire   [4:0] sp_i = mem_addr[6:2];
+    (* ram_style = "distributed" *) logic [31:0] sp_ram [0:31];
+    logic  [2:0] sp_fmt;                // 8180h bits 26-24: the primary stream's format
+    logic [21:0] sp_fb0, sp_fb1;        // 81C0h, 81C4h: its two buffers
+    logic [11:0] sp_stride;             // 81C8h
+    logic        sp_sel;                // 81CCh bit 0: the one shown
+    // The secondary stream's (s3_overlay)
+    logic        sp_ssel;               // 81CCh bit 1
+    logic [31:0] sp_sctl, sp_shs, sp_key;
+    logic  [2:0] sp_mode;
+    logic [21:0] sp_sfb0, sp_sfb1;
+    logic [11:0] sp_sstr, sp_vacc;
+    logic [10:0] sp_k1v, sp_k2v;
+    logic [31:0] sp_ppos, sp_spos, sp_ssiz;
+    function automatic logic [31:0] sp_mrg(logic [31:0] o);
+        for (int b = 0; b < 4; b++)
+            sp_mrg[8 * b +: 8] = be[b] ? wdata[8 * b +: 8] : o[8 * b +: 8];
+    endfunction
+    always_ff @(posedge clk) begin
+        if (sp_we)
+            for (int b = 0; b < 4; b++)
+                if (be[b])
+                    sp_ram[sp_i][8 * b +: 8] <= wdata[8 * b +: 8];
+        if (rst) begin
+            sp_fmt <= 0;
+            sp_fb0 <= 0;
+            sp_fb1 <= 0;
+            sp_stride <= 0;
+            sp_sel <= 0;
+            sp_ssel <= 0;
+            sp_sctl <= 0;
+            sp_shs <= 0;
+            sp_key <= 0;
+            sp_mode <= 3'd1;            // (nothing over the picture)
+            sp_sfb0 <= 0;
+            sp_sfb1 <= 0;
+            sp_sstr <= 0;
+            sp_vacc <= 0;
+            sp_k1v <= 0;
+            sp_k2v <= 0;
+            sp_ppos <= 0;
+            sp_spos <= 0;
+            sp_ssiz <= 0;
+        end else if (sp_we)
+            case (sp_i)
+            5'h00: if (be[3]) sp_fmt <= wdata[26:24];
+            5'h10: sp_fb0 <= 22'(sp_mrg(32'(sp_fb0)));
+            5'h11: sp_fb1 <= 22'(sp_mrg(32'(sp_fb1)));
+            5'h12: sp_stride <= 12'(sp_mrg(32'(sp_stride)));
+            5'h13: if (be[0]) {sp_ssel, sp_sel} <= wdata[1:0];
+            5'h01: sp_key <= sp_mrg(sp_key);
+            5'h04: sp_sctl <= sp_mrg(sp_sctl);
+            5'h06: sp_shs <= sp_mrg(sp_shs);
+            5'h08: if (be[3]) sp_mode <= wdata[26:24];
+            5'h14: sp_sfb0 <= 22'(sp_mrg(32'(sp_sfb0)));
+            5'h15: sp_sfb1 <= 22'(sp_mrg(32'(sp_sfb1)));
+            5'h16: sp_sstr <= 12'(sp_mrg(32'(sp_sstr)));
+            5'h18: sp_k1v <= 11'(sp_mrg(32'(sp_k1v)));
+            5'h19: sp_k2v <= 11'(sp_mrg(32'(sp_k2v)));
+            5'h1a: sp_vacc <= 12'(sp_mrg(32'(sp_vacc)));
+            5'h1c: sp_ppos <= sp_mrg(sp_ppos);
+            5'h1e: sp_spos <= sp_mrg(sp_spos);
+            5'h1f: sp_ssiz <= sp_mrg(sp_ssiz);
+            default: ;
+            endcase
+    end
+
+    // ---------------------------------------------------------------------
     // The access: to the VGA a byte at a time (a write a clock; a read held
     // three clocks, the VGA's latency, then a clock off); to the engine
     // whole (a write into its FIFO when it has room, a read when ready)
 
-    typedef enum logic [3:0] { S_IDLE, S_BYTE, S_READ, S_DONE, S_ENG, S_VIO, S_VRD, S_LFB_RD1, S_LFB_RD2, S_LFB_VR } state_t;
-    state_t     st;
     logic [1:0] lane;
     logic [3:0] left;                   // the bytes still to do
     logic       c_we, c_lin;
@@ -308,7 +387,10 @@ module s3_trio64 #(
                     left <= be;
                     if (vio_hit)
                         st <= be == 0 ? S_DONE : S_VIO;
-                    else if (mmio_hit || eng_io) begin
+                    else if (sp_hit) begin
+                        rdata <= sp_ram[sp_i];
+                        st <= S_DONE;
+                    end else if (mmio_hit || eng_io) begin
                         // The engine: its port (MMIO: the offset), a pixel
                         // transfer below 8000h or at E2E8h-E2EBh
                         logic [15:0] port;
@@ -512,13 +594,35 @@ module s3_trio64 #(
         .vr_req(v_vr_req), .vr_row(v_vr_row), .vr_q(vr_q), .vr_done(vr_done), .vr_wait(v_wait),
         .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats),
         .sc_bank(sc_bank), .sc_start(sc_start), .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
-        .il_on(il_on), .il_field(il_field), .ce(ce), .hs(hs), .vs(vs), .blank(blank), .active(active), .rgb(rgb),
+        .il_on(il_on), .il_field(il_field), .sp_fb(sp_sel ? sp_fb1 : sp_fb0), .sp_stride(sp_stride), .sp_fmt(sp_fmt), .sp_on(sp_on),
+        .ov_ln_go(ov_ln_go), .ov_ln_first(ov_ln_first), .ov_ln_start(ov_ln_start), .ov_dot(ov_dot), .ov_de(ov_de), .ov_ln_y(ov_ln_y), .ov_x(ov_x),
+        .ov_v(ov_v), .ov_rgb(ov_rgb), .ov_keyed(sp_mode == 3'd5), .ov_key(sp_key),
+        .ce(ce), .hs(hs), .vs(vs), .blank(blank), .active(active), .rgb(rgb),
         .test_en(1'b0), .test_a(16'd0), .test_q(),
         .dbg_a(dbg_a), .dbg_q(v_dbg)
     );
     // (the debug peek: E0h-FFh the engine's)
     assign dbg_q = dbg_a[7:5] == 3'b111 ? e_dbg : v_dbg;
     assign irq = 0;
+
+    // ---------------------------------------------------------------------
+    // The overlay (its lines come from the DDR: with more than 1 MB)
+    logic        sp_on, ov_ln_go, ov_ln_first, ov_ln_start, ov_dot, ov_de, ov_v;
+    logic [10:0] ov_ln_y, ov_x;
+    logic [23:0] ov_rgb;
+    generate
+    if (BIG) begin : g_ov
+        s3_overlay ovl (
+            .clk(clk), .rst(rst), .on(sp_on), .r_ctrl(sp_sctl), .r_hscale(sp_shs), .r_mode(sp_mode), .r_fb(sp_ssel ? sp_sfb1 : sp_sfb0),
+            .r_stride(sp_sstr), .r_k1v(sp_k1v), .r_k2v(sp_k2v), .r_vacc(sp_vacc), .r_px(sp_ppos[26:16]), .r_py(sp_ppos[10:0]),
+            .r_sx(sp_spos[26:16]), .r_sy(sp_spos[10:0]), .r_sw(sp_ssiz[26:16]), .r_sh(sp_ssiz[10:0]),
+            .ln_go(ov_ln_go), .ln_y(ov_ln_y), .ln_first(ov_ln_first), .ln_start(ov_ln_start), .dot(ov_dot), .de(ov_de), .x(ov_x), .v(ov_v), .rgb(ov_rgb),
+            .go(ov_go), .line(ov_line), .beats(ov_beats), .bank(ov_bank), .wr(ov_wr), .wa(sc_a), .wd(sc_d)
+        );
+    end else begin : g_no_ov
+        assign {ov_v, ov_rgb, ov_go, ov_line, ov_beats, ov_bank} = '0;
+    end
+    endgenerate
 endmodule
 
 `default_nettype wire
