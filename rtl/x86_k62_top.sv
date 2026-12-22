@@ -911,6 +911,8 @@ module x86_k62_top #(
     .mem_rdata(sys_mem_rdata),
     .mem_rdata_hi(br_rdata_hi_q),
     .mem_rd64_ok(!sys_mem_mmio_req),
+    .snoop_valid(smc_snoop_valid),
+    .snoop_line_addr(smc_snoop_line_addr),
     .mmu_flush_all(sys_mmu_flush_all),
     .mmu_flush_global(sys_mmu_flush_global),
     .mmu_invlpg_en(sys_mmu_invlpg_en),

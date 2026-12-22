@@ -87,6 +87,9 @@ module sys_unit #(
   input  logic [31:0]           mem_rdata,
   input  logic [31:0]           mem_rdata_hi,   // dword at mem_addr+4 (same 32B line, valid with mem_rd64_ok)
   input  logic                  mem_rd64_ok,    // RAM (not MMIO) access
+  // Every store that reaches L1D (CPU, page walker, DMA): keeps the descriptor cache coherent
+  input  logic                  snoop_valid,
+  input  logic [31:5]           snoop_line_addr,
 
   // MMU Translation & TLB Flush Interface
   output logic                  mmu_flush_all,
@@ -420,6 +423,34 @@ module sys_unit #(
   // 4-entry translation latch for GDT/LDT/IDT/TSS/stack pages: hits skip the S_MEM_TR round trip through u_mmu
   localparam int TL_N = 4;
   logic [TL_N-1:0] tl_v, tl_wr, tl_us;
+
+  // Descriptor cache: 16 direct-mapped code/data descriptors (present, accessed), looked up by selector. An entry dies
+  // when any store hits the line it was read from, all die when a table or a page mapping changes.
+  localparam int DC_N = 16;
+  logic [DC_N-1:0]  dc_v_q;
+  logic [31:5]      dc_line_q [0:DC_N-1];
+  (* ram_style = "distributed" *) logic [73:0] dc_mem [0:DC_N-1];   // {selector[15:7], TI, descriptor}
+  logic             dc_sn_v_q;
+  logic [31:5]      dc_sn_line_q;
+  wire  [3:0]       dc_ix  = d_sel_q[6:3];
+  wire  [73:0]      dc_rd  = dc_mem[dc_ix];
+  wire              dc_hit = dc_v_q[dc_ix] && !d_is_idt_q && (dc_rd[73:64] == {d_sel_q[15:7], d_sel_q[2]});
+  wire              dc_fill = (st_q == S_MEM_WAIT) && mem_ack && desc64_q && mem_rd64_ok && !d_is_idt_q &&
+                              mem_rdata_hi[8] && mem_rdata_hi[12] && mem_rdata_hi[15];
+  always_ff @(posedge clk) begin
+    dc_sn_v_q    <= snoop_valid && !rst;
+    dc_sn_line_q <= snoop_line_addr;
+    if (dc_fill) begin
+      dc_mem[dc_ix]    <= {d_sel_q[15:7], d_sel_q[2], mem_rdata_hi, mem_rdata};
+      dc_line_q[dc_ix] <= mem_addr[31:5];
+      dc_v_q[dc_ix]    <= !(dc_sn_v_q   && (dc_sn_line_q    == mem_addr[31:5])) &&   // a store is overtaking the read
+                          !(snoop_valid && (snoop_line_addr == mem_addr[31:5]));
+    end
+    for (int e = 0; e < DC_N; e++)
+      if (dc_sn_v_q && (dc_line_q[e] == dc_sn_line_q)) dc_v_q[e] <= 1'b0;
+    if (rst || init_we || mmu_flush_all || mmu_flush_global || mmu_invlpg_en ||
+        ((st_q == S_FINISH) && ((op_q == SYS_LGDT) || (op_q == SYS_LLDT)))) dc_v_q <= '0;
+  end
   logic [19:0]     tl_vpn [0:TL_N-1];
   logic [19:0]     tl_pfn [0:TL_N-1];
   logic [1:0]      tl_rr_q;
@@ -1858,13 +1889,20 @@ module sys_unit #(
               st_q <= S_VEC_START;
             end else begin
               d_addr_q  <= tbase + idx_b;
-              desc64_q  <= (tbase[2:0] == 3'd0);
               m_wr_q    <= 1'b0;
               m_addr_q  <= tbase + idx_b;
               m_size_q  <= 3'd4;
-              m_supv_q  <= 1'b1;
               mem_ret_q <= S_DESC_HI;
-              st_q      <= S_MEM_GO;
+              if (dc_hit) begin
+                desc64_q  <= 1'b0;
+                d_lo_q    <= dc_rd[31:0];
+                m_rdata_q <= dc_rd[63:32];
+                st_q      <= desc_ret_q;
+              end else begin
+                desc64_q  <= (tbase[2:0] == 3'd0);
+                m_supv_q  <= 1'b1;
+                st_q      <= S_MEM_GO;
+              end
             end
           end
 
