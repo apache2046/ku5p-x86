@@ -503,7 +503,20 @@ class Ku5UdpServer:
         meta["aud_dbfs"] = round(20.0 * math.log10(pk / 32768.0), 1) if pk > 0 else -96.0
         return {"png": png, "rgb24": bytes(rgb), **meta}
 
+    @staticmethod
+    def _prefer_this_thread():
+        """macOS: the guest's disk waits for this thread. With the machine full of batch jobs it came late so often that Windows gave up
+        ("Disk Write Error", a blue screen); the quality-of-service class of interactive threads runs before them."""
+        if sys.platform == "darwin":
+            try:
+                import ctypes
+                ctypes.CDLL(None).pthread_set_qos_class_self_np(0x21, 0)      # QOS_CLASS_USER_INTERACTIVE
+            except (OSError, AttributeError):
+                pass
+
     def serve_loop(self):
+        self._prefer_this_thread()
+        t_run = time.monotonic()
         print(f"[UDP] Listening on {self.sock.getsockname()} -> FPGA {self.fpga_addr}")
         last_info = 0.0
         last_stat = time.monotonic()
@@ -513,6 +526,9 @@ class Ku5UdpServer:
 
         while self.running:
             now = time.monotonic()
+            if now - t_run > 0.5:                    # (select waits 50 ms at most)
+                print(f"[LATE] {time.strftime('%H:%M:%S')} the server did not run for {now - t_run:.2f} s", file=sys.stderr, flush=True)
+            t_run = now
             info_interval = 0.25 if not linked_logged else 5.0
             if now - last_info >= info_interval:
                 self.send_info()

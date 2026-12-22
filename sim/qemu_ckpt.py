@@ -5,8 +5,10 @@ QEMU Win98 guest for sim/tb_ckpt (RTL simulation of real game code).
 
   python3 sim/qemu_ckpt.py --sock /tmp/q_sc.sock --out ck/sc_mass200 [--eip 400000-530000] [--count 3 --gap 1.0]
 
-Stops the guest at a ring-3, 32-bit flat, FPU-empty point whose EIP lies in the given
-range, saves <out>[_n].ram / .regs / .png and resumes the guest.
+Stops the guest at a ring-3, 32-bit flat point whose EIP lies in the given range, saves
+<out>[_n].ram / .regs / .png and resumes the guest. If the x87 / MMX registers are in use, a
+stub below the user stack loads them (FRSTOR) and jumps to the program; the checkpoint
+starts there. --empty: only at points where they are empty.
 """
 import argparse, json, os, re, socket, struct, sys, time, zlib
 
@@ -36,7 +38,8 @@ def parse_regs(t):
     for k in ("GDT", "IDT"):
         r[k] = tuple(int(x, 16) for x in re.search(rf"^{k}= +([0-9a-f]+) ([0-9a-f]+)", t, re.M).groups())
     m = re.search(r"FCW=([0-9a-f]+) FSW=([0-9a-f]+) \[ST=(\d)\] FTW=([0-9a-f]+)", t)
-    r["FCW"], r["FSW"], r["FTW"] = int(m[1], 16), int(m[2], 16), int(m[4], 16)
+    r["FCW"], r["FSW"], r["FTW"] = int(m[1], 16), int(m[2], 16), int(m[4], 16)      # (FTW: a bit for every register in use)
+    r["FPR"] = [(int(a, 16), int(b, 16)) for a, b in re.findall(r"FPR\d=([0-9a-f]{16}) ([0-9a-f]{4})", t)]
     return r
 
 
@@ -58,16 +61,44 @@ def png(q, path):
     open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + c(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + c(b"IDAT", zlib.compress(raw, 6)) + c(b"IEND", b""))
 
 
-def grab(q, out, lo, hi, tries=4000):
+def linear(ram, cr3, cr4, a):
+    """physical address of a user-writable linear address in the memory image, or None"""
+    rd = lambda p: struct.unpack("<I", (ram.seek(p), ram.read(4))[1])[0]
+    d = rd((cr3 & 0xFFFFF000) + (a >> 22) * 4)
+    if (d & 7) != 7: return None
+    if (d & 0x80) and (cr4 & 0x10): return (d & 0xFFC00000) | (a & 0x3FFFFF)
+    e = rd((d & 0xFFFFF000) + (a >> 12 & 1023) * 4)
+    return (e & 0xFFFFF000) | (a & 4095) if (e & 7) == 7 else None
+
+
+def fpu_stub(path, r):
+    """FRSTOR [image]; JMP eip below the stack; returns its address, or None if there is no memory for it"""
+    a = (r["ESP"] - 0x400) & ~0xF
+    if (a ^ (a + 127)) >> 12: a = (a - 128) & ~0xF
+    top = r["FSW"] >> 11 & 7; tw = sum((0 if r["FTW"] >> i & 1 else 3) << (2 * i) for i in range(8))
+    img = struct.pack("<7I", 0xFFFF0000 | r["FCW"], 0xFFFF0000 | r["FSW"], 0xFFFF0000 | tw, 0, 0, 0, 0xFFFF0000) + b"".join(struct.pack("<QH", *r["FPR"][(top + i) & 7]) for i in range(8))
+    code = b"\xDD\x25" + struct.pack("<I", a + 16) + b"\xE9" + struct.pack("<I", (r["EIP"] - (a + 11)) & 0xFFFFFFFF) + b"\x90" * 5 + img
+    with open(path, "r+b") as f:
+        p = linear(f, r["CR3"], r["CR4"], a)
+        if p is None or p + 128 > 128 << 20: return None
+        f.seek(p); f.write(code)
+    return a
+
+
+def grab(q, out, lo, hi, tries=4000, empty=False):
     for n in range(tries):
         q.q("stop"); t = q.hmp("info registers"); r = parse_regs(t)
-        ok = r["CPL"] == 3 and not (r["EFL"] & (1 << 17)) and (r["CR0"] >> 31) and lo <= r["EIP"] < hi and r["CS"][1] == 0 and r["FTW"] == 0 and (r["EFL"] & 0x200)
+        ok = r["CPL"] == 3 and not (r["EFL"] & (1 << 17)) and (r["CR0"] >> 31) and lo <= r["EIP"] < hi and r["CS"][1] == 0 and (r["FTW"] == 0 or (not empty and r["DS"][1] == 0 and len(r["FPR"]) == 8)) and (r["EFL"] & 0x200)
         if ok: break
         q.q("cont"); time.sleep(0.0007 * (1 + n % 7))
     else:
         raise SystemExit("no suitable stop point found")
     pic = q.hmp("info pic"); i0 = q.hmp("info irq")
     q.q("pmemsave", val=0, size=128 << 20, filename=os.path.abspath(out + ".ram")); png(q, out + ".png")
+    if r["FTW"]:
+        a = fpu_stub(out + ".ram", r)
+        if a is None: raise SystemExit("no memory for the stub that loads the x87 registers")
+        r["EIP"], r["FSW"] = a, 0
     with open(out + ".regs", "w") as f:
         f.write(f"# QEMU checkpoint, stop attempt {n}\n")
         for a, b in (("eax", "EAX"), ("ebx", "EBX"), ("ecx", "ECX"), ("edx", "EDX"), ("esi", "ESI"), ("edi", "EDI"), ("ebp", "EBP"), ("esp", "ESP"), ("eip", "EIP"), ("eflags", "EFL"), ("cr0", "CR0"), ("cr2", "CR2"), ("cr3", "CR3"), ("cr4", "CR4"), ("fcw", "FCW"), ("fsw", "FSW")):
@@ -87,8 +118,8 @@ def grab(q, out, lo, hi, tries=4000):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("--sock", required=True); ap.add_argument("--out", required=True)
-    ap.add_argument("--eip", default="400000-7fffffff"); ap.add_argument("--count", type=int, default=1); ap.add_argument("--gap", type=float, default=1.0)
+    ap.add_argument("--eip", default="400000-7fffffff"); ap.add_argument("--count", type=int, default=1); ap.add_argument("--gap", type=float, default=1.0); ap.add_argument("--empty", action="store_true")
     a = ap.parse_args(); lo, hi = (int(x, 16) for x in a.eip.split("-")); q = Qmp(a.sock)
     for i in range(a.count):
-        grab(q, a.out + (f"_{i}" if a.count > 1 else ""), lo, hi)
+        grab(q, a.out + (f"_{i}" if a.count > 1 else ""), lo, hi, empty=a.empty)
         if i + 1 < a.count: time.sleep(a.gap)
