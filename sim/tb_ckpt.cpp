@@ -143,7 +143,8 @@ static FILE*    stb = nullptr;
 static uint32_t ulin_lo = 0, ulin_hi = 0;
 static bool     det = false;           // --det: no IRQs, device time = retired instructions -> identical PC/store streams for every RTL variant
 static uint64_t st_cnt = 0, io_rds_det = 0;   // both are architectural (independent of uop fusion / fetch mode)
-static uint64_t dev_time() { return det ? st_cnt * 16 + io_rds_det * 64 : cyc; }
+static uint64_t st_bytes = 0;      // bytes written by committed stores (does not depend on how writes are grouped)
+static uint64_t dev_time() { return det ? st_bytes * 4 + io_rds_det * 64 : cyc; }
 static uint8_t  cmos[128]; static uint8_t cmos_idx = 0;
 static uint8_t  port61 = 0;
 static uint8_t  crtc_i = 0, seq_i = 0, gr_i = 0, crtc[256], seqr[256], grr[256];
@@ -406,7 +407,9 @@ int main(int argc, char** argv) {
       auto mask = [](uint32_t d, uint32_t be) { uint32_t m = 0; for (int b = 0; b < 4; ++b) if (be & (1u << b)) m |= 0xFFu << (8 * b); return d & m; };
       fold(dut->dbg_st_commit_addr); fold(dut->dbg_st_commit_be | (dut->dbg_st_commit_hi_be << 4)); fold(mask(dut->dbg_st_commit_wdata, dut->dbg_st_commit_be)); fold(mask(dut->dbg_st_commit_hi_wdata, dut->dbg_st_commit_hi_be));
       if (stb) { uint32_t w[4] = {dut->dbg_st_commit_addr, (uint32_t)(dut->dbg_st_commit_be | (dut->dbg_st_commit_hi_be << 4)), dut->dbg_st_commit_wdata, dut->dbg_st_commit_hi_wdata}; std::fwrite(w, 4, 4, stb); }
-      if (++st_cnt % 5000 == 0) { st_hashes.push_back(st_hash); st_cycs.push_back(cyc); }
+      ++st_cnt;
+      uint64_t sb = st_bytes; st_bytes += __builtin_popcount(dut->dbg_st_commit_be) + __builtin_popcount(dut->dbg_st_commit_hi_be);
+      if (sb / 20000 != st_bytes / 20000) { st_hashes.push_back(st_hash); st_cycs.push_back(cyc); }     // same work = same number of bytes written
       if (stf && st_cnt >= st_from && st_cnt < st_from + 6000) std::fprintf(stf, "%llu %08x %x%x %08x %08x pc=%08x\n", (unsigned long long)st_cnt, dut->dbg_st_commit_addr, dut->dbg_st_commit_hi_be, dut->dbg_st_commit_be, mask(dut->dbg_st_commit_wdata, dut->dbg_st_commit_be), mask(dut->dbg_st_commit_hi_wdata, dut->dbg_st_commit_hi_be), last_pc);
     }
     if (dut->cnt_retired_uops != last_uops) { last_uops = dut->cnt_retired_uops; last_ret_cyc = cyc; }
