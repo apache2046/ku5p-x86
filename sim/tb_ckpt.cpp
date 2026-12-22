@@ -220,7 +220,7 @@ static uint32_t hx(const std::string& s) { return (uint32_t)std::strtoul(s.c_str
 
 int main(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
-  std::string ram_f, regs_f, br_f, pc_f, hash_f;
+  std::string ram_f, regs_f, br_f, pc_f, hash_f, prof_f;
   uint64_t n_insns = 10'000'000, n_warm = 2'000'000, max_cyc = ~0ULL;
   uint32_t ddr_lat = 25; double irq0_us = 0; bool quiet = false; uint32_t io_lat = 4, mmio_wlat = 2, mmio_rlat = 8;
   uint64_t pc_n = 0, st_from = 0; FILE* stf = nullptr;
@@ -239,6 +239,7 @@ int main(int argc, char** argv) {
     else if (a == "--br-trace") brf = std::fopen(nx().c_str(), "wb");
     else if (a == "--st-log") { stf = std::fopen(nx().c_str(), "w"); st_from = std::strtoull(nx().c_str(), 0, 0); }
     else if (a == "--mhz") g_mhz = std::atof(nx().c_str());
+    else if (a == "--prof") prof_f = nx();
     else if (a == "--pc-trace") { pc_f = nx(); pc_n = std::strtoull(nx().c_str(), 0, 0); }
     else if (a == "--io-hist") verbose_io = true;
     else if (a == "--quiet") quiet = true;
@@ -293,6 +294,7 @@ int main(int argc, char** argv) {
   uint32_t prev[11] = {0};
   uint64_t hash = 1469598103934665603ULL; uint32_t last_pc = 0; uint64_t user_ins = 0, halt_cyc = 0, c0_user = 0, c0_halt = 0;
   std::vector<uint64_t> pc_hashes, st_hashes; uint64_t st_hash = 1469598103934665603ULL;
+  std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> prof;   // pc -> {cycles at the ROB head, retired insns}
   FILE* pcf = pc_f.empty() ? nullptr : std::fopen(pc_f.c_str(), "wb");
   uint64_t end_ins = n_warm + n_insns; const char* status = "OK";
 
@@ -359,11 +361,13 @@ int main(int argc, char** argv) {
     c.v[P_L1DM] += dut->pmu_l1d_miss_cyc; c.v[P_HUM] += dut->pmu_hum_hit; c.v[P_L2M] += dut->pmu_l2_miss_cyc; c.v[P_TLBW] += dut->pmu_tlb_walk_busy; c.v[P_UC] += dut->pmu_uc_hit_cyc; c.v[P_FL] += dut->pmu_flush_cyc;
     for (int b = 0; b < 7; ++b) c.v[F0 + b] += (dut->pmu_flush_vec >> b) & 1;
     halt_cyc += dut->halted;
+    if (!prof_f.empty() && measuring) prof[dut->dbg_rob_cnt ? (uint32_t)dut->dbg_rob_head_pc : last_pc].first++;
     if (dut->dbg_ret_insn_v) {
       uint32_t pcs[3] = {dut->dbg_ret_insn_pc0, dut->dbg_ret_insn_pc1, dut->dbg_ret_insn_pc2};
       for (int k = 0; k < 3; ++k) if (dut->dbg_ret_insn_v & (1 << k)) {
         ++insns; last_pc = pcs[k]; if (insns <= end_ins) hash = (hash ^ pcs[k]) * 1099511628211ULL; if (dut->arch_cpl == 3) ++user_ins;
         if (insns % 20000 == 0) pc_hashes.push_back(hash);
+        if (!prof_f.empty() && measuring) prof[pcs[k]].second++;
         if (pcf && insns > n_warm && pc_n) { std::fwrite(&pcs[k], 4, 1, pcf); --pc_n; }
       }
       last_ret_cyc = cyc;
@@ -378,10 +382,18 @@ int main(int argc, char** argv) {
     if (dut->cnt_retired_uops != last_uops) { last_uops = dut->cnt_retired_uops; last_ret_cyc = cyc; }
     if (!measuring && insns >= n_warm) { measuring = true; pp_on = 1; base_cyc = cyc; c0 = c; c0_user = user_ins; c0_halt = halt_cyc; }
     if (insns >= end_ins) break;
-    if (cyc - last_ret_cyc > 3'000'000) { status = "STUCK"; break; }
+    if (cyc - last_ret_cyc > 3'000'000) { status = "STUCK";
+#ifdef DBG_STUCK
+      auto* r = dut->rootp;
+#define L1D(x) (unsigned long long)r->x86_k62_top__DOT__u_l1d__DOT__##x
+      std::printf("STUCK l1d: state=%llu sgb_v=%llu full=%llu force=%llu run=%llu s1=%llu st_s1=%llu st_rep=%llu wb_v=%llu wb_infl=%llu pf_pend=%llu | sys_use=%d sm_st=%d st_req=%d ld_req=%d mmu_hold=%d\n", L1D(state), L1D(sgb_v_q), L1D(sgb_full_q), L1D(sgb_force_q), L1D(sgb_run_q), L1D(sgb_s1_v_q), L1D(st_s1_v_q), L1D(st_rep_q), L1D(wb_v_q), L1D(wb_inflight_q), L1D(l1pf_pend_v_q),
+        (int)r->x86_k62_top__DOT__sys_use_l1d, (int)r->x86_k62_top__DOT__sm_st_q, (int)r->x86_k62_top__DOT__l1d_st_req, (int)r->x86_k62_top__DOT__l1d_ld_req, (int)r->x86_k62_top__DOT__mmu_hold_l1d);
+#endif
+      break; }
   }
   if (cyc >= max_cyc) status = "MAXCYC";
   if (pcf) std::fclose(pcf);
+  if (!prof_f.empty()) { std::ofstream h(prof_f); for (auto& k : prof) h << std::hex << k.first << std::dec << " " << k.second.first << " " << k.second.second << "\n"; }
   if (brf) std::fclose(brf);
   if (!hash_f.empty()) { std::ofstream h(hash_f); for (size_t i = 0; i < pc_hashes.size(); ++i) h << "P " << i << " " << std::hex << pc_hashes[i] << std::dec << "\n"; for (size_t i = 0; i < st_hashes.size(); ++i) h << "S " << i << " " << std::hex << st_hashes[i] << std::dec << "\n"; }
   uint64_t dc = cyc - base_cyc, di = c.v[C_INS] - c0.v[C_INS]; auto D = [&](int i) { return (double)(c.v[i] - c0.v[i]); };
