@@ -2772,7 +2772,7 @@ module ooo_backend #(
       // Drive LSU alloc ports (gated cleanly by disp_accept[k])
       alloc_ld_en[k]      = disp_accept[k] && p_ld[k];
       alloc_ld_rob[k]     = this_rob;
-      alloc_ld_pc_hash[k] = du.pc[9:2] ^ du.pc[17:10];
+      alloc_ld_pc_hash[k] = du.pc[7:0] ^ du.pc[15:8] ^ {du.pc[19:16], 4'd0};
       alloc_ld_op[k]      = du.op;
       alloc_ld_w[k]       = du.width;
       alloc_ld_cc[k]      = du.cc;

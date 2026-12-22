@@ -149,7 +149,8 @@ module lsu (
     logic                 issued;    // 1 once launched into S0 (used for exact store-alias violation check!)
     logic                 done;
     logic                 miss_wait; // 1 once this load missed L1D during refill -> skip until refill_done!
-    logic                 must_wait; // 1 from 256-bit Store-Set Wait Table (predicts alias -> wait dep_zero)
+    logic                 must_wait; // 1 from the Store-Set Wait Table (predicted alias -> wait for dep_zero)
+    logic [SQ_SIZE-1:0]   wait_m;    // which older stores it has to wait for (matched by store PC hash)
     logic [7:0]           pc_hash;   // load PC hash to train Store-Set Wait Table on violation
     logic                 is_fp;
     logic [ROB_BITS-1:0]  rob_idx;
@@ -169,15 +170,21 @@ module lsu (
     logic                 int_1beat;  // pre-computed (!is_fp && prd_en && max_beat==0) for fast ld_wake_v!
     logic [SQ_SIZE-1:0]   sq_older;   // 1-bit mask of ALL older valid SQ entries (kills s1_sq_snap math!)
     logic [SQ_SIZE-1:0]   sq_dep;     // 1-bit mask of older unresolved SQ entries
-    logic                 dep_zero;   // pre-computed 1-bit FF == (sq_dep == '0) (kills 16-NOR in S0!)
+    logic                 dep_zero;   // pre-computed 1-bit FF == ((sq_dep & wait_m) == '0) (kills 16-NOR in S0!)
     logic [SQ_SIZE-1:0]   sq_xpage;   // 1-bit mask of older active cross-page SQ entries (wait drain!)
     logic                 xpage_zero; // pre-computed 1-bit FF == (sq_xpage == '0) (0 LUTs in S0!)
   } lq_entry_t;
 
   lq_entry_t lq [0:LQ_SIZE-1];
   logic [LQ_BITS:0] lq_head, lq_tail;
-  // 256-bit Store-Set Wait Table (0=speculate no-alias, 1=wait for older unresolved stores; 14ms epoch)
+  // Store-Set Wait Table (13 ms epoch), indexed by load PC hash. ssit = 1: this load once ran ahead of an older store to
+  // the same address. ssit_mem remembers WHICH store (PC hash) so that the load only waits for that one; a load that
+  // conflicts with more than one store falls back to waiting for every older unresolved store (all = 1).
   logic [255:0]     ssit;
+  (* ram_style = "distributed" *) logic [8:0] ssit_mem [0:255]; // {all, store PC hash}
+`ifdef SIMULATION
+  initial for (int i = 0; i < 256; i++) ssit_mem[i] = '0;
+`endif
   logic [20:0]      ssit_clr_cnt;
 
   // --------------------------------------------------------------------------
@@ -197,6 +204,7 @@ module lsu (
     logic                 page_cross; // 1 -> store straddles non-contiguous 4 KiB page boundary (PFN0->pfn1)
     logic [19:0]          pfn1;       // translated next-page PFN for Beat 1 drain!
     logic                 is_mmio;  // 1 -> uncached MMIO store (drains to mmio_* instead of L1D!)
+    logic [7:0]           pc_hash;  // store PC hash (Store-Set Wait Table match)
   } sq_entry_t;
 
   sq_entry_t sq [0:SQ_SIZE-1];
@@ -840,6 +848,12 @@ module lsu (
   logic [ROB_BITS-1:0] viol_vec_rob_q;
   logic [LQ_SIZE-1:0]  viol_vec_q;
   logic [7:0]          viol_pc_hash_q;
+  logic [7:0]          viol_st_h1_q, viol_st_h2_q;   // PC hash of the store that detected the violation
+  // Store-Set lookup of the load leaving the AGU
+  wire  [7:0]          ssit_li = lq[agu_ld_lq_idx].pc_hash;
+  wire  [8:0]          ssit_rd = ssit_mem[ssit_li];
+  logic [SQ_SIZE-1:0]  ssit_wm_c;
+  always_comb for (int s = 0; s < SQ_SIZE; s++) ssit_wm_c[s] = ssit_rd[8] || (sq[s].pc_hash == ssit_rd[7:0]);
 
   assign viol_chk_busy = viol_vec_v_q;
   assign viol_chk_rob  = viol_vec_rob_q;
@@ -955,8 +969,8 @@ module lsu (
       logic [SQ_SIZE-1:0] nd_no, nd_with;
       nd_no             = lq[i].sq_dep & ~(lq_fl_clr_m_c | lq_st_prev_clr_m_c);
       nd_with           = nd_no & ~lq_agu_bit_m_c;
-      lq_dz_no_st_c[i]  = (nd_no   == '0);
-      lq_dz_with_st_c[i]= (nd_with == '0);
+      lq_dz_no_st_c[i]  = ((nd_no   & lq[i].wait_m) == '0);
+      lq_dz_with_st_c[i]= ((nd_with & lq[i].wait_m) == '0);
     end
   end
 
@@ -1010,6 +1024,8 @@ module lsu (
       viol_vec_rob_q     <= '0;
       viol_vec_q         <= '0;
       viol_pc_hash_q     <= 8'd0;
+      viol_st_h1_q       <= 8'd0;
+      viol_st_h2_q       <= 8'd0;
       mem_viol_valid     <= 1'b0;
       mem_viol_rob       <= '0;
       ssit            <= 256'd0;
@@ -1090,11 +1106,14 @@ module lsu (
       mem_viol_valid <= viol_hit_c;
       mem_viol_rob   <= viol_rob_c;
       viol_pc_hash_q <= viol_pc_hash_c;
+      viol_st_h1_q   <= sq[viol_chk_sq_q].pc_hash;
+      viol_st_h2_q   <= viol_st_h1_q;
       ssit_clr_cnt   <= ssit_clr_cnt + 21'd1;
       if (ssit_clr_cnt == 21'h1FFFFF) begin
         ssit <= 256'd0;
       end else if (mem_viol_valid) begin
-        ssit[viol_pc_hash_q] <= 1'b1;
+        ssit[viol_pc_hash_q]     <= 1'b1;
+        ssit_mem[viol_pc_hash_q] <= {ssit[viol_pc_hash_q], viol_st_h2_q};
       end
       last_st_v        <= 1'b0;
       l1i_f1_req_q     <= l1i_f1_req_in;
@@ -1192,7 +1211,8 @@ module lsu (
           lq[agu_ld_lq_idx].addr_hi_p1 <= agu_ld_addr_hi_p1;
           lq[agu_ld_lq_idx].page_cross <= agu_ld_cross;
           lq[agu_ld_lq_idx].pfn1       <= agu_ld_pfn1;
-          lq[agu_ld_lq_idx].must_wait  <= ssit[lq[agu_ld_lq_idx].pc_hash];
+          lq[agu_ld_lq_idx].must_wait  <= ssit[ssit_li];
+          lq[agu_ld_lq_idx].wait_m     <= ssit_wm_c;
           lq[agu_ld_lq_idx].is_q64     <= agu_ld_is_q64;
           lq[agu_ld_lq_idx].is_mmio    <= agu_ld_is_mmio;
           lq[agu_ld_lq_idx].max_beat   <= agu_ld_max_beat;
@@ -1388,6 +1408,7 @@ module lsu (
             lq[s].is_fp      <= (alloc_ld_op[sel] == UOP_LD_FP);
             lq[s].rob_idx    <= alloc_ld_rob[sel];
             lq[s].pc_hash    <= alloc_ld_pc_hash[sel];
+            lq[s].wait_m     <= '1;
             lq[s].width      <= alloc_ld_w[sel];
             lq[s].cc         <= alloc_ld_cc[sel];
             lq[s].prd        <= alloc_ld_prd[sel];
@@ -1417,6 +1438,7 @@ module lsu (
             sq[s].committed  <= 1'b0;
             sq[s].page_cross <= 1'b0;
             sq[s].rob_idx    <= alloc_st_rob[sel];
+            sq[s].pc_hash    <= alloc_ld_pc_hash[sel];
             sq[s].width      <= alloc_st_w[sel];
           end
         end
