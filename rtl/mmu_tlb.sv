@@ -426,7 +426,8 @@ module mmu_tlb (
   // --------------------------------------------------------------------------
   // L1 TLB install / flush / scrub port. A same-VPN entry is replaced in place (D-bit upgrade), else LRU way.
   // --------------------------------------------------------------------------
-  wire                 l1t_flush = flush_global || flush_all || invlpg_en;
+  logic                fl4m_q;   // first 4 MiB page since the last full flush: drop 4 KiB entries it may overlap
+  wire                 l1t_flush = flush_global || flush_all || invlpg_en || fl4m_q;
   wire [L1T_BITS-1:0]  ins_i     = ins_vpn_q[L1T_BITS-1:0];
   wire l1t_tag_t       ix_t0     = l1t_tag_t'(ix_tag0[{ins_d_q, ins_i}]);
   wire l1t_tag_t       ix_t1     = l1t_tag_t'(ix_tag1[{ins_d_q, ins_i}]);
@@ -596,6 +597,7 @@ module mmu_tlb (
 
   always_ff @(posedge clk) begin
     if (rst) begin
+      fl4m_q           <= 1'b0;
       ins_i_q          <= 1'b0;
       ins_d_q          <= 1'b0;
       if_chk_v_q       <= 1'b0;
@@ -661,6 +663,7 @@ module mmu_tlb (
       // L1 TLB install port: 1-cycle valid pulses (set below), free-running payload
       ins_i_q <= 1'b0;
       ins_d_q <= 1'b0;
+      fl4m_q  <= 1'b0;
 
       // Background 2048-cycle S-TLB scrub (only on reset, G-flush w/ globals, or 15th CR3 wrap!)
       if (stlb_scrub_q) begin
@@ -935,6 +938,22 @@ module mmu_tlb (
                   mmu_hold_l1d_q <= 1'b0; pw_q <= PW_IDLE; cli_q <= CLI_NONE;
                 end else begin
                   p0_is4m_q        <= 1'b1;
+                  // Older 4 KiB translations of this 4 MiB range may still be cached (only one of them was INVLPGed):
+                  // retire them all once, before the first superpage splinter is installed (W18)
+                  if (!stlb_has_4m_q) begin
+                    stlb_has_4m_q    <= 1'b1;
+                    fl4m_q           <= 1'b1;
+                    cross_q[0].valid <= 1'b0;
+                    cross_q[1].valid <= 1'b0;
+                    if (stlb_has_global_q || (stlb_epoch_q == 4'd15)) begin
+                      stlb_scrub_q      <= 1'b1;
+                      stlb_scrub_cnt_q  <= '0;
+                      stlb_epoch_q      <= 4'd1;
+                      stlb_has_global_q <= 1'b0;
+                    end else begin
+                      stlb_epoch_q <= stlb_epoch_q + 4'd1;
+                    end
+                  end
                   p0_g_q           <= cr4_pge && pde[8];
                   p0_u_q           <= pde_u;
                   p0_rw_q          <= pde_rw;
