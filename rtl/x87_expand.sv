@@ -12,7 +12,7 @@ module x87_expand (
   input  logic        clk,
   input  logic        rst,
   input  logic        flush,
-  input  logic [x86_k62_pkg::ROB_SIZE-1:0] flush_mask,
+  input  x86_k62_pkg::flush_rng_t flush_rng,
   input  logic        in_valid,
   input  logic        in_aligned0, // 1 when aligned single-beat -> fast path bypasses 96->64 shifter!
   input  logic [2:0]  in_fmt,      // 0=fp32, 1=fp64, 2=int32, 3=int16, 4=int64, 5=MMX raw 64, 6=MMX raw 32 (zero-extended)
@@ -55,7 +55,7 @@ module x87_expand (
                            ? {in_fast_data[63], e64_in[10], {4{~e64_in[10]}}, e64_in[9:0], 1'b1, in_fast_data[51:0], 11'd0}
                            : {in_fast_data[31], e32_in[7],  {7{~e32_in[7]}},  e32_in[6:0], 1'b1, in_fast_data[22:0], 40'd0};
 
-  wire in_ok    = in_valid && !(flush && flush_mask[in_rob]);
+  wire in_ok    = in_valid && !(flush && rob_fl(flush_rng, in_rob));
   wire fast_go  = in_ok && in_is_fast;
   wire slow_go  = in_ok && !in_is_fast;
 
@@ -176,8 +176,8 @@ module x87_expand (
       out_v_q <= 1'b0;
     end else begin
       logic s0_alive, s1_alive;
-      s0_alive = s0_v && !(flush && flush_mask[s0_rob]);
-      s1_alive = s1_v && !(flush && flush_mask[s1_rob]);
+      s0_alive = s0_v && !(flush && rob_fl(flush_rng, s0_rob));
+      s1_alive = s1_v && !(flush && rob_fl(flush_rng, s1_rob));
 
       // Pure-FF s1_alive priority + 0-CE unconditional s0_*/s1_* capture!
       out_v_q       <= s1_alive || fast_go;

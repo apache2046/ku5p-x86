@@ -56,7 +56,6 @@ module sys_unit #(
   input  logic [31:0]           req_imm,        // packed subop/reg/aux/flags/imm16
   input  logic [31:0]           req_pc,         // faulting/current instruction EIP
   input  logic [31:0]           req_next_pc,    // next instruction EIP
-  input  logic                  req_no_younger, // op is alone in the ROB -> segment loads need no pipeline flush
   // Architectural state snapshots from ooo_backend
   input  logic [31:0]           arch_gpr [0:7],
   input  logic [5:0]            arch_spazo_cf,  // {OF, SF, ZF, AF, PF, CF}
@@ -83,6 +82,8 @@ module sys_unit #(
   output logic [31:0]           mem_addr,
   output logic [31:0]           mem_wdata,
   output logic [3:0]            mem_be,
+  output logic [31:0]           mem_wdata_hi,   // second dword of an 8-byte write (same cache line, RAM only)
+  output logic [3:0]            mem_be_hi,
   input  logic                  mem_ack,
   input  logic [31:0]           mem_rdata,
   input  logic [31:0]           mem_rdata_hi,   // dword at mem_addr+4 (same 32B line, valid with mem_rd64_ok)
@@ -159,8 +160,21 @@ module sys_unit #(
   output logic                  vm_out,
   output logic                  cs_d_out,
   output logic                  ss_b_out,
-  output logic                  seg_ds_eq_es_out, // DS.base == ES.base (4x REP MOVSD fast path)
   output x86_k62_pkg::seg_desc_t seg_out [0:5],
+  // Segment loads in the pipeline (UOP_SEGLD, see ooo_backend)
+  input  logic [15:0]           sl_sel,         // selector to look up in the descriptor cache (combinational)
+  input  logic                  sl_is_ss,
+  output logic                  sl_ok,          // usable: cached or null, and all checks passed
+  output x86_k62_pkg::seg_desc_t sl_desc,
+  input  logic                  stk_valid,      // address of an executed store (one cycle after the AGU, before the store can retire)
+  input  logic [31:5]           stk_line0,
+  input  logic [31:5]           stk_line1,
+  output logic                  seg_kill,       // a cached descriptor was overwritten: every lookup up to the last cycle is void
+  input  logic                  seg_ci_valid,   // a segment load retires
+  input  logic [2:0]            seg_ci_idx,
+  input  x86_k62_pkg::seg_desc_t seg_ci_desc,
+  output logic [5:0]            seg_dirty,      // registers changed by this unit that the segment file has not taken over yet
+  input  logic [5:0]            seg_sync_ack,
   output x86_k62_pkg::seg_desc_t ldtr_out,
   output x86_k62_pkg::seg_desc_t tr_out,
   output logic [31:0]           gdtr_base_out,
@@ -253,7 +267,6 @@ module sys_unit #(
 
   // The 4x-unrolled REP MOVSD compares raw ESI/EDI for overlap, so DS and ES must share one base. Limits, expand-down
   // (every Win32 process on Windows 9x: base 0, valid offsets 0xEE61..4G) and rights are checked per uop in the AGU.
-  assign seg_ds_eq_es_out = (seg_out[SEG_ES].base == seg_out[SEG_DS].base);
 
   // --------------------------------------------------------------------------
   // Descriptor Unpack Helper
@@ -386,6 +399,13 @@ module sys_unit #(
   // Stack push/pop working registers
   seg_desc_t   stk_seg_q;
   logic [31:0] stk_sp_q, stk_val_q;
+  // Two stack elements in one access: 16-bit elements form a dword; 32-bit elements need a dword-aligned pair inside one cache line
+  logic        stk2_q;                     // push: stk_val2_q follows stk_val_q; pop: the next element is wanted as well
+  logic [31:0] stk_val2_q;
+  logic        pair_push_q, pair_pop_q;    // possible at the current stack pointer
+  logic        m_pair_q;                   // the memory access covers 8 bytes
+  logic [31:0] m_wdhi_q, m_rdata2_q;       // its upper dword
+  logic        m_got2_q;                   // m_rdata2_q holds the next element
   logic        stk_is32_q;
 
   // Far-call / INT / IRET / RETF working registers
@@ -438,38 +458,105 @@ module sys_unit #(
   logic        m_supv_q;        // 1 -> current S_MEM_GO access is Supervisor (GDT/LDT/IDT/TSS/Ring0 stack)
   logic [31:0] m_lo_paddr_q;
   logic [31:0] m_hi_paddr_q;
-  logic        noyng_q, dses_save_q; // op alone in the ROB / DS.base == ES.base before the op
-  logic        desc64_q;             // current read is an 8-byte aligned descriptor -> take both dwords at once
+  logic        desc64_q;             // current read is a descriptor within one cache line -> take both dwords at once
   // 4-entry translation latch for GDT/LDT/IDT/TSS/stack pages: hits skip the S_MEM_TR round trip through u_mmu
   localparam int TL_N = 4;
   logic [TL_N-1:0] tl_v, tl_wr, tl_us;
 
-  // Descriptor cache: 16 direct-mapped code/data descriptors (present, accessed), looked up by selector. An entry dies
-  // when any store hits the line it was read from, all die when a table or a page mapping changes.
-  localparam int DC_N = 16;
-  logic [DC_N-1:0]  dc_v_q;
-  logic [31:5]      dc_line_q [0:DC_N-1];
-  (* ram_style = "distributed" *) logic [73:0] dc_mem [0:DC_N-1];   // {selector[15:7], TI, descriptor}
+  // Descriptor caches, looked up by selector (present, accessed code / data descriptors): u_dcd serves segment loads in the pipeline
+  // (UOP_SEGLD), u_dcs the operations of this unit (CS, stack switches). All entries die when a table or a page mapping changes; one entry
+  // dies when a store hits the line it was read from. CPU stores are checked as soon as their address is known, because a younger segment
+  // load must not retire with the old descriptor; everything else (this unit, page walker, DMA) is checked when it reaches the L1D. The
+  // comparison takes two cycles: physical page against 8 page slots, then line within the page (inside desc_cache).
+  localparam int DC_P = 8;
+  logic [DC_P-1:0]  pg_v_q;
+  logic [19:0]      pg_q    [0:DC_P-1];
+  logic [2:0]       pg_rr_q;
   logic             dc_sn_v_q;
   logic [31:5]      dc_sn_line_q;
-  wire  [3:0]       dc_ix  = d_sel_q[6:3];
-  wire  [73:0]      dc_rd  = dc_mem[dc_ix];
-  wire              dc_hit = dc_v_q[dc_ix] && !d_is_idt_q && (dc_rd[73:64] == {d_sel_q[15:7], d_sel_q[2]});
+  wire              op_is_segld = (op_q inside {SYS_MOV_TO_SEG, SYS_POP_SEG, SYS_LOAD_FAR}) && !in_fault_q;
+  // New entry: written at once, valid two cycles later when its page slot is known (not at all if a store came by in the meantime)
+  logic             df1_v_q, df2_v_q;
+  logic [31:5]      df_line_q;
   wire              dc_fill = (st_q == S_MEM_WAIT) && mem_ack && desc64_q && mem_rd64_ok && !d_is_idt_q &&
-                              mem_rdata_hi[8] && mem_rdata_hi[12] && mem_rdata_hi[15];
+                              mem_rdata_hi[8] && mem_rdata_hi[12] && mem_rdata_hi[15] && !df1_v_q && !df2_v_q;
+  wire              dc_clr  = rst || init_we || mmu_flush_all || mmu_flush_global || mmu_invlpg_en ||
+                              ((st_q == S_FINISH) && ((op_q == SYS_LGDT) || (op_q == SYS_LLDT)));
+  // First cycle: page slots. A store that touches two lines kills everything if one of its pages holds descriptors.
+  logic [DC_P-1:0]  ka_hit_q, kb_hit_q, ka_hit_c, kb_hit_c, kx_hit_c;
+  logic [6:0]       ka_of_q, kb_of_q;
+  logic             ka_st_q, k_all_q;
+  wire              st_wide = stk_line0[5] ^ stk_line1[5];
+  wire  [19:0]      ka_page = df1_v_q ? df_line_q[31:12] : stk_line0[31:12];
+  always_comb
+    for (int p = 0; p < DC_P; p++) begin
+      ka_hit_c[p] = pg_v_q[p] && (pg_q[p] == ka_page);
+      kx_hit_c[p] = pg_v_q[p] && (pg_q[p] == stk_line1[31:12]);
+      kb_hit_c[p] = pg_v_q[p] && (pg_q[p] == dc_sn_line_q[31:12]);
+    end
+  // Second cycle: entries
+  wire              ka_any = ka_st_q && (|ka_hit_q);
+  wire              kb_any = |kb_hit_q;
+  wire  [DC_P-1:0]  k_hit  = ka_any ? ka_hit_q : kb_hit_q;
+  wire  [6:0]       k_of   = ka_any ? ka_of_q  : kb_of_q;
+  wire              k_all  = k_all_q || (ka_any && kb_any);
+  // Page slot of a new entry
+  wire              df_pg_hit = |ka_hit_q;
+  wire              df_ok     = df2_v_q && !snoop_valid && !dc_sn_v_q;
+  logic [2:0]       df_slot;
+  always_comb begin
+    df_slot = pg_rr_q;
+    for (int p = 0; p < DC_P; p++) if (ka_hit_q[p]) df_slot = 3'(p);
+  end
+
+  wire              dcd_killed, dcs_killed, dcs_hit, sl_hit;
+  wire  [63:0]      dcs_rd, sl_rd;
+  desc_cache #(.N(64), .IB(6), .HASH(1'b1)) u_dcd (
+    .clk(clk), .clr(dc_clr), .sel(sl_sel), .hit(sl_hit), .desc(sl_rd),
+    .fill(dc_fill && op_is_segld), .fill_sel(d_sel_q), .fill_desc({mem_rdata_hi, mem_rdata}),
+    .fin(df_ok), .fin_slot(df_slot), .fin_of(df_line_q[11:5]), .die(df2_v_q && !df_pg_hit), .die_slot(pg_rr_q),
+    .k_all(k_all), .k_hit(k_hit), .k_of(k_of), .killed(dcd_killed)
+  );
+  desc_cache #(.N(32), .IB(5), .HASH(1'b0)) u_dcs (
+    .clk(clk), .clr(dc_clr), .sel(d_sel_q), .hit(dcs_hit), .desc(dcs_rd),
+    .fill(dc_fill && !op_is_segld), .fill_sel(d_sel_q), .fill_desc({mem_rdata_hi, mem_rdata}),
+    .fin(df_ok), .fin_slot(df_slot), .fin_of(df_line_q[11:5]), .die(df2_v_q && !df_pg_hit), .die_slot(pg_rr_q),
+    .k_all(k_all), .k_hit(k_hit), .k_of(k_of), .killed(dcs_killed)
+  );
+  wire              dc_hit  = dcs_hit && !d_is_idt_q && !op_is_segld;   // a segment load comes here because its descriptor is not cached
+
+  // Checks for the pipeline
+  wire              sl_null = (sl_sel[15:2] == 14'd0);
+  wire  [3:0]       sl_tp   = sl_rd[43:40];
+  wire  [1:0]       sl_dpl  = sl_rd[46:45];
+  assign sl_ok   = sl_null ? !sl_is_ss :
+                   !sl_hit ? 1'b0 :
+                   sl_is_ss ? ((sl_sel[1:0] == cpl_q) && (sl_dpl == cpl_q) && !sl_tp[3] && sl_tp[1]) :
+                              (!(sl_tp[3] && !sl_tp[1]) && ((sl_tp[3] && sl_tp[2]) || ((sl_dpl >= cpl_q) && (sl_dpl >= sl_sel[1:0]))));
+  assign sl_desc = sl_null ? '{sel: sl_sel, base: 32'd0, limit_raw: 20'd0, flags: 16'd0} : unpack_desc(sl_sel, sl_rd[31:0], sl_rd[63:32]);
+
   always_ff @(posedge clk) begin
+    seg_kill     <= dcd_killed && !rst;
     dc_sn_v_q    <= snoop_valid && !rst;
     dc_sn_line_q <= snoop_line_addr;
-    if (dc_fill) begin
-      dc_mem[dc_ix]    <= {d_sel_q[15:7], d_sel_q[2], mem_rdata_hi, mem_rdata};
-      dc_line_q[dc_ix] <= mem_addr[31:5];
-      dc_v_q[dc_ix]    <= !(dc_sn_v_q   && (dc_sn_line_q    == mem_addr[31:5])) &&   // a store is overtaking the read
-                          !(snoop_valid && (snoop_line_addr == mem_addr[31:5]));
+    ka_st_q      <= stk_valid && !df1_v_q && !rst;
+    k_all_q      <= stk_valid && !df1_v_q && st_wide && ((|ka_hit_c) || (|kx_hit_c)) && !rst;
+    ka_hit_q     <= ka_hit_c;
+    ka_of_q      <= stk_line0[11:5];
+    kb_hit_q     <= (dc_sn_v_q && !rst) ? kb_hit_c : '0;
+    kb_of_q      <= dc_sn_line_q[11:5];
+    df1_v_q      <= dc_fill && !snoop_valid && !dc_sn_v_q && !dc_clr;
+    df2_v_q      <= df1_v_q && !snoop_valid && !dc_sn_v_q && !dc_clr;
+    if (dc_fill) df_line_q <= mem_addr[31:5];
+    if (df2_v_q && !df_pg_hit) begin
+      pg_q[pg_rr_q]   <= df_line_q[31:12];
+      pg_v_q[pg_rr_q] <= 1'b1;
+      pg_rr_q         <= pg_rr_q + 3'd1;
     end
-    for (int e = 0; e < DC_N; e++)
-      if (dc_sn_v_q && (dc_line_q[e] == dc_sn_line_q)) dc_v_q[e] <= 1'b0;
-    if (rst || init_we || mmu_flush_all || mmu_flush_global || mmu_invlpg_en ||
-        ((st_q == S_FINISH) && ((op_q == SYS_LGDT) || (op_q == SYS_LLDT)))) dc_v_q <= '0;
+    if (rst) begin
+      pg_v_q  <= '0;
+      pg_rr_q <= 3'd0;
+    end
   end
   logic [19:0]     tl_vpn [0:TL_N-1];
   logic [19:0]     tl_pfn [0:TL_N-1];
@@ -544,18 +631,18 @@ module sys_unit #(
         cs_vm  = vm_w;
       end
       S_PUSH_WAIT: begin
-        cs_sz  = stk_is32_q ? 32'd4 : 32'd2;
+        cs_sz  = (stk2_q && pair_push_q) ? (stk_is32_q ? 32'd8 : 32'd4) : (stk_is32_q ? 32'd4 : 32'd2);
         cs_sp  = stk_seg_q.flags[7] ? (stk_sp_q - cs_sz) : {stk_sp_q[31:16], stk_sp_q[15:0] - cs_sz[15:0]};
         cs_seg = stk_seg_q;
         cs_off = stk_seg_q.flags[7] ? cs_sp : {16'd0, cs_sp[15:0]};
-        cs_lm1 = stk_is32_q ? 8'd3 : 8'd1;
+        cs_lm1 = (stk2_q && pair_push_q) ? (stk_is32_q ? 8'd7 : 8'd3) : (stk_is32_q ? 8'd3 : 8'd1);
         cs_wr  = 1'b1;
         cs_vm  = vm_w && !cross_priv_q;
       end
       S_POP_WAIT: begin
         cs_seg = stk_seg_q;
         cs_off = stk_seg_q.flags[7] ? stk_sp_q : {16'd0, stk_sp_q[15:0]};
-        cs_lm1 = stk_is32_q ? 8'd3 : 8'd1;
+        cs_lm1 = (stk2_q && pair_pop_q && stk_is32_q) ? 8'd7 : stk_is32_q ? 8'd3 : 8'd1;
         cs_wr  = 1'b0;
         cs_vm  = vm_w;
       end
@@ -611,9 +698,8 @@ module sys_unit #(
     end
   end
 
-  // REP MOVSD uses its fast path while DS.base == ES.base: uops already queued behind a non-flushing segment load
-  // were decoded with the old state, which is only wrong when the bases were equal and now differ.
-  wire fin_redir_c = fin_redir_q || (noyng_q && dses_save_q && !seg_ds_eq_es_out);
+  logic [5:0] sd_q;            // segment registers changed here that the segment file of the backend has not taken over yet
+  assign seg_dirty = sd_q;
 
   // Helper to assemble unaligned read data from m_lo_rdata_q & mem_rdata
   function automatic logic [31:0] merge_rd(input logic [31:0] lo, input logic [31:0] hi, input logic [1:0] off, input logic [2:0] sz);
@@ -698,6 +784,7 @@ module sys_unit #(
       nmi_prev_q     <= 1'b0;
       hlt_sleep_q    <= 1'b0;
       // Default reset segment caches (80386 Real Mode; overridden by init_we or !sys_mode!)
+      sd_q           <= 6'h3F;
       seg_q[SEG_CS]  <= '{sel: 16'hF000, base: 32'hFFFF_0000, limit_raw: 20'h0FFFF,
                           flags: make_seg_flags(4'hB, 1'b1, 2'd0, 1'b1, 1'b0, 1'b0, 1'b1)};
       for (int i = 0; i < 6; i++) begin
@@ -749,9 +836,12 @@ module sys_unit #(
       m_supv_q       <= 1'b0;
       tl_v           <= '0;
       tl_rr_q        <= 2'd0;
+      stk2_q         <= 1'b0;
+      m_pair_q       <= 1'b0;
+      m_got2_q       <= 1'b0;
+      mem_be_hi      <= 4'd0;
+      mem_wdata_hi   <= 32'd0;
       desc64_q       <= 1'b0;
-      noyng_q        <= 1'b0;
-      dses_save_q    <= 1'b0;
       m_lo_paddr_q   <= 32'd0;
       m_hi_paddr_q   <= 32'd0;
       mmu_flush_all    <= 1'b0;
@@ -806,6 +896,19 @@ module sys_unit #(
       done_inval_uc  <= 1'b0;
       done_flush_bpu <= 1'b0;
       done_set_halt  <= 1'b0;
+      sd_q           <= sd_q & ~seg_sync_ack;
+      mem_wdata_hi   <= m_wdhi_q;
+      mem_be_hi      <= {4{m_pair_q && m_wr_q}};
+      begin
+        logic [4:0] l;
+        l           = stk_sp_q[4:0] + stk_seg_q.base[4:0];
+        pair_push_q <= (!gate_is32_q || ((l[1:0] == 2'd0) && (l[4:2] != 3'd1))) && (stk_seg_q.flags[7] || (|stk_sp_q[15:3]));
+        pair_pop_q  <= (l[1:0] == 2'd0) && (l[4:2] != 3'd7) && (stk_seg_q.flags[7] || !(&stk_sp_q[15:3]));
+      end
+      if (seg_ci_valid) begin
+        seg_q[seg_ci_idx] <= seg_ci_desc;
+        if (seg_ci_idx == SEG_SS) int_shadow_q <= 2'd1;    // no interrupt before the instruction behind MOV / POP SS has retired
+      end
 
       // Optional 1-cycle state injection (86Box JSON harness / snapshot load)
       if (init_we) begin
@@ -817,6 +920,7 @@ module sys_unit #(
         idtr_base_q  <= init_idtr_base;
         idtr_lim_q   <= init_idtr_lim;
         for (int i = 0; i < 6; i++) seg_q[i] <= init_segs[i];
+        sd_q <= 6'h3F;
         ldtr_q       <= init_ldtr;
         tr_q         <= init_tr;
         cpl_q        <= (!init_cr0[0]) ? 2'd0 : (init_eflags[17] ? 2'd3 : init_segs[SEG_CS].sel[1:0]);
@@ -865,9 +969,10 @@ module sys_unit #(
               fin_bpu_q      <= 1'b0;
               fin_halt_q     <= 1'b0;
               fin_eip_q      <= req_next_pc;
-              noyng_q        <= req_no_younger;
-              dses_save_q    <= seg_ds_eq_es_out;
               desc64_q       <= 1'b0;
+              stk2_q         <= 1'b0;
+              m_pair_q       <= 1'b0;
+              m_got2_q       <= 1'b0;
               last_faulted_q <= 1'b0;
               in_fault_q     <= 1'b0;
               fault_cnt_q    <= 2'd0;
@@ -1375,15 +1480,14 @@ module sys_unit #(
                   // Real / V86 Mode: update selector & base = sel<<4 (preserve RM limit/flags!)
                   seg_q[aux_sel_q].sel  <= sel;
                   seg_q[aux_sel_q].base <= {12'd0, sel, 4'd0};
-                  if (aux_sel_q == SEG_SS) int_shadow_q <= noyng_q ? 2'd2 : 2'd1; // non-flushing: own retire pulse counts too
+                  sd_q[aux_sel_q]       <= 1'b1;
+                  if (aux_sel_q == SEG_SS) int_shadow_q <= 2'd1;
                   if (op_q == SYS_LOAD_FAR) begin
                     wb_gpr_we   <= 1'b1;
                     wb_gpr_idx  <= treg_q;
                     wb_gpr_data <= op32_q ? v1_q : {arch_gpr[treg_q][31:16], v1_q[15:0]};
                   end
-                  fin_redir_q <= !noyng_q &&
-                                 ((aux_sel_q == SEG_SS) || (op_q == SYS_LOAD_FAR) ||
-                                  (sel != seg_q[aux_sel_q].sel) || ({12'd0, sel, 4'd0} != seg_q[aux_sel_q].base));
+                  fin_redir_q <= 1'b1;
                   st_q        <= S_FINISH;
                 end else if (sel[15:2] == 14'd0) begin
                   if (aux_sel_q == SEG_SS) begin
@@ -1396,12 +1500,13 @@ module sys_unit #(
                     seg_desc_t nul_d;
                     nul_d = '{sel: sel, base: 32'd0, limit_raw: 20'd0, flags: 16'd0};
                     seg_q[aux_sel_q] <= nul_d;
+                    sd_q[aux_sel_q]  <= 1'b1;
                     if (op_q == SYS_LOAD_FAR) begin
                       wb_gpr_we   <= 1'b1;
                       wb_gpr_idx  <= treg_q;
                       wb_gpr_data <= op32_q ? v1_q : {arch_gpr[treg_q][31:16], v1_q[15:0]};
                     end
-                    fin_redir_q <= !noyng_q && ((op_q == SYS_LOAD_FAR) || (nul_d != seg_q[aux_sel_q]));
+                    fin_redir_q <= 1'b1;
                     st_q        <= S_FINISH;
                   end
                 end else begin
@@ -1440,6 +1545,7 @@ module sys_unit #(
                   end else begin
                     seg_q[SEG_CS].sel  <= v2_q[15:0];
                     seg_q[SEG_CS].base <= {12'd0, v2_q[15:0], 4'd0};
+                    sd_q[SEG_CS]       <= 1'b1;
                     fin_eip_q          <= op32_q ? v1_q : {16'd0, v1_q[15:0]};
                     fin_redir_q        <= 1'b1;
                     st_q               <= S_FINISH;
@@ -1474,6 +1580,17 @@ module sys_unit #(
                   seq_step_q <= 5'd0; // 0: pop EIP, 1: pop CS, (2: pop EFLAGS for IRET)
                   stk_ret_q  <= S_RETF_POP_SEQ;
                   st_q       <= S_POP_WAIT;
+                  if (is_mem_q) begin
+                    // Load uops of the same instruction have read EIP (v1) and CS (v2)
+                    logic [31:0] sz2;
+                    sz2          = op32_q ? 32'd8 : 32'd4;
+                    stk_sp_q     <= seg_q[SEG_SS].flags[7] ? (cur_esp_q + sz2) : {cur_esp_q[31:16], cur_esp_q[15:0] + sz2[15:0]};
+                    tgt_eip_q    <= op32_q ? v1_q : {16'd0, v1_q[15:0]};
+                    tgt_cs_sel_q <= v2_q[15:0];
+                    m_rdata_q    <= {16'd0, v2_q[15:0]};
+                    seq_step_q   <= (op_q == SYS_IRET) ? 5'd2 : 5'd1;
+                    if (op_q == SYS_FAR_RET) st_q <= S_RETF_POP_SEQ;
+                  end
                 end
               end
 
@@ -1800,6 +1917,8 @@ module sys_unit #(
               st_q      <= desc_ret_q;
             end else if (mem_ack) begin
               desc64_q     <= 1'b0;
+              m_pair_q     <= 1'b0;
+              m_rdata2_q   <= mem_rdata_hi;
               m_lo_rdata_q <= mem_rdata;
               if (m_cross_c) begin
                 st_q <= S_MEM_HI_GO;
@@ -1923,11 +2042,12 @@ module sys_unit #(
               mem_ret_q <= S_DESC_HI;
               if (dc_hit) begin
                 desc64_q  <= 1'b0;
-                d_lo_q    <= dc_rd[31:0];
-                m_rdata_q <= dc_rd[63:32];
+                d_lo_q    <= dcs_rd[31:0];
+                m_rdata_q <= dcs_rd[63:32];
                 st_q      <= desc_ret_q;
               end else begin
-                desc64_q  <= (tbase[2:0] == 3'd0);
+                // One access if the 8 bytes lie in one cache line (the GDT of Windows 98 is only 4-byte aligned)
+                desc64_q  <= (tbase[1:0] == 2'd0) && ((tbase[4:2] + {idx_b[4:3], 1'b0}) != 3'd7);
                 m_supv_q  <= 1'b1;
                 st_q      <= S_MEM_GO;
               end
@@ -1960,25 +2080,33 @@ module sys_unit #(
           // ==================================================================
           S_PUSH_WAIT: begin
             logic [31:0] sz, nsp, eff_sp;
-            sz        = stk_is32_q ? 32'd4 : 32'd2;
+            sz        = (stk2_q && pair_push_q) ? (stk_is32_q ? 32'd8 : 32'd4) : (stk_is32_q ? 32'd4 : 32'd2);
             nsp       = stk_seg_q.flags[7] ? (stk_sp_q - sz) : {stk_sp_q[31:16], stk_sp_q[15:0] - sz[15:0]};
             eff_sp    = stk_seg_q.flags[7] ? nsp : {16'd0, nsp[15:0]};
             // When pushing to Ring-0 TSS SS0 from V86 (cross_priv_q==1), check SS0 under PM rules (!vm)!
             // The limit check is registered this cycle and evaluated in S_MEM_GO (0 extra cycles).
-            m_wdata_q      <= stk_val_q;
+            m_wdata_q      <= !(stk2_q && pair_push_q) ? stk_val_q : stk_is32_q ? stk_val2_q : {stk_val_q[15:0], stk_val2_q[15:0]};
+            m_wdhi_q       <= stk_val_q;
+            m_pair_q       <= stk2_q && pair_push_q && stk_is32_q;
             seg_chk_done_q <= 1'b1;
             stk_sp_q       <= nsp;
             m_wr_q         <= 1'b1;
             m_addr_q       <= stk_seg_q.base + eff_sp;
-            m_size_q       <= stk_is32_q ? 3'd4 : 3'd2;
+            m_size_q       <= (stk_is32_q || (stk2_q && pair_push_q)) ? 3'd4 : 3'd2;
             m_supv_q       <= (stk_seg_q.flags[10:9] != 2'd3);
-            mem_ret_q      <= stk_ret_q;
+            // Two elements that cannot be written together: come back for the second one
+            mem_ret_q      <= (stk2_q && !pair_push_q) ? S_PUSH_WAIT : stk_ret_q;
+            stk_val_q      <= stk_val2_q;
+            stk2_q         <= 1'b0;
             st_q           <= S_MEM_GO;
           end
 
           S_POP_WAIT: begin
             logic [31:0] sz, eff_sp, nsp;
-            sz     = stk_is32_q ? 32'd4 : 32'd2;
+            sz     = (stk2_q && pair_pop_q && stk_is32_q) ? 32'd8 : stk_is32_q ? 32'd4 : 32'd2;
+            m_pair_q <= stk2_q && pair_pop_q && stk_is32_q;
+            m_got2_q <= stk2_q && pair_pop_q && stk_is32_q;
+            stk2_q   <= 1'b0;
             eff_sp = stk_seg_q.flags[7] ? stk_sp_q : {16'd0, stk_sp_q[15:0]};
             nsp    = stk_seg_q.flags[7] ? (stk_sp_q + sz) : {stk_sp_q[31:16], stk_sp_q[15:0] + sz[15:0]};
             seg_chk_done_q <= 1'b1;
@@ -2003,9 +2131,10 @@ module sys_unit #(
             if (!pe_w || vm_w) begin
               seg_q[aux_sel_q].sel  <= sel;
               seg_q[aux_sel_q].base <= {12'd0, sel, 4'd0};
-              if (aux_sel_q == SEG_SS) int_shadow_q <= noyng_q ? 2'd2 : 2'd1;
+              sd_q[aux_sel_q]       <= 1'b1;
+              if (aux_sel_q == SEG_SS) int_shadow_q <= 2'd1;
               cur_esp_q   <= stk_sp_q;
-              fin_redir_q <= !noyng_q;
+              fin_redir_q <= 1'b1;
               st_q        <= S_WRITE_ESP;
             end else if (sel[15:2] == 14'd0) begin
               if (aux_sel_q == SEG_SS) begin
@@ -2015,8 +2144,9 @@ module sys_unit #(
                 st_q <= S_VEC_START;
               end else begin
                 seg_q[aux_sel_q] <= '{sel: sel, base: 32'd0, limit_raw: 20'd0, flags: 16'd0};
+                sd_q[aux_sel_q]  <= 1'b1;
                 cur_esp_q   <= stk_sp_q;
-                fin_redir_q <= !noyng_q;
+                fin_redir_q <= 1'b1;
                 st_q        <= S_WRITE_ESP;
               end
             end else begin
@@ -2081,13 +2211,9 @@ module sys_unit #(
 
           S_LOAD_SEG_FIN: begin
             seg_q[aux_sel_q] <= cand_ss_q;
-            // Alone in the ROB (dispatch is held behind segment loads): no younger uop has used the old
-            // segment/ESP, so only a changed SS.B (decode context) still needs the flush.
-            if (aux_sel_q == SEG_SS)
-              int_shadow_q <= (noyng_q && (cand_ss_q.flags[7] == seg_q[SEG_SS].flags[7])) ? 2'd2 : 2'd1;
-            fin_redir_q <= noyng_q ? ((aux_sel_q == SEG_SS) && (cand_ss_q.flags[7] != seg_q[SEG_SS].flags[7]))
-                                   : ((aux_sel_q == SEG_SS) || (op_q == SYS_LOAD_FAR) || upd_esp_q ||
-                                      (cand_ss_q != seg_q[aux_sel_q]));
+            sd_q[aux_sel_q]  <= 1'b1;
+            if (aux_sel_q == SEG_SS) int_shadow_q <= 2'd1;
+            fin_redir_q <= 1'b1;
             if (op_q == SYS_LOAD_FAR) begin
               wb_gpr_we   <= 1'b1;
               wb_gpr_idx  <= treg_q;
@@ -2687,6 +2813,8 @@ module sys_unit #(
             m_addr_q  <= tss_esp_addr_q;
             m_size_q  <= tr_q.flags[15] ? 3'd4 : 3'd2;
             m_supv_q  <= 1'b1;
+            m_pair_q  <= tr_q.flags[15] && (tss_esp_addr_q[1:0] == 2'd0) && (tss_esp_addr_q[4:2] != 3'd7);
+            m_got2_q  <= tr_q.flags[15] && (tss_esp_addr_q[1:0] == 2'd0) && (tss_esp_addr_q[4:2] != 3'd7);
             mem_ret_q <= S_FAR_TSS_ESP;
             st_q      <= S_MEM_GO;
           end
@@ -2699,6 +2827,11 @@ module sys_unit #(
             m_supv_q  <= 1'b1;
             mem_ret_q <= S_FAR_TSS_SS;
             st_q      <= S_MEM_GO;
+            if (m_got2_q) begin
+              m_rdata_q <= m_rdata2_q;
+              m_got2_q  <= 1'b0;
+              st_q      <= S_FAR_TSS_SS;
+            end
           end
 
           S_FAR_TSS_SS: begin
@@ -2755,22 +2888,18 @@ module sys_unit #(
           end
 
           // ---- Unified Push Sequencer (CALL FAR / CALL GATE / INT / EXC!) ----
-          // Steps: 0=GS, 1=FS, 2=DS, 3=ES (v86 only);
-          //        4=old_SS, 5=old_ESP (cross-priv only);
-          //        6=copy gate params (CALL GATE only);
-          //        7=EFLAGS (INT/EXC only);
-          //        8=old_CS; 9=save_eip; 10=err_code (EXC w/ err only); 11=commit!
+          // Steps: 0=GS+FS, 2=DS+ES (v86 only); 4=old SS+ESP (cross-priv only); 6=copy gate params (CALL GATE only);
+          //        7=EFLAGS+CS (INT/EXC only); 8=CS+EIP (calls); 9=EIP (+error code); 10=error code; 11=commit
           S_FAR_PUSH_SEQ: begin
             stk_is32_q <= gate_is32_q;
             stk_ret_q  <= S_FAR_PUSH_SEQ;
             case (seq_step_q)
-              5'd0: begin stk_val_q <= {16'd0, seg_q[SEG_GS].sel}; seq_step_q <= 5'd1; st_q <= S_PUSH_WAIT; end
-              5'd1: begin stk_val_q <= {16'd0, seg_q[SEG_FS].sel}; seq_step_q <= 5'd2; st_q <= S_PUSH_WAIT; end
-              5'd2: begin stk_val_q <= {16'd0, seg_q[SEG_DS].sel}; seq_step_q <= 5'd3; st_q <= S_PUSH_WAIT; end
-              5'd3: begin stk_val_q <= {16'd0, seg_q[SEG_ES].sel}; seq_step_q <= 5'd4; st_q <= S_PUSH_WAIT; end
-              5'd4: begin stk_val_q <= {16'd0, old_ss_sel_q};      seq_step_q <= 5'd5; st_q <= S_PUSH_WAIT; end
-              5'd5: begin
-                stk_val_q  <= cur_esp_q;
+              5'd0: begin stk_val_q <= {16'd0, seg_q[SEG_GS].sel}; stk_val2_q <= {16'd0, seg_q[SEG_FS].sel}; stk2_q <= 1'b1; seq_step_q <= 5'd2; st_q <= S_PUSH_WAIT; end
+              5'd2: begin stk_val_q <= {16'd0, seg_q[SEG_DS].sel}; stk_val2_q <= {16'd0, seg_q[SEG_ES].sel}; stk2_q <= 1'b1; seq_step_q <= 5'd4; st_q <= S_PUSH_WAIT; end
+              5'd4: begin                  // SS, ESP
+                stk_val_q  <= {16'd0, old_ss_sel_q};
+                stk_val2_q <= cur_esp_q;
+                stk2_q     <= 1'b1;
                 seq_step_q <= (is_far_call_q && (gate_pcnt_q != 5'd0)) ? 5'd6 :
                               is_far_call_q ? 5'd8 : 5'd7;
                 st_q       <= S_PUSH_WAIT;
@@ -2798,11 +2927,19 @@ module sys_unit #(
                   end
                 end
               end
-              5'd7: begin stk_val_q <= cur_eflags;            seq_step_q <= 5'd8; st_q <= S_PUSH_WAIT; end
-              5'd8: begin stk_val_q <= {16'd0, old_cs_sel_q}; seq_step_q <= 5'd9; st_q <= S_PUSH_WAIT; end
-              5'd9: begin
-                stk_val_q  <= save_eip_q;
+              5'd7: begin stk_val_q <= cur_eflags; stk_val2_q <= {16'd0, old_cs_sel_q}; stk2_q <= 1'b1; seq_step_q <= 5'd9; st_q <= S_PUSH_WAIT; end   // EFLAGS, CS
+              5'd8: begin                  // CALL: CS, EIP
+                stk_val_q  <= {16'd0, old_cs_sel_q};
+                stk_val2_q <= save_eip_q;
+                stk2_q     <= 1'b1;
                 seq_step_q <= push_err_q ? 5'd10 : 5'd11;
+                st_q       <= S_PUSH_WAIT;
+              end
+              5'd9: begin
+                stk_val_q  <= save_eip_q;           // EIP, error code
+                stk_val2_q <= {16'd0, vec_err_q};
+                stk2_q     <= push_err_q;
+                seq_step_q <= 5'd11;
                 st_q       <= S_PUSH_WAIT;
               end
               5'd10: begin
@@ -2812,8 +2949,10 @@ module sys_unit #(
               end
               default: begin // 11: Commit CS, SS, ESP, EFLAGS, CPL & jump!
                 seg_q[SEG_CS] <= cand_cs_q;
+                sd_q[SEG_CS]  <= 1'b1;
                 if (cross_priv_q) begin
                   seg_q[SEG_SS] <= cand_ss_q;
+                  sd_q[SEG_SS]  <= 1'b1;
                   cpl_q         <= new_cpl_q;
                   if (from_v86_q) begin
                     // Nullify DS/ES/FS/GS on V86 -> Ring 0 transition!
@@ -2821,6 +2960,7 @@ module sys_unit #(
                     seg_q[SEG_ES] <= '0;
                     seg_q[SEG_FS] <= '0;
                     seg_q[SEG_GS] <= '0;
+                    sd_q[SEG_ES] <= 1'b1; sd_q[SEG_DS] <= 1'b1; sd_q[SEG_FS] <= 1'b1; sd_q[SEG_GS] <= 1'b1;
                   end
                 end
                 if (in_fault_q || (!is_far_call_q && (op_q != SYS_FAR_JMP))) begin
@@ -2882,6 +3022,7 @@ module sys_unit #(
                   if (!pe_w || vm_w) begin
                     seg_q[SEG_CS].sel  <= m_rdata_q[15:0];
                     seg_q[SEG_CS].base <= {12'd0, m_rdata_q[15:0], 4'd0};
+                    sd_q[SEG_CS]       <= 1'b1;
                     cur_esp_q          <= sp_adj;
                     fin_eip_q          <= tgt_eip_q;
                     fin_redir_q        <= 1'b1;
@@ -2910,6 +3051,7 @@ module sys_unit #(
                   wb_df_data         <= ne[10];
                   seg_q[SEG_CS].sel  <= tgt_cs_sel_q;
                   seg_q[SEG_CS].base <= {12'd0, tgt_cs_sel_q, 4'd0};
+                  sd_q[SEG_CS]       <= 1'b1;
                   cur_esp_q          <= stk_sp_q;
                   fin_eip_q          <= tgt_eip_q;
                   fin_redir_q        <= 1'b1;
@@ -2918,6 +3060,7 @@ module sys_unit #(
                   // Return from Ring 0 Protected Mode -> Virtual-8086 Mode!
                   to_v86_q   <= 1'b1;
                   seq_step_q <= 5'd3; // pop v_esp, v_ss, v_es, v_ds, v_fs, v_gs!
+                  stk2_q     <= 1'b1;
                   st_q       <= S_POP_WAIT;
                 end else begin
                   to_v86_q <= 1'b0;
@@ -2935,12 +3078,13 @@ module sys_unit #(
               5'd3: begin // outer ESP (for outer-priv RETF/IRET or PM->V86 IRET)
                 new_esp_q  <= m_rdata_q;
                 seq_step_q <= 5'd4;
-                st_q       <= S_POP_WAIT;
+                if (m_got2_q) begin m_rdata_q <= m_rdata2_q; m_got2_q <= 1'b0; end
+                else          st_q <= S_POP_WAIT;
               end
               5'd4: begin // outer SS
                 new_ss_sel_q <= m_rdata_q[15:0];
                 if (to_v86_q) begin
-                  seq_step_q <= 5'd5; st_q <= S_POP_WAIT; // pop ES
+                  seq_step_q <= 5'd5; stk2_q <= 1'b1; st_q <= S_POP_WAIT; // pop ES
                 end else if (m_rdata_q[15:2] == 14'd0) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
@@ -2951,9 +3095,17 @@ module sys_unit #(
                   desc_ret_q <= S_RETF_SS_CHK; st_q <= S_DESC_LO;
                 end
               end
-              5'd5: begin v86_es_q <= m_rdata_q[15:0]; seq_step_q <= 5'd6; st_q <= S_POP_WAIT; end
-              5'd6: begin v86_ds_q <= m_rdata_q[15:0]; seq_step_q <= 5'd7; st_q <= S_POP_WAIT; end
-              5'd7: begin v86_fs_q <= m_rdata_q[15:0]; seq_step_q <= 5'd8; st_q <= S_POP_WAIT; end
+              5'd5: begin
+                v86_es_q <= m_rdata_q[15:0]; seq_step_q <= 5'd6;
+                if (m_got2_q) begin m_rdata_q <= m_rdata2_q; m_got2_q <= 1'b0; end
+                else          st_q <= S_POP_WAIT;
+              end
+              5'd6: begin v86_ds_q <= m_rdata_q[15:0]; seq_step_q <= 5'd7; stk2_q <= 1'b1; st_q <= S_POP_WAIT; end
+              5'd7: begin
+                v86_fs_q <= m_rdata_q[15:0]; seq_step_q <= 5'd8;
+                if (m_got2_q) begin m_rdata_q <= m_rdata2_q; m_got2_q <= 1'b0; end
+                else          st_q <= S_POP_WAIT;
+              end
               default: begin // 8: popped GS -> Enter V86 Mode (x86 SDM: #GP(0) if tempEIP > 0xFFFF!)
                 if (tgt_eip_q[31:16] != 16'd0) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
@@ -2976,6 +3128,7 @@ module sys_unit #(
                   seg_q[SEG_DS] <= mk_rm_seg(v86_ds_q,         1'b0, 1'b1);
                   seg_q[SEG_FS] <= mk_rm_seg(v86_fs_q,         1'b0, 1'b1);
                   seg_q[SEG_GS] <= mk_rm_seg(m_rdata_q[15:0],  1'b0, 1'b1);
+                  sd_q          <= 6'h3F;
                   cur_esp_q     <= new_esp_q;
                   fin_eip_q     <= {16'd0, tgt_eip_q[15:0]};
                   fin_redir_q   <= 1'b1;
@@ -3024,6 +3177,7 @@ module sys_unit #(
                 if (rpl > cpl_q) begin
                   // Outer-privilege return -> pop outer ESP & SS!
                   seq_step_q <= 5'd3;
+                  stk2_q     <= 1'b1;
                   stk_ret_q  <= S_RETF_POP_SEQ;
                   if (!hi[8]) begin desc_ret_q <= S_POP_WAIT; st_q <= S_DESC_ACC_WB; end
                   else        st_q <= S_POP_WAIT;
@@ -3073,6 +3227,7 @@ module sys_unit #(
 
           S_RETF_FIN: begin
             seg_q[SEG_CS] <= cand_cs_q;
+            sd_q[SEG_CS]  <= 1'b1;
             if (is_iret_q) begin
               logic [31:0] ne;
               ne = mask_eflags_update(cur_eflags, new_efl_q, op32_q, 1'b1, 1'b0, cpl_q, iopl_w, 1'b1);
@@ -3086,6 +3241,7 @@ module sys_unit #(
             if (cross_priv_q) begin
               logic [31:0] outer_esp;
               seg_q[SEG_SS] <= cand_ss_q;
+              sd_q          <= 6'h3F;
               cpl_q         <= new_cpl_q;
               // Nullify ES/DS/FS/GS if non-conforming and DPL < new_cpl!
               for (int s = 0; s < 6; s++) begin
@@ -3125,6 +3281,9 @@ module sys_unit #(
             end
 `endif
             is_far_call_q <= 1'b0;
+            m_pair_q      <= 1'b0;
+            m_got2_q      <= 1'b0;
+            stk2_q        <= 1'b0;
             old_cs_sel_q  <= seg_q[SEG_CS].sel;
             old_ss_sel_q  <= seg_q[SEG_SS].sel;
             if (in_fault_q) begin
@@ -3723,7 +3882,7 @@ module sys_unit #(
             wb_gpr_idx  <= 3'd4; // ESP
             wb_gpr_data <= cur_esp_q;
             done           <= 1'b1;
-            done_redirect  <= fin_redir_c;
+            done_redirect  <= fin_redir_q;
             done_eip       <= fin_eip_q;
             done_inval_uc  <= fin_inval_q;
             done_flush_bpu <= fin_bpu_q;
@@ -3763,7 +3922,7 @@ module sys_unit #(
 
           S_FINISH: begin
             done           <= 1'b1;
-            done_redirect  <= fin_redir_c;
+            done_redirect  <= fin_redir_q;
             done_eip       <= fin_eip_q;
             done_inval_uc  <= fin_inval_q;
             done_flush_bpu <= fin_bpu_q;
@@ -3778,4 +3937,63 @@ module sys_unit #(
     end
   end
 
+endmodule
+
+// Direct-mapped cache of code / data descriptors for sys_unit. An entry becomes valid when `fin` reports the page slot and the line of the
+// last fill; it dies with its page slot or when a store hits its line.
+module desc_cache #(parameter int N = 64, parameter int IB = 6, parameter bit HASH = 1'b1) (
+  input  logic        clk,
+  input  logic        clr,
+  input  logic [15:0] sel,
+  output logic        hit,
+  output logic [63:0] desc,
+  input  logic        fill,
+  input  logic [15:0] fill_sel,
+  input  logic [63:0] fill_desc,
+  input  logic        fin,
+  input  logic [2:0]  fin_slot,
+  input  logic [6:0]  fin_of,
+  input  logic        die,
+  input  logic [2:0]  die_slot,
+  input  logic        k_all,
+  input  logic [7:0]  k_hit,
+  input  logic [6:0]  k_of,
+  output logic        killed
+);
+  localparam int TB = 13 - IB + 1;           // rest of the selector index, TI
+  (* ram_style = "distributed" *) logic [TB+63:0] mem [0:N-1];
+  logic [N-1:0]  v_q, kill;
+  logic [2:0]    sl_q [0:N-1];
+  logic [6:0]    of_q [0:N-1];
+  logic          fb_q;                       // a fill of this cache is waiting for `fin`
+  logic [IB-1:0] fx_q;
+`ifdef SIMULATION
+  initial for (int e = 0; e < N; e++) mem[e] = '0;
+`endif
+  function automatic logic [IB-1:0] ix(input logic [15:0] s);
+    return s[3 +: IB] ^ (HASH ? IB'(s[15:3+IB]) : IB'(0));
+  endfunction
+  function automatic logic [TB-1:0] tag(input logic [15:0] s);
+    return {s[15:3+IB], s[2]};
+  endfunction
+  wire [TB+63:0] rd = mem[ix(sel)];
+  assign hit  = v_q[ix(sel)] && (rd[64 +: TB] == tag(sel));
+  assign desc = rd[63:0];
+  always_comb
+    for (int e = 0; e < N; e++) kill[e] = v_q[e] && (k_all || (k_hit[sl_q[e]] && (k_of == of_q[e])));
+  assign killed = |kill;
+  always_ff @(posedge clk) begin
+    if (fill) begin
+      mem[ix(fill_sel)] <= {tag(fill_sel), fill_desc};
+      fx_q              <= ix(fill_sel);
+    end
+    fb_q <= !clr && (fill || (fb_q && !fin));
+    for (int e = 0; e < N; e++)
+      if (clr || kill[e] || (die && (sl_q[e] == die_slot)) || (fill && (ix(fill_sel) == IB'(e)))) v_q[e] <= 1'b0;
+      else if (fin && fb_q && (fx_q == IB'(e)))                                                   v_q[e] <= 1'b1;
+    if (fin && fb_q) begin
+      sl_q[fx_q] <= fin_slot;
+      of_q[fx_q] <= fin_of;
+    end
+  end
 endmodule

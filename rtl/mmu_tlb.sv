@@ -46,6 +46,7 @@ module mmu_tlb (
   output logic [15:0] if_pf_err,
 
   // Port 2 & 3: Dual-Port D-TLB Lookup (0-cycle combinational for EXM Load & Store)
+  input  logic        d_ld_en,        // a load is in the address stage (d_ld_vaddr is stale otherwise): only for the replacement bits
   input  logic [31:0] d_ld_vaddr,
   input  logic        d_ld_cross,
   output logic        d_ld_ok,        // 1 -> d_ld_paddr (& d_ld_pfn1 if cross) ready!
@@ -53,6 +54,7 @@ module mmu_tlb (
   output logic [19:0] d_ld_pfn1,
   output logic [19:0] d_ld_pfn_p1,    // pre-added PFN+1 (kills post-TLB 28b/20b CARRY8!)
 
+  input  logic        d_st_en,
   input  logic [31:0] d_st_vaddr,
   input  logic        d_st_cross,
   output logic        d_st_ok,        // 1 -> d_st_paddr (& d_st_pfn1 if cross) ready (incl. D=1)!
@@ -472,8 +474,8 @@ module mmu_tlb (
       lh_w_q <= 1'b0; sh_w_q <= 1'b0; ih_w_q <= 1'b0;
       lh_i_q <= '0;   sh_i_q <= '0;   ih_i_q <= '0;
     end else begin
-      lh_v_q <= pg_en && (ld_h0 || ld_h1); lh_w_q <= ld_h1; lh_i_q <= d_ld_vaddr[12 +: L1T_BITS];
-      sh_v_q <= pg_en && (st_h0 || st_h1); sh_w_q <= st_h1; sh_i_q <= d_st_vaddr[12 +: L1T_BITS];
+      lh_v_q <= pg_en && d_ld_en && (ld_h0 || ld_h1); lh_w_q <= ld_h1; lh_i_q <= d_ld_vaddr[12 +: L1T_BITS];
+      sh_v_q <= pg_en && d_st_en && (st_h0 || st_h1); sh_w_q <= st_h1; sh_i_q <= d_st_vaddr[12 +: L1T_BITS];
       ih_v_q <= pg_en && (if_h0 || if_h1); ih_w_q <= if_h1; ih_i_q <= if_vaddr[12 +: L1T_BITS];
       if (lh_v_q) dt_lru_q[lh_i_q] <= !lh_w_q;
       if (sh_v_q) dt_lru_q[sh_i_q] <= !sh_w_q;

@@ -14,7 +14,7 @@ module x87_fpu (
   input  logic                             clk,
   input  logic                             rst,
   input  logic                             flush,
-  input  logic [x86_k62_pkg::ROB_SIZE-1:0] flush_mask,
+  input  x86_k62_pkg::flush_rng_t flush_rng,
 
   // Pipe 0 Issue Interface (from IQ_FP0: ADD/SUB/MOV/CONST/CHS/ABS/CMP/FNSTSW)
   input  logic                             req0_valid,
@@ -263,7 +263,7 @@ module x87_fpu (
       misc_wb <= '0;
     end else begin
       misc_wb <= '0;
-      if (is_misc_req && !(flush && flush_mask[req0_rob_idx])) begin
+      if (is_misc_req && !(flush && rob_fl(flush_rng, req0_rob_idx))) begin
         misc_wb.valid        <= 1'b1;
         misc_wb.rob_idx      <= req0_rob_idx;
         misc_wb.fprd         <= req0_fprd;
@@ -411,7 +411,7 @@ module x87_fpu (
       add_wb.fpcc <= '0; add_wb.fpcc_dst <= '0; add_wb.prd <= '0; add_wb.idata <= '0; add_wb.prd2 <= '0; add_wb.idata2 <= '0;
     end else begin
       // Stage 1: classify + compare + parallel Far align / Close exact sub
-      a1.valid   <= is_add_req && !(flush && flush_mask[req0_rob_idx]);
+      a1.valid   <= is_add_req && !(flush && rob_fl(flush_rng, req0_rob_idx));
       a1.rob_idx <= req0_rob_idx; a1.fprd <= req0_fprd; a1.fprd_en <= req0_fprd_en;
       a1.pc      <= pc0_mode;     a1.rc   <= rc0_mode;
       a1_spec    <= 1'b0;         a1_sval <= 80'd0;
@@ -435,7 +435,7 @@ module x87_fpu (
       a1_exp        <= {1'b0, a_ge ? a_ea : a_eb};
 
       // Stage 2: fully normalized a2_sig & a2_exp ready at t=0 of Stage 3!
-      a2      <= a1; a2.valid <= a1.valid && !(flush && flush_mask[a1.rob_idx]);
+      a2      <= a1; a2.valid <= a1.valid && !(flush && rob_fl(flush_rng, a1.rob_idx));
       a2_spec <= a1_spec; a2_sval <= a1_sval;
       a2_sgn  <= a1_sgn;  a2_zsgn <= a1_zsgn;
       a2_zero <= a1_close ? (a1_close_diff == 65'd0) : (a2_sum_c == 68'd0);
@@ -444,7 +444,7 @@ module x87_fpu (
 
       // Stage 3: pure-FF round_ext80 ONLY (0 barrel shift & 0 sync-reset on 80b fdata!)
       add_wb.valid <= 1'b0;
-      if (a2.valid && !(flush && flush_mask[a2.rob_idx])) begin
+      if (a2.valid && !(flush && rob_fl(flush_rng, a2.rob_idx))) begin
         add_wb.valid   <= 1'b1;
         add_wb.rob_idx <= a2.rob_idx;
         add_wb.fprd    <= a2.fprd;
@@ -478,7 +478,7 @@ module x87_fpu (
     if (rst) begin
       mx1_wb <= '0;
     end else begin
-      mx1_wb.valid   <= is_mx1_req && !(flush && flush_mask[req1_rob_idx]);
+      mx1_wb.valid   <= is_mx1_req && !(flush && rob_fl(flush_rng, req1_rob_idx));
       mx1_wb.rob_idx <= req1_rob_idx;
       mx1_wb.fprd    <= req1_fprd;
       mx1_wb.fprd_en <= req1_fprd_en;
@@ -521,7 +521,7 @@ module x87_fpu (
       mul_wb.fpcc <= '0; mul_wb.fpcc_dst <= '0; mul_wb.prd <= '0; mul_wb.idata <= '0; mul_wb.prd2 <= '0; mul_wb.idata2 <= '0;
     end else begin
       // Stage 1: 12 single-cycle DSP48E2 22x16 multiplies + special cases
-      m1.valid   <= is_mul_req && !(flush && flush_mask[req1_rob_idx]);
+      m1.valid   <= is_mul_req && !(flush && rob_fl(flush_rng, req1_rob_idx));
       m1.rob_idx <= req1_rob_idx; m1.fprd <= req1_fprd; m1.fprd_en <= req1_fprd_en;
       m1.pc      <= pc1_mode;     m1.rc   <= rc1_mode;
       m1_sgn     <= f1_fa[79] ^ f1_fb[79];
@@ -552,7 +552,7 @@ module x87_fpu (
       if (is_mmxm_req) m1_spec <= 1'b1;
 
       // Stage 2: CSA + 128b add + normalize bit 127/126 + GRS
-      m2 <= m1; m2.valid <= m1.valid && !(flush && flush_mask[m1.rob_idx]);
+      m2 <= m1; m2.valid <= m1.valid && !(flush && rob_fl(flush_rng, m1.rob_idx));
       m2_spec <= m1_spec; m2_sval <= m1_mx ? {16'hFFFF, mxm_y} : m1_sval; m2_sgn <= m1_sgn;
       if (m1_prod[127]) begin
         m2_exp <= m1_exp + 17'sd1;
@@ -564,7 +564,7 @@ module x87_fpu (
 
       // Stage 3: round & output (0 sync-reset on 80b mul_wb.fdata!)
       mul_wb.valid <= 1'b0;
-      if (m2.valid && !(flush && flush_mask[m2.rob_idx])) begin
+      if (m2.valid && !(flush && rob_fl(flush_rng, m2.rob_idx))) begin
         mul_wb.valid   <= 1'b1;
         mul_wb.rob_idx <= m2.rob_idx;
         mul_wb.fprd    <= m2.fprd;
@@ -653,8 +653,8 @@ module x87_fpu (
   logic [3:0]  trans_fpcc;
   logic [15:0] trans_rnd_exp;
   logic [66:0] trans_rnd_grs;
-  wire         trans_start = (ds_st == DS_IDLE) && is_p1_trans_req && !(flush && flush_mask[req1_rob_idx]);
-  wire         trans_abort = (ds_st == DS_TRANS) && flush && flush_mask[ds_meta.rob_idx];
+  wire         trans_start = (ds_st == DS_IDLE) && is_p1_trans_req && !(flush && rob_fl(flush_rng, req1_rob_idx));
+  wire         trans_abort = (ds_st == DS_TRANS) && flush && rob_fl(flush_rng, ds_meta.rob_idx);
 
   x87_trans u_trans (
     .clk(clk), .rst(rst), .abort(trans_abort),
@@ -869,7 +869,7 @@ module x87_fpu (
 
       case (ds_st)
         DS_IDLE: begin
-          if (is_p1_trans_req && !(flush && flush_mask[req1_rob_idx])) begin
+          if (is_p1_trans_req && !(flush && rob_fl(flush_rng, req1_rob_idx))) begin
             ds_meta.valid     <= 1'b1;
             ds_meta.rob_idx   <= req1_rob_idx;
             ds_meta.fprd      <= req1_fprd;
@@ -879,7 +879,7 @@ module x87_fpu (
             ds_fpcc_dst_q     <= req1_fpcc_dst;
             ds_fp_writes_cc_q <= req1_fp_writes_cc;
             ds_st             <= DS_TRANS;
-          end else if (is_p1_misc_req && !(flush && flush_mask[req1_rob_idx])) begin
+          end else if (is_p1_misc_req && !(flush && rob_fl(flush_rng, req1_rob_idx))) begin
             ds_meta.valid   <= 1'b1;
             ds_meta.rob_idx <= req1_rob_idx;
             ds_meta.fprd    <= req1_fprd;
@@ -890,7 +890,7 @@ module x87_fpu (
             ds_misc_b       <= f1_fb;
             ds_misc_cc      <= req1_cc[1:0];
             ds_st           <= DS_MISC_UNP;
-          end else if ((is_div_req || is_sqrt_req) && !(flush && flush_mask[req1_rob_idx])) begin
+          end else if ((is_div_req || is_sqrt_req) && !(flush && rob_fl(flush_rng, req1_rob_idx))) begin
             ds_meta.valid   <= 1'b1;
             ds_meta.rob_idx <= req1_rob_idx;
             ds_meta.fprd    <= req1_fprd;
@@ -967,7 +967,7 @@ module x87_fpu (
         end
 
         DS_TRANS: begin
-          if (flush && flush_mask[ds_meta.rob_idx]) begin
+          if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) begin
             ds_st <= DS_IDLE;
           end else if (trans_done) begin
             if (trans_need_rnd) begin
@@ -996,7 +996,7 @@ module x87_fpu (
         end
 
         DS_MISC_UNP: begin
-          if (flush && flush_mask[ds_meta.rob_idx]) begin
+          if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) begin
             ds_st <= DS_IDLE;
           end else begin
             // Share sub_lz/sub_norm & misc_rsh_out (-2.0K LUTs, 0 extra cycles!)
@@ -1014,7 +1014,7 @@ module x87_fpu (
         end
 
         DS_MISC_FRND: begin
-          if (flush && flush_mask[ds_meta.rob_idx]) begin
+          if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) begin
             ds_st <= DS_IDLE;
           end else begin
             logic [63:0] im;
@@ -1035,7 +1035,7 @@ module x87_fpu (
 
         DS_MISC: begin
           ds_st <= DS_IDLE;
-          if (!(flush && flush_mask[ds_meta.rob_idx])) begin
+          if (!(flush && rob_fl(flush_rng, ds_meta.rob_idx))) begin
             logic [79:0] mres;
             logic        sa;
             logic [63:0] ma_norm;
@@ -1106,7 +1106,7 @@ module x87_fpu (
         end
 
         DS_SUBNORM: begin
-          if (flush && flush_mask[ds_meta.rob_idx]) ds_st <= DS_IDLE;
+          if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
           else if (!ds_ash[63]) begin
             ds_ash <= {1'b0, sub_norm};
             ds_exp <= ds_exp - $signed({12'b0, sub_lz});
@@ -1119,7 +1119,7 @@ module x87_fpu (
         end
 
         DS_SUB_ROM: begin
-          if (flush && flush_mask[ds_meta.rob_idx]) ds_st <= DS_IDLE;
+          if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
           else if (!ds_is_sqrt) begin
             logic a_lt_b;
             a_lt_b      = (ds_ash[63:0] < ds_b);
@@ -1142,11 +1142,11 @@ module x87_fpu (
 
         DS_LUT1: begin
           // DSP48E2 PREG latches ds_lut_p1hi_q / p1lo_q / p2_q & ds_lut_c0_q unconditionally!
-          ds_st <= (flush && flush_mask[ds_meta.rob_idx]) ? DS_IDLE : DS_LUT2;
+          ds_st <= (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ? DS_IDLE : DS_LUT2;
         end
 
         DS_LUT2: begin
-          if (flush && flush_mask[ds_meta.rob_idx]) ds_st <= DS_IDLE;
+          if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
           else if (!ds_is_sqrt) begin
             // FDIV 1-Iter Goldschmidt: N1=(A_sh<<3)*(r0<<31)>>66, D1=(B<<3)*(r0<<31)>>66 (35b!)
             ds_r0_q <= lut_r0;
@@ -1165,9 +1165,9 @@ module x87_fpu (
         end
 
         // ---- FDIV 1-Iteration Goldschmidt (9c miss / 6c rcache hit -> <=1 ULP pre-rem!) ----
-        DS_DIV1_M1: ds_st <= (flush && flush_mask[ds_meta.rob_idx]) ? DS_IDLE : DS_DIV1_M2;
+        DS_DIV1_M1: ds_st <= (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ? DS_IDLE : DS_DIV1_M2;
         DS_DIV1_M2: begin
-          if (flush && flush_mask[ds_meta.rob_idx]) ds_st <= DS_IDLE;
+          if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
           else begin
             logic [67:0] f1;
             f1    = Q66_TWO - gb_q66;
@@ -1176,9 +1176,9 @@ module x87_fpu (
             ds_st <= DS_DIV2_M1;
           end
         end
-        DS_DIV2_M1: ds_st <= (flush && flush_mask[ds_meta.rob_idx]) ? DS_IDLE : DS_DIV2_M2;
+        DS_DIV2_M1: ds_st <= (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ? DS_IDLE : DS_DIV2_M2;
         DS_DIV2_M2: begin
-          if (flush && flush_mask[ds_meta.rob_idx]) ds_st <= DS_IDLE;
+          if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
           else begin
             if (!ds_rc_hit_q) begin
               rc_v[rc_ptr] <= 1'b1;
@@ -1194,18 +1194,18 @@ module x87_fpu (
         end
 
         // ---- FSQRT 1-Iteration Goldschmidt (11c total, -4c vs v5.1 -> <=1 ULP pre-rem!) ----
-        DS_SQ0_M1: ds_st <= (flush && flush_mask[ds_meta.rob_idx]) ? DS_IDLE : DS_SQ0_M2;
+        DS_SQ0_M1: ds_st <= (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ? DS_IDLE : DS_SQ0_M2;
         DS_SQ0_M2: begin
-          if (flush && flush_mask[ds_meta.rob_idx]) ds_st <= DS_IDLE;
+          if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
           else begin
             ds_g  <= ga_q66;
             ga_x  <= ga_q66; ga_y <= ds_h;
             ds_st <= DS_SQP0_M1;
           end
         end
-        DS_SQP0_M1: ds_st <= (flush && flush_mask[ds_meta.rob_idx]) ? DS_IDLE : DS_SQP0_M2;
+        DS_SQP0_M1: ds_st <= (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ? DS_IDLE : DS_SQP0_M2;
         DS_SQP0_M2: begin
-          if (flush && flush_mask[ds_meta.rob_idx]) ds_st <= DS_IDLE;
+          if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
           else begin
             logic [67:0] f0;
             f0    = Q66_ONE_5 - ga_q66;
@@ -1215,9 +1215,9 @@ module x87_fpu (
             ds_st <= DS_SQ1_M1;
           end
         end
-        DS_SQ1_M1: ds_st <= (flush && flush_mask[ds_meta.rob_idx]) ? DS_IDLE : DS_SQ1_M2;
+        DS_SQ1_M1: ds_st <= (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ? DS_IDLE : DS_SQ1_M2;
         DS_SQ1_M2: begin
-          if (flush && flush_mask[ds_meta.rob_idx]) ds_st <= DS_IDLE;
+          if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
           else begin
             ds_inv_q <= {gb_q66[66:0], 1'b0}; // 2*H1 = 1/sqrt(x) in Q2.66 (exact format of rc_r!)
             ds_qcand <= cand_q65;
@@ -1228,9 +1228,9 @@ module x87_fpu (
         end
 
         // ---- Shared Exact Remainder Check (2-stage pipelined!) & Final ext80 Round ----
-        DS_REM_M1: ds_st <= (flush && flush_mask[ds_meta.rob_idx]) ? DS_IDLE : DS_REM_M2;
+        DS_REM_M1: ds_st <= (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ? DS_IDLE : DS_REM_M2;
         DS_REM_M2: begin
-          if (flush && flush_mask[ds_meta.rob_idx]) ds_st <= DS_IDLE;
+          if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
           else begin
             ds_rem69_q <= rem69_c;
             ds_uf_q    <= (ds_exp <= 18'sd0);
@@ -1238,7 +1238,7 @@ module x87_fpu (
           end
         end
         DS_REM_ADJ: begin
-          if (flush && flush_mask[ds_meta.rob_idx]) ds_st <= DS_IDLE;
+          if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
           else begin
             ds_quot           <= rem_q_out;
             ds_sticky_q       <= rem_sticky_out;
@@ -1250,7 +1250,7 @@ module x87_fpu (
 
         DS_ROUND: begin
           ds_st <= DS_IDLE;
-          if (!(flush && flush_mask[ds_meta.rob_idx])) begin
+          if (!(flush && rob_fl(flush_rng, ds_meta.rob_idx))) begin
             logic [66:0] grs;
             logic [79:0] ds_rnd;
             ds_wb.valid        <= 1'b1;
@@ -1444,7 +1444,7 @@ module x87_fpu (
     if (rst) begin
       pk1_valid <= 1'b0; pk2_valid <= 1'b0; pack_wb <= '0;
     end else begin
-      pk1_valid    <= is_pack_req && !(flush && flush_mask[req1_rob_idx]);
+      pk1_valid    <= is_pack_req && !(flush && rob_fl(flush_rng, req1_rob_idx));
       pk1_fmt      <= req1_cc[2:0]; pk1_rc <= rc1_mode; pk1_val <= f1_fa;
       pk1_e_unb    <= pk0_e_unb;    pk1_e_biased <= pk0_e_biased;
       pk1_rsh_int  <= pk0_rsh_int;  pk1_rsh_fp   <= pk0_rsh_fp;
@@ -1452,7 +1452,7 @@ module x87_fpu (
       pk1_prd     <= req1_prd;  pk1_prd_en  <= req1_prd_en;
       pk1_prd2    <= req1_prd2; pk1_prd2_en <= req1_prd2_en;
 
-      pk2_valid   <= pk1_valid && !(flush && flush_mask[pk1_rob]);
+      pk2_valid   <= pk1_valid && !(flush && rob_fl(flush_rng, pk1_rob));
       pk2_fmt     <= pk1_fmt; pk2_rc <= pk1_rc; pk2_rob <= pk1_rob;
       pk2_prd     <= pk1_prd;  pk2_prd_en  <= pk1_prd_en;
       pk2_prd2    <= pk1_prd2; pk2_prd2_en <= pk1_prd2_en;
@@ -1462,7 +1462,7 @@ module x87_fpu (
       pk2_odd     <= p2_odd;   pk2_g       <= p2_g; pk2_st <= p2_st;
 
       pack_wb <= '0;
-      if (pk2_valid && !(flush && flush_mask[pk2_rob])) begin
+      if (pk2_valid && !(flush && rob_fl(flush_rng, pk2_rob))) begin
         pack_wb.valid   <= 1'b1;
         pack_wb.rob_idx <= pk2_rob;
         pack_wb.prd     <= pk2_prd;  pack_wb.prd_en  <= pk2_prd_en;  pack_wb.idata  <= p3_res[31:0];
@@ -1484,9 +1484,9 @@ module x87_fpu (
   logic [1:0] wb1_head, wb1_tail;
 
   // Flush gating kept ONLY on skid-FIFO pushes (u_be already flush-gates fp_wb0/fp_wb1!)
-  wire p0_misc_v = misc_wb.valid && !(flush && flush_mask[misc_wb.rob_idx]);
-  wire p1_mx_v   = mx1_wb.valid  && !(flush && flush_mask[mx1_wb.rob_idx]);
-  wire p1_ds_v   = ds_wb.valid   && !(flush && flush_mask[ds_wb.rob_idx]);
+  wire p0_misc_v = misc_wb.valid && !(flush && rob_fl(flush_rng, misc_wb.rob_idx));
+  wire p1_mx_v   = mx1_wb.valid  && !(flush && rob_fl(flush_rng, mx1_wb.rob_idx));
+  wire p1_ds_v   = ds_wb.valid   && !(flush && rob_fl(flush_rng, ds_wb.rob_idx));
 
   assign wb0_stall = (wb0_cnt >= 3'd2);
   assign wb1_stall = (wb1_cnt >= 3'd2);
@@ -1552,8 +1552,8 @@ module x87_fpu (
     end else begin
       // Invalidate any flushed entries sitting in skid FIFOs so they cannot leak post-flush!
       for (int i = 0; i < 4; i++) begin
-        if (flush && flush_mask[wb0_q[i].rob_idx]) wb0_q[i].valid <= 1'b0;
-        if (flush && flush_mask[wb1_q[i].rob_idx]) wb1_q[i].valid <= 1'b0;
+        if (flush && rob_fl(flush_rng, wb0_q[i].rob_idx)) wb0_q[i].valid <= 1'b0;
+        if (flush && rob_fl(flush_rng, wb1_q[i].rob_idx)) wb1_q[i].valid <= 1'b0;
       end
 
       // Pipe 0 skid FIFO (add_wb always bypasses directly to fp_wb0!)

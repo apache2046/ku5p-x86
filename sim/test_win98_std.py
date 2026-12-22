@@ -6289,13 +6289,332 @@ idtr:
     print("  PASS  [W32] 8/10-byte operands across scattered / missing pages and at the limit, FBLD / FBSTP, x87 aliases, SALC")
 
 
+# ============================================================================
+# [W33] Renamed segment registers: the same code behind MOV SS / LSS under both stack sizes (uop cache context), descriptors rewritten by
+#       late stores, a GDT that is only 4-byte aligned, FLDCW and segment loads sharing one register pool, precise faults of POP Sreg /
+#       RETF / IRETD at the stack limit, REP MOVSD between segments with different bases that overlap linearly.
+# ============================================================================
+def test_w33_segment_renaming():
+    asm = PM32_PROLOG + r"""
+%define FLT_CNT 0x2C000
+%define FLT_ESP 0x2C004
+%define FLT_ERR 0x2C008
+%define RESUME  0x2C00C
+%define G       0x24004                 ; the GDT in use: dword aligned only, selector 0x18 crosses a cache line
+%macro CHECK 3                          ; operand, expected, code
+    cmp dword %1, %2
+    mov edx, %3
+    jne fail
+%endmacro
+
+start:
+    ENTER_PM32
+    SET_IDT 11, flt_isr
+    SET_IDT 12, flt_isr
+    SET_IDT 13, flt_isr
+    mov dword [FLT_CNT], 0
+    mov esi, gdt
+    mov edi, G
+    mov ecx, 20
+    rep movsd
+    lgdt [gdtr1]
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+
+    ; ---- (A) MOV SS / LSS switch between a 32-bit and a 16-bit stack; the PUSH behind them has the same address in both modes
+    mov esi, 100
+.a: mov ecx, esi
+    and ecx, 1
+    mov ebx, [sstab + ecx*4]            ; 0x10 (B = 1) or 0x38 (B = 0)
+    mov esp, 0x1EF00
+    mov dword [0x1EEFC], 0
+    mov dword [0x0EEFC], 0
+    mov ss, bx
+    push esi                            ; 0x1EEFC or 0x0EEFC
+    pop edi
+    push edi
+    mov eax, esp
+    mov dx, 0x10
+    mov ss, dx
+    cmp eax, 0x1EEFC                    ; ESP[31:16] is kept by a 16-bit stack
+    mov edx, 0x3301
+    jne fail
+    shl ecx, 16
+    xor ecx, 0x1EEFC                    ; the slot that must hold ESI (ECX = 0: B = 1)
+    cmp [ecx], esi
+    mov edx, 0x3302
+    jne fail
+    xor ecx, 0x10000
+    cmp dword [ecx], 0
+    mov edx, 0x3303
+    jne fail
+    dec esi
+    jnz .a
+    mov esi, 60
+.b: mov ecx, esi
+    and ecx, 1
+    mov eax, [sstab + ecx*4]
+    mov dword [0x2D000], 0x1ED00
+    mov [0x2D004], ax
+    mov dword [0x1ECFC], 0
+    mov dword [0x0ECFC], 0
+    lss esp, [0x2D000]
+    push esi
+    mov dx, 0x10
+    mov ss, dx
+    shl ecx, 16
+    xor ecx, 0x1ECFC
+    cmp [ecx], esi
+    mov edx, 0x3304
+    jne fail
+    dec esi
+    jnz .b
+    mov esp, 0x1F000
+
+    ; ---- (B) a descriptor rewritten by a store whose data comes late; the next instruction loads it
+    mov ecx, 64
+.t: mov eax, ecx                        ; tags: dword at 0x50010 + i * 0x100
+    shl eax, 8
+    mov [0x50010 + eax], ecx
+    dec ecx
+    jnz .t
+    mov dx, 0x20
+    mov esi, 64
+.c: mov eax, esi
+    imul eax, eax, 0x01000193
+    imul eax, eax, 0x359C449B           ; the inverse: EAX = ESI again
+    shl eax, 8
+    mov [G + 0x20 + 2], ax
+    mov es, dx
+    mov ecx, [es:0x10]
+    mov fs, dx
+    mov ebx, [fs:0x10]
+    cmp ecx, esi
+    mov edi, 0x3305
+    jne fail2
+    cmp ebx, esi
+    mov edi, 0x3306
+    jne fail2
+    dec esi
+    jnz .c
+
+    ; ---- (C) the descriptor across a cache line
+    mov dword [0x1010], 0x33333333      ; (over the start-up code, no longer used)
+    mov ax, 0x18
+    mov ecx, 8
+.d: mov gs, ax
+    CHECK [gs:0x10], 0x33333333, 0x3307
+    dec ecx
+    jnz .d
+
+    ; ---- (D) FLDCW and segment loads take turns; 1.5 rounded down and up
+    fninit
+    mov word [0x2D010], 0x077F          ; round down
+    mov word [0x2D012], 0x0B7F          ; round up
+    mov dword [0x2D014], 0x3FC00000     ; 1.5
+    xor ebp, ebp
+    mov ax, 0x10
+    mov bx, 0x18
+    mov ecx, 200
+.e: fldcw [0x2D010]
+    mov es, ax
+    fld dword [0x2D014]
+    mov fs, bx
+    frndint
+    mov gs, bx
+    fistp dword [0x2D018]
+    fldcw [0x2D012]
+    mov es, bx
+    fld dword [es:0x2C014]              ; the same 1.5 (base 0x1000)
+    mov gs, ax
+    frndint
+    mov fs, ax
+    fistp dword [0x2D01C]
+    add ebp, [0x2D018]                  ; 1
+    add ebp, [0x2D01C]                  ; 2
+    dec ecx
+    jnz .e
+    fninit
+    cmp ebp, 600
+    mov edx, 0x3308
+    jne fail
+
+    ; ---- (E) precise faults: POP Sreg (not present, beyond the table), far return and IRETD across the stack limit
+    push dword 0x40                     ; not present
+    mov ebx, esp
+    mov dword [RESUME], .f1
+    pop gs
+    mov edx, 0x3309
+    jmp fail
+.f1: cmp esp, ebx
+    mov edx, 0x330A
+    jne fail
+    CHECK [FLT_ERR], 0x40, 0x330B
+    CHECK [FLT_CNT], 1, 0x330C
+    mov dword [esp], 0x104              ; beyond the limit of the LDT (none)
+    mov dword [RESUME], .f2
+    pop fs
+    mov edx, 0x330D
+    jmp fail
+.f2: cmp esp, ebx
+    mov edx, 0x330E
+    jne fail
+    CHECK [FLT_ERR], 0x104, 0x330F
+    pop eax
+    mov dword [0x31068], .f4            ; EIP, CS at the end of the segment 0x30 (limit 0x3106F)
+    mov dword [0x3106C], 0x08
+    mov dword [0x31070], 0x2
+    mov ax, 0x30
+    mov ss, ax
+    mov esp, 0x3106C
+    mov dword [ss:0x3106C], .f3
+    mov dword [RESUME], .f3
+    retf                                ; EIP readable, CS beyond the limit
+    mov edx, 0x3310
+    jmp fail
+.f3: cmp esp, 0x3106C
+    mov edx, 0x3311
+    jne fail
+    CHECK [FLT_CNT], 3, 0x3312
+    mov dword [0x31068], .f4            ; (the fault's frame was here)
+    mov dword [0x3106C], 0x08
+    mov esp, 0x31068
+    retf                                ; the same place, everything inside
+    mov edx, 0x3313
+    jmp fail
+.f4: cmp esp, 0x31070
+    mov edx, 0x3314
+    jne fail
+    mov esp, 0x31068
+    mov dword [RESUME], .f5
+    iretd                               ; EFLAGS beyond the limit
+    mov edx, 0x3315
+    jmp fail
+.f5: cmp esp, 0x31068
+    mov edx, 0x3316
+    jne fail
+    CHECK [FLT_CNT], 4, 0x3317
+    mov ax, 0x10
+    mov ss, ax
+    mov esp, 0x1F000
+
+    ; ---- (F) far calls and returns: 32-bit, RETF n, 16-bit operands
+    mov ecx, 50
+.g: push dword 0x1111
+    push dword 0x2222
+    call 0x08:.fn8
+    cmp esp, 0x1F000
+    mov edx, 0x3318
+    jne fail
+    push word 0x08
+    push word .g2
+    o16 retf
+    mov edx, 0x3319
+    jmp fail
+.g2: cmp esp, 0x1F000
+    mov edx, 0x331A
+    jne fail
+    pushfd
+    push cs
+    call .fni
+    cmp esp, 0x1F000
+    mov edx, 0x331B
+    jne fail
+    dec ecx
+    jnz .g
+    jmp .h
+.fn8: cmp dword [esp + 8], 0x2222
+    mov edx, 0x331C
+    jne fail
+    cmp dword [esp + 4], 0x08
+    mov edx, 0x331D
+    jne fail
+    retf 8
+.fni: iretd
+.h:
+    ; ---- (G) REP MOVSD, DS base 0x50000, ES base 0x1000, destination 8 bytes behind the source: the pattern repeats
+    mov word [G + 0x20 + 2], 0
+    mov dword [0x52000], 0xA1A1A1A1
+    mov dword [0x52004], 0xB2B2B2B2
+    mov ax, 0x18
+    mov es, ax
+    mov ax, 0x20
+    mov ds, ax
+    mov esi, 0x2000                     ; linear 0x52000
+    mov edi, 0x51008                    ; linear 0x52008
+    mov ecx, 64
+    rep movsd
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ecx, 33
+    mov esi, 0x52000
+.i: CHECK [esi], 0xA1A1A1A1, 0x331E
+    CHECK [esi + 4], 0xB2B2B2B2, 0x331F
+    add esi, 8
+    dec ecx
+    jnz .i
+
+    xor edx, edx
+    mov eax, 0xCAFE0033
+    EXIT_OK
+fail2:
+    mov edx, edi
+fail:
+    mov ebp, esp
+    mov ax, 0x10
+    mov ds, ax
+    mov ss, ax
+    mov esp, 0x1F000
+    mov eax, 0xBAD00033
+    EXIT_OK
+
+flt_isr:
+    pop dword [ss:FLT_ERR]
+    push eax
+    mov eax, [ss:RESUME]
+    mov [ss:esp+4], eax
+    pop eax
+    inc dword [ss:FLT_CNT]
+    iretd
+
+align 4
+sstab: dd 0x10, 0x38
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+    dq 0x00CF92001000FFFF           ; 0x18 data, base 0x00001000
+    dq 0x00CF92050000FFFF           ; 0x20 data, base 0x00050000 (rewritten by the test)
+    dq 0x00CF92000000FFFF           ; 0x28
+    dq 0x004392000000106F           ; 0x30 data, limit 0x3106F
+    dq 0x000092000000FFFF           ; 0x38 16-bit stack, base 0, limit 0xFFFF
+    dq 0x00CF12000000FFFF           ; 0x40 not present
+    dq 0
+gdtr:
+    dw 79
+    dd gdt
+gdtr1:
+    dw 79
+    dd G
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w33_segren", asm, max_cycles=900000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0033, f"W33 failed: {regs}\n{out}"
+    print("  PASS  [W33] renamed segment registers: stack size switches, late descriptor stores, shared FPU control pool, precise faults, far returns")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W32) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W33) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -6328,7 +6647,8 @@ def main():
     test_w30_mmx_architecture()
     test_w31_double_shift_cl_behind_imul()
     test_w32_long_operands_and_bcd()
-    print("=== ALL 32/32 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w33_segment_renaming()
+    print("=== ALL 33/33 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

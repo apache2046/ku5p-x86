@@ -29,7 +29,6 @@ module fetch_decode #(
   input  logic                             fpu_trap_fwait, // CR0.TS && CR0.MP -> #NM on FWAIT (9B)
   input  logic                             vm_mode,     // 1=V86 mode (PUSHF/POPF check IOPL)
   input  logic                             tsc_trap,    // 1=CR0.PE && CR4.TSD && CPL!=0 (RDTSC #GP)
-  input  logic                             seg_ds_eq_es, // 1=DS and ES have the same base (4x REP MOVSD fast path)
   input  logic                             pg_en,       // 1=CR0.PG paging enabled
 
   // MMU Fetch Fast uTLB & Non-Speculative Walk Interface
@@ -188,7 +187,7 @@ module fetch_decode #(
   // Local registered mode FFs (all mode bits only change across u_sys/init_we pipeline flushes -> cuts u_sys->u_fe!)
   (* equivalent_register_removal = "no", max_fanout = 32 *) logic fe_cs_d_q;
   (* equivalent_register_removal = "no", max_fanout = 32 *) logic fe_ss_b_q;
-  logic fe_vm_q, fe_tsc_trap_q, fe_fpu_nm_q, fe_fpu_fw_q, fe_ds_eq_es_q;
+  logic fe_vm_q, fe_tsc_trap_q, fe_fpu_nm_q, fe_fpu_fw_q;
   always_ff @(posedge clk) begin
     fe_cs_d_q     <= cs_d_mode;
     fe_ss_b_q     <= ss_b_mode;
@@ -196,7 +195,6 @@ module fetch_decode #(
     fe_tsc_trap_q <= tsc_trap;
     fe_fpu_nm_q   <= fpu_trap_nm;
     fe_fpu_fw_q   <= fpu_trap_fwait;
-    fe_ds_eq_es_q <= seg_ds_eq_es;
   end
   logic [31:0] f1_pc;
   logic        f2_meta_valid;
@@ -448,7 +446,6 @@ module fetch_decode #(
   logic [1:0]  rp_conf [0:15];
   logic        rep_active_q, rep_pred_en_q, rep_pred_bypass_q;
   logic [8:0]  rep_rem_q;
-  logic        rep_dses_q;               // DS.base == ES.base, frozen for the running REP instruction
   logic        rep_rinit_v_q;            // the backend told the exact remaining iteration count
   logic [1:0]  rep_rinit_q;
   logic [2:0]  uc_st_q;
@@ -665,9 +662,7 @@ module fetch_decode #(
   wire         eff_rep_pred = rep_active_q ? rep_pred_en_q : (rep_rinit_v_q || (rp_rd_hit && !rep_pred_bypass_q));
   wire [8:0]   eff_rep_rem  = rep_active_q ? rep_rem_q     : rep_rinit_v_q ? {7'd0, rep_rinit_q} : rp_cnt[rp_rd_idx];
   wire         rep_exit_emit = d2_is_rep && eff_rep_pred && (eff_rep_rem == 9'd0) && (rep_st_q == 2'd0);
-  wire         rep_dses_ok  = rep_active_q ? rep_dses_q : fe_ds_eq_es_q;
   wire         rep_use_4x   = (rep_w == W32) && rep_addr32 && !rep_single_q &&
-                              (!rep_is_copy || (rep_dses_ok && (rep_sseg == SEG_DS))) &&
                               (!eff_rep_pred || (eff_rep_rem >= 9'd4));
 
   function automatic dec_uop_t mk_rep_base(input uop_op_t op_i, input fu_t fu_i, input logic [31:0] p_i, input logic [31:0] np_i);
@@ -753,33 +748,40 @@ module fetch_decode #(
       end else if (rep_use_4x && rep_is_copy) begin
         // Mode 2: REP MOVSD 4x (st 0 entry overlap guard -> loop st 1 -> 2 -> 3 -> 1, 12 uops / 4 dwords!)
         if (rep_st_q == 2'd0) begin
-          d2_push_u[0] = mk_rep_base(UOP_SUB, FU_ALU, d2_p0.pc, d2_p0.next_pc);
-          d2_push_u[0].rs1 = df_flag ? REG_ESI : REG_EDI;
-          d2_push_u[0].rs2 = df_flag ? REG_EDI : REG_ESI;
-          d2_push_u[0].rd  = REG_T2;
+          // The guard compares linear addresses, so any pair of segments may use the fast path
+          d2_push_u[0] = mk_rep_base(UOP_ADD, FU_ALU, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[0].has_base = 1'b1; d2_push_u[0].use_imm = 1'b1; d2_push_u[0].rs1 = REG_EDI; d2_push_u[0].seg_id = SEG_ES; d2_push_u[0].rd = REG_T2;
 
-          d2_push_u[1] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.pc);
-          d2_push_u[1].has_base = 1'b1; d2_push_u[1].rs1 = REG_T2; d2_push_u[1].cc = 4'd3;
-          d2_push_u[1].imm = d2_p0.pc; d2_push_u[1].is_branch = 1'b1; d2_push_u[1].pred_target = d2_p0.pc;
-          d2_push_u[1].is_last_uop = 1'b1;
-          d2_push_n = 3'd2;
+          d2_push_u[1] = mk_rep_base(UOP_ADD, FU_ALU, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[1].has_base = 1'b1; d2_push_u[1].use_imm = 1'b1; d2_push_u[1].rs1 = REG_ESI; d2_push_u[1].seg_id = rep_sseg; d2_push_u[1].rd = REG_T3;
+
+          d2_push_u[2] = mk_rep_base(UOP_SUB, FU_ALU, d2_p0.pc, d2_p0.next_pc);
+          d2_push_u[2].rs1 = df_flag ? REG_T3 : REG_T2;
+          d2_push_u[2].rs2 = df_flag ? REG_T2 : REG_T3;
+          d2_push_u[2].rd  = REG_T2;
+
+          d2_push_u[3] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.pc);
+          d2_push_u[3].has_base = 1'b1; d2_push_u[3].rs1 = REG_T2; d2_push_u[3].cc = 4'd3;
+          d2_push_u[3].imm = d2_p0.pc; d2_push_u[3].is_branch = 1'b1; d2_push_u[3].pred_target = d2_p0.pc;
+          d2_push_u[3].is_last_uop = 1'b1;
+          d2_push_n = 3'd4;
         end else if (rep_st_q == 2'd1) begin
           d2_push_u[0] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.next_pc);
           d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_ECX; d2_push_u[0].cc = 4'd2;
           d2_push_u[0].imm = d2_p0.pc; d2_push_u[0].is_branch = 1'b1; d2_push_u[0].pred_target = d2_p0.pc;
 
           d2_push_u[1] = mk_rep_base(UOP_LD, FU_LD, d2_p0.pc, d2_p0.next_pc);
-          d2_push_u[1].has_base = 1'b1; d2_push_u[1].rs1 = REG_ESI; d2_push_u[1].seg_id = SEG_DS; d2_push_u[1].rd = REG_T0; d2_push_u[1].imm = 32'd0;
+          d2_push_u[1].has_base = 1'b1; d2_push_u[1].rs1 = REG_ESI; d2_push_u[1].seg_id = rep_sseg; d2_push_u[1].rd = REG_T0; d2_push_u[1].imm = 32'd0;
 
           d2_push_u[2] = mk_rep_base(UOP_LD, FU_LD, d2_p0.pc, d2_p0.next_pc);
-          d2_push_u[2].has_base = 1'b1; d2_push_u[2].rs1 = REG_ESI; d2_push_u[2].seg_id = SEG_DS; d2_push_u[2].rd = REG_T1; d2_push_u[2].imm = r_off1;
+          d2_push_u[2].has_base = 1'b1; d2_push_u[2].rs1 = REG_ESI; d2_push_u[2].seg_id = rep_sseg; d2_push_u[2].rd = REG_T1; d2_push_u[2].imm = r_off1;
 
           d2_push_u[3] = mk_rep_base(UOP_LD, FU_LD, d2_p0.pc, d2_p0.next_pc);
-          d2_push_u[3].has_base = 1'b1; d2_push_u[3].rs1 = REG_ESI; d2_push_u[3].seg_id = SEG_DS; d2_push_u[3].rd = REG_T2; d2_push_u[3].imm = r_off2;
+          d2_push_u[3].has_base = 1'b1; d2_push_u[3].rs1 = REG_ESI; d2_push_u[3].seg_id = rep_sseg; d2_push_u[3].rd = REG_T2; d2_push_u[3].imm = r_off2;
           d2_push_n = 3'd4;
         end else if (rep_st_q == 2'd2) begin
           d2_push_u[0] = mk_rep_base(UOP_LD, FU_LD, d2_p0.pc, d2_p0.next_pc);
-          d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_ESI; d2_push_u[0].seg_id = SEG_DS; d2_push_u[0].rd = REG_T3; d2_push_u[0].imm = r_off3;
+          d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_ESI; d2_push_u[0].seg_id = rep_sseg; d2_push_u[0].rd = REG_T3; d2_push_u[0].imm = r_off3;
 
           d2_push_u[1] = mk_rep_base(UOP_ST, FU_ST, d2_p0.pc, d2_p0.next_pc);
           d2_push_u[1].has_base = 1'b1; d2_push_u[1].rs1 = REG_EDI; d2_push_u[1].seg_id = SEG_ES; d2_push_u[1].rs2 = REG_T0; d2_push_u[1].imm = 32'd0;
@@ -1248,17 +1250,17 @@ module fetch_decode #(
   // Uop Cache Line Builder running in D2b on 100% pure FFs d3_u[0:3] (ZERO u_dec0 path!)
   wire        d3_dec_pend    = d3_from_dec && (d3_n != 3'd0);
   wire        d3_fire        = !rst && !redirect_valid && !uc_f2_valid && !d3_stall && d3_dec_pend;
-  wire        d3_has_sys     = ((d3_n >= 3'd1) && (d3_u[0].fu == FU_SYS)) ||
-                               ((d3_n >= 3'd2) && (d3_u[1].fu == FU_SYS)) ||
-                               ((d3_n >= 3'd3) && (d3_u[2].fu == FU_SYS)) ||
-                               ((d3_n >= 3'd4) && (d3_u[3].fu == FU_SYS));
+  // System uops are cached like all others: their decoding depends only on what is part of the code context (uc_ctx_key), and everything else
+  // (CPL, IOPL, descriptors) is checked when they execute. Not cached: decode-time faults.
+  wire        d3_has_flt     = ((d3_n >= 3'd1) && (d3_u[0].op == UOP_FAULT)) || ((d3_n >= 3'd2) && (d3_u[1].op == UOP_FAULT)) ||
+                               ((d3_n >= 3'd3) && (d3_u[2].op == UOP_FAULT)) || ((d3_n >= 3'd4) && (d3_u[3].op == UOP_FAULT));
   // Lines (and single instructions) may cross a 4 KiB page. Such a line carries an xpage mark and only hits while the
   // next page is known to translate (np_* table below); otherwise it takes the DEC path, which checks (and faults) as usual.
   wire [11:0] d3_lin_lo      = seg_base_cs[11:0] + d3_start_pc[11:0];
   wire [6:0]  d3_len_w       = d3_end_pc[6:0] - d3_start_pc[6:0];
   wire        d3_xpg_w       = ({1'b0, d3_lin_lo} + {6'd0, d3_len_w}) > 13'h1000;
   logic       uc_b_xpg, uc_c_xpg;
-  wire        d3_pkt_cache   = d3_cache_ok && !d3_has_sys && (d3_n >= 3'd1) && (d3_n <= 3'd4);
+  wire        d3_pkt_cache   = d3_cache_ok && !d3_has_flt && (d3_n >= 3'd1) && (d3_n <= 3'd4);
   dec_uop_t   uc_b_last;
   assign      uc_b_last      = (uc_b_cnt == 3'd4) ? uc_b_u[3] :
                                (uc_b_cnt == 3'd3) ? uc_b_u[2] :
@@ -1552,7 +1554,6 @@ module fetch_decode #(
       rep_single_q         <= 1'b0;
       rep_rinit_v_q        <= 1'b0;
       rep_rinit_q          <= 2'd0;
-      rep_dses_q           <= 1'b0;
       rp_v                 <= 16'd0;
       for (int i = 0; i < 16; i++) begin
         rp_tag[i]  <= 16'd0;
@@ -1959,7 +1960,6 @@ module fetch_decode #(
         if (d2_is_rep) begin
           if (!d3_stall) begin
             rep_active_q  <= 1'b1;
-            rep_dses_q    <= rep_dses_ok;
             rep_pred_en_q <= eff_rep_pred;
             if (rep_use_4x && !rep_is_copy) begin
               rep_st_q  <= (rep_st_q == 2'd0) ? 2'd1 : 2'd0;
