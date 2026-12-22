@@ -569,6 +569,18 @@ package x86_k62_pkg;
     logic [BR_TAG_BITS-1:0] br_tag;   // index into BPU snapshot buffer
   } br_res_t;
 
+  // Which ROB entries a flush removes: those behind entry br, counted from the head hd (the entries between head and tail are in program order).
+  // Equal to ((r - hd) mod ROB_SIZE) > ((br - hd) mod ROB_SIZE) for every r, with two comparators in place of a mask of ROB_SIZE wires and a mux per user
+  typedef struct packed {
+    logic                all;         // everything
+    logic                wr;          // br >= hd
+    logic [ROB_BITS-1:0] br;
+    logic [ROB_BITS-1:0] hd;
+  } flush_rng_t;
+  function automatic logic rob_fl(input flush_rng_t f, input logic [ROB_BITS-1:0] r);
+    return f.all || (f.wr ? ((r > f.br) || (r < f.hd)) : ((r > f.br) && (r < f.hd)));
+  endfunction
+
   // 256-bit (32-byte) cache line bus between L1I/L1D <-> L2 <-> Backing RAM
   localparam int unsigned LINE_BYTES = 32;
   localparam int unsigned LINE_BITS  = 256;

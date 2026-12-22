@@ -8,7 +8,7 @@ module int_muldiv (
   input  logic                          clk,
   input  logic                          rst,
   input  logic                          flush,
-  input  logic [x86_k62_pkg::ROB_SIZE-1:0] flush_mask,
+  input  x86_k62_pkg::flush_rng_t flush_rng,
 
   // Issue interface (from Port 1)
   input  logic                          req_valid,
@@ -81,7 +81,7 @@ module int_muldiv (
       mul_wb_q <= '0;
     end else begin
       // Stage 1: input registers (maps into DSP AREG/BREG)
-      m1.valid        <= is_mul_req && !(flush && flush_mask[req_rob_idx]);
+      m1.valid        <= is_mul_req && !(flush && rob_fl(flush_rng, req_rob_idx));
       m1.op           <= req_op;
       m1.width        <= req_width;
       m1.rob_idx      <= req_rob_idx;
@@ -98,12 +98,12 @@ module int_muldiv (
 
       // Stage 2: multiply + output register (maps into DSP PREG)
       m2              <= m1;
-      m2.valid        <= m1.valid && !(flush && flush_mask[m1.rob_idx]);
+      m2.valid        <= m1.valid && !(flush && rob_fl(flush_rng, m1.rob_idx));
       mprod2          <= ma1 * mb1;
 
       // Stage 3: pure-FF result + overflow flag register (3-cycle pipelined 1/cyc IMUL -> +1.5 ns!)
       mul_wb_q              <= '0;
-      if (m2.valid && !(flush && flush_mask[m2.rob_idx])) begin
+      if (m2.valid && !(flush && rob_fl(flush_rng, m2.rob_idx))) begin
         mul_wb_q.valid        <= 1'b1;
         mul_wb_q.rob_idx      <= m2.rob_idx;
         mul_wb_q.prd          <= m2.prd;
@@ -222,15 +222,15 @@ module int_muldiv (
       prep_v_q     <= 1'b0;
       rp_v_q       <= 1'b0;
     end else begin
-      if (prep_v_q && ((!mul_wb_q.valid && !fast_div_wb.valid) || (flush && flush_mask[prep_rob_q])))
+      if (prep_v_q && ((!mul_wb_q.valid && !fast_div_wb.valid) || (flush && rob_fl(flush_rng, prep_rob_q))))
         prep_v_q <= 1'b0;
       if (fast_div_wb.valid && !mul_wb_q.valid)
         fast_div_wb <= '0;
-      else if (fast_div_wb.valid && flush && flush_mask[fast_div_wb.rob_idx])
+      else if (fast_div_wb.valid && flush && rob_fl(flush_rng, fast_div_wb.rob_idx))
         fast_div_wb <= '0;
 
       // Remainder: follows its quotient on the write-back port
-      if (rp_v_q && flush && flush_mask[rp_rob_q]) begin
+      if (rp_v_q && flush && rob_fl(flush_rng, rp_rob_q)) begin
         rp_v_q <= 1'b0;
       end else if (rp_v_q && (dstate == D_IDLE) && fd_free) begin
         rp_v_q              <= 1'b0;
@@ -242,7 +242,7 @@ module int_muldiv (
         fast_div_wb.data    <= rp_w16_q ? {rp_hi_q, div_rem_cache[15:0]} : div_rem_cache;
       end
 
-      if (req_valid && !(flush && flush_mask[req_rob_idx])) begin
+      if (req_valid && !(flush && rob_fl(flush_rng, req_rob_idx))) begin
         if (req_op == UOP_DIV_PREP) begin
           div_hi_latch <= req_src1;
           prep_v_q     <= 1'b1;
@@ -383,7 +383,7 @@ module int_muldiv (
 
       case (dstate)
         D_NORM: begin
-          if (flush && flush_mask[div_rob_idx]) begin
+          if (flush && rob_fl(flush_rng, div_rob_idx)) begin
             dstate <= D_IDLE;
           end else if (d_quot < d_divisor) begin
             d_rem  <= d_quot;
@@ -405,7 +405,7 @@ module int_muldiv (
           end
         end
         D_RUN: begin
-          if (flush && flush_mask[div_rob_idx]) begin
+          if (flush && rob_fl(flush_rng, div_rob_idx)) begin
             dstate <= D_IDLE;
           end else begin
             d_rem   <= next_rem[31:0];
@@ -416,7 +416,7 @@ module int_muldiv (
         end
         D_DONE: begin
           dstate <= D_IDLE;
-          if (!(flush && flush_mask[div_rob_idx])) begin
+          if (!(flush && rob_fl(flush_rng, div_rob_idx))) begin
             logic [31:0] q_final, r_final;
             logic        signed_ovf;
             signed_ovf = 1'b0;
