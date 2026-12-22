@@ -14,6 +14,7 @@
 // ============================================================================
 #include <verilated.h>
 #include "Vx86_k62_top.h"
+#include "Vx86_k62_top___024root.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -109,6 +110,9 @@ static uint64_t pit_next_cyc = 0;
 static uint16_t pit_latch = 0; static bool pit_latched = false; static int pit_rl = 0;
 static uint8_t  pit_lo = 0; static int pit_wl = 0;
 static bool     irq_enable = true;
+static bool     det = false;           // --det: no IRQs, device time = retired instructions -> identical PC/store streams for every RTL variant
+static uint64_t st_cnt = 0, io_rds_det = 0;   // both are architectural (independent of uop fusion / fetch mode)
+static uint64_t dev_time() { return det ? st_cnt * 16 + io_rds_det * 64 : cyc; }
 static uint8_t  cmos[128]; static uint8_t cmos_idx = 0;
 static uint8_t  port61 = 0;
 static uint8_t  crtc_i = 0, seq_i = 0, gr_i = 0, crtc[256], seqr[256], grr[256];
@@ -119,6 +123,7 @@ static bool     verbose_io = false;
 
 static double pit_ticks_per_cyc() { return 1.193182 / g_mhz; }
 static uint16_t pit_count() {
+  if (det) return (uint16_t)(pit_reload - 1 - ((uint64_t)(dev_time() * pit_ticks_per_cyc()) % pit_reload));
   double left = (double)(int64_t)(pit_next_cyc - cyc) * pit_ticks_per_cyc();
   if (left < 0) left = 0;
   uint32_t c = (uint32_t)left;
@@ -149,15 +154,15 @@ static uint8_t io_rb(uint16_t p) {
       if (pit_rl & 1) pit_latched = false;
       pit_rl ^= 1; return r;
     }
-    case 0x42: return (uint8_t)(cyc >> 7);
-    case 0x61: port61 ^= 0x10; return (port61 & 0x1F) | (((cyc >> 14) & 1) << 5);
+    case 0x42: return (uint8_t)(dev_time() >> 7);
+    case 0x61: port61 ^= 0x10; return (port61 & 0x1F) | (((dev_time() >> 14) & 1) << 5);
     case 0x71: return cmos[cmos_idx & 0x7F];
     case 0x64: return 0x1C;                // no keyboard data
     case 0x60: return 0x00;
     case 0x3C1: return 0; case 0x3C5: return seqr[seq_i]; case 0x3CF: return grr[gr_i];
     case 0x3C4: return seq_i; case 0x3CE: return gr_i; case 0x3D4: return crtc_i; case 0x3D5: return crtc[crtc_i];
     case 0x3CC: return 0x67; case 0x3C7: return 0; case 0x3C9: return 0;
-    case 0x3DA: { uint64_t f = cyc % (uint64_t)(g_mhz * 1e6 / 60.0); return f < (uint64_t)(g_mhz * 1000) ? 0x09 : ((cyc >> 11) & 1); }
+    case 0x3DA: { uint64_t f = dev_time() % (uint64_t)(g_mhz * 1e6 / 60.0); return f < (uint64_t)(g_mhz * 1000) ? 0x09 : ((dev_time() >> 11) & 1); }
     case 0x1F7: case 0x3F6: return 0x50; case 0x177: case 0x376: return 0x00;
     case 0x22A: return 0xAA; case 0x22E: return 0x00; case 0x22C: return 0x00; case 0x388: return 0x06;
     case 0x3FD: return 0x60; case 0x3FA: return 0x01;
@@ -187,10 +192,10 @@ static uint32_t hx(const std::string& s) { return (uint32_t)std::strtoul(s.c_str
 
 int main(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
-  std::string ram_f, regs_f, br_f, pc_f;
+  std::string ram_f, regs_f, br_f, pc_f, hash_f;
   uint64_t n_insns = 10'000'000, n_warm = 2'000'000, max_cyc = ~0ULL;
   uint32_t ddr_lat = 25; double irq0_us = 0; bool quiet = false; uint32_t io_lat = 4, mmio_wlat = 2, mmio_rlat = 8;
-  uint64_t pc_n = 0;
+  uint64_t pc_n = 0, st_from = 0; FILE* stf = nullptr;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     auto nx = [&]() { return std::string(argv[++i]); };
@@ -201,6 +206,9 @@ int main(int argc, char** argv) {
     else if (a == "--ddr-lat") ddr_lat = std::atoi(nx().c_str());
     else if (a == "--irq0-us") irq0_us = std::atof(nx().c_str());
     else if (a == "--no-irq") irq_enable = false;
+    else if (a == "--det") { det = true; irq_enable = false; }
+    else if (a == "--hash-log") hash_f = nx();
+    else if (a == "--st-log") { stf = std::fopen(nx().c_str(), "w"); st_from = std::strtoull(nx().c_str(), 0, 0); }
     else if (a == "--mhz") g_mhz = std::atof(nx().c_str());
     else if (a == "--pc-trace") { pc_f = nx(); pc_n = std::strtoull(nx().c_str(), 0, 0); }
     else if (a == "--io-hist") verbose_io = true;
@@ -255,6 +263,7 @@ int main(int argc, char** argv) {
   enum { C_INS, C_UOP, C_BR, C_MISP, C_L1IH, C_L1IM, C_L1DLM, C_L1DSM, C_L2H, C_L2M, C_SQF, P_L1DM, P_HUM, P_L2M, P_TLBW, P_UC, P_FL, F0, F1, F2, F3, F4, F5, F6 };
   uint32_t prev[11] = {0};
   uint64_t hash = 1469598103934665603ULL; uint32_t last_pc = 0; uint64_t user_ins = 0, halt_cyc = 0, c0_user = 0, c0_halt = 0;
+  std::vector<uint64_t> pc_hashes, st_hashes; uint64_t st_hash = 1469598103934665603ULL;
   FILE* pcf = pc_f.empty() ? nullptr : std::fopen(pc_f.c_str(), "wb");
   uint64_t end_ins = n_warm + n_insns; const char* status = "OK";
 
@@ -296,7 +305,7 @@ int main(int argc, char** argv) {
         io_cnt = 0; io_ack_q = true; int nb = iow == 0 ? 1 : iow == 1 ? 2 : 4;
         if (verbose_io) io_hist[((uint32_t)iowr << 16) | iop]++;
         if (iord) {
-          ++io_rds; io_rd_q = 0xFFFFFFFF;
+          ++io_rds; ++io_rds_det; io_rd_q = 0xFFFFFFFF;
           if (iop == 0xCF8 && nb == 4) io_rd_q = pci_addr;
           else if (iop >= 0xCFC && iop <= 0xCFF) io_rd_q = 0xFFFFFFFF;
           else for (int b = 0; b < nb; ++b) { io_rd_q &= ~(0xFFu << (8 * b)); io_rd_q |= (uint32_t)io_rb(iop + b) << (8 * b); }
@@ -324,10 +333,18 @@ int main(int argc, char** argv) {
     if (dut->dbg_ret_insn_v) {
       uint32_t pcs[3] = {dut->dbg_ret_insn_pc0, dut->dbg_ret_insn_pc1, dut->dbg_ret_insn_pc2};
       for (int k = 0; k < 3; ++k) if (dut->dbg_ret_insn_v & (1 << k)) {
-        ++insns; last_pc = pcs[k]; hash = (hash ^ pcs[k]) * 1099511628211ULL; if (dut->arch_cpl == 3) ++user_ins;
+        ++insns; last_pc = pcs[k]; if (insns <= end_ins) hash = (hash ^ pcs[k]) * 1099511628211ULL; if (dut->arch_cpl == 3) ++user_ins;
+        if (insns % 20000 == 0) pc_hashes.push_back(hash);
         if (pcf && insns > n_warm && pc_n) { std::fwrite(&pcs[k], 4, 1, pcf); --pc_n; }
       }
       last_ret_cyc = cyc;
+    }
+    if (dut->dbg_st_commit_v && !dut->rootp->x86_k62_top__DOT__mmu_hold_l1d) {   // committed stores (page-table A/D writes excluded)
+      auto fold = [&](uint32_t v) { st_hash = (st_hash ^ v) * 1099511628211ULL; };
+      auto mask = [](uint32_t d, uint32_t be) { uint32_t m = 0; for (int b = 0; b < 4; ++b) if (be & (1u << b)) m |= 0xFFu << (8 * b); return d & m; };
+      fold(dut->dbg_st_commit_addr); fold(dut->dbg_st_commit_be | (dut->dbg_st_commit_hi_be << 4)); fold(mask(dut->dbg_st_commit_wdata, dut->dbg_st_commit_be)); fold(mask(dut->dbg_st_commit_hi_wdata, dut->dbg_st_commit_hi_be));
+      if (++st_cnt % 5000 == 0) st_hashes.push_back(st_hash);
+      if (stf && st_cnt >= st_from && st_cnt < st_from + 6000) std::fprintf(stf, "%llu %08x %x%x %08x %08x pc=%08x\n", (unsigned long long)st_cnt, dut->dbg_st_commit_addr, dut->dbg_st_commit_hi_be, dut->dbg_st_commit_be, mask(dut->dbg_st_commit_wdata, dut->dbg_st_commit_be), mask(dut->dbg_st_commit_hi_wdata, dut->dbg_st_commit_hi_be), last_pc);
     }
     if (dut->cnt_retired_uops != last_uops) { last_uops = dut->cnt_retired_uops; last_ret_cyc = cyc; }
     if (!measuring && insns >= n_warm) { measuring = true; pp_on = 1; base_cyc = cyc; c0 = c; c0_user = user_ins; c0_halt = halt_cyc; }
@@ -336,6 +353,7 @@ int main(int argc, char** argv) {
   }
   if (cyc >= max_cyc) status = "MAXCYC";
   if (pcf) std::fclose(pcf);
+  if (!hash_f.empty()) { std::ofstream h(hash_f); for (size_t i = 0; i < pc_hashes.size(); ++i) h << "P " << i << " " << std::hex << pc_hashes[i] << std::dec << "\n"; for (size_t i = 0; i < st_hashes.size(); ++i) h << "S " << i << " " << std::hex << st_hashes[i] << std::dec << "\n"; }
   uint64_t dc = cyc - base_cyc, di = c.v[C_INS] - c0.v[C_INS]; auto D = [&](int i) { return (double)(c.v[i] - c0.v[i]); };
   double ki = di / 1000.0;
   std::printf("CKPT %s insns=%llu cyc=%llu IPC=%.4f upi=%.3f user=%.1f%% halt=%.1f%% lastpc=%08x cpl=%d hash=%016llx\n", status, (unsigned long long)di, (unsigned long long)dc, di / (double)dc, D(C_UOP) / di, 100.0 * (user_ins - c0_user) / di, 100.0 * (halt_cyc - c0_halt) / dc, last_pc, dut->arch_cpl, (unsigned long long)hash);

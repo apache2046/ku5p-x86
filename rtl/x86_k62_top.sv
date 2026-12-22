@@ -370,7 +370,8 @@ module x86_k62_top #(
   logic               mmu_dw_req, mmu_dw_is_wr, mmu_dw_is_cross, mmu_dw_busy, mmu_dw_done, mmu_dw_fault;
   logic [31:0]        mmu_dw_vaddr, mmu_dw_pf_cr2;
   logic [15:0]        mmu_dw_pf_err;
-  logic               mmu_ptw_req, mmu_ptw_wr, mmu_ptw_ack, mmu_hold_l1d;
+  logic               mmu_ptw_req, mmu_ptw_wr, mmu_ptw_ack;
+  logic               mmu_hold_l1d /*verilator public_flat_rd*/;
   logic [31:0]        mmu_ptw_addr, mmu_ptw_wdata, mmu_ptw_rdata;
   logic [ROB_BITS-1:0] mmio_rob_head;
   logic               mmio_rob_head_v;
