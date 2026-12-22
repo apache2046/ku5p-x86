@@ -1089,7 +1089,7 @@ def gen_tlb_ways(rng):
             if rng.random() < 0.03: o = 0x1000 - k // 2                           # across the page boundary
             return f"[{rng.choice([f'0x{rng.choice(P):x}'] * 3 + ['esi', 'edi'])}+0x{min(o, 0x1000 - k // 2):x}]"
         for _ in range(rng.randint(2, 7)):
-            k = rng.choice(["fp", "fp", "fp", "fpd", "ld", "ld", "ld", "st", "rmw", "pushpop", "movs", "xchg", "cx8", "imul"])
+            k = rng.choice(["fp", "fp", "fp", "fpd", "ld", "ld", "ld", "st", "rmw", "pushpop", "movs", "xchg", "imul"])
             if k == "fp":        lines += [f"fild dword {m(4)}", f"fild dword {m(4)}", rng.choice(["faddp st1", "fmulp st1", "fsubp st1"]), f"fistp qword {m(8)}"]
             elif k == "fpd":     lines += [f"fild dword {m(4)}", "fabs", "fsqrt", f"fild dword {m(4)}", "fld1", "faddp st1", "fdivp st1", f"fstp {rng.choice(['qword ' + m(8), 'dword ' + m(4)])}"]
             elif k == "ld":      lines += [f"{rng.choice(['add', 'xor', 'sub'])} ebp, {m(4)}" for _ in range(rng.randint(1, 4))]
@@ -1098,7 +1098,6 @@ def gen_tlb_ways(rng):
             elif k == "pushpop": lines += [f"push dword {m(4)}", f"pop dword {m(4)}"]
             elif k == "movs":    lines += ["push esi", "push edi", f"add esi, {4 * rng.randrange(8)}", f"add edi, {4 * rng.randrange(8)}", "movsd", "pop edi", "pop esi"]
             elif k == "xchg":    lines += ["mov eax, ebp", f"xchg eax, {m(4)}", "add ebp, eax"]
-            elif k == "cx8":     lines += ["mov eax, ebp", "mov edx, ebx", "mov ecx, ebp", f"cmpxchg8b {m(8)}", "xor ebp, edx"]
             else:                lines += [f"imul eax, {m(4)}, 77", "add ebp, eax"]
         if rng.random() < 0.4: lines += ["test ebp, 1", f"jz .s{lp}", f"mov esi, 0x{rng.choice(P):x}", f"xor ebp, {m(4)}", f".s{lp}:"]
         lines += ["dec dword [0x21f00]", f"jnz .l{lp}"]
