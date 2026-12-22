@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ku5p-x86 — 3-Wide OoO i686 + Dual-Issue ext80 x87 Standalone PC SoC for XCKU5P</title>
-  <meta name="description" content="Clean-slate 3-wide superscalar out-of-order i686 + dual-issue 80-bit x87 standalone PC SoC running Windows 98 SE live on physical XCKU5P silicon at 160.00 MHz with ZERO -2I 100C timing violations (WNS +0.000ns, 162,304 LUTs / 74.81%), 8192-entry L2 S-TLB, 4-stream stride L2 prefetcher, 64b streaming S3 ColorFill (443.6-470.8 MB/s) & 3.67x VRAM BitBLT (204.53 MB/s), StarCraft MASS200 24.87 fps (1.044 IPC / 167.0 MIPS) and 10-base late 34.78 fps 1x / 0.851 IPC x16." />
+  <meta name="description" content="Clean-slate 3-wide superscalar out-of-order i686 + dual-issue 80-bit x87 standalone PC SoC running Windows 98 SE &amp; classic games live on physical XCKU5P silicon at 160.000 MHz with ZERO -2I 100 °C timing violations (WNS +0.000 ns, 162,304 LUTs / 74.81%)." />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -13,8 +13,9 @@
       <a class="brand" href="#">
         <span class="brand-chip">x86</span>
         <span>ku5p-x86</span>
+        <span class="brand-ver">v6.4</span>
       </a>
-      <nav class="nav-links">
+      <nav class="nav-links" aria-label="Primary">
         <a href="#silicon" data-i18n="nav_silicon">Live Silicon</a>
         <a href="#arch" data-i18n="nav_arch">Architecture</a>
         <a href="#benchmarks" data-i18n="nav_bench">Benchmarks</a>
@@ -33,43 +34,48 @@
     <!-- Hero -->
     <section class="hero">
       <div class="container">
-        <div class="eyebrow" data-i18n="eyebrow">v6.4 Live Silicon · ATK-KU5 @ 160.00 MHz (WNS +0.000 ns) · Win98 SE &amp; StarCraft · 192.20 MHz Core OOC</div>
+        <div class="eyebrow">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span data-i18n="eyebrow">v6.4 Live Silicon · ATK-KU5 @ 160.000 MHz (WNS +0.000 ns) · Win98 SE &amp; 6 Classic Games · 192.20 MHz Core OOC</span>
+        </div>
         <h1 data-i18n="hero_title">Clean-Slate 3-Wide Out-of-Order i686 + Dual-Issue ext80 x87 PC SoC for XCKU5P</h1>
-        <p class="hero-sub" data-i18n="hero_sub">Standalone Windows 98 SE PC SoC running live on physical AMD/Xilinx Kintex UltraScale+ (XCKU5P) silicon...</p>
+        <p class="hero-sub" data-i18n="hero_sub"></p>
+
         <div class="hero-cta">
           <a class="btn btn-primary" href="#silicon" data-i18n="cta_silicon">Live Silicon Showcase</a>
-          <a class="btn" href="#arch" data-i18n="cta_arch">Explore Microarchitecture</a>
+          <a class="btn" href="#arch" data-i18n="cta_arch">Explore v6.4 SoC &amp; Core</a>
+          <a class="btn" href="#fpga" data-i18n="cta_fpga">160 MHz Timing &amp; Resources</a>
           <a class="btn" href="#benchmarks" data-i18n="cta_bench">19-Benchmark Explorer</a>
-          <a class="btn" href="https://github.com/apache2046/ku5p-x86" target="_blank" rel="noopener" data-i18n="cta_repo">View on GitHub</a>
+          <a class="btn" href="https://github.com/apache2046/ku5p-x86" target="_blank" rel="noopener" data-i18n="cta_repo">View on GitHub ↗</a>
         </div>
 
         <div class="kpi-grid">
-          <div class="kpi">
+          <div class="kpi kpi-emerald">
             <div class="kpi-label" data-i18n="kpi_soc_lbl">Live PC SoC (v6.4)</div>
             <div class="kpi-value c-emerald">160.00 MHz</div>
             <div class="kpi-sub" data-i18n="kpi_soc_sub">WNS +0.000 ns · 162,304 LUTs (74.8%)</div>
           </div>
-          <div class="kpi">
+          <div class="kpi kpi-cyan">
             <div class="kpi-label" data-i18n="kpi_ram_lbl">S3 64b VRAM BitBLT</div>
-            <div class="kpi-value c-cyan">204.53 MB/s</div>
+            <div class="kpi-value c-cyan">204.5 MB/s</div>
             <div class="kpi-sub" data-i18n="kpi_ram_sub">3.67× vs v6.3 · LFB 304.4 MB/s</div>
           </div>
-          <div class="kpi">
+          <div class="kpi kpi-rose">
             <div class="kpi-label" data-i18n="kpi_s3_lbl">S3 Trio64V+ HAL</div>
             <div class="kpi-value c-rose">470.8 MB/s</div>
             <div class="kpi-sub" data-i18n="kpi_s3_sub">10/10 PASS · 217.0k ch/s</div>
           </div>
-          <div class="kpi">
+          <div class="kpi kpi-purple">
             <div class="kpi-label" data-i18n="kpi_sc_lbl">StarCraft 336-Entity</div>
             <div class="kpi-value c-purple">24.87 fps</div>
             <div class="kpi-sub" data-i18n="kpi_sc_sub">1.044 IPC · 167.0 MIPS · peak 34</div>
           </div>
-          <div class="kpi">
+          <div class="kpi kpi-amber">
             <div class="kpi-label" data-i18n="kpi_fmax_lbl">StarCraft 10-Base</div>
             <div class="kpi-value c-amber">34.78 fps</div>
             <div class="kpi-sub" data-i18n="kpi_fmax_sub">1× peak 41 · x16 0.851 IPC (136 MIPS)</div>
           </div>
-          <div class="kpi">
+          <div class="kpi kpi-teal">
             <div class="kpi-label" data-i18n="kpi_fuzz_lbl">Live Hardware PMU</div>
             <div class="kpi-value c-teal">0.8% TLB</div>
             <div class="kpi-sub" data-i18n="kpi_fuzz_sub">Flush 1.25–1.58% · 3.65M/s HUM</div>
@@ -84,11 +90,12 @@
     <section id="silicon">
       <div class="container">
         <div class="sec-head">
-          <div class="sec-tag" data-i18n="sil_tag">00 / Live Physical Silicon (v6.4 @ 160.00 MHz, WNS +0.000 ns)</div>
+          <div class="sec-tag" data-i18n="sil_tag">00 / Live Physical Silicon (v6.4 @ 160.000 MHz, WNS +0.000 ns)</div>
           <h2 data-i18n="sil_h2">Standalone Windows 98 SE PC SoC on Physical ATK-KU5 FPGA</h2>
           <p data-i18n="sil_p"></p>
         </div>
 
+        <!-- 6-Card Live Framebuffer Gallery -->
         <div class="silicon-grid">
           <div class="shot-card">
             <img class="zoomable" src="assets/silicon/win98_800x600_16bit.png" alt="Win98 SE 800x600 16-bit desktop on ATK-KU5" />
@@ -107,16 +114,51 @@
             <div class="shot-cap" data-i18n-html="shot_long"></div>
           </div>
           <div class="shot-card">
-            <img class="zoomable" src="assets/silicon/scitech_profile_640x480_16bit.png" alt="SciTech PROFILE.EXE 168.15 MB/s REP MOVSD" />
-            <div class="shot-cap" data-i18n-html="shot_profile"></div>
+            <img class="zoomable" src="assets/silicon/s3bench_ddraw_16bit.png" alt="S3BENCH.EXE 10/10 PASS 443.55 MB/s ColorFill & 204.53 MB/s VRAM BitBLT" />
+            <div class="shot-cap" data-i18n-html="shot_s3bench"></div>
           </div>
           <div class="shot-card">
-            <img class="zoomable" src="assets/silicon/s3bench_ddraw_16bit.png" alt="S3BENCH.EXE 10/10 PASS 294.13 MB/s DDRAW ColorFill" />
-            <div class="shot-cap" data-i18n-html="shot_s3bench"></div>
+            <img class="zoomable" src="assets/silicon/warcraft2_hillsbrad.png" alt="WarCraft II Tides of Darkness running live on ATK-KU5 silicon" />
+            <div class="shot-cap" data-i18n-html="shot_wc2"></div>
           </div>
         </div>
 
-        <div class="table-wrap">
+        <!-- Verified Games & Classic DOS/Win98 Strip (includes SciTech PROFILE zoomable thumb) -->
+        <div class="compat-strip">
+          <div class="compat-info">
+            <div class="compat-title" data-i18n="compat_title">Verified Live on ATK-KU5 Silicon (Win98 SE + DOS/VESA + DirectDraw + SB16/OPL3)</div>
+            <div class="compat-tags" data-i18n-html="compat_tags"></div>
+          </div>
+          <div class="compat-thumb-wrap">
+            <img class="zoomable compat-thumb" src="assets/silicon/scitech_profile_640x480_16bit.png" alt="1995 SciTech PROFILE.EXE 16bpp live capture" />
+            <div class="compat-thumb-cap" data-i18n-html="shot_profile_mini"></div>
+          </div>
+        </div>
+
+        <!-- v6.0 -> v6.4 Real-Silicon Evolution Chart -->
+        <div class="figure-card">
+          <img class="zoomable" src="assets/silicon_evolution_v64.svg" alt="ku5p-x86 v6.0 to v6.4 Real-Silicon Evolution Chart" />
+          <div class="figure-cap">
+            <span data-i18n="cap_sil_evo"></span>
+            <span class="zoom-badge" data-i18n="zoom_hint"></span>
+          </div>
+        </div>
+
+        <!-- Live Hardware PMU Interactive Diagnostic Panel (JTAG USER4 Bank 5 & Bank 6) -->
+        <div class="pmu-card">
+          <div class="pmu-head">
+            <div>
+              <div class="sec-tag" data-i18n="pmu_tag">LIVE JTAG USER4 HARDWARE PMU (BANK 5 + BANK 6)</div>
+              <h3 data-i18n="pmu_h3">Data-Driven Silicon Telemetry: How Bank 5 &amp; Bank 6 Guided v6.2 → v6.4</h3>
+              <p data-i18n="pmu_p"></p>
+            </div>
+            <div id="pmuTabs" class="pill-group"></div>
+          </div>
+          <div id="pmuBody" class="pmu-body"></div>
+        </div>
+
+        <!-- v6.0 -> v6.4 Progression Table -->
+        <div class="table-wrap wrap-cells">
           <table>
             <thead>
               <tr>
@@ -125,7 +167,7 @@
                 <th data-i18n="sil_th_v61">v6.1 (138.28 MHz)</th>
                 <th data-i18n="sil_th_v62">v6.2 (147.50 MHz)</th>
                 <th data-i18n="sil_th_v63">v6.3 (160.00 MHz)</th>
-                <th data-i18n="sil_th_v64">v6.4 (160.00 MHz)</th>
+                <th class="col-v64" data-i18n="sil_th_v64">v6.4 (160.00 MHz)</th>
                 <th data-i18n="sil_th_gain">Real-Silicon Gain</th>
               </tr>
             </thead>
@@ -139,16 +181,24 @@
     <section id="arch">
       <div class="container">
         <div class="sec-head">
-          <div class="sec-tag" data-i18n="arch_tag">01 / Microarchitecture</div>
-          <h2 data-i18n="arch_h2">3-Wide Superscalar OoO Pipeline + Dual-Issue True 80-Bit x87</h2>
+          <div class="sec-tag" data-i18n="arch_tag">01 / Full PC SoC &amp; Core Microarchitecture</div>
+          <h2 data-i18n="arch_h2">v6.4 Standalone PC SoC + 3-Wide Superscalar OoO i686 &amp; ext80 x87 Core</h2>
           <p data-i18n="arch_p"></p>
         </div>
 
+        <div class="controls" style="margin-bottom: 12px;">
+          <div class="pill-group" id="archFigTabs">
+            <button class="pill active" data-archfig="soc" data-i18n="fig_soc_btn">v6.4 Full Standalone PC SoC + Core</button>
+            <button class="pill" data-archfig="core" data-i18n="fig_core_btn">v5.6 Bare-Core Pipeline Detail</button>
+          </div>
+          <div class="stat-chips" data-i18n-html="arch_loc_chips"></div>
+        </div>
+
         <div class="figure-card">
-          <img class="zoomable" src="assets/microarchitecture.svg" alt="ku5p-x86 v5.6 Microarchitecture Block Diagram" />
+          <img id="archDiagramImg" class="zoomable" src="assets/soc_architecture_v64.svg" alt="ku5p-x86 v6.4 Full Standalone PC SoC and Microarchitecture Diagram" />
           <div class="figure-cap">
-            <span data-i18n="cap_uarch"></span>
-            <span data-i18n="zoom_hint"></span>
+            <span id="archDiagramCap" data-i18n="cap_soc_uarch"></span>
+            <span class="zoom-badge" data-i18n="zoom_hint"></span>
           </div>
         </div>
 
@@ -161,16 +211,18 @@
     <section id="benchmarks">
       <div class="container">
         <div class="sec-head">
-          <div class="sec-tag" data-i18n="bench_tag">02 / Benchmarks</div>
-          <h2 data-i18n="bench_h2">19-Workload Performance Progression (v4.9 → v5.6)</h2>
+          <div class="sec-tag" data-i18n="bench_tag">02 / Core Benchmarks &amp; IPC Parity</div>
+          <h2 data-i18n="bench_h2">19-Workload Bare-Core Progression (v4.9 → v5.6) &amp; v6.4 IPC Parity</h2>
           <p data-i18n="bench_p"></p>
         </div>
+
+        <div class="parity-banner" data-i18n-html="v64_parity_html"></div>
 
         <div class="figure-card">
           <img class="zoomable" src="assets/benchmarks_comparison.svg" alt="Benchmarks and Iso-Frequency Era Comparison" />
           <div class="figure-cap">
             <span data-i18n="cap_bench"></span>
-            <span data-i18n="zoom_hint"></span>
+            <span class="zoom-badge" data-i18n="zoom_hint"></span>
           </div>
         </div>
 
@@ -209,38 +261,90 @@
       </div>
     </section>
 
-    <!-- 03. FPGA Floorplan & Timing -->
+    <!-- 03. FPGA Physical Implementation, LUT Diet & Timing Closure -->
     <section id="fpga">
       <div class="container">
         <div class="sec-head">
-          <div class="sec-tag" data-i18n="fpga_tag">03 / Physical Implementation</div>
-          <h2 data-i18n="fpga_h2">XCKU5P 8-Pblock Die Floorplan &amp; Vivado 2025.2 Timing Closure</h2>
+          <div class="sec-tag" data-i18n="fpga_tag">03 / XCKU5P Physical Implementation &amp; Timing Closure</div>
+          <h2 data-i18n="fpga_h2">v6.4 Zero-Violation 160.000 MHz Full PC SoC &amp; v5.6 192.20 MHz OOC Die Floorplan</h2>
           <p data-i18n="fpga_p"></p>
         </div>
 
-        <div class="figure-card">
-          <img class="zoomable" src="assets/ku5p_floorplan.svg" alt="XCKU5P 4x4 Clock Region 8-Pblock Floorplan" />
-          <div class="figure-cap">
-            <span data-i18n="cap_floor"></span>
-            <span data-i18n="zoom_hint"></span>
+        <!-- v6.4 Sign-off Resource Gauges + Timing Badges -->
+        <div class="res-summary-card">
+          <div class="res-summary-head">
+            <div>
+              <div class="sec-tag" data-i18n="res_tag">v6.4 FULL PC SoC POST-ROUTE SIGN-OFF (synth/reports/v6.4_pc_soc/)</div>
+              <h3 data-i18n="res_h3">xcku5p-ffvb676-2-i · Vivado 2025.2 · -2I 100 °C / 0.825V Slow-Corner CLOSED</h3>
+            </div>
+            <div class="signoff-badges">
+              <span class="badge-ok">WNS +0.000 ns</span>
+              <span class="badge-ok">TNS 0.000 ns</span>
+              <span class="badge-ok">WHS +0.004 ns</span>
+              <span class="badge-cyan">0 DRC · 0 Latches</span>
+              <span class="badge-cyan">555 CDC +1.36 ns</span>
+              <span class="badge-purple">6 Gray Skew ≤0.886 ns</span>
+            </div>
+          </div>
+
+          <div id="chipGauges" class="gauge-grid"></div>
+
+          <div class="controls" style="margin: 18px 0 12px;">
+            <div class="hier-title" data-i18n="hier_title">Interactive Hierarchical Resource Breakdown (route_hier.rpt)</div>
+            <div class="pill-group" id="hierMetricTabs">
+              <button class="pill active" data-hmetric="lut" data-i18n="hm_lut">Sort by LUTs</button>
+              <button class="pill" data-hmetric="ff" data-i18n="hm_ff">FFs</button>
+              <button class="pill" data-hmetric="bram" data-i18n="hm_bram">BRAM</button>
+              <button class="pill" data-hmetric="uram" data-i18n="hm_uram">URAM</button>
+              <button class="pill" data-hmetric="dsp" data-i18n="hm_dsp">DSP</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="h_th_mod">Module / Subsystem</th>
+                  <th data-i18n="h_th_dom">Domain</th>
+                  <th class="num">LUTs</th>
+                  <th class="num">FFs</th>
+                  <th class="num">BRAM</th>
+                  <th class="num">URAM</th>
+                  <th class="num">DSP</th>
+                  <th data-i18n="h_th_bar">Share</th>
+                </tr>
+              </thead>
+              <tbody id="hierTbody"></tbody>
+            </table>
           </div>
         </div>
 
-        <div class="figure-card">
-          <img class="zoomable" src="assets/timing_convergence.svg" alt="Vivado 2025.2 Timing Closure Convergence" />
-          <div class="figure-cap">
-            <span data-i18n="cap_conv"></span>
-            <span data-i18n="zoom_hint"></span>
+        <!-- OOC 8-Pblock Floorplan & Convergence Figures -->
+        <div class="grid-2" style="margin-bottom: 24px;">
+          <div class="figure-card" style="margin-bottom: 0;">
+            <img class="zoomable" src="assets/ku5p_floorplan.svg" alt="XCKU5P 4x4 Clock Region 8-Pblock Floorplan" />
+            <div class="figure-cap">
+              <span data-i18n="cap_floor"></span>
+              <span class="zoom-badge" data-i18n="zoom_hint"></span>
+            </div>
+          </div>
+          <div class="figure-card" style="margin-bottom: 0;">
+            <img class="zoomable" src="assets/timing_convergence.svg" alt="Vivado 2025.2 Timing Closure Convergence" />
+            <div class="figure-cap">
+              <span data-i18n="cap_conv"></span>
+              <span class="zoom-badge" data-i18n="zoom_hint"></span>
+            </div>
           </div>
         </div>
 
-        <div class="grid-2">
+        <!-- 6 Physical Synthesis Engineering Lessons -->
+        <div class="grid-3">
           <div class="card">
-            <h3 class="c-cyan" data-i18n="lesson1_t"></h3>
+            <h3 class="c-emerald" data-i18n="lesson1_t"></h3>
             <p data-i18n="lesson1_p"></p>
           </div>
           <div class="card">
-            <h3 class="c-emerald" data-i18n="lesson2_t"></h3>
+            <h3 class="c-cyan" data-i18n="lesson2_t"></h3>
             <p data-i18n="lesson2_p"></p>
           </div>
           <div class="card">
@@ -250,6 +354,14 @@
           <div class="card">
             <h3 class="c-amber" data-i18n="lesson4_t"></h3>
             <p data-i18n="lesson4_p"></p>
+          </div>
+          <div class="card">
+            <h3 class="c-teal" data-i18n="lesson5_t"></h3>
+            <p data-i18n="lesson5_p"></p>
+          </div>
+          <div class="card">
+            <h3 class="c-rose" data-i18n="lesson6_t"></h3>
+            <p data-i18n="lesson6_p"></p>
           </div>
         </div>
       </div>
@@ -264,7 +376,7 @@
           <p data-i18n="era_p"></p>
         </div>
 
-        <div class="grid-3">
+        <div class="grid-2">
           <div class="card">
             <h3 class="c-emerald" data-i18n="era_c1_t"></h3>
             <p data-i18n="era_c1_p"></p>
@@ -272,6 +384,10 @@
           <div class="card">
             <h3 class="c-cyan" data-i18n="era_c2_t"></h3>
             <p data-i18n="era_c2_p"></p>
+          </div>
+          <div class="card">
+            <h3 class="c-purple" data-i18n="era_c4_t"></h3>
+            <p data-i18n="era_c4_p"></p>
           </div>
           <div class="card">
             <h3 class="c-rose" data-i18n="era_c3_t"></h3>
@@ -285,12 +401,12 @@
     <section id="verify">
       <div class="container">
         <div class="sec-head">
-          <div class="sec-tag" data-i18n="ver_tag">05 / Scientific Verification &amp; Quick Start</div>
-          <h2 data-i18n="ver_h2">Dual-Suite Regression Gate &amp; One-Command Reproduction</h2>
+          <div class="sec-tag" data-i18n="ver_tag">05 / 6-Tier Verification Pyramid &amp; Quick Start</div>
+          <h2 data-i18n="ver_h2">Zero-Regression Verification Gate &amp; One-Command Reproduction</h2>
           <p data-i18n="ver_p"></p>
         </div>
 
-        <div class="grid-4" style="margin-bottom: 22px;">
+        <div class="grid-3" style="margin-bottom: 26px;">
           <div class="card">
             <h3 class="c-emerald" data-i18n="v1_t"></h3>
             <p data-i18n="v1_p"></p>
@@ -307,25 +423,26 @@
             <h3 class="c-amber" data-i18n="v4_t"></h3>
             <p data-i18n="v4_p"></p>
           </div>
+          <div class="card">
+            <h3 class="c-teal" data-i18n="v5_t"></h3>
+            <p data-i18n="v5_p"></p>
+          </div>
+          <div class="card">
+            <h3 class="c-rose" data-i18n="v6_t"></h3>
+            <p data-i18n="v6_p"></p>
+          </div>
+        </div>
+
+        <div class="controls" style="margin-bottom: 10px;">
+          <div class="pill-group" id="cmdTabs">
+            <button class="pill active" data-cmd="sim" data-i18n="cmd_sim_tab">Simulation &amp; Regression Gate</button>
+            <button class="pill" data-cmd="fpga" data-i18n="cmd_fpga_tab">ATK-KU5 FPGA Build, Flash &amp; JTAG PMU</button>
+          </div>
         </div>
 
         <div class="code-block">
           <button id="copyCmdBtn" class="btn copy-btn" type="button" data-i18n="copy">Copy</button>
-          <pre id="quickCmd" style="margin:0;">git clone https://github.com/apache2046/ku5p-x86.git
-cd ku5p-x86
-
-# 1. Verilator -Wall (0 warnings) + 5 unit tests + 33 conformance runs (~15s)
-make smoke
-
-# 2. Full Unicorn 2.1.4 bit-exact fuzz gate (459 tests / 419,114 dynamic insns)
-make fuzz
-
-# 3. 14 microarchitectural single-factor probes &amp; full 19-benchmark suite vs v5.6
-make probes
-make bench-full
-
-# 4. Vivado 2025.2 XCKU5P OOC synthesis + 8-Pblock P&amp;R (~1h 01m)
-cd synth &amp;&amp; vivado -mode batch -nojournal -nolog -source build_ku5p.tcl</pre>
+          <pre id="quickCmd" style="margin:0;"></pre>
         </div>
       </div>
     </section>

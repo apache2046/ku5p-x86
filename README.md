@@ -37,6 +37,8 @@ All screenshots and metrics below were captured directly from the live **160.000
 
 ### Full PC SoC Silicon Progression (`v6.0` → `v6.1` → `v6.2` → `v6.3` → **`v6.4 @ 160.00 MHz`**, Vivado 2025.2)
 
+![ku5p-x86 Real-Silicon Evolution v6.0 to v6.4](docs/assets/silicon_evolution_v64.svg)
+
 | Subsystem / Benchmark | `v6.0` (`122.92 MHz`) | `v6.1` (`138.28 MHz`) | `v6.2` (`147.50 MHz`) | `v6.3` (`160.00 MHz`) | **`v6.4` (`160.00 MHz`)** | Gain / Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Full PC SoC Resources & Timing** | `202,910` LUT (`93.5%`)<br>slow-corner `119.12 MHz` | `191,848` LUT (`88.4%`)<br>slow-corner `133.58 MHz` | `193,233` LUT (`89.1%`)<br>slow-corner `141.86 MHz` | `193,107` LUT (`89.01%`), `408.5` BRAM<br>`WNS -0.658 ns` (`144.76 MHz` slow-corner) | **`162,304` LUT (`74.81%`)**, `76,136` FF, **`418` BRAM**, `64` URAM, `71` DSP<br>**`WNS +0.000 ns` (`TNS 0.000 ns`), `WHS +0.004 ns`**, **`160.00 MHz` `-2I 100 °C` CLOSED**, `0` DRC | **`-30,803` LUTs (`-14.2%` of FPGA) & `+15.24 MHz` slow-corner Fmax vs `v6.3`** (`-40,606` LUTs vs `v6.0`); all 555 DDR4 CDC (`+1.367/+1.359 ns`) & 6 `set_bus_skew` (`≤0.886 ns`) met |
@@ -83,19 +85,20 @@ All screenshots and metrics below were captured directly from the live **160.000
 
 ---
 
-## Microarchitecture
+## Full PC SoC & Core Microarchitecture (`v6.4`)
 
-17 clean-slate SystemVerilog modules (`rtl/*.sv`, **18,785 lines**):
+**22 clean-slate Core SystemVerilog modules** (`rtl/*.sv`, **32,594 lines**) + **71 standalone PC SoC HDL files** (`soc/`, **21,853 lines** — total **93 files / 54,447 lines**):
 
-![ku5p-x86 Microarchitecture](docs/assets/microarchitecture.svg)
+![ku5p-x86 v6.4 Full PC SoC & Core Microarchitecture](docs/assets/soc_architecture_v64.svg)
 
-### Key Microarchitectural Features
-- **High-Bandwidth Frontend**: 1,024-entry 4-wide BRAM Micro-Op Cache (`21 RAMB36`, up to 4 uops/cyc, zero-idle redirect) paired with a 32 KiB 2-way L1I cache, 2-wide variable-length x86/x87 decoder (`gen_len1` pruned 7→4), and **Macro-Fusion** (`CMP/TEST/ALU/INC/DEC + JCC` with 9-bit fused immediate).
-- **6-Table BRAM TAGE-SC-L Branch Predictor**: 6 `RAMB36` geometric-history TAGE tables (up to 64-bit GHR), Statistical Corrector (SC), 16-entry Local History Table, 256-entry FTB, 16-entry RAS, and 3-level `RAM64M` ITTAGE indirect branch predictor (`emu3000` misprediction `3.70%`, `huff5000` `4.57%`).
-- **3-Wide Out-of-Order Backend**: 64-entry 4-bank `RAM32M16` ROB, 16 single-cycle branch checkpoints, 3-cluster 5-bank LVT `RAM64M8` integer PRF (`64×32b`), **split Carry-Flag (CF) physical register file** (zero false dependencies on `INC`/`DEC`), zero-latency Move & Zero-Idiom elimination, and 7 split 8-entry issue queues with **2-cycle speculative wakeup cancel (`ld_s2_cancel_q` + `g2_*`)**.
-- **3× Parallel Integer ALUs + DSP48E2 Mul/Div**: 1-cycle EX→EX bypass, Win32 user-mode ISA extensions (`CMOVcc`, `BSF`/`BSR`, `BSWAP`, `BT`/`BTS`/`BTR`/`BTC`, `SHLD`/`SHRD`, `XADD`/`CMPXCHG`), 3-cycle 4×DSP48E2 multiplier, Radix-4 integer divider.
-- **Out-of-Order LSU + 4-Bank L1D + 1 MiB URAM L2**: Dual Load/Store AGUs, 16-entry LQ / 16-entry SQ, 3-cycle speculative Load-to-Use, 2-stage load-store violation detection, pipelined 4×256-bit SMC Bloom filter, 64 KiB 4-way 4-bank L1D (`32 RAMB36 + 4 RAMB18`, single-cycle unaligned cross-32B loads, 16×64B write-combining), and a 1 MiB 4-way **URAM288 L2** (`32 URAM`, `230.8 MHz`) with hardware stream prefetcher.
-- **Dual-Issue True 80-Bit x87 FPU**: Rolling 3-wide x87 stack rename (`0-cyc FXCH`), out-of-order `FLDCW` control-word renaming, Pipe 0 (`3c FADD/FSUB/FCOM/MISC`) + Pipe 1 (`3c FMUL`, `9c FDIV`, `12c FSQRT` via 49 `DSP48E2` + 8 `RAMB36` initial-approximation ROM), full 64-bit significand ext80 arithmetic with all 4 IEEE-754 rounding modes.
+### Key Microarchitectural & SoC Features (`v6.4`)
+- **High-Bandwidth Frontend & Exact SMC**: 1,024-entry 4-wide BRAM Micro-Op Cache (`15 RAMB36`, up to 4 uops/cyc, `57.2%` live StarCraft hit rate, preserved across flat Ring-3↔Ring-0 IRQs), **64 KiB 4-way L1I** (`16 RAMB36 + 4 RAMB18`) with **3× `32,768×1` BRAM exact 4 KiB evicted-code page bitmap** (zero false wipes), 4-bank `RAM32M16` LUTRAM Uop Queue (`uq_b0..b3`), **Macro-Fusion** (`CMP/TEST/ALU/INC/DEC + JCC`, `PUSH imm`), and a **16-entry PC-indexed REP Trip-Count Predictor** (`0`-flush exit/tail + livelock-proof `redirect_rep_bypass`).
+- **6-Table BRAM TAGE-SC-L + `3×RAMB36` ITTAGE**: 6 geometric-history TAGE tables (up to 64-bit GHR), Statistical Corrector (SC), 16-entry LHT, 256-FTB, 16-RAS, RET-excluded `3×RAMB36E2` ITTAGE, and `bpu_arch_restore` architectural rollback on non-branch flushes (`MASS200` `ret=1.3%`, `ind=0.6%`; `emu3000` `3.70%`).
+- **3-Wide Out-of-Order Backend & Zero-Flush System Control**: 64-entry 4-bank `RAM32M16` ROB (**4-uop inline retire**), 16 single-cycle branch checkpoints, 3-cluster 5-bank LVT `RAM64M8` integer PRF, **split Carry-Flag (CF) RF**, zero-latency Move/Zero-Idiom elimination, 7 split 8-entry IQs with **2-cycle speculative wakeup cancel (`ld_s2_cancel_q`)**, and zero-flush `PUSHFD/POPFD/MOV Sreg/RDTSC/IN/OUT/FWAIT` (`Flush 1.25–1.58%`).
+- **8,192-Entry (32 MiB) 4-Way BRAM L2 S-TLB MMU**: 100% PIPT 2-level paging (`CR4.PSE` 4M + `CR4.PGE`), 16-entry L1 I/D-TLB rebuilt as 2-level scalar LUT6 OR-trees, and collision-free dual-pipe `spec_ld_q`/`spec_st_q` 2-cycle non-flushing D-TLB refill (`TLB_walk` cut to **`0.8%`**).
+- **Non-Blocking LSU + 4-Bank L1D + 1 MiB 4-Stream URAM L2 + 4-In-Flight DDR4**: Dual Load/Store AGUs, 16 LQ / 16 SQ (pure-FF `viol_chk_*_q`, 1-LUT `dep_zero`), 64 KiB 4-way 4-bank L1D with **Load HUM + Store-HUM + 4-entry store micro-cache** (`3.65M/s` live HUM), 1 MiB 4-way **URAM288 L2** (`32 URAM`) with **4-stream signed-stride prefetcher** + **4-in-flight DDR4 read pipeline** (`[W24] MLP = 2.68×`, `L2_DDR4 2.6–3.0%`).
+- **Dual-Issue True 80-Bit i686 x87 FPU**: Rolling 3-wide x87 stack rename (`0-cyc FXCH`), out-of-order `FLDCW`, Pipe 0 (`3c FADD/FCOMI/FCMOVcc/MISC`) + Pipe 1 (`3c FMUL`, `9c FDIV`, `12c FSQRT`, `49 DSP48E2` + hardware transcendentals).
+- **Standalone PC SoC, S3 64-Bit 2D GPU & Hardware PMU**: S3 Trio64V+ (`32 URAM` 1 MiB VRAM, 64-bit WC LFB `304.4 MB/s`, 64-bit ColorFill `443.6–470.8 MB/s`, 64-bit funnel-shifted BitBLT `204.5 MB/s`), 720p60 HDMI + 48 kHz SB16/OPL3, full IBM PC/AT chipset, pure-RTL Gigabit RGMII UDP Disk/HID, onboard PCF8563 RTC, and live JTAG `USER4` Bank 5/6 PMU.
 
 ---
 
@@ -155,31 +158,39 @@ Complete 19-benchmark breakdown (`v5.6 @ 192.20 MHz` vs `v4.9 @ 187.90 MHz`, `dd
 git clone https://github.com/apache2046/ku5p-x86.git
 cd ku5p-x86
 
-# 1. Zero-warning Verilator -Wall build + 5 unit tests + 33 conformance runs (~15s)
-make smoke
+# 1. Zero-warning Verilator -Wall lint + module UTs (UT0..UT7 incl. CDC & L2+DDR4)
+make lint
+make ut
 
-# 2. Fast functional gate: adds 151 randomized Unicorn fuzz tests (~2m)
+# 2. Standard Win98/i686 compatibility suite (W1..W26) & PC/AT + S3 chipset UTs (9/9)
+python3 sim/test_win98_std.py
+make test-soc
+
+# 3. Core conformance + Unicorn 2.1.4 bit-exact fuzz (151 fast / 459 full)
 make test
-
-# 3. Full functional sign-off: 459 Unicorn fuzz tests / 419,114 dynamic insns (~7m)
 make fuzz
 
-# 4. 14 single-factor microarchitecture probes vs v5.6 baseline (<1s)
+# 4. 14 single-factor microarchitecture probes & 19-benchmark suite vs v5.6 baseline
 make probes
-
-# 5. Fast (12 workloads, ~2m) or Full (all 19 workloads, ~20m) benchmark suite
-make bench
 make bench-full
 ```
 
-### Reproduce Vivado 2025.2 XCKU5P Synthesis & P&R
+### Reproduce Vivado 2025.2 XCKU5P Synthesis, P&R & Live Board Run
 
 ```bash
-cd synth
-vivado -mode batch -nojournal -nolog -source build_ku5p.tcl
+# Full standalone ATK-KU5 PC SoC (v6.4: 160.000 MHz, WNS +0.000 ns, 74.81% LUTs)
+cd fpga && vivado -mode batch -nojournal -nolog -source build_ku5p_pc.tcl
+
+# Bare-core OOC 8-Pblock build (v5.6: 192.20 MHz)
+cd synth && vivado -mode batch -nojournal -nolog -source build_ku5p.tcl
+
+# Flash ATK-KU5, serve Gigabit UDP disk/HID, and probe live JTAG USER4 Bank 5/6 PMU
+openFPGALoader -c ft2232 --fpga-part xcku5p fpga/out_pc_soc/ku5p_pc_top.bit
+python3 tools/ku5_udp_server.py --disk win98.img --cow win98.cow --fpga-ip 10.10.23.246 --hid-web
+python3 tools/ku5_jtag_probe.py --set-rtc now && python3 tools/ku5_jtag_probe.py --fps 15
 ```
 
-Pre-generated Vivado 2025.2 post-route reports for `v5.6` are checked in under [`synth/reports/v5.6/`](synth/reports/v5.6/).
+Pre-generated Vivado 2025.2 post-route reports are checked in under [`synth/reports/v6.4_pc_soc/`](synth/reports/v6.4_pc_soc/) (`v6.4` full PC SoC) and [`synth/reports/v5.6/`](synth/reports/v5.6/) (`v5.6` OOC bare core).
 
 ---
 
@@ -187,23 +198,26 @@ Pre-generated Vivado 2025.2 post-route reports for `v5.6` are checked in under [
 
 ```text
 ku5p-x86/
-├── rtl/                       # 17 SystemVerilog RTL modules (18,785 lines, 0 -Wall warnings)
-├── sim/                       # Verilator testbench + scientific func/fuzz/perf regression suites
+├── rtl/                       # 22 SystemVerilog CPU core modules (32,594 lines, 0 -Wall warnings)
+├── soc/                       # 71 standalone PC SoC HDL files (S3 Trio64V+, HDMI, SB16/OPL3, PC/AT, GbE UDP, RTC)
+├── fpga/                      # Vivado 2025.2 full PC SoC TCL (AreaOptimized_high), ATK-KU5 XDC & DDR4 MIG IP
+├── tools/                     # Host Gigabit UDP disk/HID web console (ku5_udp_server.py) & JTAG PMU probe
+├── sim/                       # Verilator testbenches + UT0..7, W1..26, PC/AT, 86Box, Unicorn fuzz & perf suites
 ├── benches/                   # Bare-metal C benchmarks, linker script, and self-contained .bin payloads
 ├── tests/                     # Scientific regression docs & v4.9 → v5.6 JSON baseline archive
-├── synth/                     # Vivado 2025.2 TCL, timing XDC, 8-Pblock floorplan & v5.6 STA reports
-├── docs/                      # Bilingual interactive GitHub Pages site + standalone SVG diagrams
-├── Makefile                   # One-command lint / build / smoke / test / fuzz / probes / bench
+├── synth/                     # Bare-core OOC TCL/Pblocks & archived Vivado 2025.2 STA reports (v5.6 & v6.4_pc_soc)
+├── docs/                      # Bilingual interactive GitHub Pages site + standalone SVG diagrams & silicon captures
+├── Makefile                   # One-command lint / ut / smoke / test / fuzz / test-soc / probes / bench
 └── LICENSE                    # MIT License
 ```
 
 ## Roadmap & Next Optimization Targets
 - [x] Complete 3-wide OoO x86-32 integer + dual-issue ext80 x87 core (`192.20 MHz` OOC on XCKU5P)
 - [x] Full standard **`i686`** user/system ISA (`CMOVcc`, `FCOMI/FCOMIP/FUCOMI/FUCOMIP`, 8× `FCMOVcc`, `RDTSC`, `CPUID`, `CR4.PSE/PGE`, full x87 transcendentals)
-- [x] Protected mode 16/32-bit, V86, GDT/LDT/IDT, 100% PIPT 2-level paging MMU (`CR4.PSE` 4M + `CR4.PGE` + 2,048-entry 4-way BRAM L2 S-TLB + 16-entry I-TLB), precise exceptions
-- [x] Full standalone ATK-KU5 PC SoC (**`v6.2 @ 147.500 MHz`**, `89.06%` LUTs, non-blocking L1D HUM + 2-in-flight L2→DDR4 + 4-entry full-duplex async DDR4 bridge with UG903 CDC/bus-skew closure, live Hardware PMU, S3 Trio64V+ `60.73 Hz` 16-bit 2D SVGA, 720p60 HDMI A/V, SB16/OPL3, GbE UDP Disk/HID, PCF8563 RTC)
-- [x] Live Windows 98 SE (`800×600` 16-bit), `S3BENCH 10/10 PASS` (`294.13 MB/s` ColorFill / `140.25 MB/s` LFB), **`168.15 MB/s` `REP MOVSD`**, and 6 classic games (StarCraft **`40.41 fps`** 10-base late combat @ 1× / **`16.17 fps` & peak `136.5 MIPS`** 336-entity combat, Warcraft II, Red Alert, Diablo, KKND, Chinese Paladin 1) verified on physical silicon
-- [ ] **Future Exploration**: MMX integer SIMD (`64-bit MM0..MM7`) & multi-entry L1D MSHR for 155 MHz+ SoC closure
+- [x] Protected mode 16/32-bit, V86, GDT/LDT/IDT, 100% PIPT 2-level paging MMU (`CR4.PSE` 4M + `CR4.PGE` + **8,192-entry 32 MiB BRAM L2 S-TLB** + dual-pipe non-flushing speculative refill), precise exceptions
+- [x] Full standalone ATK-KU5 PC SoC (**`v6.4 @ 160.000 MHz`**, **`WNS +0.000 ns`** `-2I 100 °C` closed, **`162,304` LUTs / `74.81%`**, L1D HUM + Store-HUM, 4-stream signed-stride L2 + 4-in-flight async-CDC DDR4, live Bank 5/6 Hardware PMU, S3 Trio64V+ 64-bit streaming 2D GPU, 720p60 HDMI A/V, SB16/OPL3, GbE UDP Disk/HID, PCF8563 RTC)
+- [x] Live Windows 98 SE (`800×600` 16-bit), `I686W98 24/24`, `S3BENCH 10/10 PASS` (**`443.6–470.8 MB/s`** ColorFill / **`204.53 MB/s`** `3.67×` VRAM BitBLT / **`304.41 MB/s`** LFB), and 6 classic games (StarCraft **`24.87 fps` / `1.044 IPC` / `167.0 MIPS`** 336-entity `MASS200` & **`34.78 fps` `1×` / `0.851 IPC` `x16`** 10-base `LONG.REP`, WarCraft I & II, Red Alert, Diablo I, KKND, Chinese Paladin 1) verified on physical silicon
+- [ ] **Future Exploration**: MMX integer SIMD (`64-bit MM0..MM7`) & multi-entry L1D MSHR for 170 MHz+ SoC closure
 
 ## License
 

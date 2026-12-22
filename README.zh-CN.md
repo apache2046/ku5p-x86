@@ -37,6 +37,8 @@
 
 ### 实体板 PC SoC 迭代对比（`v6.0` → `v6.1` → `v6.2` → `v6.3` → **`v6.4 @ 160.00 MHz`**，Vivado 2025.2）
 
+![ku5p-x86 实板性能与资源演进 v6.0-v6.4](docs/assets/silicon_evolution_v64.svg)
+
 | 评测维度 | `v6.0` (`122.92 MHz`) | `v6.1` (`138.28 MHz`) | `v6.2` (`147.50 MHz`) | `v6.3` (`160.00 MHz`) | **`v6.4` (`160.00 MHz`)** | 实测增益与架构说明 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **整机资源与时序** | `202,910` LUT (`93.5%`)<br>慢角 `119.12 MHz` | `191,848` LUT (`88.4%`)<br>慢角 `133.58 MHz` | `193,233` LUT (`89.1%`)<br>慢角 `141.86 MHz` | `193,107` LUT (`89.01%`)、`408.5` BRAM<br>`WNS -0.658 ns`（慢角 `144.76 MHz`） | **`162,304` LUT (`74.81%`)**、`76,136` FF、**`418` BRAM**、`64` URAM、`71` DSP<br>**`WNS +0.000 ns` (`TNS 0.000 ns`)、`WHS +0.004 ns`**、**`-2I 100 °C` 慢角全闭合 `160.00 MHz`**、0 DRC | **较 `v6.3` 猛减 `-30,803` LUT（`-14.2%` 全片）且慢角 Fmax 跃升 `+15.24 MHz`**（较 `v6.0` 减 `-40,606` LUT）；全部 555 条 DDR4 CDC (`+1.367/+1.359 ns`) 与 6 组 `set_bus_skew` (`≤0.886 ns`) 全达标 |
@@ -83,17 +85,18 @@
 
 ---
 
-## 微架构全景
+## 整机 PC SoC 与核心微架构全景（`v6.4`）
 
-全部 RTL 拆分为 17 个独立编写的 SystemVerilog 模块（`rtl/*.sv`，共 **18,785 行**）：
+**22 个独立编写的核心 SystemVerilog 模块**（`rtl/*.sv`，**32,594 行**）+ **71 个独立 PC SoC HDL 文件**（`soc/`，**21,853 行** —— 总计 **93 文件 / 54,447 行**）：
 
-![ku5p-x86 微架构全景](docs/assets/microarchitecture.svg)
+![ku5p-x86 v6.4 整机 PC SoC 与核心微架构](docs/assets/soc_architecture_v64.svg)
 
-* **高带宽前端**：1,024 项 4 宽 BRAM 微操作缓存（`21 RAMB36`，峰值 4 uop/拍、0 空闲重定向）+ 32 KiB 2 路 L1I + 2 路变长 x86/x87 译码器 + **宏融合（`CMP/TEST/ALU/INC/DEC + JCC`）**。
-* **6 表 BRAM TAGE-SC-L 分支预测器**：6×`RAMB36` 几何历史表（最高 64-bit GHR）+ 统计修正器 SC + 16 项局部历史表 + 256-FTB + 16-RAS + 3 级 `RAM64M` ITTAGE 间接跳转预测（`emu3000` 误预测率降至 `3.70%`）。
-* **3 发射乱序后端**：64 项 4-Bank `RAM32M16` ROB + 16 个单拍分支检查点 + 3 簇 5-Bank LVT `RAM64M8` 整数 PRF + **独立 Carry Flag (`CF`) 物理寄存器文件** + 零延迟 Move/Zero-Idiom 消除 + 7 个独立 8 项发射队列（含 **2 周期投机唤醒取消 `ld_s2_cancel_q`**，在保住背靠背 `Load→ALU→ALU` 1 拍唤醒的同时将 7 路 IQ 与 L1D 缺失解耦）。
-* **访存与片上缓存层级**：双 Load/Store AGU + 16 LQ / 16 SQ（3 拍投机 Load-to-Use、2 级违例消歧、流水化 4×256b SMC Bloom Filter）+ 64 KiB 4 路 4-Bank L1D（单拍跨 32B 非对齐读 + 16×64B 写合并）+ 1 MiB 4 路 **URAM288 L2**（`32 URAM`、`230.8 MHz`）+ 硬件流式预取器。
-* **双发射真 80 位 x87 浮点单元**：3 路滚动 x87 栈重命名（`0 拍 FXCH`）+ `FLDCW` 乱序重命名 + Pipe 0（`3c FADD/FSUB/FCOM/MISC`）+ Pipe 1（`3c FMUL`、`9c FDIV`、`12c FSQRT`，`49 DSP48E2 + 8 RAMB36` 初始近似表），完整 64 位尾数 ext80 精度与 4 种 IEEE-754 舍入模式。
+* **高带宽前端与精确 SMC**：1,024 项 4 宽 BRAM 微操作缓存（`15 RAMB36`，峰值 4 uop/拍、实板星际命中率 `57.2%`、平坦 32 位中断保留）+ **64 KiB 4 路 L1I**（`16+4 BRAM`）配 **3×`32,768×1` BRAM 精确驱逐代码页位图**（零假误杀）+ 4-Bank `RAM32M16` LUTRAM 微操作队列 + **宏融合（`CMP/TEST/ALU/INC/DEC + JCC`、`PUSH imm`）** + **16 项防活锁 REP 行程预测器**。
+* **6 表 BRAM TAGE-SC-L + `3×RAMB36` ITTAGE**：6 几何历史表（高达 64-bit GHR）+ 统计修正器 SC + 16 项 LHT + 256-FTB + 16-RAS + 剔除 RET 污染的 `3×RAMB36E2` ITTAGE + 非分支刷新架构态回滚 `bpu_arch_restore`（`MASS200` `ret=1.3%`、`ind=0.6%`）。
+* **3 发射乱序后端与零刷新系统控制**：64 项 4-Bank `RAM32M16` ROB（**4-uop 内联退休**）+ 16 单拍检查点 + 3 簇 5-Bank LVT `RAM64M8` 整数 PRF + **独立 Carry Flag (`CF`)** + 零延迟 Move/清零消除 + 7 个 8 项发射队列（含 **2 周期投机唤醒取消 `ld_s2_cancel_q`**）+ 零刷新 `PUSHFD/POPFD/MOV Sreg/RDTSC/IN/OUT/FWAIT`（整机 `Flush 1.25–1.58%`）。
+* **8,192 项（32 MiB 覆盖）L2 S-TLB 分页 MMU**：100% PIPT 二级分页（`CR4.PSE` 4M + `CR4.PGE`）、2 级标量 LUT6 OR 树 16 项 I/D-TLB 与无冲突双通道 `spec_ld_q`/`spec_st_q` 2 拍无刷新回填（`TLB_walk` 降至 **`0.8%`**）。
+* **非阻塞访存层级（LSU / 4-Bank L1D / 1 MiB URAM L2 / 4 路并发 DDR4）**：双 AGU + 16 LQ / 16 SQ（纯 FF `viol_chk_*_q`、1-LUT `dep_zero`）+ 64 KiB 4 路 4-Bank L1D（**Load HUM + Store-HUM + 4 项存储微缓存**，实板 `365 万/秒` HUM）+ 1 MiB 4 路 **URAM288 L2**（`32 URAM`）配 **4 流有符号步长预取器** 与 **4 路并发 DDR4 读流水**（`[W24] MLP = 2.68×`、`L2_DDR4 2.6–3.0%`）。
+* **双发射真 80 位标准 i686 x87 + 独立 PC SoC**：Pipe 0（`3c FADD/FCOMI/FCMOVcc`）+ Pipe 1（`3c FMUL`、`9c FDIV`、`12c FSQRT`，`49 DSP48E2` + 硬件超越函数）；搭配 S3 Trio64V+ 64-bit 流式 2D 显卡（`32 URAM`、`470.8 MB/s` ColorFill、`204.5 MB/s` VRAM BitBLT、`304.4 MB/s` LFB）、720p60 HDMI + 48 kHz SB16/OPL3、完整 PC/AT 芯片组、千兆 RGMII UDP 虚拟盘/键鼠、硬件 PCF8563 RTC 与 JTAG `USER4` Bank 5/6 PMU。
 
 ---
 
@@ -121,22 +124,30 @@
 git clone https://github.com/apache2046/ku5p-x86.git
 cd ku5p-x86
 
-# 1. Verilator -Wall 零告警编译 + 5 核心单测 + 33 专项一致性（~15 秒）
-make smoke
+# 1. Verilator -Wall 零告警编译 + 模块级单测 (UT0..UT7 含 CDC 与 L2+DDR4)
+make lint
+make ut
 
-# 2. 快速功能回归：增加 151 项 Unicorn 随机 Fuzz（~2 分钟）
+# 2. 标准 Win98/i686 兼容套件 (W1..W26) 与 PC/AT + S3 芯片组单测 (9/9)
+python3 sim/test_win98_std.py
+make test-soc
+
+# 3. 核心一致性 + Unicorn 2.1.4 逐位随机 Fuzz（151 快速 / 459 全量）
 make test
-
-# 3. 全量功能签收：459 项 Unicorn Fuzz / 419,114 条动态指令（~7 分钟）
 make fuzz
 
-# 4. 14 项单因子微架构探针（<1 秒）与宏观基准回归
+# 4. 14 项单因子微架构探针与 19 项宏观基准回归
 make probes
-make bench
 make bench-full
 
-# 5. Vivado 2025.2 XCKU5P 完整 OOC 综合 + 8-Pblock 布局布线（~1 小时）
-cd synth && vivado -mode batch -nojournal -nolog -source build_ku5p.tcl
+# 5. Vivado 2025.2 XCKU5P 整机 PC SoC (v6.4: 160 MHz WNS +0.000 ns) 或裸核 OOC 构建
+cd fpga && vivado -mode batch -nojournal -nolog -source build_ku5p_pc.tcl
+# 或裸核 OOC: cd synth && vivado -mode batch -nojournal -nolog -source build_ku5p.tcl
+
+# 6. 烧录 ATK-KU5、启动千兆 UDP 盘/网页键鼠、同步 RTC 与采集实时 JTAG PMU
+openFPGALoader -c ft2232 --fpga-part xcku5p fpga/out_pc_soc/ku5p_pc_top.bit
+python3 tools/ku5_udp_server.py --disk win98.img --cow win98.cow --fpga-ip 10.10.23.246 --hid-web
+python3 tools/ku5_jtag_probe.py --set-rtc now && python3 tools/ku5_jtag_probe.py --fps 15
 ```
 
 更多测试集说明见 [tests/README.md](tests/README.md)。基于 MIT 协议开源（[LICENSE](LICENSE)）。

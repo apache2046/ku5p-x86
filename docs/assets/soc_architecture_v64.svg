@@ -1,0 +1,244 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 868" width="1280" height="868" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="bgSoc" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070d19"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="gFe" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#172554"/>
+      <stop offset="100%" stop-color="#0e1a3a"/>
+    </linearGradient>
+    <linearGradient id="gBpu" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#164e63"/>
+      <stop offset="100%" stop-color="#0b3140"/>
+    </linearGradient>
+    <linearGradient id="gRen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3b1d5e"/>
+      <stop offset="100%" stop-color="#220f38"/>
+    </linearGradient>
+    <linearGradient id="gAlu" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#064e3b"/>
+      <stop offset="100%" stop-color="#032e23"/>
+    </linearGradient>
+    <linearGradient id="gMem" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#78350f"/>
+      <stop offset="100%" stop-color="#451c07"/>
+    </linearGradient>
+    <linearGradient id="gMmu" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e3a5f"/>
+      <stop offset="100%" stop-color="#10223b"/>
+    </linearGradient>
+    <linearGradient id="gFpu" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#7f1d1d"/>
+      <stop offset="100%" stop-color="#481010"/>
+    </linearGradient>
+    <linearGradient id="gL2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0f2942"/>
+      <stop offset="50%" stop-color="#133a5c"/>
+      <stop offset="100%" stop-color="#0f2942"/>
+    </linearGradient>
+    <linearGradient id="gS3" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4c1d95"/>
+      <stop offset="100%" stop-color="#281054"/>
+    </linearGradient>
+    <linearGradient id="gSoc" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#132238"/>
+      <stop offset="100%" stop-color="#0a1322"/>
+    </linearGradient>
+    <marker id="aCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="aEm" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="aAmb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="aRose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb7185"/>
+    </marker>
+    <marker id="aPurp" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a855f7"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1280" height="868" rx="16" fill="url(#bgSoc)"/>
+  <rect x="1" y="1" width="1278" height="866" rx="15" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="30" y="38" fill="#f8fafc" font-size="21" font-weight="700" letter-spacing="0.2">ku5p-x86 (v6.4) — Full Standalone PC SoC &amp; 3-Wide OoO i686 + Dual-Issue ext80 x87 Architecture</text>
+  <text x="30" y="60" fill="#94a3b8" font-size="12.2">ALIENTEK ATK-KU5 (xcku5p-ffvb676-2-i)  |  160.000 MHz -2I 100 °C CLOSED (WNS +0.000 ns)  |  162,304 LUTs (74.8%) · 76,136 FF · 418 BRAM · 64/64 URAM · 71 DSP</text>
+
+  <!-- ====================================================================== -->
+  <!-- UPPER ENCLOSURE: CPU CORE (x86_k62_top)                                -->
+  <!-- ====================================================================== -->
+  <rect x="22" y="76" width="1236" height="476" rx="14" fill="#091120" stroke="#334155" stroke-width="1.5"/>
+  <rect x="34" y="84" width="690" height="22" rx="6" fill="#0f2342" stroke="#1d4ed8" stroke-width="1"/>
+  <text x="44" y="99" fill="#93c5fd" font-size="11.5" font-weight="700">3-WIDE SUPERSCALAR OoO i686 + EXT80 x87 CORE (x86_k62_top · 22 SV Modules · 32,594 LOC)</text>
+  <text x="1244" y="99" fill="#64748b" font-size="11" font-weight="600" text-anchor="end">136,244 LUTs · 49,808 FF · 117 RAMB36 + 33 RAMB18 · 32 URAM · 54 DSP</text>
+
+  <!-- ROW 1: FETCH & BPU (y=114..194) -->
+  <rect x="38" y="114" width="356" height="80" rx="9" fill="url(#gFe)" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="52" y="135" fill="#93c5fd" font-size="13.2" font-weight="700">4-Wide BRAM Uop Cache (uop_cache)</text>
+  <text x="52" y="153" fill="#e2e8f0" font-size="11.3">1,024 entries (4-way) · 15 RAMB36 · up to 4 uops/cyc</text>
+  <text x="52" y="170" fill="#cbd5e1" font-size="11">Live StarCraft UC hit: 57.2% · 0-idle branch redirect</text>
+  <text x="52" y="185" fill="#7dd3fc" font-size="10.5">Preserved across flat 32-bit Ring-3↔Ring-0 interrupts</text>
+
+  <rect x="408" y="114" width="388" height="80" rx="9" fill="url(#gFe)" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="422" y="135" fill="#93c5fd" font-size="13.2" font-weight="700">64 KiB 4-Way L1I + Exact SMC (l1i_cache)</text>
+  <text x="422" y="153" fill="#e2e8f0" font-size="11.3">16 RAMB36 + 4 RAMB18 · 1,076 LUTs · 16-entry I-TLB</text>
+  <text x="422" y="170" fill="#cbd5e1" font-size="11">3× 32,768×1 BRAM exact evicted-code 4 KiB page bitmap</text>
+  <text x="422" y="185" fill="#7dd3fc" font-size="10.5">Zero false UC/FTB/RAS wipes on self-modifying code</text>
+
+  <rect x="810" y="114" width="432" height="80" rx="9" fill="url(#gBpu)" stroke="#06b6d4" stroke-width="1.4"/>
+  <text x="824" y="135" fill="#67e8f9" font-size="13.2" font-weight="700">TAGE-SC-L + 3×RAMB36 ITTAGE (bpu · 4,774 LUT)</text>
+  <text x="824" y="153" fill="#e2e8f0" font-size="11.3">17 RAMB36 + 4 RAMB18 · 6-table TAGE (64b GHR) + SC</text>
+  <text x="824" y="170" fill="#cbd5e1" font-size="11">16-LHT · 256-FTB · 16-RAS · RET-excluded ITTAGE</text>
+  <text x="824" y="185" fill="#a5f3fc" font-size="10.5">bpu_arch_restore rolls back GHR/PHR/RAS on sys/mmu flush</text>
+
+  <!-- Arrows Row 1 -> Row 2 -->
+  <line x1="216" y1="194" x2="216" y2="210" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#aCyan)"/>
+  <line x1="602" y1="194" x2="602" y2="210" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#aCyan)"/>
+  <line x1="810" y1="154" x2="798" y2="154" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aCyan)"/>
+
+  <!-- ROW 2: DECODE + REP PREDICTOR + 4-BANK LUTRAM UQ (y=212..282) -->
+  <rect x="38" y="212" width="758" height="70" rx="9" fill="url(#gFe)" stroke="#60a5fa" stroke-width="1.4"/>
+  <text x="52" y="232" fill="#bfdbfe" font-size="13.2" font-weight="700">2-Wide Variable-Length i686/x87 Decoder + Macro-Fusion + REP Trip-Count Predictor (fetch_decode)</text>
+  <text x="52" y="251" fill="#e2e8f0" font-size="11.3">Macro-Fusion: CMP/TEST/ALU/INC/DEC+JCC &amp; PUSH imm · Full i686 ISA: CMOVcc, FCOMI/FCMOVcc, RDTSC, CPUID, CR4.PSE/PGE</text>
+  <text x="52" y="269" fill="#7dd3fc" font-size="11">16-entry PC-indexed REP Trip-Count Predictor (0-flush exit/tail + redirect_rep_bypass) · Paged 4× REP STOS/MOVS w/ #PF downgrade</text>
+
+  <rect x="810" y="212" width="432" height="70" rx="9" fill="url(#gFe)" stroke="#818cf8" stroke-width="1.4"/>
+  <text x="824" y="232" fill="#c7d2fe" font-size="13.2" font-weight="700">4-Bank RAM32M16 LUTRAM Uop Queue (uq_b0..b3)</text>
+  <text x="824" y="251" fill="#e2e8f0" font-size="11.3">Pre-registered read addrs (uq_ra0..3_q) · 4-in / 3-out decoupled</text>
+  <text x="824" y="269" fill="#a5b4fc" font-size="11">u_fe shrunk to 25,988 LUTs · Microcode Sequencer (ucode_seq)</text>
+
+  <line x1="796" y1="247" x2="808" y2="247" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#aCyan)"/>
+  <line x1="640" y1="282" x2="640" y2="296" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#aCyan)"/>
+
+  <!-- ROW 3: 3-WIDE OoO RENAME, ROB, IQs & ZERO-FLUSH SYS (y=298..376) -->
+  <rect x="38" y="298" width="1204" height="78" rx="9" fill="url(#gRen)" stroke="#a855f7" stroke-width="1.4"/>
+  <text x="52" y="317" fill="#e9d5ff" font-size="12.5" font-weight="700">3-Wide Parallel-Prefix Rename, 64-ROB, 7 Split Issue Queues &amp; Zero-Flush System Control (ooo_backend 52,348 LUT + sys_unit 5,112 LUT)</text>
+
+  <rect x="50" y="324" width="286" height="44" rx="6" fill="#1a0d2e" stroke="#7e22ce" stroke-width="1"/>
+  <text x="60" y="341" fill="#d8b4fe" font-size="11.2" font-weight="700">64-ROB (4-Uop Retire) &amp; 16 Ckpts</text>
+  <text x="60" y="358" fill="#cbd5e1" font-size="10.2">4-Bank RAM32M16 · 4-uop inline CALL/REP</text>
+
+  <rect x="348" y="324" width="286" height="44" rx="6" fill="#1a0d2e" stroke="#7e22ce" stroke-width="1"/>
+  <text x="358" y="341" fill="#d8b4fe" font-size="11.2" font-weight="700">3-Cluster LVT PRF + Split CF RF</text>
+  <text x="358" y="358" fill="#cbd5e1" font-size="10.2">64×32b RAM64M8 · 0-cyc Move/Zero-Idiom</text>
+
+  <rect x="646" y="324" width="286" height="44" rx="6" fill="#1a0d2e" stroke="#7e22ce" stroke-width="1"/>
+  <text x="656" y="341" fill="#d8b4fe" font-size="11.2" font-weight="700">7 Split IQs + 2-Cyc Spec Cancel</text>
+  <text x="656" y="358" fill="#cbd5e1" font-size="10.2">Dual-pipe spec_ld/spec_st replay (0-CE)</text>
+
+  <rect x="944" y="324" width="286" height="44" rx="6" fill="#1a0d2e" stroke="#7e22ce" stroke-width="1"/>
+  <text x="954" y="341" fill="#d8b4fe" font-size="11.2" font-weight="700">Zero-Flush System Unit (sys_unit)</text>
+  <text x="954" y="358" fill="#cbd5e1" font-size="10.2">0-flush PUSHFD/POPFD/Sreg/RDTSC/IN/OUT</text>
+
+  <!-- Arrows Row 3 -> Row 4 -->
+  <line x1="150" y1="376" x2="150" y2="390" stroke="#34d399" stroke-width="1.8" marker-end="url(#aEm)"/>
+  <line x1="436" y1="376" x2="436" y2="390" stroke="#fbbf24" stroke-width="1.8" marker-end="url(#aAmb)"/>
+  <line x1="766" y1="376" x2="766" y2="390" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#aCyan)"/>
+  <line x1="1086" y1="376" x2="1086" y2="390" stroke="#fb7185" stroke-width="1.8" marker-end="url(#aRose)"/>
+
+  <!-- ROW 4: EXECUTION UNITS + LSU/L1D + 8K S-TLB + EXT80 FPU (y=392..474) -->
+  <rect x="38" y="392" width="224" height="82" rx="9" fill="url(#gAlu)" stroke="#10b981" stroke-width="1.4"/>
+  <text x="50" y="412" fill="#6ee7b7" font-size="12.8" font-weight="700">3× Int ALU + Mul/Div</text>
+  <text x="50" y="430" fill="#e2e8f0" font-size="11">3 parallel 32-bit ALUs (1c)</text>
+  <text x="50" y="446" fill="#cbd5e1" font-size="10.6">3c 4×DSP48E2 MUL · Radix-4 DIV</text>
+  <text x="50" y="463" fill="#a7f3d0" font-size="10.2">u_muldiv: 1,875 LUT · 4 DSP</text>
+
+  <rect x="274" y="392" width="332" height="82" rx="9" fill="url(#gMem)" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="286" y="412" fill="#fde68a" font-size="12.8" font-weight="700">Dual-AGU LSU + 64 KiB 4-Bank L1D</text>
+  <text x="286" y="430" fill="#e2e8f0" font-size="11">16 LQ / 16 SQ · pure-FF viol_chk_q · 1-LUT dep_zero</text>
+  <text x="286" y="446" fill="#cbd5e1" font-size="10.6">Non-blocking HUM + Store-HUM + 4-entry store µ-cache</text>
+  <text x="286" y="463" fill="#fcd34d" font-size="10.2">16,518 LUT · 35 RAMB36 + 18 RAMB18 · 3.65M/s HUM</text>
+
+  <rect x="618" y="392" width="308" height="82" rx="9" fill="url(#gMmu)" stroke="#38bdf8" stroke-width="1.4"/>
+  <text x="630" y="412" fill="#7dd3fc" font-size="12.8" font-weight="700">8,192-Entry (32 MiB) L2 S-TLB MMU</text>
+  <text x="630" y="430" fill="#e2e8f0" font-size="11">2,048×4 BRAM S-TLB + 16 I/D-TLB (2-lvl LUT6 OR)</text>
+  <text x="630" y="446" fill="#cbd5e1" font-size="10.6">Dual-pipe non-flushing spec refill · CR4.PSE/PGE</text>
+  <text x="630" y="463" fill="#bae6fd" font-size="10.2">u_mmu: 5,230 LUT · 8 RAMB36 + 5 RAMB18 · TLB 0.8%</text>
+
+  <rect x="938" y="392" width="304" height="82" rx="9" fill="url(#gFpu)" stroke="#f43f5e" stroke-width="1.4"/>
+  <text x="950" y="412" fill="#fda4af" font-size="12.8" font-weight="700">Dual-Issue True 80-Bit x87 FPU</text>
+  <text x="950" y="430" fill="#e2e8f0" font-size="11">Pipe 0: FADD/FCOMI/FCMOV · Pipe 1: FMUL/FDIV/SQRT</text>
+  <text x="950" y="446" fill="#cbd5e1" font-size="10.6">Full 64b significand · 4 rounding modes · HW trans.</text>
+  <text x="950" y="463" fill="#fecdd3" font-size="10.2">u_fpu: 18,131 LUT · 49 DSP48E2 · 9 RAMB36 + 1 RAMB18</text>
+
+  <!-- Arrows Row 4 -> L2 -->
+  <line x1="440" y1="474" x2="440" y2="486" stroke="#fbbf24" stroke-width="1.8" marker-end="url(#aAmb)"/>
+  <line x1="772" y1="474" x2="772" y2="486" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#aCyan)"/>
+
+  <!-- ROW 5: 1 MiB URAM288 L2 (y=488..540) -->
+  <rect x="38" y="488" width="1204" height="52" rx="9" fill="url(#gL2)" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="54" y="509" fill="#7dd3fc" font-size="13.2" font-weight="700">1 MiB 4-Way Unified URAM288 L2 Cache (l2_uram_cache — 32 URAM · 17 RAMB36 · 3,595 LUT)</text>
+  <text x="54" y="528" fill="#e2e8f0" font-size="11.3">4-Stream Signed-Stride (±1..±8 lines) Prefetcher (pipelined in S_TAG_WAIT) · 4-In-Flight DDR4 Reads · Non-Blocking Victim WB · [W24] MLP 2.68× · Live L2_DDR4 2.6–3.0%</text>
+
+  <!-- System Bus Bridge Arrows (Core <-> SoC) -->
+  <line x1="226" y1="540" x2="226" y2="580" stroke="#34d399" stroke-width="2.2" marker-end="url(#aEm)"/>
+  <line x1="650" y1="540" x2="650" y2="580" stroke="#a855f7" stroke-width="2.2" marker-end="url(#aPurp)"/>
+  <line x1="1064" y1="540" x2="1064" y2="580" stroke="#38bdf8" stroke-width="2" marker-end="url(#aCyan)"/>
+  <rect x="136" y="553" width="180" height="19" rx="5" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="226" y="566" fill="#a7f3d0" font-size="10" font-weight="700" text-anchor="middle">256b 4-In-Flight Memory Bus</text>
+  <rect x="556" y="553" width="188" height="19" rx="5" fill="#2e1065" stroke="#a855f7" stroke-width="1"/>
+  <text x="650" y="566" fill="#e9d5ff" font-size="10" font-weight="700" text-anchor="middle">64b WC LFB &amp; PCI/MMIO Bus</text>
+  <rect x="974" y="553" width="180" height="19" rx="5" fill="#0c2a44" stroke="#38bdf8" stroke-width="1"/>
+  <text x="1064" y="566" fill="#bae6fd" font-size="10" font-weight="700" text-anchor="middle">x86 I/O Port &amp; IRQ Fabric</text>
+
+  <!-- ====================================================================== -->
+  <!-- LOWER ENCLOSURE: FULL STANDALONE PC SOC (pc_soc_top + ATK-KU5 Board)   -->
+  <!-- ====================================================================== -->
+  <rect x="22" y="582" width="1236" height="264" rx="14" fill="#08101e" stroke="#334155" stroke-width="1.5"/>
+  <rect x="34" y="590" width="664" height="22" rx="6" fill="#063029" stroke="#10b981" stroke-width="1"/>
+  <text x="44" y="605" fill="#6ee7b7" font-size="11.5" font-weight="700">STANDALONE ATK-KU5 PC SoC PERIPHERALS, S3 2D GPU, HDMI A/V, DDR4 &amp; GbE UDP (71 HDL Files)</text>
+  <text x="1244" y="605" fill="#64748b" font-size="11" font-weight="600" text-anchor="end">26,060 LUTs · 26,328 FF · 279 RAMB36 + 11 RAMB18 · 32 URAM · 17 DSP</text>
+
+  <!-- SoC Row 1 (y=620..722, h=102) -->
+  <rect x="38" y="620" width="370" height="102" rx="9" fill="url(#gSoc)" stroke="#10b981" stroke-width="1.4"/>
+  <text x="52" y="641" fill="#6ee7b7" font-size="13" font-weight="700">DDR4 Async-CDC Bridge + MIG (2 GiB)</text>
+  <text x="52" y="659" fill="#e2e8f0" font-size="11.2">ku5p_ddr4_bridge (623 LUT) ↔ ddr4_0 (8,914 LUT, 300M UI)</text>
+  <text x="52" y="676" fill="#cbd5e1" font-size="10.8">4-entry full-duplex async FIFO · 256-bit burst interface</text>
+  <text x="52" y="693" fill="#a7f3d0" font-size="10.5">555 CDC endpoints (+1.367/+1.359 ns) · 6 Gray skew ≤0.886 ns</text>
+  <text x="52" y="710" fill="#64748b" font-size="10">25 RAMB36 + 1 RAMB18 · 3 DSP · Verified by [UT0] &amp; [UT2b]</text>
+
+  <rect x="422" y="620" width="460" height="102" rx="9" fill="url(#gS3)" stroke="#a855f7" stroke-width="1.5"/>
+  <text x="436" y="641" fill="#e9d5ff" font-size="13" font-weight="700">S3 Trio64V+ 2D SVGA GPU (pc_s3_pci_bridge + s3_trio64)</text>
+  <text x="436" y="659" fill="#f8fafc" font-size="11.2">32 URAM288 (1 MiB VRAM) · 8 RAMB36 · 6 DSP · 7,331 LUTs · 60.73 Hz</text>
+  <text x="436" y="676" fill="#ddd6fe" font-size="10.8">64-bit Posted WC LFB FIFO (304.4 MB/s) · 64-bit ColorFill (443.6–470.8 MB/s)</text>
+  <text x="436" y="693" fill="#c4b5fd" font-size="10.8">64-bit Funnel-Shifted VRAM→VRAM BitBLT (204.5 MB/s = 3.67× vs v6.3!)</text>
+  <text x="436" y="710" fill="#a7f3d0" font-size="10.2">Win98 S3BENCH 10/10 PASS · 217.0k TextOut ch/s · 20.9k Bresenham ln/s</text>
+
+  <rect x="896" y="620" width="346" height="102" rx="9" fill="url(#gSoc)" stroke="#38bdf8" stroke-width="1.4"/>
+  <text x="910" y="641" fill="#7dd3fc" font-size="13" font-weight="700">HDMI 720p60 A/V + SB16 / OPL3 Audio</text>
+  <text x="910" y="659" fill="#e2e8f0" font-size="11.2">pc_hdmi_av (1,522 LUT · 222 RAMB36 frame scaler)</text>
+  <text x="910" y="676" fill="#cbd5e1" font-size="10.8">800×600×16 / 640×480 / VGA → 1280×720p60 TMDS</text>
+  <text x="910" y="693" fill="#cbd5e1" font-size="10.8">Sound Blaster 16 DSP + OPL3 FM (1,618 LUT · 8 RAMB18)</text>
+  <text x="910" y="710" fill="#7dd3fc" font-size="10.2">48 kHz HDMI Audio Sample Packet Mixer (6 DSP)</text>
+
+  <!-- Arrow S3 -> HDMI -->
+  <line x1="882" y1="671" x2="894" y2="671" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#aCyan)"/>
+
+  <!-- SoC Row 2 (y=736..832, h=96) -->
+  <rect x="38" y="736" width="370" height="96" rx="9" fill="url(#gSoc)" stroke="#475569" stroke-width="1.3"/>
+  <text x="52" y="756" fill="#e2e8f0" font-size="12.8" font-weight="700">IBM PC/AT Standard Chipset (3,530 LUT)</text>
+  <text x="52" y="774" fill="#cbd5e1" font-size="11">Dual 8259A PIC · 8254 PIT (3ch) · Dual 8237 DMA</text>
+  <text x="52" y="791" fill="#cbd5e1" font-size="11">8042 PS/2 Kbd &amp; Mouse · ATA/IDE (PIO/LBA28) · Floppy</text>
+  <text x="52" y="808" fill="#cbd5e1" font-size="11">MC146818 CMOS/RTC · SeaBIOS / Win98 PnP Compatible</text>
+  <text x="52" y="823" fill="#94a3b8" font-size="10">Verified by 9/9 standard chipset regression UTs</text>
+
+  <rect x="422" y="736" width="460" height="96" rx="9" fill="url(#gSoc)" stroke="#06b6d4" stroke-width="1.4"/>
+  <text x="436" y="756" fill="#67e8f9" font-size="12.8" font-weight="700">Pure-RTL Gigabit RGMII UDP Disk &amp; HID Client</text>
+  <text x="436" y="774" fill="#e2e8f0" font-size="11">rgmii_phy_ku5p + udp_disk_hid_client (1,297 LUT · 2 RAMB36)</text>
+  <text x="436" y="791" fill="#cbd5e1" font-size="11">Zero-CPU-overhead 1000BASE-T virtual IDE disk &amp; PS/2 injection</text>
+  <text x="436" y="808" fill="#cbd5e1" font-size="11">Pairs with host ku5_udp_server.py (COW image + Web HID Console)</text>
+  <text x="436" y="823" fill="#67e8f9" font-size="10">Cold-boots Windows 98 SE over Gigabit Ethernet in ~12–15 seconds</text>
+
+  <rect x="896" y="736" width="346" height="96" rx="9" fill="url(#gSoc)" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="910" y="756" fill="#fde68a" font-size="12.8" font-weight="700">Hardware PCF8563 RTC &amp; JTAG USER4 PMU</text>
+  <text x="910" y="774" fill="#e2e8f0" font-size="11">Onboard I²C PCF8563 battery RTC bridge (146 LUT)</text>
+  <text x="910" y="791" fill="#cbd5e1" font-size="11">BSCANE2 USER4 Bank 5: IPC, L1D/L2/TLB, UC hit, HUM/s</text>
+  <text x="910" y="808" fill="#cbd5e1" font-size="11">Bank 6 (0x55A6): 7-way flush (cond/mmu/sys/rep/ret/ind/viol)</text>
+  <text x="910" y="823" fill="#fcd34d" font-size="10">Live VRAM framebuffer snap &amp; RTC sync via ku5_jtag_probe.py</text>
+</svg>
