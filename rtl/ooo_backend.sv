@@ -13,6 +13,50 @@
 //   (1-cycle back-to-back ALU/BR/AGU chains AND <= 8 LUT levels per stage!)
 // - Zero-flush FLDCW synchronization; ROB-head FU_SYS for HLT/IN/OUT/CLD/STD
 // ============================================================================
+// ----------------------------------------------------------------------------
+// iq_age_pick — oldest-first issue select with an age matrix (no ROB-index comparators)
+//   old_q[i][j] (i<j) = 1 -> entry i is older than entry j. A slot's row/column is rewritten while it is
+//   free and targeted by a dispatch lane, whether or not that lane is finally accepted (bits of a free
+//   slot are don't-care), so the matrix has no timing path from the dispatch-accept logic.
+// ----------------------------------------------------------------------------
+module iq_age_pick #(
+  parameter int N  = 8,
+  parameter int IB = 3
+) (
+  input  logic          clk,
+  input  logic [N-1:0]  valid,
+  input  logic [N-1:0]  m0, m1, m2,   // slot targeted by dispatch lane 0 / 1 / 2 (lane 0 oldest)
+  input  logic [N-1:0]  cand,
+  output logic          v,
+  output logic [IB-1:0] idx
+);
+  logic [N-1:0][N-1:0] old_q;
+  logic [N-1:0]        tgt, gnt;
+  always_comb begin
+    tgt = (m0 | m1 | m2) & ~valid;
+    for (int i = 0; i < N; i++) begin
+      gnt[i] = cand[i];
+      for (int j = 0; j < N; j++) begin
+        if (j < i)      gnt[i] = gnt[i] && !(cand[j] &&  old_q[j][i]);
+        else if (j > i) gnt[i] = gnt[i] && !(cand[j] && !old_q[i][j]);
+      end
+    end
+    v   = |cand;
+    idx = '0;
+    for (int i = 0; i < N; i++) idx |= gnt[i] ? IB'(i) : '0;
+  end
+  always_ff @(posedge clk) begin
+    for (int i = 0; i < N; i++) begin
+      for (int j = 0; j < N; j++) begin
+        if (j <= i)                old_q[i][j] <= 1'b0;
+        else if (tgt[i] && tgt[j]) old_q[i][j] <= m0[i] || (m1[i] && !m0[j]);
+        else if (tgt[i])           old_q[i][j] <= 1'b0;
+        else if (tgt[j])           old_q[i][j] <= 1'b1;
+      end
+    end
+  end
+endmodule
+
 module ooo_backend #(
   parameter bit SYS_MODE_CONST  = 1'b0,
   parameter bit SYS_MODE_VAL    = 1'b0,
@@ -1052,7 +1096,6 @@ module ooo_backend #(
   logic [1:0]           ex1_div_hold, exf1_ds_hold;
   logic                 muldiv_busy_q, fpu_ds_busy_q, fpu0_stall_q, fpu1_stall_q;
   logic                 ld_s2_cancel_q; // pure-FF 2nd-gen speculative wakeup cancel (cuts u_l1d -> wake0..2!)
-  logic [2:0]           iq_rr_ptr; // 3-bit rotating priority pointer for 4-LUT IQ select!
 
   // Speculative wakeup broadcasts from IS/RR (Port 0, Port 1, Port 4 1-cycle ALUs)
   logic                wake0_v, wake1_v, wake2_v;
@@ -1854,6 +1897,9 @@ module ooo_backend #(
   // 8. Split Issue Queue Select (7 queues: ALU0, ALU1, ALU2, LD, ST, FP0, FP1)
   // --------------------------------------------------------------------------
   logic       sel0_v, sel1_v, sel2_v, sel_ld_v, sel_st_v, self0_v, self1_v;
+  logic       pk_alu0_v, pk_alu1_v, pk_alu2_v, pk_ld_v, pk_st_v, pk_f0_v, pk_f1_v;
+  logic [2:0] pk_alu0_i, pk_alu1_i, pk_alu2_i, pk_ld_i, pk_st_i;
+  logic [1:0] pk_f0_i, pk_f1_i;
   logic [2:0] sel0_i, sel1_i, sel2_i, sel_ld_i, sel_st_i;
   logic [1:0] self0_i, self1_i;
 
@@ -1886,27 +1932,6 @@ module ooo_backend #(
     else           return 4'b0000;
   endfunction
 
-  // Fast 3-LUT starvation-free alternating picker (cuts 8-10 LUT pick_rr8 -> 3 LUTs!)
-  function automatic logic [3:0] pick_rr8(input logic [7:0] cand, input logic [2:0] ptr);
-    return ptr[0] ? msb8(cand) : lsb8(cand);
-  endfunction
-
-  function automatic logic [2:0] pick_rr4(input logic [3:0] cand, input logic [2:0] ptr);
-    if (ptr[0]) begin
-      if      (cand[3]) return 3'b111;
-      else if (cand[2]) return 3'b110;
-      else if (cand[1]) return 3'b101;
-      else if (cand[0]) return 3'b100;
-      else              return 3'b000;
-    end else begin
-      if      (cand[0]) return 3'b100;
-      else if (cand[1]) return 3'b101;
-      else if (cand[2]) return 3'b110;
-      else if (cand[3]) return 3'b111;
-      else              return 3'b000;
-    end
-  endfunction
-
   // Check if any DIV / FP_DIV_SQRT op is currently in flight (100% local FFs!)
   wire div_in_flight        = muldiv_busy_q || (|ex1_div_hold);
   wire fp_divsqrt_in_flight = fpu_ds_busy_q || (|exf1_ds_hold);
@@ -1914,23 +1939,20 @@ module ooo_backend #(
   wire pipe_issue_en        = !do_flush && !pipe_freeze_sys;
 
   // Select ready from IQ_ALU0 (3-LUT alternating picker; pure-FF ld_s2_cancel_q stops gen-2 poison!)
+  logic [7:0] alu0_cand;
   always_comb begin
-    logic [7:0] cand;
-    logic [3:0] res;
     for (int i = 0; i < 8; i++) begin
-      cand[i] = iq_alu0[i].valid && iq_alu0[i].rdy1 &&
+      alu0_cand[i] = iq_alu0[i].valid && iq_alu0[i].rdy1 &&
                 iq_alu0[i].rdy2 && iq_alu0[i].rdy_flg && iq_alu0[i].rdy_cf &&
                 !(ld_s2_cancel_q && (iq_alu0[i].g2_1 || iq_alu0[i].g2_2 || iq_alu0[i].g2_flg || iq_alu0[i].g2_cf));
     end
-    res    = pick_rr8(cand, iq_rr_ptr);
-    sel0_v = res[3] && pipe_issue_en;
-    sel0_i = res[2:0];
   end
+  assign sel0_v = pk_alu0_v && pipe_issue_en;
+  assign sel0_i = pk_alu0_i;
 
   // Select ready from IQ_ALU1 (pre-decoded is_div + local rob_head_iq1_q; pure-FF ld_s2_cancel_q!)
+  logic [7:0] alu1_cand;
   always_comb begin
-    logic [7:0] cand;
-    logic [3:0] res;
     logic       div_ok;
     div_ok = 1'b0;
     for (int i = 0; i < 8; i++) begin
@@ -1938,128 +1960,61 @@ module ooo_backend #(
                 (!div_in_flight &&
                  (sys_mode ? (scan_undone_v_q && (iq_alu1[i].u.rob_idx == scan_undone_idx_q))
                            : (iq_alu1[i].u.rob_idx == rob_head_iq1_q)));
-      cand[i] = iq_alu1[i].valid && iq_alu1[i].rdy1 &&
+      alu1_cand[i] = iq_alu1[i].valid && iq_alu1[i].rdy1 &&
                 iq_alu1[i].rdy2 && iq_alu1[i].rdy_flg && iq_alu1[i].rdy_cf && div_ok &&
                 !((iq_alu1[i].u.fu == FU_MUL) && aux_hi_q) &&
                 !(ld_s2_cancel_q && (iq_alu1[i].g2_1 || iq_alu1[i].g2_2 || iq_alu1[i].g2_flg || iq_alu1[i].g2_cf));
     end
-    res    = pick_rr8(cand, iq_rr_ptr);
-    sel1_v = res[3] && pipe_issue_en;
-    sel1_i = res[2:0];
   end
+  assign sel1_v = pk_alu1_v && pipe_issue_en;
+  assign sel1_i = pk_alu1_i;
 
   // Select ready from IQ_ALU2 (3rd parallel 1-cycle Integer ALU + OoO FLDCW/FNSTCW!)
+  logic [7:0] alu2_cand;
   always_comb begin
-    logic [7:0] cand;
-    logic [3:0] res;
     for (int i = 0; i < 8; i++) begin
-      cand[i] = iq_alu2[i].valid && iq_alu2[i].rdy1 &&
+      alu2_cand[i] = iq_alu2[i].valid && iq_alu2[i].rdy1 &&
                 iq_alu2[i].rdy2 && iq_alu2[i].rdy_flg && iq_alu2[i].rdy_cf && iq_alu2[i].rdy_cw &&
                 (!iq_alu2[i].is_div || (iq_alu2[i].u.rob_idx == rob_head_iq1_q)) &&
                 !(ld_s2_cancel_q && (iq_alu2[i].g2_1 || iq_alu2[i].g2_2 || iq_alu2[i].g2_flg || iq_alu2[i].g2_cf));
     end
-    res    = pick_rr8(cand, iq_rr_ptr);
-    sel2_v = res[3] && pipe_issue_en;
-    sel2_i = res[2:0];
   end
+  assign sel2_v = pk_alu2_v && pipe_issue_en;
+  assign sel2_i = pk_alu2_i;
 
-  // 3-level binary oldest-ready picker (used on IQ_MEM & IQ_FP which do NOT drive wake0/wake1!)
-  function automatic logic [3:0] pick_oldest8(
-    input logic [7:0]               v,
-    input logic [7:0][ROB_BITS-1:0] a
-  );
-    logic [3:0]               v1;
-    logic [3:0][2:0]          i1;
-    logic [3:0][ROB_BITS-1:0] a1;
-    logic [1:0]               v2;
-    logic [1:0][2:0]          i2;
-    logic [1:0][ROB_BITS-1:0] a2;
-    logic                     v3;
-    logic [2:0]               i3;
-    for (int p = 0; p < 4; p++) begin
-      if (v[2*p] && (!v[2*p+1] || (a[2*p] < a[2*p+1]))) begin
-        v1[p] = 1'b1; i1[p] = 3'(2*p);   a1[p] = a[2*p];
-      end else if (v[2*p+1]) begin
-        v1[p] = 1'b1; i1[p] = 3'(2*p+1); a1[p] = a[2*p+1];
-      end else begin
-        v1[p] = 1'b0; i1[p] = 3'd0;      a1[p] = '1;
-      end
-    end
-    for (int p = 0; p < 2; p++) begin
-      if (v1[2*p] && (!v1[2*p+1] || (a1[2*p] < a1[2*p+1]))) begin
-        v2[p] = 1'b1; i2[p] = i1[2*p];   a2[p] = a1[2*p];
-      end else if (v1[2*p+1]) begin
-        v2[p] = 1'b1; i2[p] = i1[2*p+1]; a2[p] = a1[2*p+1];
-      end else begin
-        v2[p] = 1'b0; i2[p] = 3'd0;      a2[p] = '1;
-      end
-    end
-    if (v2[0] && (!v2[1] || (a2[0] < a2[1]))) begin
-      v3 = 1'b1; i3 = i2[0];
-    end else if (v2[1]) begin
-      v3 = 1'b1; i3 = i2[1];
-    end else begin
-      v3 = 1'b0; i3 = 3'd0;
-    end
-    return {v3, i3};
-  endfunction
-
-  // Select ready from IQ_LD (3-LUT alternating AGU picker; C1: post-select pipe_issue_en!)
+  // Select ready from IQ_LD / IQ_ST (oldest-first age matrix)
+  logic [7:0] ld_cand, st_cand;
   always_comb begin
-    logic [7:0] cand;
-    logic [3:0] res;
     for (int i = 0; i < 8; i++) begin
-      cand[i] = iq_ld[i].valid && iq_ld[i].rdy1 && iq_ld[i].rdy2 &&
-                !(ld_s2_cancel_q && (iq_ld[i].g2_1 || iq_ld[i].g2_2));
+      ld_cand[i] = iq_ld[i].valid && iq_ld[i].rdy1 && iq_ld[i].rdy2 &&
+                   !(ld_s2_cancel_q && (iq_ld[i].g2_1 || iq_ld[i].g2_2));
+      st_cand[i] = iq_st[i].valid && iq_st[i].rdy1 && iq_st[i].rdy2 &&
+                   !(ld_s2_cancel_q && (iq_st[i].g2_1 || iq_st[i].g2_2));
     end
-    res      = pick_rr8(cand, iq_rr_ptr);
-    sel_ld_v = res[3] && pipe_issue_en && !spec_any_active;
-    sel_ld_i = res[2:0];
   end
+  assign sel_ld_v = pk_ld_v && pipe_issue_en && !spec_any_active;
+  assign sel_ld_i = pk_ld_i;
+  assign sel_st_v = pk_st_v && pipe_issue_en && !spec_any_active;
+  assign sel_st_i = pk_st_i;
 
-  // Select ready from IQ_ST (v6.3: Oldest-First via pick_oldest8 + C1 post-select pipe_issue_en!)
+  // Select ready from IQ_FP0 & IQ_FP1 (oldest-first age matrix, 4 entries each)
+  logic [IQ_FP_SZ-1:0] fp0_cand, fp1_cand;
   always_comb begin
-    logic [7:0]               cand;
-    logic [7:0][ROB_BITS-1:0] ages;
-    logic [3:0]               res;
-    for (int i = 0; i < 8; i++) begin
-      cand[i] = iq_st[i].valid && iq_st[i].rdy1 && iq_st[i].rdy2 &&
-                !(ld_s2_cancel_q && (iq_st[i].g2_1 || iq_st[i].g2_2));
-      ages[i] = iq_st[i].u.rob_idx - rob_head_iqm_q;
-    end
-    res      = pick_oldest8(cand, ages);
-    sel_st_v = res[3] && pipe_issue_en && !spec_any_active;
-    sel_st_i = res[2:0];
-  end
-
-  // Select ready from IQ_FP0 & IQ_FP1 (v6.4: IQ_FP_SZ=4 + C1 post-select pipe_issue_en!)
-  always_comb begin
-    logic [IQ_FP_SZ-1:0] cand;
-    logic [2:0]          res;
     for (int i = 0; i < IQ_FP_SZ; i++) begin
-      cand[i] = iq_fp0[i].valid &&
-                iq_fp0[i].rdy_fa && iq_fp0[i].rdy_fb &&
-                iq_fp0[i].rdy_cc && iq_fp0[i].rdy_int && iq_fp0[i].rdy_cw &&
-                !(ld_s2_cancel_q && iq_fp0[i].g2_int);
+      fp0_cand[i] = iq_fp0[i].valid &&
+                    iq_fp0[i].rdy_fa && iq_fp0[i].rdy_fb &&
+                    iq_fp0[i].rdy_cc && iq_fp0[i].rdy_int && iq_fp0[i].rdy_cw &&
+                    !(ld_s2_cancel_q && iq_fp0[i].g2_int);
+      fp1_cand[i] = iq_fp1[i].valid &&
+                    iq_fp1[i].rdy_fa && iq_fp1[i].rdy_fb &&
+                    iq_fp1[i].rdy_cw &&
+                    (!iq_fp1[i].is_ds || !fp_divsqrt_in_flight);
     end
-    res     = pick_rr4(cand, iq_rr_ptr);
-    self0_v = res[2] && pipe_issue_en && !fpu0_stall_q;
-    self0_i = res[1:0];
   end
-
-  always_comb begin
-    logic [IQ_FP_SZ-1:0] cand;
-    logic [2:0]          res;
-    for (int i = 0; i < IQ_FP_SZ; i++) begin
-      cand[i] = iq_fp1[i].valid &&
-                iq_fp1[i].rdy_fa && iq_fp1[i].rdy_fb &&
-                iq_fp1[i].rdy_cw &&
-                (!iq_fp1[i].is_ds || !fp_divsqrt_in_flight);
-    end
-    res     = pick_rr4(cand, iq_rr_ptr);
-    self1_v = res[2] && pipe_issue_en && !fpu1_stall_q;
-    self1_i = res[1:0];
-  end
+  assign self0_v = pk_f0_v && pipe_issue_en && !fpu0_stall_q;
+  assign self0_i = pk_f0_i;
+  assign self1_v = pk_f1_v && pipe_issue_en && !fpu1_stall_q;
+  assign self1_i = pk_f1_i;
 
   // Post-select end-of-cycle ld_s1_cancel kill (ONLY gates valid & IQ clear; wake0/1/2 100% decoupled!)
   wire sel0_is_spec = iq_alu0[sel0_i].spec1 || iq_alu0[sel0_i].spec2;
@@ -2322,6 +2277,59 @@ module ooo_backend #(
   logic [1:0] cum_iql [0:2], cum_iqs [0:2], cum_iqf0[0:2], cum_iqf1[0:2];
   (* keep = "true" *) logic [2:0] ok_g0_v, ok_g1_v, ok_g2_v;
   (* keep = "true" *) logic [2:0] lane_ok;
+
+  // Dispatch-lane -> slot targets for the age matrices (independent of the resource/accept logic)
+  function automatic logic [23:0] slot_tgt8(input logic [2:0] r, input logic [2:0] f0, input logic [2:0] f1, input logic [2:0] f2);
+    logic [7:0] a0, a1, a2;
+    a0 = r[0] ? (8'd1 << f0) : 8'd0;
+    a1 = r[1] ? (8'd1 << (r[0] ? f1 : f0)) : 8'd0;
+    a2 = r[2] ? (8'd1 << ((r[0] && r[1]) ? f2 : (r[0] || r[1]) ? f1 : f0)) : 8'd0;
+    return {a2, a1, a0};
+  endfunction
+  function automatic logic [11:0] slot_tgt4(input logic [2:0] r, input logic [1:0] f0, input logic [1:0] f1, input logic [1:0] f2);
+    logic [3:0] a0, a1, a2;
+    a0 = r[0] ? (4'd1 << f0) : 4'd0;
+    a1 = r[1] ? (4'd1 << (r[0] ? f1 : f0)) : 4'd0;
+    a2 = r[2] ? (4'd1 << ((r[0] && r[1]) ? f2 : (r[0] || r[1]) ? f1 : f0)) : 4'd0;
+    return {a2, a1, a0};
+  endfunction
+  logic [23:0] tg_alu0, tg_alu1, tg_alu2, tg_ld, tg_st;
+  logic [11:0] tg_f0, tg_f1;
+  logic [7:0]  vv_alu0, vv_alu1, vv_alu2, vv_ld, vv_st;
+  logic [IQ_FP_SZ-1:0] vv_f0, vv_f1;
+  always_comb begin
+    logic [2:0] r0, r1, r2, rl, rs, rf0, rf1;
+    for (int k = 0; k < 3; k++) begin
+      r0[k]  = (p_route[k] == 3'd0);
+      r1[k]  = (p_route[k] == 3'd1);
+      r2[k]  = (p_route[k] == 3'd6);
+      rl[k]  = (p_route[k] == 3'd2);
+      rs[k]  = (p_route[k] == 3'd5);
+      rf0[k] = (p_route[k] == 3'd3);
+      rf1[k] = (p_route[k] == 3'd7);
+    end
+    tg_alu0 = slot_tgt8(r0, iq0_fslot[0], iq0_fslot[1], iq0_fslot[2]);
+    tg_alu1 = slot_tgt8(r1, iq1_fslot[0], iq1_fslot[1], iq1_fslot[2]);
+    tg_alu2 = slot_tgt8(r2, iq2_fslot[0], iq2_fslot[1], iq2_fslot[2]);
+    tg_ld   = slot_tgt8(rl, iql_fslot[0], iql_fslot[1], iql_fslot[2]);
+    tg_st   = slot_tgt8(rs, iqs_fslot[0], iqs_fslot[1], iqs_fslot[2]);
+    tg_f0   = slot_tgt4(rf0, iqf0_fslot[0], iqf0_fslot[1], iqf0_fslot[2]);
+    tg_f1   = slot_tgt4(rf1, iqf1_fslot[0], iqf1_fslot[1], iqf1_fslot[2]);
+    for (int i = 0; i < 8; i++) begin
+      vv_alu0[i] = iq_alu0[i].valid; vv_alu1[i] = iq_alu1[i].valid; vv_alu2[i] = iq_alu2[i].valid;
+      vv_ld[i]   = iq_ld[i].valid;   vv_st[i]   = iq_st[i].valid;
+    end
+    for (int i = 0; i < IQ_FP_SZ; i++) begin
+      vv_f0[i] = iq_fp0[i].valid; vv_f1[i] = iq_fp1[i].valid;
+    end
+  end
+  iq_age_pick #(.N(8), .IB(3)) u_age_alu0 (.clk(clk), .valid(vv_alu0), .m0(tg_alu0[7:0]), .m1(tg_alu0[15:8]), .m2(tg_alu0[23:16]), .cand(alu0_cand), .v(pk_alu0_v), .idx(pk_alu0_i));
+  iq_age_pick #(.N(8), .IB(3)) u_age_alu1 (.clk(clk), .valid(vv_alu1), .m0(tg_alu1[7:0]), .m1(tg_alu1[15:8]), .m2(tg_alu1[23:16]), .cand(alu1_cand), .v(pk_alu1_v), .idx(pk_alu1_i));
+  iq_age_pick #(.N(8), .IB(3)) u_age_alu2 (.clk(clk), .valid(vv_alu2), .m0(tg_alu2[7:0]), .m1(tg_alu2[15:8]), .m2(tg_alu2[23:16]), .cand(alu2_cand), .v(pk_alu2_v), .idx(pk_alu2_i));
+  iq_age_pick #(.N(8), .IB(3)) u_age_ld   (.clk(clk), .valid(vv_ld),   .m0(tg_ld[7:0]),   .m1(tg_ld[15:8]),   .m2(tg_ld[23:16]),   .cand(ld_cand),   .v(pk_ld_v),   .idx(pk_ld_i));
+  iq_age_pick #(.N(8), .IB(3)) u_age_st   (.clk(clk), .valid(vv_st),   .m0(tg_st[7:0]),   .m1(tg_st[15:8]),   .m2(tg_st[23:16]),   .cand(st_cand),   .v(pk_st_v),   .idx(pk_st_i));
+  iq_age_pick #(.N(IQ_FP_SZ), .IB(2)) u_age_f0 (.clk(clk), .valid(vv_f0), .m0(tg_f0[3:0]), .m1(tg_f0[7:4]), .m2(tg_f0[11:8]), .cand(fp0_cand), .v(pk_f0_v), .idx(pk_f0_i));
+  iq_age_pick #(.N(IQ_FP_SZ), .IB(2)) u_age_f1 (.clk(clk), .valid(vv_f1), .m0(tg_f1[3:0]), .m1(tg_f1[7:4]), .m2(tg_f1[11:8]), .cand(fp1_cand), .v(pk_f1_v), .idx(pk_f1_i));
 
   // Compact clamped free counts — C6: ROB & all 6 FL counts are PURE FFs!
   wire [2:0] rob_cap    = rob_cap_q;
@@ -3265,7 +3273,6 @@ module ooo_backend #(
       fpu_ds_busy_q    <= 1'b0;
       fpu0_stall_q     <= 1'b0;
       fpu1_stall_q     <= 1'b0;
-      iq_rr_ptr        <= 3'd0;
 
       cnt_cycles        <= 32'd0;
       cnt_retired_insns <= 32'd0;
@@ -3276,18 +3283,30 @@ module ooo_backend #(
     end else begin
       if (!halted) cnt_cycles <= cnt_cycles + 32'd1;
       alu_bal_tog <= ~alu_bal_tog;
-      if ((iq2_free <= 4'd1) && (iq1_free <= 4'd1)) begin
-        alu_r0_q <= 3'd0; alu_r1_q <= 3'd0; alu_r2_q <= 3'd0;
-      end else if (iq2_free <= 4'd1) begin
-        alu_r0_q <= 3'd1; alu_r1_q <= 3'd0; alu_r2_q <= 3'd1;
-      end else if (iq1_free <= 4'd1) begin
-        alu_r0_q <= 3'd6; alu_r1_q <= 3'd0; alu_r2_q <= 3'd6;
-      end else if (alu_bal_tog) begin
-        alu_r0_q <= 3'd6; alu_r1_q <= 3'd1; alu_r2_q <= 3'd0;
-      end else begin
-        alu_r0_q <= 3'd1; alu_r1_q <= 3'd6; alu_r2_q <= 3'd0;
+      begin
+        // Least-loaded-first permutation of the 3 ALU queues (ALU0 also carries every branch, so its
+        // occupancy steers plain ALU uops to ALU1/ALU2). Lanes 0/1/2 get the 1st/2nd/3rd choice.
+        logic       le01, le02, le12;
+        logic [2:0] q1st, q2nd, q3rd;
+        logic [3:0] f2nd, f3rd;
+        le12 = alu_bal_tog ? (iq1_free >= iq2_free) : (iq1_free > iq2_free);
+        le01 = (iq0_free > iq1_free);
+        le02 = (iq0_free > iq2_free);
+        if (le01 && le02) begin
+          q1st = 3'd0; q2nd = le12 ? 3'd1 : 3'd6; q3rd = le12 ? 3'd6 : 3'd1;
+          f2nd = le12 ? iq1_free : iq2_free; f3rd = le12 ? iq2_free : iq1_free;
+        end else if (le01) begin
+          q1st = 3'd6; q2nd = 3'd0; q3rd = 3'd1; f2nd = iq0_free; f3rd = iq1_free;
+        end else if (le02) begin
+          q1st = 3'd1; q2nd = 3'd0; q3rd = 3'd6; f2nd = iq0_free; f3rd = iq2_free;
+        end else begin
+          q1st = le12 ? 3'd1 : 3'd6; q2nd = le12 ? 3'd6 : 3'd1; q3rd = 3'd0;
+          f2nd = le12 ? iq2_free : iq1_free; f3rd = iq0_free;
+        end
+        alu_r0_q <= q1st;
+        alu_r1_q <= (f2nd <= 4'd1) ? q1st : q2nd;
+        alu_r2_q <= (f3rd <= 4'd2) ? q1st : q3rd;
       end
-      iq_rr_ptr   <= iq_rr_ptr + 3'd1;
 
       // ---- A. Latch EX -> WB & Commit Registered WB Ports to PRFs & ROB ----
       // EX stage latches ONLY into small local wb0_q / wb1_q / wb2_q / br_res_q FFs!
