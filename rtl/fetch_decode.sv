@@ -180,7 +180,7 @@ module fetch_decode #(
   logic [3:0]       cm_off0_q;
 
   // F1/F2 State + 2-Way 1024-Entry Compressed-Meta BRAM Micro-Op Cache Mode State
-  localparam int UC_BITS = 10; // 512 sets x 2 ways = 1024 entries x 4 uops = 4096 uops (16 RAMB36E2, -2K LUTRAMs!)
+  localparam int UC_BITS = 11; // 512 sets x 4 ways = 2048 lines x 4 uops = 8192 uops (31 RAMB36E2)
   // Local registered mode FFs (all mode bits only change across u_sys/init_we pipeline flushes -> cuts u_sys->u_fe!)
   (* equivalent_register_removal = "no", max_fanout = 32 *) logic fe_cs_d_q;
   (* equivalent_register_removal = "no", max_fanout = 32 *) logic fe_ss_b_q;

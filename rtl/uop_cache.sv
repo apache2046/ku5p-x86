@@ -1,13 +1,13 @@
 // ============================================================================
-// uop_cache.sv — 2048-Entry 2-Way Set-Associative 4-Wide BRAM Micro-Op Cache
+// uop_cache.sv — 2048-Line 4-Way Set-Associative 4-Wide BRAM Micro-Op Cache
 // v6.4 Wave 2B Architecture:
 //   - 1024 sets x 2 ways = 2,048 lines x 4 uops = 8,192 pre-decoded/fused uops!
 //   - Factored base_pc (32b) + single fuse_imm (16b) + 7b pc/next_pc offsets
 //     shrinks uc_data_t 767b -> 551b (31 RAMB36E2 @ 2048x18b SDP!).
 //   - Compressed 20-bit uc_meta (down from 69b -> -464 LUTRAMs even at 2x sets!).
 //   - Folded JMP rel targets share unused uc_pred.tgt (zero 32b fall_pc LUTRAM!).
-//   - 4-bit Epoch-Tag valid in uc_tag0/1 (1-cycle SMC inval, 0 2K-FF valid array!)
-//     + 1-bit LUTRAM uc_lru (4 LUTRAMs vs 1,024 FFs!).
+// v7: 4-way tree-PLRU (512 sets x 4 ways) and code-context generation tags (uc_ctx below) instead of
+//     whole-cache wipes on every CS/SS/mode switch.
 // ============================================================================
 // ----------------------------------------------------------------------------
 // uc_ctx — code-context generation allocator
@@ -83,7 +83,7 @@ module uc_ctx #(
 endmodule
 
 module uop_cache #(
-  parameter int UC_BITS = 10, // 1024 total entries = 512 sets x 2 ways (16 RAMB36E2, compact 8:1 LUTRAM!)
+  parameter int UC_BITS = 11, // 2048 lines = 512 sets x 4 ways x 4 uops (31 RAMB36E2 @ 2048x18b)
   parameter int GEN_W   = 7
 ) (
   input  logic                      clk,
@@ -100,7 +100,7 @@ module uop_cache #(
   output logic                      f1_pred_tkn,
   output logic [31:0]               f1_pred_tgt,
   output logic [31:0]               f1_fall_pc,
-  output logic [UC_BITS-1:0]        f1_idx, // {way, set}
+  output logic [UC_BITS-1:0]        f1_idx, // {way[1:0], set}
   output logic                      f1_has_br,
   output logic                      f1_br_is_cond,
   output logic                      f1_br_is_call,
@@ -137,7 +137,9 @@ module uop_cache #(
 );
   import x86_k62_pkg::*;
 
-  localparam int SET_BITS   = UC_BITS - 1;       // 10 -> 1024 sets x 2 ways
+  localparam int WAY_BITS   = 2;                 // 4 ways, tree-PLRU
+  localparam int WAYS       = (1 << WAY_BITS);
+  localparam int SET_BITS   = UC_BITS - WAY_BITS;
   localparam int UC_SETS    = (1 << SET_BITS);
   localparam int UC_ENTRIES = (1 << UC_BITS);
   localparam int TAG_BITS   = 32 - SET_BITS;     // 22-bit exact tag
@@ -336,46 +338,71 @@ module uop_cache #(
   logic [SET_BITS-1:0] uc_scrub_idx_q;
   logic                uc_f2_lru_en_q;
   logic [SET_BITS-1:0] uc_f2_lru_set_q;
-  logic                uc_f2_lru_val_q;
+  logic [WAY_BITS-1:0] uc_f2_lru_way_q;
   (* ram_style = "block" *)       logic [UC_DATA_W-1:0] uc_data  [0:UC_ENTRIES-1];
-  (* ram_style = "distributed" *) logic [TAG_W-1:0]     uc_tag0  [0:UC_SETS-1];
-  (* ram_style = "distributed" *) logic [TAG_W-1:0]     uc_tag1  [0:UC_SETS-1];
-  (* ram_style = "distributed" *) logic [UC_META_W-1:0] uc_meta0 [0:UC_SETS-1];
-  (* ram_style = "distributed" *) logic [UC_META_W-1:0] uc_meta1 [0:UC_SETS-1];
-  (* ram_style = "distributed" *) logic [UC_PRED_W-1:0] uc_pred0 [0:UC_SETS-1];
-  (* ram_style = "distributed" *) logic [UC_PRED_W-1:0] uc_pred1 [0:UC_SETS-1];
-  (* ram_style = "distributed" *) logic                 uc_lru   [0:UC_SETS-1];
+  (* ram_style = "distributed" *) logic [2:0]           uc_lru   [0:UC_SETS-1];
 
-`ifdef SIMULATION
-  initial begin
-    for (int i = 0; i < UC_ENTRIES; i++) uc_data[i] = '0;
-    for (int i = 0; i < UC_SETS; i++) begin
-      uc_tag0[i]  = '0; uc_tag1[i]  = '0;
-      uc_meta0[i] = '0; uc_meta1[i] = '0;
-      uc_pred0[i] = '0; uc_pred1[i] = '0;
-      uc_lru[i]   = 1'b0;
-    end
-  end
-`endif
+  function automatic logic [2:0] plru_upd(input logic [2:0] p, input logic [1:0] w);
+    return w[1] ? {~w[0], p[1], 1'b0} : {p[2], ~w[0], 1'b1};  // p[0]=1 -> victim in ways 2/3
+  endfunction
 
-  // Combinational 2-Way F1 Lookup (epoch-matched tags + compressed 20b 1W1R uc_meta!)
+  // Combinational 4-Way F1 Lookup: per-way {tag, meta, pred} LUTRAM -> 1-hot AND-OR way mux
   wire [SET_BITS-1:0] r_set  = hash_set(f1_pc);
   wire [TAG_BITS-1:0] r_tag  = f1_pc[31:SET_BITS];
-  wire [TAG_W-1:0]    rt0    = uc_tag0[r_set];
-  wire [TAG_W-1:0]    rt1    = uc_tag1[r_set];
-  wire uc_meta_t      rm0    = uc_meta_t'(uc_meta0[r_set]);
-  wire uc_meta_t      rm1    = uc_meta_t'(uc_meta1[r_set]);
-  wire uc_pred_t      rp0    = uc_pred_t'(uc_pred0[r_set]);
-  wire uc_pred_t      rp1    = uc_pred_t'(uc_pred1[r_set]);
-  wire                rh0    = !uc_scrub_q && !scrub_start && (rt0 == {gen, r_tag});
-  wire                rh1    = !uc_scrub_q && !scrub_start && (rt1 == {gen, r_tag});
-  wire                r_way  = rh1;
-  wire uc_meta_t      r_meta = r_way ? rm1 : rm0;
-  wire uc_pred_t      r_pred = r_way ? rp1 : rp0;
+  wire [SET_BITS-1:0] w_set  = hash_set(wr_start_pc);
+  wire [TAG_BITS-1:0] w_tag  = wr_start_pc[31:SET_BITS];
+  localparam int WTAG_W = 10;
+  wire [WTAG_W-1:0]   w_hash = {1'b1, w_tag[8:0] ^ w_tag[17:9] ^ {w_tag[22:18], 4'd0} ^ {2'd0, gen}};
+  logic [WAYS-1:0]    rh, wh, wv;
+  logic [WAYS-1:0]    t_we, p_we, m_we;
+  uc_meta_t           rm [0:WAYS-1];
+  uc_pred_t           rp [0:WAYS-1];
+  wire  [SET_BITS-1:0] t_wset;
+  wire  [SET_BITS-1:0] p_wset;
+  uc_pred_t            p_wdat;
+  uc_meta_t            w_meta;
+  for (genvar w = 0; w < WAYS; w++) begin : g_way
+    (* ram_style = "distributed" *) logic [TAG_W-1:0]     tag_m  [0:UC_SETS-1];
+    (* ram_style = "distributed" *) logic [WTAG_W-1:0]    tagw_m [0:UC_SETS-1]; // fill-side {valid, hash} copy
+    (* ram_style = "distributed" *) logic [UC_META_W-1:0] meta_m [0:UC_SETS-1];
+    (* ram_style = "distributed" *) logic [UC_PRED_W-1:0] pred_m [0:UC_SETS-1];
+`ifdef SIMULATION
+    initial for (int i = 0; i < UC_SETS; i++) begin
+      tag_m[i] = '0; tagw_m[i] = '0; meta_m[i] = '0; pred_m[i] = '0;
+    end
+`endif
+    assign rh[w] = (tag_m[r_set] == {gen, r_tag});
+    assign rm[w] = uc_meta_t'(meta_m[r_set]);
+    assign rp[w] = uc_pred_t'(pred_m[r_set]);
+    // Lines of other (still live) contexts are kept: only never-written/scrubbed ways are free
+    assign wv[w] = tagw_m[w_set][WTAG_W-1];
+    assign wh[w] = (tagw_m[w_set] == w_hash);
+    always_ff @(posedge clk) begin
+      // A way whose hash also matches but is not the chosen one is invalidated -> never two ways with one PC
+      if (t_we[w]) begin
+        tag_m[t_wset]  <= m_we[w] ? {gen, w_tag} : '0;
+        tagw_m[t_wset] <= m_we[w] ? w_hash       : '0;
+      end
+      if (m_we[w]) meta_m[w_set]  <= UC_META_W'(w_meta);
+      if (p_we[w]) pred_m[p_wset] <= UC_PRED_W'(p_wdat);
+    end
+  end
+  wire                r_hit  = (|rh) && !uc_scrub_q && !scrub_start;
+  wire [WAY_BITS-1:0] r_way  = {rh[3] | rh[2], rh[3] | rh[1]};   // at most one way can match {gen, pc}
+  uc_meta_t           r_meta;
+  uc_pred_t           r_pred;
+  always_comb begin
+    r_meta = '0;
+    r_pred = '0;
+    for (int w = 0; w < WAYS; w++) begin
+      r_meta |= rh[w] ? rm[w] : '0;
+      r_pred |= rh[w] ? rp[w] : '0;
+    end
+  end
   wire [31:0]         r_fall = f1_pc + {25'd0, r_meta.fall_off};
 
   assign f1_idx        = {r_way, r_set};
-  assign f1_hit        = !smc_inval && (rh0 || rh1);
+  assign f1_hit        = !smc_inval && r_hit;
   assign f1_fall_pc    = r_fall;
   assign f1_pred_tkn   = r_meta.has_br && r_pred.tkn;
   assign f1_pred_tgt   = r_pred.tgt;
@@ -387,23 +414,24 @@ module uop_cache #(
   assign f1_br_is_ind  = r_meta.br_is_ind;
   assign f1_br_pc      = f1_pc + {25'd0, r_meta.br_off};
 
-  // Pack fill write payload & pick 2-way target (reads ONLY 26-bit uc_tag0/1 + 1-bit uc_lru!)
-  wire [SET_BITS-1:0] w_set  = hash_set(wr_start_pc);
-  wire [TAG_BITS-1:0] w_tag  = wr_start_pc[31:SET_BITS];
-  wire [TAG_W-1:0]    wt0    = uc_tag0[w_set];
-  wire [TAG_W-1:0]    wt1    = uc_tag1[w_set];
-  // Lines of other (still live) contexts are kept: only never-written/scrubbed ways are free
-  wire                wv0    = (wt0[TAG_W-1:TAG_BITS] != '0);
-  wire                wv1    = (wt1[TAG_W-1:TAG_BITS] != '0);
-  wire                wh0    = (wt0 == {gen, w_tag});
-  wire                wh1    = (wt1 == {gen, w_tag});
-  wire                w_way  = wh0 ? 1'b0 : wh1 ? 1'b1 :
-                               !wv0 ? 1'b0 : !wv1 ? 1'b1 : uc_lru[w_set];
+  // Pack fill write payload & pick the target way (same-tag > free > tree-PLRU)
+  wire [2:0]          w_plru = uc_lru[w_set];
+  logic [WAY_BITS-1:0] w_way;
+  always_comb begin
+    if      (wh[0]) w_way = 2'd0;
+    else if (wh[1]) w_way = 2'd1;
+    else if (wh[2]) w_way = 2'd2;
+    else if (wh[3]) w_way = 2'd3;
+    else if (!wv[0]) w_way = 2'd0;
+    else if (!wv[1]) w_way = 2'd1;
+    else if (!wv[2]) w_way = 2'd2;
+    else if (!wv[3]) w_way = 2'd3;
+    else             w_way = w_plru[0] ? {1'b1, w_plru[2]} : {1'b0, w_plru[1]};
+  end
   wire [UC_BITS-1:0]  w_idx  = {w_way, w_set};
   wire                wr_ok  = wr_en && !smc_inval && !scrub_start && !uc_scrub_q;
 
   uc_data_t w_data;
-  uc_meta_t w_meta;
   always_comb begin
     dec_uop_t br_u;
     br_u               = (wr_cnt == 3'd4) ? wr_u[3] :
@@ -428,30 +456,30 @@ module uop_cache #(
     w_meta.br_is_ind   = wr_br_is_ind;
   end
 
-  // Single 1W port per way on uc_tag0/1, uc_pred0/1, and uc_lru
-  wire                t_we0  = uc_scrub_q || (wr_ok && !w_way);
-  wire                t_we1  = uc_scrub_q || (wr_ok &&  w_way);
-  wire [SET_BITS-1:0] t_wset = uc_scrub_q ? uc_scrub_idx_q : w_set;
-  wire [TAG_W-1:0]    t_wdat = uc_scrub_q ? '0             : {gen, w_tag};
-
-  wire                p_we0  = (pred_upd_en && !pred_upd_idx[UC_BITS-1]) || (wr_ok && !w_way);
-  wire                p_we1  = (pred_upd_en &&  pred_upd_idx[UC_BITS-1]) || (wr_ok &&  w_way);
-  wire [SET_BITS-1:0] p_wset = pred_upd_en ? pred_upd_idx[SET_BITS-1:0] : w_set;
-  wire uc_pred_t      p_wdat = pred_upd_en ? '{tkn: pred_upd_tkn, tgt: pred_upd_tgt}
-                                           : (wr_is_jmp_fold ? '{tkn: 1'b1, tgt: wr_fall_pc}
-                                                             : '{tkn: wr_pred_tkn, tgt: wr_pred_tgt});
+  // Single 1W port per way on tag/meta/pred + one on the PLRU bits
+  always_comb begin
+    for (int w = 0; w < WAYS; w++) begin
+      m_we[w] = wr_ok && (w_way == WAY_BITS'(w));
+      t_we[w] = uc_scrub_q || m_we[w] || (wr_ok && wh[w]);
+      p_we[w] = pred_upd_en ? (pred_upd_idx[UC_BITS-1 -: WAY_BITS] == WAY_BITS'(w)) : m_we[w];
+    end
+  end
+  assign t_wset = uc_scrub_q ? uc_scrub_idx_q : w_set;
+  assign p_wset = pred_upd_en ? pred_upd_idx[SET_BITS-1:0] : w_set;
+  assign p_wdat = pred_upd_en ? '{tkn: pred_upd_tkn, tgt: pred_upd_tgt}
+                              : (wr_is_jmp_fold ? '{tkn: 1'b1, tgt: wr_fall_pc}
+                                                : '{tkn: wr_pred_tkn, tgt: wr_pred_tgt});
 
   wire                lru_we   = uc_scrub_q || wr_ok || (uc_f2_lru_en_q && !smc_inval);
-  wire [SET_BITS-1:0] lru_wset = uc_scrub_q ? uc_scrub_idx_q : wr_ok ? w_set  : uc_f2_lru_set_q;
-  wire                lru_wdat = uc_scrub_q ? 1'b0           : wr_ok ? ~w_way : uc_f2_lru_val_q;
+  wire [SET_BITS-1:0] lru_wset = uc_scrub_q ? uc_scrub_idx_q : wr_ok ? w_set : uc_f2_lru_set_q;
+  wire [2:0]          lru_cur  = uc_lru[lru_wset];
+  wire [2:0]          lru_wdat = uc_scrub_q ? 3'd0 : plru_upd(lru_cur, wr_ok ? w_way : uc_f2_lru_way_q);
 
   // Synchronous BRAM Read Output Register & Flat LUTRAM Tag/Meta/Pred/LRU Writes
   logic [UC_DATA_W-1:0] r_data_raw_q;
   always_ff @(posedge clk) begin
     if (wr_ok) begin
       uc_data[w_idx] <= UC_DATA_W'(w_data);
-      if (!w_way) uc_meta0[w_set] <= UC_META_W'(w_meta);
-      else        uc_meta1[w_set] <= UC_META_W'(w_meta);
 `ifdef SIMULATION
       for (int k = 0; k < 4; k++) begin
         if (3'(k) < wr_cnt) begin
@@ -467,10 +495,6 @@ module uop_cache #(
         $fatal(1, "uop_cache: br_off >= 128 base=%h br=%h", wr_start_pc, wr_br_pc);
 `endif
     end
-    if (t_we0)  uc_tag0[t_wset]  <= t_wdat;
-    if (t_we1)  uc_tag1[t_wset]  <= t_wdat;
-    if (p_we0)  uc_pred0[p_wset] <= UC_PRED_W'(p_wdat);
-    if (p_we1)  uc_pred1[p_wset] <= UC_PRED_W'(p_wdat);
     if (lru_we) uc_lru[lru_wset] <= lru_wdat;
     if (f1_read_en) begin
       r_data_raw_q <= uc_data[{r_way, r_set}];
@@ -483,15 +507,15 @@ module uop_cache #(
       uc_scrub_idx_q  <= '0;
       uc_f2_lru_en_q  <= 1'b0;
       uc_f2_lru_set_q <= '0;
-      uc_f2_lru_val_q <= 1'b0;
+      uc_f2_lru_way_q <= '0;
     end else if (scrub_start) begin
       uc_f2_lru_en_q  <= 1'b0;
       uc_scrub_q      <= 1'b1;
       uc_scrub_idx_q  <= '0;
     end else begin
-      uc_f2_lru_en_q  <= f1_read_en && (rh0 || rh1);
+      uc_f2_lru_en_q  <= f1_read_en && r_hit;
       uc_f2_lru_set_q <= r_set;
-      uc_f2_lru_val_q <= ~r_way;
+      uc_f2_lru_way_q <= r_way;
       if (uc_scrub_q) begin
         if (uc_scrub_idx_q == {SET_BITS{1'b1}}) begin
           uc_scrub_q     <= 1'b0;
