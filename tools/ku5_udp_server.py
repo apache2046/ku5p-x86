@@ -545,7 +545,8 @@ class Ku5UdpServer:
                 magic, ptype, sub, seq, lba, flags = struct.unpack_from(HDR_FMT, data, 0)
                 if magic != MAGIC:
                     continue
-                self.last_peer = addr
+                if addr[0] != self.sock.getsockname()[0]:   # (a local tool may read the disk through this port too)
+                    self.last_peer = addr
                 if not linked_logged:
                     linked_logged = True
                     print(f"[UDP] Linked with FPGA at {addr}! Streaming disk I/O...", file=sys.stderr)
@@ -865,6 +866,11 @@ def main():
     elif args.logo_off:
         disk.patch_win98_msdos(logged=False)
     srv = Ku5UdpServer(disk, args.bind, args.fpga_ip, args.port)
+    import signal
+    def _term(*_a):              # kill / kill -INT of a background server: leave through the finally block below
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _term)
+    signal.signal(signal.SIGINT, _term)
     try:
         if args.hid_web or args.hid_gui:
             t = threading.Thread(target=srv.serve_loop, daemon=True)
