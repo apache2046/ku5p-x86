@@ -61,6 +61,13 @@ module x86_k62_top #(
   output logic [21:2]  ext_lfb_addr,
   output logic [31:0]  ext_lfb_wdata,
   output logic [3:0]   ext_lfb_be,
+  // Line reads of the LFB window (lfb_rbuf): a pulse after the posted writes before it, then 4 rows of 8 bytes, beginning with ext_lfb_rrow
+  input  logic         ext_lfb_rd_en = 1'b0,
+  output logic         ext_lfb_rreq,
+  output logic [21:5]  ext_lfb_rline,
+  output logic [1:0]   ext_lfb_rrow,
+  input  logic         ext_lfb_rv = 1'b0,
+  input  logic [63:0]  ext_lfb_rdata = 64'd0,
   // Coherent DMA Snoop Port (for SB16 8237 DMA / Floppy DMA -> coherent L1D/L2!)
   input  logic         dma_req,
   input  logic         dma_wr,
@@ -540,6 +547,16 @@ module x86_k62_top #(
     ext_lfb_wdata <= lsu_mmio_wdata;
     ext_lfb_be    <= lsu_mmio_be;
   end
+  // Read buffer of the frame buffer. Any other access to a device can change the video memory
+  logic        lfb_rd_req, lfb_rd_hit, lfb_rd_busy, lfb_rd_wait, rob_has_sys;
+  logic [31:0] lfb_rd_data;
+  lfb_rbuf u_lfb_rbuf (
+    .clk(clk), .rst(core_rst),
+    .rd_req(lfb_rd_req), .rd_addr(lsu_mmio_addr[21:2]), .rd_hit(lfb_rd_hit), .rd_data(lfb_rd_data), .busy(lfb_rd_busy), .wait_first(lfb_rd_wait),
+    .wr_v(ext_lfb_v), .wr_addr(ext_lfb_addr), .wr_data(ext_lfb_wdata), .wr_be(ext_lfb_be),
+    .inval(ext_mmio_req || io_rd || io_wr || !ext_lfb_en),
+    .ln_req(ext_lfb_rreq), .ln_line(ext_lfb_rline), .ln_row(ext_lfb_rrow), .ln_v(ext_lfb_rv), .ln_d(ext_lfb_rdata)
+  );
   assign ext_mmio_req   = sys_mem_mmio_req ? 1'b1          : lsu_mmio_req;
   assign ext_mmio_wr    = sys_mem_mmio_req ? sys_mem_wr    : lsu_mmio_wr;
   assign ext_mmio_addr  = sys_mem_mmio_req ? sys_mem_addr  : lsu_mmio_addr;
@@ -1402,6 +1419,7 @@ module x86_k62_top #(
     .be_if_drained(be_if_drained),
     .mmio_rob_head(mmio_rob_head),
     .mmio_rob_head_v(mmio_rob_head_v),
+    .rob_has_sys(rob_has_sys),
     .arch_spazo_cf(arch_spazo_cf),
     .arch_fpcw(arch_fpcw),
     .arch_fpcc(arch_fpcc),
@@ -1560,6 +1578,13 @@ module x86_k62_top #(
     .lfb_4m(ext_lfb_4m),
     .lfb_rdy(ext_lfb_rdy),
     .lfb_post_v(lsu_lfb_post_v),
+    .lfb_rd_en(ext_lfb_rd_en),
+    .lfb_rd_req(lfb_rd_req),
+    .lfb_rd_hit(lfb_rd_hit),
+    .lfb_rd_data(lfb_rd_data),
+    .lfb_rd_busy(lfb_rd_busy),
+    .lfb_rd_wait(lfb_rd_wait),
+    .rob_has_sys(rob_has_sys),
     .mmio_rdata(ext_mmio_rdata),
     .ld_wake_v(ld_wake_v),
     .ld_wake_prd(ld_wake_prd),

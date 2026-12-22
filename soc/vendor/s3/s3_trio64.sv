@@ -109,7 +109,14 @@ module s3_trio64 #(
     input  wire  [18:0] wc_row,
     input  wire   [7:0] wc_be,
     input  wire  [63:0] wc_data,
-    output logic        wc_ack
+    output logic        wc_ack,
+
+    // Line reads of the frame buffer: lr_go is held until lr_ack; then 4 rows of 8 bytes, beginning with lr_row, ascending modulo 4
+    input  wire         lr_go = 1'b0,
+    input  wire  [18:0] lr_row = 19'd0,
+    output logic        lr_ack,
+    output logic        lr_v,
+    output logic [63:0] lr_q
 );
     // ---------------------------------------------------------------------
     // Configuration space
@@ -222,7 +229,7 @@ module s3_trio64 #(
     assign cr40 = s3_cfg[23:16];
 
     // ---------------------------------------------------------------------
-    typedef enum logic [3:0] { S_IDLE, S_BYTE, S_READ, S_DONE, S_ENG, S_VIO, S_VRD, S_LFB_RD1, S_LFB_RD2, S_LFB_VR } state_t;
+    typedef enum logic [3:0] { S_IDLE, S_BYTE, S_READ, S_DONE, S_ENG, S_VIO, S_VRD, S_LFB_RD1, S_LFB_RD2, S_LFB_VR, S_LR, S_LRV } state_t;
     state_t     st;
 
     // The streams processor's registers (MMIO 8180h-81FFh): written at once, not through the engine's FIFO. sp_ram has
@@ -341,6 +348,10 @@ module s3_trio64 #(
     logic [15:0] pt_lo;
 
     assign wc_ack = (st == S_IDLE) && !req && (em_st == 2'd0) && !eng_go && vm_room && wc_req;
+    wire         lr_take = (st == S_IDLE) && !req && lr_go && !wc_req && (em_st == 2'd0) && !eng_go && !lfb_eng_go;
+    logic [18:0] lr_r;                  // the row asked for next
+    logic  [2:0] lr_n;                  // rows still to ask for
+    logic        lr_d1;                 // the RAM's row comes with the next clock
 
     always_ff @(posedge clk) begin
         done <= 0;
@@ -350,7 +361,16 @@ module s3_trio64 #(
         eng_go <= 0;
         lfb_eng_go <= 0;
         e_wvalid <= 0;
+        lr_ack <= 0;
+        lr_v <= 0;
+        lr_d1 <= 0;
+        if (lr_d1) begin
+            lr_v <= 1;
+            lr_q <= eng_q;
+        end
         if (rst) begin
+            lr_n <= 0;
+            lr_r <= 0;
             st <= S_IDLE;
             v_rd <= 0;
             p_rd <= 0;
@@ -374,6 +394,11 @@ module s3_trio64 #(
                     lfb_eng_row <= wc_row;
                     lfb_eng_be  <= wc_be;
                     lfb_eng_wd  <= wc_data;
+                end else if (lr_take) begin
+                    lr_ack <= 1;
+                    lr_r <= lr_row;
+                    lr_n <= 3'd4;
+                    st <= S_LR;
                 end else
                 // (the VGA's memory when the engine is not in an access of
                 // its own, it waiting meanwhile; the engine's registers any
@@ -512,6 +537,31 @@ module s3_trio64 #(
                     done  <= 1'b1;
                     st    <= S_IDLE;
                 end
+            S_LR:                       // (a line read: the next row)
+                if (lr_n == 0) begin
+                    if (!lfb_eng_go && !lr_d1)
+                        st <= S_IDLE;
+                end else begin
+                    lfb_eng_row <= lr_r;
+                    lfb_eng_be <= 8'h00;
+                    if (lr_r[18:17] != 2'd0) begin
+                        lf_vr <= 1'b1;
+                        st <= S_LRV;
+                    end else begin
+                        lfb_eng_go <= 1'b1;
+                        lr_r[1:0] <= lr_r[1:0] + 2'd1;
+                        lr_n <= lr_n - 3'd1;
+                    end
+                end
+            S_LRV:                      // (... past 1 MB)
+                if (vr_done) begin
+                    lf_vr <= 1'b0;
+                    lr_v <= 1;
+                    lr_q <= vr_q;
+                    lr_r[1:0] <= lr_r[1:0] + 2'd1;
+                    lr_n <= lr_n - 3'd1;
+                    st <= S_LR;
+                end
             S_LFB_RD1: begin
                 // Cycle T+1: ega.sv latches cpu_row <= vram[lfb_eng_row] on posedge
                 st <= S_LFB_RD2;
@@ -528,11 +578,14 @@ module s3_trio64 #(
             end
             endcase
 
+            if (st == S_LR && lfb_eng_go)
+                lr_d1 <= 1;
+
             // The engine's memory: while the CPU's accesses are not at the
             // VGA (idle, or at the engine itself)
             case (em_st)
             2'd0:
-                if (em_req && (!em_we || vm_room) && !lfb_eng_go && !wc_ack && (st == S_ENG || st == S_IDLE && !(req && !done && !mmio_hit && !eng_io))) begin
+                if (em_req && (!em_we || vm_room) && !lfb_eng_go && !wc_ack && !lr_take && (st == S_ENG || st == S_IDLE && !(req && !done && !mmio_hit && !eng_io))) begin
                     em_a_r <= em_m;
                     if (!em_we && em_m[21:20] != 0) begin
                         em_vr <= 1;

@@ -338,6 +338,7 @@ module ooo_backend #(
   output logic                             be_if_drained,
   output logic [x86_k62_pkg::ROB_BITS-1:0] mmio_rob_head,
   output logic                             mmio_rob_head_v,
+  output logic                             rob_has_sys,     // an instruction for the system unit is in the ROB (one clock late)
   output logic [5:0]                       arch_spazo_cf,
   output logic [15:0]                      arch_fpcw,
   output logic [3:0]                       arch_fpcc,
@@ -1957,6 +1958,7 @@ module ooo_backend #(
                                  !(rob_h0_exc || scan_exc_q)));
   assign mmio_rob_head    = mmio_rob_head_q;
   assign mmio_rob_head_v  = mmio_rob_head_v_q;
+  always_ff @(posedge clk) rob_has_sys <= |(rob_valid_v & rob_sys_v);
   assign pmu_flush_cyc    = do_flush;
   assign pmu_flush_vec    = pmu_flush_vec_q;
   wire rep4_pf_downgrade  = mmu_dw_done && mmu_dw_fault && rob_h0_is_rep4;

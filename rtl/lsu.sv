@@ -132,6 +132,15 @@ module lsu (
   input  logic                             lfb_rdy,
   output logic                             lfb_post_v,
   input  logic [31:0]                      mmio_rdata,
+  // Reads of the LFB window (lfb_rbuf; one clock, answered by a hit or not): these need not wait for the commit, only for the older
+  // accesses of other device addresses (rob_has_sys: an instruction for the system unit is in the ROB) and older stores to their bytes
+  input  logic                             lfb_rd_en,
+  output logic                             lfb_rd_req,
+  input  logic                             lfb_rd_hit,
+  input  logic [31:0]                      lfb_rd_data,
+  input  logic                             lfb_rd_busy,   // a line is coming in: no posted writes
+  input  logic                             lfb_rd_wait,   // its first bytes are not here yet: no reads
+  input  logic                             rob_has_sys,
 
   // Speculative S0 Wakeup + Pure-FF S1 Confirmation/Cancel + Registered S2 WB
   output logic                             ld_wake_v,
@@ -362,7 +371,23 @@ module lsu (
   logic [31:0] mmio_ld_addr_q, mmio_ld_rdata_q;
   logic [1:0]  mmio_ld_beat_q, mmio_ld_max_beat_q;
   logic [3:0]  mmio_ld_be_q;
+  logic [ROB_BITS-1:0] mmio_ld_rob_q;
+  logic        mmio_ld_lfb_q;      // the read goes to lfb_rbuf (one clock)
   logic        s1_is_mmio_q;
+  // LFB reads ahead of the commit
+  logic [LQ_SIZE-1:0] lq_cls_q;    // the address is known since the last clock ...
+  logic [LQ_SIZE-1:0] lq_lfb_q;    // ... and lies in the LFB window
+  logic [LQ_SIZE-1:0] lq_drdy_q;   // device read: the oldest entry; LFB read: no line is awaited
+  logic [LQ_SIZE-1:0] lf_ok_q;     // checked: may go
+  logic               lf_c_v_q;    // the entry being checked
+  logic [LQ_BITS-1:0] lf_c_q;
+  logic [13:2]        lf_c_a_q;
+  logic [3:0]         lf_c_be_q;
+  logic               lf_c_one_q;  // (one doubleword)
+  logic [SQ_SIZE-1:0] lf_c_old_q;
+  logic [SQ_SIZE-1:0] sq_cls_q;    // is_lfb is valid
+  logic               dev_ld_q;    // a read of another device address is waiting
+  logic               dev_fire_q;  // ... was sent in the last clock
   wire [SQ_BITS-1:0] sq_h            = sq_head[SQ_BITS-1:0];
   wire               sq_h_req        = sq[sq_h].valid && sq[sq_h].committed && sq[sq_h].addr_ready;
   wire               sq_h_is_mmio    = sq[sq_h].is_mmio;
@@ -370,8 +395,9 @@ module lsu (
   wire               sq_h_line_cross = sq[sq_h].crosses && (sq_h_is_mmio || (sq[sq_h].addr[4:2] == 3'b111));
   wire               mmio_st_go      = sq_h_req && sq_h_is_mmio && !mmio_ld_busy_q;
   wire               sq_h_lfb        = sq[sq_h].is_lfb && lfb_en;
-  assign             lfb_post_v      = mmio_st_go && sq_h_lfb && lfb_rdy;
-  wire               sq_drain_step   = sq_h_is_mmio ? (mmio_st_go && (sq_h_lfb ? lfb_rdy : mmio_ack))
+  wire               lfb_post_ok     = lfb_rdy && !lfb_rd_busy;
+  assign             lfb_post_v      = mmio_st_go && sq_h_lfb && lfb_post_ok;
+  wire               sq_drain_step   = sq_h_is_mmio ? (mmio_st_go && (sq_h_lfb ? lfb_post_ok : mmio_ack))
                                                     : (l1d_st_req && l1d_st_ack);
   wire               sq_drain_fin    = sq_drain_step && (!sq_h_line_cross || st_split_beat);
 
@@ -477,6 +503,9 @@ module lsu (
   cdb_t               s2_ld_wb_q;
 
   // Exact 100% Oldest-First 16-entry LQ Picker (1-LUT6 lq_can_issue + 2-LUT circular head picker!)
+  wire mm_common = sq_empty && !mmio_ld_busy_q && !s1_valid && !mb_active && mmio_rob_head_v;
+  // (a store whose address has just become known is compared in this clock with the reads already sent: none may leave now)
+  wire lf_common = !mmio_ld_busy_q && !mb_active && !(s1_valid && (s1_max_beat != 2'd0)) && !viol_chk_v_q && !lfb_rd_wait;
   always_comb begin
     logic [3:0] g_v, hm_raw, hm_hi;
     logic [1:0] g_i [0:3];
@@ -485,8 +514,8 @@ module lsu (
     for (int i = 0; i < LQ_SIZE; i++) begin
       logic mmio_ok, hum_skip;
       mmio_ok = !lq[i].is_mmio ||
-                (sq_empty && !mmio_ld_busy_q && !s1_valid && !mb_active &&
-                 mmio_rob_head_v && (lq[i].rob_idx == mmio_rob_head));
+                (mm_common && lq_drdy_q[i] && (lq[i].rob_idx == mmio_rob_head)) ||
+                (lf_common && lf_ok_q[i]);
       // During L1D Hit-Under-Miss (DC_REFILL_REQ), skip multi-beat & same-set entries so pick_idx
       // seamlessly serves younger independent 1-beat loads! (C5: pure-FF lq_hum_same_q, 0 comparators!)
       hum_skip = l1d_hum_eff && !lq[i].is_mmio &&
@@ -832,8 +861,9 @@ module lsu (
   assign l1d_st_hi_wdata = sq_h_hi_data;
   assign l1d_st_hi_be    = (!st_split_beat && sq_h_same_line) ? sq_h_hi_be : 4'd0;
 
-  assign mmio_req        = mmio_ld_busy_q || (mmio_st_go && !sq_h_lfb);
-  assign mmio_busy       = mmio_ld_busy_q || (mb_active && lq[mb_lq_idx].is_mmio) || (s1_valid && s1_is_mmio_q);
+  assign mmio_req        = (mmio_ld_busy_q && !mmio_ld_lfb_q) || (mmio_st_go && !sq_h_lfb);
+  assign lfb_rd_req      = mmio_ld_busy_q && mmio_ld_lfb_q;
+  assign mmio_busy       = mmio_ld_busy_q || lfb_rd_busy || (mb_active && lq[mb_lq_idx].is_mmio) || (s1_valid && s1_is_mmio_q);
   assign mmio_wr         = !mmio_ld_busy_q && mmio_st_go;
   assign mmio_addr       = mmio_ld_busy_q ? mmio_ld_addr_q : (st_split_beat ? st_hi_addr_q : {sq[sq_h].addr[31:2], 2'b00});
   assign mmio_wdata      = st_split_beat ? sq_h_hi_data : sq_h_lo_data;
@@ -899,7 +929,8 @@ module lsu (
   assign viol_chk_rob  = viol_vec_rob_q;
 
   // Stage 1 comb: parallel 16-entry LQ address overlap + exact L1I Shadow Tag Mirror & Evict CAM lookup!
-  logic [LQ_SIZE-1:0]  viol_vec_c;
+  logic [LQ_SIZE-1:0]  viol_vec_c, ov_c;
+  wire                 viol_dev_c = viol_chk_mmio_q && !(lfb_en && (viol_chk_addr_q[31:22] == lfb_tag[11:2]) && (lfb_4m || (viol_chk_addr_q[21:20] == lfb_tag[1:0])));
   logic                st_smc_hit_c;
   always_comb begin
     logic [3:0]  lsz, lo_max;
@@ -911,6 +942,7 @@ module lsu (
     st_ok      = viol_chk_v_q && !(flush && rob_fl(flush_rng, viol_chk_rob_q));
     lsz        = 4'd0; lo_max = 4'd0; d_lo = 5'd0; hi_eq = 1'b0; cross_ov = 1'b0;
     viol_vec_c = '0;
+    ov_c       = '0;
     for (int i = 0; i < LQ_SIZE; i++) begin
       lsz      = byte_size(lq[i].width, lq[i].is_fp, lq[i].cc[2:0]);
       lo_max   = 4'd2 + lsz;
@@ -921,9 +953,9 @@ module lsu (
                  (lq[i].page_cross && d_lo[4] && (viol_chk_addr_p3_q[31:4] == {lq[i].pfn1, 8'h00}));
       // Rare (<0.05%) 4 KiB cross-page stores conservatively replay younger issued loads (kills 64x20b comparators, -700 LUTs!)
       cross_ov = viol_chk_cross_q;
+      ov_c[i] = cross_ov || (viol_dev_c && lq_lfb_q[i]) || (hi_eq && (d_lo[3:0] >= viol_chk_lomin_q) && (d_lo[3:0] <= lo_max));
       viol_vec_c[i] = st_ok && lq[i].valid && lq[i].addr_ready && lq[i].issued &&
-                      viol_chk_dep_q[i] && !(flush && rob_fl(flush_rng, lq[i].rob_idx)) &&
-                      (cross_ov || (hi_eq && (d_lo[3:0] >= viol_chk_lomin_q) && (d_lo[3:0] <= lo_max)));
+                      viol_chk_dep_q[i] && !(flush && rob_fl(flush_rng, lq[i].rob_idx)) && ov_c[i];
     end
     smc_hi_a  = viol_chk_cross_q ? {viol_chk_pfn1_q, 12'h000} : viol_chk_addr_p3_q;
     eff_lo_m0 = (l1i_m_we_q[0] && (l1i_m_wi_q == viol_chk_addr_q[13:5])) ? l1i_m_wd_q : sh_fwd_lo_q[0] ? sh_fwd_wd_q : sh_lo_m0_q;
@@ -1014,6 +1046,35 @@ module lsu (
     end
   end
 
+  // LFB reads: the oldest one that has neither been sent nor checked is compared with the older stores that wait in the queue. (Stores
+  // with an address that is still unknown are compared later, like for other loads: viol_vec_c, or ov_c for a read not sent yet.)
+  logic [LQ_SIZE-1:0] lf_cand_c, lf_sent_c;
+  logic               lf_pick_v_c;
+  logic [LQ_BITS-1:0] lf_pick_c;
+  logic               lf_conf_c;
+  always_comb begin
+    logic [LQ_SIZE-1:0] hi_m, p;
+    logic [3:0]         be_s;
+    for (int i = 0; i < LQ_SIZE; i++) begin
+      lf_cand_c[i] = lq[i].valid && lq[i].addr_ready && lq_cls_q[i] && lq_lfb_q[i] && !lq[i].issued && !lq[i].done && !lf_ok_q[i] &&
+                     !(lf_c_v_q && (lf_c_q == LQ_BITS'(i)));
+      lf_sent_c[i] = lq[i].valid && lq_cls_q[i] && lq_lfb_q[i] && lq[i].issued;
+    end
+    hi_m        = lf_cand_c & (16'hFFFF << lq_head[LQ_BITS-1:0]);
+    p           = (|hi_m) ? hi_m : lf_cand_c;
+    lf_pick_v_c = |lf_cand_c;
+    lf_pick_c   = '0;
+    for (int i = LQ_SIZE-1; i >= 0; i--) if (p[i]) lf_pick_c = LQ_BITS'(i);
+    lf_conf_c   = 1'b0;
+    be_s        = 4'd0;
+    for (int s = 0; s < SQ_SIZE; s++) begin
+      be_s = sq[s].raw_m << sq[s].addr[1:0];
+      if (lf_c_old_q[s] && sq[s].valid && sq[s].addr_ready && sq[s].is_mmio &&
+          (sq[s].crosses || !lf_c_one_q || (sq_cls_q[s] && !sq[s].is_lfb) ||
+           ((sq[s].addr[13:2] == lf_c_a_q) && (|(be_s & lf_c_be_q))))) lf_conf_c = 1'b1;
+    end
+  end
+
   // --------------------------------------------------------------------------
   // Sequential State Updates
   // --------------------------------------------------------------------------
@@ -1025,6 +1086,21 @@ module lsu (
       sq_tail         <= '0;
       sq_commit_ptr   <= '0;
       lq_hum_same_q   <= '0;
+      lq_cls_q        <= '0;
+      lq_lfb_q        <= '0;
+      lq_drdy_q       <= '0;
+      lf_ok_q         <= '0;
+      lf_c_v_q        <= 1'b0;
+      lf_c_q          <= '0;
+      lf_c_a_q        <= '0;
+      lf_c_be_q       <= '0;
+      lf_c_one_q      <= 1'b0;
+      lf_c_old_q      <= '0;
+      sq_cls_q        <= '0;
+      dev_ld_q        <= 1'b0;
+      dev_fire_q      <= 1'b0;
+      mmio_ld_rob_q   <= '0;
+      mmio_ld_lfb_q   <= 1'b0;
       lq_rel_q        <= '0;
       l1d_hum_d1_q    <= 1'b0;
       s1_valid        <= 1'b0;
@@ -1139,9 +1215,10 @@ module lsu (
       st_ready_valid <= viol_chk_v_q && !(flush && rob_fl(flush_rng, viol_chk_rob_q));
       st_ready_rob   <= viol_chk_rob_q;
       if (viol_chk_v_q && st_smc_hit_c) sq_smc_q[viol_chk_sq_q] <= 1'b1;
-      viol_vec_v_q   <= viol_chk_v_q && !(flush && rob_fl(flush_rng, viol_chk_rob_q));
-      viol_vec_rob_q <= viol_chk_rob_q;
-      viol_vec_q     <= viol_vec_c;
+      // (a read of another device address has left, from the head of the ROB: LFB reads that went before it have to be repeated)
+      viol_vec_v_q   <= (viol_chk_v_q && !(flush && rob_fl(flush_rng, viol_chk_rob_q))) || dev_fire_q;
+      viol_vec_rob_q <= dev_fire_q ? mmio_ld_rob_q : viol_chk_rob_q;
+      viol_vec_q     <= viol_vec_c | (dev_fire_q ? lf_sent_c : '0);
       // Stage 2 -> Output (pure-FF circular oldest-first priority encoder -> mem_viol_valid/rob!)
       mem_viol_valid <= viol_hit_c;
       mem_viol_rob   <= viol_rob_c;
@@ -1155,6 +1232,31 @@ module lsu (
         ssit[viol_pc_hash_q]     <= 1'b1;
         ssit_mem[viol_pc_hash_q] <= {ssit[viol_pc_hash_q], viol_st_h2_q};
       end
+      // LFB reads: classes of the waiting accesses, the check
+      begin
+        logic dev_c;
+        dev_c = 1'b0;
+        for (int i = 0; i < LQ_SIZE; i++) begin
+          lq_cls_q[i]  <= lq[i].addr_ready;
+          lq_lfb_q[i]  <= lq[i].addr_ready && lq[i].is_mmio && !lq[i].page_cross && lfb_en && lfb_rd_en &&
+                          (lq[i].addr[31:22] == lfb_tag[11:2]) && (lfb_4m || (lq[i].addr[21:20] == lfb_tag[1:0]));
+          lq_drdy_q[i] <= lq_cls_q[i] && lq[i].addr_ready && (lq_lfb_q[i] ? !lfb_rd_wait : (lq_h0 == LQ_BITS'(i)));
+          if (lq[i].valid && lq[i].addr_ready && lq_cls_q[i] && lq[i].is_mmio && !lq_lfb_q[i] && !lq[i].done) dev_c = 1'b1;
+        end
+        dev_ld_q <= dev_c;
+        for (int s = 0; s < SQ_SIZE; s++) sq_cls_q[s] <= sq[s].addr_ready;
+        lf_c_v_q   <= lf_pick_v_c;
+        lf_c_q     <= lf_pick_c;
+        lf_c_a_q   <= lq[lf_pick_c].addr[13:2];
+        lf_c_one_q <= (lq[lf_pick_c].max_beat == 2'd0) && !lq[lf_pick_c].is_q64;
+        lf_c_be_q  <= lq[lf_pick_c].is_fp ? 4'hF : 4'((lq[lf_pick_c].width == W8) ? 4'h1 : (lq[lf_pick_c].width == W16) ? 4'h3 : 4'hF) << lq[lf_pick_c].addr[1:0];
+        lf_c_old_q <= lq[lf_pick_c].sq_older;
+        for (int i = 0; i < LQ_SIZE; i++) begin
+          if (lf_c_v_q && (lf_c_q == LQ_BITS'(i)) && lq[i].valid && !rob_has_sys && !dev_ld_q && !lf_conf_c) lf_ok_q[i] <= 1'b1;
+          if (!lq[i].valid || (viol_chk_v_q && viol_chk_dep_q[i] && ov_c[i])) lf_ok_q[i] <= 1'b0;
+        end
+      end
+      dev_fire_q       <= 1'b0;
       last_st_v        <= 1'b0;
       // Page-crossing stores keep the acknowledged path (their second half may leave the LFB window)
       for (int s = 0; s < SQ_SIZE; s++)
@@ -1333,10 +1435,15 @@ module lsu (
       s1_lq_oh_q    <= '0;
       s1_is_mmio_q  <= 1'b0;
       if (mmio_ld_busy_q) begin
-        if (mmio_ack) begin
+        if (mmio_ld_lfb_q && !lfb_rd_hit) begin
+          // Not in the buffer: the line is on its way; once more when it is here (the other loads go on)
+          mmio_ld_busy_q <= 1'b0;
+          s1_valid       <= 1'b0;
+          if (!(flush && rob_fl(flush_rng, mmio_ld_rob_q))) lq[mmio_ld_lq_q].issued <= 1'b0;
+        end else if (mmio_ld_lfb_q || mmio_ack) begin
           mmio_ld_busy_q  <= 1'b0;
-          mmio_ld_rdata_q <= mmio_rdata;
-          if (!(flush && rob_fl(flush_rng, lq[mmio_ld_lq_q].rob_idx))) begin
+          mmio_ld_rdata_q <= mmio_ld_lfb_q ? lfb_rd_data : mmio_rdata;
+          if (!(flush && rob_fl(flush_rng, mmio_ld_rob_q))) begin
             s1_valid               <= 1'b1;
             s1_is_mmio_q           <= 1'b1;
             s1_lq_oh_q[mmio_ld_lq_q] <= 1'b1;
@@ -1370,6 +1477,9 @@ module lsu (
           mmio_ld_beat_q     <= s0_beat;
           mmio_ld_max_beat_q <= s0_max_beat;
           mmio_ld_be_q       <= s0_mmio_be;
+          mmio_ld_rob_q      <= lq[s0_lq_idx].rob_idx;
+          mmio_ld_lfb_q      <= lq_lfb_q[s0_lq_idx];
+          dev_fire_q         <= !lq_lfb_q[s0_lq_idx];
           lq[s0_lq_idx].issued <= 1'b1;
         end else begin
           s1_valid               <= 1'b1;

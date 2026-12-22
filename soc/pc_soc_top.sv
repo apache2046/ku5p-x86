@@ -301,6 +301,10 @@ module pc_soc_top #(
   logic [21:2] cpu_lfb_addr;
   logic [31:0] cpu_lfb_wdata;
   logic [3:0]  cpu_lfb_be;
+  logic        cpu_lfb_rreq, cpu_lfb_rv;                   // line reads of the frame buffer
+  logic [21:5] cpu_lfb_rline;
+  logic [1:0]  cpu_lfb_rrow;
+  logic [63:0] cpu_lfb_rdata;
 
   logic        cpu_dma_req, cpu_dma_wr, cpu_dma_ack;
   logic [31:0] cpu_dma_addr, cpu_dma_wdata, cpu_dma_rdata;
@@ -389,6 +393,12 @@ module pc_soc_top #(
     .ext_lfb_addr    (cpu_lfb_addr),
     .ext_lfb_wdata   (cpu_lfb_wdata),
     .ext_lfb_be      (cpu_lfb_be),
+    .ext_lfb_rd_en   (1'b1),
+    .ext_lfb_rreq    (cpu_lfb_rreq),
+    .ext_lfb_rline   (cpu_lfb_rline),
+    .ext_lfb_rrow    (cpu_lfb_rrow),
+    .ext_lfb_rv      (cpu_lfb_rv),
+    .ext_lfb_rdata   (cpu_lfb_rdata),
 
     .dma_req         (cpu_dma_req),
     .dma_wr          (cpu_dma_wr),
@@ -632,6 +642,11 @@ module pc_soc_top #(
     .lfb_addr (cpu_lfb_addr),
     .lfb_wdata(cpu_lfb_wdata),
     .lfb_be   (cpu_lfb_be),
+    .lfb_rreq (cpu_lfb_rreq),
+    .lfb_rline(cpu_lfb_rline),
+    .lfb_rrow (cpu_lfb_rrow),
+    .lfb_rv   (cpu_lfb_rv),
+    .lfb_rdata(cpu_lfb_rdata),
     .vid_ce   (vid_ce),
     .vid_hs   (vid_hs),
     .vid_vs   (vid_vs),
