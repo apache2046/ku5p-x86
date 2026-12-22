@@ -79,6 +79,7 @@ module bpu (
   input  logic                               rst,
   input  logic                               bpu_flush,
   input  logic                               bpu_ftb_flush,
+  input  logic [6:0]                         ctx_gen,        // code-context generation (FTB survives CS switches)
   input  logic                               bpu_arch_restore,
   input  logic                               ret_br_valid,
   input  logic [x86_k62_pkg::BR_TAG_BITS-1:0] ret_br_tag,
@@ -142,7 +143,7 @@ module bpu (
   logic [FTB_SETS-1:0] ftb_val0, ftb_val1, ftb_lru;
 
   wire [FTB_BITS-1:0] f1_fidx = f1_pc[FTB_BITS-1:0] ^ f1_pc[FTB_BITS+6:7];
-  wire [24:0]         f1_ftag = f1_pc[31:7];
+  wire [24:0]         f1_ftag = f1_pc[31:7] ^ {ctx_gen, 18'd0};
   wire [61:0]         fe0 = ftb_mem0[f1_fidx];
   wire [61:0]         fe1 = ftb_mem1[f1_fidx];
   wire                fh0 = ftb_val0[f1_fidx] && (fe0[61:37] == f1_ftag);
@@ -161,7 +162,7 @@ module bpu (
   logic [3:0]          ftb_tr_end_q;
 
   wire [FTB_BITS-1:0] dw_fidx_c = d_fetch_pc[FTB_BITS-1:0] ^ d_fetch_pc[FTB_BITS+6:7];
-  wire [24:0]         dw_ftag_c = d_fetch_pc[31:7];
+  wire [24:0]         dw_ftag_c = d_fetch_pc[31:7] ^ {ctx_gen, 18'd0};
   wire                ftb_train_c = d_br_valid && d_ftb_ok && !d_ftb_clear && !(ex_br.valid && ex_br.mispredict);
 
   wire [61:0]         dc0 = ftb_mem0[ftb_tr_fidx_q];

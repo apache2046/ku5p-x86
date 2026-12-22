@@ -52,6 +52,7 @@ module ooo_backend #(
   output logic                             lsu_flush,
   output logic                             smc_full_flush_out,
   output logic                             smc_uc_inval_out,
+  output logic                             uc_ctx_switch_out,
   output logic                             bpu_mode_flush_out,
   output logic                             bpu_arch_restore_out,
   output logic                             ret_br_valid_out,
@@ -930,6 +931,8 @@ module ooo_backend #(
   logic                 smc_insn_pend_q;
   logic                 smc_flush_q;
   logic                 sys_inval_uc_q;
+  logic                 uc_ctx_sw_q;
+  logic [2:0]           init_we_dly_q;   // simulation-only state injection: re-key the UC once mode FFs settled
   logic                 sys_mode_flush_q;
   logic                 sys_smc_inval_q;
   logic                 mem_viol_pend_q;
@@ -937,6 +940,7 @@ module ooo_backend #(
   wire                  smc_flush_fire = (smc_st == SMC_SNOOP) && (smc_wait_cnt == 2'd0);
   assign                smc_full_flush_out   = smc_flush_q;
   assign                smc_uc_inval_out     = (smc_st == SMC_SNOOP) || sys_inval_uc_q || init_we;
+  assign                uc_ctx_switch_out    = uc_ctx_sw_q;
   assign                bpu_mode_flush_out   = sys_mode_flush_q;
   assign                bpu_arch_restore_out = smc_flush_q || sys_flush_q;
   assign                ret_br_valid_out     = (ret_q[0].valid && ret_q[0].is_branch) ||
@@ -3049,6 +3053,8 @@ module ooo_backend #(
       smc_insn_pend_q    <= 1'b0;
       smc_flush_q        <= 1'b0;
       sys_inval_uc_q     <= 1'b0;
+      uc_ctx_sw_q        <= 1'b0;
+      init_we_dly_q      <= 3'd0;
       sys_mode_flush_q   <= 1'b0;
       sys_smc_inval_q    <= 1'b0;
       mem_viol_pend_q    <= 1'b0;
@@ -3343,7 +3349,9 @@ module ooo_backend #(
       sys_smc_inval_q  <= (sys_unit_done || init_we) ? 1'b0 : (sys_smc_inval_q || (sys_u_in_flight && smc_inval_in));
       // DF-dependent string ops are never cached in UC -> CLD/STD never wipes UC/FTB/RAS!
       // Only wipe RAS on true CR0/CR3/CR4/CS-mode switches (sys_done_flush_bpu), NOT INVLPG/CLTS/POPF/SS!
-      sys_inval_uc_q   <= (sys_unit_done && (sys_done_inval_uc || sys_smc_inval_q || smc_inval_in)) || init_we;
+      sys_inval_uc_q   <= (sys_unit_done && (sys_done_inval_uc || sys_smc_inval_q || smc_inval_in)) || init_we || init_we_dly_q[2];
+      uc_ctx_sw_q      <= sys_u_flush_fire || init_we_dly_q[2];
+      init_we_dly_q    <= {init_we_dly_q[1:0], init_we};
       sys_mode_flush_q <= (sys_unit_done && sys_done_flush_bpu) || init_we;
       flush_mask_q     <= next_flush_mask_c;
 
@@ -5186,5 +5194,9 @@ module ooo_backend #(
       end
     end
   end
+
+`ifdef PERF_PROBE
+  `include "perf_probe_be.svh"
+`endif
 
 endmodule

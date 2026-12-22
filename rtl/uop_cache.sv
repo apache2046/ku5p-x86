@@ -9,12 +9,88 @@
 //   - 4-bit Epoch-Tag valid in uc_tag0/1 (1-cycle SMC inval, 0 2K-FF valid array!)
 //     + 1-bit LUTRAM uc_lru (4 LUTRAMs vs 1,024 FFs!).
 // ============================================================================
+// ----------------------------------------------------------------------------
+// uc_ctx — code-context generation allocator
+//   Decoded uops depend on {CS.base, CS.limit, CS.D, SS.B, VM, TSD, NM traps}. Win98 switches
+//   that context thousands of times per second (16/32-bit thunks, VMM <-> ring 3), so instead of
+//   wiping the UC/FTB on every switch each context owns a generation number that is part of the
+//   UC tag and of the FTB tag. Returning to a known context re-enables its lines at once.
+//     - ctx_switch : sys_unit completed with a pipeline flush (context may have changed)
+//     - hard_inval : SMC / CR0 / CR3 / CR4 / INVLPG -> every cached line is stale
+//   key_in must be stable >= 2 cycles before ctx_switch (sys_unit: state FF -> S_FINISH -> done -> pulse).
+// ----------------------------------------------------------------------------
+module uc_ctx #(
+  parameter int GEN_W    = 7,
+  parameter int CTX_BITS = 5,
+  parameter int KEY_W    = 70
+) (
+  input  logic                clk,
+  input  logic                rst,
+  input  logic                hard_inval,
+  input  logic                ctx_switch,
+  input  logic                uc_fill,       // a line was written with the current generation
+  input  logic [KEY_W-1:0]    key_in,
+  input  logic [CTX_BITS-1:0] idx_in,
+  output logic [GEN_W-1:0]    gen,           // current generation (1..2^GEN_W-1)
+  output logic                dirty,         // decode mode bits changed, switch pulse still pending -> no UC fills
+  output logic                scrub_start    // generation counter wrapped -> clear every UC tag
+);
+  localparam int CTX_N = (1 << CTX_BITS);
+  (* ram_style = "distributed" *) logic [GEN_W+KEY_W-1:0] ctx_mem [0:CTX_N-1];
+  logic [CTX_N-1:0]    ctx_val;
+  logic [KEY_W-1:0]    key_q;
+  logic [CTX_BITS-1:0] idx_q;
+  logic                hit_q, pulse_q, fresh_q;
+  logic [GEN_W-1:0]    hgen_q, next_gen_q;
+`ifdef SIMULATION
+  initial for (int i = 0; i < CTX_N; i++) ctx_mem[i] = '0;
+`endif
+  wire [GEN_W+KEY_W-1:0] rd = ctx_mem[idx_q];
+  wire sw_hit  = ctx_switch && !hard_inval && hit_q && !pulse_q;
+  wire alloc   = (hard_inval && !(fresh_q && !ctx_switch)) || (ctx_switch && !sw_hit);
+  wire wrap    = alloc && (next_gen_q == '0);
+  wire [GEN_W-1:0] new_gen = wrap ? GEN_W'(1) : next_gen_q;
+
+  always_ff @(posedge clk) begin
+    key_q  <= key_in;
+    idx_q  <= idx_in;
+    hgen_q <= rd[KEY_W +: GEN_W];
+    if (alloc) ctx_mem[idx_q] <= {new_gen, key_q};
+    if (rst) begin
+      ctx_val     <= '0;
+      hit_q       <= 1'b0;
+      pulse_q     <= 1'b0;
+      fresh_q     <= 1'b0;
+      dirty       <= 1'b0;
+      scrub_start <= 1'b0;
+      gen         <= GEN_W'(1);
+      next_gen_q  <= GEN_W'(2);
+    end else begin
+      hit_q       <= ctx_val[idx_q] && (rd[KEY_W-1:0] == key_q);
+      pulse_q     <= hard_inval || ctx_switch;
+      scrub_start <= wrap;
+      dirty       <= ctx_switch ? 1'b0 : (dirty || (key_in != key_q));
+      if (sw_hit) gen <= hgen_q;
+      if (alloc) begin
+        gen        <= new_gen;
+        next_gen_q <= new_gen + GEN_W'(1);
+        if (hard_inval || wrap) ctx_val <= CTX_N'(1) << idx_q;
+        else                    ctx_val[idx_q] <= 1'b1;
+      end
+      fresh_q <= (alloc && (hard_inval || wrap)) ? 1'b1 : (uc_fill || ctx_switch) ? 1'b0 : fresh_q;
+    end
+  end
+endmodule
+
 module uop_cache #(
-  parameter int UC_BITS = 10 // 1024 total entries = 512 sets x 2 ways (16 RAMB36E2, compact 8:1 LUTRAM!)
+  parameter int UC_BITS = 10, // 1024 total entries = 512 sets x 2 ways (16 RAMB36E2, compact 8:1 LUTRAM!)
+  parameter int GEN_W   = 7
 ) (
   input  logic                      clk,
   input  logic                      rst,
-  input  logic                      smc_inval, // 1-cycle pulse on L1I SMC hit
+  input  logic                      smc_inval,   // 1-cycle pulse: all lines stale (uc_ctx moves to a new generation)
+  input  logic [GEN_W-1:0]          gen,         // current code-context generation
+  input  logic                      scrub_start, // generation counter wrapped -> clear all tags
 
   // F1 Lookup Port (combinational 2-way meta hit/next_pc/br_meta + 1-cycle sync BRAM data!)
   input  logic                      f1_read_en,
@@ -65,7 +141,7 @@ module uop_cache #(
   localparam int UC_SETS    = (1 << SET_BITS);
   localparam int UC_ENTRIES = (1 << UC_BITS);
   localparam int TAG_BITS   = 32 - SET_BITS;     // 22-bit exact tag
-  localparam int TAG_W      = 4 + TAG_BITS;      // 4-bit epoch + 22-bit tag = 26b
+  localparam int TAG_W      = GEN_W + TAG_BITS;  // context generation + exact PC tag
 
   typedef struct packed {
     uop_op_t     op;
@@ -254,9 +330,8 @@ module uop_cache #(
     return pc[SET_BITS-1:0] ^ pc[2*SET_BITS-1:SET_BITS];
   endfunction
 
-  // 4-bit Epoch-Tag Valid (1..15; 0=invalid) + 1024-cycle scrub on rst/wrap
+  // Generation-tag valid (0=invalid, else code-context generation) + scrub on rst/wrap
   // + 1-Cycle Deferred Hit-LRU Pipeline into 1-bit LUTRAM uc_lru!
-  logic [3:0]          uc_epoch_q;
   logic                uc_scrub_q;
   logic [SET_BITS-1:0] uc_scrub_idx_q;
   logic                uc_f2_lru_en_q;
@@ -292,8 +367,8 @@ module uop_cache #(
   wire uc_meta_t      rm1    = uc_meta_t'(uc_meta1[r_set]);
   wire uc_pred_t      rp0    = uc_pred_t'(uc_pred0[r_set]);
   wire uc_pred_t      rp1    = uc_pred_t'(uc_pred1[r_set]);
-  wire                rh0    = !uc_scrub_q && (rt0 == {uc_epoch_q, r_tag});
-  wire                rh1    = !uc_scrub_q && (rt1 == {uc_epoch_q, r_tag});
+  wire                rh0    = !uc_scrub_q && !scrub_start && (rt0 == {gen, r_tag});
+  wire                rh1    = !uc_scrub_q && !scrub_start && (rt1 == {gen, r_tag});
   wire                r_way  = rh1;
   wire uc_meta_t      r_meta = r_way ? rm1 : rm0;
   wire uc_pred_t      r_pred = r_way ? rp1 : rp0;
@@ -317,14 +392,15 @@ module uop_cache #(
   wire [TAG_BITS-1:0] w_tag  = wr_start_pc[31:SET_BITS];
   wire [TAG_W-1:0]    wt0    = uc_tag0[w_set];
   wire [TAG_W-1:0]    wt1    = uc_tag1[w_set];
-  wire                wv0    = (wt0[TAG_W-1:TAG_BITS] == uc_epoch_q);
-  wire                wv1    = (wt1[TAG_W-1:TAG_BITS] == uc_epoch_q);
-  wire                wh0    = (wt0 == {uc_epoch_q, w_tag});
-  wire                wh1    = (wt1 == {uc_epoch_q, w_tag});
+  // Lines of other (still live) contexts are kept: only never-written/scrubbed ways are free
+  wire                wv0    = (wt0[TAG_W-1:TAG_BITS] != '0);
+  wire                wv1    = (wt1[TAG_W-1:TAG_BITS] != '0);
+  wire                wh0    = (wt0 == {gen, w_tag});
+  wire                wh1    = (wt1 == {gen, w_tag});
   wire                w_way  = wh0 ? 1'b0 : wh1 ? 1'b1 :
                                !wv0 ? 1'b0 : !wv1 ? 1'b1 : uc_lru[w_set];
   wire [UC_BITS-1:0]  w_idx  = {w_way, w_set};
-  wire                wr_ok  = wr_en && !smc_inval && !uc_scrub_q;
+  wire                wr_ok  = wr_en && !smc_inval && !scrub_start && !uc_scrub_q;
 
   uc_data_t w_data;
   uc_meta_t w_meta;
@@ -356,7 +432,7 @@ module uop_cache #(
   wire                t_we0  = uc_scrub_q || (wr_ok && !w_way);
   wire                t_we1  = uc_scrub_q || (wr_ok &&  w_way);
   wire [SET_BITS-1:0] t_wset = uc_scrub_q ? uc_scrub_idx_q : w_set;
-  wire [TAG_W-1:0]    t_wdat = uc_scrub_q ? '0             : {uc_epoch_q, w_tag};
+  wire [TAG_W-1:0]    t_wdat = uc_scrub_q ? '0             : {gen, w_tag};
 
   wire                p_we0  = (pred_upd_en && !pred_upd_idx[UC_BITS-1]) || (wr_ok && !w_way);
   wire                p_we1  = (pred_upd_en &&  pred_upd_idx[UC_BITS-1]) || (wr_ok &&  w_way);
@@ -403,23 +479,15 @@ module uop_cache #(
 
   always_ff @(posedge clk) begin
     if (rst) begin
-      uc_epoch_q      <= 4'd1;
       uc_scrub_q      <= 1'b1;
       uc_scrub_idx_q  <= '0;
       uc_f2_lru_en_q  <= 1'b0;
       uc_f2_lru_set_q <= '0;
       uc_f2_lru_val_q <= 1'b0;
-    end else if (smc_inval) begin
+    end else if (scrub_start) begin
       uc_f2_lru_en_q  <= 1'b0;
-      if (uc_scrub_q) begin
-        uc_scrub_idx_q <= '0;
-      end else if (uc_epoch_q == 4'hF) begin
-        uc_epoch_q     <= 4'd1;
-        uc_scrub_q     <= 1'b1;
-        uc_scrub_idx_q <= '0;
-      end else begin
-        uc_epoch_q     <= uc_epoch_q + 4'd1;
-      end
+      uc_scrub_q      <= 1'b1;
+      uc_scrub_idx_q  <= '0;
     end else begin
       uc_f2_lru_en_q  <= f1_read_en && (rh0 || rh1);
       uc_f2_lru_set_q <= r_set;

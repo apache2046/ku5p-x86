@@ -59,8 +59,10 @@ module fetch_decode #(
   input  logic                             l1i_miss_busy,
   input  logic                             smc_inval,
   input  logic                             uc_evict_inval,
+  input  logic                             ctx_switch,       // sys_unit finished with a flush: code context may differ
 
   // Branch Predictor Interface
+  output logic [6:0]                       bpu_ctx_gen,      // context generation mixed into the FTB tag
   output logic [31:0]                      bpu_f1_pc,
   input  logic                             bpu_f1_ftb_hit,
   input  logic                             bpu_f1_pred_taken,
@@ -239,10 +241,33 @@ module fetch_decode #(
   wire  [31:0] f1_lin_pc = seg_base_cs + eff_f1_pc;
   assign pmu_uc_hit_cyc  = uc_f2_valid;
 
-  uop_cache #(.UC_BITS(UC_BITS)) u_uc (
+  // Code-context generation: keeps UC + FTB contents across CS/SS/mode switches (Win98 16/32-bit thunks!)
+  localparam int UC_GEN_W = 7;
+  logic [UC_GEN_W-1:0] uc_gen;
+  logic                uc_ctx_dirty, uc_scrub_start;
+  wire  [69:0] uc_ctx_key = {seg_base_cs, cs_limit, cs_d_mode, ss_b_mode, vm_mode, tsc_trap, fpu_trap_nm, fpu_trap_fwait};
+  wire  [4:0]  uc_ctx_idx = seg_base_cs[8:4] ^ seg_base_cs[13:9] ^ seg_base_cs[18:14] ^ seg_base_cs[23:19] ^
+                            {cs_limit[13:12], cs_d_mode, ss_b_mode, vm_mode ^ fpu_trap_nm};
+  uc_ctx #(.GEN_W(UC_GEN_W), .CTX_BITS(5), .KEY_W(70)) u_ctx (
+    .clk         (clk),
+    .rst         (rst),
+    .hard_inval  (smc_inval || uc_evict_inval),
+    .ctx_switch  (ctx_switch),
+    .uc_fill     (uc_wr_en),
+    .key_in      (uc_ctx_key),
+    .idx_in      (uc_ctx_idx),
+    .gen         (uc_gen),
+    .dirty       (uc_ctx_dirty),
+    .scrub_start (uc_scrub_start)
+  );
+  assign bpu_ctx_gen = uc_gen;
+
+  uop_cache #(.UC_BITS(UC_BITS), .GEN_W(UC_GEN_W)) u_uc (
     .clk           (clk),
     .rst           (rst),
     .smc_inval     (smc_inval || uc_evict_inval),
+    .gen           (uc_gen),
+    .scrub_start   (uc_scrub_start),
     .f1_read_en    (uc_f1_read_en),
     .f1_pc         (eff_f1_pc),
     .f1_hit        (uc_f1_hit),
@@ -1238,7 +1263,7 @@ module fetch_decode #(
                                (uc_b_pend_commit ||
                                 (d3_fire && !uc_b_can_fuse && !uc_b_can_jmp && !uc_b_can_app));
   // 1-cycle pure-FF commit stage -> 1-LUT u_uc write enable!
-  assign      uc_wr_en       = !rst && !redirect_valid && !smc_inval && !uc_evict_inval && !uc_f2_valid && uc_c_valid;
+  assign      uc_wr_en       = !rst && !redirect_valid && !smc_inval && !uc_evict_inval && !uc_f2_valid && uc_c_valid && !uc_ctx_dirty;
 
   // Mode Switch & F1 Request Gating (UC_MODE vs DEC_MODE; seamless re-entry when pipe already empty!)
   wire if_tlb_ok      = !pg_en || mmu_if_utlb_hit;
@@ -2131,5 +2156,9 @@ module fetch_decode #(
       end
     end
   end
+
+`ifdef PERF_PROBE
+  `include "perf_probe_fe.svh"
+`endif
 
 endmodule

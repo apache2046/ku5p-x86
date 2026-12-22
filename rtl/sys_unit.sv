@@ -881,8 +881,7 @@ module sys_unit #(
                     wb_flg_data <= {ne[11], ne[7], ne[6], ne[4], ne[2], ne[0]};
                     wb_df_we    <= 1'b1;
                     wb_df_data  <= ne[10];
-                    fin_inval_q <= 1'b1;
-                    fin_redir_q <= 1'b1;
+                    fin_redir_q <= 1'b1; // DF-dependent string uops are never cached in the UC
                   end
                   st_q <= S_FINISH;
                 end else begin
@@ -902,8 +901,7 @@ module sys_unit #(
                   last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
-                  cr0_q[3]    <= 1'b0;
-                  fin_inval_q <= 1'b1;
+                  cr0_q[3]    <= 1'b0; // CR0.TS is part of the UC context key (uc_ctx)
                   st_q        <= S_FINISH;
                 end
               end
@@ -925,7 +923,7 @@ module sys_unit #(
                   case (aux_sel_q)
                     3'd0: begin cr0_q <= (v1_q & 32'hE005_003F) | 32'h0000_0010; mmu_flush_all <= 1'b1; mmu_flush_global <= 1'b1; fin_inval_q <= 1'b1; fin_bpu_q <= 1'b1; fin_redir_q <= 1'b1; end
                     3'd2: cr2_q <= v1_q;
-                    3'd3: begin cr3_q <= v1_q & 32'hFFFF_F018; mmu_flush_all <= 1'b1; fin_inval_q <= 1'b1; fin_bpu_q <= 1'b1; fin_redir_q <= 1'b1; end
+                    3'd3: begin cr3_q <= v1_q & 32'hFFFF_F018; mmu_flush_all <= 1'b1; fin_inval_q <= 1'b1; fin_redir_q <= 1'b1; end
                     3'd4: begin cr4_q <= v1_q & 32'h0000_009F; mmu_flush_all <= 1'b1; mmu_flush_global <= 1'b1; fin_inval_q <= 1'b1; fin_bpu_q <= 1'b1; fin_redir_q <= 1'b1; end
                     default: ;
                   endcase
@@ -1294,7 +1292,6 @@ module sys_unit #(
                     wb_gpr_idx  <= treg_q;
                     wb_gpr_data <= op32_q ? v1_q : {arch_gpr[treg_q][31:16], v1_q[15:0]};
                   end
-                  fin_inval_q <= (aux_sel_q == SEG_SS);
                   fin_redir_q <= (aux_sel_q == SEG_SS) || (op_q == SYS_LOAD_FAR) ||
                                  (sel != seg_q[aux_sel_q].sel) || ({12'd0, sel, 4'd0} != seg_q[aux_sel_q].base);
                   st_q        <= S_FINISH;
@@ -1354,8 +1351,6 @@ module sys_unit #(
                     seg_q[SEG_CS].sel  <= v2_q[15:0];
                     seg_q[SEG_CS].base <= {12'd0, v2_q[15:0], 4'd0};
                     fin_eip_q          <= op32_q ? v1_q : {16'd0, v1_q[15:0]};
-                    fin_inval_q        <= 1'b1;
-                    fin_bpu_q          <= 1'b1;
                     fin_redir_q        <= 1'b1;
                     st_q               <= S_FINISH;
                   end
@@ -1901,7 +1896,6 @@ module sys_unit #(
               seg_q[aux_sel_q].base <= {12'd0, sel, 4'd0};
               if (aux_sel_q == SEG_SS) int_shadow_q <= 2'd1;
               cur_esp_q   <= stk_sp_q;
-              fin_inval_q <= (aux_sel_q == SEG_SS);
               fin_redir_q <= 1'b1;
               st_q        <= S_WRITE_ESP;
             end else if (sel[15:2] == 14'd0) begin
@@ -1980,7 +1974,6 @@ module sys_unit #(
             seg_q[aux_sel_q] <= cand_ss_q;
             if (aux_sel_q == SEG_SS) begin
               int_shadow_q <= 2'd1;
-              fin_inval_q  <= (cand_ss_q.flags[7] != seg_q[SEG_SS].flags[7]);
             end
             fin_redir_q <= (aux_sel_q == SEG_SS) || (op_q == SYS_LOAD_FAR) || upd_esp_q ||
                            (cand_ss_q != seg_q[aux_sel_q]);
@@ -2015,7 +2008,6 @@ module sys_unit #(
             wb_df_we    <= 1'b1;
             wb_df_data  <= ne[10];
             cur_esp_q   <= stk_sp_q;
-            fin_inval_q <= (ne[10] != arch_df); // invalidate uop_cache if DF changed!
             fin_redir_q <= (ne[10] != arch_df); // flush if DF changed!
             st_q        <= S_WRITE_ESP;
           end
@@ -2730,16 +2722,7 @@ module sys_unit #(
                 end
                 fin_eip_q   <= tgt_eip_q;
                 fin_redir_q <= 1'b1;
-                // Flat 32-bit Ring-3 <-> Ring-0 IRQ/exception preserves UC, FTB & RAS when CS/SS mode unchanged!
-                fin_inval_q <= !((cand_cs_q.base      == seg_q[SEG_CS].base) &&
-                                 (cand_cs_q.limit_raw == seg_q[SEG_CS].limit_raw) &&
-                                 (cand_cs_q.flags[7]  == seg_q[SEG_CS].flags[7]) &&
-                                 (cand_cs_q.flags[6]  == seg_q[SEG_CS].flags[6]) &&
-                                 (!cross_priv_q || (cand_ss_q.flags[7] == seg_q[SEG_SS].flags[7])) &&
-                                 !from_v86_q);
-                fin_bpu_q   <= !((cand_cs_q.base      == seg_q[SEG_CS].base) &&
-                                 (cand_cs_q.flags[7]  == seg_q[SEG_CS].flags[7]) &&
-                                 !from_v86_q);
+            // UC, FTB & RAS are kept: uc_ctx selects the generation that belongs to the new CS/SS/mode
                 if (in_fault_q || is_far_call_q || (op_q != SYS_FAR_JMP)) begin
                   cur_esp_q <= stk_sp_q;
                   st_q      <= S_WRITE_ESP;
@@ -2790,8 +2773,6 @@ module sys_unit #(
                     seg_q[SEG_CS].base <= {12'd0, m_rdata_q[15:0], 4'd0};
                     cur_esp_q          <= sp_adj;
                     fin_eip_q          <= tgt_eip_q;
-                    fin_inval_q        <= 1'b1;
-                    fin_bpu_q          <= 1'b1;
                     fin_redir_q        <= 1'b1;
                     st_q               <= S_WRITE_ESP;
                   end else if (m_rdata_q[15:2] == 14'd0) begin
@@ -2821,8 +2802,6 @@ module sys_unit #(
                   cur_esp_q          <= stk_sp_q;
                   fin_eip_q          <= tgt_eip_q;
                   fin_redir_q        <= 1'b1;
-                  fin_inval_q        <= 1'b1;
-                  fin_bpu_q          <= 1'b1;
                   st_q               <= S_WRITE_ESP;
                 end else if (op32_q && m_rdata_q[17] && (cpl_q == 2'd0)) begin
                   // Return from Ring 0 Protected Mode -> Virtual-8086 Mode!
@@ -2889,8 +2868,6 @@ module sys_unit #(
                   cur_esp_q     <= new_esp_q;
                   fin_eip_q     <= {16'd0, tgt_eip_q[15:0]};
                   fin_redir_q   <= 1'b1;
-                  fin_inval_q   <= 1'b1;
-                  fin_bpu_q     <= 1'b1;
                   st_q          <= S_WRITE_ESP;
                 end
               end
@@ -3018,14 +2995,7 @@ module sys_unit #(
             end
             fin_eip_q   <= tgt_eip_q;
             fin_redir_q <= 1'b1;
-            // Flat 32-bit Ring-0 -> Ring-3 IRET preserves UC, FTB & RAS when CS/SS mode unchanged!
-            fin_inval_q <= !((cand_cs_q.base      == seg_q[SEG_CS].base) &&
-                             (cand_cs_q.limit_raw == seg_q[SEG_CS].limit_raw) &&
-                             (cand_cs_q.flags[7]  == seg_q[SEG_CS].flags[7]) &&
-                             (cand_cs_q.flags[6]  == seg_q[SEG_CS].flags[6]) &&
-                             (!cross_priv_q || (cand_ss_q.flags[7] == seg_q[SEG_SS].flags[7])));
-            fin_bpu_q   <= !((cand_cs_q.base      == seg_q[SEG_CS].base) &&
-                             (cand_cs_q.flags[7]  == seg_q[SEG_CS].flags[7]));
+            // UC, FTB & RAS are kept: uc_ctx selects the generation that belongs to the new CS/SS/mode
             st_q        <= S_WRITE_ESP;
           end
 
