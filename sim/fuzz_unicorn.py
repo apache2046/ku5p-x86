@@ -904,6 +904,51 @@ def gen_win32_isa(rng, n_ops=100):
     lines += emit_epilogue_hash(16)
     return "\n".join(lines)
 
+# ---------------------------------------------------------------------------
+# Category 10: More active lines per L1D (and L2) set than there are ways. Loads miss, evict dirty lines and refill while
+# stores to the very same set are draining (4 ways of 32 KiB: stride 0x8000; L2 4 ways of 256 KiB: stride 0x40000).
+# ---------------------------------------------------------------------------
+def gen_mem_conflict(rng):
+    lines = emit_header(rng, init_scratch=True)
+    stride = rng.choice([0x8000, 0x8000, 0x8000, 0x40000])
+    ways   = rng.randint(5, 8 if stride == 0x40000 else 10)
+    step   = rng.choice([4, 4, 8, 8, 8, 12, 16, 32, 36])
+    iters  = rng.randint(30, 90)
+    span   = min(iters * step + 96, 0x1000)
+    iters  = (span - 96) // step
+    area   = lambda k: 0x100000 + k * stride + 32 * jit[k]
+    jit    = [rng.choice([0, 0, 0, 1]) for _ in range(ways)]     # most lines collide exactly, some are one set off
+    lines += [f"mov eax, 0x{rng.getrandbits(32):08x}", "xor esi, esi", ".fill:"]
+    for k in range(ways):
+        lines += [f"mov [esi+0x{area(k):x}], eax", "add eax, 0x9e3779b9"]
+    lines += ["rol eax, 7", "add esi, 4", f"cmp esi, {(span + 3) & ~3}", "jb .fill"]
+    work = ["eax", "ecx", "edx", "ebx", "ebp"]
+    lines += ["xor esi, esi", f"mov edi, {iters}", ".loop:"]
+    hot = [rng.randrange(ways) for _ in range(rng.randint(1, 3))]  # a few lines take most of the stores
+    for i in range(rng.randint(8, 22)):
+        act = rng.choices(["st32", "ld32", "rmw", "st8", "st16", "ld8", "q", "qself", "alu", "br"], weights=[18, 26, 10, 6, 6, 5, 9, 5, 8, 3])[0]
+        k = rng.choice(hot) if act in ("st32", "st8", "st16", "rmw") and rng.random() < 0.6 else rng.randrange(ways)
+        off = rng.choice([0, 4, 8, 12, 16, 20, 24, 28, 32, 40]) if rng.random() < 0.85 else rng.randint(0, 60)
+        m = f"[esi+0x{area(k) + off:x}]"; q = rng.choice(work)
+        if act == "st32":   lines.append(f"mov {m}, {q}")
+        elif act == "ld32": lines.append(f"{rng.choice(['mov', 'add', 'xor', 'sub'])} {q}, {m}")
+        elif act == "rmw":  lines.append(f"{rng.choice(['add', 'xor'])} dword {m}, {q}")
+        elif act == "st8":  lines.append(f"mov byte {m}, {rng.choice(['al', 'cl', 'dl', 'bh'])}")
+        elif act == "st16": lines.append(f"mov word {m}, {rng.choice(['ax', 'cx', 'dx', 'bx'])}")
+        elif act == "ld8":  lines.append(f"movzx {q}, byte {m}")
+        elif act == "q":
+            k2 = rng.randrange(ways); lines += [f"fild qword {m}", f"fistp qword [esi+0x{area(k2) + (off & ~7):x}]"]     # exact 64-bit copy
+        elif act == "qself": lines += [f"fild qword {m}", "fchs", f"fistp qword {m}"]
+        elif act == "alu":  lines.append(f"{rng.choice(['add', 'xor', 'sub'])} {q}, {rng.choice(work)}")
+        else:               lines += [f"test {q}, {1 << rng.randint(0, 6)}", f"jz .s{i}", f"add {q}, {m}", f".s{i}:"]
+    lines += [f"add esi, {step}", "dec edi", "jnz .loop"]
+    lines += ["add ebx, ecx", "xor ebx, edx", "add ebx, ebp", "xor esi, esi", ".sum:"]
+    for k in range(ways):
+        lines += [f"xor ebx, [esi+0x{area(k):x}]", "imul ebx, ebx, 0x01000193"]
+    lines += ["add esi, 4", f"cmp esi, {(span + 3) & ~3}", "jb .sum", f"mov [0x{SCRATCH_BASE:x}], ebx"]
+    lines += emit_epilogue_hash(4)
+    return "\n".join(lines)
+
 CATEGORIES = {
     "int_alu":         (gen_int_alu,         45),
     "mul_div":         (gen_muldiv,          35),
@@ -914,6 +959,7 @@ CATEGORIES = {
     "uc_smc":          (gen_uc_smc,          25),
     "cache_thrash":    (gen_cache_thrash,    15),
     "win32_isa":       (gen_win32_isa,       30),
+    "mem_conflict":    (gen_mem_conflict,    40),
 }
 
 def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True):
@@ -952,7 +998,8 @@ def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True):
         # Verilator RTL run
         r = subprocess.run(
             [TB, "--bin", bin_f, "--load", "10010", "--entry", "10010",
-             "--ddr-lat", str(ddr_lat), "--max-cycles", "400000"],
+             "--ddr-lat", str(ddr_lat if cat != "mem_conflict" else 6 + seed % 37), "--max-cycles", "900000"]
+            + (["--pipe"] if cat == "mem_conflict" and seed % 4 else []),
             capture_output=True, text=True
         )
         m = re.search(
