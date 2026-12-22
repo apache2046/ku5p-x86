@@ -326,6 +326,16 @@ module x86_uop_dec #(
     return x;
   endfunction
 
+  // Segment load (selector in rs1, for LES..LGS in rs2)
+  function automatic dec_uop_t mk_seg(input sys_subop_t subop, input logic [2:0] treg, input logic [2:0] seg);
+    dec_uop_t x;
+    x        = mk_sys(subop, treg, seg, 1'b0, 16'd0);
+    x.op     = UOP_SEGLD;
+    x.fu     = FU_ALU;
+    x.seg_id = seg;
+    return x;
+  endfunction
+
   wire    need_lea = ea_has_base && ea_has_idx;
   wire [31:0] br_tgt_rel = eff_op32 ? (next_pc + imm) : {16'd0, next_pc[15:0] + imm[15:0]};
   wire [31:0] call_ret_ip = eff_op32 ? next_pc : {16'd0, next_pc[15:0]};
@@ -579,7 +589,14 @@ module x86_uop_dec #(
             u_cnt        = 3'd3;
           end
           8'hA1, 8'hA9: if (!SIMPLE_ONLY) begin // 0F A1 POP FS / 0F A9 POP GS
-            u[0] = mk_sys(SYS_POP_SEG, 3'd0, (op == 8'hA1) ? SEG_FS : SEG_GS, 1'b0, 16'd0); u_cnt = 3'd1;
+            // The increment of ESP comes last: a segment fault (or a descriptor-cache miss) restarts or replaces the whole instruction
+            u[0]         = mk_ld(REG_T0, op_w, 1'b0, 1'b1, REG_ESP, 32'd0);
+            u[1]         = mk_seg(SYS_POP_SEG, 3'd0, (op == 8'hA1) ? SEG_FS : SEG_GS);
+            u[1].rs1     = REG_T0;
+            u[2]         = mk_uop(UOP_ADD, FU_ALU);
+            u[2].width   = sp_w; u[2].rs1 = REG_ESP; u[2].rd = REG_ESP;
+            u[2].use_imm = 1'b1; u[2].imm = (op_w == W16) ? 32'd2 : 32'd4;
+            u_cnt        = 3'd3;
           end
           8'hA2: if (!SIMPLE_ONLY) begin // 0F A2 CPUID
             u[0] = mk_sys(SYS_CPUID, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
@@ -799,8 +816,10 @@ module x86_uop_dec #(
               u[n] = mk_ld(REG_T1, W16,  1'b0, need_lea, REG_T2, (op_w == W16) ? 32'd2 : 32'd4);
               if (!need_lea) u[n].imm = ea_disp + ((op_w == W16) ? 32'd2 : 32'd4);
               n++;
-              u[n] = mk_sys(SYS_LOAD_FAR, reg_f, lseg, 1'b0, 16'd0);
+              u[n] = mk_seg(SYS_LOAD_FAR, reg_f, lseg);
               u[n].rs1 = REG_T0; u[n].rs2 = REG_T1; n++;
+              u[n]       = mk_uop((op_w == W16) ? UOP_MERGE_WORD : UOP_MOV, FU_ALU);
+              u[n].width = op_w; u[n].rs1 = (op_w == W16) ? {1'b0, reg_f} : REG_NONE; u[n].rs2 = REG_T0; u[n].rd = {1'b0, reg_f}; n++;
               u_cnt = n;
             end
           end
@@ -1171,7 +1190,14 @@ module x86_uop_dec #(
             u_cnt        = 3'd3;
           end
           8'h07, 8'h17, 8'h1F: if (!SIMPLE_ONLY) begin
-            u[0] = mk_sys(SYS_POP_SEG, 3'd0, {1'b0, op[4:3]}, 1'b0, 16'd0); u_cnt = 3'd1;
+            // The increment of ESP comes last: a segment fault (or a descriptor-cache miss) restarts or replaces the whole instruction
+            u[0]         = mk_ld(REG_T0, op_w, 1'b0, 1'b1, REG_ESP, 32'd0);
+            u[1]         = mk_seg(SYS_POP_SEG, 3'd0, {1'b0, op[4:3]});
+            u[1].rs1     = REG_T0;
+            u[2]         = mk_uop(UOP_ADD, FU_ALU);
+            u[2].width   = sp_w; u[2].rs1 = REG_ESP; u[2].rd = REG_ESP;
+            u[2].use_imm = 1'b1; u[2].imm = (op_w == W16) ? 32'd2 : 32'd4;
+            u_cnt        = 3'd3;
           end
 
           // DAA (27), DAS (2F), AAA (37), AAS (3F) — ALU2 extended BCD ops
@@ -1530,11 +1556,11 @@ module x86_uop_dec #(
               u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
             end else if (is_mem) begin
               u[0] = mk_ld(REG_T0, W16, 1'b0, 1'b0, REG_NONE, 32'd0);
-              u[1] = mk_sys(SYS_MOV_TO_SEG, 3'd0, reg_f, 1'b0, 16'd0);
+              u[1] = mk_seg(SYS_MOV_TO_SEG, 3'd0, reg_f);
               u[1].rs1 = REG_T0;
               u_cnt = 3'd2;
             end else begin
-              u[0] = mk_sys(SYS_MOV_TO_SEG, 3'd0, reg_f, 1'b0, 16'd0);
+              u[0] = mk_seg(SYS_MOV_TO_SEG, 3'd0, reg_f);
               u[0].rs1 = {1'b0, rm};
               u_cnt = 3'd1;
             end
@@ -1861,8 +1887,10 @@ module x86_uop_dec #(
               u[n] = mk_ld(REG_T1, W16,  1'b0, need_lea, REG_T2, (op_w == W16) ? 32'd2 : 32'd4);
               if (!need_lea) u[n].imm = ea_disp + ((op_w == W16) ? 32'd2 : 32'd4);
               n++;
-              u[n] = mk_sys(SYS_LOAD_FAR, reg_f, (op == 8'hC4) ? SEG_ES : SEG_DS, 1'b0, 16'd0);
+              u[n] = mk_seg(SYS_LOAD_FAR, reg_f, (op == 8'hC4) ? SEG_ES : SEG_DS);
               u[n].rs1 = REG_T0; u[n].rs2 = REG_T1; n++;
+              u[n]       = mk_uop((op_w == W16) ? UOP_MERGE_WORD : UOP_MOV, FU_ALU);
+              u[n].width = op_w; u[n].rs1 = (op_w == W16) ? {1'b0, reg_f} : REG_NONE; u[n].rs2 = REG_T0; u[n].rd = {1'b0, reg_f}; n++;
               u_cnt = n;
             end
           end
@@ -1924,8 +1952,11 @@ module x86_uop_dec #(
 
           // RETF imm16 (CA), RETF (CB), INT3 (CC), INT imm8 (CD), INTO (CE), IRET/D (CF)
           8'hCA, 8'hCB: if (!SIMPLE_ONLY) begin
-            u[0]  = mk_sys(SYS_FAR_RET, 3'd0, 3'd0, 1'b0, (op == 8'hCA) ? imm[15:0] : 16'd0);
-            u_cnt = 3'd1;
+            u[0]     = mk_ld(REG_T0, op_w, 1'b0, 1'b1, REG_ESP, 32'd0);                                   // EIP
+            u[1]     = mk_ld(REG_T1, W16,  1'b0, 1'b1, REG_ESP, (op_w == W16) ? 32'd2 : 32'd4);           // CS
+            u[2]     = mk_sys(SYS_FAR_RET, 3'd0, 3'd0, 1'b1, (op == 8'hCA) ? imm[15:0] : 16'd0);
+            u[2].rs1 = REG_T0; u[2].rs2 = REG_T1;
+            u_cnt    = 3'd3;
           end
           8'hCC: if (!SIMPLE_ONLY) begin
             u[0]         = mk_sys(SYS_INT_SW, 3'd0, 3'd0, 1'b0, 16'd3);
@@ -1941,8 +1972,16 @@ module x86_uop_dec #(
             u_cnt = 3'd1;
           end
           8'hCF: if (!SIMPLE_ONLY) begin
-            u[0]  = mk_sys(SYS_IRET, 3'd0, 3'd0, 1'b0, 16'd0);
-            u_cnt = 3'd1;
+            if (vm_mode) begin        // #GP (IOPL < 3) comes before any stack access
+              u[0]  = mk_sys(SYS_IRET, 3'd0, 3'd0, 1'b0, 16'd0);
+              u_cnt = 3'd1;
+            end else begin
+              u[0]     = mk_ld(REG_T0, op_w, 1'b0, 1'b1, REG_ESP, 32'd0);
+              u[1]     = mk_ld(REG_T1, W16,  1'b0, 1'b1, REG_ESP, (op_w == W16) ? 32'd2 : 32'd4);
+              u[2]     = mk_sys(SYS_IRET, 3'd0, 3'd0, 1'b1, 16'd0);
+              u[2].rs1 = REG_T0; u[2].rs2 = REG_T1;
+              u_cnt    = 3'd3;
+            end
           end
 
           // AAM imm8 (D4 -> sequential SYS_AAM in sys_unit) / AAD imm8 (D5 -> ALU2 UOP_BCD)

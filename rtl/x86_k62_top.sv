@@ -248,7 +248,14 @@ module x86_k62_top #(
   logic               l1d_ic_checked, l1d_ic_hit_ack;
   logic [255:0]       l1d_ic_rdata;
   logic               smc_full_flush, smc_uc_inval, st_ready_smc, sq_smc_inval;
-  logic               uc_ctx_switch, sys_req_no_younger;
+  logic               uc_ctx_switch;
+  // Segment loads in the pipeline: backend <-> descriptor cache (system unit), store addresses <- load/store unit
+  logic [15:0]        sl_sel;
+  logic               sl_is_ss, sl_ok, seg_kill, seg_ci_valid, stk_valid;
+  seg_desc_t          sl_desc, seg_ci_desc;
+  logic [2:0]         seg_ci_idx;
+  logic [5:0]         seg_dirty, seg_sync_ack;
+  logic [31:5]        stk_line0, stk_line1;
   logic               mmu_itlb_chg;
   logic [6:0]         bpu_ctx_gen;
   logic [ROB_SIZE-1:0] sq_smc_rob_mask;
@@ -350,11 +357,13 @@ module x86_k62_top #(
   logic               sys_mem_req, sys_mem_wr, sys_mem_ack;
   logic [31:0]        sys_mem_addr, sys_mem_wdata, sys_mem_rdata;
   logic [3:0]         sys_mem_be;
+  logic [31:0]        sys_mem_wdata_hi;
+  logic [3:0]         sys_mem_be_hi;
   logic               sys_io_rd, sys_io_wr;
   logic [15:0]        sys_io_port;
   logic [1:0]         sys_io_width;
   logic [31:0]        sys_io_wdata;
-  logic               sys_vm_out, sys_cs_d_out, sys_ss_b_out, sys_ds_eq_es;
+  logic               sys_vm_out, sys_cs_d_out, sys_ss_b_out;
   logic [2:0]         sys_fp_ridx;
   logic [79:0]        arch_fp_rdata;
   logic               sys_wb_fp_we, sys_wb_fp_st_we;
@@ -394,7 +403,6 @@ module x86_k62_top #(
   seg_desc_t          init_segs_arr [0:5], init_ldtr_s, init_tr_s;
   logic [31:0]        init_gpr_arr [0:7];
   logic [31:0]        cfg_seg_base_arr [0:5];
-  logic [31:0]        live_seg_base_arr [0:5];
 
   // Backend <-> MulDiv
   logic               muldiv_req_valid, muldiv_req_prd_en, muldiv_req_writes_flags, muldiv_req_writes_cf, muldiv_div_busy, muldiv_prep_busy;
@@ -628,8 +636,8 @@ module x86_k62_top #(
   assign l1d_st_addr     = (sys_use_l1d ? br_addr : lsu_l1d_st_addr) & a20_mask;
   assign l1d_st_wdata    = sys_use_l1d ? br_wdata : lsu_l1d_st_wdata;
   assign l1d_st_be       = sys_use_l1d ? br_be    : lsu_l1d_st_be;
-  assign l1d_st_hi_wdata = sys_use_l1d ? 32'd0    : lsu_l1d_st_hi_wdata;
-  assign l1d_st_hi_be    = sys_use_l1d ? 4'd0     : lsu_l1d_st_hi_be;
+  assign l1d_st_hi_wdata = sys_use_l1d ? sys_mem_wdata_hi : lsu_l1d_st_hi_wdata;
+  assign l1d_st_hi_be    = !sys_use_l1d ? lsu_l1d_st_hi_be : (br_is_ptw || br_is_dma) ? 4'd0 : sys_mem_be_hi;
 
   // Pack / Unpack Init & Live Architectural State Arrays
   assign init_gpr_arr[0] = init_eax;
@@ -652,7 +660,6 @@ module x86_k62_top #(
     for (int i = 0; i < 6; i++) begin
       init_segs_arr[i]  = '{sel: init_seg_sel[i], base: init_seg_base[i],
                             limit_raw: init_seg_lim[i], flags: init_seg_flags[i]};
-      live_seg_base_arr[i] = sys_seg_out[i].base;
       arch_seg_sel[i]      = sys_seg_out[i].sel;
       arch_seg_base[i]     = sys_seg_out[i].base;
       arch_seg_lim[i]      = sys_seg_out[i].limit_raw;
@@ -893,7 +900,6 @@ module x86_k62_top #(
     .req_imm(sys_req_imm),
     .req_pc(sys_req_pc),
     .req_next_pc(sys_req_next_pc),
-    .req_no_younger(sys_req_no_younger),
     .arch_gpr(arch_regs),
     .arch_spazo_cf(arch_spazo_cf),
     .arch_fpcw(arch_fpcw),
@@ -916,6 +922,8 @@ module x86_k62_top #(
     .mem_addr(sys_mem_addr),
     .mem_wdata(sys_mem_wdata),
     .mem_be(sys_mem_be),
+    .mem_wdata_hi(sys_mem_wdata_hi),
+    .mem_be_hi(sys_mem_be_hi),
     .mem_ack(sys_mem_ack),
     .mem_rdata(sys_mem_rdata),
     .mem_rdata_hi(br_rdata_hi_q),
@@ -981,8 +989,11 @@ module x86_k62_top #(
     .vm_out(sys_vm_out),
     .cs_d_out(sys_cs_d_out),
     .ss_b_out(sys_ss_b_out),
-    .seg_ds_eq_es_out(sys_ds_eq_es),
     .seg_out(sys_seg_out),
+    .sl_sel(sl_sel), .sl_is_ss(sl_is_ss), .sl_ok(sl_ok), .sl_desc(sl_desc),
+    .stk_valid(stk_valid), .stk_line0(stk_line0), .stk_line1(stk_line1), .seg_kill(seg_kill),
+    .seg_ci_valid(seg_ci_valid), .seg_ci_idx(seg_ci_idx), .seg_ci_desc(seg_ci_desc),
+    .seg_dirty(seg_dirty), .seg_sync_ack(seg_sync_ack),
     .ldtr_out(sys_ldtr_out),
     .tr_out(sys_tr_out),
     .gdtr_base_out(arch_gdtr_base),
@@ -1080,7 +1091,6 @@ module x86_k62_top #(
     .cpl3(arch_cpl == 2'd3),
     .itlb_chg(mmu_itlb_chg),
     .tsc_trap(eff_sys_mode && arch_cr0[0] && arch_cr4[2] && (arch_cpl != 2'd0)),
-    .seg_ds_eq_es(sys_ds_eq_es),
     .pg_en(pg_en_w),
     .mmu_if_vaddr(mmu_if_vaddr),
     .mmu_if_utlb_hit(mmu_if_utlb_hit),
@@ -1162,7 +1172,9 @@ module x86_k62_top #(
     .cr0_pe(arch_cr0[0]),
     .vm_mode(sys_vm_out),
     .seg_desc(sys_seg_out),
-    .seg_base(live_seg_base_arr),
+    .sl_sel(sl_sel), .sl_is_ss(sl_is_ss), .sl_ok(sl_ok), .sl_desc(sl_desc),
+    .seg_kill(seg_kill), .seg_ci_valid(seg_ci_valid), .seg_ci_idx(seg_ci_idx), .seg_ci_desc(seg_ci_desc),
+    .seg_dirty(seg_dirty), .seg_sync_ack(seg_sync_ack),
     .uq_in(uq_uops),
     .uq_meta_in(uq_meta),
     .uq_pop_cnt(uq_pop_cnt),
@@ -1181,7 +1193,6 @@ module x86_k62_top #(
     .smc_full_flush_out(smc_full_flush),
     .smc_uc_inval_out(smc_uc_inval),
     .uc_ctx_switch_out(uc_ctx_switch),
-    .sys_req_no_younger(sys_req_no_younger),
     .bpu_mode_flush_out(bpu_mode_flush),
     .bpu_arch_restore_out(bpu_arch_restore),
     .ret_br_valid_out(ret_br_valid),
@@ -1505,6 +1516,7 @@ module x86_k62_top #(
     .st_ready_valid(st_ready_valid),
     .st_ready_rob(st_ready_rob),
     .st_ready_smc(st_ready_smc),
+    .stk_valid(stk_valid), .stk_line0(stk_line0), .stk_line1(stk_line1),
     .viol_chk_busy(viol_chk_busy),
     .viol_chk_rob(viol_chk_rob),
     .mem_viol_valid(mem_viol_valid),

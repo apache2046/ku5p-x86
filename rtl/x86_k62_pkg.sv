@@ -20,8 +20,10 @@ package x86_k62_pkg;
   localparam int unsigned CF_BITS     = 6;
   localparam int unsigned FPCC_SIZE   = 32;  // 32 physical 4-bit x87 CC registers
   localparam int unsigned FPCC_BITS   = 5;
-  localparam int unsigned FPCW_SIZE   = 16;  // 16 physical 16-bit x87 FPCW registers (OoO FLDCW/FNSTCW!)
-  localparam int unsigned FPCW_BITS   = 4;
+  localparam int unsigned FPCW_SIZE   = 32;  // physical control registers: x87 FPCW and the segment registers share one pool
+  localparam int unsigned FPCW_BITS   = 5;
+  localparam int unsigned CWP_ARCH    = 6;   // committed: FPCW, ES, SS, DS, FS, GS
+  localparam int unsigned CWP_FREE    = 24;  // 0..29 are renamed, 30 = CS, 31 = "no segment" (base 0)
   localparam int unsigned ARCH_REGS   = 12;  // 0..7: EAX..EDI, 8..11: T0..T3 micro-temps
   localparam int unsigned ARCH_FPREGS = 9;   // 0..7: x87 R0..R7, 8: FP_T micro-temp
   localparam int unsigned CKPT_NUM    = 16;  // 16 branch checkpoints (1-cycle EX recovery)
@@ -316,7 +318,10 @@ package x86_k62_pkg;
     UOP_FAULT      = 7'd74,  // precise architectural exception (vec=imm[4:0], err=imm[31:16])
     // MMX: {scale[0], cc} = function (0 = MXA_*, 1 = MXM_*), width = element size, fp_pop = 3 (absolute register numbers, TOP := 0)
     UOP_MMX_A      = 7'd75,  // FP pipe 0: everything except multiplies
-    UOP_MMX_M      = 7'd76   // FP pipe 1: everything except MOVD mm, r32
+    UOP_MMX_M      = 7'd76,  // FP pipe 1: everything except MOVD mm, r32
+    // MOV / POP Sreg, LES..LGS: ALU2 looks the selector up in the descriptor cache and writes a renamed segment register. imm holds the
+    // complete sys_unit operation: on a miss or any irregular case it runs at the ROB head as before (and flushes younger uops)
+    UOP_SEGLD      = 7'd77
   } uop_op_t;
 
   // Functions of UOP_MMX_A / UOP_MMX_M: arithmetic and logic (MXA_*), multiply / shift / pack / unpack (MXM_*)
@@ -401,9 +406,9 @@ package x86_k62_pkg;
     logic [3:0] qtype;    // 4'd8 = generic ALU; else 0=BR,1=MUL,2=LD,3=FP0,4=NOP/SYS,5=ST,6=FPCW,7=FP1
     logic       has_rd;
     logic       is_prd2;
-    logic       is_fldcw;
+    logic       is_cwp;    // allocates a control register: FLDCW or a segment load
     logic       is_ckpt;
-    logic        is_ser;    // MOV/POP Sreg, Lxx: dispatch stops behind it -> no pipeline flush needed
+    logic       is_seg;    // segment load: last uop of its dispatch group
   } uq_meta_t;
 
   function automatic uq_meta_t calc_uq_meta(input dec_uop_t u);
@@ -412,10 +417,9 @@ package x86_k62_pkg;
     m          = '0;
     m.has_rd   = (u.rd != REG_NONE);
     m.is_prd2  = (u.op == UOP_FP_PACK) && (u.cc inside {4'd1, 4'd2, 4'd5});
-    m.is_fldcw = (u.op == UOP_FP_FLDCW);
+    m.is_cwp   = (u.op == UOP_FP_FLDCW) || (u.op == UOP_SEGLD);
     m.is_ckpt  = u.is_branch || (u.op inside {UOP_CLD, UOP_STD});
-    m.is_ser   = (u.op == UOP_SYS_OP) &&
-                 (sys_subop_t'(u.imm[5:0]) inside {SYS_MOV_TO_SEG, SYS_POP_SEG, SYS_LOAD_FAR});
+    m.is_seg   = (u.op == UOP_SEGLD);
     is_nop_l   = (u.op == UOP_NOP) || (u.fu == FU_SYS);
     is_fp_p1   = (u.op inside {UOP_FP_MUL, UOP_FP_DIV, UOP_FP_SQRT, UOP_FP_PACK, UOP_MMX_M}) ||
                  ((u.op == UOP_FP_MISC) && (u.cc[3] || !u.cc[2]));
@@ -427,8 +431,9 @@ package x86_k62_pkg;
     else if (u.fu == FU_FP)                            m.qtype = is_fp_p1 ? 4'd7 : 4'd3;
     else if ((u.op inside {UOP_FP_FLDCW, UOP_FP_FNSTCW, UOP_RCL, UOP_RCR,
                            UOP_ROL, UOP_ROR, UOP_LAHF, UOP_SAHF, UOP_XCHG_HL,
-                           UOP_CLC, UOP_STC, UOP_CMC, UOP_BCD}) ||
+                           UOP_CLC, UOP_STC, UOP_CMC, UOP_BCD, UOP_SEGLD}) ||
              ((u.op inside {UOP_SHL, UOP_SHR}) && u.has_base) ||
+             ((u.op == UOP_ADD) && u.has_base) ||          // rs1 + segment base (REP MOVSD overlap guard)
              ((u.op == UOP_CDQ) && (u.cc[2:0] != 3'd0))) m.qtype = 4'd6;
     else                                               m.qtype = 4'd8;
     return m;
@@ -477,8 +482,10 @@ package x86_k62_pkg;
     logic                 fp_reads_cc;
     logic [FPCC_BITS-1:0] fpcc_dst;
     logic                 fp_writes_cc;
-    logic [FPCW_BITS-1:0] pfpcw_src;
+    logic [FPCW_BITS-1:0] pfpcw_src;   // FPCW, or the segment register of a memory access / segment uop
     logic                 reads_fpcw;
+    logic                 is_seg;      // segment load
+    logic                 seg_add;     // ADD: second operand is the base of a segment
     logic [FPCW_BITS-1:0] pfpcw_dst;
     logic                 writes_fpcw;
     logic [2:0]           fp_top_snap; // architectural TOP for FNSTSW AX

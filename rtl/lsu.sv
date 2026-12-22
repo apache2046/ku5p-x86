@@ -87,6 +87,9 @@ module lsu (
   output logic [x86_k62_pkg::ROB_BITS-1:0] st_ready_rob,
   output logic                             st_ready_smc,
   // Speculative load memory-ordering violation notification to ROB (1-cycle pure-FF pipelined!)
+  output logic                             stk_valid,     // lines written by the store that left the AGU in the last cycle
+  output logic [31:5]                      stk_line0,
+  output logic [31:5]                      stk_line1,
   output logic                             viol_chk_busy,
   output logic [x86_k62_pkg::ROB_BITS-1:0] viol_chk_rob,
   output logic                             mem_viol_valid,
@@ -876,6 +879,10 @@ module lsu (
   wire  [8:0]          ssit_rd = ssit_mem[ssit_li];
   logic [SQ_SIZE-1:0]  ssit_wm_c;
   always_comb for (int s = 0; s < SQ_SIZE; s++) ssit_wm_c[s] = ssit_rd[8] || (sq[s].pc_hash == ssit_rd[7:0]);
+
+  assign stk_valid = viol_chk_v_q;
+  assign stk_line0 = viol_chk_addr_q[31:5];
+  assign stk_line1 = viol_chk_cross_q ? {viol_chk_pfn1_q, 7'd0} : viol_chk_addr_p3_q[31:5];
 
   assign viol_chk_busy = viol_vec_v_q;
   assign viol_chk_rob  = viol_vec_rob_q;
