@@ -227,7 +227,7 @@ int main(int argc, char** argv) {
   std::string ram_f, regs_f, br_f, pc_f, hash_f, prof_f;
   uint64_t n_insns = 10'000'000, n_warm = 2'000'000, max_cyc = ~0ULL;
   uint32_t ddr_lat = 25; double irq0_us = 0; bool quiet = false; uint32_t io_lat = 4, mmio_wlat = 1, mmio_rlat = 8; bool lfb_post = true; // write: 2 cycles per dword = 304 MB/s as measured on the board (S3BENCH LFB write)
-  uint64_t pc_n = 0, st_from = 0; FILE* stf = nullptr;
+  uint64_t pc_n = 0, st_from = 0; FILE* stf = nullptr; FILE* mmf = nullptr;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     auto nx = [&]() { return std::string(argv[++i]); };
@@ -253,6 +253,8 @@ int main(int argc, char** argv) {
     else if (a == "--quiet") quiet = true;
     else if (a == "--no-post") lfb_post = false;
     else if (a == "--mmio-wlat") mmio_wlat = std::atoi(nx().c_str());
+    else if (a == "--mmio-rlat") mmio_rlat = std::atoi(nx().c_str());
+    else if (a == "--mmio-log") mmf = std::fopen(nx().c_str(), "wb");                  // every device read: cycle, PC, address, byte enables (4 x u32)
     else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
   }
   if (ram_f.empty() || regs_f.empty()) { std::fprintf(stderr, "need --ram and --regs\n"); return 2; }
@@ -382,7 +384,7 @@ int main(int argc, char** argv) {
         mm_cnt = 0; mm_ack_q = true; uint32_t ix = (ma & 0x3FFFFF) >> 2;
         bool is_lfb = (ma >> 24) == 0xFC || (ma >> 17) == 5;
         if (mwr) { ++mmio_wrs; if (is_lfb) { uint32_t m = 0; for (int b = 0; b < 4; ++b) if (mbe & (1 << b)) m |= 0xFFu << (8 * b); lfb[ix] = (lfb[ix] & ~m) | (md & m); } }
-        else { ++mmio_rds; mm_rd_q = is_lfb ? lfb[ix] : 0; }
+        else { ++mmio_rds; mm_rd_q = is_lfb ? lfb[ix] : 0; if (mmf) { uint32_t w[4] = {(uint32_t)cyc, (uint32_t)dut->dbg_rob_head_pc, ma, mbe}; std::fwrite(w, 4, 4, mmf); } }
       }
     }
     // ---- counters ----

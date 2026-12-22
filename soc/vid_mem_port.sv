@@ -12,7 +12,7 @@
 // Order: a read of video memory waits for writes of the same line that have not reached the memory controller yet; the controller keeps the
 // order of accesses to one address. The display and the frame store read whatever is in memory.
 // ============================================================================
-module afifo #(
+module vid_afifo #(
   parameter int W  = 32,
   parameter int LD = 4                    // 2^LD entries
 ) (
@@ -50,7 +50,7 @@ module afifo #(
       if (we) begin wp <= wp1; wg <= wp1 ^ (wp1 >> 1); end
     end
 `ifdef SIMULATION
-    if (!wrst && we && full) $fatal(1, "afifo overflow");
+    if (!wrst && we && full) $fatal(1, "vid_afifo overflow");
 `endif
   end
   always_ff @(posedge rclk) begin
@@ -60,7 +60,7 @@ module afifo #(
       if (re) begin rp <= rp1; rg <= rp1 ^ (rp1 >> 1); end
     end
 `ifdef SIMULATION
-    if (!rrst && re && empty) $fatal(1, "afifo underflow");
+    if (!rrst && re && empty) $fatal(1, "vid_afifo underflow");
 `endif
   end
 endmodule
@@ -187,7 +187,7 @@ module vid_mem_port #(
     if (!rst && vm_go && wo_v && !wo_same && wq_full) $fatal(1, "vid_mem_port: write lost");
 `endif
   end
-  afifo #(.W(307), .LD(4)) u_wq (.wclk(clk), .wrst(rst), .we(wq_we), .wd(wq_wd), .full(wq_full), .wcnt(wq_cnt),
+  vid_afifo #(.W(307), .LD(4)) u_wq (.wclk(clk), .wrst(rst), .we(wq_we), .wd(wq_wd), .full(wq_full), .wcnt(wq_cnt),
                                  .rclk(ui_clk), .rrst(ui_rst), .re(wq_re), .rd(wq_rd), .empty(wq_empty));
   assign vw_valid = !wq_empty;
   assign {vw_addr, vw_be, vw_data} = wq_rd;
@@ -286,13 +286,13 @@ module vid_mem_port #(
     else if (go_ov) begin tg_wd = '{own: O_OV,  ep: ov_ep, idx: ov_i};         rq_wd = {2'b00, ov_ln}; end
     else if (go_fr) begin tg_wd = '{own: O_FR,  ep: fr_ep, idx: {1'b0, fr_k}}; rq_wd = {1'b1, fr_ln}; end
   end
-  afifo #(.W(19), .LD(4)) u_rq (.wclk(clk), .wrst(rst), .we(rq_we), .wd(rq_wd), .full(rq_full), .wcnt(rq_cnt),
+  vid_afifo #(.W(19), .LD(4)) u_rq (.wclk(clk), .wrst(rst), .we(rq_we), .wd(rq_wd), .full(rq_full), .wcnt(rq_cnt),
                                 .rclk(ui_clk), .rrst(ui_rst), .re(rq_re), .rd(rq_rd), .empty(rq_empty));
   assign vq_valid = !rq_empty;
   assign vq_addr  = rq_rd;
   assign rq_re    = vq_valid && vq_ready;
   assign ds_we    = vd_valid;
-  afifo #(.W(256), .LD(4)) u_ds (.wclk(ui_clk), .wrst(ui_rst), .we(ds_we), .wd(vd_data), .full(ds_full), .wcnt(ds_cnt),
+  vid_afifo #(.W(256), .LD(4)) u_ds (.wclk(ui_clk), .wrst(ui_rst), .we(ds_we), .wd(vd_data), .full(ds_full), .wcnt(ds_cnt),
                                  .rclk(clk), .rrst(rst), .re(ds_re), .rd(ds_rd), .empty(ds_empty));
 
   // Answers: a display line takes two clocks (two beats of the line buffer), the others one
