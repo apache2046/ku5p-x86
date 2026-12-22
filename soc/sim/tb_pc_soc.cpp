@@ -241,6 +241,8 @@ struct ScheduledKey {
 };
 
 int main(int argc, char **argv) {
+    std::string stop_on;
+    bool        stop = false;
     Verilated::commandArgs(argc, argv);
 
     std::string disk_path;
@@ -274,6 +276,7 @@ int main(int argc, char **argv) {
         else if (a == "--trace-s3-io") trace_s3_io = true;
         else if (a == "--trace-pci") trace_pci = true;
         else if (a == "--no-post") trace_post = false;
+        else if (a == "--stop-on" && i + 1 < argc) stop_on = argv[++i];   // end after this line on the debug port
         else if (a == "--fast-win98") fast_win98 = true;
         else if (a == "--no-pipe") pipe_ram = false;
         else if (a == "--key" && i + 1 < argc) {
@@ -508,7 +511,7 @@ int main(int argc, char **argv) {
     auto t0 = std::chrono::steady_clock::now();
 
     uint64_t actual_cyc = 0;
-    for (uint64_t cyc = 0; cyc < max_cycles; cyc++) {
+    for (uint64_t cyc = 0; !stop && cyc < max_cycles; cyc++) {
         actual_cyc = cyc + 1;
         // ---- Sample DUT outputs BEFORE rising edge ----
         // 1. RAM 256-bit cache-line interface
@@ -793,6 +796,7 @@ int main(int argc, char **argv) {
             if (ch == '\n') {
                 std::fprintf(stdout, "[CON] %s\n", console_line.c_str());
                 std::fflush(stdout);
+                if (!stop_on.empty() && console_line == stop_on) stop = true;
                 console_line.clear();
             } else if (ch != '\r') {
                 console_line.push_back(ch);

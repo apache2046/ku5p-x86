@@ -5,10 +5,12 @@ memory: a drawing engine started by a register or a port and polled, registers a
 at once, a second window onto it at A0000h. Addresses that are known late (older device access, older store: the reads that ran ahead have to be
 repeated), branches on the data read, interrupts, paging, every size and alignment. Reference: Unicorn with the same devices, which act at once.
 The registers and the first 64 KB of the frame buffer have to agree.
+With --soc the programs run in the SoC simulator (built with SOC_VFLAGS=-GS3_MB=4), booted from a disk, on the S3 core in mode 105h with its own drawing
+engine (rectangles with XOR); the program itself makes a checksum of the memory.
 
-  python3 sim/fuzz_lfb.py [--tb sim/tb_k62] [--seeds 200] [--base 1] [--jobs 4]
+  python3 sim/fuzz_lfb.py [--soc] [--tb sim/tb_k62] [--seeds 200] [--base 1] [--jobs 4]
 """
-import argparse, concurrent.futures as cf, os, random, re, subprocess, sys, tempfile, zlib
+import argparse, concurrent.futures as cf, multiprocessing as mp, os, random, re, subprocess, sys, tempfile, zlib
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_HOOK_CODE, UC_HOOK_INSN
 from unicorn.x86_const import *
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -40,7 +42,10 @@ def shim(seed):
 """ + a)
 
 
-def gen(rng):
+ONLY = []
+
+
+def gen(rng, soc=False):
     o = ["bits 32", "org 0x10010", "cld", "fninit", f"mov eax, 0x{rng.getrandbits(32):08x}", f"mov edi, 0x{L:x}", "mov ecx, 1024", ".i: mov [edi], eax", "lea eax, [eax*4+eax+0x3039]", "add edi, 4", "dec ecx", "jnz .i",
          f"mov edi, 0x{S:x}", "mov ecx, 256", ".j: mov [edi], eax", "lea eax, [eax*4+eax+0x3039]", "add edi, 4", "dec ecx", "jnz .j", f"mov ebx, 0x{rng.getrandbits(32) | 1:08x}", "xor ebp, ebp"]
     # the hot part of the frame buffer: a few lines, in one page or across a page boundary
@@ -66,7 +71,7 @@ def gen(rng):
         if k < 0.90: return p + [f"mov [0x{S + 0x210:x}], ebx", f"mov [0x{S + 0x214:x}], ebp", f"fild qword [0x{S + 0x210:x}]", f"fistp qword {ptr(8)}"]
         return p + [f"movd mm1, ebx", f"punpckldq mm1, mm1", f"movq {ptr(8)}, mm1", "emms"]
     def op():
-        k = rng.choice(["ld"] * 6 + ["st"] * 5 + ["rmw", "shade", "shade", "dep", "late_st", "late_st", "late_win", "late_win", "late_reg", "late_reg", "port", "engine", "engine", "movs", "stos", "ram", "ram", "br", "br", "win"])
+        k = rng.choice(ONLY or ["ld"] * 6 + ["st"] * 5 + ["rmw", "shade", "shade", "dep", "late_st", "late_st", "late_win", "late_win", "late_reg", "late_reg", "port", "engine", "engine", "movs", "stos", "ram", "ram", "br", "br", "win"])
         if k == "ld": return load()
         if k == "st": return store()
         if k == "rmw": return [f"{rng.choice(['add', 'xor'])} {rng.choice(['byte ' + ptr(1) + ', bl', 'dword ' + ptr(4) + ', ebx'])}"]
@@ -75,9 +80,17 @@ def gen(rng):
         if k == "dep": return [f"movzx eax, byte {ptr(1)}", f"and eax, 0x{(span - 4) & ~3:x}", f"add ebp, [0x{L + hot:x}+eax]"]
         if k == "late_st":                                         # an older store with an address known late, then reads of the same place
             a = L + off(4); return chain("edx", a, rng.randint(1, 6)) + [f"mov {rng.choice(['[edx], ebx', '[edx], bl', '[edx], bx'])}"] + [f"add ebp, [0x{(a & ~3) + rng.choice([0, 0, 0, 4]):x}]"] + load()
+        if soc and k in ("late_reg", "port", "win", "late_win"): return store() + load()      # (the linear frame buffer switches the window off)
         if k == "win": return [rng.choice([f"mov [0x{W + off(4) % 0x1000:x}], ebx", f"add ebp, [0x{W + off(4) % 0x1000:x}]"])]
         if k == "late_win":                                        # ... through the other window
             q = off(4); return chain("edx", W + q, rng.randint(0, 6)) + [f"mov {rng.choice(['[edx], ebx', '[edx], bl'])}", f"add ebp, [0x{L + (q & ~3):x}]"] + (load() if rng.random() < 0.5 else [])
+        if soc and k == "engine":                                  # the same with the registers of the S3: a rectangle one line high, XOR with a colour
+            a = off(8) & ~7; n = min(rng.randint(1, 6), (1024 - a % 1024) // 8); v = rng.randrange(1, 256); x = lbl(); r = store() + ["push edx"]
+            for p, w in ((0x86E8, a % 1024), (0x82E8, a >> 10), (0x96E8, 8 * n - 1), (0xBEE8, 0), (0xA6E8, v * 0x101), (0x9AE8, 0x40B1)):
+                r += [f"mov ax, 0x{w:x}"] + ([f"mov dx, 0x{p:x}", "out dx, ax"] if rng.random() < 0.5 else [f"mov [0x{D + p:x}], ax"])
+            r += [f"add ebp, [0x{L + 0x2000 + rng.randrange(8) * 4:x}]"] * rng.randrange(3)
+            r += rng.choice([["mov dx, 0x9AE8", f"{x}: in ax, dx", "test ah, 2", f"jnz {x}"], [f"{x}: mov ax, [0x{D + 0x9AE8:x}]", "test ah, 2", f"jnz {x}"]])
+            return r + ["pop edx"] + [f"add ebp, [0x{L + a + rng.randrange(n * 2) * 4:x}]"] * rng.randint(1, 3)
         if k == "late_reg":                                        # a register whose read changes the frame buffer
             return chain("edx", D + 0x8200, rng.randint(0, 6)) + [rng.choice(["add ebp, [edx]", "mov [edx], ebx"]), f"add ebp, [0x{L + 0x40:x}]"]
         if k == "port": return ["push edx", "mov edx, 0x304", rng.choice(["in eax, dx", "out dx, eax" if False else "mov eax, ebx\nout dx, eax"]), "add ebp, eax", f"xor ebp, [0x{L + 0x48:x}]", "pop edx"]
@@ -98,11 +111,101 @@ def gen(rng):
         if rng.random() < 0.5: o += [f"add {rng.choice(['esi', 'edi'])}, 1", "and esi, 0xE0000FFF", "and edi, 0xE0000FFF"]
         o += ["dec ecx", f"jnz .l{lp}"]
     x = lbl()
+    if soc: return "\n".join(o + [f"mov esi, 0x{L:x}", "mov ecx, 1200", ".h: xor ebp, [esi]", "imul ebp, ebp, 0x01000193", "add esi, 4", "dec ecx", "jnz .h", "mov eax, 0x7D80", "jmp eax", "hlt"]) + "\n"
     o += ["mov edx, 0x302", f"{x}: in eax, dx", "test eax, eax", f"jnz {x}", f"mov esi, 0x{L:x}", "mov ecx, 1200", ".h: xor ebp, [esi]", "imul ebp, ebp, 0x01000193", "add esi, 4", "dec ecx", "jnz .h", "xor eax, eax", "xor edx, edx", "emms", "cli", "out 0xF4, al", "hlt"]
     return "\n".join(o) + "\n"
 
 
-def reference(code):
+BOOT = r"""
+BITS 16
+ORG 0x7C00
+    cli
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, 0x7000
+    sti
+    mov si, dap
+    mov ah, 0x42
+    mov dl, 0x80
+    int 0x13
+    mov ax, 0x4F02
+    mov bx, 0x105
+    int 0x10
+    cli
+    mov dx, 0x3D4
+    mov ax, 0x4838                  ; unlock
+    out dx, ax
+    mov ax, 0xA539
+    out dx, ax
+    mov ax, 0x1358                  ; 4 MB of linear frame buffer
+    out dx, ax
+    mov ax, 0x0853                  ; registers in the memory behind it
+    out dx, ax
+    mov al, 0x40                    ; registers of the engine
+    out dx, al
+    inc dx
+    in al, dx
+    or al, 1
+    out dx, al
+    mov si, regs
+.r: lodsw
+    test ax, ax
+    jz .e
+    mov dx, ax
+    lodsw
+    out dx, ax
+    jmp .r
+.e: lgdt [gdtr]
+    mov eax, cr0
+    or al, 1
+    mov cr0, eax
+    jmp dword 8:pm
+BITS 32
+pm: mov ax, 16
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov fs, ax
+    mov gs, ax
+    mov esp, 0x90000
+    mov eax, 0x10010
+    jmp eax
+align 4
+dap: dw 16, 80, 0, 0x1000
+    dq 1
+regs: dw 0x4AE8, 1, 0xBEE8, 0x1000, 0xBEE8, 0x2000, 0xBEE8, 0x3FFF, 0xBEE8, 0x4FFF, 0xBEE8, 0xA000, 0xBEE8, 0xE000, 0xAAE8, 0xFFFF, 0xBAE8, 0x0025, 0xB6E8, 0x0005, 0
+gdt: dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdtr: dw 23
+    dd gdt
+times 0x180-($-$$) db 0
+    mov ecx, 8                      ; the end: EBP to the debug port
+    mov dx, 0xE9
+.o: rol ebp, 4
+    mov eax, ebp
+    and al, 15
+    cmp al, 10
+    jb .d
+    add al, 7
+.d: add al, '0'
+    out dx, al
+    dec ecx
+    jnz .o
+    mov al, 10
+    out dx, al
+    mov al, '#'
+    out dx, al
+    mov al, 10
+    out dx, al
+    cli
+    hlt
+times 510-($-$$) db 0
+dw 0xAA55
+"""
+
+
+def reference(code, soc=False):
     mu = Uc(UC_ARCH_X86, UC_MODE_32); mu.mem_map(0, W); mu.mem_map(W + 0x10000, 0x400000 - W - 0x10000); mu.mem_map(L, 0x400000); mu.mem_write(0x10010, code); mu.reg_write(UC_X86_REG_ESP, 0x90000); n = [0, 0]
     r32 = lambda a: int.from_bytes(mu.mem_read(L + a, 4), 'little'); w32 = lambda a, v: mu.mem_write(L + a, (v & 0xFFFFFFFF).to_bytes(4, 'little'))
     def cmd(c):
@@ -112,22 +215,46 @@ def reference(code):
     def reg_r(u, a, s, d):
         if a == 0x8200: v = r32(0x40); w32(0x40, v + 1); n[1] += 1; return v
         return 0
+    s3 = {}
+    def s3reg(p, v):                                                # the engine of the S3, as far as the programs use it
+        s3[p] = v & 0xFFFF
+        if p == 0x9AE8: cmd((s3[0xA6E8] & 255) << 24 | ((s3[0x96E8] + 1) // 8 - 1) << 16 | (s3[0x82E8] * 1024 + s3[0x86E8]) >> 3)
     def reg_w(u, a, s, v, d):
-        if a == 0x8118: cmd(v)
+        if soc: s3reg(a, v)
+        elif a == 0x8118: cmd(v)
         elif a == 0x8200: w32(0x40, r32(0x40) + 1); n[1] += 1
     mu.mmio_map(W, 0x10000, win_r, None, win_w, None); mu.mmio_map(D, 0x10000, reg_r, None, reg_w, None)
     def pin(u, p, s, d):
         if p == 0x304: v = r32(0x48); w32(0x48, v + 1); return v
         return 0
     def pout(u, p, s, v, d):
-        if p == 0x300: cmd(v)
+        if soc: s3reg(p, v)
+        elif p == 0x300: cmd(v)
         elif p == 0x304: w32(0x48, r32(0x48) ^ v)
     mu.hook_add(UC_HOOK_INSN, pin, None, 1, 0, UC_X86_INS_IN); mu.hook_add(UC_HOOK_INSN, pout, None, 1, 0, UC_X86_INS_OUT)
     def h(u, a, s, d):
         n[0] += 1
-        if n[0] > 400000 or bytes(u.mem_read(a, 1)) == b'\xF4': u.emu_stop()
+        if n[0] > 400000 or a == 0x7D80 or bytes(u.mem_read(a, 1)) == b'\xF4': u.emu_stop()
     mu.hook_add(UC_HOOK_CODE, h); mu.emu_start(0x10010, 0x20000)
     return [mu.reg_read(r) for r in F.REG_IDS], zlib.crc32(bytes(mu.mem_read(L, 0x10000))), n
+
+
+def one_soc(a):
+    tb, seed, opt = a
+    with tempfile.TemporaryDirectory() as td:
+        t = gen(random.Random(seed), True)
+        for k, s in (("prog", t), ("boot", BOOT)):
+            open(f"{td}/{k}.asm", "w").write(s); p = subprocess.run(["nasm", "-f", "bin", f"{td}/{k}.asm", "-o", f"{td}/{k}.bin"], capture_output=True, text=True)
+            if p.returncode: return seed, f"nasm: {p.stderr[:300]}", 0, ""
+        code = open(f"{td}/prog.bin", "rb").read(); assert len(code) < 80 * 512 - 16
+        try: regs, crc, (n, efx) = reference(code, True)
+        except Exception as e: return seed, f"reference: {e!r}", 0, ""
+        open(f"{td}/d.img", "wb").write((open(f"{td}/boot.bin", "rb").read() + bytes(16) + code).ljust(1 << 20, b"\0"))
+        r = subprocess.run([tb, "--disk", f"{td}/d.img", "--no-post", "--stop-on", "#", "--max-cycles", "60000000"] + opt, capture_output=True, text=True, cwd=ROOT); o = r.stdout + r.stderr
+        m = re.search(r"^\[CON\] ([0-9A-F]{8})$", r.stdout, re.M); e = regs[F.RNAMES.index("EBP") if "EBP" in F.RNAMES else F.RNAMES.index("ebp")]
+        bad = ("no answer: " + " ".join(o.split("\n")[-6:])[:300]) if not m else "" if int(m[1], 16) == e else f"ebp {m[1]} expected {e:08X}"
+        if bad: open(f"/tmp/fuzz_lfb_soc_{seed}.asm", "w").write(t)
+        return seed, bad, n, ""
 
 
 def one(a):
@@ -156,11 +283,12 @@ def one(a):
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(); ap.add_argument("--tb", default=os.path.join(ROOT, "sim", "tb_k62")); ap.add_argument("--seeds", type=int, default=200); ap.add_argument("--base", type=int, default=1); ap.add_argument("--jobs", type=int, default=4); ap.add_argument("--noline", action="store_true", help="without the read buffer")
-    a = ap.parse_args(); bad = tot = 0; T = [0, 0, 0]
-    with cf.ProcessPoolExecutor(a.jobs) as ex:
-        for s, b, n, c in ex.map(one, [(a.tb, s, ["--card-noline"] if a.noline else []) for s in range(a.base, a.base + a.seeds)], chunksize=2):
+    ap = argparse.ArgumentParser(); ap.add_argument("--tb", default=os.path.join(ROOT, "sim", "tb_k62")); ap.add_argument("--seeds", type=int, default=200); ap.add_argument("--base", type=int, default=1); ap.add_argument("--jobs", type=int, default=4); ap.add_argument("--noline", action="store_true", help="without the read buffer"); ap.add_argument("--soc", action="store_true", help="in the SoC simulator"); ap.add_argument("--only", default="", help="only these operations")
+    a = ap.parse_args(); bad = tot = 0; T = [0, 0, 0]; ONLY += [x for x in a.only.split(',') if x]
+    if a.soc and a.tb.endswith('tb_k62'): a.tb = os.path.join(ROOT, 'soc', 'sim', 'tb_pc_soc')
+    with cf.ProcessPoolExecutor(a.jobs, mp_context=mp.get_context('fork')) as ex:
+        for s, b, n, c in ex.map(one_soc if a.soc else one, [(a.tb, s, ["--card-noline"] if a.noline else []) for s in range(a.base, a.base + a.seeds)], chunksize=2):
             tot += n; x = re.findall(r"=(\d+)", c)
             for i, v in enumerate(x[:3]): T[i] += int(v)
             if b: bad += 1; print(f"  FAIL seed {s} ({n} instructions): {b[:260]}", flush=True) if bad <= 12 else None
-    print(f"=== frame buffer programs: {a.seeds - bad}/{a.seeds} right, {tot:,} instructions; posted writes {T[0]:,}, line reads {T[1]:,}, device accesses {T[2]:,} ==="); sys.exit(bad != 0)
+    print(f"=== frame buffer programs{' in the SoC' if a.soc else ''}: {a.seeds - bad}/{a.seeds} right, {tot:,} instructions" + ("" if a.soc else f"; posted writes {T[0]:,}, line reads {T[1]:,}, device accesses {T[2]:,}") + " ==="); sys.exit(bad != 0)

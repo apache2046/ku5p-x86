@@ -167,7 +167,7 @@ def one(mode):
         open(td + '/m.asm', 'w').write(ASM % dict(mode=mode)); r = subprocess.run(['nasm', '-f', 'bin', td + '/m.asm', '-o', td + '/m.img'], capture_output=True, text=True)
         if r.returncode: return f'{mode:03X}: nasm {r.stderr[:300]}', False
         open(td + '/m.img', 'ab').write(b'\0' * (1 << 20)); os.mkdir(td + '/f')
-        r = subprocess.run([TB, '--disk', td + '/m.img', '--dump-dir', td + '/f', '--snap-every', '1', '--no-post', '--max-cycles', '120000000'], capture_output=True, text=True, cwd=ROOT); out = r.stdout + r.stderr
+        r = subprocess.run([TB, '--disk', td + '/m.img', '--dump-dir', td + '/f', '--snap-every', '1', '--no-post', '--stop-on', '#', '--max-cycles', '120000000'], capture_output=True, text=True, cwd=ROOT); out = r.stdout + r.stderr
         m = re.search(r'([0-9A-F]{1040})', ''.join(re.findall(r'^\[CON\] ([0-9A-F]+)$', r.stdout, re.M)))   # (its lines have 120 characters at most)
         if not m: return f'{mode:03X}: no answer from the program\n' + out[-600:], False
         i = bytes.fromhex(m.group(1)); at, = struct.unpack_from('<H', i, 0); pitch, w, h = struct.unpack_from('<3H', i, 0x10); bpp = i[0x19]; green = i[0x21]; a1, a2, bad = struct.unpack_from('<HHI', i, 0x200); base, = struct.unpack_from('<I', i, 0x28)

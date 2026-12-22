@@ -10,6 +10,8 @@ module top(
   input  logic wcq0, wcq1, input logic [18:0] wcr0, wcr1, input logic [7:0] wcb, input logic [63:0] wcd, output logic wck0, wck1,
   // accesses of the 4 MB card
   input  logic c_io, c_req, c_we, input logic [31:0] c_a, input logic [3:0] c_be, input logic [31:0] c_wd, output logic c_done, output logic [31:0] c_rd, output logic busy1,
+  // line reads
+  input  logic lr_go, input logic [18:0] lr_row, output logic lr_ack, lr_v, output logic [63:0] lr_q,
   // reference engine
   input  logic e_wv, e_pix, input logic [15:0] e_port, input logic [3:0] e_be, input logic [31:0] e_wd, output logic e_wr, busy0,
   output logic mq, mw, output logic [21:0] ma, output logic [7:0] mb, output logic [63:0] md, input logic mk, input logic [63:0] mr,
@@ -35,7 +37,8 @@ module top(
   logic [8:0] ov_beats;
   s3_trio64 #(.CLK_HZ(160000000), .S3_MB(4)) u1(.clk, .rst, .dce25(1'b0), .dce28(1'b0), .io_wr(iow1), .io_rd(1'b0), .io_a, .io_wdata, .io_rdata(), .io_sel(), .cfg_wr, .cfg_a, .cfg_wdata, .cfg_q(), .is_io(c_io), .mem_addr(c_a), .mem_hit(), .rom_hit(), .req(c_req), .we(c_we), .be(c_be), .wdata(c_wd), .done(c_done), .rdata(c_rd), .irq(),
     .vm_go, .vm_row, .vm_be, .vm_wd, .vm_room, .vr_req, .vr_row, .vr_q, .vr_done, .sc_go, .sc_cur, .sc_cur_line, .sc_line, .sc_beats, .sc_bank, .sc_start, .sc_wr, .sc_a, .sc_cur_wr, .sc_d, .ov_go, .ov_line, .ov_beats, .ov_bank, .ov_wr,
-    .il_on(il1), .il_field(fl1), .ce(ras1[28]), .hs(ras1[27]), .vs(ras1[26]), .blank(ras1[25]), .active(ras1[24]), .rgb(ras1[23:0]), .dbg_a(8'd0), .dbg_q(), .lfb_wc_en_q(), .lfb_wc_bar_hi_q(), .wc_req(wcq1), .wc_row(wcr1), .wc_be(wcb), .wc_data(wcd), .wc_ack(wck1));
+    .il_on(il1), .il_field(fl1), .ce(ras1[28]), .hs(ras1[27]), .vs(ras1[26]), .blank(ras1[25]), .active(ras1[24]), .rgb(ras1[23:0]), .dbg_a(8'd0), .dbg_q(), .lfb_wc_en_q(), .lfb_wc_bar_hi_q(), .wc_req(wcq1), .wc_row(wcr1), .wc_be(wcb), .wc_data(wcd), .wc_ack(wck1),
+    .lr_go, .lr_row, .lr_ack, .lr_v, .lr_q);
   assign busy1 = u1.e_busy;
 
   s3_accel u2(.clk, .rst, .cr50(u1.s3_cfg[31:24]), .cr31_b1(u1.s3_cfg[9]), .cr53_b3(u1.cr53[3]), .enh(u1.s3_cfg[4]), .w_valid(e_wv), .w_ready(e_wr), .w_pix(e_pix), .w_port(e_port), .w_be(e_be), .w_data(e_wd), .r_port(16'd0), .r_ready(), .r_done(1'b0), .r_q(),
