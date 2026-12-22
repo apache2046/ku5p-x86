@@ -137,6 +137,7 @@ module l2_uram_cache (
   wire [31:5]          hum_rd_addr  = hum_addr_q[hum_rd_slot];
 
   // 4-Stream Signed Stride Prefetcher ([-64..+63] lines within 4 KiB page, degree=2) + 4-Entry PF Queue
+  // v7: sequential streams (+/-1 line) keep up to 3 lines in flight: str_pf_addr_q = farthest line requested so far
   // Pipeline match in S_TAG_WAIT -> str_match_q/ms_q/st8_q + 10b page-local o1/o2 in S_TAG_CMP (24L -> 6L, -4.1 ns!)
   logic [31:5]         str_last_q   [0:3];
   logic signed [7:0]   str_stride_q [0:3];
@@ -145,6 +146,9 @@ module l2_uram_cache (
   logic [31:5]         str_pf_addr_q[0:3];
   logic [1:0]          str_rr_q;
   logic                str_match_q, str_dup_q;
+  logic                str_win_q;       // matched stream is active and its far pointer lies in the page of this request
+  logic [11:5]         str_far_q;       // far pointer of the matched stream
+  logic                req_is_str_q;    // current internal prefetch came from the stride queue (not an L1D hint)
   logic [1:0]          str_ms_q;
   logic signed [7:0]   str_st8_q;
 
@@ -173,6 +177,8 @@ module l2_uram_cache (
   wire i_can_go    = i_req && !i_wb_haz && !i_bg_haz;
   wire hum_can_go  = last_l2_miss_q && hum_any_v && !bg_set_haz(hum_rd_addr[17:5]) && !(wb_v_q && (hum_rd_addr == wb_addr_q));
   wire pf_can_go   = pf_any_v  && !bg_set_haz(pf_rd_addr[17:5])  && !(wb_v_q && (pf_rd_addr  == wb_addr_q));
+  // The L1 requests are absent or wait for a line that is already on its way: use the idle tag pipeline for prefetches
+  wire l1_quiet    = (!d_req || d_bg_haz) && (!i_req || i_bg_haz);
 
   // Tag BRAM with 2-stage output register + Dedicated 1x RAMB36E2 SDP PLRU BRAM
   logic [63:0]         tag_rd_r1, tag_rd_r2;
@@ -423,6 +429,9 @@ module l2_uram_cache (
       str_rr_q       <= 2'd0;
       str_match_q    <= 1'b0;
       str_dup_q      <= 1'b0;
+      str_win_q      <= 1'b0;
+      str_far_q      <= 7'd0;
+      req_is_str_q   <= 1'b0;
       str_ms_q       <= 2'd0;
       str_st8_q      <= 8'sd0;
       pf_v_q         <= 4'd0;
@@ -515,7 +524,8 @@ module l2_uram_cache (
             state          <= S_TAG_WAIT;
           end else if (wb_v_q) begin
             state          <= S_WB_DRAIN;
-          end else if (!d_req && !i_req && (!mem_pipe_en || bg_has_slot) && hum_can_go) begin
+          end else if (l1_quiet && (!mem_pipe_en || bg_has_slot) && hum_can_go) begin
+            req_is_str_q      <= 1'b0;
             req_owner_d       <= 1'b0;
             req_is_pf_q       <= 1'b1;
             req_is_l1pf_q     <= 1'b0;
@@ -530,7 +540,8 @@ module l2_uram_cache (
             uram_addr_w2_q    <= hum_rd_addr[17:5];
             uram_addr_w3_q    <= hum_rd_addr[17:5];
             state             <= S_TAG_WAIT;
-          end else if (!d_req && !i_req && (!mem_pipe_en || bg_has_slot) && pf_can_go) begin
+          end else if (l1_quiet && (!mem_pipe_en || bg_has_slot) && pf_can_go) begin
+            req_is_str_q      <= 1'b1;
             req_owner_d       <= 1'b0;
             req_is_pf_q       <= 1'b1;
             req_is_l1pf_q     <= 1'b0;
@@ -545,6 +556,10 @@ module l2_uram_cache (
             uram_addr_w2_q    <= pf_rd_addr[17:5];
             uram_addr_w3_q    <= pf_rd_addr[17:5];
             state             <= S_TAG_WAIT;
+          end else if (pf_any_v && bg_set_haz(pf_rd_addr[17:5])) begin
+            // Already in flight (or its set is busy): drop the candidate instead of blocking the queue
+            pf_v_q[pf_rd_slot] <= 1'b0;
+            pf_hd_q            <= pf_rd_slot + 2'd1;
           end
         end
 
@@ -569,6 +584,8 @@ module l2_uram_cache (
             str_match_q <= matched;
             str_ms_q    <= m_s;
             str_st8_q   <= diff_s[7:0];
+            str_win_q   <= matched && str_pf_v_q[m_s] && (str_pf_addr_q[m_s][31:12] == req_addr_q[31:12]);
+            str_far_q   <= str_pf_addr_q[m_s][11:5];
             str_dup_q   <= (req_addr_q == str_last_q[0]) || (req_addr_q == str_last_q[1]) ||
                            (req_addr_q == str_last_q[2]) || (req_addr_q == str_last_q[3]);
           end
@@ -603,7 +620,35 @@ module l2_uram_cache (
               c2    = {req_addr_q[31:12], o2[6:0]};
               c1_ok = (o1[9:7] == 3'b000); // exact 0..127 same-4KiB-page check (0 20-bit cmp!)
               c2_ok = mem_pipe_en && (o2[9:7] == 3'b000) && (nconf >= 2'd2);
-              if (trig && c1_ok) begin
+              if (mem_pipe_en && (nconf >= 2'd2) && ((str_st8_q == 8'sd1) || (str_st8_q == -8'sd1))) begin
+                // Sequential stream: continue from the far pointer, never more than 3 lines ahead of this request
+                logic              win, p1, p2;
+                logic signed [8:0] fd;          // how far the pointer is ahead of the request
+                logic signed [8:0] n1, n2;
+                fd  = str_st8_q[7] ? ($signed({2'b0, req_addr_q[11:5]}) - $signed({2'b0, str_far_q}))
+                                   : ($signed({2'b0, str_far_q}) - $signed({2'b0, req_addr_q[11:5]}));
+                win = str_win_q && !fd[8] && (fd <= 9'sd3);
+                n1  = $signed({2'b0, win ? str_far_q : req_addr_q[11:5]}) + (str_st8_q[7] ? -9'sd1 : 9'sd1);
+                n2  = $signed({2'b0, win ? str_far_q : req_addr_q[11:5]}) + (str_st8_q[7] ? -9'sd2 : 9'sd2);
+                p1  = (n1[8:7] == 2'b00) && (!win || (fd <= 9'sd2));
+                p2  = (n2[8:7] == 2'b00) && (!win || (fd <= 9'sd1));
+                if (!any_hit || str_win_q) begin
+                  str_pf_v_q[str_ms_q] <= 1'b1;
+                  str_pf_addr_q[str_ms_q] <= {req_addr_q[31:12], p2 ? n2[6:0] : p1 ? n1[6:0] :
+                                                                 win ? str_far_q : req_addr_q[11:5]};
+                  if (p1) begin
+                    pf_v_q[pf_tl_q]    <= 1'b1;
+                    pf_addr_q[pf_tl_q] <= {req_addr_q[31:12], n1[6:0]};
+                  end
+                  if (p2) begin
+                    pf_v_q[pf_tl_q + 2'd1]    <= 1'b1;
+                    pf_addr_q[pf_tl_q + 2'd1] <= {req_addr_q[31:12], n2[6:0]};
+                  end
+                  pf_tl_q <= pf_tl_q + (p2 ? 2'd2 : p1 ? 2'd1 : 2'd0);
+                end else begin
+                  str_pf_v_q[str_ms_q] <= 1'b0;
+                end
+              end else if (trig && c1_ok) begin
                 str_pf_v_q[str_ms_q]    <= 1'b1;
                 str_pf_addr_q[str_ms_q] <= c1;
                 pf_v_q[pf_tl_q]         <= 1'b1;
@@ -629,7 +674,8 @@ module l2_uram_cache (
 
           if (any_hit) begin
             if (req_is_pf_q) begin
-              for (int s = 0; s < 4; s++) begin
+              // A stride candidate that is already in L2: the stream runs through cached lines, stop until the next miss
+              if (req_is_str_q) for (int s = 0; s < 4; s++) begin
                 if (str_pf_v_q[s] && (req_addr_q == str_pf_addr_q[s])) str_pf_v_q[s] <= 1'b0;
               end
               state <= S_IDLE;

@@ -86,6 +86,8 @@ module ooo_backend #(
   output logic [31:0]                      redirect_pc,
   output logic                             redirect_rep_1x_out,
   output logic                             redirect_rep_bypass_out,
+  output logic                             redirect_rep_rem_v_out,
+  output logic [1:0]                       redirect_rep_rem_out,
   output logic                             rep_train_v,
   output logic [31:0]                      rep_train_pc,
   output logic [8:0]                       rep_train_cnt,
@@ -1091,6 +1093,8 @@ module ooo_backend #(
   logic [31:0] redirect_pc_q; // 0-LUT pure-FF redirect PC to u_fe/u_uc!
   logic        redirect_rep_1x_q;
   logic        redirect_rep_bypass_q;
+  logic        redirect_rep_rem_v_q;   // left the 4x loop because ECX < 4: ECX[1:0] single iterations remain
+  logic [1:0]  redirect_rep_rem_q;
   // v6.3 Hardware PMU 7-Way Flush Breakdown (100% pure-FF, 0 ps on u_alu0/br_res_c!)
   logic        pmu_mmu_fl_q, pmu_vs_fl_q;
   logic [6:0]  pmu_flush_vec_q;
@@ -1673,6 +1677,21 @@ module ooo_backend #(
     end
   end
 
+  // Look-ahead for back-to-back long instructions (REP groups, far calls, ...): fin_q[i] = every uop from slot i up to
+  // the end of its x86 instruction is done and fault-free (3 slots per cycle ripple; uops never become un-done, a flush
+  // clears everything). The scanner above needs one cycle without retirement per instruction, fin_q needs none.
+  logic [ROB_SIZE-1:0] fin_q;
+  wire  [ROB_SIZE-1:0] fin_ok_w = rob_valid_v & rob_done_v & ~rob_exc_v;
+  always_ff @(posedge clk) begin
+    if (rst || !sys_mode || do_flush || init_we) fin_q <= '0;
+    else
+      for (int i = 0; i < ROB_SIZE; i++)
+        fin_q[i] <= fin_ok_w[i] && (rob_last_v[i] ||
+                    (fin_ok_w[ROB_BITS'(i + 1)] && (rob_last_v[ROB_BITS'(i + 1)] ||
+                    (fin_ok_w[ROB_BITS'(i + 2)] && (rob_last_v[ROB_BITS'(i + 2)] || fin_q[ROB_BITS'(i + 3)])))));
+  end
+  wire fin_h0_ok = fin_q[rob_head[ROB_BITS-1:0]] && !mem_viol_valid && !mem_viol_pend_q;
+
   // ROB-Head u_sys & u_mmu Launch Conditions (strictly after pure-FF quiesce, ex0/ld/st, ret_q, SQ, L1D, MMIO, aux_q!)
   wire sys_u_in_flight = sys_u_active_q || sys_u_req_v_q || sys_unit_busy || sys_unit_done;
   wire [1:0]          eff_exc_code    = rob_h0_exc ? rob_exc_code[rob_head[ROB_BITS-1:0]] : scan_exc_code_q;
@@ -1726,9 +1745,15 @@ module ooo_backend #(
   wire mmu_dw_launch      = sys_drain_rdy && !sys_u_launch_intr && sys_mode &&
                             (rob_cnt != '0) && rob_h0_valid && (rob_h0_exc || scan_exc_q) && eff_is_tlb_walk &&
                             !(dbg_step_mode && (rob_h0.pc != init_entry_pc));
-  wire sys_u_launch_exc   = sys_drain_rdy && !sys_u_launch_intr && !mmu_dw_launch && sys_mode &&
+  wire rob_h0_is_rep4     = (rob_h0.op == UOP_JCC) && rob_h0.prs1_en && (rob_h0.cc == 4'd2) &&
+                            !rob_last_v[rob_head[ROB_BITS-1:0]];
+  wire sys_exc_go         = sys_drain_rdy && !sys_u_launch_intr && !mmu_dw_launch && sys_mode &&
                             (rob_cnt != '0) && rob_h0_valid && (rob_h0_exc || scan_exc_q) && !eff_is_tlb_walk &&
                             !(dbg_step_mode && (rob_h0.pc != init_entry_pc));
+  wire sys_u_launch_exc   = sys_exc_go && !rob_h0_is_rep4;
+  // Segment fault inside a 4x REP group: replay it one iteration at a time, so that the fault is taken with the exact
+  // ESI/EDI/ECX (same as for page faults, rep4_pf_downgrade)
+  wire rep4_sf_fire       = sys_exc_go && rob_h0_is_rep4;
   wire sys_u_launch_fault = sys_drain_rdy && !sys_u_launch_intr && !mmu_dw_launch && !sys_u_launch_exc &&
                             sys_mode && (rob_cnt != '0) && rob_h0_valid && !rob_h0_done &&
                             (rob_h0.op == UOP_FAULT) &&
@@ -1761,10 +1786,8 @@ module ooo_backend #(
   assign mmio_rob_head_v  = mmio_rob_head_v_q;
   assign pmu_flush_cyc    = do_flush;
   assign pmu_flush_vec    = pmu_flush_vec_q;
-  wire rob_h0_is_rep4     = (rob_h0.op == UOP_JCC) && rob_h0.prs1_en && (rob_h0.cc == 4'd2) &&
-                            !rob_last_v[rob_head[ROB_BITS-1:0]];
   wire rep4_pf_downgrade  = mmu_dw_done && mmu_dw_fault && rob_h0_is_rep4;
-  wire mmu_retry_flush    = mmu_dw_done && (!mmu_dw_fault || rep4_pf_downgrade);
+  wire mmu_retry_flush    = (mmu_dw_done && (!mmu_dw_fault || rep4_pf_downgrade)) || rep4_sf_fire;
 
   wire sys_u_temp_in_fire = sys_unit_done && !sys_done_faulted && !sys_done_redirect && sys_u_is_temp_in_q;
   wire sys_u_popf_fire    = sys_unit_done && !sys_done_faulted && !sys_done_redirect && sys_u_is_popf_q;
@@ -1890,6 +1913,8 @@ module ooo_backend #(
   assign redirect_pc             = redirect_pc_q;
   assign redirect_rep_1x_out     = redirect_rep_1x_q;
   assign redirect_rep_bypass_out = redirect_rep_bypass_q;
+  assign redirect_rep_rem_v_out  = redirect_rep_rem_v_q;
+  assign redirect_rep_rem_out    = redirect_rep_rem_q;
   assign ex_br_out        = (sys_flush_q || smc_flush_q) ? '0 : br_res_q;
   assign lsu_flush        = lsu_flush_q;
   assign lsu_flush_mask   = flush_mask_q;
@@ -2939,7 +2964,7 @@ module ooo_backend #(
                 end else begin
                   inline_ok = 1'b0;
                 end
-                if (!inline_ok && ((k > 0) || (!scan_ok_q && !scan_sys_pre_q)))
+                if (!inline_ok && ((k > 0) || (!scan_ok_q && !scan_sys_pre_q && !fin_h0_ok)))
                   re_done = 1'b0;
                 else if (inline4_ok)
                   ret_inline4_c = 1'b1;
@@ -3275,6 +3300,8 @@ module ooo_backend #(
       redirect_pc_q         <= 32'd0;
       redirect_rep_1x_q     <= 1'b0;
       redirect_rep_bypass_q <= 1'b0;
+      redirect_rep_rem_v_q  <= 1'b0;
+      redirect_rep_rem_q    <= 2'd0;
       pmu_mmu_fl_q      <= 1'b0;
       pmu_vs_fl_q       <= 1'b0;
       pmu_flush_vec_q   <= 7'd0;
@@ -3356,7 +3383,12 @@ module ooo_backend #(
         else                                 pmu_flush_vec_q[2] <= 1'b1; // Indirect JMP/CALL / direct tgt
       end
       redirect_valid_q  <= next_do_flush_c;
-      redirect_rep_1x_q <= rep4_pf_downgrade ||
+      redirect_rep_rem_v_q <= !full_arch_flush_fire && !(sys_fire && sys_flush) &&
+                              br_res_c.valid && br_res_c.mispredict && !rep_jlt4_zero &&
+                              !(do_flush && flush_mask[br_res_c.rob_idx]) &&
+                              (ex0_q.u.op == UOP_JCC) && ex0_q.u.has_base && (ex0_q.u.cc == 4'd2);
+      redirect_rep_rem_q   <= ex0_a[1:0];
+      redirect_rep_1x_q <= rep4_pf_downgrade || rep4_sf_fire ||
                            ((smc_flush_fire || mem_viol_flush_fire) && rob_h0_is_rep4) ||
                            (!full_arch_flush_fire && !(sys_fire && sys_flush) &&
                             br_res_c.valid && br_res_c.mispredict && !rep_jlt4_zero &&
@@ -3786,7 +3818,7 @@ module ooo_backend #(
       if (do_flush || init_we) begin
         in_atomic_ret_q <= 1'b0;
       end else if (ret_cnt != 2'd0) begin
-        in_atomic_ret_q <= ret_next_mid_insn && (in_atomic_ret_q || scan_ok_q || ret_inline4_c);
+        in_atomic_ret_q <= ret_next_mid_insn && (in_atomic_ret_q || scan_ok_q || fin_h0_ok || ret_inline4_c);
       end
 
       if (init_we || do_flush)                                                 ser_pend_q <= 1'b0;
@@ -4710,7 +4742,7 @@ module ooo_backend #(
         logic [FPCC_BITS:0]   n_fpccfl_t, n_fpccfl_h, n_fpccfl_cnt;
         logic [FPCW_BITS:0]   n_fpcwfl_t, n_fpcwfl_h, n_fpcwfl_cnt;
         logic [ROB_BITS:0]    n_rh, n_rt, n_rfree;
-        logic [2:0]           inc_insns;
+        logic [3:0]           inc_insns;
         logic [FPRF_BITS-1:0] xchg_s0_v, xchg_si_v;
         n_ifl_t    = int_fl_tail;
         n_ffl_t    = flg_fl_tail;
@@ -4718,7 +4750,7 @@ module ooo_backend #(
         n_fpfl_t   = fp_fl_tail;
         n_fpccfl_t = fpcc_fl_tail;
         n_fpcwfl_t = fpcw_fl_tail;
-        inc_insns  = 3'd0;
+        inc_insns  = 4'd0;
         xchg_s0_v  = aret_fp_rat[{1'b0, ret_q[0].fp_new_top}];
         xchg_si_v  = aret_fp_rat[{1'b0, ret_q[0].fp_xchg_si}];
 
@@ -4784,7 +4816,7 @@ module ooo_backend #(
               ckpt_valid[ret_q[k].ckpt_id] <= 1'b0;
             end
             if (ret_q[k].is_last_uop)
-              inc_insns = inc_insns + (ret_q[k].is_fused ? 3'd2 : 3'd1);
+              inc_insns = inc_insns + ((ret_rep_kind_q[k] == 2'd2) ? 4'd4 : ret_q[k].is_fused ? 4'd2 : 4'd1); // 4x REP group
           end
         end
 
@@ -4838,7 +4870,7 @@ module ooo_backend #(
         fp_fl_tail        <= n_fpfl_t;
         fpcc_fl_tail      <= n_fpccfl_t;
         fpcw_fl_tail      <= n_fpcwfl_t;
-        cnt_retired_insns <= cnt_retired_insns + {29'd0, inc_insns} +
+        cnt_retired_insns <= cnt_retired_insns + {28'd0, inc_insns} +
                              {31'd0, (sys_u_flush_fire && !sys_done_faulted && !sys_u_is_exc_intr_q)};
 
         // C6: Compute exact next heads & tails -> pure-FF clamped *_cap_q!

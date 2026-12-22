@@ -268,6 +268,11 @@ module pc_soc_top #(
   logic        cpu_mmio_req, cpu_mmio_wr, cpu_mmio_ack;
   logic [31:0] cpu_mmio_addr, cpu_mmio_wdata, cpu_mmio_rdata;
   logic [3:0]  cpu_mmio_be;
+  logic        cpu_lfb_en, cpu_lfb_rdy, cpu_lfb_v;   // posted LFB writes (CPU store queue -> S3 write combiner)
+  logic [11:0] cpu_lfb_tag;
+  logic [19:2] cpu_lfb_addr;
+  logic [31:0] cpu_lfb_wdata;
+  logic [3:0]  cpu_lfb_be;
 
   logic        cpu_dma_req, cpu_dma_wr, cpu_dma_ack;
   logic [31:0] cpu_dma_addr, cpu_dma_wdata, cpu_dma_rdata;
@@ -348,6 +353,13 @@ module pc_soc_top #(
     .ext_mmio_be     (cpu_mmio_be),
     .ext_mmio_ack    (cpu_mmio_ack),
     .ext_mmio_rdata  (cpu_mmio_rdata),
+    .ext_lfb_en      (cpu_lfb_en),
+    .ext_lfb_tag     (cpu_lfb_tag),
+    .ext_lfb_rdy     (cpu_lfb_rdy),
+    .ext_lfb_v       (cpu_lfb_v),
+    .ext_lfb_addr    (cpu_lfb_addr),
+    .ext_lfb_wdata   (cpu_lfb_wdata),
+    .ext_lfb_be      (cpu_lfb_be),
 
     .dma_req         (cpu_dma_req),
     .dma_wr          (cpu_dma_wr),
@@ -583,6 +595,13 @@ module pc_soc_top #(
     .wdata    (s3_sel_io ? cpu_io_wdata : cpu_mmio_wdata),
     .ack      (s3_ack_w),
     .rdata    (s3_rdata_w),
+    .lfb_en   (cpu_lfb_en),
+    .lfb_tag  (cpu_lfb_tag),
+    .lfb_rdy  (cpu_lfb_rdy),
+    .lfb_v    (cpu_lfb_v),
+    .lfb_addr (cpu_lfb_addr),
+    .lfb_wdata(cpu_lfb_wdata),
+    .lfb_be   (cpu_lfb_be),
     .vid_ce   (vid_ce),
     .vid_hs   (vid_hs),
     .vid_vs   (vid_vs),

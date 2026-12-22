@@ -156,7 +156,7 @@ module sys_unit #(
   output logic                  vm_out,
   output logic                  cs_d_out,
   output logic                  ss_b_out,
-  output logic                  seg_is_flat_out,
+  output logic                  seg_ds_eq_es_out, // DS.base == ES.base (4x REP MOVSD fast path)
   output x86_k62_pkg::seg_desc_t seg_out [0:5],
   output x86_k62_pkg::seg_desc_t ldtr_out,
   output x86_k62_pkg::seg_desc_t tr_out,
@@ -248,16 +248,9 @@ module sys_unit #(
     end
   end
 
-  assign seg_is_flat_out = (!sys_mode ||
-                            (seg_out[SEG_ES].flags[8] && seg_out[SEG_ES].flags[11] && !seg_out[SEG_ES].flags[15] &&
-                             seg_out[SEG_ES].flags[13] && !seg_out[SEG_ES].flags[14] &&
-                             (seg_byte_limit(seg_out[SEG_ES]) == 32'hFFFF_FFFF) &&
-                             seg_out[SEG_DS].flags[8] && seg_out[SEG_DS].flags[11] && !seg_out[SEG_DS].flags[15] &&
-                             !seg_out[SEG_DS].flags[14] &&
-                             (seg_byte_limit(seg_out[SEG_DS]) == 32'hFFFF_FFFF))) &&
-                           (seg_out[0].base == 32'd0) && (seg_out[1].base == 32'd0) &&
-                           (seg_out[2].base == 32'd0) && (seg_out[3].base == 32'd0) &&
-                           (seg_out[4].base == 32'd0) && (seg_out[5].base == 32'd0);
+  // The 4x-unrolled REP MOVSD compares raw ESI/EDI for overlap, so DS and ES must share one base. Limits, expand-down
+  // (every Win32 process on Windows 9x: base 0, valid offsets 0xEE61..4G) and rights are checked per uop in the AGU.
+  assign seg_ds_eq_es_out = (seg_out[SEG_ES].base == seg_out[SEG_DS].base);
 
   // --------------------------------------------------------------------------
   // Descriptor Unpack Helper
@@ -422,7 +415,7 @@ module sys_unit #(
   logic        m_supv_q;        // 1 -> current S_MEM_GO access is Supervisor (GDT/LDT/IDT/TSS/Ring0 stack)
   logic [31:0] m_lo_paddr_q;
   logic [31:0] m_hi_paddr_q;
-  logic        noyng_q, flat_save_q; // op alone in the ROB / all-flat segment state before the op
+  logic        noyng_q, dses_save_q; // op alone in the ROB / DS.base == ES.base before the op
   logic        desc64_q;             // current read is an 8-byte aligned descriptor -> take both dwords at once
   // 4-entry translation latch for GDT/LDT/IDT/TSS/stack pages: hits skip the S_MEM_TR round trip through u_mmu
   localparam int TL_N = 4;
@@ -560,9 +553,9 @@ module sys_unit #(
     end
   end
 
-  // REP decode uses the all-flat fast path: uops already queued behind a non-flushing segment load were
-  // decoded with the old state, which is only wrong when flat -> non-flat.
-  wire fin_redir_c = fin_redir_q || (noyng_q && flat_save_q && !seg_is_flat_out);
+  // REP MOVSD uses its fast path while DS.base == ES.base: uops already queued behind a non-flushing segment load
+  // were decoded with the old state, which is only wrong when the bases were equal and now differ.
+  wire fin_redir_c = fin_redir_q || (noyng_q && dses_save_q && !seg_ds_eq_es_out);
 
   // Helper to assemble unaligned read data from m_lo_rdata_q & mem_rdata
   function automatic logic [31:0] merge_rd(input logic [31:0] lo, input logic [31:0] hi, input logic [1:0] off, input logic [2:0] sz);
@@ -700,7 +693,7 @@ module sys_unit #(
       tl_rr_q        <= 2'd0;
       desc64_q       <= 1'b0;
       noyng_q        <= 1'b0;
-      flat_save_q    <= 1'b0;
+      dses_save_q    <= 1'b0;
       m_lo_paddr_q   <= 32'd0;
       m_hi_paddr_q   <= 32'd0;
       mmu_flush_all    <= 1'b0;
@@ -815,7 +808,7 @@ module sys_unit #(
               fin_halt_q     <= 1'b0;
               fin_eip_q      <= req_next_pc;
               noyng_q        <= req_no_younger;
-              flat_save_q    <= seg_is_flat_out;
+              dses_save_q    <= seg_ds_eq_es_out;
               desc64_q       <= 1'b0;
               last_faulted_q <= 1'b0;
               in_fault_q     <= 1'b0;

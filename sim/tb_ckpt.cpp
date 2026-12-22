@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
   std::string ram_f, regs_f, br_f, pc_f, hash_f, prof_f;
   uint64_t n_insns = 10'000'000, n_warm = 2'000'000, max_cyc = ~0ULL;
-  uint32_t ddr_lat = 25; double irq0_us = 0; bool quiet = false; uint32_t io_lat = 4, mmio_wlat = 2, mmio_rlat = 8;
+  uint32_t ddr_lat = 25; double irq0_us = 0; bool quiet = false; uint32_t io_lat = 4, mmio_wlat = 1, mmio_rlat = 8; bool lfb_post = true; // write: 2 cycles per dword = 304 MB/s as measured on the board (S3BENCH LFB write)
   uint64_t pc_n = 0, st_from = 0; FILE* stf = nullptr;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -243,6 +243,9 @@ int main(int argc, char** argv) {
     else if (a == "--pc-trace") { pc_f = nx(); pc_n = std::strtoull(nx().c_str(), 0, 0); }
     else if (a == "--io-hist") verbose_io = true;
     else if (a == "--quiet") quiet = true;
+    else if (a == "--no-post") lfb_post = false;
+    else if (a == "--mmio-wlat") mmio_wlat = std::atoi(nx().c_str());
+    else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
   }
   if (ram_f.empty() || regs_f.empty()) { std::fprintf(stderr, "need --ram and --regs\n"); return 2; }
 
@@ -258,6 +261,9 @@ int main(int argc, char** argv) {
   dut->dbg_step_mode = 0; dut->ext_intr = 0; dut->ext_intr_vec = 0;
   dut->sys_mode = 1; dut->ext_io_en = 1; dut->ext_mmio_en = 1; dut->ext_io_ack = 0; dut->ext_mmio_ack = 0;
   dut->ext_io_rdata = 0; dut->ext_mmio_rdata = 0;
+#ifndef NO_LFB_POST
+  dut->ext_lfb_en = lfb_post; dut->ext_lfb_tag = 0xFC0; dut->ext_lfb_rdy = 1;
+#endif
   dut->cfg_es_base = dut->cfg_cs_base = dut->cfg_ss_base = dut->cfg_ds_base = dut->cfg_fs_base = dut->cfg_gs_base = 0;
   dut->entry_pc = r1("eip"); dut->init_gpr_en = 1;
   dut->init_eax = r1("eax"); dut->init_ecx = r1("ecx"); dut->init_edx = r1("edx"); dut->init_ebx = r1("ebx");
@@ -293,7 +299,7 @@ int main(int argc, char** argv) {
   enum { C_INS, C_UOP, C_BR, C_MISP, C_L1IH, C_L1IM, C_L1DLM, C_L1DSM, C_L2H, C_L2M, C_SQF, P_L1DM, P_HUM, P_L2M, P_TLBW, P_UC, P_FL, F0, F1, F2, F3, F4, F5, F6 };
   uint32_t prev[11] = {0};
   uint64_t hash = 1469598103934665603ULL; uint32_t last_pc = 0; uint64_t user_ins = 0, halt_cyc = 0, c0_user = 0, c0_halt = 0;
-  std::vector<uint64_t> pc_hashes, st_hashes; uint64_t st_hash = 1469598103934665603ULL;
+  std::vector<uint64_t> pc_hashes, st_hashes, st_cycs; uint64_t st_hash = 1469598103934665603ULL;
   std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> prof;   // pc -> {cycles at the ROB head, retired insns}
   FILE* pcf = pc_f.empty() ? nullptr : std::fopen(pc_f.c_str(), "wb");
   uint64_t end_ins = n_warm + n_insns; const char* status = "OK";
@@ -346,6 +352,10 @@ int main(int argc, char** argv) {
       }
     }
     // ---- MMIO / linear framebuffer ----
+#ifndef NO_LFB_POST   // RTL before the posted LFB write port
+    if (dut->ext_lfb_v) { uint32_t m = 0, be = dut->ext_lfb_be; for (int b = 0; b < 4; ++b) if (be & (1 << b)) m |= 0xFFu << (8 * b);
+      uint32_t& w = lfb[(dut->ext_lfb_addr & 0x3FFFF)]; w = (w & ~m) | (dut->ext_lfb_wdata & m); ++mmio_wrs; }
+#endif
     if (mm_ack_q) mm_ack_q = false;
     else if (mreq) {
       if (++mm_cnt >= (mwr ? mmio_wlat : mmio_rlat)) {
@@ -376,7 +386,7 @@ int main(int argc, char** argv) {
       auto fold = [&](uint32_t v) { st_hash = (st_hash ^ v) * 1099511628211ULL; };
       auto mask = [](uint32_t d, uint32_t be) { uint32_t m = 0; for (int b = 0; b < 4; ++b) if (be & (1u << b)) m |= 0xFFu << (8 * b); return d & m; };
       fold(dut->dbg_st_commit_addr); fold(dut->dbg_st_commit_be | (dut->dbg_st_commit_hi_be << 4)); fold(mask(dut->dbg_st_commit_wdata, dut->dbg_st_commit_be)); fold(mask(dut->dbg_st_commit_hi_wdata, dut->dbg_st_commit_hi_be));
-      if (++st_cnt % 5000 == 0) st_hashes.push_back(st_hash);
+      if (++st_cnt % 5000 == 0) { st_hashes.push_back(st_hash); st_cycs.push_back(cyc); }
       if (stf && st_cnt >= st_from && st_cnt < st_from + 6000) std::fprintf(stf, "%llu %08x %x%x %08x %08x pc=%08x\n", (unsigned long long)st_cnt, dut->dbg_st_commit_addr, dut->dbg_st_commit_hi_be, dut->dbg_st_commit_be, mask(dut->dbg_st_commit_wdata, dut->dbg_st_commit_be), mask(dut->dbg_st_commit_hi_wdata, dut->dbg_st_commit_hi_be), last_pc);
     }
     if (dut->cnt_retired_uops != last_uops) { last_uops = dut->cnt_retired_uops; last_ret_cyc = cyc; }
@@ -395,7 +405,7 @@ int main(int argc, char** argv) {
   if (pcf) std::fclose(pcf);
   if (!prof_f.empty()) { std::ofstream h(prof_f); for (auto& k : prof) h << std::hex << k.first << std::dec << " " << k.second.first << " " << k.second.second << "\n"; }
   if (brf) std::fclose(brf);
-  if (!hash_f.empty()) { std::ofstream h(hash_f); for (size_t i = 0; i < pc_hashes.size(); ++i) h << "P " << i << " " << std::hex << pc_hashes[i] << std::dec << "\n"; for (size_t i = 0; i < st_hashes.size(); ++i) h << "S " << i << " " << std::hex << st_hashes[i] << std::dec << "\n"; }
+  if (!hash_f.empty()) { std::ofstream h(hash_f); for (size_t i = 0; i < pc_hashes.size(); ++i) h << "P " << i << " " << std::hex << pc_hashes[i] << std::dec << "\n"; for (size_t i = 0; i < st_hashes.size(); ++i) h << "S " << i << " " << std::hex << st_hashes[i] << std::dec << " " << st_cycs[i] << "\n"; }
   uint64_t dc = cyc - base_cyc, di = c.v[C_INS] - c0.v[C_INS]; auto D = [&](int i) { return (double)(c.v[i] - c0.v[i]); };
   double ki = di / 1000.0;
   std::printf("CKPT %s insns=%llu cyc=%llu IPC=%.4f upi=%.3f user=%.1f%% halt=%.1f%% lastpc=%08x cpl=%d hash=%016llx\n", status, (unsigned long long)di, (unsigned long long)dc, di / (double)dc, D(C_UOP) / di, 100.0 * (user_ins - c0_user) / di, 100.0 * (halt_cyc - c0_halt) / dc, last_pc, dut->arch_cpl, (unsigned long long)hash);

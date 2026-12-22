@@ -52,6 +52,14 @@ module x86_k62_top #(
   output logic [3:0]   ext_mmio_be,
   input  logic         ext_mmio_ack,
   input  logic [31:0]  ext_mmio_rdata,
+  // Posted LFB write port (registered; no handshake: ext_lfb_rdy = room for at least 4 more writes)
+  input  logic         ext_lfb_en,
+  input  logic [11:0]  ext_lfb_tag,
+  input  logic         ext_lfb_rdy,
+  output logic         ext_lfb_v,
+  output logic [19:2]  ext_lfb_addr,
+  output logic [31:0]  ext_lfb_wdata,
+  output logic [3:0]   ext_lfb_be,
   // Coherent DMA Snoop Port (for SB16 8237 DMA / Floppy DMA -> coherent L1D/L2!)
   input  logic         dma_req,
   input  logic         dma_wr,
@@ -253,6 +261,8 @@ module x86_k62_top #(
   logic [31:0]        redirect_pc;
   logic               redirect_rep_1x;
   logic               redirect_rep_bypass;
+  logic               redirect_rep_rem_v;
+  logic [1:0]         redirect_rep_rem;
   logic               rep_train_v;
   logic [31:0]        rep_train_pc;
   logic [8:0]         rep_train_cnt;
@@ -344,7 +354,7 @@ module x86_k62_top #(
   logic [15:0]        sys_io_port;
   logic [1:0]         sys_io_width;
   logic [31:0]        sys_io_wdata;
-  logic               sys_vm_out, sys_cs_d_out, sys_ss_b_out, sys_seg_is_flat;
+  logic               sys_vm_out, sys_cs_d_out, sys_ss_b_out, sys_ds_eq_es;
   logic [2:0]         sys_fp_ridx;
   logic [79:0]        arch_fp_rdata;
   logic               sys_wb_fp_we, sys_wb_fp_st_we;
@@ -503,6 +513,13 @@ module x86_k62_top #(
   wire [31:0] a20_mask = {11'h7FF, ~ext_a20m, 20'hFFFFF};
 
   // Mux LSU & sys_unit onto External MMIO Bus (mutually exclusive: sys_unit only runs when LSU drained!)
+  logic lsu_lfb_post_v;
+  always_ff @(posedge clk) begin
+    ext_lfb_v     <= lsu_lfb_post_v && !rst;
+    ext_lfb_addr  <= lsu_mmio_addr[19:2];
+    ext_lfb_wdata <= lsu_mmio_wdata;
+    ext_lfb_be    <= lsu_mmio_be;
+  end
   assign ext_mmio_req   = sys_mem_mmio_req ? 1'b1          : lsu_mmio_req;
   assign ext_mmio_wr    = sys_mem_mmio_req ? sys_mem_wr    : lsu_mmio_wr;
   assign ext_mmio_addr  = sys_mem_mmio_req ? sys_mem_addr  : lsu_mmio_addr;
@@ -943,7 +960,7 @@ module x86_k62_top #(
     .vm_out(sys_vm_out),
     .cs_d_out(sys_cs_d_out),
     .ss_b_out(sys_ss_b_out),
-    .seg_is_flat_out(sys_seg_is_flat),
+    .seg_ds_eq_es_out(sys_ds_eq_es),
     .seg_out(sys_seg_out),
     .ldtr_out(sys_ldtr_out),
     .tr_out(sys_tr_out),
@@ -1042,7 +1059,7 @@ module x86_k62_top #(
     .cpl3(arch_cpl == 2'd3),
     .itlb_chg(mmu_itlb_chg),
     .tsc_trap(eff_sys_mode && arch_cr0[0] && arch_cr4[2] && (arch_cpl != 2'd0)),
-    .seg_is_flat(sys_seg_is_flat),
+    .seg_ds_eq_es(sys_ds_eq_es),
     .pg_en(pg_en_w),
     .mmu_if_vaddr(mmu_if_vaddr),
     .mmu_if_utlb_hit(mmu_if_utlb_hit),
@@ -1056,6 +1073,8 @@ module x86_k62_top #(
     .redirect_pc(redirect_pc),
     .redirect_rep_1x(redirect_rep_1x),
     .redirect_rep_bypass(redirect_rep_bypass),
+    .redirect_rep_rem_v(redirect_rep_rem_v),
+    .redirect_rep_rem(redirect_rep_rem),
     .rep_train_v(rep_train_v),
     .rep_train_pc(rep_train_pc),
     .rep_train_cnt(rep_train_cnt),
@@ -1130,6 +1149,8 @@ module x86_k62_top #(
     .redirect_pc(redirect_pc),
     .redirect_rep_1x_out(redirect_rep_1x),
     .redirect_rep_bypass_out(redirect_rep_bypass),
+    .redirect_rep_rem_v_out(redirect_rep_rem_v),
+    .redirect_rep_rem_out(redirect_rep_rem),
     .rep_train_v(rep_train_v),
     .rep_train_pc(rep_train_pc),
     .rep_train_cnt(rep_train_cnt),
@@ -1479,6 +1500,10 @@ module x86_k62_top #(
     .mmio_wdata(lsu_mmio_wdata),
     .mmio_be(lsu_mmio_be),
     .mmio_ack(sys_mem_mmio_req ? 1'b0 : ext_mmio_ack),
+    .lfb_en(ext_lfb_en),
+    .lfb_tag(ext_lfb_tag),
+    .lfb_rdy(ext_lfb_rdy),
+    .lfb_post_v(lsu_lfb_post_v),
     .mmio_rdata(ext_mmio_rdata),
     .ld_wake_v(ld_wake_v),
     .ld_wake_prd(ld_wake_prd),

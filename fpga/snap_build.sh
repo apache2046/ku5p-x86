@@ -5,6 +5,7 @@
 #   TCL=<file under .build/<tag>/fpga> replaces build_ku5p_pc.tcl; NOSNAP=1 keeps the existing snapshot.
 #   SOC_CLK_DIV_F / SOC_CLK_RATE are passed through (VCO = 1500 MHz: 9.375 -> 160 MHz, 9.0 -> 166.667 MHz).
 set -e
+case "$1" in ""|-*) sed -n "2,6p" "$0"; exit 2;; esac
 TAG=$1; P=${2:-}; VM=${VM:-vivado2025}; TCL=${TCL:-build_ku5p_pc.tcl}
 TOP=$(cd "$(dirname "$0")/.." && pwd); WS=$(cd "$TOP/.." && pwd); B="$TOP/.build/$TAG"
 if [ -z "$NOSNAP" ]; then

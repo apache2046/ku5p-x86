@@ -32,6 +32,15 @@ module pc_s3_pci_bridge #(
   output logic        ack,
   output logic [31:0] rdata,
 
+  // Posted LFB writes straight from the CPU store queue (no handshake; the CPU only posts while lfb_rdy)
+  output logic        lfb_en,      // LFB window mapped & linear 8/16 bpp fast mode active
+  output logic [11:0] lfb_tag,     // paddr[31:20] of the 1 MiB window
+  output logic        lfb_rdy,
+  input  logic        lfb_v,
+  input  logic [19:2] lfb_addr,
+  input  logic [31:0] lfb_wdata,
+  input  logic [3:0]  lfb_be,
+
   // Native S3 Trio64V+ raster outputs
   output logic        vid_ce,
   output logic        vid_hs,
@@ -177,30 +186,63 @@ module pc_s3_pci_bridge #(
   wire        s3_wc_ack;
   assign vid_de = s3_active;
 
-  // v6.3: 8-Entry 64-Bit Write-Combining Posted LFB FIFO + 1-Entry Open Combiner
-  // (1-cycle posted LFB write ack + 64-bit URAM drain + kills C11 live addr->u_s3 bypass!)
+  // Posted LFB writes: 1-entry 64-bit open combiner + 32-entry LUTRAM FIFO -> S3 URAM (1 qword per cycle).
+  // Every other access to this bridge waits for wc_all_idle, i.e. until all earlier LFB writes are in video memory.
   logic        wc_open_v;
   logic [16:0] wc_open_row;
   logic [7:0]  wc_open_be;
   logic [63:0] wc_open_data;
-  logic [16:0] wc_fifo_row  [0:7];
-  logic [7:0]  wc_fifo_be   [0:7];
-  logic [63:0] wc_fifo_data [0:7];
-  logic [3:0]  wc_wptr_q, wc_rptr_q;
+  logic [2:0]  wc_age_q;           // the open entry is closed after 7 cycles without a new write, or by any other request
+  (* ram_style = "distributed" *) logic [88:0] wc_fifo [0:31];
+  logic [5:0]  wc_wptr_q, wc_rptr_q;
   logic        wc_drain_q;
 
+  wire [5:0]   wc_cnt        = wc_wptr_q - wc_rptr_q;
   wire         wc_fifo_empty = (wc_wptr_q == wc_rptr_q);
-  wire         wc_fifo_full  = (wc_wptr_q[2:0] == wc_rptr_q[2:0]) && (wc_wptr_q[3] != wc_rptr_q[3]);
-  wire         wc_all_idle   = !wc_open_v && wc_fifo_empty && !wc_drain_q;
+  wire         wc_all_idle   = !lfb_v && !wc_open_v && wc_fifo_empty && !wc_drain_q;
   wire         wc_drain_req  = !wc_fifo_empty;
-  wire [16:0]  wc_drain_row  = wc_fifo_row[wc_rptr_q[2:0]];
-  wire [7:0]   wc_drain_be   = wc_fifo_be[wc_rptr_q[2:0]];
-  wire [63:0]  wc_drain_data = wc_fifo_data[wc_rptr_q[2:0]];
+  wire [16:0]  wc_drain_row;
+  wire [7:0]   wc_drain_be;
+  wire [63:0]  wc_drain_data;
+  assign {wc_drain_row, wc_drain_be, wc_drain_data} = wc_fifo[wc_rptr_q[4:0]];
 
-  // Pure-FF LFB fast-write decode (0 comb path into u_s3!)
-  wire         is_lfb_wc_wr  = req && !ack && !init_active && (st_q == ST_IDLE) &&
-                               !is_io && we && s3_lfb_wc_en_q &&
-                               (addr[31:20] == {s3_lfb_wc_bar_hi_q, 6'd0});
+  assign lfb_en  = s3_lfb_wc_en_q && !init_active;
+  assign lfb_tag = {s3_lfb_wc_bar_hi_q, 6'd0};
+
+  // Combiner: merge into the open qword, or close it and open a new one
+  wire         wc_same   = wc_open_v && (wc_open_row == lfb_addr[19:3]);
+  wire         wc_push   = wc_open_v && (lfb_v ? !wc_same : ((&wc_open_be) || (wc_age_q == 3'd7) || req));
+  wire [7:0]   lfb_be8   = lfb_addr[2] ? {lfb_be, 4'b0000} : {4'b0000, lfb_be};
+  always_ff @(posedge clk) begin
+    if (wc_push) wc_fifo[wc_wptr_q[4:0]] <= {wc_open_row, wc_open_be, wc_open_data};
+    if (rst) begin
+      wc_open_v    <= 1'b0;
+      wc_open_row  <= 17'd0;
+      wc_open_be   <= 8'd0;
+      wc_open_data <= 64'd0;
+      wc_age_q     <= 3'd0;
+      wc_wptr_q    <= 6'd0;
+      wc_rptr_q    <= 6'd0;
+      wc_drain_q   <= 1'b0;
+      lfb_rdy      <= 1'b0;
+    end else begin
+      if (wc_push)   wc_wptr_q <= wc_wptr_q + 6'd1;
+      if (s3_wc_ack) wc_rptr_q <= wc_rptr_q + 6'd1;
+      wc_drain_q <= s3_wc_ack;            // 1-cycle S3 URAM write pipeline
+      // At most 4 writes are under way when lfb_rdy falls; not ready around any other access (it may move the window)
+      lfb_rdy    <= (wc_cnt <= 6'd24) && !req && !ack && (st_q == ST_IDLE) && !init_active;
+      wc_age_q   <= lfb_v ? 3'd0 : (wc_age_q + 3'(wc_age_q != 3'd7));
+      if (lfb_v) begin
+        wc_open_v   <= 1'b1;
+        wc_open_row <= lfb_addr[19:3];
+        wc_open_be  <= wc_same ? (wc_open_be | lfb_be8) : lfb_be8;
+        for (int b = 0; b < 8; b++)
+          if (lfb_be8[b]) wc_open_data[b*8 +: 8] <= lfb_wdata[(b % 4)*8 +: 8];
+      end else if (wc_push) begin
+        wc_open_v <= 1'b0;
+      end
+    end
+  end
 
   // Synchronous Expansion ROM read (pure FF q_addr -> zero C11 live addr path!)
   always_ff @(posedge clk) begin
@@ -227,77 +269,13 @@ module pc_s3_pci_bridge #(
       vga_cnt_q      <= 3'd0;
       acc_rdata_q    <= 32'hFFFF_FFFF;
       rdata          <= 32'hFFFF_FFFF;
-      wc_open_v      <= 1'b0;
-      wc_open_row    <= 17'd0;
-      wc_open_be     <= 8'd0;
-      wc_open_data   <= 64'd0;
-      wc_wptr_q      <= 4'd0;
-      wc_rptr_q      <= 4'd0;
-      wc_drain_q     <= 1'b0;
     end else begin
       if (init_step_q != 2'd3)
         init_step_q <= init_step_q + 2'd1;
 
-      // Track 1-cycle S3 URAM write pipeline + pop WC FIFO on s3_wc_ack
-      wc_drain_q <= s3_wc_ack;
-      if (s3_wc_ack)
-        wc_rptr_q <= wc_rptr_q + 4'd1;
-
-      // Write-Combining Posted LFB FIFO intake & idle/barrier flush
-      if (is_lfb_wc_wr) begin
-        logic [16:0] w_row;
-        logic [7:0]  w_be8, m_be;
-        logic [63:0] m_dat;
-        w_row = addr[19:3];
-        w_be8 = addr[2] ? {mmio_be, 4'b0000} : {4'b0000, mmio_be};
-        if (mmio_be == 4'd0) begin
-          ack <= 1'b1;
-        end else if (!wc_open_v) begin
-          wc_open_v    <= 1'b1;
-          wc_open_row  <= w_row;
-          wc_open_be   <= w_be8;
-          wc_open_data <= {wdata, wdata};
-          ack          <= 1'b1;
-        end else if (wc_open_row == w_row) begin
-          m_be  = wc_open_be | w_be8;
-          m_dat = wc_open_data;
-          for (int b = 0; b < 8; b++) begin
-            if (w_be8[b]) m_dat[b*8 +: 8] = wdata[(b[1:0])*8 +: 8];
-          end
-          if ((m_be == 8'hFF) && !wc_fifo_full) begin
-            wc_fifo_row[wc_wptr_q[2:0]]  <= w_row;
-            wc_fifo_be[wc_wptr_q[2:0]]   <= 8'hFF;
-            wc_fifo_data[wc_wptr_q[2:0]] <= m_dat;
-            wc_wptr_q                    <= wc_wptr_q + 4'd1;
-            wc_open_v                    <= 1'b0;
-          end else begin
-            wc_open_be   <= m_be;
-            wc_open_data <= m_dat;
-          end
-          ack <= 1'b1;
-        end else if (!wc_fifo_full) begin
-          wc_fifo_row[wc_wptr_q[2:0]]  <= wc_open_row;
-          wc_fifo_be[wc_wptr_q[2:0]]   <= wc_open_be;
-          wc_fifo_data[wc_wptr_q[2:0]] <= wc_open_data;
-          wc_wptr_q                    <= wc_wptr_q + 4'd1;
-          wc_open_v                    <= 1'b1;
-          wc_open_row                  <= w_row;
-          wc_open_be                   <= w_be8;
-          wc_open_data                 <= {wdata, wdata};
-          ack                          <= 1'b1;
-        end
-      end else if (wc_open_v && !wc_fifo_full) begin
-        // Immediately push open combiner line whenever idle or non-LFB barrier arrives!
-        wc_fifo_row[wc_wptr_q[2:0]]  <= wc_open_row;
-        wc_fifo_be[wc_wptr_q[2:0]]   <= wc_open_be;
-        wc_fifo_data[wc_wptr_q[2:0]] <= wc_open_data;
-        wc_wptr_q                    <= wc_wptr_q + 4'd1;
-        wc_open_v                    <= 1'b0;
-      end
-
       case (st_q)
         ST_IDLE: begin
-          if (req && !ack && !init_active && !is_lfb_wc_wr && wc_all_idle) begin
+          if (req && !ack && !init_active && wc_all_idle) begin
             q_is_io     <= is_io;
             q_we        <= we;
             q_addr      <= addr;

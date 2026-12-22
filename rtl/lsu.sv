@@ -122,6 +122,12 @@ module lsu (
   output logic [31:0]                      mmio_wdata,
   output logic [3:0]                       mmio_be,
   input  logic                             mmio_ack,
+  // Posted linear-framebuffer writes: committed stores inside the 1 MiB LFB window leave the SQ at 1 per cycle without
+  // waiting for mmio_ack (address/data/be are the ones on mmio_*). lfb_rdy guarantees space for 3 more writes.
+  input  logic                             lfb_en,
+  input  logic [11:0]                      lfb_tag,
+  input  logic                             lfb_rdy,
+  output logic                             lfb_post_v,
   input  logic [31:0]                      mmio_rdata,
 
   // Speculative S0 Wakeup + Pure-FF S1 Confirmation/Cancel + Registered S2 WB
@@ -204,6 +210,7 @@ module lsu (
     logic                 page_cross; // 1 -> store straddles non-contiguous 4 KiB page boundary (PFN0->pfn1)
     logic [19:0]          pfn1;       // translated next-page PFN for Beat 1 drain!
     logic                 is_mmio;  // 1 -> uncached MMIO store (drains to mmio_* instead of L1D!)
+    logic                 is_lfb;   // 1 -> MMIO store inside the LFB window (from the registered address; stable long before commit)
     logic [7:0]           pc_hash;  // store PC hash (Store-Set Wait Table match)
   } sq_entry_t;
 
@@ -342,7 +349,10 @@ module lsu (
   wire               sq_h_same_line  = !sq_h_is_mmio && sq[sq_h].crosses && (sq[sq_h].addr[4:2] != 3'b111);
   wire               sq_h_line_cross = sq[sq_h].crosses && (sq_h_is_mmio || (sq[sq_h].addr[4:2] == 3'b111));
   wire               mmio_st_go      = sq_h_req && sq_h_is_mmio && !mmio_ld_busy_q;
-  wire               sq_drain_step   = sq_h_is_mmio ? (mmio_st_go && mmio_ack) : (l1d_st_req && l1d_st_ack);
+  wire               sq_h_lfb        = sq[sq_h].is_lfb && lfb_en;
+  assign             lfb_post_v      = mmio_st_go && sq_h_lfb && lfb_rdy;
+  wire               sq_drain_step   = sq_h_is_mmio ? (mmio_st_go && (sq_h_lfb ? lfb_rdy : mmio_ack))
+                                                    : (l1d_st_req && l1d_st_ack);
   wire               sq_drain_fin    = sq_drain_step && (!sq_h_line_cross || st_split_beat);
 
   // Allocation slot index assignment, initial sq_older/sq_dep/sq_xpage bitmasks & 1-LUT dep_zero!
@@ -797,7 +807,7 @@ module lsu (
   assign l1d_st_hi_wdata = sq_h_hi_data;
   assign l1d_st_hi_be    = (!st_split_beat && sq_h_same_line) ? sq_h_hi_be : 4'd0;
 
-  assign mmio_req        = mmio_ld_busy_q || mmio_st_go;
+  assign mmio_req        = mmio_ld_busy_q || (mmio_st_go && !sq_h_lfb);
   assign mmio_busy       = mmio_ld_busy_q || (mb_active && lq[mb_lq_idx].is_mmio) || (s1_valid && s1_is_mmio_q);
   assign mmio_wr         = !mmio_ld_busy_q && mmio_st_go;
   assign mmio_addr       = mmio_ld_busy_q ? mmio_ld_addr_q : (st_split_beat ? st_hi_addr_q : {sq[sq_h].addr[31:2], 2'b00});
@@ -1116,6 +1126,9 @@ module lsu (
         ssit_mem[viol_pc_hash_q] <= {ssit[viol_pc_hash_q], viol_st_h2_q};
       end
       last_st_v        <= 1'b0;
+      // Page-crossing stores keep the acknowledged path (their second half may leave the LFB window)
+      for (int s = 0; s < SQ_SIZE; s++)
+        sq[s].is_lfb <= sq[s].addr_ready && !sq[s].page_cross && (sq[s].addr[31:20] == lfb_tag);
       l1i_f1_req_q     <= l1i_f1_req_in;
       l1i_f1_line_q    <= l1i_f1_line_in;
       l1i_miss_act_q   <= l1i_miss_active_in;
