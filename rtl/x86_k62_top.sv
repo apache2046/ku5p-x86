@@ -397,7 +397,7 @@ module x86_k62_top #(
   logic               mmu_hold_l1d /*verilator public_flat_rd*/;
   logic [31:0]        mmu_ptw_addr, mmu_ptw_wdata, mmu_ptw_rdata;
   logic [ROB_BITS-1:0] mmio_rob_head;
-  logic               mmio_rob_head_v;
+  logic               mmio_rob_head_v, dev_ld_go;
   logic               lsu_mmio_req, lsu_mmio_wr, lsu_mmio_busy;
   logic [31:0]        lsu_mmio_addr, lsu_mmio_wdata;
   logic [3:0]         lsu_mmio_be;
@@ -1402,7 +1402,7 @@ module x86_k62_top #(
     .fe_pf_straddle(fe_pf_straddle),
     .be_if_drained(be_if_drained),
     .mmio_rob_head(mmio_rob_head),
-    .mmio_rob_head_v(mmio_rob_head_v),
+    .mmio_rob_head_v(mmio_rob_head_v), .dev_ld_go(dev_ld_go),
     .arch_spazo_cf(arch_spazo_cf),
     .arch_fpcw(arch_fpcw),
     .arch_fpcc(arch_fpcc),
@@ -1549,7 +1549,7 @@ module x86_k62_top #(
     .l1d_refill_done(l1d_refill_done),
     .ext_mmio_en(ext_mmio_en),
     .mmio_rob_head(mmio_rob_head),
-    .mmio_rob_head_v(mmio_rob_head_v),
+    .mmio_rob_head_v(mmio_rob_head_v), .dev_ld_go(dev_ld_go),
     .mmio_req(lsu_mmio_req),
     .mmio_wr(lsu_mmio_wr),
     .mmio_addr(lsu_mmio_addr),

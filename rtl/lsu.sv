@@ -118,6 +118,7 @@ module lsu (
   input  logic                             ext_mmio_en,
   input  logic [x86_k62_pkg::ROB_BITS-1:0] mmio_rob_head,
   input  logic                             mmio_rob_head_v,
+  output logic                             dev_ld_go,      // pulse: a device read has left for the bus
   output logic                             mmio_req,
   output logic                             mmio_wr,
   output logic [31:0]                      mmio_addr,
@@ -1040,6 +1041,7 @@ module lsu (
       st_split_beat   <= 1'b0;
       st_hi_addr_q    <= 32'd0;
       mmio_ld_busy_q  <= 1'b0;
+      dev_ld_go       <= 1'b0;
       mmio_ld_lq_q    <= '0;
       mmio_ld_addr_q  <= 32'd0;
       mmio_ld_rdata_q <= 32'd0;
@@ -1332,6 +1334,7 @@ module lsu (
       s1_last_dlo_q <= s0_last_dlo;
       s1_lq_oh_q    <= '0;
       s1_is_mmio_q  <= 1'b0;
+      dev_ld_go     <= 1'b0;
       if (mmio_ld_busy_q) begin
         if (mmio_ack) begin
           mmio_ld_busy_q  <= 1'b0;
@@ -1365,6 +1368,7 @@ module lsu (
         if (s0_is_mmio) begin
           s1_valid           <= 1'b0;
           mmio_ld_busy_q     <= 1'b1;
+          dev_ld_go          <= 1'b1;
           mmio_ld_lq_q       <= s0_lq_idx;
           mmio_ld_addr_q     <= s0_word_addr;
           mmio_ld_beat_q     <= s0_beat;
