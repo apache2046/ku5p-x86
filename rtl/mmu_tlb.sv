@@ -28,6 +28,7 @@ module mmu_tlb (
   input  logic [1:0]  cpl,
 
   // TLB Flush / Invalidate Pulses
+  output logic        itlb_chg,       // an L1 I-TLB entry was replaced or flushed (registered)
   input  logic        flush_all,      // CR3 write (preserves G=1 pages when cr4_pge==1!)
   input  logic        flush_global,   // init_we || CR0/CR4 write (flushes ALL incl. G=1!)
   input  logic        invlpg_en,
@@ -445,6 +446,7 @@ module mmu_tlb (
   wire                 it_we1    = l1t_scrub_q || (ins_go && ins_i_q &&  ins_way);
   wire                 dt_we0    = l1t_scrub_q || (ins_go && ins_d_q && !ins_way);
   wire                 dt_we1    = l1t_scrub_q || (ins_go && ins_d_q &&  ins_way);
+  always_ff @(posedge clk) itlb_chg <= l1t_flush || l1t_scrub_q || (ins_go && ins_i_q);
   always_ff @(posedge clk) begin
     if (it_we0) begin it_tag0[l1t_wi] <= L1T_TW'(l1t_wt); it_pfn0[l1t_wi] <= ins_pfn_q; end
     if (it_we1) begin it_tag1[l1t_wi] <= L1T_TW'(l1t_wt); it_pfn1[l1t_wi] <= ins_pfn_q; end

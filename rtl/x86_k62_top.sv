@@ -241,6 +241,7 @@ module x86_k62_top #(
   logic [255:0]       l1d_ic_rdata;
   logic               smc_full_flush, smc_uc_inval, st_ready_smc, sq_smc_inval;
   logic               uc_ctx_switch, sys_req_no_younger;
+  logic               mmu_itlb_chg;
   logic [6:0]         bpu_ctx_gen;
   logic [ROB_SIZE-1:0] sq_smc_rob_mask;
 
@@ -955,6 +956,7 @@ module x86_k62_top #(
 
   (* keep_hierarchy = "yes" *)
   mmu_tlb u_mmu (
+    .itlb_chg(mmu_itlb_chg),
     .clk(clk), .rst(core_rst),
     .pg_en(pg_en_w),
     .cr0_wp(arch_cr0[16]),
@@ -1037,6 +1039,8 @@ module x86_k62_top #(
     .fpu_trap_nm(eff_sys_mode && (arch_cr0[2] || arch_cr0[3])),
     .fpu_trap_fwait(eff_sys_mode && arch_cr0[3] && arch_cr0[1]),
     .vm_mode(eff_sys_mode && sys_vm_out),
+    .cpl3(arch_cpl == 2'd3),
+    .itlb_chg(mmu_itlb_chg),
     .tsc_trap(eff_sys_mode && arch_cr0[0] && arch_cr4[2] && (arch_cpl != 2'd0)),
     .seg_is_flat(sys_seg_is_flat),
     .pg_en(pg_en_w),

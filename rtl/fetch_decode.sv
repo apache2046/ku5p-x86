@@ -20,6 +20,8 @@ module fetch_decode #(
   input  logic                             df_flag,
   input  logic                             cs_d_mode,   // 1=32-bit CS, 0=16-bit CS
   input  logic                             ss_b_mode,   // 1=32-bit SS, 0=16-bit SS
+  input  logic                             cpl3,        // CPL == 3
+  input  logic                             itlb_chg,    // L1 I-TLB entry replaced / flushed
   input  logic [31:0]                      seg_base_cs, // CS linear base for L1I fetch
   input  logic [31:0]                      cs_limit,    // CS byte limit (for sys_mode CS limit check)
   input  logic                             sys_mode_in, // 1=enforce CS limit faults
@@ -214,6 +216,7 @@ module fetch_decode #(
   logic        uc_f1_read_en, uc_f1_hit, uc_f1_pred_tkn;
   logic [31:0] uc_f1_next_pc, uc_f1_pred_tgt, uc_f1_fall_pc;
   logic [UC_BITS-1:0] uc_f1_idx;
+  logic        uc_f1_xpage;
   logic        uc_f1_has_br, uc_f1_br_is_cond, uc_f1_br_is_call, uc_f1_br_is_ret, uc_f1_br_is_ind;
   logic [31:0] uc_f1_br_pc;
   dec_uop_t    uc_f2_u [0:3];
@@ -277,6 +280,7 @@ module fetch_decode #(
     .f1_fall_pc    (uc_f1_fall_pc),
     .f1_idx        (uc_f1_idx),
     .f1_has_br     (uc_f1_has_br),
+    .f1_xpage      (uc_f1_xpage),
     .f1_br_is_cond (uc_f1_br_is_cond),
     .f1_br_is_call (uc_f1_br_is_call),
     .f1_br_is_ret  (uc_f1_br_is_ret),
@@ -296,6 +300,7 @@ module fetch_decode #(
     .wr_cnt         (uc_c_cnt),
     .wr_u          (uc_c_u),
     .wr_has_br     (uc_c_has_br),
+    .wr_xpage      (uc_c_xpg),
     .wr_br_is_cond (uc_c_br_cond),
     .wr_br_is_call (uc_c_br_call),
     .wr_br_is_ret  (uc_c_br_ret),
@@ -1236,18 +1241,19 @@ module fetch_decode #(
                                ((d3_n >= 3'd2) && (d3_u[1].fu == FU_SYS)) ||
                                ((d3_n >= 3'd3) && (d3_u[2].fu == FU_SYS)) ||
                                ((d3_n >= 3'd4) && (d3_u[3].fu == FU_SYS));
-  wire [31:0] d3_lin_start_w = seg_base_cs + d3_start_pc;
-  wire [31:0] d3_lin_end_w   = seg_base_cs + (d3_end_pc - 32'd1);
-  wire [31:0] uc_b_lin_st_w  = seg_base_cs + uc_b_start_pc;
-  wire        d3_pkt_cache   = d3_cache_ok && !d3_has_sys && (d3_n >= 3'd1) && (d3_n <= 3'd4) &&
-                               (!pg_en || (d3_lin_start_w[31:12] == d3_lin_end_w[31:12]));
+  // Lines (and single instructions) may cross a 4 KiB page. Such a line carries an xpage mark and only hits while the
+  // next page is known to translate (np_* table below); otherwise it takes the DEC path, which checks (and faults) as usual.
+  wire [11:0] d3_lin_lo      = seg_base_cs[11:0] + d3_start_pc[11:0];
+  wire [6:0]  d3_len_w       = d3_end_pc[6:0] - d3_start_pc[6:0];
+  wire        d3_xpg_w       = ({1'b0, d3_lin_lo} + {6'd0, d3_len_w}) > 13'h1000;
+  logic       uc_b_xpg, uc_c_xpg;
+  wire        d3_pkt_cache   = d3_cache_ok && !d3_has_sys && (d3_n >= 3'd1) && (d3_n <= 3'd4);
   dec_uop_t   uc_b_last;
   assign      uc_b_last      = (uc_b_cnt == 3'd4) ? uc_b_u[3] :
                                (uc_b_cnt == 3'd3) ? uc_b_u[2] :
                                (uc_b_cnt == 3'd2) ? uc_b_u[1] : uc_b_u[0];
   wire        uc_b_contig    = uc_b_valid && !uc_b_pend_commit && !uc_b_has_br &&
-                               (d3_start_pc == uc_b_next_pc) &&
-                               (!pg_en || (d3_lin_start_w[31:12] == uc_b_lin_st_w[31:12]));
+                               (d3_start_pc == uc_b_next_pc);
   wire        uc_b_can_fuse  = d3_fire && d3_pkt_cache && uc_b_contig &&
                                (d3_n == 3'd1) && (d3_u[0].op == UOP_JCC) &&
                                !d3_u[0].has_base && is_fusable_alu(uc_b_last);
@@ -1267,7 +1273,26 @@ module fetch_decode #(
 
   // Mode Switch & F1 Request Gating (UC_MODE vs DEC_MODE; seamless re-entry when pipe already empty!)
   wire if_tlb_ok      = !pg_en || mmu_if_utlb_hit;
-  wire uc_f1_hit_eff  = uc_f1_hit && if_tlb_ok;
+  // Next-page table: {CPL3, page A} -> "page A+1 was fetched through the I-TLB and no I-TLB entry changed since"
+  (* ram_style = "distributed" *) logic [17:0] np_mem [0:7];
+  logic [7:0]  np_v;
+  logic        np_set_q, np_cpl3_q;
+  logic [19:0] np_pg_q;
+  wire  [19:0] np_wpg   = np_pg_q - 20'd1;
+  wire  [17:0] np_rd    = np_mem[f1_lin_pc[14:12]];
+  wire         np_ok    = !pg_en || (np_v[f1_lin_pc[14:12]] && (np_rd == {cpl3, f1_lin_pc[31:15]}));
+`ifdef SIMULATION
+  initial for (int i = 0; i < 8; i++) np_mem[i] = '0;
+`endif
+  always_ff @(posedge clk) begin
+    np_set_q  <= l1i_f1_req && !itlb_chg;          // (F1 request -> page translated OK)
+    np_pg_q   <= f1_lin_pc[31:12];
+    np_cpl3_q <= cpl3;
+    if (np_set_q) np_mem[np_wpg[2:0]] <= {np_cpl3_q, np_wpg[19:3]};
+    if (rst || itlb_chg) np_v <= '0;
+    else if (np_set_q)   np_v[np_wpg[2:0]] <= 1'b1;
+  end
+  wire uc_f1_hit_eff  = uc_f1_hit && if_tlb_ok && (!uc_f1_xpage || np_ok);
   wire uc_fill_busy   = d3_dec_pend || uc_b_pend_commit || uc_c_valid;
   wire dec_pipe_empty = !f2_meta_valid && (fb_cnt == 3'd0) && (ibuf_cnt == 6'd0) &&
                         !d1_pfx_acc_q.active && !d2_p0.valid && !uc_fill_busy;
@@ -1627,11 +1652,7 @@ module fetch_decode #(
         d3_bpu_tag  <= bpu_d_br_tag;
         d3_from_dec <= 1'b0;
       end else if (!d3_stall) begin
-        logic [31:0] d2_end_m1, d2_lin_st, d2_lin_em1;
         logic        d2_df_str;
-        d2_end_m1  = (d2_p1.valid ? d2_p1.next_pc : d2_p0.next_pc) - 32'd1;
-        d2_lin_st  = seg_base_cs + d2_p0.pc;
-        d2_lin_em1 = seg_base_cs + d2_end_m1;
         d2_df_str  = !d2_p0.is_0f && (d2_p0.op inside {8'hA4, 8'hA5, 8'hAA, 8'hAB});
         for (int k = 0; k < 4; k++) d3_u[k] <= d2_push_u[k];
         d3_n        <= d2_push_n;
@@ -1642,8 +1663,7 @@ module fetch_decode #(
         d3_from_dec <= d2_p0.valid;
         d3_cache_ok <= d2_p0.valid && !d2_emit_hi && !d2_needs_hi &&
                        !d2_is_ucode && !d2_df_str && !d2_no_uc_q && !uc_inval_any &&
-                       !d2_p0.pfx_rep && !d2_p0.pfx_f2 && !d2_br.false_ftb_trunc &&
-                       (!pg_en || (d2_lin_st[31:12] == d2_lin_em1[31:12]));
+                       !d2_p0.pfx_rep && !d2_p0.pfx_f2 && !d2_br.false_ftb_trunc;
         d3_start_pc <= d2_p0.pc;
         d3_end_pc   <= d2_p1.valid ? d2_p1.next_pc : d2_p0.next_pc;
         d3_br_cond  <= d2_br.is_cond;
@@ -1700,6 +1720,7 @@ module fetch_decode #(
         uc_c_cnt      <= uc_b_cnt;
         for (int k = 0; k < 4; k++) uc_c_u[k] <= uc_dfe[k];
         uc_c_has_br   <= uc_b_has_br;
+        uc_c_xpg      <= uc_b_xpg;
         uc_c_br_cond  <= uc_b_br_cond;
         uc_c_br_call  <= uc_b_br_call;
         uc_c_br_ret   <= uc_b_br_ret;
@@ -1778,6 +1799,9 @@ module fetch_decode #(
         uc_b_pend_commit <= 1'b0;
         uc_b_jmp_fold    <= 1'b0;
       end
+
+      if (d3_fire && d3_pkt_cache)
+        uc_b_xpg <= d3_xpg_w || ((uc_b_can_fuse || uc_b_can_jmp || uc_b_can_app) && (uc_b_xpg || (d3_lin_lo == 12'd0)));
 
       // Separate pure-FF data payload update for uc_b_u[0:3] (ZERO dependency on dec_want_uc / uc_f1_hit!)
       if (d3_fire && d3_pkt_cache) begin

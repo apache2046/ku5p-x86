@@ -102,6 +102,7 @@ module uop_cache #(
   output logic [31:0]               f1_fall_pc,
   output logic [UC_BITS-1:0]        f1_idx, // {way[1:0], set}
   output logic                      f1_has_br,
+  output logic                      f1_xpage,      // line continues on the next 4 KiB page
   output logic                      f1_br_is_cond,
   output logic                      f1_br_is_call,
   output logic                      f1_br_is_ret,
@@ -127,6 +128,7 @@ module uop_cache #(
   input  logic [2:0]                wr_cnt,        // 1..4
   input  x86_k62_pkg::dec_uop_t     wr_u [0:3],
   input  logic                      wr_has_br,
+  input  logic                      wr_xpage,
   input  logic                      wr_br_is_cond,
   input  logic                      wr_br_is_call,
   input  logic                      wr_br_is_ret,
@@ -214,6 +216,7 @@ module uop_cache #(
     logic       br_is_call;
     logic       br_is_ret;
     logic       br_is_ind;
+    logic       xpage;
   } uc_meta_t;
 
   typedef struct packed {
@@ -409,6 +412,7 @@ module uop_cache #(
   assign f1_pred_tgt   = r_pred.tgt;
   assign f1_next_pc    = ((r_meta.has_br && r_pred.tkn) || r_meta.is_jmp_fold) ? r_pred.tgt : r_fall;
   assign f1_has_br     = r_meta.has_br;
+  assign f1_xpage      = r_meta.xpage;
   assign f1_br_is_cond = r_meta.br_is_cond;
   assign f1_br_is_call = r_meta.br_is_call;
   assign f1_br_is_ret  = r_meta.br_is_ret;
@@ -455,6 +459,7 @@ module uop_cache #(
     w_meta.br_is_call  = wr_br_is_call;
     w_meta.br_is_ret   = wr_br_is_ret;
     w_meta.br_is_ind   = wr_br_is_ind;
+    w_meta.xpage       = wr_xpage;
   end
 
   // Single 1W port per way on tag/meta/pred + one on the PLRU bits
