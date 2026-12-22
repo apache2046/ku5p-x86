@@ -38,6 +38,31 @@ extern "C" void perf_add(int id, int n) { pp[id & 255] += n; }
 extern "C" void perf_set_fe(int r) { pp_fe = r; }
 extern "C" int  perf_fe_reason() { return pp_fe; }
 extern "C" void perf_flush_kind(int) {}
+#include <unordered_map>
+struct UcEv { uint32_t miss = 0, miss_nofill = 0, fill = 0, nocache = 0, drop = 0; };
+static std::unordered_map<uint32_t, UcEv> uc_ev;
+extern "C" void perf_uc_ev(int pc, int kind) {
+  UcEv& e = uc_ev[(uint32_t)pc];
+  if (kind == 0) { if (pp_on) { e.miss++; if (!e.fill) e.miss_nofill++; } } else if (kind == 1) e.fill++; else if (kind == 2) e.nocache++; else e.drop++;
+}
+static void uc_ev_report(double ki) {
+  double m = 0, nf = 0, nc = 0, dr = 0, once = 0, re = 0; std::vector<std::pair<uint32_t, uint32_t>> v;
+  for (auto& k : uc_ev) { const UcEv& e = k.second; if (!e.miss) continue; m += e.miss;
+    if (e.fill == 0) { nf += e.miss; if (e.nocache) nc += e.miss; else if (e.drop) dr += e.miss; if (e.miss == 1) once++; } else re += e.miss;
+    v.push_back({e.miss, k.first}); }
+  if (m == 0) return;
+  std::sort(v.rbegin(), v.rend());
+  std::printf("  UCMISS/kI=%.2f: never-filled=%.2f (non-cacheable=%.2f dropped=%.2f single=%.2f) filled-but-missed=%.2f | distinct=%zu\n    top:", m / ki, nf / ki, nc / ki, dr / ki, once / ki, re / ki, v.size());
+  for (size_t i = 0; i < v.size() && i < 24; i++) { const UcEv& e = uc_ev[v[i].second]; std::printf(" %08x:m%u/f%u/nc%u/d%u", v[i].second, e.miss, e.fill, e.nocache, e.drop); }
+  std::printf("\n");
+}
+static uint64_t wipe_n[3]; static std::map<std::pair<int, uint32_t>, int> wipe_a;
+extern "C" void perf_wipe(int kind, int addr) { if (pp_on) { wipe_n[kind]++; wipe_a[{kind, (uint32_t)addr}]++; } }
+static void wipe_report(double ki) {
+  std::printf("  UCWIPE/kI: l1i-snoop=%.4f evicted-page=%.4f sys=%.4f |", wipe_n[0] / ki, wipe_n[1] / ki, wipe_n[2] / ki);
+  std::vector<std::pair<int, std::pair<int, uint32_t>>> v; for (auto& k : wipe_a) v.push_back({k.second, k.first}); std::sort(v.rbegin(), v.rend());
+  for (size_t i = 0; i < v.size() && i < 14; i++) std::printf(" k%d:%08x x%d", v[i].second.first, v[i].second.second, v[i].first); std::printf("\n");
+}
 static FILE* brf = nullptr;
 extern "C" void perf_branch(int pc, int flags, int info) { if (brf && pp_on) { uint32_t r[2] = {(uint32_t)pc, (uint32_t)flags | ((uint32_t)info << 6)}; std::fwrite(r, 4, 2, brf); } }
 struct SysStat { uint64_t n = 0, cyc = 0, inval = 0; std::map<uint32_t, uint64_t> pcs; };
@@ -70,6 +95,7 @@ static void perf_report() {
   }
   std::printf("    fe: UCcyc=%.1f%% uops/UCline=%.2f UCuops=%.1f%% DECcyc=%.1f%% ucmiss/kI=%.2f d2redir/kI=%.2f ucovr/kI=%.2f ucinval/kI=%.3f ucfill/kI=%.2f\n",
     C(130), (double)pp[131] / (pp[130] ? pp[130] : 1), 100.0 * pp[131] / (pp[131] + pp[132] + 1), C(138), pp[133] / ki, pp[134] / ki, pp[135] / ki, pp[136] / ki, pp[137] / ki);
+  uc_ev_report(ki); wipe_report(ki);
 }
 
 // ---------------------------------------------------------------------------

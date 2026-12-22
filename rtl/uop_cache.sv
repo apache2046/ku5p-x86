@@ -352,7 +352,8 @@ module uop_cache #(
   wire [SET_BITS-1:0] w_set  = hash_set(wr_start_pc);
   wire [TAG_BITS-1:0] w_tag  = wr_start_pc[31:SET_BITS];
   localparam int WTAG_W = 10;
-  wire [WTAG_W-1:0]   w_hash = {1'b1, w_tag[8:0] ^ w_tag[17:9] ^ {w_tag[22:18], 4'd0} ^ {2'd0, gen}};
+  wire [26:0]         w_tag27 = 27'(w_tag);
+  wire [WTAG_W-1:0]   w_hash = {1'b1, w_tag27[8:0] ^ w_tag27[17:9] ^ w_tag27[26:18] ^ {gen, 2'd0}};
   logic [WAYS-1:0]    rh, wh, wv;
   logic [WAYS-1:0]    t_we, p_we, m_we;
   uc_meta_t           rm [0:WAYS-1];

@@ -2,6 +2,7 @@
   import "DPI-C" function int  perf_on();
   import "DPI-C" function void perf_add(input int id, input int n);
   import "DPI-C" function void perf_set_fe(input int r);
+  import "DPI-C" function void perf_uc_ev(input int pc, input int kind);   // 0 = UC F1 miss, 1 = line fill, 2 = non-cacheable packet, 3 = builder line dropped
   int pf_since_redir;
   logic pf_last_d2r;
   always_ff @(posedge clk) begin
@@ -27,6 +28,12 @@
         perf_add(133, uc_f1_miss ? 1 : 0); perf_add(134, d2_redirect ? 1 : 0); perf_add(135, uc_bpu_override ? 1 : 0);
         perf_add(136, (smc_inval || uc_evict_inval) ? 1 : 0); perf_add(137, uc_wr_en ? 1 : 0);
         perf_add(138, uc_mode_q ? 0 : 1);
+      end
+      if (uc_f1_miss && if_tlb_ok && f1_uc_miss_req) perf_uc_ev(int'(f1_pc), 0);
+      if (uc_wr_en) perf_uc_ev(int'(uc_c_start_pc), 1);
+      if (d3_fire && !d3_pkt_cache) perf_uc_ev(int'(d3_start_pc), 2);
+      if (uc_b_valid && (smc_inval || uc_evict_inval || uc_f2_valid || uc_bpu_override || (dec_want_uc && dec_pipe_empty) || redirect_valid)) perf_uc_ev(int'(uc_b_start_pc), 3);
+      if (perf_on() != 0) begin
       end
     end
   end

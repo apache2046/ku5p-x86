@@ -1571,4 +1571,8 @@ module x86_k62_top #(
     .fp_wb1(fp_wb1)
   );
 
+`ifdef PERF_PROBE
+  `include "perf_probe_top.svh"
+`endif
+
 endmodule
