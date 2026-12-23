@@ -27,6 +27,7 @@ module l2_uram_cache (
   input  logic [31:5]  d_addr,
   input  logic [255:0] d_wdata,
   output logic         d_ack,
+  output logic         d_ack_may,     // from registers: this clock may bring the answer to a read (it need not: the lookup may miss)
   output logic         d_pf_miss,     // v6.4: 1 w/ d_ack -> L1D prefetch missed L2 (aborted)
   output logic [255:0] d_rdata,
 
@@ -292,6 +293,7 @@ module l2_uram_cache (
   wire        fill_dm_c = rdv_c && d_rq && (d_addr == f_ha) && !f_newer;
   wire        fill_im_c = rdv_c && i_rq && (i_addr == f_ha) && !f_newer;
   assign d_ack     = d_wack_q || fill_dm_q || (!s3_q.i && (s3_rhit || s3_pfm));
+  assign d_ack_may = fill_dm_q || (s3_q.v && s3_q.rd && !s3_q.i);
   assign d_pf_miss = s3_pfm;
   assign i_ack     = fill_im_q || (s3_q.i && s3_rhit);
   (* max_fanout = 64 *) logic fill_sel_q;                                                       // fill_dm_q || fill_im_q

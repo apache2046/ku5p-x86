@@ -504,7 +504,8 @@
     "  wire d_lk  = d_ipl || d_flk || (wb_v_q && (wb_a_q == d_addr)) || ",
     "  wire d_lk  = d_ipl || d_flk || "
    ]
-  ]
+  ],
+  "repeat": 8
  },
  {
   "name": "l2_read_passes_the_posted_write",
@@ -568,6 +569,71 @@
     "rtl/l1d_cache.sv",
     "&& !st_s1_v_q && (state == DC_IDLE) && !sgb_probe_s0;\n",
     "&& !st_s1_v_q && (state == DC_IDLE);\n"
+   ]
+  ]
+ },
+ {
+  "name": "l1d_store_in_the_slot_of_the_refill",
+  "bug": "a store hit under a miss takes the write port in the clock in which the line from the L2 is written: the store (or the line) is lost",
+  "fixed": "l1fast (found by the module bench before it was built)",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1d_cache.sv",
+    "wire st_hum_fast_hit = st_req && hum_st_ok && !rf_slot && !st_s1_v_q &&\n",
+    "wire st_hum_fast_hit = st_req && hum_st_ok && !st_s1_v_q &&\n"
+   ],
+   [
+    "rtl/l1d_cache.sv",
+    "    if (rf_slot && st_eff_hit) $fatal(1, \"l1d_cache: a store writes in the slot of the refill\");\n",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "l1d_refill_keeps_the_way_of_the_old_line",
+  "bug": "the small table with the ways of recently written lines still names the line that the refill has just replaced: a store is written into the new line",
+  "fixed": "l1fast (found by the module bench before it was built)",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1d_cache.sv",
+    "(st_lc_line_q[k][14:5] == miss_addr_q[14:5]) && (st_lc_way_q[k] == miss_way_q)) st_lc_v_q[k] <= 1'b0;\n",
+    "(st_lc_line_q[k][14:5] == miss_addr_q[14:5]) && (st_lc_way_q[k] == miss_way_q)) st_lc_v_q[k] <= st_lc_v_q[k];\n"
+   ]
+  ]
+ },
+ {
+  "name": "l1d_buffered_line_passed_by_misses",
+  "bug": "with a load miss right behind each refill the store-gather buffer never gets the tag port: stores and fetches of its line wait for ever",
+  "fixed": "l1fast (found by the module bench before it was built)",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1d_cache.sv",
+    "(rf_slot && (sgb_line_q[14:5] != miss_addr_q[14:5])) ||\n",
+    "\n"
+   ]
+  ]
+ },
+ {
+  "name": "l1d_store_with_the_tags_of_the_buffered_line",
+  "bug": "a store that waits in S1 while the tag port reads the set of the store-gather buffer is compared with the tags of this set: wrong hit, data written into another line",
+  "fixed": "l1fast (found by the module bench before it was built)",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1d_cache.sv",
+    "          if (sgb_probe_s0) st_s1_v_q <= 1'b0;                 // (slot of the refill",
+    "          // (slot of the refill"
    ]
   ]
  }

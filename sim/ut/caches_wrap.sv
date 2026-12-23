@@ -16,7 +16,7 @@ module caches_wrap (
 );
   logic l1d_ld_req, l1d_st_req, l1d_st_ack, rv, rh; logic [31:0] l1d_ld_addr, l1d_st_addr, l1d_st_lo, l1d_st_hi, r32; logic [3:0] l1d_st_be, l1d_st_hbe; logic [63:0] r64;
   logic sn_v; logic [31:5] sn_a; logic ic_req, ic_chk, ic_hit; logic [255:0] ic_data;
-  logic d_req, d_wr, d_pf, d_ack, d_pfm; logic [31:5] d_addr; logic [255:0] d_wd, d_rd;
+  logic d_req, d_wr, d_pf, d_ack, d_may, d_pfm; logic [31:5] d_addr; logic [255:0] d_wd, d_rd;
   logic i_req, i_ack; logic [31:5] i_addr; logic [255:0] i_rd; logic hpv; logic [31:5] hpa; logic wb_line_q;
 
   // the bridge of x86_k62_top (SM_*)
@@ -52,9 +52,9 @@ module caches_wrap (
     .st_req(l1d_st_req), .st_addr(l1d_st_addr), .st_wdata(l1d_st_lo), .st_be(l1d_st_be), .st_hi_wdata(l1d_st_hi), .st_hi_be(l1d_st_hbe), .st_ack(l1d_st_ack),
     .sys_use_l1d_in(b_use), .busy(), .lsu_busy, .quiet_busy, .hum_ready, .hum_miss_set(hum_set), .refill_done, .hum_pf_valid(hpv), .hum_pf_addr(hpa),
     .snoop_valid(sn_v), .snoop_line_addr(sn_a), .sq_empty_in(!sq_hits_ic), .ic_snoop_req(ic_req), .ic_snoop_addr(i_addr), .ic_snoop_checked(ic_chk), .ic_snoop_hit_ack(ic_hit), .ic_snoop_rdata(ic_data),
-    .l2_req(d_req), .l2_wr(d_wr), .l2_is_pf(d_pf), .l2_addr(d_addr), .l2_wdata(d_wd), .l2_ack(d_ack), .l2_pf_miss(d_pfm), .l2_rdata(d_rd),
+    .l2_req(d_req), .l2_wr(d_wr), .l2_is_pf(d_pf), .l2_addr(d_addr), .l2_wdata(d_wd), .l2_ack(d_ack), .l2_ack_may(d_may), .l2_pf_miss(d_pfm), .l2_rdata(d_rd),
     .cnt_ld_hits(), .cnt_ld_misses(n_ld_miss), .cnt_st_hits(), .cnt_st_misses(), .pmu_l1d_miss_cyc(), .pmu_hum_hit());
-  l2_uram_cache u_l2 (.clk, .rst, .d_req, .d_wr, .d_is_pf(d_pf), .d_addr, .d_wdata(d_wd), .d_ack, .d_pf_miss(d_pfm), .d_rdata(d_rd), .hum_pf_valid(hpv), .hum_pf_addr(hpa),
+  l2_uram_cache u_l2 (.clk, .rst, .d_req, .d_wr, .d_is_pf(d_pf), .d_addr, .d_wdata(d_wd), .d_ack, .d_ack_may(d_may), .d_pf_miss(d_pfm), .d_rdata(d_rd), .hum_pf_valid(hpv), .hum_pf_addr(hpa),
     .i_req, .i_addr, .i_ack, .i_rdata(i_rd), .mem_req, .mem_wr, .mem_addr, .mem_wdata, .mem_ack, .mem_rdata, .mem_pipe_en, .mem_cmd_ack, .mem_rd_valid,
     .cnt_l2_hits(), .cnt_l2_misses(n_l2_miss), .pmu_l2_miss_cyc());
 endmodule

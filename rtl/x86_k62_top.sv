@@ -254,7 +254,7 @@ module x86_k62_top #(
   logic [31:5]        l1i_l2_addr;
   logic [255:0]       l1i_l2_rdata;
 
-  logic               l1d_l2_req, l1d_l2_wr, l1d_l2_is_pf, l1d_l2_ack, l1d_l2_pf_miss;
+  logic               l1d_l2_req, l1d_l2_wr, l1d_l2_is_pf, l1d_l2_ack, l1d_l2_ack_may, l1d_l2_pf_miss;
   logic [31:5]        l1d_l2_addr;
   logic [255:0]       l1d_l2_wdata, l1d_l2_rdata;
 
@@ -866,6 +866,7 @@ module x86_k62_top #(
     .l2_addr(l1d_l2_addr),
     .l2_wdata(l1d_l2_wdata),
     .l2_ack(l1d_l2_ack),
+    .l2_ack_may(l1d_l2_ack_may),
     .l2_pf_miss(l1d_l2_pf_miss),
     .l2_rdata(l1d_l2_rdata),
     .cnt_ld_hits(cnt_l1d_ld_hits),
@@ -885,6 +886,7 @@ module x86_k62_top #(
     .d_addr(l1d_l2_addr),
     .d_wdata(l1d_l2_wdata),
     .d_ack(l1d_l2_ack),
+    .d_ack_may(l1d_l2_ack_may),
     .d_pf_miss(l1d_l2_pf_miss),
     .d_rdata(l1d_l2_rdata),
     .hum_pf_valid(hum_pf_valid),
