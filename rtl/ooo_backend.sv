@@ -123,6 +123,7 @@ module ooo_backend #(
   output logic                             uc_ctx_switch_out,
   output logic                             bpu_mode_flush_out,
   output logic                             bpu_arch_restore_out,
+  output logic                             sys_redir_out,      // the flush comes from the system unit and goes to a new address (RETF, IRET, ...)
   output logic                             ret_br_valid_out,
   output logic [x86_k62_pkg::BR_TAG_BITS-1:0] ret_br_tag_out,
   output x86_k62_pkg::flush_rng_t          lsu_flush_rng,
@@ -3927,6 +3928,7 @@ module ooo_backend #(
       uc_ctx_sw_q      <= sys_u_flush_fire || ssb_flush_fire || init_we_dly_q[2];
       init_we_dly_q    <= {init_we_dly_q[1:0], init_we};
       sys_mode_flush_q <= (sys_unit_done && sys_done_flush_bpu) || init_we;
+      sys_redir_out    <= sys_unit_done && sys_done_redirect;
       flush_rng_q      <= next_flush_rng_c;
       flush_rng_lsu_q  <= next_flush_rng_c;
       flush_rng_fpu_q  <= next_flush_rng_c;

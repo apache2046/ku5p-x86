@@ -13,7 +13,7 @@
 //        confidence-protected eviction & mispredict demotion -> saves ~1.8K LUTs & ~2.9K FFs!)
 //      - 4-Level Tagged BRAM ITTAGE (itb0 1K x 32b + itb1/2/3 512 x 45b 12b-tag w/ GHR[15/32/64]
 //        and 1-bit LUTRAM usefulness hysteresis -> strictly trained on !is_ret!)
-//      - 32-Entry Circular Stack RAS w/ Skadron TOS-value checkpoint (fixes 32-leaf-call self-loop!)
+//      - 64-entry linked return stack: a wrong path never overwrites a live entry; it is aligned again after returns that bypass it
 //      - Unified br_pc snapshot (fixes UC macro-fused P_alu vs DEC P_jcc split) & PHR excludes
 //        unconditional direct JMP rel (fixes UC folded-JMP PHR phase desync!)
 //   3. 2-Cycle TDP Port-B RMW Training FSM w/ 4-entry FIFO + idle-cycle TAGE u-aging!
@@ -103,6 +103,9 @@ module bpu (
   input  logic                               bpu_ftb_flush,
   input  logic [6:0]                         ctx_gen,        // code-context generation (FTB survives CS switches)
   input  logic                               bpu_arch_restore,
+  input  logic                               sys_redir,      // with bpu_arch_restore: the system unit went to redirect_pc (RETF, IRET, ...)
+  input  logic                               redirect_valid, // fetch goes on at redirect_pc (a branch may be wrong without that: when a flush of everything will follow)
+  input  logic [31:0]                        redirect_pc,
   input  logic                               ret_br_valid,
   input  logic [x86_k62_pkg::BR_TAG_BITS-1:0] ret_br_tag,
 
@@ -122,6 +125,7 @@ module bpu (
   // D2a / UC_F2 Decode-Time Exact Prediction & FTB Training
   input  logic                               d_br_valid,
   input  logic                               d_snap_req,
+  input  logic                               d_uc_br,        // the branch comes from the micro-op cache (early: from flip-flops)
   input  logic                               d_ftb_ok,
   input  logic                               d_ftb_clear,
   input  logic [31:0]                        d_br_pc,
@@ -351,20 +355,41 @@ module bpu (
   logic [LOOP_SZ-1:0] loop_spec_valid;
 
   // --------------------------------------------------------------------------
-  // 5. 32-Entry Circular Stack RAS (Skadron TOS-val Repair) + 32-Entry Snapshot Buffer
-  //    Zero 32-call wraparound self-loop bug!
+  // 5. Return stack (64 entries, linked) + 32-Entry Snapshot Buffer
+  //    A call always takes a new entry, and every entry knows the one below it: a wrong path that returns twice and calls again never overwrites
+  //    an entry that is still needed, and a snapshot of three entry numbers and the address on top brings the stack back. The addresses of the two upper
+  //    entries are kept in flip-flops: fetch uses the top in the same clock. (64 calls later an entry is used again, whoever still needs it.)
   // --------------------------------------------------------------------------
-  (* ram_style = "distributed" *) logic [31:0] ras_mem [0:RAS_SIZE-1];   // (not reset: a wrong prediction at most)
+  (* ram_style = "distributed" *) logic [31:0]         ras_mem   [0:RAS_SIZE-1];   // (not reset: a wrong prediction at most)
+  (* ram_style = "distributed" *) logic [RAS_BITS-1:0] ras_below [0:RAS_SIZE-1];
 `ifdef SIMULATION
-  initial for (int i = 0; i < RAS_SIZE; i++) ras_mem[i] = 32'h0001_0000;
+  initial for (int i = 0; i < RAS_SIZE; i++) begin ras_mem[i] = 32'h0001_0000; ras_below[i] = RAS_BITS'(i - 1); end
 `endif
-  logic [RAS_BITS-1:0] ras_sp;
+  typedef struct packed {
+    logic [RAS_BITS-1:0]  top;          // top entry
+    logic [RAS_BITS-1:0]  nos;          // the entry below
+    logic [RAS_BITS-1:0]  nxt;          // entry for the next call
+    logic [31:0]          adr;          // address in the top entry
+  } ras_t;
+  ras_t                   ras_q;
+  logic [31:0]            ras_nos_adr_q;                           // address in the entry below
+  // Alignment. 16-bit Windows code leaves near calls with RETF (PUSH CS; CALL ... RETF), thunks leave with JMP: then the stack holds an entry too many, and
+  // every return further up would be predicted wrongly. In the clock after a wrongly predicted return or a redirect of the system unit (al_v_q) the
+  // true address is compared with the two upper entries: found there, that entry and those above are popped (the second one a clock later, al_more_q);
+  // not found after a return that has popped, the return was a jump (PUSH; RET) and its pop is undone. Then (al2_q) the stack goes to
+  // the snapshot of that branch and to the committed state.
+  logic [31:0]            ras_rd;                                  // read port of ras_mem
+  logic                   al_v_q, al_undo_q, al_sys_q, al_more_q, al2_q, al2_sys_q;
+  logic [31:0]            al_tgt_q;
+  logic [RAS_BITS-1:0]    al_prv_q;                                // top entry before that return
+  logic [BR_TAG_BITS-1:0] al_tag_q;
+  wire                    al_m0 = (ras_q.adr     == al_tgt_q);
+  wire                    al_m1 = (ras_nos_adr_q == al_tgt_q);
 
   // Architectural Committed BPU State (restored on ALL non-branch flushes -> zero RAS/GHR/PHR drift!)
   logic [GHR_BITS-1:0]    arch_ghr;
   logic [PHR_BITS-1:0]    arch_phr;
-  logic [RAS_BITS-1:0]    arch_ras_sp;
-  logic [31:0]            arch_ras_tos_val;
+  ras_t                   arch_ras_q;
   logic [BR_TAG_BITS-1:0] arch_br_alloc_ptr;
 
   typedef struct packed {
@@ -381,8 +406,6 @@ module bpu (
     logic [GHR_BITS-1:0]  ghr;
     logic [PHR_BITS-1:0]  phr;
     logic [7:0]           lhist;
-    logic [RAS_BITS-1:0]  ras_sp;
-    logic [31:0]          ras_tos_val;  // Skadron TOS value after this branch
     logic [2:0]           prov;
     logic                 tage_pred;    // provider prediction (for prov_ok & u update)
     logic                 tage_final;   // post use_alt prediction (for allocation gate!)
@@ -400,6 +423,11 @@ module bpu (
 
   localparam int SNAP_W = $bits(br_snap_t);
   (* ram_style = "distributed" *) logic [SNAP_W-1:0] br_snap_mem [0:(1<<BR_TAG_BITS)-1];
+  typedef struct packed {
+    ras_t                 s;            // return stack after this branch
+    logic [RAS_BITS-1:0]  prv;          // top entry before it
+  } br_ras_t;
+  (* ram_style = "distributed" *) logic [$bits(br_ras_t)-1:0] br_ras_mem [0:(1<<BR_TAG_BITS)-1];
   logic [BR_TAG_BITS-1:0] br_alloc_ptr;
 
   // 1-cycle registered EX stage for ITTAGE/use_alt/SC-thresh + 4-entry FIFO for BRAM RMW training
@@ -407,6 +435,7 @@ module bpu (
   br_snap_t ex_snap_q;
 
   wire br_snap_t       ex_snap      = br_snap_t'(br_snap_mem[ex_br.br_tag]);
+  wire br_ras_t        ex_ras       = br_ras_t'(br_ras_mem[ex_br.br_tag]);
   wire [31:0]          ex_br_pc     = ex_snap.br_pc;
   wire [31:0]          ex_br_pc_q   = ex_snap_q.br_pc;
   wire [GHR_BITS-1:0]  ex_ghr       = ex_snap.ghr;
@@ -620,15 +649,15 @@ module bpu (
   );
   sdp_bram_bpu #(.DEPTH(512),  .ADDR_BITS(9),  .DATA_W(45), .INIT_VAL(45'd0)) u_itb1 (
     .clk(clk), .en_a(pre_en), .addr_a(pa_i1_idx), .dout_a(d_i1_e_q),
-    .we_b(we_itb1), .addr_b(ex_i1_idx), .din_b({ex_i1_tag, ex_br_q.target})
+    .we_b(we_itb1), .addr_b(ex_i1_idx), .din_b({ex_i1_tag ^ {13{ex_itb_kill}}, ex_br_q.target})
   );
   sdp_bram_bpu #(.DEPTH(512),  .ADDR_BITS(9),  .DATA_W(45), .INIT_VAL(45'd0)) u_itb2 (
     .clk(clk), .en_a(pre_en), .addr_a(pa_i2_idx), .dout_a(d_i2_e_q),
-    .we_b(we_itb2), .addr_b(ex_i2_idx), .din_b({ex_i2_tag, ex_br_q.target})
+    .we_b(we_itb2), .addr_b(ex_i2_idx), .din_b({ex_i2_tag ^ {13{ex_itb_kill}}, ex_br_q.target})
   );
   sdp_bram_bpu #(.DEPTH(512),  .ADDR_BITS(9),  .DATA_W(45), .INIT_VAL(45'd0)) u_itb3 (
     .clk(clk), .en_a(pre_en), .addr_a(pa_i3_idx), .dout_a(d_i3_e_q),
-    .we_b(we_itb3), .addr_b(ex_i3_idx), .din_b({ex_i3_tag, ex_br_q.target})
+    .we_b(we_itb3), .addr_b(ex_i3_idx), .din_b({ex_i3_tag ^ {13{ex_itb_kill}}, ex_br_q.target})
   );
 
   // --------------------------------------------------------------------------
@@ -737,26 +766,29 @@ module bpu (
   wire        d_i2_hit   = (d_i2_e_q[44:32] == d_i2_tag_q);
   wire        d_i1_hit   = (d_i1_e_q[44:32] == d_i1_tag_q);
   wire [1:0]  d_itb_prov = d_i3_hit ? 2'd3 : d_i2_hit ? 2'd2 : d_i1_hit ? 2'd1 : 2'd0;
+  // A return whose address is not in the return stack is a jump (PUSH / RET, or PUSH / JMP to a function): the tagged tables learn it, and a hit there
+  // wins over the return stack, which then keeps its top. The base table is only for the other indirect branches.
+  wire        d_ret_pop  = d_is_ret && !d_i1_hit && !d_i2_hit && !d_i3_hit;
+  wire [31:0] d_ras_top  = ras_q.adr;
   wire [31:0] d_ind_tgt  = d_i3_hit ? d_i3_e_q[31:0] :
                            d_i2_hit ? d_i2_e_q[31:0] :
-                           d_i1_hit ? d_i1_e_q[31:0] : d_i0_tgt_q;
+                           d_i1_hit ? d_i1_e_q[31:0] : d_is_ret ? d_ras_top : d_i0_tgt_q;
 
-  // 32-Entry Circular Stack RAS prediction & next-SP / Skadron TOS value
-  wire [RAS_BITS-1:0] d_ras_tos_idx  = ras_sp - 5'd1;
-  wire [RAS_BITS-1:0] d_ras_tos_m1   = ras_sp - 5'd2;
-  wire [31:0]         d_ras_top      = ras_mem[d_ras_tos_idx];
-  wire [31:0]         d_ras_top_m1   = ras_mem[d_ras_tos_m1];
-  wire [RAS_BITS-1:0] d_ras_sp_next  = d_is_call ? (ras_sp + 5'd1) :
-                                       d_is_ret  ? (ras_sp - 5'd1) : ras_sp;
-  wire [31:0]         d_ras_tos_next = d_is_call ? d_next_pc :
-                                       d_is_ret  ? d_ras_top_m1 : d_ras_top;
+  // Return stack after the branch in the decode stage
+  wire [RAS_BITS-1:0] ras_dn = ras_below[ras_q.nos];              // the entry two below the top
+  ras_t               d_ras_next;
+  always_comb begin
+    d_ras_next = ras_q;
+    if (d_br_valid && d_is_call)      d_ras_next = '{top: ras_q.nxt, nos: ras_q.top, nxt: ras_q.nxt + 1'b1, adr: d_next_pc};
+    else if (d_br_valid && d_ret_pop) d_ras_next = '{top: ras_q.nos, nos: ras_dn,    nxt: ras_q.nxt,        adr: ras_nos_adr_q};
+  end
 
   assign d_br_tag = br_alloc_ptr;
   assign f1_hist    = ghr[7:0];
-  assign f1_ras_top = d_br_valid ? d_ras_tos_next : d_ras_top;
+  // (without the late tag compare: fetch has followed the stack)
+  assign f1_ras_top = (d_br_valid && d_is_call) ? d_next_pc : (d_br_valid && d_is_ret) ? ras_nos_adr_q : ras_q.adr;
 
-  wire [31:0] d_tgt_if_taken = d_is_ret ? d_ras_top       :
-                               d_is_ind ? d_ind_tgt       : d_direct_target;
+  wire [31:0] d_tgt_if_taken = (d_is_ret || d_is_ind) ? d_ind_tgt : d_direct_target;
   assign d_tgt_taken = d_tgt_if_taken;
   // Parallel target comparisons IN PARALLEL with ITTAGE tag compare & 32b mux
   wire        d_dir_match    = (d_f1_pred_target == d_direct_target);
@@ -765,9 +797,8 @@ module bpu (
   wire        d_i1_match     = (d_f1_pred_target == d_i1_e_q[31:0]);
   wire        d_i2_match     = (d_f1_pred_target == d_i2_e_q[31:0]);
   wire        d_i3_match     = (d_f1_pred_target == d_i3_e_q[31:0]);
-  wire        d_ind_match    = d_i3_hit ? d_i3_match : d_i2_hit ? d_i2_match : d_i1_hit ? d_i1_match : d_i0_match;
-  wire        d_tgt_match    = d_is_ret ? d_ras_match :
-                               d_is_ind ? d_ind_match : d_dir_match;
+  wire        d_ind_match    = d_i3_hit ? d_i3_match : d_i2_hit ? d_i2_match : d_i1_hit ? d_i1_match : d_is_ret ? d_ras_match : d_i0_match;
+  wire        d_tgt_match    = (d_is_ret || d_is_ind) ? d_ind_match : d_dir_match;
 
   always_comb begin
     d_pred_taken  = (d_is_ret || d_is_ind || !d_is_cond) ? 1'b1 : d_cond_taken;
@@ -940,7 +971,12 @@ module bpu (
   wire [GHR_BITS-1:0] tr_ghr        = ex_snap_q.ghr;
   wire [PHR_BITS-1:0] tr_phr        = ex_snap_q.phr;
   wire                ex_train_cond = ex_br_q.valid && !ex_br_q.is_internal && ex_br_q.is_cond;
-  wire                ex_train_itb  = ex_br_q.valid && !ex_br_q.is_internal && ex_br_q.is_ind && !ex_br_q.is_ret;
+  // Returns take part when an entry has predicted them, or when they were wrong and the address was not in the return stack. An entry that was wrong
+  // although the stack knew the address is removed. (al_m0, al_m1 belong to the return in ex_br_q.)
+  wire                ex_ret_known  = ex_br_q.is_ret && (al_m0 || al_m1);
+  wire                ex_itb_kill   = ex_ret_known && ex_br_q.mispredict;
+  wire                ex_train_itb  = ex_br_q.valid && !ex_br_q.is_internal &&
+                                      (ex_br_q.is_ret ? ((ex_snap_q.itb_prov != 2'd0) || (ex_br_q.mispredict && !ex_ret_known)) : ex_br_q.is_ind);
 
   assign ex_i0_idx = itb0_idx(ex_br_pc_q);
   assign ex_i1_idx = itb1_idx(ex_br_pc_q, tr_ghr, tr_phr);
@@ -971,10 +1007,17 @@ module bpu (
         if      (ip == 2'd1) begin itb1_u_we = 1'b1; itb1_u_wd = 1'b1; end
         else if (ip == 2'd2) begin itb2_u_we = 1'b1; itb2_u_wd = 1'b1; end
         else if (ip == 2'd3) begin itb3_u_we = 1'b1; itb3_u_wd = 1'b1; end
+      end else if (ex_itb_kill) begin
+        case (ip)
+          2'd1:    begin we_itb1 = 1'b1; itb1_u_we = 1'b1; end
+          2'd2:    begin we_itb2 = 1'b1; itb2_u_we = 1'b1; end
+          2'd3:    begin we_itb3 = 1'b1; itb3_u_we = 1'b1; end
+          default: ;
+        endcase
       end else begin
         // Provider update w/ 1-hit hysteresis (cold miss clears u first; 2nd miss overwrites target!)
         case (ip)
-          2'd0: we_itb0 = 1'b1;
+          2'd0: we_itb0 = !ex_br_q.is_ret;
           2'd1: begin itb1_u_we = 1'b1; itb1_u_wd = 1'b0; if (!ex_i1_u) we_itb1 = 1'b1; end
           2'd2: begin itb2_u_we = 1'b1; itb2_u_wd = 1'b0; if (!ex_i2_u) we_itb2 = 1'b1; end
           default: begin itb3_u_we = 1'b1; itb3_u_wd = 1'b0; if (!ex_i3_u) we_itb3 = 1'b1; end
@@ -998,6 +1041,7 @@ module bpu (
   end
 
   wire br_snap_t ret_snap = br_snap_t'(br_snap_mem[ret_br_tag]);
+  wire br_ras_t  ret_ras  = br_ras_t'(br_ras_mem[ret_br_tag]);
   wire br_post_t ret_post = br_post_t'(br_post_mem[ret_br_tag]);
 
 `ifdef SIMULATION
@@ -1005,6 +1049,7 @@ module bpu (
   initial begin
     for (i_init = 0; i_init < (1<<BR_TAG_BITS); i_init++) begin
       br_snap_mem[i_init] = '0;
+      br_ras_mem[i_init]  = '0;
       br_post_mem[i_init] = 5'd0;
     end
     for (i_init = 0; i_init < 64; i_init++) begin
@@ -1032,8 +1077,6 @@ module bpu (
         ghr:         ghr,
         phr:         phr,
         lhist:       d_lhist_raw,
-        ras_sp:      d_br_valid ? d_ras_sp_next  : ras_sp,
-        ras_tos_val: d_br_valid ? d_ras_tos_next : d_ras_top,
         prov:        d_prov,
         tage_pred:   d_prov_pred,
         tage_final:  d_tage_final,
@@ -1081,11 +1124,14 @@ module bpu (
       ex_snap_q         <= '0;
       ghr               <= '0;
       phr               <= '0;
-      ras_sp            <= '0;
+      ras_q             <= '{top: '0, nos: '0, nxt: RAS_BITS'(1), adr: 32'h0001_0000};
+      ras_nos_adr_q     <= 32'h0001_0000;
+      al_v_q            <= 1'b0;
+      al_more_q         <= 1'b0;
+      al2_q             <= 1'b0;
       arch_ghr          <= '0;
       arch_phr          <= '0;
-      arch_ras_sp       <= '0;
-      arch_ras_tos_val  <= 32'h0001_0000;
+      arch_ras_q        <= '{top: '0, nos: '0, nxt: RAS_BITS'(1), adr: 32'h0001_0000};
       arch_br_alloc_ptr <= '0;
       ftb_val0          <= '0;
       ftb_val1          <= '0;
@@ -1258,10 +1304,22 @@ module bpu (
       if (ret_br_valid) begin
         arch_ghr          <= (ret_post.is_cond && !ret_post.is_internal) ? {ret_snap.ghr[GHR_BITS-2:0], ret_post.taken} : ret_snap.ghr;
         arch_phr          <= (ret_post.phr_en  && !ret_post.is_internal) ? {ret_snap.phr[PHR_BITS-2:0], ret_post.pbit}  : ret_snap.phr;
-        arch_ras_sp       <= ret_snap.ras_sp;
-        arch_ras_tos_val  <= ret_snap.ras_tos_val;
+        arch_ras_q        <= ret_ras.s;
         arch_br_alloc_ptr <= ret_br_tag + 5'd1;
       end
+
+      // Alignment of the return stack
+      al_v_q    <= redirect_valid && (bpu_arch_restore ? sys_redir : (ex_misp_now && ex_br.is_ret && !ex_br.is_internal));
+      al_sys_q  <= bpu_arch_restore;
+      al_undo_q <= !bpu_arch_restore && (ex_snap.itb_prov == 2'd0);
+      al_tgt_q  <= redirect_pc;
+      al_prv_q  <= ex_ras.prv;
+      if (ex_misp_now) al_tag_q <= ex_br.br_tag;
+      al_more_q <= al_v_q && !al_m0 && al_m1 && !ex_misp_now && !bpu_arch_restore;
+      al2_q     <= ((al_v_q && (al_m0 || !al_m1)) || al_more_q) && !ex_misp_now && !bpu_arch_restore;
+      al2_sys_q <= al_v_q ? al_sys_q : al2_sys_q;
+      // (that return may have been retired already, or is retired in this very clock)
+      if (al2_q && (al2_sys_q || (arch_br_alloc_ptr == (al_tag_q + 5'd1)) || (ret_br_valid && (ret_br_tag == al_tag_q)))) arch_ras_q <= ras_q;
 
       // Invalidate loop_spec_valid on brand-new BRAM loop allocation
       if (lp_alloc_now) loop_spec_valid[pb_lidx] <= 1'b0;
@@ -1270,13 +1328,15 @@ module bpu (
       if (bpu_arch_restore) begin
         ghr                               <= arch_ghr;
         phr                               <= arch_phr;
-        ras_sp                            <= arch_ras_sp;
+        ras_q                             <= arch_ras_q;
+        ras_nos_adr_q                     <= ras_rd;
         br_alloc_ptr                      <= arch_br_alloc_ptr;
         loop_spec_valid                   <= '0; // instant exact resync to BRAM arch_iter!
       end else if (ex_misp_now) begin
         ghr                               <= ex_ghr_next;
         phr                               <= ex_phr_next;
-        ras_sp                            <= ex_snap.ras_sp;
+        ras_q                             <= ex_ras.s;
+        ras_nos_adr_q                     <= ras_rd;
         br_alloc_ptr                      <= ex_br.br_tag + 5'd1;
         if (!ex_br.is_internal && ex_br.is_cond && ex_snap.loop_hit) begin
           loop_spec_valid[ex_snap.loop_slot] <= !ex_snap.loop_used;
@@ -1290,21 +1350,24 @@ module bpu (
             ghr <= {ghr[GHR_BITS-2:0], d_pred_taken};
             if (d_loop_hit) loop_spec_valid[d_lidx] <= 1'b1;
           end
-          if (d_is_call) begin
-            ras_sp          <= ras_sp + 5'd1;
-          end else if (d_is_ret) begin
-            ras_sp          <= ras_sp - 5'd1;
-          end
+        end
+        if (d_br_valid && d_is_call) begin
+          ras_q             <= d_ras_next;
+          ras_nos_adr_q     <= ras_q.adr;
+        end else if ((d_br_valid && d_is_ret) ? d_ret_pop : ((al_v_q && (al_m0 || al_m1)) || al_more_q)) begin
+          ras_q             <= '{top: ras_q.nos, nos: ras_dn, nxt: ras_q.nxt, adr: ras_nos_adr_q};
+          ras_nos_adr_q     <= ras_rd;
+        end else if (al_v_q && al_undo_q) begin
+          ras_q             <= '{top: al_prv_q, nos: ras_q.top, nxt: ras_q.nxt, adr: ras_rd};
+          ras_nos_adr_q     <= ras_q.adr;
         end
       end
 
-      // Flush FTB & RAS ONLY on true CS/CR3/mode switch; SMC/INVLPG/CLTS wipes FTB only (preserves RAS!)
+      // Flush the FTB on a CR0/CR4 write and after changes of code (the return stack stays)
       if (bpu_flush) begin
         ftb_val0     <= '0;
         ftb_val1     <= '0;
         ftb_tr_v_q   <= 1'b0;
-        ras_sp       <= '0;
-        arch_ras_sp  <= '0;
       end else if (bpu_ftb_flush) begin
         ftb_val0     <= '0;
         ftb_val1     <= '0;
@@ -1313,15 +1376,19 @@ module bpu (
     end
   end
 
-  // Writes of the return stack (one port: a restored top, or the return address of a call) and of the training queue
-  logic                ras_we;
-  logic [RAS_BITS-1:0] ras_wa;
-  logic [31:0]         ras_wd;
+  // Return stack: read port (the entry below the new second entry; after a return that was a jump, its old top), one entry written per call
+  logic [RAS_BITS-1:0] ras_ra;
+  always_comb begin
+    ras_ra = ras_dn;
+    if      (bpu_arch_restore)                                 ras_ra = arch_ras_q.nos;
+    else if (ex_misp_now)                                      ras_ra = ex_ras.s.nos;
+    else if (al_v_q && al_undo_q && !al_m0 && !al_m1)          ras_ra = al_prv_q;
+  end
+  assign ras_rd = ras_mem[ras_ra];
+
+  // Training queue
   tr_item_t            tr_new;
   always_comb begin
-    ras_we = !rst && (bpu_arch_restore || ex_misp_now || (d_br_valid && d_is_call));
-    ras_wa = bpu_arch_restore ? arch_ras_sp - 5'd1 : ex_misp_now ? ex_snap.ras_sp - 5'd1 : ras_sp;
-    ras_wd = bpu_arch_restore ? arch_ras_tos_val   : ex_misp_now ? ex_snap.ras_tos_val   : d_next_pc;
     tr_new = '{
       pc:           ex_br_pc_q,
       taken:        ex_br_q.taken,
@@ -1340,7 +1407,14 @@ module bpu (
     };
   end
   always_ff @(posedge clk) begin
-    if (ras_we) ras_mem[ras_wa] <= ras_wd;
+    if (d_br_valid && d_is_call) begin
+      ras_mem[ras_q.nxt]   <= d_next_pc;
+      ras_below[ras_q.nxt] <= ras_q.top;
+    end
+    // Snapshot of the return stack after a branch in the decode stage, or the aligned stack for the return that was wrong. (When a branch is there
+    // already, the return keeps its old snapshot: the committed state comes from the younger branch soon.)
+    if ((d_snap_req && !ex_misp_now && !bpu_arch_restore) || (al2_q && !d_uc_br))
+      br_ras_mem[(al2_q && !d_uc_br) ? al_tag_q : br_alloc_ptr] <= {d_ras_next, ras_q.top};
     if (ex_train_cond && (tr_cnt < 3'd4)) tr_fifo[tr_tail] <= TR_W'(tr_new);
   end
 
@@ -1348,4 +1422,12 @@ module bpu (
   `include "perf_probe_bpu.svh"
 `endif
 
+
+`ifdef SIMULATION
+  // The alignment changes the return stack in a clock in which no branch can be in the decode stage, and shares the write port of the snapshots
+  always_ff @(posedge clk) if (!rst) begin
+    if (al_v_q && d_br_valid) $fatal(1, "bpu: a branch in the decode stage one clock after a redirect");
+    if (al2_q && d_snap_req && !d_uc_br) $fatal(1, "bpu: a branch of the decoder right after a redirect");
+  end
+`endif
 endmodule

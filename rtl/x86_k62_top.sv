@@ -220,7 +220,7 @@ module x86_k62_top #(
   logic [3:0]         bpu_f1_pred_end_off;
   logic               bpu_pre_en;
   logic [31:0]        bpu_pre_pc;
-  logic               bpu_d_br_valid, bpu_d_snap_req, bpu_d_ftb_ok, bpu_d_ftb_clear;
+  logic               bpu_d_br_valid, bpu_d_uc_br, bpu_d_snap_req, bpu_d_ftb_ok, bpu_d_ftb_clear;
   logic [31:0]        bpu_d_br_pc, bpu_d_fetch_pc;
   logic [3:0]         bpu_d_br_end_off;
   logic               bpu_d_is_cond, bpu_d_is_call, bpu_d_is_ret, bpu_d_is_ind;
@@ -246,7 +246,7 @@ module x86_k62_top #(
   logic [18:0]        l1i_meta_wd;
   logic [31:5]        l1i_miss_line, l1i_evict_line;
   wire                smc_any_snoop_pulse = smc_inval_pulse || ev_snoop_hit;
-  logic               bpu_mode_flush, bpu_arch_restore, ret_br_valid;
+  logic               bpu_mode_flush, bpu_arch_restore, bpu_sys_redir, ret_br_valid;
   logic [BR_TAG_BITS-1:0] ret_br_tag;
 
   // L1I/L1D <-> L2 URAM Cache
@@ -755,6 +755,9 @@ module x86_k62_top #(
     .f1_hist(bpu_hist),
     .f1_ras_top(bpu_ras_top),
     .bpu_arch_restore(bpu_arch_restore),
+    .sys_redir(bpu_sys_redir),
+    .redirect_valid(redirect_valid),
+    .redirect_pc(redirect_pc),
     .ret_br_valid(ret_br_valid),
     .ret_br_tag(ret_br_tag),
     .f1_pc(bpu_f1_pc),
@@ -766,6 +769,7 @@ module x86_k62_top #(
     .pre_pc(bpu_pre_pc),
     .d_br_valid(bpu_d_br_valid),
     .d_snap_req(bpu_d_snap_req),
+    .d_uc_br(bpu_d_uc_br),
     .d_ftb_ok(bpu_d_ftb_ok),
     .d_ftb_clear(bpu_d_ftb_clear),
     .d_br_pc(bpu_d_br_pc),
@@ -1184,6 +1188,7 @@ module x86_k62_top #(
     .bpu_pre_pc(bpu_pre_pc),
     .bpu_d_br_valid(bpu_d_br_valid),
     .bpu_d_snap_req(bpu_d_snap_req),
+    .bpu_d_uc_br(bpu_d_uc_br),
     .bpu_d_ftb_ok(bpu_d_ftb_ok),
     .bpu_d_ftb_clear(bpu_d_ftb_clear),
     .bpu_d_br_pc(bpu_d_br_pc),
@@ -1251,6 +1256,7 @@ module x86_k62_top #(
     .uc_ctx_switch_out(uc_ctx_switch),
     .bpu_mode_flush_out(bpu_mode_flush),
     .bpu_arch_restore_out(bpu_arch_restore),
+    .sys_redir_out(bpu_sys_redir),
     .ret_br_valid_out(ret_br_valid),
     .ret_br_tag_out(ret_br_tag),
     .lsu_flush_rng(lsu_flush_rng),

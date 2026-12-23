@@ -81,6 +81,7 @@ module fetch_decode #(
   output logic [31:0]                      bpu_pre_pc,
   output logic                             bpu_d_br_valid,
   output logic                             bpu_d_snap_req,
+  output logic                             bpu_d_uc_br,
   output logic                             bpu_d_ftb_ok,
   output logic                             bpu_d_ftb_clear,
   output logic [31:0]                      bpu_d_br_pc,
@@ -602,6 +603,7 @@ module fetch_decode #(
   // Shared BPU Decode Port: 0-LUT FF-driven from uc_f2_br_* (zero BRAM DOUT on BPU path!)
   assign bpu_d_br_valid       = uc_f2_valid ? (!redirect_valid && uc_f2_has_br)
                                             : (d2_bpu_active && d2_br.br_valid);
+  assign bpu_d_uc_br          = uc_f2_valid && uc_f2_has_br;
   assign bpu_d_snap_req       = uc_f2_valid ? (!redirect_valid && uc_f2_has_br)
                                             : (d2_bpu_active && (d2_br.br_valid || (d2_p0.valid && (d2_p0.pfx_rep || d2_p0.pfx_f2))));
   // The group in D2 has bytes of a line with changing code
