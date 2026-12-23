@@ -141,8 +141,11 @@ module l2_uram_cache (
   wire i_rq  = i_req && !scrub_q;
   wire d_flk = in_fill(d_addr[17:5]);
   wire i_flk = in_fill(i_addr[17:5]);
-  wire d_lk  = in_pipe(d_addr[17:5]) || d_flk || (wb_v_q && (wb_a_q == d_addr)) || (pw_v_q && (pw_a_q[17:5] == d_addr[17:5]));
-  wire i_lk  = in_pipe(i_addr[17:5]) || i_flk || (wb_v_q && (wb_a_q == i_addr)) || (pw_v_q && (pw_a_q[17:5] == i_addr[17:5]));
+  wire d_ipl = in_pipe(d_addr[17:5]);
+  wire d_lk  = d_ipl || d_flk || (wb_v_q && (wb_a_q == d_addr)) || (pw_v_q && (pw_a_q[17:5] == d_addr[17:5]));
+  // (a write-back that is just being taken counts too: a read of the L1I that starts now would be answered behind it with the old line)
+  wire i_lk  = in_pipe(i_addr[17:5]) || i_flk || (wb_v_q && (wb_a_q == i_addr)) || (pw_v_q && (pw_a_q[17:5] == i_addr[17:5])) ||
+               (d_req && d_wr && !i_first && (d_addr[17:5] == i_addr[17:5]));
   wire w_lk  = in_pipe(pw_a_q[17:5]) || in_fill(pw_a_q[17:5]) || (wb_v_q && (wb_a_q == pw_a_q));
   wire p_lk  = in_pipe(p_a_q[17:5])  || in_fill(p_a_q[17:5])  || (wb_v_q && (wb_a_q == p_a_q)) || (pw_v_q && (pw_a_q[17:5] == p_a_q[17:5]));
 
@@ -158,7 +161,7 @@ module l2_uram_cache (
   wire       w_rdy  = pw_v_q && !w_bsy_q && !w_lk_q;
   wire       go_w   = !go_d && !go_i && w_rdy;
   wire       go_p   = !go_d && !go_i && !w_rdy && p_v_q && p_room && !i_first;
-  wire       pw_new = d_req && d_wr && !pw_v_q && !i_first && !scrub_q;                 // write-back of the L1D is taken
+  wire       pw_new = d_req && d_wr && !pw_v_q && !i_first && !scrub_q && !d_ipl;       // write-back of the L1D is taken (not while its set is looked up)
   wire       in_d   = go_d && !d_lk_q && !d_lk;                      // the request itself (not a touch) enters
   wire       in_i   = go_i && !i_lk_q && !i_lk;
   wire       in_w   = go_w && !w_lk;
@@ -285,7 +288,7 @@ module l2_uram_cache (
 
   // The line that arrives answers the L1 that waits for it, unless a newer version waits in the posted write (then the request is looked up behind it)
   wire [31:5] f_ha    = f_a_q[f_hd_q[1:0]];
-  wire        f_newer = pw_v_q && (pw_a_q == f_ha);
+  wire        f_newer = (pw_v_q && (pw_a_q == f_ha)) || (d_req && d_wr && (d_addr == f_ha));
   wire        fill_dm_c = rdv_c && d_rq && (d_addr == f_ha) && !f_newer;
   wire        fill_im_c = rdv_c && i_rq && (i_addr == f_ha) && !f_newer;
   assign d_ack     = d_wack_q || fill_dm_q || (!s3_q.i && (s3_rhit || s3_pfm));
@@ -366,7 +369,7 @@ module l2_uram_cache (
     uram_wa2_q <= rdv_c ? f_ha[17:5] : pw_a_q[17:5];
     uram_wa3_q <= rdv_c ? f_ha[17:5] : pw_a_q[17:5];
     uram_wd_q  <= rdv_c ? mem_rdata : pw_d_q;
-    if (pw_new) begin
+    if (!pw_v_q) begin                   // (whether it is one is decided by pw_v_q)
       pw_a_q <= d_addr;
       pw_d_q <= d_wdata;
     end

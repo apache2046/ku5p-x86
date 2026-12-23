@@ -252,7 +252,8 @@ module l1d_cache (
                                       ((state == DC_IDLE) ||
                                        ((state == DC_REFILL_WR) && !(miss_is_sgb_q && (miss_sg_q == sg_hd_q)) &&
                                         (sgb_line_q[14:5] != miss_addr_q[14:5])));
-  wire                 st_rep_s0   = st_rep_q && !sg_v_q[sg_tl_q] && !st_s1_v_q && (state == DC_IDLE);
+  // (not while the port reads the tags for the oldest line of the SGB: the replayed store would be compared with the tags of another set)
+  wire                 st_rep_s0   = st_rep_q && !sg_v_q[sg_tl_q] && !st_s1_v_q && (state == DC_IDLE) && !sgb_probe_s0;
   wire                 pf_probe_s0 = l1pf_pend_v_q && !sys_use_l1d_in && !pf_s1_v_q && !sgb_want &&
                                      (((state == DC_REFILL_WR) && !miss_is_pf_q &&
                                        (l1pf_pend_addr_q[14:5] != miss_addr_q[14:5])) ||
