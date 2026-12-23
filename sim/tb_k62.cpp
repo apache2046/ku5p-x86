@@ -663,7 +663,7 @@ int main(int argc, char** argv) {
     uint32_t st_c_hb      = dut->dbg_st_commit_hi_be;
 
     bool io_ack_now = dut->ext_io_ack != 0;
-    struct { bool pv, pw, rq, mq, mw; uint32_t pa, pd, line, row, ma, md; uint8_t pbe, mbe; } cn = { dut->ext_lfb_v != 0, dut->ext_lfb_win != 0, dut->ext_lfb_rreq != 0, dut->ext_mmio_req != 0, dut->ext_mmio_wr != 0,
+    struct { bool pv, pw, pe, rq, mq, mw; uint32_t pa, pd, line, row, ma, md; uint8_t pbe, mbe; } cn = { dut->ext_lfb_v != 0, dut->ext_lfb_win != 0, dut->ext_lfb_eng != 0, dut->ext_lfb_rreq != 0, dut->ext_mmio_req != 0, dut->ext_mmio_wr != 0,
       dut->ext_lfb_addr, dut->ext_lfb_wdata, dut->ext_lfb_rline, dut->ext_lfb_rrow, dut->ext_mmio_addr, dut->ext_mmio_wdata, (uint8_t)dut->ext_lfb_be, (uint8_t)dut->ext_mmio_be };
 
     dut->clk = 1;
@@ -674,7 +674,7 @@ int main(int argc, char** argv) {
         if (io_rd_now) card.io_rd(io_port_now);                // (the side effect of the read)
         if (io_wr_now) card.io_wr(io_port_now, io_wdata_now);
       }
-      card.step(cn.pv, cn.pw, cn.pa, cn.pd, cn.pbe, cn.rq, cn.line, cn.row, cn.mq, cn.mw, cn.ma, cn.md, cn.mbe);
+      card.step(cn.pv, cn.pw, cn.pe, cn.pa, cn.pd, cn.pbe, cn.rq, cn.line, cn.row, cn.mq, cn.mw, cn.ma, cn.md, cn.mbe);
     }
     if (dut->pmu_l1d_miss_cyc)  pmu_l1d_miss++;
     if (dut->pmu_hum_hit)       pmu_hum_hit++;

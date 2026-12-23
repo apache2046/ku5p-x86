@@ -64,6 +64,9 @@ module x86_k62_top #(
   // Writes into the window at A0000-BFFFF go the same way while ext_win_en (ext_lfb_win: this is one, address bits 16-2); order is kept
   input  logic         ext_win_en = 1'b0,
   output logic         ext_lfb_win,
+  // ... and writes to the registers of the card's drawing engine (ext_lfb_tag's 64 MB + 16 MB, 64 KB; address bits 15-2) while ext_eng_en
+  input  logic         ext_eng_en = 1'b0,
+  output logic         ext_lfb_eng,
   // Line reads of the LFB window (lfb_rbuf): a pulse after the posted writes before it, then 4 rows of 8 bytes, beginning with ext_lfb_rrow
   input  logic         ext_lfb_rd_en = 1'b0,
   output logic         ext_lfb_rreq,
@@ -545,13 +548,14 @@ module x86_k62_top #(
   wire [31:0] a20_mask = {11'h7FF, ~ext_a20m, 20'hFFFFF};
 
   // Mux LSU & sys_unit onto External MMIO Bus (mutually exclusive: sys_unit only runs when LSU drained!)
-  logic lsu_lfb_post_v, lsu_lfb_post_win;
+  logic lsu_lfb_post_v, lsu_lfb_post_win, lsu_lfb_post_eng;
   always_ff @(posedge clk) begin
     ext_lfb_v     <= lsu_lfb_post_v && !rst;
     ext_lfb_addr  <= lsu_mmio_addr[21:2];
     ext_lfb_wdata <= lsu_mmio_wdata;
     ext_lfb_be    <= lsu_mmio_be;
     ext_lfb_win   <= lsu_lfb_post_win;
+    ext_lfb_eng   <= lsu_lfb_post_eng;
   end
   // Read buffer of the frame buffer. Any other access to a device can change the video memory
   logic        lfb_rd_req, lfb_rd_hit, lfb_rd_busy, lfb_rd_wait, rob_has_sys;
@@ -559,8 +563,8 @@ module x86_k62_top #(
   lfb_rbuf u_lfb_rbuf (
     .clk(clk), .rst(core_rst),
     .rd_req(lfb_rd_req), .rd_addr(lsu_mmio_addr[21:2]), .rd_hit(lfb_rd_hit), .rd_data(lfb_rd_data), .busy(lfb_rd_busy), .wait_first(lfb_rd_wait),
-    .wr_v(ext_lfb_v && !ext_lfb_win), .wr_addr(ext_lfb_addr), .wr_data(ext_lfb_wdata), .wr_be(ext_lfb_be),
-    .inval(ext_mmio_req || io_rd || io_wr || !ext_lfb_en || (ext_lfb_v && ext_lfb_win)),
+    .wr_v(ext_lfb_v && !ext_lfb_win && !ext_lfb_eng), .wr_addr(ext_lfb_addr), .wr_data(ext_lfb_wdata), .wr_be(ext_lfb_be),
+    .inval(ext_mmio_req || io_rd || io_wr || !ext_lfb_en || (ext_lfb_v && (ext_lfb_win || ext_lfb_eng))),
     .ln_req(ext_lfb_rreq), .ln_line(ext_lfb_rline), .ln_row(ext_lfb_rrow), .ln_v(ext_lfb_rv), .ln_d(ext_lfb_rdata)
   );
   assign ext_mmio_req   = sys_mem_mmio_req ? 1'b1          : lsu_mmio_req;
@@ -1588,6 +1592,8 @@ module x86_k62_top #(
     .lfb_post_v(lsu_lfb_post_v),
     .win_en(ext_win_en),
     .lfb_post_win(lsu_lfb_post_win),
+    .eng_en(ext_eng_en),
+    .lfb_post_eng(lsu_lfb_post_eng),
     .lfb_rd_en(ext_lfb_rd_en),
     .lfb_rd_req(lfb_rd_req),
     .lfb_rd_hit(lfb_rd_hit),

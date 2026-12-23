@@ -135,6 +135,9 @@ module lsu (
   // Writes into the window at A0000-BFFFF: posted the same way while win_en (lfb_post_win: this is one)
   input  logic                             win_en,
   output logic                             lfb_post_win,
+  // Writes to the registers of the drawing engine (lfb_tag's 64 MB + 16 MB; not the ports of the VGA and the streams processor there): while eng_en
+  input  logic                             eng_en,
+  output logic                             lfb_post_eng,
   input  logic [31:0]                      mmio_rdata,
   // Reads of the LFB window (lfb_rbuf; one clock, answered by a hit or not): these need not wait for the commit, only for the older
   // accesses of other device addresses (rob_has_sys: an instruction for the system unit is in the ROB) and older stores to their bytes
@@ -231,6 +234,7 @@ module lsu (
     logic                 is_mmio;  // 1 -> uncached MMIO store (drains to mmio_* instead of L1D!)
     logic                 is_lfb;   // 1 -> MMIO store inside the LFB window (from the registered address; stable long before commit)
     logic                 is_win;   // 1 -> ... inside the window at A0000-BFFFF
+    logic                 is_eng;   // 1 -> ... a register of the drawing engine
     logic [7:0]           pc_hash;  // store PC hash (Store-Set Wait Table match)
   } sq_entry_t;
 
@@ -399,8 +403,10 @@ module lsu (
   wire               sq_h_same_line  = !sq_h_is_mmio && sq[sq_h].crosses && (sq[sq_h].addr[4:2] != 3'b111);
   wire               sq_h_line_cross = sq[sq_h].crosses && (sq_h_is_mmio || (sq[sq_h].addr[4:2] == 3'b111));
   wire               sq_h_win        = sq[sq_h].is_win && win_en;
-  wire               sq_h_post       = (sq[sq_h].is_lfb && lfb_en) || sq_h_win;      // leaves without waiting for an answer
+  wire               sq_h_eng        = sq[sq_h].is_eng && eng_en;
+  wire               sq_h_post       = (sq[sq_h].is_lfb && lfb_en) || sq_h_win || sq_h_eng;      // leaves without waiting for an answer
   assign             lfb_post_win    = sq_h_win;
+  assign             lfb_post_eng    = sq_h_eng;
   // A device write keeps its request until the answer. Early frame buffer reads use the same bus; one that has begun before the address of the write was
   // known (it will be repeated) still sends its later doublewords. So the write first holds them back (dev_st_q), then starts: nothing interrupts it.
   logic              dev_st_q;
@@ -1277,6 +1283,8 @@ module lsu (
       // Page-crossing stores keep the acknowledged path (their second half may leave the LFB window)
       for (int s = 0; s < SQ_SIZE; s++) begin
         sq[s].is_win <= sq[s].addr_ready && !sq[s].page_cross && (sq[s].addr[31:17] == 15'h0005);
+        sq[s].is_eng <= sq[s].addr_ready && !sq[s].page_cross && (sq[s].addr[31:26] == lfb_tag[11:6]) && (sq[s].addr[25:16] == 10'h100) &&
+                        (sq[s].addr[15:8] != 8'h83) && (sq[s].addr[15:7] != 9'h103);
         sq[s].is_lfb <= sq[s].addr_ready && !sq[s].page_cross && (sq[s].addr[31:22] == lfb_tag[11:2]) && (lfb_4m || (sq[s].addr[21:20] == lfb_tag[1:0]));
       end
       l1i_f1_req_q     <= l1i_f1_req_in;
