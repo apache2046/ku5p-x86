@@ -519,14 +519,16 @@ module lsu (
 
   // Exact 100% Oldest-First 16-entry LQ Picker (1-LUT6 lq_can_issue + 2-LUT circular head picker!)
   // (no committed store is left then: mmio_rob_head_v was made with sq_empty, and nothing retires before the read at the ROB head is done)
-  wire mm_common = !mmio_ld_busy_q && !s1_valid && !mb_active && mmio_rob_head_v;
+  // The permission of the back end (mmio_rob_head_v) is looked at behind the choice of the load (s0_hold): it would be the start of the longest ways here, and
+  // only device reads need it. One that is chosen without it stays: lq_athd_q was made with the permission of the last clock, so this lasts one clock.
+  wire mm_common = !mmio_ld_busy_q && !s1_valid && !mb_active;
   // Is this load the oldest instruction? Compared a clock ahead: when the number of the oldest one is valid in both clocks, it changes only after that load is
   // done or killed, and a new entry has no address in its first clock.
   logic [LQ_SIZE-1:0] lq_athd_q;
   always_ff @(posedge clk) for (int i = 0; i < LQ_SIZE; i++) lq_athd_q[i] <= mmio_rob_head_v && (lq[i].rob_idx == mmio_rob_head);
 `ifdef SIMULATION
   always_ff @(posedge clk) if (!rst) for (int i = 0; i < LQ_SIZE; i++)
-    if (lq[i].valid && lq[i].addr_ready && !lq[i].done && lq[i].is_mmio && mm_common && lq_drdy_q[i] && lq_athd_q[i] && (lq[i].rob_idx != mmio_rob_head))
+    if (lq[i].valid && lq[i].addr_ready && !lq[i].done && lq[i].is_mmio && mm_common && mmio_rob_head_v && lq_drdy_q[i] && lq_athd_q[i] && (lq[i].rob_idx != mmio_rob_head))
       $fatal(1, "lsu: a device read is taken for the oldest instruction");
 `endif
   // (a store whose address has just become known is compared in this clock with the reads already sent: none may leave now)
@@ -585,6 +587,14 @@ module lsu (
       pick_idx = {g_sel, g_i[g_sel]};
     end
   end
+
+  logic [LQ_SIZE-1:0] lq_hold_c;
+  always_comb for (int i = 0; i < LQ_SIZE; i++) lq_hold_c[i] = lq[i].is_mmio && !(lf_common && lf_ok_q[i]) && !mmio_rob_head_v;
+  wire s0_hold = !mb_active && lq_hold_c[pick_idx];
+
+  logic               pf1_v_q;        // second page of the load that left the AGU in the last clock
+  logic [LQ_BITS-1:0] pf1_i_q;
+  logic [19:0]        pf1_q;
 
   // S0: Determine load beat to issue to L1D (uses pre-computed is_q64/max_beat/int_1beat!)
   logic               s0_issue;
@@ -1371,13 +1381,18 @@ module lsu (
           sq[agu_st_sq_idx].is_mmio    <= agu_st_is_mmio;
         end
       end
+      // The number of the second page comes last from the TLB: it is entered a clock later. The first one who reads it is stage S1 of the first beat, two clocks
+      // behind the address; the check of stores looks only at loads that have been sent.
+      pf1_v_q <= agu_ld_en;
+      pf1_i_q <= agu_ld_lq_idx;
+      pf1_q   <= agu_ld_pfn1;
+      if (pf1_v_q) lq[pf1_i_q].pfn1 <= pf1_q;
       if (agu_ld_en) begin
         if (lq[agu_ld_lq_idx].valid && !(flush && rob_fl(flush_rng, lq[agu_ld_lq_idx].rob_idx))) begin
           lq[agu_ld_lq_idx].addr_ready <= agu_ld_valid;
           lq[agu_ld_lq_idx].addr       <= agu_ld_addr;
           lq[agu_ld_lq_idx].addr_hi_p1 <= agu_ld_addr_hi_p1;
           lq[agu_ld_lq_idx].page_cross <= agu_ld_cross;
-          lq[agu_ld_lq_idx].pfn1       <= agu_ld_pfn1;
           lq[agu_ld_lq_idx].must_wait  <= ssit[ssit_li];
           lq[agu_ld_lq_idx].wait_m     <= ssit_wm_c;
           lq[agu_ld_lq_idx].is_q64     <= agu_ld_is_q64;
@@ -1491,7 +1506,7 @@ module lsu (
         end else begin
           s1_valid <= 1'b0;
         end
-      end else if (s0_issue && !(flush && rob_fl(flush_rng, lq[s0_lq_idx].rob_idx))) begin
+      end else if (s0_issue && !s0_hold && !(flush && rob_fl(flush_rng, lq[s0_lq_idx].rob_idx))) begin
         if (s0_is_mmio) begin
           s1_valid           <= 1'b0;
           mmio_ld_busy_q     <= 1'b1;
@@ -1678,7 +1693,7 @@ module lsu (
 `endif
 
 `ifdef SIMULATION
-  always_ff @(posedge clk) if (!rst && s0_issue && !mb_active && lq[pick_idx].is_mmio && !(lf_common && lf_ok_q[pick_idx]) && !sq_empty)
+  always_ff @(posedge clk) if (!rst && s0_issue && !s0_hold && !mb_active && lq[pick_idx].is_mmio && !(lf_common && lf_ok_q[pick_idx]) && !sq_empty)
     $fatal(1, "lsu: a device read starts while a committed store waits");
 `endif
 endmodule
