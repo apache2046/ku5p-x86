@@ -276,12 +276,14 @@ module s3_accel (
     wire        two = op == 3'd6 || op == 3'd7;
     wire [11:0] px_x = two ? dx : cx;
     wire [11:0] px_y = two ? dy : cy;
-    // The line starts of destination and source. The sums behind these multipliers must not go into DSP blocks: of the cascade that Vivado 2025.2 makes of
+    // The line starts of destination and source: registers, formed when the line changes (E_START, E_NEXT). The sums behind them must not go into DSP
+    // blocks: of the cascade that Vivado 2025.2 makes of
     // them the last block adds its unused C input, tied to ones, and every address is one byte too low (seen on the board, bitstream s13; the source is
     // right in every simulation; fpga/dsp_check.tcl, sim/ut/gate.py)
-    (* keep = "true" *) wire [21:0] ln_dst, ln_src;
-    assign ln_dst = 22'(px_y * pitch);
-    assign ln_src = 22'((op == 3'd7 ? {9'd0, cy[2:0]} : cy) * pitch);
+    logic [21:0] ln_dst, ln_src;
+    function automatic logic [21:0] line_at(logic [11:0] y);
+        return 22'(y * pitch);
+    endfunction
     // (this pixel's destination, with the base)
     (* use_dsp = "no" *) wire [21:0] px_dst;
     assign px_dst = ln_dst + px_off(px_x) + {dbase, 20'd0};
@@ -770,6 +772,8 @@ module s3_accel (
                     cx <= {9'd0, destx_distp[2:0]};
                     cy <= {9'd0, desty_axstp[2:0]};
                 end
+                ln_dst <= line_at(two ? desty_axstp[11:0] : cur_y);
+                ln_src <= line_at(op == 3'd7 ? {9'd0, desty_axstp[2:0]} : cur_y);
                 if (op != 3'd1 && op != 3'd2 && op != 3'd6 && op != 3'd7) begin
                     running <= 0;       // (not done here: nothing)
                     st <= E_IDLE;
@@ -1100,6 +1104,8 @@ module s3_accel (
                 cy <= ncy;
                 dx <= ndx;
                 dy <= ndy;
+                ln_dst <= line_at(two ? ndy : ncy);
+                ln_src <= line_at(ncy);
                 sx <= nsx;
                 sy <= nsy;
                 if (done) begin

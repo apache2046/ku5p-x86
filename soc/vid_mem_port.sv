@@ -200,13 +200,18 @@ module vid_mem_port #(
   always_ff @(posedge clk)
     if (rst) begin wt_wp <= 4'd0; wt_vid <= 16'd0; end
     else if (wq_we) begin wt_line[wt_wp] <= wq_wd[304:288]; wt_vid[wt_wp] <= !wq_wd[306]; wt_wp <= wt_wp + 4'd1; end
-  // One address is checked at a time: the line that is needed, else the next prefetch. (A slot is in the FIFO when it is one of the last wq_cnt ones)
-  logic [16:0] ck_ln;
-  logic        ck_dep;
+  // The line that is needed and the next prefetch line are checked. (A slot is in the FIFO when it is one of the last wq_cnt ones)
+  logic [16:0] ck_vl, ck_pf;
+  logic        dep_vl, dep_pf;
   always_comb begin
-    ck_dep = (wo_v && (wo_line == ck_ln)) || (vm_go && (vm_row[18:2] == ck_ln));
-    for (int j = 0; j < 16; j++)
-      if (wt_vid[j] && ({1'b0, 4'(wt_wp - 4'd1 - 4'(j))} < wq_cnt) && (wt_line[j] == ck_ln)) ck_dep = 1'b1;
+    logic in_q;
+    dep_vl = (wo_v && (wo_line == ck_vl)) || (vm_go && (vm_row[18:2] == ck_vl));
+    dep_pf = (wo_v && (wo_line == ck_pf)) || (vm_go && (vm_row[18:2] == ck_pf));
+    for (int j = 0; j < 16; j++) begin
+      in_q = wt_vid[j] && ({1'b0, 4'(wt_wp - 4'd1 - 4'(j))} < wq_cnt);
+      if (in_q && (wt_line[j] == ck_vl)) dep_vl = 1'b1;
+      if (in_q && (wt_line[j] == ck_pf)) dep_pf = 1'b1;
+    end
   end
 
   // --------------------------------------------------------------------------
@@ -263,15 +268,16 @@ module vid_mem_port #(
   assign hold_wr = vr_need && wo_v && (wo_line == vl);
   wire [16:0]  pf_ln   = vl_dir ? (vl_last - 17'(pf_k)) : (vl_last + 17'(pf_k));
   logic        pf_have;                   // (or cannot be read now: skipped)
-  assign ck_ln = vr_need ? vl : pf_ln;
+  assign ck_vl = vl;
+  assign ck_pf = pf_ln;
   always_comb begin
-    pf_have = ck_dep;
+    pf_have = dep_pf;
     for (int i = 0; i < 8; i++) if ((rb_v[i] || rb_p[i]) && (rb_t[i] == pf_ln)) pf_have = 1'b1;
   end
   // the slot that is replaced next must not be on the way
   wire         rb_free = !rb_p[rb_nx];
   wire         rd_ok   = !rq_full && (fly <= 5'd14) && !rst;
-  wire         go_vr   = rd_ok && vr_need && !ck_dep && rb_free;
+  wire         go_vr   = rd_ok && vr_need && !dep_vl && rb_free;
   wire         go_cu   = rd_ok && !go_vr && cu_act;
   wire         go_sc   = rd_ok && !go_vr && !cu_act && sc_act;
   wire         go_ov   = rd_ok && !go_vr && !cu_act && !sc_act && ov_act;
