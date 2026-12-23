@@ -206,8 +206,9 @@ if {$fast_dbg} {
   }
   write_checkpoint -force "${outdir}/post_route.dcp"
 } else {
-  puts ">>> [clock format [clock seconds]] Running place_design (AltSpreadLogic_high)..."
-  place_design -directive AltSpreadLogic_high
+  set place_dir [expr {[info exists ::env(PLACE_DIR)] && $::env(PLACE_DIR) ne "" ? $::env(PLACE_DIR) : "AltSpreadLogic_high"}]
+  puts ">>> [clock format [clock seconds]] Running place_design (${place_dir})..."
+  place_design -directive $place_dir
   write_checkpoint -force "${outdir}/post_place.dcp"
 
   set wns_p [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
