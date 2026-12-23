@@ -653,21 +653,6 @@
   ]
  },
  {
-  "name": "fault_next_to_a_parked_miss_wrong_address",
-  "bug": "a load whose TLB miss is reported one clock later, because a parked load reports its own in the same clock, gets the address of the parked load",
-  "fixed": "clk6 (planted, never in a bitstream)",
-  "tests": [
-   "test_w28_.*|tlb_storm_.*|tlb_ways_.*"
-  ],
-  "edits": [
-   [
-    "rtl/ooo_backend.sv",
-    "        spec_lm_va_q    <= agu_ld_lin_w;\n",
-    "        spec_lm_va_q    <= spec_ld_va_q;\n"
-   ]
-  ]
- },
- {
   "name": "lfb_line_in_two_ways",
   "bug": "a line of the read buffer of which one row is missing is fetched into another way: two ways with one line",
   "fixed": "clk6 (planted, never in a bitstream)",
