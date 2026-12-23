@@ -7,6 +7,7 @@ from ku import *
 N, J = sys.argv[1], int(sys.argv[2]); sets = sys.argv[3].split(','); B = sys.argv[4:]; C = S + '/ck'; sc = []
 for x in sets:
     d, _, p = x.partition('/'); sc += [(d, os.path.basename(f)[:-4]) for f in sorted(glob.glob(f'{C}/{d}/{p or "*"}.ram')) if os.path.exists(f[:-4] + '.regs')]
+if not sc or len(B) < 2: sys.exit(f'nothing to compare: {len(sc)} scenes for {sets}, builds {B} (sets are separated by commas)')
 def run(b, d, s):
     h = f'{C}/h/spd_{b}_{s}.txt'; g = f'{C}/h/spd_{b}_{s}.bin'
     o = subprocess.run([f'{C}/{b}/tb_ckpt', '--ram', f'{C}/{d}/{s}.ram', '--regs', f'{C}/{d}/{s}.regs', '--warm', os.environ.get('WARM', '300000'), '--insns', N, '--det', '--hash-log', h, '--st-bin', g], capture_output=True, text=True).stdout
@@ -31,4 +32,4 @@ with cf.ThreadPoolExecutor(J) as ex:
         print(l, flush=True); nb += bad
         for b in G: R.setdefault((b, d), []).append(G[b])
 for (b, d), x in sorted(R.items()): print(f'{b} vs {B[0]}: {d} geomean {100 * (math.exp(sum(map(math.log, x)) / len(x)) - 1):+.1f}% ({len(x)})')
-print('all writes equal' if not nb else f'{nb} results differ')
+print(f'all writes equal ({len(sc)} scenes)' if not nb else f'{nb} results differ')

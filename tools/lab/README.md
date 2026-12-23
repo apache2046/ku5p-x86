@@ -36,7 +36,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `fpsq.py` | fpsq.py <seconds> [label]: frame rate and the main counters on one line |
 | `fsbox.py` | fsbox.py <tag> [rounds]: DOS boxes on the full screen: open two boxes, switch each to the full screen, switch between them, back to windows; the text of the full screens is compared with the VGA font (any glyph that is not in the  |
 | `gamet.py` | gamet.py <name> <start wait s> <fps seconds> <shots> <command> [keys before measuring ...]: start a program from the DOS box, press keys (kk syntax), measure unique frames, take pictures -> S/apps/_shots/<name>_<i>.png and a sheet |
-| `getd.py` | getd.py <file on D:> <local file>: read the board's disk through my server (image + overlay) and copy one file out |
+| `getd.py` | getd.py <file on D:> <local file>: copy a file of the running guest (through the server, only the blocks that are needed) |
 | `gfile.py` | gfile.py <file on D:>... [--to dir] [--ls dir]: files of the running guest's D: through my UDP server (image plus what the guest has written), reading only the blocks that are needed. As a module: Guest().read('ERAG/ALLRES.TXT') - |
 | `gkey.py` | gkey.py <action>...: actions in a running program: Key+Key \| seconds \| =text (\n = Enter) \| @x,y (click) \| @@x,y (double click) \| !x,y (move only) \| snap:<name> |
 | `gplay.py` | gplay.py <name> <fps seconds> <shots> <action>...: like gkey.py (start command as '=cd \dir\nprog\n'), then measure unique frames and photograph; sheet gsheet.png: board above, reference below |
@@ -63,7 +63,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `pcx2.py` | pcx2.py <dir a> <dir b>: the three sets of Quake screenshots of two runs against each other |
 | `pcxall.py` | pcxall.py <tag>: copy the Quake screenshots (QSHOT) from the board's disk and compare every pixel with those of QEMU |
 | `pcxcmp.py` | pcxcmp.py <refdir> <testdir>: compare PCX screenshots pixel by pixel (palette applied) |
-| `peek.py` | peek.py <file on D: \| C:/...> ...: copy files from the board's disk (read through my server) to resapps/ and show their end |
+| `peek.py` | peek.py <file on D:> ...: copy files from the running guest's D: (through my server, only the needed blocks) to resapps/ and show their end |
 | `picheck.py` | picheck.py: the files Super PI wrote on the running guest's D:, their digits against pi computed on the host (Machin's formula with Python integers) |
 | `pidig.py` | pidig.py: pi_data.txt of Super PI from the board against pi of the host (Chudnovsky series, binary splitting) |
 | `pimon.py` | pimon.py <n> <seconds>: run RUNPI <n> on the board; every few seconds MIPS / IPC (JTAG) and the disk requests of my server |
@@ -94,6 +94,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `start.py` | start.py <bitstream> [--image <img>] [--put <src> <dst on D:>]...: configure the board and boot Windows (it must be shut down, or its disk state is given up). With the direct cable the link goes down when the FPGA is configured: w |
 | `step1.py` | step1.py <bit> <tag> [tests]: start Windows with this bitstream on a fresh copy of the image, picture of the desktop, pixel checks of the drawing engine (firstcheck.py) |
 | `step2.py` | step2.py <tag> [skipdos]: DOS games (dosgames.py), then the Windows games with the same actions each time (wingames.py); from the desktop |
+| `step3.py` | step3.py <bit> <tag> [game,...]: start Windows with the image that holds the Windows games, check that every game's directory and GRUN.EXE are there, then wingames.py |
 | `strip.py` | strip.py [n]: put pictures next to each other: strip.py out.png a.png b.png ... |
 | `suite.py` | suite.py <tag> [diablo] [sc] [mass] [s3]: the board measurements in one go, starting from the desktop (or an open DOS box) |
 | `swapimg.py` | swapimg.py <image> <bitstream> [nodown]: shut Windows down, let my disk server serve another image (with its own overlay), program the board, wait for the desktop |

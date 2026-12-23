@@ -1,4 +1,4 @@
-"""getd.py <file on D:> <local file>: read the board's disk through my server (image + overlay) and copy one file out"""
-import os, subprocess, sys
-env = dict(os.environ, P='8650', MTOOLS_SKIP_CHECK='1'); subprocess.run([sys.executable, '-B', 'pull.py', 'img/peek.img'], env=env, capture_output=True)
-subprocess.run(['mcopy', '-n', '-o', '-i', 'img/peek.img@@314572800', '::/' + sys.argv[1], sys.argv[2]], env=env); os.remove('img/peek.img'); print(open(sys.argv[2], errors='replace').read())
+"""getd.py <file on D:> <local file>: copy a file of the running guest (through the server, only the blocks that are needed)"""
+import sys; sys.path.insert(0, '/tmp/ku5/board/')
+from gfile import Guest
+d = Guest().read(sys.argv[1]); open(sys.argv[2], 'wb').write(d); print(sys.argv[1], len(d), 'bytes'); print(d.decode('latin1').replace('\r', '')[-3000:] if d.count(b'\0') < 4 else '(binary)')
