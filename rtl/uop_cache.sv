@@ -158,6 +158,7 @@ module uop_cache #(
   input  logic                      f1_read_en,     // this line is taken
   input  logic                      f1_data_en,     // read the data (at least when f1_read_en; they are used in the next clock only)
   input  logic [31:0]               f1_pc,
+  input  logic [UC_BITS-3:0]        f1_set [0:3],   // its set (hash_set), a register for each way: 1200 address pins each
   output logic                      f1_hit,
   output logic [31:0]               f1_next_pc,
   output logic                      f1_pred_tkn,
@@ -421,7 +422,10 @@ module uop_cache #(
   endfunction
 
   // Combinational 4-Way F1 Lookup: per-way {tag, meta, pred} LUTRAM -> 1-hot AND-OR way mux
-  wire [SET_BITS-1:0] r_set  = hash_set(f1_pc);
+  wire [SET_BITS-1:0] r_set  = f1_set[0];
+`ifdef SIMULATION
+  always_ff @(posedge clk) for (int w = 0; w < WAYS; w++) if (!rst && (f1_set[w] != hash_set(f1_pc))) $fatal(1, "uop_cache: set %h of way %0d is not that of address %h", f1_set[w], w, f1_pc);
+`endif
   wire [TAG_BITS-1:0] r_tag  = f1_pc[31:SET_BITS];
   wire [SET_BITS-1:0] w_set  = hash_set(wr_start_pc);
   wire [TAG_BITS-1:0] w_tag  = wr_start_pc[31:SET_BITS];
@@ -454,9 +458,9 @@ module uop_cache #(
       tag_m[i] = '0; tagw_m[i] = '0; meta_m[i] = '0; pred_m[i] = '0;
     end
 `endif
-    assign rh[w] = (tag_m[r_set] == {gen, r_tag});
-    assign rm[w] = uc_meta_t'(meta_m[r_set]);
-    assign rp[w] = uc_pred_t'(pred_m[r_set]);
+    assign rh[w] = (tag_m[f1_set[w]] == {gen, r_tag});
+    assign rm[w] = uc_meta_t'(meta_m[f1_set[w]]);
+    assign rp[w] = uc_pred_t'(pred_m[f1_set[w]]);
     // Lines of other (still live) contexts are kept: only never-written/scrubbed ways are free
     assign wv[w] = tw[WTAG_W-1];
     assign wh[w] = (tw == w_hash);
