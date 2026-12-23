@@ -32,6 +32,8 @@ set rtl_files [list \
   ../rtl/fetch_decode.sv \
   ../rtl/sys_unit.sv \
   ../rtl/mmu_tlb.sv \
+  ../rtl/free_ring.sv \
+  ../rtl/free_ring.sv \
   ../rtl/ooo_backend.sv \
   ../rtl/x86_k62_top.sv \
 ]
