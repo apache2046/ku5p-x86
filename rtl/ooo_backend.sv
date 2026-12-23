@@ -3308,6 +3308,61 @@ module ooo_backend #(
 
   assign uq_pop_cnt = disp_cnt;
 
+  // Free places after this clock, clamped to what one clock can use, for 0, 1, 2 or 3 dispatched micro-ops (0 also in a flush: then the heads go back)
+  (* keep = "true" *) logic [2:0] cap_rob_c [0:3], cap_ifl_c [0:3];
+  (* keep = "true" *) logic [1:0] cap_ffl_c [0:3], cap_cfl_c [0:3], cap_fpfl_c [0:3], cap_fpccfl_c [0:3];
+  (* keep = "true" *) logic [3:0] cap_fpcwfl_c, cwp_idle_c;
+  always_comb begin
+    logic [PRF_BITS:0]  t_i, h_i, c_i;
+    logic [FLG_BITS:0]  t_f, h_f, c_f;
+    logic [CF_BITS:0]   t_c, h_c, c_c;
+    logic [FPRF_BITS:0] t_p, h_p, c_p;
+    logic [FPCC_BITS:0] t_q, h_q, c_q;
+    logic [FPCW_BITS:0] t_w, h_w, c_w;
+    logic [ROB_BITS:0]  h_r, t_r, c_r;
+    // the tails with the registers that come back in this clock
+    t_i = int_fl_tail  + (PRF_BITS+1)'(ret_q[0].valid && ret_q[0].prd2_en);
+    t_f = flg_fl_tail; t_c = cf_fl_tail; t_p = fp_fl_tail; t_q = fpcc_fl_tail;
+    t_w = fpcw_fl_tail + (FPCW_BITS+1)'(ret_q[0].valid && ret_q[0].writes_fpcw);
+    for (int k = 0; k < 3; k++) begin
+      t_i = t_i + (PRF_BITS+1)'(ret_q[k].valid && ret_q[k].prd_en);
+      t_f = t_f + (FLG_BITS+1)'(ret_q[k].valid && ret_q[k].writes_flags);
+      t_c = t_c + (CF_BITS+1)'(ret_q[k].valid && ret_q[k].writes_cf);
+      t_p = t_p + (FPRF_BITS+1)'(ret_q[k].valid && ret_q[k].fprd_en);
+      t_q = t_q + (FPCC_BITS+1)'(ret_q[k].valid && ret_q[k].fp_writes_cc);
+    end
+    h_r = rob_head + (ROB_BITS+1)'(ret_cnt);
+    for (int j = 0; j < 4; j++) begin
+      if (j == 0) begin
+        h_i = !do_flush ? int_fl_head  : smc_flush_q ? int_fl_tail  - (PRF_BITS+1)'(PRF_SIZE - ARCH_REGS)      : flush_ckpt_rd.int_fl_head;
+        h_f = !do_flush ? flg_fl_head  : smc_flush_q ? flg_fl_tail  - (FLG_BITS+1)'(FLG_SIZE - 1)              : flush_ckpt_rd.flg_fl_head;
+        h_c = !do_flush ? cf_fl_head   : smc_flush_q ? cf_fl_tail   - (CF_BITS+1)'(CF_SIZE - 1)                : flush_ckpt_rd.cf_fl_head;
+        h_p = !do_flush ? fp_fl_head   : smc_flush_q ? fp_fl_tail   - (FPRF_BITS+1)'(FPRF_SIZE - ARCH_FPREGS)  : flush_ckpt_rd.fp_fl_head;
+        h_q = !do_flush ? fpcc_fl_head : smc_flush_q ? fpcc_fl_tail - (FPCC_BITS+1)'(FPCC_SIZE - 1)            : flush_ckpt_rd.fpcc_fl_head;
+        h_w = !do_flush ? fpcw_fl_head : smc_flush_q ? fpcw_fl_tail - (FPCW_BITS+1)'(CWP_FREE)                 : flush_ckpt_rd.fpcw_fl_head;
+        t_r = !do_flush ? rob_tail     : smc_flush_q ? rob_head                                                : flush_ckpt_rd.rob_tail;
+      end else begin
+        h_i = int_fl_head  + (PRF_BITS+1)'(cum_prd[j-1]);
+        h_f = flg_fl_head  + (FLG_BITS+1)'(cum_flg[j-1]);
+        h_c = cf_fl_head   + (CF_BITS+1)'(cum_cf[j-1]);
+        h_p = fp_fl_head   + (FPRF_BITS+1)'(cum_fprd[j-1]);
+        h_q = fpcc_fl_head + (FPCC_BITS+1)'(cum_fpcc[j-1]);
+        h_w = fpcw_fl_head + (FPCW_BITS+1)'(cum_fpcw[j-1]);
+        t_r = rob_tail     + (ROB_BITS+1)'(j);
+      end
+      c_i = t_i - h_i; c_f = t_f - h_f; c_c = t_c - h_c; c_p = t_p - h_p; c_q = t_q - h_q; c_w = t_w - h_w;
+      c_r = {~h_r[ROB_BITS], h_r[ROB_BITS-1:0]} - t_r;
+      cap_rob_c[j]    = (|c_r[ROB_BITS:2])  ? 3'd4 : {1'b0, c_r[1:0]};
+      cap_ifl_c[j]    = (|c_i[PRF_BITS:3])  ? 3'd7 : c_i[2:0];
+      cap_ffl_c[j]    = (|c_f[FLG_BITS:2])  ? 2'd3 : c_f[1:0];
+      cap_cfl_c[j]    = (|c_c[CF_BITS:2])   ? 2'd3 : c_c[1:0];
+      cap_fpfl_c[j]   = (|c_p[FPRF_BITS:2]) ? 2'd3 : c_p[1:0];
+      cap_fpccfl_c[j] = (|c_q[FPCC_BITS:2]) ? 2'd3 : c_q[1:0];
+      cap_fpcwfl_c[j] = |c_w;
+      cwp_idle_c[j]   = (c_w == (FPCW_BITS+1)'(CWP_FREE));
+    end
+  end
+
   // --------------------------------------------------------------------------
   // 11. 3-Wide In-Order ROB Retirement Logic (with Exact Instruction-Boundary SMC!)
   // --------------------------------------------------------------------------
@@ -5235,13 +5290,12 @@ module ooo_backend #(
       // Stage D2 + Stage E: Pure-FF ret_q[0..2] frees old physical regs into 4-bank FLs,
       // updates arch_rf + aret_*, and computes exact next pure-FF *_cap_q counters (C6)!
       begin
-        logic [PRF_BITS:0]    n_ifl_t, n_ifl_h, n_ifl_cnt;
-        logic [FLG_BITS:0]    n_ffl_t, n_ffl_h, n_ffl_cnt;
-        logic [CF_BITS:0]     n_cfl_t, n_cfl_h, n_cfl_cnt;
-        logic [FPRF_BITS:0]   n_fpfl_t, n_fpfl_h, n_fpfl_cnt;
-        logic [FPCC_BITS:0]   n_fpccfl_t, n_fpccfl_h, n_fpccfl_cnt;
-        logic [FPCW_BITS:0]   n_fpcwfl_t, n_fpcwfl_h, n_fpcwfl_cnt;
-        logic [ROB_BITS:0]    n_rh, n_rt, n_rfree;
+        logic [PRF_BITS:0]    n_ifl_t;
+        logic [FLG_BITS:0]    n_ffl_t;
+        logic [CF_BITS:0]     n_cfl_t;
+        logic [FPRF_BITS:0]   n_fpfl_t;
+        logic [FPCC_BITS:0]   n_fpccfl_t;
+        logic [FPCW_BITS:0]   n_fpcwfl_t;
         logic [3:0]           inc_insns;
         logic [FPRF_BITS-1:0] xchg_s0_v, xchg_si_v;
         n_ifl_t    = int_fl_tail;
@@ -5359,58 +5413,15 @@ module ooo_backend #(
         cnt_retired_insns <= cnt_retired_insns + {28'd0, inc_insns} +
                              {31'd0, (sys_u_flush_fire && !sys_done_faulted && !sys_u_is_exc_intr_q)};
 
-        // C6: Compute exact next heads & tails -> pure-FF clamped *_cap_q!
-        n_rh = rob_head + (ROB_BITS+1)'(ret_cnt);
-        if (do_flush) begin
-          if (smc_flush_q) begin
-            n_ifl_h    = int_fl_tail  - (PRF_BITS+1)'(PRF_SIZE - ARCH_REGS);
-            n_ffl_h    = flg_fl_tail  - (FLG_BITS+1)'(FLG_SIZE - 1);
-            n_cfl_h    = cf_fl_tail   - (CF_BITS+1)'(CF_SIZE - 1);
-            n_fpfl_h   = fp_fl_tail   - (FPRF_BITS+1)'(FPRF_SIZE - ARCH_FPREGS);
-            n_fpccfl_h = fpcc_fl_tail - (FPCC_BITS+1)'(FPCC_SIZE - 1);
-            n_fpcwfl_h = fpcw_fl_tail - (FPCW_BITS+1)'(CWP_FREE);
-            n_rt       = rob_head;
-          end else begin
-            n_ifl_h    = flush_ckpt_rd.int_fl_head;
-            n_ffl_h    = flush_ckpt_rd.flg_fl_head;
-            n_cfl_h    = flush_ckpt_rd.cf_fl_head;
-            n_fpfl_h   = flush_ckpt_rd.fp_fl_head;
-            n_fpccfl_h = flush_ckpt_rd.fpcc_fl_head;
-            n_fpcwfl_h = flush_ckpt_rd.fpcw_fl_head;
-            n_rt       = flush_ckpt_rd.rob_tail;
-          end
-        end else if (disp_accept[0]) begin
-          n_ifl_h    = n_int_fl_head;
-          n_ffl_h    = n_flg_fl_head;
-          n_cfl_h    = n_cf_fl_head;
-          n_fpfl_h   = n_fp_fl_head;
-          n_fpccfl_h = n_fpcc_fl_head;
-          n_fpcwfl_h = n_fpcw_fl_head;
-          n_rt       = rob_tail + (ROB_BITS+1)'(disp_cnt);
-        end else begin
-          n_ifl_h    = int_fl_head;
-          n_ffl_h    = flg_fl_head;
-          n_cfl_h    = cf_fl_head;
-          n_fpfl_h   = fp_fl_head;
-          n_fpccfl_h = fpcc_fl_head;
-          n_fpcwfl_h = fpcw_fl_head;
-          n_rt       = rob_tail;
-        end
-        n_rfree      = {~n_rh[ROB_BITS], n_rh[ROB_BITS-1:0]} - n_rt;
-        n_ifl_cnt    = n_ifl_t    - n_ifl_h;
-        n_ffl_cnt    = n_ffl_t    - n_ffl_h;
-        n_cfl_cnt    = n_cfl_t    - n_cfl_h;
-        n_fpfl_cnt   = n_fpfl_t   - n_fpfl_h;
-        n_fpccfl_cnt = n_fpccfl_t - n_fpccfl_h;
-        n_fpcwfl_cnt = n_fpcwfl_t - n_fpcwfl_h;
-        rob_cap_q    <= (|n_rfree[ROB_BITS:2])        ? 3'd4 : {1'b0, n_rfree[1:0]};
-        ifl_cap_q    <= (|n_ifl_cnt[PRF_BITS:3])      ? 3'd7 : n_ifl_cnt[2:0];
-        ffl_cap_q    <= (|n_ffl_cnt[FLG_BITS:2])      ? 2'd3 : n_ffl_cnt[1:0];
-        cffl_cap_q   <= (|n_cfl_cnt[CF_BITS:2])       ? 2'd3 : n_cfl_cnt[1:0];
-        fpfl_cap_q   <= (|n_fpfl_cnt[FPRF_BITS:2])    ? 2'd3 : n_fpfl_cnt[1:0];
-        fpccfl_cap_q <= (|n_fpccfl_cnt[FPCC_BITS:2])  ? 2'd3 : n_fpccfl_cnt[1:0];
-        fpcwfl_cap_q <= (|n_fpcwfl_cnt);
-        cwp_idle_q   <= (n_fpcwfl_cnt == (FPCW_BITS+1)'(CWP_FREE));
+        // C6: free places after this clock (cap_*_c: for 0..3 dispatched micro-ops; the number of them only selects)
+        rob_cap_q    <= cap_rob_c[disp_cnt];
+        ifl_cap_q    <= cap_ifl_c[disp_cnt];
+        ffl_cap_q    <= cap_ffl_c[disp_cnt];
+        cffl_cap_q   <= cap_cfl_c[disp_cnt];
+        fpfl_cap_q   <= cap_fpfl_c[disp_cnt];
+        fpccfl_cap_q <= cap_fpccfl_c[disp_cnt];
+        fpcwfl_cap_q <= cap_fpcwfl_c[disp_cnt];
+        cwp_idle_q   <= cwp_idle_c[disp_cnt];
         if (|fl_busy) begin
           ifl_cap_q    <= 3'd0;
           ffl_cap_q    <= 2'd0;
