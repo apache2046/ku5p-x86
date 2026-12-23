@@ -620,6 +620,7 @@ module x87_fpu (
     DS_MISC_UNP,
     DS_MISC_FRND,
     DS_MISC,
+    DS_MISC_OUT,
     DS_TRANS,
     DS_SUBNORM, DS_SUB_ROM,
     DS_LUT1,    DS_LUT2,
@@ -700,6 +701,8 @@ module x87_fpu (
                                       (ds_st == DS_MISC_FRND) ? misc_fb_c : misc_rsh_s_c[5:0];
   wire [63:0]         misc_rsh_out  = misc_rsh_in_c >> misc_rsh_am_c;
   wire [6:0]          misc_ma_tz_c  = ctz64_p3(ds_misc_ma_q);
+  logic [63:0]        misc_norm_q, misc_rsh_q;    // the shifters in DS_MISC, for DS_MISC_OUT
+  logic [5:0]         misc_lz_q;
 
   always_comb begin
     logic signed [17:0] sub_unb;
@@ -1017,6 +1020,13 @@ module x87_fpu (
         end
 
         DS_MISC: begin
+          misc_norm_q <= sub_norm;
+          misc_lz_q   <= sub_lz;
+          misc_rsh_q  <= misc_rsh_out;
+          ds_st       <= (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ? DS_IDLE : DS_MISC_OUT;
+        end
+
+        DS_MISC_OUT: begin
           ds_st <= DS_IDLE;
           if (!(flush && rob_fl(flush_rng, ds_meta.rob_idx))) begin
             logic [79:0] mres;
@@ -1042,10 +1052,10 @@ module x87_fpu (
                         (ds_meta.rc == 2'd2) ? (~sa & (g | st)) : 1'b0;
                   mres = inc ? {sa, 15'h3FFF, 64'h8000_0000_0000_0000} : {sa, 79'd0};
                 end else begin
-                  if (ds_misc_imp_q[64] || (sub_norm == 64'd0))
+                  if (ds_misc_imp_q[64] || (misc_norm_q == 64'd0))
                     mres = {sa, 15'(ea_unb + 18'sd16384), 64'h8000_0000_0000_0000};
                   else
-                    mres = {sa, 15'(ea_unb + 18'sd16383), sub_norm};
+                    mres = {sa, 15'(ea_unb + 18'sd16383), misc_norm_q};
                 end
               end
               2'd1: begin // FXTRACT_EXP -> unbiased exponent as ext80 (shares sub_lz/sub_norm!)
@@ -1053,7 +1063,7 @@ module x87_fpu (
                 else if (is_inf(ds_misc_a))  mres = {1'b0, 15'h7FFF, 64'h8000_0000_0000_0000};
                 else if (is_zero(ds_misc_a)) mres = {1'b1, 15'h7FFF, 64'h8000_0000_0000_0000};
                 else if (ea_unb == 18'sd0)   mres = 80'd0;
-                else                         mres = {ea_unb[17], 15'(15'd16446 - {9'd0, sub_lz}), sub_norm};
+                else                         mres = {ea_unb[17], 15'(15'd16446 - {9'd0, misc_lz_q}), misc_norm_q};
               end
               2'd2: begin // FXTRACT_SIG -> [1.0, 2.0) normalized significand
                 if (is_nan(ds_misc_a))                           mres = ds_misc_a | 80'h0000_4000_0000_0000_0000;
@@ -1074,7 +1084,7 @@ module x87_fpu (
                   if (misc_new_eb_c >= 18'sd32767)
                     mres = {sa, 15'h7FFF, 64'h8000_0000_0000_0000};
                   else if (misc_new_eb_c <= 18'sd0)
-                    mres = (misc_rsh_s_c >= 18'sd64) ? {sa, 79'd0} : {sa, 15'd0, misc_rsh_out};
+                    mres = (misc_rsh_s_c >= 18'sd64) ? {sa, 79'd0} : {sa, 15'd0, misc_rsh_q};
                   else
                     mres = {sa, misc_new_eb_c[14:0], ma_norm};
                 end
