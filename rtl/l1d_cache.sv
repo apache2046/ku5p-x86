@@ -177,13 +177,25 @@ module l1d_cache (
 
   // Store-gather buffer. Invariant: the SGB line is never valid in L1D (it was allocated by a store miss, and every path
   // that could bring the line in - load miss, prefetch, IC probe - resolves or avoids the SGB first).
-  logic                sgb_v_q;
-  logic [31:5]         sgb_line_q, sgb_last_q;
-  logic [255:0]        sgb_data_q;
-  logic [31:0]         sgb_be_q;
-  logic                sgb_full_q;      // registered &sgb_be_q
-  logic                sgb_force_q;     // resolve although not full (needed elsewhere / idle for long)
+  // Three lines in a ring: allocated at the tail, resolved from the head (a load that misses on a line takes it out of the middle).
+  // Their data: distributed RAM, a write and a read port (a line is installed or written back, never both at once).
+  localparam int SGN = 3;
+  function automatic logic [1:0] sgnx(input logic [1:0] i); return (i == 2'(SGN - 1)) ? 2'd0 : i + 2'd1; endfunction
+  logic [SGN-1:0]      sg_v_q, sg_full_q;   // full: registered &sg_be_q
+  logic [SGN-1:0]      sg_strm_q;           // two or more completely written lines directly before it: a stream
+  logic [31:5]         sg_line_q [0:SGN-1];
+  logic [255:0]        sg_rdata;
+  logic [31:0]         sg_be_q   [0:SGN-1];
+  logic [1:0]          sg_hd_q, sg_tl_q, sg_la_q;   // oldest line, next free place, line allocated last
+  logic [1:0]          miss_sg_q;       // line that the current miss installs
+  logic [31:5]         sgb_last_q;
+  logic                sgb_force_q;     // resolve the oldest line although not full (needed elsewhere / idle for long)
   logic [1:0]          sgb_run_q;       // number of directly preceding, completely written lines (>=2: stream)
+  wire                 sgb_v_q    = sg_v_q[sg_hd_q];
+  wire                 sgb_full_q = sg_full_q[sg_hd_q];
+  wire [31:5]          sgb_line_q = sg_line_q[sg_hd_q];
+  logic [2:0]          sg_cnt;
+  always_comb begin sg_cnt = 3'd0; for (int i = 0; i < SGN; i++) sg_cnt = sg_cnt + {2'd0, sg_v_q[i]}; end
   logic [5:0]          sgb_age_q;
   logic                sgb_s1_v_q;      // store-side tags of the SGB set are valid this cycle
   logic                st_rep_q;        // sys/DMA store (1-cycle request) waiting for the SGB to become free
@@ -225,17 +237,19 @@ module l1d_cache (
 
   // Store-side tag port (u_mst0..3 & u_dp_st): SGB install probe > prefetch probe > store probe, selected by pure FFs.
   // Guard against same-set READ_FIRST collision with DC_REFILL_WR meta_we!
-  wire                 st_sgb_m_c  = sgb_v_q && (st_addr[31:5] == sgb_line_q);
-  wire                 sgb_want    = sgb_v_q && !sgb_s1_v_q && (sgb_full_q ? !sgb_run_q[1] : sgb_force_q);
+  logic [SGN-1:0]      st_sg_m;
+  always_comb for (int i = 0; i < SGN; i++) st_sg_m[i] = sg_v_q[i] && (st_addr[31:5] == sg_line_q[i]);
+  wire                 st_sgb_m_c  = |st_sg_m;
+  wire                 sgb_want    = sgb_v_q && !sgb_s1_v_q && (sgb_full_q ? !sg_strm_q[sg_hd_q] : (sgb_force_q || (sg_cnt >= 3'd3)));
   // The sys/PTW/DMA master issues 1-cycle requests, and only while !quiet_busy. While it owns L1D the SGB may move only
   // when no such request can arrive: its store is being replayed, or an L1I probe holds quiet_busy (it may need the SGB line!)
   wire                 ic_wait     = ic_snoop_req && !ic_checked_q && sq_empty_in;
   wire                 sgb_sys_ok  = !sys_use_l1d_in || st_rep_q || ic_wait;
   wire                 sgb_probe_s0 = sgb_want && !st_s1_v_q && !pf_s1_v_q && sgb_sys_ok &&
                                       ((state == DC_IDLE) ||
-                                       ((state == DC_REFILL_WR) && !miss_is_sgb_q &&
+                                       ((state == DC_REFILL_WR) && !(miss_is_sgb_q && (miss_sg_q == sg_hd_q)) &&
                                         (sgb_line_q[14:5] != miss_addr_q[14:5])));
-  wire                 st_rep_s0   = st_rep_q && !sgb_v_q && !st_s1_v_q && (state == DC_IDLE);
+  wire                 st_rep_s0   = st_rep_q && !sg_v_q[sg_tl_q] && !st_s1_v_q && (state == DC_IDLE);
   wire                 pf_probe_s0 = l1pf_pend_v_q && !sys_use_l1d_in && !pf_s1_v_q && !sgb_want &&
                                      (((state == DC_REFILL_WR) && !miss_is_pf_q &&
                                        (l1pf_pend_addr_q[14:5] != miss_addr_q[14:5])) ||
@@ -278,7 +292,14 @@ module l1d_cache (
   wire                ld_s1_any_hit = |ld_s1_hit_oh;
   wire [1:0]          ld_s1_hway    = ld_s1_h0 ? 2'd0 : ld_s1_h1 ? 2'd1 : ld_s1_h2 ? 2'd2 : 2'd3;
   wire                ld_s1_miss    = ld_s1_valid && !ld_s1_any_hit && (state == DC_IDLE);
-  wire                ld_sgb_m      = sgb_v_q && (ld_s1_addr[31:5] == sgb_line_q);
+  logic [SGN-1:0]     ld_sg_m, ic_sg_m, pf_sg_m;
+  always_comb for (int i = 0; i < SGN; i++) begin
+    ld_sg_m[i] = sg_v_q[i] && (ld_s1_addr[31:5]  == sg_line_q[i]);
+    ic_sg_m[i] = sg_v_q[i] && (ic_snoop_addr     == sg_line_q[i]);
+    pf_sg_m[i] = sg_v_q[i] && (pf_s1_addr_q      == sg_line_q[i]);
+  end
+  wire                ld_sgb_m      = |ld_sg_m;
+  wire                ld_sg_full    = |(ld_sg_m & sg_full_q);
 
   // Store Fast-Hit, Full-L1D Store-HUM (during DC_REFILL_REQ & DC_PF_REQ!), and S1 Store Hit/Miss
   wire in_hum_st       = (state == DC_REFILL_REQ) || (state == DC_PF_REQ);
@@ -296,15 +317,27 @@ module l1d_cache (
   wire st_s1_nohit     = st_s1_v_q && !st_s1_any_h &&
                          (((state == DC_IDLE) && !ld_s1_miss) ||
                           (hum_st_ok && (st_s1_addr_q[14:5] != miss_addr_q[14:5])));
-  wire st_sgb_alloc    = st_s1_nohit && !sgb_v_q;
-  wire st_sgb_wait     = st_s1_nohit &&  sgb_v_q;
+  wire st_sgb_alloc    = st_s1_nohit && !sg_v_q[sg_tl_q];
+  wire st_sgb_wait     = st_s1_nohit &&  sg_v_q[sg_tl_q];
   // A complete line of a sequential stream moves into the free WB buffer (-> L2) without touching L1D
-  wire sgb_to_wb       = sgb_v_q && sgb_full_q && sgb_run_q[1] && !sgb_s1_v_q && !wb_v_q && sgb_sys_ok &&
-                         (((state == DC_IDLE) && !ld_s1_miss) || (in_hum_st && !miss_is_sgb_q));
-  wire st_sgb_hit      = st_req && !st_s1_v_q && !st_rep_q && st_sgb_m_c && !sgb_to_wb &&
-                         (state != DC_RESET_SCRUB) && !((state == DC_REFILL_WR) && miss_is_sgb_q);
-  wire sgb_ic_match    = sgb_v_q && (sgb_line_q == ic_snoop_addr);
+  wire sgb_to_wb       = sgb_v_q && sgb_full_q && sg_strm_q[sg_hd_q] && !sgb_s1_v_q && !wb_v_q && sgb_sys_ok &&
+                         (((state == DC_IDLE) && !ld_s1_miss) || (in_hum_st && !(miss_is_sgb_q && (miss_sg_q == sg_hd_q))));
+  wire st_sgb_hit      = st_req && !st_s1_v_q && !st_rep_q && st_sgb_m_c && !(sgb_to_wb && st_sg_m[sg_hd_q]) &&
+                         (state != DC_RESET_SCRUB) && !((state == DC_REFILL_WR) && miss_is_sgb_q && st_sg_m[miss_sg_q]);
+  wire sgb_ic_match    = |ic_sg_m;
   wire st_eff_hit      = st_fast_hit || st_s1_hit || st_hum_fast_hit || st_s1_hum_hit;
+
+  // Data of the store-gather buffer
+  wire       sg_we  = !rst && (st_sgb_hit || st_sgb_alloc);
+  wire [1:0] sg_wix = st_sgb_hit ? (st_sg_m[0] ? 2'd0 : st_sg_m[1] ? 2'd1 : 2'd2) : sg_tl_q;
+  wire [1:0] sg_rix = (state == DC_REFILL_WR) ? miss_sg_q : sg_hd_q;
+  generate
+    for (genvar b = 0; b < 32; b++) begin : gen_sg
+      (* ram_style = "distributed" *) logic [7:0] m [0:3];
+      always_ff @(posedge clk) if (sg_we && st_eff_wbe[b]) m[sg_wix] <= st_eff_line[b*8 +: 8];
+      assign sg_rdata[b*8 +: 8] = m[sg_rix];
+    end
+  endgenerate
 
   // v6.4 BRAM Dirty + PLRU Arrays (2x 1024x7b RAMB18E2 w/ 1-entry RAW bypass -> saves 384 LUTRAMs!)
   logic                dp_we;
@@ -411,7 +444,7 @@ module l1d_cache (
       bram_wbe3  = (miss_way_q == 2'd3) ? 32'hFFFF_FFFF : 32'd0;
       bram_widx  = miss_addr_q[14:5];
       for (int b = 0; b < 32; b++)
-        bram_wdata[b*8 +: 8] = (miss_is_sgb_q && sgb_be_q[b]) ? sgb_data_q[b*8 +: 8] :
+        bram_wdata[b*8 +: 8] = (miss_is_sgb_q && sg_be_q[miss_sg_q][b]) ? sg_rdata[b*8 +: 8] :
                                miss_wb_dirty_q                ? wb_data_q[b*8 +: 8]  : refill_buf[b*8 +: 8];
     end else if (st_eff_hit) begin
       bram_wbe0  = (st_eff_way == 2'd0) ? st_eff_wbe : 32'd0;
@@ -616,11 +649,18 @@ module l1d_cache (
       ld_s1_byp_hi_data_q <= 32'd0;
       miss_is_sgb_q       <= 1'b0;
       miss_nofetch_q      <= 1'b0;
-      sgb_v_q             <= 1'b0;
-      sgb_line_q          <= '0;
+      sg_v_q              <= '0;
+      sg_full_q           <= '0;
+      sg_strm_q           <= '0;
+      sg_hd_q             <= 2'd0;
+      sg_tl_q             <= 2'd0;
+      sg_la_q             <= 2'd0;
+      miss_sg_q           <= 2'd0;
+      for (int i = 0; i < SGN; i++) begin
+        sg_line_q[i] <= '0;
+        sg_be_q[i]   <= 32'd0;
+      end
       sgb_last_q          <= '0;
-      sgb_be_q            <= 32'd0;
-      sgb_full_q          <= 1'b0;
       sgb_force_q         <= 1'b0;
       sgb_run_q           <= 2'd0;
       sgb_age_q           <= 6'd0;
@@ -744,7 +784,8 @@ module l1d_cache (
 
             cnt_ld_misses   <= cnt_ld_misses + 32'd1;
             miss_is_sgb_q   <= ld_sgb_m;
-            miss_nofetch_q  <= ld_sgb_m && sgb_full_q;
+            miss_nofetch_q  <= ld_sgb_m && ld_sg_full;
+            miss_sg_q       <= ld_sg_m[0] ? 2'd0 : ld_sg_m[1] ? 2'd1 : 2'd2;
             miss_is_pf_q    <= 1'b0;
             miss_is_sys_q   <= sys_use_l1d_in;
             miss_addr_q     <= ld_s1_addr;
@@ -774,9 +815,9 @@ module l1d_cache (
                 wb_addr_q     <= {ld_s1_etag, ld_s1_addr[14:5]};
                 wb_data_q     <= ld_vic_data_c;
               end
-              hum_ready_q     <= !sys_use_l1d_in && !(ld_sgb_m && sgb_full_q) && !(ld_s1_evict && ld_s1_st_col_q);
+              hum_ready_q     <= !sys_use_l1d_in && !(ld_sgb_m && ld_sg_full) && !(ld_s1_evict && ld_s1_st_col_q);
               state           <= (ld_s1_evict && ld_s1_st_col_q) ? DC_EVICT_RD :
-                                 (ld_sgb_m && sgb_full_q)        ? DC_REFILL_WR : DC_REFILL_REQ;
+                                 (ld_sgb_m && ld_sg_full)        ? DC_REFILL_WR : DC_REFILL_REQ;
             end
           end else if (sgb_s1_v_q) begin
             // Install the SGB line: complete -> no L2 read; partial -> fetch and merge
@@ -813,6 +854,7 @@ module l1d_cache (
             end
 
             miss_is_sgb_q   <= 1'b1;
+            miss_sg_q       <= sg_hd_q;
             miss_nofetch_q  <= sgb_full_q;
             miss_is_pf_q    <= 1'b0;
             miss_is_sys_q   <= sys_use_l1d_in;
@@ -859,7 +901,7 @@ module l1d_cache (
               state <= DC_IC_PROBE;
           end else if (pf_s1_v_q && !st_s1_v_q && !wb_inflight_q && !sys_use_l1d_in &&
                        !(wb_still_v && (wb_addr_q == pf_s1_addr_q)) &&
-                       !(sgb_v_q && (sgb_line_q == pf_s1_addr_q))) begin
+                       !(|pf_sg_m)) begin
             // Evaluate 1-cycle L1D prefetch tag check (never steals a cycle from active loads or stores!)
             pf_s1_v_q     <= 1'b0;
             l1pf_pend_v_q <= 1'b0;
@@ -906,7 +948,7 @@ module l1d_cache (
             end else if (st_s1_nohit) begin
               // Allocated into the SGB (below), or SGB busy: the LSU presents its store again, a sys store is replayed
               st_s1_v_q <= 1'b0;
-              st_rep_q  <= sgb_v_q && sys_use_l1d_in;
+              st_rep_q  <= sg_v_q[sg_tl_q] && sys_use_l1d_in;
             end else if (st_rep_s0) begin
               st_s1_v_q <= 1'b1;
               st_rep_q  <= 1'b0;
@@ -969,7 +1011,7 @@ module l1d_cache (
             st_s1_v_q <= 1'b0;
           end else if (st_sgb_wait) begin
             // SGB busy: warm the L2 for a store miss that does not simply continue the SGB stream
-            if (!l2_ack && !st_s1_hum_pf_sent_q && (st_s1_addr_q[31:5] != (sgb_line_q + 27'd1)) &&
+            if (!l2_ack && !st_s1_hum_pf_sent_q && (st_s1_addr_q[31:5] != (sgb_last_q + 27'd1)) &&
                 !(wb_v_q && (wb_addr_q == st_s1_addr_q[31:5]))) begin
               hum_pf_valid        <= 1'b1;
               hum_pf_addr         <= st_s1_addr_q[31:5];
@@ -1072,40 +1114,51 @@ module l1d_cache (
       endcase
 
       // ---- Store-gather buffer ----
-      sgb_full_q <= sgb_v_q && (&sgb_be_q);
-      if (st_sgb_hit || st_sgb_alloc) begin
-        for (int b = 0; b < 32; b++)
-          if (st_eff_wbe[b]) sgb_data_q[b*8 +: 8] <= st_eff_line[b*8 +: 8];
+      for (int i = 0; i < SGN; i++) begin
+        sg_full_q[i] <= sg_v_q[i] && (&sg_be_q[i]);
+        if (st_sgb_hit && st_sg_m[i]) sg_be_q[i] <= sg_be_q[i] | st_eff_wbe;
+      end
+      if (st_sgb_hit || st_sgb_alloc || !sgb_v_q) sgb_age_q <= 6'd0;
+      else if (sgb_age_q != 6'd63)                sgb_age_q <= sgb_age_q + 6'd1;
+      if (sgb_v_q && (st_sgb_wait || (sgb_age_q == 6'd63) || (ic_snoop_req && !ic_checked_q && sgb_ic_match))) sgb_force_q <= 1'b1;
+      if (sgb_s1_v_q && !sgb_full_q) sgb_run_q <= 2'd0;        // partially written: not a block-write stream
+      if (sgb_to_wb) begin
+        wb_v_q    <= 1'b1;
+        wb_addr_q <= sgb_line_q;
+        wb_data_q <= sg_rdata;
+      end
+      if ((state == DC_REFILL_WR) && miss_is_sgb_q) begin
+        sg_v_q[miss_sg_q]    <= 1'b0;
+        sg_full_q[miss_sg_q] <= 1'b0;
+        if (miss_sg_q == sg_hd_q) begin sg_hd_q <= sgnx(sg_hd_q); sgb_force_q <= 1'b0; end
+      end else if (sgb_to_wb) begin
+        sg_v_q[sg_hd_q]    <= 1'b0;
+        sg_full_q[sg_hd_q] <= 1'b0;
+        sg_hd_q            <= sgnx(sg_hd_q);
+        sgb_force_q        <= 1'b0;
+      end else if (!sgb_v_q && (sg_hd_q != sg_tl_q)) begin
+        sg_hd_q <= sgnx(sg_hd_q);                             // the oldest one was taken out by a load
       end
       if (st_sgb_alloc) begin
-        cnt_st_misses <= cnt_st_misses + 32'd1;
-        sgb_v_q       <= 1'b1;
-        sgb_line_q    <= st_s1_addr_q[31:5];
-        sgb_last_q    <= st_s1_addr_q[31:5];
-        sgb_be_q      <= st_eff_wbe;
-        sgb_full_q    <= 1'b0;
-        sgb_force_q   <= 1'b0;
-        sgb_age_q     <= 6'd0;
-        if (st_s1_addr_q[31:5] != (sgb_last_q + 27'd1)) sgb_run_q <= 2'd0;
-        else if (sgb_run_q != 2'd3)                     sgb_run_q <= sgb_run_q + 2'd1;
-      end else if (sgb_v_q) begin
-        if (st_sgb_hit) begin
-          sgb_be_q  <= sgb_be_q | st_eff_wbe;
-          sgb_age_q <= 6'd0;
-        end else if (sgb_age_q != 6'd63) begin
-          sgb_age_q <= sgb_age_q + 6'd1;
+        cnt_st_misses       <= cnt_st_misses + 32'd1;
+        if (((st_s1_addr_q[31:5] != (sgb_last_q + 27'd1)) || (sgb_run_q == 2'd0)) && (st_eff_wbe != 32'hFFFF_FFFF) && !st_s1_hum_pf_sent_q && !(wb_v_q && (wb_addr_q == st_s1_addr_q[31:5]))) begin   // it will be merged with its old contents: fetch them into the L2 now
+          hum_pf_valid <= 1'b1;
+          hum_pf_addr  <= st_s1_addr_q[31:5];
         end
-        if (st_sgb_wait || (sgb_age_q == 6'd63) || (ic_snoop_req && !ic_checked_q && sgb_ic_match)) sgb_force_q <= 1'b1;
-        if (sgb_s1_v_q && !sgb_full_q) sgb_run_q <= 2'd0;      // partially written: not a block-write stream
-        if (sgb_to_wb) begin
-          wb_v_q    <= 1'b1;
-          wb_addr_q <= sgb_line_q;
-          wb_data_q <= sgb_data_q;
-        end
-        if (sgb_to_wb || ((state == DC_REFILL_WR) && miss_is_sgb_q)) begin
-          sgb_v_q     <= 1'b0;
-          sgb_full_q  <= 1'b0;
-          sgb_force_q <= 1'b0;
+        sg_v_q[sg_tl_q]     <= 1'b1;
+        sg_line_q[sg_tl_q]  <= st_s1_addr_q[31:5];
+        sg_be_q[sg_tl_q]    <= st_eff_wbe;
+        sg_full_q[sg_tl_q]  <= 1'b0;
+        sgb_last_q          <= st_s1_addr_q[31:5];
+        sg_la_q             <= sg_tl_q;
+        sg_tl_q             <= sgnx(sg_tl_q);
+        // the line before counts when it has been written completely (still here, or gone as a complete line)
+        if ((st_s1_addr_q[31:5] != (sgb_last_q + 27'd1)) || (sg_v_q[sg_la_q] && !sg_full_q[sg_la_q])) begin
+          sgb_run_q          <= 2'd0;
+          sg_strm_q[sg_tl_q] <= 1'b0;
+        end else begin
+          if (sgb_run_q != 2'd3) sgb_run_q <= sgb_run_q + 2'd1;
+          sg_strm_q[sg_tl_q] <= (sgb_run_q != 2'd0);
         end
       end
     end
