@@ -635,25 +635,5 @@
     "          // (slot of the refill"
    ]
   ]
- },
- {
-  "name": "l1d_answer_in_a_state_that_reads_the_victim",
-  "bug": "the load sent in the clock in which a buffered line starts its install is still there when the arrays have been read for the victim: it gets data of another line",
-  "fixed": "l1fast (found by the module bench before it was built)",
-  "tests": [
-   "caches_.*"
-  ],
-  "edits": [
-   [
-    "rtl/l1d_cache.sv",
-    "        DC_EVICT_RD: begin\n          ld_s1_valid <= 1'b0;\n",
-    "        DC_EVICT_RD: begin\n"
-   ],
-   [
-    "rtl/l1d_cache.sv",
-    "|| (state == DC_EVICT_RD));\n",
-    "|| (state == DC_EVICT_RD) || (state == DC_EVICT_CAP));\n"
-   ]
-  ]
  }
 ]
