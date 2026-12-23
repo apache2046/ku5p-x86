@@ -53,6 +53,9 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `mass.py` | mass.py <tag> [windows] [--nav \| --restart]: 200v200 battle, FPS/PMU in 5 s windows from the first battle frame. --nav: from the episode screen; --restart: from inside the running battle (F10, End Mission, Restart); default: map a |
 | `mkbat.py` | mkbat.py <name.bat> <line> ...: write a batch file on D: through the open DOS box (COPY CON) and start it |
 | `modeboard.py` | modeboard.py <tag>: run MODECHK.EXE on the board, capture every mode, fetch its log from the disk and verify all pictures exactly |
+| `nettry.py` | nettry.py <gateway>...: host route of the board's address with each of the given gateways: is the address asked for on the cable (ARP entry on en13)? |
+| `nettry2.py` | nettry2.py: the board's address as the router of the cable's service (it is outside of the service's range: the system makes a direct host route for it). Undone at once if the way to everything else changes |
+| `netup.py` | netup.py check\|on\|off: direct cable to the board on the USB network port, without touching any other network. The host gets an address in a small range of its own (192.168.246.1/30). The board's address is fixed in its bitstream ( |
 | `opendos.py` | opendos.py: open a DOS box by Start / Run and check on the picture that it is there (window or full screen) |
 | `ovl60.py` | ovl60.py [hold ms]: DDPROBE.EXE (overlays) from the open DOS prompt; screenshots all the time (frames/ovl60), log resapps/PROBE.TXT |
 | `ovlnum.py` | ovlnum.py: every screenshot of ovl60.py that shows an overlay: position, size and colours against the formula (RGB565 as grabbed) |
@@ -91,6 +94,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `snap.py` | snap.py <png>: photograph the board's screen |
 | `srvrestart.py` | srvrestart.py: restart my disk server with the same image and overlay (the guest keeps retrying meanwhile) |
 | `start.py` | start.py <bitstream> [--image <img>] [--put <src> <dst on D:>]...: configure the board and boot Windows (it must be shut down, or its disk state is given up). With the direct cable the link goes down when the FPGA is configured: w |
+| `step1.py` | step1.py <bit> <tag>: start Windows with this bitstream on a fresh copy of the image, picture of the desktop, pixel checks of the drawing engine (firstcheck.py) |
 | `strip.py` | strip.py [n]: put pictures next to each other: strip.py out.png a.png b.png ... |
 | `suite.py` | suite.py <tag> [diablo] [sc] [mass] [s3]: the board measurements in one go, starting from the desktop (or an open DOS box) |
 | `swapimg.py` | swapimg.py <image> <bitstream> [nodown]: shut Windows down, let my disk server serve another image (with its own overlay), program the board, wait for the desktop |
