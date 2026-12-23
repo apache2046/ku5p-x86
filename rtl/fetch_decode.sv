@@ -1404,12 +1404,13 @@ module fetch_decode #(
 
   // Pre-compute all 16 cm/ibuf next states for d1_shift_amt = 0..15 from PURE FFs
   // IN PARALLEL with u_len0/gen_len1 -> collapses 8 LUT levels after d1_shift_amt to 1 MUXF8!
-  logic [1:0] cm_head_lut  [0:15];
-  logic [2:0] cm_cnt_lut   [0:15];
-  logic [4:0] cm_rem0_lut  [0:15];
-  logic [3:0] cm_off0_lut  [0:15];
-  logic [5:0] ibuf_cnt_lut [0:15];
-  logic       ibuf_ht_lut  [0:15];
+  // (keep: to save LUTs the synthesis merges the entries with the selection, six levels behind the shift count, the end of the decoder's longest loop)
+  (* keep = "true" *) logic [1:0] cm_head_lut  [0:15];
+  (* keep = "true" *) logic [2:0] cm_cnt_lut   [0:15];
+  (* keep = "true" *) logic [4:0] cm_rem0_lut  [0:15];
+  (* keep = "true" *) logic [3:0] cm_off0_lut  [0:15];
+  (* keep = "true" *) logic [5:0] ibuf_cnt_lut [0:15];
+  (* keep = "true" *) logic       ibuf_ht_lut  [0:15];
 
   always_comb begin
     logic [4:0] c1_l, c2_l;
