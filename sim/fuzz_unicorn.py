@@ -1180,7 +1180,7 @@ def gen_smc_hot(rng):
     lines = emit_header(rng, init_scratch=True); r32 = lambda: f"0x{rng.getrandbits(32):08x}"
     lines += ["mov dword [0x21f20], 0x0d2d3505", "mov dword [0x21f24], 0x3e66", f"mov eax, {r32()}", f"mov ebx, 0x{rng.getrandbits(32) | 1:08x}"]          # opcodes: ADD, XOR, SUB, OR EAX, imm32
     for lp in range(rng.randint(1, 3)):
-        n = rng.choice([4, 8, 14, 30, 60, 110]); F, body = [], []; dense = rng.random() < 0.35
+        dense = rng.random() < 0.35; n = rng.choice([30, 60, 110, 160] if dense else [4, 8, 14, 30, 60, 110]); F, body = [], []     # (dense: more places than the list has)
         for i in range(n):
             k, f = rng.random(), f".f{lp}_{i}"
             if dense and k < 0.75: body.append([f"times {rng.randrange(1, 12)} {rng.choice(['inc eax', 'inc eax', 'dec ebx', 'cwde'])}"]); continue
@@ -1202,7 +1202,7 @@ def gen_smc_hot(rng):
             elif k < 0.86: body.append([rng.choice(["rol eax, 5", "xor eax, ebx", "lea eax, [eax*8+eax]", "add [0x2000c], eax", "xor eax, [0x20010]", "inc eax", "bswap eax", "neg eax"])])
             else:          body.append([f"times {rng.randrange(1, 14)} nop"])
         if not F: continue
-        hot = rng.sample(F, min(len(F), rng.choice([1, 1, 2, 3, 6, 12, 40])))
+        hot = rng.sample(F, min(len(F), rng.choice([6, 12, 40, 40] if dense else [1, 1, 2, 3, 6, 12, 40]))); one = rng.randrange(len(body) + 1) if dense and rng.random() < 0.7 else None
         for f, k in hot:
             c = ["imul ebx, ebx, 0x01000193", "add ebx, 0x3039"] if rng.random() < 0.8 else []; d = f"[{f}]"
             if rng.random() < 0.4: c += [f"mov edi, {f}"] + ["lea edi, [edi+0]"] * (rng.randrange(20) if rng.random() < 0.5 else 0); d = "[edi]"
@@ -1214,7 +1214,7 @@ def gen_smc_hot(rng):
             elif k == "o": c += ["mov edx, ebx", "shr edx, 13", "and edx, 3", "mov dl, [0x21f20+edx]", f"mov {d}, dl"]
             else:          c += ["mov edx, ebx", "shr edx, 9", "and edx, 1", "lea edx, [edx*4+edx]", f"mov {d}, dl"]
             pos = [i for i, b in enumerate(body) if any(x.startswith(f + ":") for x in b)][0]
-            body.insert(max(0, pos - rng.randrange(4)) if rng.random() < 0.4 else rng.randrange(len(body) + 1), c)
+            body.insert(one if one is not None else max(0, pos - rng.randrange(4)) if rng.random() < 0.4 else rng.randrange(len(body) + 1), c)
         lines += [f"times {rng.randrange(32)} nop", f"mov dword [0x21f00], {min(rng.choice([12, 40, 120]), 9000 // len(body))}", f".l{lp}:"] + [x for b in body for x in b] + ["dec dword [0x21f00]", f"jnz .l{lp}"]
     lines += [f"mov [0x{SCRATCH_BASE:x}], eax", f"mov [0x{SCRATCH_BASE + 4:x}], ebx", "xor edx, edx", "xor edi, edi"]
     lines += emit_epilogue_hash(8)

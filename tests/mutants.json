@@ -405,7 +405,7 @@
   "bug": "more places with changing code than the list of the micro-op cache holds: the rest stays in the cache (never in a bitstream)",
   "fixed": "smc",
   "tests": [
-   "smc_hot_plain_.*"
+   "changed_code_list_overflow.*"
   ],
   "edits": [
    [
