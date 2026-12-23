@@ -1,7 +1,7 @@
 // ============================================================================
 // int_muldiv.sv — Pipelined DSP48E2 Integer Multiply + Fast Radix-4 Divide
 // - MUL/IMUL: 3-cycle fully pipelined (1 op/cycle throughput), DSP48E2 mapped
-// - DIV/IDIV: Radix-4 restoring, leading zeros skipped: 1 + ceil(quotient bits / 2) cycles for all widths
+// - DIV/IDIV: Radix-4 restoring, leading zeros of the quotient are skipped: 1 (sizes) + ceil((quotient bits + 1) / 2) cycles for all widths
 // - DIV_PREP only latches the high half and never occupies the divider; DIV_R queues behind a running DIV_Q
 // ============================================================================
 module int_muldiv (
@@ -178,6 +178,7 @@ module int_muldiv (
   logic [31:0] d_divisor, d_quot, d_rem;
   logic [33:0] d_twice, d_thrice;
   logic [4:0]  d_steps;
+  logic        div_big_q;                // dividend of more than 32 bits
 
   // Response register of the divider (Q, R, SHLD/SHRD CL)
   cdb_t fast_div_wb;
@@ -375,8 +376,8 @@ module int_muldiv (
             d_divisor     <= den_mag;
             d_twice       <= {1'b0, den_mag, 1'b0};
             d_thrice      <= {1'b0, den_mag, 1'b0} + {2'b0, den_mag};
-            // Dividend below 2^32 (always for W8/W16): skip the leading zero quotient digits
-            dstate        <= (num_mag[63:32] == 32'd0) ? D_NORM : D_RUN;
+            div_big_q     <= (num_mag[63:32] != 32'd0);
+            dstate        <= D_NORM;                       // skip the leading zero digits of the quotient
           end
         end
       end
@@ -385,19 +386,22 @@ module int_muldiv (
         D_NORM: begin
           if (flush && rob_fl(flush_rng, div_rob_idx)) begin
             dstate <= D_IDLE;
-          end else if (d_quot < d_divisor) begin
+          end else if (!div_big_q && (d_quot < d_divisor)) begin
             d_rem  <= d_quot;
             d_quot <= 32'd0;
             dstate <= D_DONE;
           end else begin
-            logic [4:0]  clz_n, clz_d, s_bits;
+            // N < 2^(64 - clz(N)) and D >= 2^(31 - clz(D)): at least clz(N) - clz(D) - 1 of the 32 quotient bits are zero
+            logic [5:0]  clz_n, s_bits;
+            logic [4:0]  clz_h, clz_d;
             logic [3:0]  s_pairs;
             logic [63:0] sh64;
-            clz_n   = clz32(d_quot);
+            clz_h   = clz32(div_big_q ? d_rem : d_quot);
+            clz_n   = {!div_big_q, clz_h};
             clz_d   = clz32(d_divisor);
-            s_bits  = clz_n + (5'd31 - clz_d);
-            s_pairs = s_bits[4:1];
-            sh64    = {32'd0, d_quot} << {s_pairs, 1'b0};
+            s_bits  = clz_n + {1'b1, ~clz_d};              // - clz_d - 1: from -1 to 31, because the quotient fits and is not zero
+            s_pairs = s_bits[5] ? 4'd0 : s_bits[4:1];
+            sh64    = {d_rem, d_quot} << {s_pairs, 1'b0};
             d_rem   <= sh64[63:32];
             d_quot  <= sh64[31:0];
             d_steps <= 5'd16 - {1'b0, s_pairs};
