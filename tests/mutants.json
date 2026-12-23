@@ -429,5 +429,37 @@
     "  wire        uc_inval_any   = smc_inval || uc_evict_inval;\n"
    ]
   ]
+ },
+ {
+  "name": "uop_cache_set_read_while_written",
+  "bug": "the set of the next address is written in the clock in which the block RAMs read it: old tags, data or targets are used (never in a bitstream)",
+  "fixed": "ucram",
+  "tests": [
+   "smc_hot_plain_.*",
+   "branch_rollback_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/uop_cache.sv",
+    "  assign f1_stale = redo_q || (t_any_q && (t_wset_q == r_set)) || (p_any_q && (p_wset_q == r_set));\n",
+    "  assign f1_stale = redo_q;\n"
+   ]
+  ]
+ },
+ {
+  "name": "uop_cache_port_busy_when_a_branch_changes",
+  "bug": "the port that reads the other way of a branch is busy with a write: the set of the write is used (never in a bitstream)",
+  "fixed": "ucram",
+  "tests": [
+   "branch_rollback_plain_.*",
+   "win32_isa_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/uop_cache.sv",
+    "    redo_q   <= rst || (nx_alt && (t_any || p_any || alt_bad));\n",
+    "    redo_q   <= rst || (nx_alt && alt_bad);\n"
+   ]
+  ]
  }
 ]

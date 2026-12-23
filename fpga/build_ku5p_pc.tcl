@@ -221,26 +221,10 @@ if {$fast_dbg} {
   route_design -directive Explore
   write_checkpoint -force "${outdir}/post_route.dcp"
 
-  set wns_r [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
-  if {$wns_r < 0.0} {
-    puts [format ">>> [clock format [clock seconds]] Post-route WNS=%+.3f ns -> running post-route phys_opt_design (Explore)..." $wns_r]
-    phys_opt_design -directive Explore
-    route_design -tns_cleanup
-    set wns_r2 [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
-    if {$wns_r2 < 0.0} {
-      puts [format ">>> [clock format [clock seconds]] Post-route WNS=%+.3f ns -> running post-route phys_opt_design (AggressiveExplore)..." $wns_r2]
-      phys_opt_design -directive AggressiveExplore
-      route_design -tns_cleanup
-    }
-    write_checkpoint -force "${outdir}/post_route.dcp"
-  }
-  set whs_r [get_property SLACK [get_timing_paths -delay_type min -max_paths 1]]
-  if {$whs_r < 0.0} {
-    puts [format ">>> [clock format [clock seconds]] Post-route WHS=%+.3f ns -> running phys_opt_design -hold_fix..." $whs_r]
-    phys_opt_design -hold_fix
-    route_design -tns_cleanup
-    write_checkpoint -force "${outdir}/post_route.dcp"
-  }
+  source closing_lib.tcl
+  close_timing 6
+  write_checkpoint -force "${outdir}/post_route.dcp"
+  report_paths "${outdir}/route_paths.rpt"
 }
 
 report_utilization -file "${outdir}/route_util.rpt"

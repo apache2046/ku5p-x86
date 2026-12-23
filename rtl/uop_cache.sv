@@ -158,7 +158,13 @@ module uop_cache #(
   input  logic                      f1_read_en,     // this line is taken
   input  logic                      f1_data_en,     // read the data (at least when f1_read_en; they are used in the next clock only)
   input  logic [31:0]               f1_pc,
-  input  logic [UC_BITS-3:0]        f1_set [0:3],   // its set (hash_set), a register for each way: 1200 address pins each
+  input  logic [UC_BITS-3:0]        f1_set,         // its set (hash_set)
+  input  logic [UC_BITS-3:0]        nx_set,         // the set of the next address (the arrays are block RAMs, read one clock ahead) ...
+  input  logic [UC_BITS-3:0]        alt_set,        // ... and of the one after a branch that is finally predicted otherwise
+  input  logic                      nx_alt,         // the next address is that one
+  input  logic                      alt_bad,        // ... but alt_set is not its set
+  output logic                      f1_stale,       // the arrays do not show the set of f1_pc: keep the address, it is read again
+  output logic [UC_BITS-3:0]        f1_next_set,    // set of f1_next_pc
   output logic                      f1_hit,
   output logic [31:0]               f1_next_pc,
   output logic                      f1_pred_tkn,
@@ -276,6 +282,7 @@ module uop_cache #(
 
   // Compressed 20-bit per-line F1 metadata (1W1R LUTRAM; folded JMP target stored in uc_pred!)
   typedef struct packed {
+    logic [SET_BITS-1:0] fall_set;  // set of the line behind this one (hash_set)
     logic [6:0] fall_off;
     logic [6:0] br_off;
     logic       has_br;
@@ -422,9 +429,9 @@ module uop_cache #(
   endfunction
 
   // Combinational 4-Way F1 Lookup: per-way {tag, meta, pred} LUTRAM -> 1-hot AND-OR way mux
-  wire [SET_BITS-1:0] r_set  = f1_set[0];
+  wire [SET_BITS-1:0] r_set  = f1_set;
 `ifdef SIMULATION
-  always_ff @(posedge clk) for (int w = 0; w < WAYS; w++) if (!rst && (f1_set[w] != hash_set(f1_pc))) $fatal(1, "uop_cache: set %h of way %0d is not that of address %h", f1_set[w], w, f1_pc);
+  always_ff @(posedge clk) if (!rst && (f1_set != hash_set(f1_pc))) $fatal(1, "uop_cache: set %h is not that of address %h", f1_set, f1_pc);
 `endif
   wire [TAG_BITS-1:0] r_tag  = f1_pc[31:SET_BITS];
   wire [SET_BITS-1:0] w_set  = hash_set(wr_start_pc);
@@ -446,33 +453,58 @@ module uop_cache #(
   wire  [SET_BITS-1:0] p_wset;
   uc_pred_t            p_wdat;
   uc_meta_t            w_meta;
+  wire                wr_far = wr_is_jmp_fold && (wr_fall_pc[31:PT_BITS] != wr_start_pc[31:PT_BITS]);
+  wire                wr_ok  = wr_en && !wr_far && !smc_inval && !scrub_start && !uc_scrub_q;
+  // Port B of the block RAMs: a write, or the set for a branch that is finally predicted otherwise. What a port reads from a set that is written in the
+  // same clock is not used: the set is read again.
+  wire                 t_any = uc_scrub_q || wr_ok;                // (the writes below, of whichever way)
+  wire                 p_any = pred_upd_en || wr_ok;
+  wire  [SET_BITS-1:0] tm_ab = t_any ? t_wset : alt_set;
+  wire  [SET_BITS-1:0] pm_ab = p_any ? p_wset : alt_set;
+  logic                alt_q, redo_q, t_any_q, p_any_q;
+  logic [SET_BITS-1:0] t_wset_q, p_wset_q;
+  always_ff @(posedge clk) begin
+    alt_q    <= !rst && nx_alt;
+    redo_q   <= rst || (nx_alt && (t_any || p_any || alt_bad));
+    t_any_q  <= t_any;
+    p_any_q  <= p_any;
+    t_wset_q <= t_wset;
+    p_wset_q <= p_wset;
+  end
+  assign f1_stale = redo_q || (t_any_q && (t_wset_q == r_set)) || (p_any_q && (p_wset_q == r_set));
   for (genvar w = 0; w < WAYS; w++) begin : g_way
-    (* ram_style = "distributed" *) logic [TAG_W-1:0]     tag_m  [0:UC_SETS-1];
-    (* ram_style = "block" *)       logic [WTAG_W-1:0]    tagw_m [0:UC_SETS-1]; // fill-side {valid, hash} copy
+    (* ram_style = "block" *) logic [TAG_W-1:0]     tag_m  [0:UC_SETS-1];
+    (* ram_style = "block" *) logic [WTAG_W-1:0]    tagw_m [0:UC_SETS-1]; // fill-side {valid, hash} copy
     logic [WTAG_W-1:0] tw_q;
     wire  [WTAG_W-1:0] tw = (wf_v_q && wf_we_q[w]) ? (wf_m_q[w] ? wf_d_q : '0) : tw_q;
-    (* ram_style = "distributed" *) logic [UC_META_W-1:0] meta_m [0:UC_SETS-1];
-    (* ram_style = "distributed" *) logic [UC_PRED_W-1:0] pred_m [0:UC_SETS-1];
+    (* ram_style = "block" *) logic [UC_META_W-1:0] meta_m [0:UC_SETS-1];
+    (* ram_style = "block" *) logic [UC_PRED_W-1:0] pred_m [0:UC_SETS-1];
+    logic [TAG_W-1:0]     ta, tb;                 // port A, port B
+    logic [UC_META_W-1:0] ma, mb;
+    logic [UC_PRED_W-1:0] pa, pb;
 `ifdef SIMULATION
     initial for (int i = 0; i < UC_SETS; i++) begin
       tag_m[i] = '0; tagw_m[i] = '0; meta_m[i] = '0; pred_m[i] = '0;
     end
 `endif
-    assign rh[w] = (tag_m[f1_set[w]] == {gen, r_tag});
-    assign rm[w] = uc_meta_t'(meta_m[f1_set[w]]);
-    assign rp[w] = uc_pred_t'(pred_m[f1_set[w]]);
+    always_ff @(posedge clk) begin ta <= tag_m[nx_set]; ma <= meta_m[nx_set]; pa <= pred_m[nx_set]; end
+    always_ff @(posedge clk) begin if (t_we[w]) tag_m[tm_ab]  <= m_we[w] ? {gen, w_tag} : '0; tb <= tag_m[tm_ab]; end
+    always_ff @(posedge clk) begin if (m_we[w]) meta_m[tm_ab] <= UC_META_W'(w_meta);          mb <= meta_m[tm_ab]; end
+    always_ff @(posedge clk) begin if (p_we[w]) pred_m[pm_ab] <= UC_PRED_W'(p_wdat);          pb <= pred_m[pm_ab]; end
+    assign rh[w] = ((alt_q ? tb : ta) == {gen, r_tag});
+    assign rm[w] = uc_meta_t'(alt_q ? mb : ma);
+    assign rp[w] = uc_pred_t'(alt_q ? pb : pa);
+`ifdef SIMULATION
+    always_ff @(posedge clk) if (!rst && !f1_stale && (((alt_q ? tb : ta) != tag_m[r_set]) || ((alt_q ? mb : ma) != meta_m[r_set]) || ((alt_q ? pb : pa) != pred_m[r_set])))
+      $fatal(1, "uop_cache: way %0d of set %h was read wrong", w, r_set);
+`endif
     // Lines of other (still live) contexts are kept: only never-written/scrubbed ways are free
     assign wv[w] = tw[WTAG_W-1];
     assign wh[w] = (tw == w_hash);
     always_ff @(posedge clk) begin
       // A way whose hash also matches but is not the chosen one is invalidated -> never two ways with one PC
-      if (t_we[w]) begin
-        tag_m[t_wset]  <= m_we[w] ? {gen, w_tag} : '0;
-        tagw_m[t_wset] <= m_we[w] ? w_hash       : '0;
-      end
+      if (t_we[w]) tagw_m[t_wset] <= m_we[w] ? w_hash : '0;
       tw_q <= tagw_m[w_pset];
-      if (m_we[w]) meta_m[w_set]  <= UC_META_W'(w_meta);
-      if (p_we[w]) pred_m[p_wset] <= UC_PRED_W'(p_wdat);
     end
   end
   always_ff @(posedge clk) begin
@@ -481,7 +513,7 @@ module uop_cache #(
     wf_m_q  <= m_we;
     wf_d_q  <= w_hash;
   end
-  wire                r_hit  = (|rh) && !uc_scrub_q && !scrub_start;
+  wire                r_hit  = (|rh) && !uc_scrub_q && !scrub_start && !f1_stale;
   wire [WAY_BITS-1:0] r_way  = {rh[3] | rh[2], rh[3] | rh[1]};   // at most one way can match {gen, pc}
   uc_meta_t           r_meta;
   uc_pred_t           r_pred;
@@ -501,6 +533,11 @@ module uop_cache #(
   assign f1_pred_tkn   = r_meta.has_br && (r_meta.br_is_cond ? f1_dir : r_pred.tkn);
   assign f1_pred_tgt   = (r_meta.has_br && r_meta.br_is_ret) ? f1_ras : {f1_pc[31:PT_BITS], r_pred.tgt};
   assign f1_next_pc    = (f1_pred_tkn || r_meta.is_jmp_fold) ? f1_pred_tgt : r_fall;
+  assign f1_next_set   = (f1_pred_tkn || r_meta.is_jmp_fold) ? ((r_meta.has_br && r_meta.br_is_ret) ? hash_set(f1_ras) : r_pred.tgt[SET_BITS-1:0] ^ r_pred.tgt[2*SET_BITS-1:SET_BITS])
+                                                             : r_meta.fall_set;
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst && f1_hit && (f1_next_set != hash_set(f1_next_pc))) $fatal(1, "uop_cache: set %h of the next address %h", f1_next_set, f1_next_pc);
+`endif
   assign f1_has_br     = r_meta.has_br;
   assign f1_xpage      = r_meta.xpage;
   assign f1_br_is_cond = r_meta.br_is_cond;
@@ -534,8 +571,6 @@ module uop_cache #(
     else             w_way = w_plru[0] ? {1'b1, w_plru[2]} : {1'b0, w_plru[1]};
   end
   wire [UC_BITS-1:0]  w_idx  = {w_way, w_set};
-  wire                wr_far = wr_is_jmp_fold && (wr_fall_pc[31:PT_BITS] != wr_start_pc[31:PT_BITS]);
-  wire                wr_ok  = wr_en && !wr_far && !smc_inval && !scrub_start && !uc_scrub_q;
 
   uc_data_t w_data;
   always_comb begin
@@ -552,6 +587,7 @@ module uop_cache #(
     w_data.cnt         = wr_cnt;
     w_data.br_imm      = br_u.imm;
 
+    w_meta.fall_set    = hash_set(wr_fall_pc);
     w_meta.fall_off    = 7'(wr_fall_pc - wr_start_pc);
     w_meta.br_off      = 7'(wr_br_pc - wr_start_pc);
     w_meta.has_br      = wr_has_br;

@@ -228,7 +228,7 @@ module x86_k62_top #(
   logic               bpu_d_f1_pred_taken;
   logic [31:0]        bpu_d_f1_pred_target;
   logic               bpu_d_pred_taken, bpu_d_override;
-  logic [31:0]        bpu_d_pred_target;
+  logic [31:0]        bpu_d_pred_target, bpu_d_tgt_taken;
   logic [BR_TAG_BITS-1:0] bpu_d_br_tag;
 
   // Frontend <-> L1I
@@ -781,6 +781,7 @@ module x86_k62_top #(
     .d_f1_pred_target(bpu_d_f1_pred_target),
     .d_pred_taken(bpu_d_pred_taken),
     .d_pred_target(bpu_d_pred_target),
+    .d_tgt_taken(bpu_d_tgt_taken),
     .d_override(bpu_d_override),
     .d_br_tag(bpu_d_br_tag),
     .ex_br(ex_br)
@@ -1196,6 +1197,7 @@ module x86_k62_top #(
     .bpu_d_f1_pred_target(bpu_d_f1_pred_target),
     .bpu_d_pred_taken(bpu_d_pred_taken),
     .bpu_d_pred_target(bpu_d_pred_target),
+    .bpu_d_tgt_taken(bpu_d_tgt_taken),
     .bpu_d_override(bpu_d_override),
     .bpu_d_br_tag(bpu_d_br_tag),
     .uq_out(uq_uops),

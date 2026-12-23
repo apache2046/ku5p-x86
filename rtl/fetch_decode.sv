@@ -96,6 +96,7 @@ module fetch_decode #(
   output logic [31:0]                      bpu_d_f1_pred_target,
   input  logic                             bpu_d_pred_taken,
   input  logic [31:0]                      bpu_d_pred_target,
+  input  logic [31:0]                      bpu_d_tgt_taken,   // the target if taken (early: without the direction)
   input  logic                             bpu_d_override,
   input  logic [x86_k62_pkg::BR_TAG_BITS-1:0] bpu_d_br_tag,
 
@@ -294,11 +295,13 @@ module fetch_decode #(
     .fill_tkn (uc_c_pred_tkn)
   );
 
-  // The set of f1_pc in the micro-op cache, changed together with it; one register for each way
+  // The set of f1_pc in the micro-op cache, changed together with it. The arrays of the cache are block RAMs: they get the set of the next address one
+  // clock ahead, f1_set_early_c, or f1_set_alt_c if the final prediction of the branch in F2 changes the way (its direction is known too late for an address)
   function automatic logic [UC_BITS-3:0] uc_hash(input logic [31:0] pc);
     return pc[UC_BITS-3:0] ^ pc[2*(UC_BITS-2)-1:UC_BITS-2];
   endfunction
-  (* keep = "true" *) logic [UC_BITS-3:0] f1_set_q [0:3];
+  logic [UC_BITS-3:0] f1_set_q, f1_set_early_c, f1_set_alt_c, uc_f1_next_set;
+  logic               f1_alt_go_c, f1_alt_bad_c, uc_f1_stale;
   uop_cache #(.UC_BITS(UC_BITS), .GEN_W(UC_GEN_W)) u_uc (
     .clk           (clk),
     .rst           (rst),
@@ -313,6 +316,12 @@ module fetch_decode #(
     .f1_data_en    (uc_mode_q),             // (whether it hits is known too late for the enable of 56 block RAMs)
     .f1_pc         (eff_f1_pc),
     .f1_set        (f1_set_q),
+    .nx_set        (f1_set_early_c),
+    .alt_set       (f1_set_alt_c),
+    .nx_alt        (f1_alt_go_c),
+    .alt_bad       (f1_alt_bad_c),
+    .f1_stale      (uc_f1_stale),
+    .f1_next_set   (uc_f1_next_set),
     .f1_hit        (uc_f1_hit),
     .f1_next_pc    (uc_f1_next_pc),
     .f1_pred_tkn   (uc_f1_pred_tkn),
@@ -1364,8 +1373,9 @@ module fetch_decode #(
                          uc_mode_q && uc_f1_hit_eff && (uq_cnt <= 5'd6);
   wire uc_f1_can_req   = uc_f1_raw_req && !uc_bpu_override;
   // A UC miss may start its L1I fetch while the last DEC line is still draining into the UC (saves 3-4 cycles per miss)
+  // (stale: the arrays must be read again; the fetch waits one clock)
   wire uc_f1_miss      = !rst && !redirect_valid && !uc_bpu_override &&
-                         uc_mode_q && !uc_f1_hit_eff;
+                         uc_mode_q && !uc_f1_hit_eff && !uc_f1_stale;
   assign uc_f1_read_en = uc_f1_raw_req;
 
   // 1-cycle-ahead BRAM TAGE/SC lookup launch from PURE FFs (zero redirect_valid/uc_f1_hit mux!)
@@ -1374,7 +1384,7 @@ module fetch_decode #(
 
   wire f1_uc_miss_req  = uc_f1_miss && !l1i_miss_busy && if_tlb_ok;
   wire f1_dec_can_req  = !rst && !redirect_valid && !d2_redirect && !uc_bpu_override &&
-                         !uc_mode_q && !dec_want_uc && !l1i_miss_busy && if_tlb_ok &&
+                         !uc_mode_q && !dec_want_uc && !uc_f1_stale && !l1i_miss_busy && if_tlb_ok &&
                          (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4);
   assign l1i_f1_req    = f1_uc_miss_req || f1_dec_can_req;
   assign l1i_f1_addr   = mmu_if_paddr;
@@ -1476,21 +1486,40 @@ module fetch_decode #(
 
   logic [31:0] f1_pc_early_c, ibuf_pc_early_c;
   wire  [31:0] f1_pc_ovr_c = bpu_d_pred_taken ? bpu_d_pred_target : f1_bpu_fall_c;
+  // Where the final prediction sends the fetch if it changes the way: past a conditional branch that was predicted as taken, else to the target.
+  // (Wrong only for a taken branch whose target was wrong in F1, more than 4 MB away: read again.)
+  wire         f1_alt_fall_c = bpu_d_is_cond && bpu_d_f1_pred_taken;
+  assign       f1_set_alt_c  = f1_alt_fall_c ? uc_hash(f1_bpu_fall_c) : uc_hash(bpu_d_tgt_taken);
+  assign       f1_alt_go_c   = f1_bpu_ovr_c;
+  assign       f1_alt_bad_c  = f1_alt_fall_c && bpu_d_pred_taken;
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst && f1_bpu_ovr_c && !f1_alt_bad_c && (f1_set_alt_c != uc_hash(f1_pc_ovr_c))) $fatal(1, "fetch: the set of the changed address %h was guessed wrong", f1_pc_ovr_c);
+`endif
   always_comb begin
-    f1_pc_early_c = f1_pc;
+    f1_pc_early_c  = f1_pc;
+    f1_set_early_c = f1_set_q;
     if (redirect_valid) begin
-      f1_pc_early_c = redirect_pc;
+      f1_pc_early_c  = redirect_pc;
+      f1_set_early_c = uc_hash(redirect_pc);
     end else if (d2_false_redir_c) begin
-      f1_pc_early_c = d2_nonbr_next_pc_w;
+      f1_pc_early_c  = d2_nonbr_next_pc_w;
+      f1_set_early_c = uc_hash(d2_nonbr_next_pc_w);
     end else if (uc_mode_q) begin
-      if (uc_f1_raw_req)                     f1_pc_early_c = uc_f1_next_pc;
-      else if (!uc_f1_hit_eff && !l1i_miss_busy && if_tlb_ok)
-                                             f1_pc_early_c = f1_next_pc;
+      if (uc_f1_raw_req) begin
+        f1_pc_early_c  = uc_f1_next_pc;
+        f1_set_early_c = uc_f1_next_set;
+      end else if (!uc_f1_hit_eff && !uc_f1_stale && !l1i_miss_busy && if_tlb_ok) begin
+        f1_pc_early_c  = f1_next_pc;
+        f1_set_early_c = uc_hash(f1_next_pc);
+      end
     end else begin
-      if (l1i_f2_valid && f2_meta_valid && !l1i_f2_hit)
-        f1_pc_early_c = f2_meta_pc;
-      else if (!dec_want_uc && !l1i_miss_busy && if_tlb_ok && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4))
-        f1_pc_early_c = f1_next_pc;
+      if (l1i_f2_valid && f2_meta_valid && !l1i_f2_hit) begin
+        f1_pc_early_c  = f2_meta_pc;
+        f1_set_early_c = uc_hash(f2_meta_pc);
+      end else if (!dec_want_uc && !uc_f1_stale && !l1i_miss_busy && if_tlb_ok && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4)) begin
+        f1_pc_early_c  = f1_next_pc;
+        f1_set_early_c = uc_hash(f1_next_pc);
+      end
     end
 
     ibuf_pc_early_c = ibuf_pc;
@@ -1533,7 +1562,7 @@ module fetch_decode #(
   always_ff @(posedge clk) begin
     if (rst) begin
       f1_pc                <= entry_pc;
-      for (int w = 0; w < 4; w++) f1_set_q[w] <= uc_hash(entry_pc);
+      f1_set_q             <= uc_hash(entry_pc);
       f2_meta_valid        <= 1'b0;
       f2_meta_pc           <= 32'd0;
       f2_meta_len          <= 5'd0;
@@ -2134,7 +2163,7 @@ module fetch_decode #(
           uc_mode_q            <= 1'b1;
           f1_came_from_taken_q <= 1'b0;
         end else if (!(l1i_f2_valid && f2_meta_valid && !l1i_f2_hit)) begin
-          if (!dec_want_uc && !l1i_miss_busy && if_tlb_ok && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4)) begin
+          if (!dec_want_uc && !uc_f1_stale && !l1i_miss_busy && if_tlb_ok && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4)) begin
             f2_meta_valid        <= 1'b1;
             f1_came_from_taken_q <= f1_use_ftb;
           end else if (l1i_f2_valid && l1i_f2_hit) begin
@@ -2206,7 +2235,7 @@ module fetch_decode #(
         end
       end
       f1_pc               <= f1_bpu_ovr_c ? f1_pc_ovr_c : f1_pc_early_c;
-      for (int w = 0; w < 4; w++) f1_set_q[w] <= f1_bpu_ovr_c ? uc_hash(f1_pc_ovr_c) : uc_hash(f1_pc_early_c);
+      f1_set_q            <= f1_bpu_ovr_c ? uc_hash(f1_pc_ovr_c) : f1_set_early_c;
       ibuf_pc             <= d2_bpu_redir_c ? (bpu_d_pred_taken ? bpu_d_pred_target : d2_br_next_pc_w) : ibuf_pc_early_c;
       f2_meta_pc          <= eff_f1_pc;
       f2_meta_len         <= f1_chunk_len;
