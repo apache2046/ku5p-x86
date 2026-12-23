@@ -348,6 +348,9 @@ module ooo_backend #(
   output logic [7:0]                       arch_fp_tag,    // the x87 registers that hold a value
   input  logic [2:0]                       sys_fp_ridx,
   output logic [79:0]                      arch_fp_rdata,
+`ifdef SIMULATION
+  output logic [79:0]                      arch_fp_rdata_c,
+`endif
   output logic                             ret_insn_pulse,
   output logic                             sys_unit_hold_l1d,
   input  logic                             sys_unit_busy,
@@ -2131,6 +2134,17 @@ module ooo_backend #(
   end
 
   wire ckpt_t flush_ckpt_rd = ckpt_t'(ckpt_mem[flush_ckpt_id]);
+  logic                 ckpt_we_q;
+  logic [CKPT_BITS-1:0] ckpt_wa_q;
+  logic [CKPT_W-1:0]    ckpt_wd_q;
+  always_ff @(posedge clk) begin
+    ckpt_we_q <= !rst && disp_accept[0] && disp_ckpt_we;
+    ckpt_wa_q <= disp_ckpt_id;
+    ckpt_wd_q <= CKPT_W'(disp_ckpt_val);
+`ifdef SIMULATION
+    if (!rst && do_flush && !smc_flush_q && ckpt_we_q && (ckpt_wa_q == flush_ckpt_id)) $fatal(1, "checkpoint %0d is read in the clock in which it is written", flush_ckpt_id);
+`endif
+  end
   assign redirect_valid          = redirect_valid_q;
   assign redirect_pc             = redirect_pc_q;
   assign redirect_rep_1x_out     = redirect_rep_1x_q;
@@ -3528,7 +3542,10 @@ module ooo_backend #(
   wire [FPRF_BITS-1:0] fp_rd0_p = sys_u_active_q ? aret_fp_rat[{1'b0, sys_fp_ridx}]
                                                  : pl_fp0.fprs1;
   wire [79:0]          fp_rd0_v = rd_fp_prf(fp_rd0_p);
-  assign arch_fp_rdata          = fp_rd0_v;
+  assign arch_fp_rdata          = exf0_q.fa;     // a clock later (no result of the FP pipes is on its way while the system unit works)
+`ifdef SIMULATION
+  assign arch_fp_rdata_c        = fp_rd0_v;
+`endif
 
   // Dedicated 1W1R Distributed LUTRAM Writes for TLB-Miss Virtual Addresses (from pure-FF agu_*_exc_q!)
   always_ff @(posedge clk) begin
@@ -5835,8 +5852,9 @@ module ooo_backend #(
         if ((l1 != 2'd3) && disp_accept[l1]) rob_b1[(2'd1 < rt_lo) ? rt_hi_p1 : rt_hi] <= ROB_INFO_W'(disp_rob_info[l1]);
         if ((l2 != 2'd3) && disp_accept[l2]) rob_b2[(2'd2 < rt_lo) ? rt_hi_p1 : rt_hi] <= ROB_INFO_W'(disp_rob_info[l2]);
         if ((l3 != 2'd3) && disp_accept[l3]) rob_b3[rt_hi]                             <= ROB_INFO_W'(disp_rob_info[l3]);
-        if (disp_ckpt_we) ckpt_mem[disp_ckpt_id] <= CKPT_W'(disp_ckpt_val);
       end
+      // (a clock after the dispatch: the branch cannot come back from its ALU before)
+      if (ckpt_we_q) ckpt_mem[ckpt_wa_q] <= ckpt_wd_q;
     end
   end
 

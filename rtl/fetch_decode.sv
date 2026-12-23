@@ -294,6 +294,11 @@ module fetch_decode #(
     .fill_tkn (uc_c_pred_tkn)
   );
 
+  // The set of f1_pc in the micro-op cache, changed together with it; one register for each way
+  function automatic logic [UC_BITS-3:0] uc_hash(input logic [31:0] pc);
+    return pc[UC_BITS-3:0] ^ pc[2*(UC_BITS-2)-1:UC_BITS-2];
+  endfunction
+  (* keep = "true" *) logic [UC_BITS-3:0] f1_set_q [0:3];
   uop_cache #(.UC_BITS(UC_BITS), .GEN_W(UC_GEN_W)) u_uc (
     .clk           (clk),
     .rst           (rst),
@@ -305,7 +310,9 @@ module fetch_decode #(
     .gen           (uc_gen),
     .scrub_start   (uc_scrub_start),
     .f1_read_en    (uc_f1_read_en),
+    .f1_data_en    (uc_mode_q),             // (whether it hits is known too late for the enable of 56 block RAMs)
     .f1_pc         (eff_f1_pc),
+    .f1_set        (f1_set_q),
     .f1_hit        (uc_f1_hit),
     .f1_next_pc    (uc_f1_next_pc),
     .f1_pred_tkn   (uc_f1_pred_tkn),
@@ -1468,6 +1475,7 @@ module fetch_decode #(
   wire        f2_byp_ibuf_c    = fb_push_c && (fb_cnt == 3'd0) && (ibuf_cnt == 6'd0);
 
   logic [31:0] f1_pc_early_c, ibuf_pc_early_c;
+  wire  [31:0] f1_pc_ovr_c = bpu_d_pred_taken ? bpu_d_pred_target : f1_bpu_fall_c;
   always_comb begin
     f1_pc_early_c = f1_pc;
     if (redirect_valid) begin
@@ -1525,6 +1533,7 @@ module fetch_decode #(
   always_ff @(posedge clk) begin
     if (rst) begin
       f1_pc                <= entry_pc;
+      for (int w = 0; w < 4; w++) f1_set_q[w] <= uc_hash(entry_pc);
       f2_meta_valid        <= 1'b0;
       f2_meta_pc           <= 32'd0;
       f2_meta_len          <= 5'd0;
@@ -2196,7 +2205,8 @@ module fetch_decode #(
           rp_conf[ti] <= 2'd1;
         end
       end
-      f1_pc               <= f1_bpu_ovr_c ? (bpu_d_pred_taken ? bpu_d_pred_target : f1_bpu_fall_c) : f1_pc_early_c;
+      f1_pc               <= f1_bpu_ovr_c ? f1_pc_ovr_c : f1_pc_early_c;
+      for (int w = 0; w < 4; w++) f1_set_q[w] <= f1_bpu_ovr_c ? uc_hash(f1_pc_ovr_c) : uc_hash(f1_pc_early_c);
       ibuf_pc             <= d2_bpu_redir_c ? (bpu_d_pred_taken ? bpu_d_pred_target : d2_br_next_pc_w) : ibuf_pc_early_c;
       f2_meta_pc          <= eff_f1_pc;
       f2_meta_len         <= f1_chunk_len;
