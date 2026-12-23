@@ -92,10 +92,12 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `scq.py` | scq.py — the board's StarCraft control (sc.py) driving a QEMU guest instead: scq.py <guest> replay <idx> <out.png> [start] |
 | `screplay.py` | screplay.py <index> <tag> [mapx mapy at_fraction]... : play one replay at x16 on the board, log progress bar vs wall time and PMU samples |
 | `screst.py` | screst.py: all StarCraft measurements so far: replays at x16 (seconds, mean fps and IPC) and fights at 1x |
+| `scrollspd.py` | scrollspd.py <tag>: how fast the map scrolls in the 2D games whose frame rate is set by their timer: Outpost 2 (GDI) and Caesar III. From the left border the mouse stays at the right edge for a fixed time; the way of the frame in  |
 | `scstart.py` | scstart.py: start StarCraft from the desktop and go to the list of saved games and replays (import and call go(), or run it) |
 | `sheet.py` | sheet.py <out.png> <png>...: contact sheet, 3 per row |
 | `slow.py` | slow.py <seconds>: histogram of program counters and code segment bases, interrupts per second, photographs before and after |
 | `snap.py` | snap.py <png>: photograph the board's screen |
+| `soak.py` | soak.py <tag> <minutes>: long test: the replays BOTA and LONG at x16 again and again, from the desktop. A replay is computed again by the game itself: one wrong result of the processor and the units go other ways. So the picture a |
 | `srvrestart.py` | srvrestart.py: restart my disk server with the same image and overlay (the guest keeps retrying meanwhile) |
 | `start.py` | start.py <bitstream> [--image <img>] [--put <src> <dst on D:>]...: configure the board and boot Windows (it must be shut down, or its disk state is given up). With the direct cable the link goes down when the FPGA is configured: w |
 | `step1.py` | step1.py <bit> <tag> [tests]: start Windows with this bitstream on a fresh copy of the image, picture of the desktop, pixel checks of the drawing engine (firstcheck.py) |
@@ -112,6 +114,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `waitdesk.py` | waitdesk.py <max_s> : poll screenshots until the 800x600 desktop is back, print the elapsed seconds since t0 |
 | `watch.py` | watch.py <dir> <count> <gap_s>: photograph the running program at regular intervals and build a contact sheet (picture check before any FPS counts) |
 | `wgaudio.py` | wgaudio.py <tag> [game,...]: sound of the Windows games: level of the samples that go to HDMI at the title and in the game (idle: a constant). Uses the steps of wingames.py |
+| `wgsheet.py` | wgsheet.py <tag a> <tag b> [n]: picture n (default 2) of every Windows game of two versions side by side -> wg_cmp.png |
 | `wingames.py` | wingames.py <tag> [game,...]: the Windows games one after the other with the same actions every time; frame rate and counters by JTAG, a picture of every step (res64/<tag>_wg.json, frames/wg_<tag>_<game>_<n>.png). Starts from the  |
 | `xr.py` | xr.py <n> <s>: the state of the CPU n times |
 | `zoom.py` | zoom.py <in.png> <x> <y> <w> <h> <scale> <out.png> |

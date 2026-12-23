@@ -7,7 +7,7 @@ import glob, subprocess, sys, time
 PY = '../venv/bin/python'; bit, tag = sys.argv[1:3]; want = sys.argv[3].split(',') if len(sys.argv) > 3 else ['check', 'win', 'cpu', 'sc', 'kern', 'dos', 'ra', 'era', 'diablo']; T0 = time.time()
 LOG = open(f'res64/{tag}_full.txt', 'a', buffering=1); V = glob.glob('../vid/VGAWR.COM')
 def out(*a): s = ' '.join(map(str, a)); print(s, flush=True); LOG.write(s + '\n')
-def run(*a, to=5400):
+def run(*a, to=40000):
     t = time.time()
     try: r = subprocess.run([PY, '-B', *a], capture_output=True, text=True, timeout=to); o, c = (r.stdout + r.stderr).strip(), r.returncode
     except subprocess.TimeoutExpired as e: o, c = f'TIMEOUT after {to} s: ' + str(e.stdout or '')[-600:], 99
@@ -29,6 +29,8 @@ P = {
  'era':    ('m031339', [], [('era_run.py', tag, '1500')]),
  'cpu':    ('n23181726', [], [('cpugames.py', tag)]),
  'apps':   ('n23181726', [('../bat/APPS.BAT', 'APPS.BAT')], [('apps2.py', tag)]),
+ 'scroll': ('n23181726', [], [('scrollspd.py', tag)]),
+ 'soak':   ('m031339', [], [('soak.py', tag, os.environ.get('SOAK', '120'))]),
  'win':    ('n23181726', [], [('wingames.py', tag)]),
 }
 out(f'##### {tag} {bit} {time.strftime("%d.%m. %H:%M")} parts {want}')

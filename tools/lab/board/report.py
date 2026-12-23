@@ -48,12 +48,17 @@ def load(t):
     if m: put('Windows games', 'Half-Life Uplink timedemo (best of 4), s', min(map(float, m)), False)
     m = re.findall(r'tribes window \d: ([\d.]+) fps', x)
     if m: put('Windows games', 'Tribes (mean of 3), fps', sum(map(float, m)) / len(m))
+    for m in re.finditer(r'^(\w+) speed: ([\d.]+) pixels', rd(f'res64/{t}_scroll.txt'), re.M): put('Windows games', f'{m[1]}, map scroll speed', float(m[2]))
+    x = rd(f'res64/{t}_apps.txt'); T0 = {}
+    for m in re.finditer(r'^\s*(\d+) s  (start|done) (\w+) (\w+)', x, re.M):
+        if m[2] == 'start': T0[m[3], m[4]] = int(m[1])
+        elif (m[3], m[4]) in T0: put('Applications', f'{m[3].capitalize()} {m[4].lower()}, s (10 s steps)', float(int(m[1]) - T0[m[3], m[4]]), False)
     x = rd(f'res64/{t}_wg.json')
     if x:
         for g, r in json.loads(x).items():
             if g != 'uplink' and not (g == 'tribes' and ('Windows games', 'Tribes (mean of 3), fps') in D) and r['size'] and list(map(int, r['size'])) != [720, 400]: put('Windows games', f'{g}, fps', r['fps'])
     return D
-T = sys.argv[1:]; A = {t: load(t) for t in T}; K = list(dict.fromkeys(k for t in T for k in A[t])); GR = ['StarCraft', 'Red Alert', 'Diablo', 'Windows games', 'DOS', 'Windows', 'SPEC95-like']; K.sort(key=lambda k: GR.index(k[0]))
+T = sys.argv[1:]; A = {t: load(t) for t in T}; K = list(dict.fromkeys(k for t in T for k in A[t])); GR = ['StarCraft', 'Red Alert', 'Diablo', 'Windows games', 'DOS', 'Windows', 'SPEC95-like', 'Applications']; K.sort(key=lambda k: GR.index(k[0]))
 print('| | ' + ' | '.join(T) + ' |' + ''.join(f' {t} : {T[0]} |' for t in T[1:])); print('|---' * (2 * len(T)) + '|'); G = collections.defaultdict(list); last = ''
 f = lambda v: '–' if v is None else 'error' if v[0] is None else f'{v[0]:.1f}' if v[0] < 1000 else f'{v[0]:.0f}'
 for k in K:
