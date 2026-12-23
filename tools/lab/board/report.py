@@ -26,7 +26,7 @@ def load(t):
         if m: k += 1; put('DOS', f'{g} demo{k}, fps', int(m[1]) * 35 / int(m[2]))
         m = re.search(r'(\d+) frames\s+([\d.]+) seconds\s+([\d.]+) fps', l)
         if m: k += 1; put('DOS', f'Quake demo{k}, fps', float(m[3]))
-    x = rd(f'res64/{t}_runs.txt') or rd(f'res64/{t}_RUNS.txt'); g = ''; k = 0
+    x = (rd(f'res64/{t}_runs.txt') or rd(f'res64/{t}_RUNS.txt')) + '\n' + rd(f'res64/{t}_runn.txt'); g = ''; k = 0
     for l in x.split('\n'):
         m = re.search(r'=====\s*(\w+)\s+(\w+)', l)
         if m: g = {'RUNWIN': 'WinQuake 320x200', 'RUNWIN2': 'WinQuake 640x480 window', 'RUN640': 'Quake II 640x480'}.get(m[2], {'QUAKE2': 'Quake II 320x240', 'SEVENZIP': '7-Zip', 'NBENCH': 'nbench', 'SUPERPI': 'Super PI'}.get(m[1], m[1])); k = 0
@@ -53,7 +53,7 @@ def load(t):
         for g, r in json.loads(x).items():
             if g != 'uplink' and not (g == 'tribes' and ('Windows games', 'Tribes (mean of 3), fps') in D) and r['size'] and list(map(int, r['size'])) != [720, 400]: put('Windows games', f'{g}, fps', r['fps'])
     return D
-T = sys.argv[1:]; A = {t: load(t) for t in T}; K = list(dict.fromkeys(k for t in T for k in A[t]))
+T = sys.argv[1:]; A = {t: load(t) for t in T}; K = list(dict.fromkeys(k for t in T for k in A[t])); GR = ['StarCraft', 'Red Alert', 'Diablo', 'Windows games', 'DOS', 'Windows', 'SPEC95-like']; K.sort(key=lambda k: GR.index(k[0]))
 print('| | ' + ' | '.join(T) + ' |' + ''.join(f' {t} : {T[0]} |' for t in T[1:])); print('|---' * (2 * len(T)) + '|'); G = collections.defaultdict(list); last = ''
 f = lambda v: '–' if v is None else 'error' if v[0] is None else f'{v[0]:.1f}' if v[0] < 1000 else f'{v[0]:.0f}'
 for k in K:

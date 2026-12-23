@@ -10,6 +10,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `after.py` | after.py <fullboard arguments>...: waits until no other fullboard.py runs, then starts it (the board can do one thing at a time) |
 | `alive.py` | alive.py [n]: is the CPU of the board going on? retired instructions, clocks, flushes and program counters over n seconds (JTAG) |
 | `ana.py` |  |
+| `apps2.py` | apps2.py <tag>: runs D:\APPS.BAT (Winamp, MPlayer, mpeg2dec, LAME, Xvid, Crafty, Prime95, MMX speed test, VirtualDub), waits for its log, reads the result files from the guest's disk and compares every checksum with the reference  |
 | `appsrun.py` | appsrun.py: open a DOS box and start all applications that write checksums, one after another |
 | `audlvl.py` | audlvl.py <seconds> [label]: level of the samples that go to HDMI (peak of one picture's time, about every 60 ms): time course in dBFS |
 | `bcap.py` | bcap.py <out.npy> <seconds> <decx> <decy>: capture the board's screen as fast as possible (RGB565, decimated), all frames of the most common size |
@@ -200,5 +201,6 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `grun.c` | GRUN <seconds> <program and arguments>: start a program; when the time is over end it and everything it has started, and restore the display mode. So a series of games always starts from a clean desktop. (Win98: Toolhelp32 from KE |
 | `modechk.c` | modechk.c - shows an exactly known picture in every DirectDraw display mode and logs the CRTC registers (own code) |
 | `modegdi.c` | modegdi.c - like modechk, but through ChangeDisplaySettings/GDI (the way SDL 1.2's windib driver sets modes): two-colour pattern, CRTC log |
+| `APPS.BAT` |  |
 | `RUNN.BAT` |  |
 | `RUNS.BAT` |  |
