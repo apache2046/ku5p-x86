@@ -54,6 +54,7 @@ module l2_ddr4_pipe_wrap (
     .d_addr          (d_addr),
     .d_wdata         (d_wdata),
     .d_ack           (d_ack),
+    .d_ack_may       (),
     .d_pf_miss       (unused_d_pf_miss),
     .d_rdata         (d_rdata),
     .hum_pf_valid    (hum_pf_valid),

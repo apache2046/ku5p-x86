@@ -103,6 +103,7 @@ module l1d_cache (
   output logic [31:5]  l2_addr,
   output logic [255:0] l2_wdata,
   input  logic         l2_ack,
+  input  logic         l2_ack_may,      // from registers: this clock may bring the answer to a read
   input  logic         l2_pf_miss,
   input  logic [255:0] l2_rdata,
 
@@ -238,6 +239,16 @@ module l1d_cache (
                                       (st_lc_m_c[2] ? st_lc_way_q[2] : 2'd0) |
                                       (st_lc_m_c[3] ? st_lc_way_q[3] : 2'd0);
 
+  wire in_hum_st       = (state == DC_REFILL_REQ) || (state == DC_PF_REQ);
+  logic rf_q;
+  // A line from the L2 is written into the arrays in the clock of its answer (rf_fast); only a line that is merged with bytes of the store-gather buffer
+  // takes the way through DC_REFILL_WR. When an answer is possible (rf_slot, from registers) the write port belongs to the refill, stores wait for one clock.
+  wire rf_slot         = in_hum_st && l2_ack_may && !miss_is_sgb_q;
+  wire rf_fast         = rf_slot && l2_ack && !l2_pf_miss;
+  wire rf_sel          = rf_slot || (state == DC_REFILL_WR);
+  wire rf_now          = rf_fast || (state == DC_REFILL_WR);
+  always_ff @(posedge clk) rf_q <= !rst && rf_fast;
+
   // Store-side tag port (u_mst0..3 & u_dp_st): SGB install probe > prefetch probe > store probe, selected by pure FFs.
   // Guard against same-set READ_FIRST collision with DC_REFILL_WR meta_we!
   logic [SGN-1:0]      st_sg_m;
@@ -248,8 +259,10 @@ module l1d_cache (
   // when no such request can arrive: its store is being replayed, or an L1I probe holds quiet_busy (it may need the SGB line!)
   wire                 ic_wait     = ic_snoop_req && !ic_checked_q && sq_empty_in;
   wire                 sgb_sys_ok  = !sys_use_l1d_in || st_rep_q || ic_wait;
-  wire                 sgb_probe_s0 = sgb_want && !st_s1_v_q && !pf_s1_v_q && sgb_sys_ok &&
-                                      ((state == DC_IDLE) ||
+  // In the slot of the refill the SGB takes the port even from a store in S1 (which is then presented again): it is the place where it cannot be passed by
+  // the next load miss. What is read there counts only if the line has come (rf_fast).
+  wire                 sgb_probe_s0 = sgb_want && (!st_s1_v_q || rf_slot) && !pf_s1_v_q && sgb_sys_ok &&
+                                      ((state == DC_IDLE) || (rf_slot && (sgb_line_q[14:5] != miss_addr_q[14:5])) ||
                                        ((state == DC_REFILL_WR) && !(miss_is_sgb_q && (miss_sg_q == sg_hd_q)) &&
                                         (sgb_line_q[14:5] != miss_addr_q[14:5])));
   // (not while the port reads the tags for the oldest line of the SGB: the replayed store would be compared with the tags of another set)
@@ -257,6 +270,7 @@ module l1d_cache (
   wire                 pf_probe_s0 = l1pf_pend_v_q && !sys_use_l1d_in && !pf_s1_v_q && !sgb_want &&
                                      (((state == DC_REFILL_WR) && !miss_is_pf_q &&
                                        (l1pf_pend_addr_q[14:5] != miss_addr_q[14:5])) ||
+                                      (rf_slot && !miss_is_pf_q && !st_s1_v_q && (l1pf_pend_addr_q[14:5] != miss_addr_q[14:5])) ||
                                       ((state == DC_IDLE) && !st_s1_v_q && !wb_inflight_q));
   wire [IDX_BITS-1:0]  st_idx      = sgb_probe_s0 ? sgb_line_q[14:5] :
                                      pf_probe_s0  ? l1pf_pend_addr_q[14:5] :
@@ -295,7 +309,9 @@ module l1d_cache (
   wire [3:0]          ld_s1_hit_oh  = {ld_s1_h3, ld_s1_h2, ld_s1_h1, ld_s1_h0};
   wire                ld_s1_any_hit = |ld_s1_hit_oh;
   wire [1:0]          ld_s1_hway    = ld_s1_h0 ? 2'd0 : ld_s1_h1 ? 2'd1 : ld_s1_h2 ? 2'd2 : 2'd3;
-  wire                ld_s1_miss    = ld_s1_valid && !ld_s1_any_hit && (state == DC_IDLE);
+  // The clock behind a refill (rf_q) starts no miss of a load that was let through under the last one: with a miss in each such clock the probes for the
+  // instruction cache, the stores and the store-gather buffer would never get their turn. The LSU sends the load again.
+  wire                ld_s1_miss    = ld_s1_valid && !ld_s1_any_hit && (state == DC_IDLE) && !rf_q;
   logic [SGN-1:0]     ld_sg_m, ic_sg_m, pf_sg_m;
   always_comb for (int i = 0; i < SGN; i++) begin
     ld_sg_m[i] = sg_v_q[i] && (ld_s1_addr[31:5]  == sg_line_q[i]);
@@ -306,17 +322,17 @@ module l1d_cache (
   wire                ld_sg_full    = |(ld_sg_m & sg_full_q);
 
   // Store Fast-Hit, Full-L1D Store-HUM (during DC_REFILL_REQ & DC_PF_REQ!), and S1 Store Hit/Miss
-  wire in_hum_st       = (state == DC_REFILL_REQ) || (state == DC_PF_REQ);
   wire hum_st_ok       = in_hum_st && !miss_is_sys_q;
   wire st_fast_hit     = st_req && (state == DC_IDLE) && !st_s1_v_q && !ld_s1_miss && st_lc_hit_c;
-  wire st_hum_fast_hit = st_req && hum_st_ok && !st_s1_v_q &&
+  wire st_hum_fast_hit = st_req && hum_st_ok && !rf_slot && !st_s1_v_q &&
                          (st_addr[14:5] != miss_addr_q[14:5]) && st_lc_hit_c;
   wire st_s1_hit       = st_s1_v_q && (state == DC_IDLE) && !ld_s1_miss && st_s1_any_h;
-  wire st_s1_hum_hit   = st_s1_v_q && hum_st_ok && (st_s1_addr_q[14:5] != miss_addr_q[14:5]) && st_s1_any_h;
+  wire st_s1_hum_hit   = st_s1_v_q && hum_st_ok && !rf_slot && (st_s1_addr_q[14:5] != miss_addr_q[14:5]) && st_s1_any_h;
   wire st_s0_probe     = st_req && (state == DC_IDLE) && !st_s1_v_q && !ld_s1_miss && !st_lc_hit_c && !st_sgb_m_c &&
                          !sgb_probe_s0 && !pf_probe_s0;
   wire st_s0_hum_probe = st_req && hum_st_ok && !st_s1_v_q &&
-                         (st_addr[14:5] != miss_addr_q[14:5]) && !st_lc_hit_c && !st_sgb_m_c && !l2_ack;
+                         (st_addr[14:5] != miss_addr_q[14:5]) && !st_lc_hit_c && !st_sgb_m_c && !(l2_ack && miss_is_sgb_q) &&
+                         !sgb_probe_s0 && !pf_probe_s0;
   // Store miss: take the free SGB (acknowledged at once), or wait until the current SGB line has been resolved
   wire st_s1_nohit     = st_s1_v_q && !st_s1_any_h &&
                          (((state == DC_IDLE) && !ld_s1_miss) ||
@@ -441,14 +457,15 @@ module l1d_cache (
     bram_wbe3  = 32'd0;
     bram_widx  = st_eff_addr[14:5];
     bram_wdata = st_eff_line;
-    if (state == DC_REFILL_WR) begin
-      bram_wbe0  = (miss_way_q == 2'd0) ? 32'hFFFF_FFFF : 32'd0;
-      bram_wbe1  = (miss_way_q == 2'd1) ? 32'hFFFF_FFFF : 32'd0;
-      bram_wbe2  = (miss_way_q == 2'd2) ? 32'hFFFF_FFFF : 32'd0;
-      bram_wbe3  = (miss_way_q == 2'd3) ? 32'hFFFF_FFFF : 32'd0;
+    if (rf_sel) begin
+      bram_wbe0  = {32{rf_now && (miss_way_q == 2'd0)}};
+      bram_wbe1  = {32{rf_now && (miss_way_q == 2'd1)}};
+      bram_wbe2  = {32{rf_now && (miss_way_q == 2'd2)}};
+      bram_wbe3  = {32{rf_now && (miss_way_q == 2'd3)}};
       bram_widx  = miss_addr_q[14:5];
       for (int b = 0; b < 32; b++)
-        bram_wdata[b*8 +: 8] = (miss_is_sgb_q && sg_be_q[miss_sg_q][b]) ? sg_rdata[b*8 +: 8] :
+        bram_wdata[b*8 +: 8] = rf_slot                                  ? l2_rdata[b*8 +: 8] :
+                               (miss_is_sgb_q && sg_be_q[miss_sg_q][b]) ? sg_rdata[b*8 +: 8] :
                                miss_wb_dirty_q                ? wb_data_q[b*8 +: 8]  : refill_buf[b*8 +: 8];
     end else if (st_eff_hit) begin
       bram_wbe0  = (st_eff_way == 2'd0) ? st_eff_wbe : 32'd0;
@@ -564,7 +581,7 @@ module l1d_cache (
   assign quiet_busy       = (state != DC_IDLE) || ld_s1_valid || st_s1_v_q || st_rep_q || sgb_s1_v_q || ic_wait;
   assign hum_ready        = hum_ready_q; // pure FF!
   assign hum_miss_set     = miss_addr_q[14:5];
-  assign refill_done      = (state == DC_REFILL_WR) || ((state == DC_PF_REQ) && l2_ack && l2_pf_miss);
+  assign refill_done      = rf_now || ((state == DC_PF_REQ) && l2_ack && l2_pf_miss);
   assign pmu_l1d_miss_cyc = (state != DC_IDLE) && (state != DC_RESET_SCRUB) && !miss_is_pf_q;
   assign pmu_hum_hit      = (in_hum_st || (state == DC_REFILL_WR)) && !miss_is_pf_q && ld_s1_valid && ld_s1_any_hit;
   assign ic_snoop_checked = ic_checked_q;
@@ -594,16 +611,16 @@ module l1d_cache (
       meta_we0 = 1'b1; meta_we1 = 1'b1; meta_we2 = 1'b1; meta_we3 = 1'b1;
       meta_wi  = scrub_cnt; meta_wd = '0;
       dp_we    = 1'b1; dp_wi = scrub_cnt; dp_wd = 7'd0;
-    end else if (state == DC_REFILL_WR) begin
-      meta_we0 = (miss_way_q == 2'd0);
-      meta_we1 = (miss_way_q == 2'd1);
-      meta_we2 = (miss_way_q == 2'd2);
-      meta_we3 = (miss_way_q == 2'd3);
+    end else if (rf_sel) begin
+      meta_we0 = rf_now && (miss_way_q == 2'd0);
+      meta_we1 = rf_now && (miss_way_q == 2'd1);
+      meta_we2 = rf_now && (miss_way_q == 2'd2);
+      meta_we3 = rf_now && (miss_way_q == 2'd3);
       meta_wi  = miss_addr_q[14:5];
       meta_wd  = {1'b1, miss_addr_q[31:15]};
       new_d    = miss_dp_q[6:3];
       new_d[miss_way_q] = miss_is_sgb_q || miss_wb_dirty_q;
-      dp_we    = 1'b1;
+      dp_we    = rf_now;
       dp_wi    = miss_addr_q[14:5];
       dp_wd    = {new_d, next_plru(miss_dp_q[2:0], miss_way_q)};
     end else if (st_s1_hit || st_s1_hum_hit) begin
@@ -788,6 +805,9 @@ module l1d_cache (
                 if (!l1pf_lru_q) l1pf_last_q[0] <= la;
                 else             l1pf_last_q[1] <= la;
                 l1pf_lru_q <= ~l1pf_lru_q;
+                // No stream: the next line is asked for too (it comes only if the L2 has it)
+                l1pf_dir_q[l1pf_lru_q] <= 1'b0;
+                if (la[11:5] != 7'h7F) begin l1pf_pend_v_q <= 1'b1; l1pf_pend_addr_q <= la + 27'd1; l1pf_pend_str_q <= l1pf_lru_q; end
               end
             end
 
@@ -1048,20 +1068,38 @@ module l1d_cache (
             end
           end
 
+          if (sgb_probe_s0) st_s1_v_q <= 1'b0;                 // (slot of the refill: the tags of the store in S1 are not read again)
+
           // Accept HUM load even on l2_ack cycle because hum_ready_q is pure-FF (BRAM output valid on DC_REFILL_WR!)
           ld_s1_valid <= ld_req && (ld_addr[14:5] != miss_addr_q[14:5]);
           ld_s1_addr  <= ld_addr;
           if (l2_ack) begin
             hum_ready_q <= 1'b0;
-            // Clear any stalled store-miss S1 probe so sq_head cleanly re-issues in DC_IDLE
-            if (!st_s1_hum_hit) st_s1_v_q <= 1'b0;
+            // A store in S1 (always of another set) goes on in DC_IDLE; not behind a merge, where the tag port reads for others: the LSU presents it again
+            if (miss_is_sgb_q) st_s1_v_q <= 1'b0;
+            if (rf_fast && sgb_probe_s0) sgb_s1_v_q <= 1'b1;
+            if (rf_fast && pf_probe_s0) begin
+              pf_s1_v_q    <= 1'b1;
+              pf_s1_addr_q <= l1pf_pend_addr_q;
+              pf_s1_str_q  <= l1pf_pend_str_q;
+            end
             if ((state == DC_PF_REQ) && l2_pf_miss) begin
               // L2 miss on speculative L1D prefetch: abort immediately (0 DDR4 stall!)
               miss_is_pf_q <= 1'b0;
               state        <= DC_IDLE;
-            end else begin
+            end else if (miss_is_sgb_q) begin
               refill_buf <= l2_rdata;
               state      <= DC_REFILL_WR;
+            end else begin
+              // Written in this clock (rf_fast): the line that was there leaves the store micro-cache
+              for (int k = 0; k < 4; k++)
+                if (st_lc_v_q[k] && (st_lc_line_q[k][14:5] == miss_addr_q[14:5]) && (st_lc_way_q[k] == miss_way_q)) st_lc_v_q[k] <= 1'b0;
+              if (miss_is_pf_q) begin                          // (trigger for the next line)
+                l1pf_tag_v_q[pf_s1_str_q]    <= 1'b1;
+                l1pf_tag_addr_q[pf_s1_str_q] <= miss_addr_q[31:5];
+                miss_is_pf_q                 <= 1'b0;
+              end
+              state <= DC_IDLE;
             end
           end
         end
@@ -1188,4 +1226,11 @@ module l1d_cache (
     end
   end
 
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst) begin
+    if (in_hum_st && l2_ack && !miss_is_sgb_q && !rf_slot) $fatal(1, "l1d_cache: an answer of the L2 that was not announced");
+    if (in_hum_st && l2_ack && st_s1_v_q && (st_s1_addr_q[14:5] == miss_addr_q[14:5])) $fatal(1, "l1d_cache: a store of the set of the miss is in S1");
+    if (rf_slot && st_eff_hit) $fatal(1, "l1d_cache: a store writes in the slot of the refill");
+  end
+`endif
 endmodule
