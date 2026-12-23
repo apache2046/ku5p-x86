@@ -64,6 +64,7 @@ module lsu (
   input  logic                             agu_ld_valid,
   input  logic [x86_k62_pkg::LQ_BITS-1:0]  agu_ld_lq_idx,
   input  logic [31:0]                      agu_ld_addr,
+  input  logic                             agu_ld_dev,    // a device address (from the TLB)
   input  logic [27:0]                      agu_ld_addr_hi_p1,
   input  logic                             agu_ld_cross,
   input  logic [19:0]                      agu_ld_pfn1,
@@ -886,7 +887,12 @@ module lsu (
   assign mmio_wdata      = st_split_beat ? sq_h_hi_data : sq_h_lo_data;
   assign mmio_be         = mmio_ld_busy_q ? mmio_ld_be_q : (st_split_beat ? sq_h_hi_be : sq_h_lo_be);
 
-  wire agu_ld_is_mmio    = ext_mmio_en && ((agu_ld_addr[31:17] == 15'h0005) || (agu_ld_addr[31:30] == 2'b11));
+  wire agu_ld_is_mmio    = ext_mmio_en && agu_ld_dev;
+`ifdef SIMULATION
+  always_ff @(posedge clk)
+    if (!rst && agu_ld_en && agu_ld_valid && (agu_ld_dev != ((agu_ld_addr[31:17] == 15'h0005) || (agu_ld_addr[31:30] == 2'b11))))
+      $fatal(1, "lsu: device class of a load wrong, address %h", agu_ld_addr);
+`endif
   wire agu_st_is_mmio    = ext_mmio_en && ((agu_st_addr[31:17] == 15'h0005) || (agu_st_addr[31:30] == 2'b11));
 
   // Pre-compute Load beat geometry at Load AGU write time (off S0 critical path!)

@@ -2085,17 +2085,11 @@ module fetch_decode #(
           cm_cnt         <= cm_cnt_lut[d1_sh_cm];
           ibuf_cnt       <= ibuf_cnt_lut[d1_sh_cm];
           ibuf_has_taken <= ibuf_ht_lut[d1_sh_cm];
-          if (uc_inval_any)
-            ibuf_no_uc_q <= (ibuf_cnt_lut[d1_sh_cm] != 6'd0);
-          else if (ibuf_cnt_lut[d1_sh_cm] == 6'd0)
-            ibuf_no_uc_q <= 1'b0;
-          else if (ibuf_cnt == 6'd0)
-            ibuf_no_uc_q <= ((ibuf_pop_cnt >= 2'd1) && fb_no_uc_q[fb_head]) ||
-                            ((ibuf_pop_cnt == 2'd2) && fb_no_uc_q[fb_head + 2'd1]);
-          else
-            ibuf_no_uc_q <= ibuf_no_uc_q ||
-                            ((ibuf_pop_cnt >= 2'd1) && fb_no_uc_q[fb_head]) ||
-                            ((ibuf_pop_cnt == 2'd2) && fb_no_uc_q[fb_head + 2'd1]);
+          // (The flag of an empty buffer means nothing: it is looked at only together with an instruction, and dropped here. So it does not depend on the
+          // number of bytes the decoder takes out.)
+          ibuf_no_uc_q <= uc_inval_any || (ibuf_no_uc_q && (ibuf_cnt != 6'd0)) ||
+                          ((ibuf_pop_cnt >= 2'd1) && fb_no_uc_q[fb_head]) ||
+                          ((ibuf_pop_cnt == 2'd2) && fb_no_uc_q[fb_head + 2'd1]);
           if (d1_peel_go) begin
             d1_pfx_acc_q.active  <= 1'b1;
             d1_pfx_acc_q.orig_pc <= d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc;
