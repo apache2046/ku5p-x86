@@ -112,10 +112,13 @@ module s3_trio64 #(
     output logic        wc_ack,
     // Posted writes into the window at A0000-BFFFF. win_post: they may be posted (the VGA's memory, no engine registers there); win_lin: the
     // window is the 64K bank win_bank of video memory (then wc_row, wc_be are the linear ones). wc_vga: a write as the CPU made it, for the VGA to
-    // do byte by byte: wc_row[14:0] the address bits 16-2, wc_be[3:0], wc_data[31:0]; wc_busy: it is not finished yet
+    // do byte by byte: wc_row[14:0] the address bits 16-2, wc_be[3:0], wc_data[31:0]; wc_busy: it is not finished yet.
+    // eng_post: writes to the engine's registers behind the linear frame buffer may be posted; wc_eng: such a write, wc_row[13:0] its address bits 15-2
     output logic        win_post, win_lin,
     output logic  [5:0] win_bank,
+    output logic        eng_post,
     input  wire         wc_vga = 1'b0,
+    input  wire         wc_eng = 1'b0,
     output logic        wc_busy,
 
     // Line reads of the frame buffer: lr_go is held until lr_ack; then 4 rows of 8 bytes, beginning with lr_row, ascending modulo 4
@@ -354,9 +357,11 @@ module s3_trio64 #(
     logic        pt_half;
     logic [15:0] pt_lo;
 
-    assign wc_ack = ((st == S_IDLE) && !req && (em_st == 2'd0) && !eng_go || (st == S_POST) && wc_vga && !em_req) && vm_room && wc_req;
+    assign wc_ack = wc_req && (wc_eng ? (st == S_IDLE) && !req || (st == S_POST) :
+                               ((st == S_IDLE) && !req && (em_st == 2'd0) && !eng_go || (st == S_POST) && wc_vga && !em_req) && vm_room);
     logic        c_post;                // the access is a posted write
     assign wc_busy = c_post;
+    // (its registers only: not the VGA's ports and the streams processor's registers there)
     wire         lr_take = (st == S_IDLE) && !req && lr_go && !wc_req && (em_st == 2'd0) && !eng_go && !lfb_eng_go;
     task automatic take_post();
         c_we <= 1;
@@ -366,7 +371,16 @@ module s3_trio64 #(
         c_ah <= 0;
         left <= wc_be[3:0];
         c_post <= 1;
-        st <= S_BYTE;
+        if (wc_eng) begin
+            e_port <= {wc_row[13:0], 2'b00};
+            e_be <= wc_be[3:0];
+            e_wpix <= !wc_row[13];
+            e_wdata <= wc_data[31:0];
+            e_wvalid <= 1;
+            pt_half <= 0;
+            st <= S_ENG;
+        end else
+            st <= S_BYTE;
     endtask
     logic [18:0] lr_r;                  // the row asked for next
     logic  [2:0] lr_n;                  // rows still to ask for
@@ -403,14 +417,16 @@ module s3_trio64 #(
             lfb_wc_en_q <= 1'b0;
             lfb_wc_bar_hi_q <= 6'd0;
             win_post <= 1'b0;
+            eng_post <= 1'b0;
             c_post <= 1'b0;
         end else begin
             win_post <= mem_on && !lfb_on && !cr53[4];
+            eng_post <= mem_on && cr53[3] && cr59[7:2] != 0;
             lfb_wc_en_q <= mem_on && lfb_on && lfb_fast_ok && (cr59[7:2] != 6'd0) && (!BIG || cr58[1:0] == 2'd3);
             lfb_wc_bar_hi_q <= cr59[7:2];
             case (st)
             S_IDLE:
-                if (wc_ack && wc_vga)
+                if (wc_ack && (wc_vga || wc_eng))
                     take_post();
                 else if (wc_ack) begin
                     // 1-cycle 64-bit Write-Combining LFB drain directly into 64b URAM!
@@ -492,8 +508,8 @@ module s3_trio64 #(
             S_ENG:
                 if (c_we) begin
                     if (e_wvalid && e_wready) begin
-                        done <= 1;
-                        st <= S_IDLE;
+                        done <= !c_post;
+                        st <= c_post ? S_POST : S_IDLE;
                     end else
                         e_wvalid <= 1;
                 end else if (e_rready) begin

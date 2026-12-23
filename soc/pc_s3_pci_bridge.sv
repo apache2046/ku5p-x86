@@ -39,6 +39,8 @@ module pc_s3_pci_bridge #(
   output logic        lfb_rdy,
   output logic        win_en,      // writes into the window at A0000-BFFFF may be posted, too
   input  logic        lfb_win,     // such a write (lfb_addr[16:2])
+  output logic        eng_en,      // ... and writes to the registers of the drawing engine, 16 MB behind the frame buffer
+  input  logic        lfb_eng,     // such a write (lfb_addr[15:2])
   input  logic        lfb_v,
   input  logic [21:2] lfb_addr,
   input  logic [31:0] lfb_wdata,
@@ -230,23 +232,25 @@ module pc_s3_pci_bridge #(
   logic [63:0] wc_open_data;
   logic [2:0]  wc_age_q;           // the open entry is closed after 7 cycles without a new write, or by any other request
   logic        wc_open_vga;        // a write for the VGA, as it came (planes, text): never combined
-  (* ram_style = "distributed" *) logic [91:0] wc_fifo [0:31];
+  logic        wc_open_eng;        // a register of the engine: neither
+  (* ram_style = "distributed" *) logic [92:0] wc_fifo [0:31];
   logic [5:0]  wc_wptr_q, wc_rptr_q;
   logic        wc_drain_q;
 
   wire [5:0]   wc_cnt        = wc_wptr_q - wc_rptr_q;
   wire         wc_fifo_empty = (wc_wptr_q == wc_rptr_q);
-  wire         s3_wc_busy, s3_win_post, s3_win_lin, wc_drain_vga;
+  wire         s3_wc_busy, s3_win_post, s3_win_lin, s3_eng_post, wc_drain_vga, wc_drain_eng;
   wire [5:0]   s3_win_bank;
   wire         wc_all_idle   = !lfb_v && !wc_open_v && wc_fifo_empty && !wc_drain_q && !s3_wc_busy;
   wire         wc_drain_req  = !wc_fifo_empty;
   wire [18:0]  wc_drain_row;
   wire [7:0]   wc_drain_be;
   wire [63:0]  wc_drain_data;
-  assign {wc_drain_vga, wc_drain_row, wc_drain_be, wc_drain_data} = wc_fifo[wc_rptr_q[4:0]];
+  assign {wc_drain_eng, wc_drain_vga, wc_drain_row, wc_drain_be, wc_drain_data} = wc_fifo[wc_rptr_q[4:0]];
 
   assign lfb_en  = s3_lfb_wc_en_q && !init_active;
   assign win_en  = s3_win_post && !init_active;
+  assign eng_en  = s3_eng_post && !init_active;
   assign lfb_tag = {s3_lfb_wc_bar_hi_q, 6'd0};
 
   // Line read: waits for the writes before it; nothing else begins until its last row has come
@@ -280,16 +284,17 @@ module pc_s3_pci_bridge #(
 
   // Combiner: merge into the open qword, or close it and open a new one. The window: its bank of video memory, or (planes, text) a write for the VGA.
   // (the registers that say so do not change while writes are waiting: accesses to ports wait for wc_all_idle)
-  wire         lfb_lin   = !lfb_win || (s3_win_lin && !lfb_addr[16]);
-  wire [18:0]  lfb_row   = !lfb_win ? {(S3_MB > 1) ? lfb_addr[21:20] : 2'd0, lfb_addr[19:3]} : lfb_lin ? {s3_win_bank, lfb_addr[15:3]} : {4'd0, lfb_addr[16:2]};
-  wire         wc_same   = wc_open_v && !wc_open_vga && lfb_lin && (wc_open_row == lfb_row);
-  wire         wc_push   = wc_open_v && (lfb_v ? !wc_same : ((&wc_open_be) || wc_open_vga || (wc_age_q == 3'd7) || req || lr_pend_q));
+  wire         lfb_lin   = !lfb_eng && (!lfb_win || (s3_win_lin && !lfb_addr[16]));
+  wire [18:0]  lfb_row   = lfb_eng ? {5'd0, lfb_addr[15:2]} : !lfb_win ? {(S3_MB > 1) ? lfb_addr[21:20] : 2'd0, lfb_addr[19:3]} : lfb_lin ? {s3_win_bank, lfb_addr[15:3]} : {4'd0, lfb_addr[16:2]};
+  wire         wc_same   = wc_open_v && !wc_open_vga && !wc_open_eng && lfb_lin && (wc_open_row == lfb_row);
+  wire         wc_push   = wc_open_v && (lfb_v ? !wc_same : ((&wc_open_be) || wc_open_vga || wc_open_eng || (wc_age_q == 3'd7) || req || lr_pend_q));
   wire [7:0]   lfb_be8   = (lfb_lin && lfb_addr[2]) ? {lfb_be, 4'b0000} : {4'b0000, lfb_be};
   always_ff @(posedge clk) begin
-    if (wc_push) wc_fifo[wc_wptr_q[4:0]] <= {wc_open_vga, wc_open_row, wc_open_be, wc_open_data};
+    if (wc_push) wc_fifo[wc_wptr_q[4:0]] <= {wc_open_eng, wc_open_vga, wc_open_row, wc_open_be, wc_open_data};
     if (rst) begin
       wc_open_v    <= 1'b0;
       wc_open_vga  <= 1'b0;
+      wc_open_eng  <= 1'b0;
       wc_open_row  <= 19'd0;
       wc_open_be   <= 8'd0;
       wc_open_data <= 64'd0;
@@ -308,7 +313,8 @@ module pc_s3_pci_bridge #(
       if (lfb_v) begin
         wc_open_v   <= 1'b1;
         wc_open_row <= lfb_row;
-        wc_open_vga <= !lfb_lin;
+        wc_open_vga <= !lfb_lin && !lfb_eng;
+        wc_open_eng <= lfb_eng;
         wc_open_be  <= wc_same ? (wc_open_be | lfb_be8) : lfb_be8;
         for (int b = 0; b < 8; b++)
           if (lfb_be8[b]) wc_open_data[b*8 +: 8] <= lfb_wdata[(b % 4)*8 +: 8];
@@ -583,6 +589,8 @@ module pc_s3_pci_bridge #(
     .wc_be           (wc_drain_be),
     .wc_data         (wc_drain_data),
     .wc_vga          (wc_drain_vga),
+    .wc_eng          (wc_drain_eng),
+    .eng_post        (s3_eng_post),
     .wc_busy         (s3_wc_busy),
     .win_post        (s3_win_post),
     .win_lin         (s3_win_lin),

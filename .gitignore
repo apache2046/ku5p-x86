@@ -65,3 +65,5 @@ soc/sim/s3_big/tb_s3_big
 soc/sim/s3_accel_cmp/obj_model/
 sim/tb_scaler
 sim/tb_vid_port
+soc/sim/win_post/obj_dir/
+soc/sim/win_post/tb_win_post

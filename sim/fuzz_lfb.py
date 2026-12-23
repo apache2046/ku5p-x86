@@ -290,11 +290,11 @@ def one(a, text=None, shell=None):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("--tb", default=os.path.join(ROOT, "sim", "tb_k62")); ap.add_argument("--seeds", type=int, default=200); ap.add_argument("--base", type=int, default=1); ap.add_argument("--jobs", type=int, default=4); ap.add_argument("--noline", action="store_true", help="without the read buffer"); ap.add_argument("--soc", action="store_true", help="in the SoC simulator"); ap.add_argument("--only", default="", help="only these operations")
-    a = ap.parse_args(); bad = tot = 0; T = [0, 0, 0, 0]; ONLY += [x for x in a.only.split(',') if x]
+    a = ap.parse_args(); bad = tot = 0; T = [0, 0, 0, 0, 0]; ONLY += [x for x in a.only.split(',') if x]
     if a.soc and a.tb.endswith('tb_k62'): a.tb = os.path.join(ROOT, 'soc', 'sim', 'tb_pc_soc')
     with mp.get_context('fork').Pool(a.jobs, maxtasksperchild=8) as ex:          # (new processes: every Unicorn instance makes fork slower)
         for s, b, n, c in ex.imap(one_soc if a.soc else one, [(a.tb, s, ["--card-noline"] if a.noline else []) for s in range(a.base, a.base + a.seeds)], chunksize=2):
             tot += n; x = re.findall(r"=(\d+)", c)
-            for i, v in enumerate(x[:3] + x[5:6]): T[i] += int(v)
+            for i, v in enumerate(x[:3] + x[5:7]): T[i] += int(v)
             if b: bad += 1; print(f"  FAIL seed {s} ({n} instructions): {b[:260]}", flush=True) if bad <= 12 else None
-    print(f"=== frame buffer programs{' in the SoC' if a.soc else ''}: {a.seeds - bad}/{a.seeds} right, {tot:,} instructions" + ("" if a.soc else f"; posted writes {T[0]:,}, line reads {T[1]:,}, device accesses {T[2]:,}, window writes posted {T[3]:,}") + " ==="); sys.exit(bad != 0)
+    print(f"=== frame buffer programs{' in the SoC' if a.soc else ''}: {a.seeds - bad}/{a.seeds} right, {tot:,} instructions" + ("" if a.soc else f"; posted writes {T[0]:,}, line reads {T[1]:,}, device accesses {T[2]:,}, window writes posted {T[3]:,}, register writes {T[4]:,}") + " ==="); sys.exit(bad != 0)
