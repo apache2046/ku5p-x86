@@ -1445,7 +1445,7 @@ def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True, sysmode=False, sh
             return False, 0
         uregs = [mu.reg_read(r) for r in REG_IDS]
 
-        # Verilator RTL run
+        # Verilator RTL run (time limit by the length of the program: with single step every instruction goes through the handler, 350 to 650 clocks)
         lat = ["--ddr-lat", str(ddr_lat if cat != "mem_conflict" and not sysmode else 6 + seed % 37)]
         if sysmode:
             shim_f, prog_f = os.path.join(td, "shim"), os.path.join(td, "prog")
@@ -1457,7 +1457,7 @@ def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True, sysmode=False, sh
                     print(f"[ASM-ERR] {cat} seed={seed}:\n{p.stderr}")
                     return False, 0
             cmd = [TB, "--sys-mode", "--mode16", "--bin", shim_f + ".bin", "--load", "1000", "--entry", "1000", "--esp", "7000",
-                   "--extra", f"10010:{prog_f}.bin", "--max-cycles", "60000000" if sysmode == 'tf' else "6000000"] + lat + (["--pipe"] if seed % 4 else [])
+                   "--extra", f"10010:{prog_f}.bin", "--max-cycles", str(max(6000000, u_insns[0] * (2000 if sysmode == 'tf' else 60)))] + lat + (["--pipe"] if seed % 4 else [])
         else:
             cmd = [TB, "--bin", bin_f, "--load", "10010", "--entry", "10010", "--max-cycles", "900000"] + lat \
                   + (["--pipe"] if cat == "mem_conflict" and seed % 4 else [])
