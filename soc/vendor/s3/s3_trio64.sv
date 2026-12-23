@@ -110,6 +110,13 @@ module s3_trio64 #(
     input  wire   [7:0] wc_be,
     input  wire  [63:0] wc_data,
     output logic        wc_ack,
+    // Posted writes into the window at A0000-BFFFF. win_post: they may be posted (the VGA's memory, no engine registers there); win_lin: the
+    // window is the 64K bank win_bank of video memory (then wc_row, wc_be are the linear ones). wc_vga: a write as the CPU made it, for the VGA to
+    // do byte by byte: wc_row[14:0] the address bits 16-2, wc_be[3:0], wc_data[31:0]; wc_busy: it is not finished yet
+    output logic        win_post, win_lin,
+    output logic  [5:0] win_bank,
+    input  wire         wc_vga = 1'b0,
+    output logic        wc_busy,
 
     // Line reads of the frame buffer: lr_go is held until lr_ack; then 4 rows of 8 bytes, beginning with lr_row, ascending modulo 4
     input  wire         lr_go = 1'b0,
@@ -229,7 +236,7 @@ module s3_trio64 #(
     assign cr40 = s3_cfg[23:16];
 
     // ---------------------------------------------------------------------
-    typedef enum logic [3:0] { S_IDLE, S_BYTE, S_READ, S_DONE, S_ENG, S_VIO, S_VRD, S_LFB_RD1, S_LFB_RD2, S_LFB_VR, S_LR, S_LRV } state_t;
+    typedef enum logic [3:0] { S_IDLE, S_BYTE, S_READ, S_DONE, S_ENG, S_VIO, S_VRD, S_LFB_RD1, S_LFB_RD2, S_LFB_VR, S_LR, S_LRV, S_POST } state_t;
     state_t     st;
 
     // The streams processor's registers (MMIO 8180h-81FFh): written at once, not through the engine's FIFO. sp_ram has
@@ -347,8 +354,20 @@ module s3_trio64 #(
     logic        pt_half;
     logic [15:0] pt_lo;
 
-    assign wc_ack = (st == S_IDLE) && !req && (em_st == 2'd0) && !eng_go && vm_room && wc_req;
+    assign wc_ack = ((st == S_IDLE) && !req && (em_st == 2'd0) && !eng_go || (st == S_POST) && wc_vga && !em_req) && vm_room && wc_req;
+    logic        c_post;                // the access is a posted write
+    assign wc_busy = c_post;
     wire         lr_take = (st == S_IDLE) && !req && lr_go && !wc_req && (em_st == 2'd0) && !eng_go && !lfb_eng_go;
+    task automatic take_post();
+        c_we <= 1;
+        c_lin <= 0;
+        c_wdata <= wc_data[31:0];
+        c_a <= {3'b101, wc_row[14:0]};
+        c_ah <= 0;
+        left <= wc_be[3:0];
+        c_post <= 1;
+        st <= S_BYTE;
+    endtask
     logic [18:0] lr_r;                  // the row asked for next
     logic  [2:0] lr_n;                  // rows still to ask for
     logic        lr_d1;                 // the RAM's row comes with the next clock
@@ -383,12 +402,17 @@ module s3_trio64 #(
             lfb_eng_wd <= 0;
             lfb_wc_en_q <= 1'b0;
             lfb_wc_bar_hi_q <= 6'd0;
+            win_post <= 1'b0;
+            c_post <= 1'b0;
         end else begin
+            win_post <= mem_on && !lfb_on && !cr53[4];
             lfb_wc_en_q <= mem_on && lfb_on && lfb_fast_ok && (cr59[7:2] != 6'd0) && (!BIG || cr58[1:0] == 2'd3);
             lfb_wc_bar_hi_q <= cr59[7:2];
             case (st)
             S_IDLE:
-                if (wc_ack) begin
+                if (wc_ack && wc_vga)
+                    take_post();
+                else if (wc_ack) begin
                     // 1-cycle 64-bit Write-Combining LFB drain directly into 64b URAM!
                     lfb_eng_go  <= 1'b1;
                     lfb_eng_row <= wc_row;
@@ -486,13 +510,21 @@ module s3_trio64 #(
                 if (c_we) begin
                     v_wr <= 1;
                     if ((left & ~(4'b0001 << l)) == 0)
-                        st <= S_DONE;
+                        st <= c_post ? S_POST : S_DONE;
                 end else begin
                     v_rd <= 1;
                     rd_cnt <= 0;
                     st <= S_READ;
                 end
             end
+            // (a posted write's last byte is in the RAM's port: the next one follows at once)
+            S_POST:
+                if (wc_ack)
+                    take_post();
+                else begin
+                    c_post <= 0;
+                    st <= S_IDLE;
+                end
             // The VGA's ports, the lowest byte first: a write a clock (the
             // index, then its data), a read held as the board's, then a
             // clock off (its side effects are on its first clock)
@@ -641,7 +673,7 @@ module s3_trio64 #(
         .io_rdata(io_rdata), .io_sel(v_io_sel), .vse46_wr(1'b0),
         .mem_wr(v_wr), .mem_rd(v_rd), .mem_lin(st == S_IDLE ? 1'b0 : c_lin), .mem_a(v_a), .mem_a_hi(c_lin ? c_ah : 2'd0),
         .mem_wdata(c_wdata[8 * lane +: 8]), .mem_rdata(v_q), .mem_sel(win_sel),
-        .irq(), .s3_map(s3_map), .s3_cfg(s3_cfg), .lfb_fast_ok(lfb_fast_ok), .s3_bar_wr(cfg_wr && cfg_a == 8'h13), .s3_bar_d(cfg_wdata),
+        .irq(), .s3_map(s3_map), .s3_cfg(s3_cfg), .lfb_fast_ok(lfb_fast_ok), .win_lin(win_lin), .win_bank(win_bank), .s3_bar_wr(cfg_wr && cfg_a == 8'h13), .s3_bar_d(cfg_wdata),
         .eng_go(vga_eng_go), .eng_row(vga_eng_row), .eng_be(vga_eng_be), .eng_wd(vga_eng_wd), .eng_q(eng_q),
         .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd),
         .vr_req(v_vr_req), .vr_row(v_vr_row), .vr_q(vr_q), .vr_done(vr_done), .vr_wait(v_wait),

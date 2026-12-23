@@ -132,6 +132,9 @@ module lsu (
   input  logic                             lfb_4m,
   input  logic                             lfb_rdy,
   output logic                             lfb_post_v,
+  // Writes into the window at A0000-BFFFF: posted the same way while win_en (lfb_post_win: this is one)
+  input  logic                             win_en,
+  output logic                             lfb_post_win,
   input  logic [31:0]                      mmio_rdata,
   // Reads of the LFB window (lfb_rbuf; one clock, answered by a hit or not): these need not wait for the commit, only for the older
   // accesses of other device addresses (rob_has_sys: an instruction for the system unit is in the ROB) and older stores to their bytes
@@ -227,6 +230,7 @@ module lsu (
     logic [19:0]          pfn1;       // translated next-page PFN for Beat 1 drain!
     logic                 is_mmio;  // 1 -> uncached MMIO store (drains to mmio_* instead of L1D!)
     logic                 is_lfb;   // 1 -> MMIO store inside the LFB window (from the registered address; stable long before commit)
+    logic                 is_win;   // 1 -> ... inside the window at A0000-BFFFF
     logic [7:0]           pc_hash;  // store PC hash (Store-Set Wait Table match)
   } sq_entry_t;
 
@@ -394,15 +398,17 @@ module lsu (
   wire               sq_h_is_mmio    = sq[sq_h].is_mmio;
   wire               sq_h_same_line  = !sq_h_is_mmio && sq[sq_h].crosses && (sq[sq_h].addr[4:2] != 3'b111);
   wire               sq_h_line_cross = sq[sq_h].crosses && (sq_h_is_mmio || (sq[sq_h].addr[4:2] == 3'b111));
-  wire               sq_h_lfb        = sq[sq_h].is_lfb && lfb_en;
+  wire               sq_h_win        = sq[sq_h].is_win && win_en;
+  wire               sq_h_post       = (sq[sq_h].is_lfb && lfb_en) || sq_h_win;      // leaves without waiting for an answer
+  assign             lfb_post_win    = sq_h_win;
   // A device write keeps its request until the answer. Early frame buffer reads use the same bus; one that has begun before the address of the write was
   // known (it will be repeated) still sends its later doublewords. So the write first holds them back (dev_st_q), then starts: nothing interrupts it.
   logic              dev_st_q;
-  wire               dev_st_c        = sq_h_req && sq_h_is_mmio && !sq_h_lfb;
-  wire               mmio_st_go      = sq_h_req && sq_h_is_mmio && !mmio_ld_busy_q && (sq_h_lfb || dev_st_q);
+  wire               dev_st_c        = sq_h_req && sq_h_is_mmio && !sq_h_post;
+  wire               mmio_st_go      = sq_h_req && sq_h_is_mmio && !mmio_ld_busy_q && (sq_h_post || dev_st_q);
   wire               lfb_post_ok     = lfb_rdy && !lfb_rd_busy;
-  assign             lfb_post_v      = mmio_st_go && sq_h_lfb && lfb_post_ok;
-  wire               sq_drain_step   = sq_h_is_mmio ? (mmio_st_go && (sq_h_lfb ? lfb_post_ok : mmio_ack))
+  assign             lfb_post_v      = mmio_st_go && sq_h_post && lfb_post_ok;
+  wire               sq_drain_step   = sq_h_is_mmio ? (mmio_st_go && (sq_h_post ? lfb_post_ok : mmio_ack))
                                                     : (l1d_st_req && l1d_st_ack);
   wire               sq_drain_fin    = sq_drain_step && (!sq_h_line_cross || st_split_beat);
 
@@ -869,7 +875,7 @@ module lsu (
   assign l1d_st_hi_be    = (!st_split_beat && sq_h_same_line) ? sq_h_hi_be : 4'd0;
 
   assign dev_ld_go       = dev_fire_q;
-  assign mmio_req        = (mmio_ld_busy_q && !mmio_ld_lfb_q) || (mmio_st_go && !sq_h_lfb);
+  assign mmio_req        = (mmio_ld_busy_q && !mmio_ld_lfb_q) || (mmio_st_go && !sq_h_post);
   assign lfb_rd_req      = mmio_ld_busy_q && mmio_ld_lfb_q;
   assign mmio_busy       = mmio_ld_busy_q || lfb_rd_busy || (mb_active && lq[mb_lq_idx].is_mmio) || (s1_valid && s1_is_mmio_q);
   assign mmio_wr         = !mmio_ld_busy_q && mmio_st_go;
@@ -1269,8 +1275,10 @@ module lsu (
       dev_st_q         <= dev_st_c;
       last_st_v        <= 1'b0;
       // Page-crossing stores keep the acknowledged path (their second half may leave the LFB window)
-      for (int s = 0; s < SQ_SIZE; s++)
+      for (int s = 0; s < SQ_SIZE; s++) begin
+        sq[s].is_win <= sq[s].addr_ready && !sq[s].page_cross && (sq[s].addr[31:17] == 15'h0005);
         sq[s].is_lfb <= sq[s].addr_ready && !sq[s].page_cross && (sq[s].addr[31:22] == lfb_tag[11:2]) && (lfb_4m || (sq[s].addr[21:20] == lfb_tag[1:0]));
+      end
       l1i_f1_req_q     <= l1i_f1_req_in;
       l1i_f1_line_q    <= l1i_f1_line_in;
       l1i_miss_act_q   <= l1i_miss_active_in;

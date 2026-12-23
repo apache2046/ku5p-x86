@@ -124,6 +124,9 @@ module ega #(
     output logic [31:0] s3_cfg,
     // S3: 1 -> VGA ROP/mask/rotate/planar all identity -> 32-bit direct LFB fast path safe!
     output logic        lfb_fast_ok,
+    // S3: the window at A0000 is a plain piece of video memory now (chain 4, write mode 0, all planes and bits): its 64K bank (registered)
+    output logic        win_lin,
+    output logic  [5:0] win_bank,
     // S3: a configuration write of the BAR's top byte, which is CR59
     input  wire         s3_bar_wr,
     input  wire   [7:0] s3_bar_d,
@@ -634,6 +637,11 @@ module ega #(
     assign lfb_fast_ok = S3 && (write_mode == 2'd0) && !read_mode &&
                          (map_mask == 4'hF) && (bit_mask == 8'hFF) &&
                          (en_set_reset == 4'h0) && (rot_count == 3'd0) && (rot_fn == 2'd0);
+
+    always_ff @(posedge clk) begin
+        win_lin  <= lfb_fast_ok && chain4 && cpu_map == 2'd1 && misc[1] && vga_en && !(BIG ? s3_bk[6] : s3_bk[6:4] != 0);
+        win_bank <= {BIG ? s3_bk[5:4] : 2'd0, s3_bk[3:0]};
+    end
 
     // ---------------------------------------------------------------------
     // Video RAM

@@ -71,7 +71,7 @@ def gen(rng, soc=False):
         if k < 0.90: return p + [f"mov [0x{S + 0x210:x}], ebx", f"mov [0x{S + 0x214:x}], ebp", f"fild qword [0x{S + 0x210:x}]", f"fistp qword {ptr(8)}"]
         return p + [f"movd mm1, ebx", f"punpckldq mm1, mm1", f"movq {ptr(8)}, mm1", "emms"]
     def op():
-        k = rng.choice(ONLY or ["ld"] * 6 + ["st"] * 5 + ["rmw", "shade", "shade", "dep", "late_st", "late_st", "late_q", "late_q", "late_win", "late_win", "late_reg", "late_reg", "port", "engine", "engine", "movs", "stos", "ram", "ram", "br", "br", "win"])
+        k = rng.choice(ONLY or ["ld"] * 6 + ["st"] * 5 + ["rmw", "shade", "shade", "dep", "late_st", "late_st", "late_q", "late_q", "late_win", "late_win", "late_reg", "late_reg", "port", "engine", "engine", "movs", "stos", "ram", "ram", "br", "br", "win", "win", "winb", "winb"])
         if k == "ld": return load()
         if k == "st": return store()
         if k == "rmw": return [f"{rng.choice(['add', 'xor'])} {rng.choice(['byte ' + ptr(1) + ', bl', 'dword ' + ptr(4) + ', ebx'])}"]
@@ -84,8 +84,10 @@ def gen(rng, soc=False):
             a = L + ((off(4) & ~31) + 28 if rng.random() < 0.7 else off(4) & ~3); t = a + rng.choice([0, 0, 4])
             q = [f"movq mm0, [0x{a:x}]", "movd eax, mm0", "add ebp, eax", "psrlq mm0, 32", "movd eax, mm0", "xor ebp, eax", "emms"] if rng.random() < 0.5 else [f"fild qword [0x{a:x}]", f"fistp qword [0x{S + 0x200:x}]", f"add ebp, [0x{S + 0x200:x}]", f"xor ebp, [0x{S + 0x204:x}]"]
             return (load() if rng.random() < 0.5 else []) + chain("edx", t, rng.randint(1, 14)) + slow("ebx", 1) + ["add ebx, 12345", f"mov {rng.choice(['[edx], ebx', '[edx], ebx', '[edx], bl'])}"] + q
-        if soc and k in ("late_reg", "port", "win", "late_win"): return store() + load()      # (the linear frame buffer switches the window off)
+        if soc and k in ("late_reg", "port", "win", "winb", "late_win"): return store() + load()      # (the linear frame buffer switches the window off)
         if k == "win": return [rng.choice([f"mov [0x{W + off(4) % 0x1000:x}], ebx", f"add ebp, [0x{W + off(4) % 0x1000:x}]"])]
+        if k == "winb":                                            # a burst into the window, then the other way to the same memory
+            q = off(4) & ~3; n = rng.randint(2, 24); return ["push edi", "push ecx", f"mov edi, 0x{W + q % 0x1000:x}", f"mov ecx, {n}", "lea eax, [ebx+7]", rng.choice(["rep stosd", "rep stosd", "rep stosw", "rep stosb"]), "pop ecx", "pop edi"] + ([f"add ebp, [0x{L + q % 0x1000 + rng.randrange(n) * 4:x}]"] if rng.random() < 0.8 else []) + (load() if rng.random() < 0.5 else [])
         if k == "late_win":                                        # ... through the other window
             q = off(4); return chain("edx", W + q, rng.randint(0, 6)) + [f"mov {rng.choice(['[edx], ebx', '[edx], bl'])}", f"add ebp, [0x{L + (q & ~3):x}]"] + (load() if rng.random() < 0.5 else [])
         if soc and k == "engine":                                  # the same with the registers of the S3: a rectangle one line high, XOR with a colour
@@ -288,11 +290,11 @@ def one(a, text=None, shell=None):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("--tb", default=os.path.join(ROOT, "sim", "tb_k62")); ap.add_argument("--seeds", type=int, default=200); ap.add_argument("--base", type=int, default=1); ap.add_argument("--jobs", type=int, default=4); ap.add_argument("--noline", action="store_true", help="without the read buffer"); ap.add_argument("--soc", action="store_true", help="in the SoC simulator"); ap.add_argument("--only", default="", help="only these operations")
-    a = ap.parse_args(); bad = tot = 0; T = [0, 0, 0]; ONLY += [x for x in a.only.split(',') if x]
+    a = ap.parse_args(); bad = tot = 0; T = [0, 0, 0, 0]; ONLY += [x for x in a.only.split(',') if x]
     if a.soc and a.tb.endswith('tb_k62'): a.tb = os.path.join(ROOT, 'soc', 'sim', 'tb_pc_soc')
     with mp.get_context('fork').Pool(a.jobs, maxtasksperchild=8) as ex:          # (new processes: every Unicorn instance makes fork slower)
         for s, b, n, c in ex.imap(one_soc if a.soc else one, [(a.tb, s, ["--card-noline"] if a.noline else []) for s in range(a.base, a.base + a.seeds)], chunksize=2):
             tot += n; x = re.findall(r"=(\d+)", c)
-            for i, v in enumerate(x[:3]): T[i] += int(v)
+            for i, v in enumerate(x[:3] + x[5:6]): T[i] += int(v)
             if b: bad += 1; print(f"  FAIL seed {s} ({n} instructions): {b[:260]}", flush=True) if bad <= 12 else None
-    print(f"=== frame buffer programs{' in the SoC' if a.soc else ''}: {a.seeds - bad}/{a.seeds} right, {tot:,} instructions" + ("" if a.soc else f"; posted writes {T[0]:,}, line reads {T[1]:,}, device accesses {T[2]:,}") + " ==="); sys.exit(bad != 0)
+    print(f"=== frame buffer programs{' in the SoC' if a.soc else ''}: {a.seeds - bad}/{a.seeds} right, {tot:,} instructions" + ("" if a.soc else f"; posted writes {T[0]:,}, line reads {T[1]:,}, device accesses {T[2]:,}, window writes posted {T[3]:,}") + " ==="); sys.exit(bad != 0)

@@ -289,5 +289,70 @@
     "mk_sys(SYS_FBLD,"
    ]
   ]
+ },
+ {
+  "name": "window_register_overtakes_bytes",
+  "bug": "posted writes into the window at A0000h: a register write took effect before the bytes on their way (never in a bitstream)",
+  "fixed": "post",
+  "tests": [
+   "win_post"
+  ],
+  "edits": [
+   [
+    "soc/pc_s3_pci_bridge.sv",
+    " && !s3_wc_busy;",
+    ";"
+   ]
+  ]
+ },
+ {
+  "name": "window_wrong_bank",
+  "bug": "posted writes into the window: B0000h-BFFFFh taken for the bank at A0000h (never in a bitstream)",
+  "fixed": "post",
+  "tests": [
+   "win_post"
+  ],
+  "edits": [
+   [
+    "soc/pc_s3_pci_bridge.sv",
+    "(s3_win_lin && !lfb_addr[16])",
+    "s3_win_lin"
+   ]
+  ]
+ },
+ {
+  "name": "window_write_leaves_read_buffer",
+  "bug": "the read buffer of the frame buffer kept old bytes after a write through the window at A0000h (never in a bitstream)",
+  "fixed": "post",
+  "tests": [
+   "frame_buffer"
+  ],
+  "edits": [
+   [
+    "rtl/x86_k62_top.sv",
+    " || (ext_lfb_v && ext_lfb_win)),",
+    "),"
+   ]
+  ]
+ },
+ {
+  "name": "line_end_point",
+  "bug": "v6.4: the last pixel of a line was drawn although CMD bit 2 excludes it (every LineTo of Windows)",
+  "fixed": "faff813",
+  "tests": [
+   "s3_model"
+  ],
+  "edits": [
+   [
+    "soc/vendor/s3/s3_accel.sv",
+    "if (!draw || op == 3'd1 && cmd[2] && sy == 0)",
+    "if (!draw || op == 3'd1 && cmd[3] && cmd[2] && sy == 0)"
+   ],
+   [
+    "soc/vendor/s3/s3_accel.sv",
+    "if (draw && !(op == 3'd1 && cmd[2] && sy == 0)) begin",
+    "if (draw && !(op == 3'd1 && cmd[3] && cmd[2] && sy == 0)) begin"
+   ]
+  ]
  }
 ]
