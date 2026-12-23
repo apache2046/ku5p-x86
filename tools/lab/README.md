@@ -158,6 +158,10 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `status.py` | status.py [tag]: where do all background jobs stand |
 | `icp1.py` | icp1.py: experiment v/icp (copy of v/l1f): XIC: ideal probe for a fetch miss: only a modified copy in the L1D (or in its write-back buffer) takes the old way, everything else is answered at once (simulation only: looks into the ar |
 | `tg1.py` | tg1.py: experiment: TAGE tables with 2^(12+x) entries -> v/tg<x>, ck/tg<x>; the extra index bits come from bits that the other index bits fold together |
+| `nli1.py` | nli1.py: experiment v/nli (copy of v/l1f): XNLI: ideal next-line prefetch of the L1I: with each refill the next line of the page is installed too, at once, if the L2 has it and the L1D has no modified copy (simulation only: looks  |
+| `mutrate.py` | mutrate.py <tree> <defect> <clocks> <jobs> <first seed> <n>: how many seeds of the cache bench find a planted defect |
+| `dcptim.py` | dcptim.py <tag> <vm> <slack> <n>: full detail of the longest paths of a routed build: .build/tim_<tag>/fpga/paths_full.rpt (opens post_route.dcp in a Vivado of its own: about 9 GB) |
+| `soctier3.py` | soctier3.py <tree>: whole-PC simulator of a tree, then the SoC tier of the regression in three independent groups side by side (the long ones apart); log S/reg/soctier3.log |
 | `mktree.py` | mktree.py <new dir> <git tree> <rev> [script ...]: export a revision into a new directory and replay edit scripts (S/t/<name>.py <dir>) on it |
 | `area.py` | area.py <tag> [<tag2>] [report]: LUT / FF / memory by module of one or two builds (opt_hier.rpt by default) |
 | `getfile.py` | getfile.py <local dir> <dos path on D:> [...]: read the board's disk (image + overlay) through my server and copy files out of drive D: |
