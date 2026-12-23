@@ -7,12 +7,14 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 
 | File | What it does |
 |---|---|
+| `after.py` | after.py <fullboard arguments>...: waits until no other fullboard.py runs, then starts it (the board can do one thing at a time) |
 | `alive.py` | alive.py [n]: is the CPU of the board going on? retired instructions, clocks, flushes and program counters over n seconds (JTAG) |
 | `ana.py` |  |
 | `appsrun.py` | appsrun.py: open a DOS box and start all applications that write checksums, one after another |
 | `audlvl.py` | audlvl.py <seconds> [label]: level of the samples that go to HDMI (peak of one picture's time, about every 60 ms): time course in dBFS |
 | `bcap.py` | bcap.py <out.npy> <seconds> <decx> <decy>: capture the board's screen as fast as possible (RGB565, decimated), all frames of the most common size |
 | `bd.py` | bd.py — thin client for the KU5 UDP server's web API (keys, mouse, screenshots) |
+| `boardq.py` | boardq.py <fullboard arguments>...: queue for the board: waits until neither after.py nor fullboard.py runs and it has the lock, then starts fullboard.py (the board can do one thing at a time) |
 | `bootloop.py` | bootloop.py <tag> <n> [timeout s]: reset the PC (JTAG) n times without configuring the FPGA; time until the desktop is there; a picture, the registers and the server's log when it is not |
 | `clk.py` | clk.py <png> <x> <y> [double]: click at a screen position, photograph |
 | `crashtime.py` | crashtime.py <command> <max seconds>: start a command in the DOS box; when does the crash message appear, or the prompt come back? (looks at the picture) |
@@ -74,6 +76,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `pull.py` | pull.py <out.img>: read the whole disk (image + overlay) from my running UDP server and store it as a flat image |
 | `pullres.py` | pullres.py: read the board's disk through my server and compare the results of the applications with the QEMU references (checksums) |
 | `q2match.py` | q2match.py <tag> [seconds]: Quake II timedemo at 640x480 on the board: every captured picture against the complete reference sequence from QEMU (vid/ref/q2demo640.npy); a DOS window is open |
+| `report.py` | report.py <reference tag> <tag>...: all board results of some versions side by side, read from the raw result files (nothing typed in by hand): markdown table, change against the reference in percent speed (times and realtics: old |
 | `resp.py` | resp.py [n]: time from Ctrl+Esc until the start menu is on the screen, and from Escape until it is gone |
 | `run.py` |  |
 | `rung.py` | rung.py <tag> <dir on D:> <batch> <result file> [max_s] [still_s]: run a batch file of D: in a DOS box, wait until the 800x600 screen has not changed for still_s seconds, fetch the result file (res64/<tag>_<batch>.txt) |
@@ -196,4 +199,5 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `grun.c` | GRUN <seconds> <program and arguments>: start a program; when the time is over end it and everything it has started, and restore the display mode. So a series of games always starts from a clean desktop. (Win98: Toolhelp32 from KE |
 | `modechk.c` | modechk.c - shows an exactly known picture in every DirectDraw display mode and logs the CRTC registers (own code) |
 | `modegdi.c` | modegdi.c - like modechk, but through ChangeDisplaySettings/GDI (the way SDL 1.2's windib driver sets modes): two-colour pattern, CRTC log |
+| `RUNN.BAT` |  |
 | `RUNS.BAT` |  |

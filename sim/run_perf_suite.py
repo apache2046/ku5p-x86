@@ -140,11 +140,15 @@ def main():
     ap.add_argument("--fmax", type=float, default=192.23)
     ap.add_argument("--compare", help="Path to baseline JSON")
     ap.add_argument("--save", help="Path to save JSON snapshot")
+    ap.add_argument("--tb", help="simulator (default: sim/tb_k62)")
     ap.add_argument("--fail-on-regress", type=float, default=0.0,
                     help="If >0, exit nonzero if any macro bench cycle count regresses > N%%")
     args = ap.parse_args()
 
     base = None
+    if args.tb:
+        global TB
+        TB = perf_microbench.TB = os.path.abspath(args.tb)
     if args.compare and os.path.exists(args.compare):
         with open(args.compare) as f:
             base = json.load(f)
@@ -160,6 +164,7 @@ def main():
     }
 
     # 1. P1 Microarchitectural Probes
+    all_pass, regressions, n_cmp = True, [], 0
     snap["probes"] = perf_microbench.run_all(args.ddr_lat, quiet=False)
     if base and "probes" in base:
         print("\n--- P1 Probe Delta vs Baseline ---")
@@ -168,11 +173,12 @@ def main():
                 bv = base["probes"][k]["val"]
                 pct = (v["val"] - bv) / bv * 100.0
                 flag = "  <-- FASTER!" if pct <= -2.0 else ("  <-- REGRESS!" if pct >= 2.0 else "")
-                print(f"  {k:18s}: {bv:7.2f} -> {v['val']:7.2f} {v['unit']:11s} ({pct:+6.2f}%){flag}")
+                print(f"  {k:18s}: {bv:7.2f} -> {v['val']:7.2f} {v['unit']:11s} ({pct:+6.2f}%){flag}"); n_cmp += 1
+                if pct > 0: regressions.append((k, round(pct, 1)))
+        print(f"{n_cmp} probes compared with {args.compare}")
+        if n_cmp < len(base["probes"]): print(f"!!! {len(base['probes']) - n_cmp} probes of the baseline are missing !!!"); all_pass = False
 
     # 2. P2/P3 Macro Benchmarks
-    all_pass = True
-    regressions = []
     if args.mode in ("fast", "full"):
         print(f"\n=== Macro Benchmarks ({args.mode.upper()}, ddr_lat={args.ddr_lat}, ref Fmax={args.fmax:.2f} MHz) ===")
         hdr = f"{'Bench':14s} {'Pass':4s} {'KernCyc':>12s} {'IPC':>7s} {'Misp%':>6s} {'L2 H/M':>11s} {'DeltaCyc':>10s}"

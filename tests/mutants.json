@@ -681,5 +681,35 @@
     "  assign f1_br_pc      = {f1_pc[31:7], r_bo[6:0]};\n"
    ]
   ]
+ },
+ {
+  "name": "return_stack_not_aligned",
+  "bug": "the return stack stays one entry off after a return that bypassed it (RETF, a return used as a jump): every later return of the chain is predicted wrongly",
+  "fixed": "6616d03 (v6.4 and all versions before s23)",
+  "tests": [
+   "probes"
+  ],
+  "edits": [
+   [
+    "rtl/bpu.sv",
+    "      al_v_q    <= redirect_valid && (bpu_arch_restore",
+    "      al_v_q    <= 1'b0 && redirect_valid && (bpu_arch_restore"
+   ]
+  ]
+ },
+ {
+  "name": "return_used_as_a_jump_not_learned",
+  "bug": "a return whose address is not in the return stack (PUSH address, RET) is never learned by the tables for indirect jumps",
+  "fixed": "6616d03 (v6.4 and all versions before s23)",
+  "tests": [
+   "probes"
+  ],
+  "edits": [
+   [
+    "rtl/bpu.sv",
+    "(ex_br_q.mispredict && !ex_ret_known)) : ex_br_q.is_ind);",
+    "(1'b0 && ex_br_q.mispredict && !ex_ret_known)) : ex_br_q.is_ind);"
+   ]
+  ]
  }
 ]

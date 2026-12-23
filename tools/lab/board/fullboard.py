@@ -20,11 +20,12 @@ def boot(img, *put):
 G = ('../vid/GDICHK.EXE', 'GDICHK.EXE')
 P = {
  'check':  ('n23205013', [G] + [(v, os.path.basename(v)) for v in V], [('firstcheck.py', tag)]),
- 'kern':   ('m031339', [('../bat/RUNS.BAT', 'ERAG/RUNS.BAT')], [('rung.py', tag, 'erag', 'runs', 'allres.txt', '2400', '150')]),
+ 'kern':   ('m031339', [('../bat/RUNS.BAT', 'ERAG/RUNS.BAT')], [('rung.py', tag, 'erag', 'runs', 'allres.txt', '3600', '900')]),
+ 'kern2':  ('m031339', [('../bat/RUNN.BAT', 'ERAG/RUNN.BAT')], [('rung.py', tag, 'erag', 'runn', 'allres.txt', '3600', '1500')]),
  'dos':    ('m031339', [], [('opendos.py',), ('dosgames.py', tag), ('dgcmp.py', tag, 's14')]),
  'sc':     ('m031339', [], [('scall.py', tag)]),
  'ra':     ('m031339', [], [('../t/ra95b.py', tag, '40')]),
- 'diablo': ('m031339', [], [('suite.py', tag, 'diablo')]),
+ 'diablo': ('m031339', [], [('suite.py', tag, 'diablo'), ('gfile.py', 'DIABLO/STDERR.TXT')]),
  'era':    ('m031339', [], [('era_run.py', tag, '1500')]),
  'win':    ('n23181726', [], [('wingames.py', tag)]),
 }
