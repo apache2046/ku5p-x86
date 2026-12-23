@@ -10,6 +10,7 @@ Supports:
   --watch SEC   : Continuously poll USER4 telemetry every 1s for SEC seconds
   --soft-reset  : Pulse JTAG soft-reset to u_pc_soc via USER4 command word
   --ctrl HEX    : Write raw 16-bit control flags via USER4 (magic 0xA55A_xxxx)
+  --profile SEC : Where the running software spends its time (samples of the ROB head's address, ~3000 a second)
 """
 import argparse
 import ctypes
@@ -286,6 +287,19 @@ class FtdiJtag:
         r7 = self.shift_dr(0xA55A0000, 256)
         return tuple([(r >> (32 * i)) & 0xFFFFFFFF for i in range(8)] for r in (r4, r7))
 
+    def profile(self, seconds: float) -> list[tuple[int, int]]:
+        """Samples of (address at the head of the ROB, state) from Bank 7, about 3000 a second."""
+        self.reset_to_idle()
+        self.shift_ir(IR_USER4)
+        self.shift_dr(0xA55A0070, 256)
+        out, t0 = [], time.time()
+        while time.time() - t0 < seconds:
+            r = self.shift_dr(0xA55A0070, 256)
+            if (r >> 240) & 0xFFFF == 0x55A7:
+                out.append(((r >> 32) & 0xFFFFFFFF, (r >> 64) & 0xFFFFFFFF))
+        self.shift_dr(0xA55A0000, 256)
+        return out
+
     def write_rtc(self, dt: datetime.datetime) -> list[int]:
         """Write datetime into onboard battery-backed PCF8563 + live u_rtc, then read back."""
         def _bcd(v: int) -> int:
@@ -460,6 +474,32 @@ def decode_video_fps(b4: list[int]) -> dict | None:
     }
 
 
+def report_profile(s: list[tuple[int, int]], seconds: float, blocks: int = 40):
+    """Where the time goes: share of every module (by address) and of the hottest 64-byte blocks."""
+    from collections import Counter
+    if not s or not any(p for p, _ in s):
+        print("no samples (a bitstream from s17 on is needed)")
+        return
+    n = len(s)
+
+    def region(p: int) -> str:
+        if p < 0x110000:
+            return "DOS/BIOS"
+        if 0x400000 <= p < 0x1000000:
+            return "program"
+        if p < 0x80000000:
+            return f"{p >> 20:03X}xxxxx"
+        return "8xx-BFE" if p < 0xBFF00000 else "KERNEL32/GDI32/USER32" if p < 0xC0000000 else "VMM/VxD"
+    pct = lambda c: f"{100.0 * c / n:.1f}%"
+    print(f"{n} samples in {seconds:.0f} s; CPL0 {pct(sum((w >> 23) & 3 == 0 for _, w in s))}, halted {pct(sum(w & 1 for _, w in s))}, "
+          f"waiting for a device {pct(sum((w >> 1) & 3 != 0 for _, w in s))}, ROB empty {pct(sum(w >> 25 == 0 for _, w in s))}, "
+          f"mean ROB entries {sum(w >> 25 for _, w in s) / n:.1f}")
+    print("  " + "  ".join(f"{m}: {pct(c)}" for m, c in Counter(region(p) for p, _ in s).most_common(14)))
+    top = [f"{b << 6:08x} {pct(c)}" for b, c in Counter(p >> 6 for p, _ in s).most_common(blocks)]
+    for i in range(0, len(top), 8):
+        print("  " + "   ".join(top[i:i + 8]))
+
+
 def picture_crc(path: str, scale_x: int, scale_y: int) -> int:
     """CRC-32 the HDMI output must report for this source picture: RGB565, little endian, enlarged, more than 720 rows without every 16th."""
     import zlib
@@ -548,6 +588,7 @@ def main():
     ap.add_argument("--read-rtc", action="store_true", help="Read onboard battery-backed PCF8563 hardware RTC")
     ap.add_argument("--pmu", type=int, default=0, help="Measure hardware PMU breakdown over N seconds")
     ap.add_argument("--fps", type=int, default=0, help="Measure exact hardware S3 unique FPS, MIPS & PMU over N seconds")
+    ap.add_argument("--profile", type=int, default=0, metavar="SEC", help="Statistical profile of the running software over SEC seconds (from s17 on)")
     ap.add_argument("--set-rtc", default=None, help="Set onboard PCF8563 RTC ('now' or 'YYYY-MM-DD HH:MM:SS')")
     ap.add_argument("--watch", type=int, default=0, help="Poll USER4 telemetry for N seconds")
     ap.add_argument("--soft-reset", action="store_true", help="Pulse JTAG soft-reset on u_pc_soc")
@@ -560,7 +601,7 @@ def main():
     try:
         if args.idcode or (not args.dump and not args.xray and not args.read_rtc and args.fps == 0 and args.pmu == 0
                            and args.set_rtc is None and not args.watch and not args.soft_reset and args.ctrl is None
-                           and args.hdmi is None):
+                           and args.hdmi is None and args.profile == 0):
             idcode = jtag.read_idcode()
             print(f"JTAG IDCODE = 0x{idcode:08X} (PID=0x{jtag.pid:04X})")
         if args.set_rtc is not None:
@@ -573,6 +614,8 @@ def main():
             decode_rtc(b4)
         if args.read_rtc:
             decode_rtc(jtag.read_rtc_bank(trigger_i2c_read=True))
+        if args.profile > 0:
+            report_profile(jtag.profile(args.profile), args.profile)
         if args.pmu > 0:
             t0 = time.monotonic()
             b0_a, _, b5_a, b6_a = jtag.read_fps_pmu_snapshot()
