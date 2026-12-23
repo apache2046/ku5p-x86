@@ -4,7 +4,8 @@ One command for the regression after a change of the SystemVerilog code.
 
   make regress             quick: lint, module benches, all directed tests, the corpus of programs that once failed, new random programs, probes (minutes)
   make regress-full        the same with many more random programs and the long comparisons
-  make regress-soc         the PC around the core: chipset, disk, network, VESA modes, drawing engine, video memory (builds the SoC simulator)
+  make regress-soc         the PC around the core: chipset, disk, network, VESA modes, drawing engine, video memory (builds the SoC simulator); the drawing
+                           engine also as Vivado's netlist (sim/ut/gate.py, needs the Vivado container)
   make regress-mutants     puts every known defect back into a copy of the RTL, one at a time: the named tests have to find it (checks the tests)
 
   python3 sim/regress.py [quick|full|soc|mutants] [--only REGEX] [--list] [--jobs N] [--seed N] [--tb FILE] [--no-build]
@@ -98,6 +99,7 @@ def soc_tasks(py):
     me = [py, '-B', ME, '--one']
     T = [('soc', os.path.basename(f)[:-3], me + ['soc', f], '') for f in ('sim/test_soc_m2.py', 'sim/test_pc_chipset_std.py', 'sim/test_udp_server.py', 'sim/test_vesa_modes.py')]
     T += [('soc', n, ['make', '-C', ROOT, n], '') for n in ('s3-crtc', 's3-model', 's3-big', 'vid-port', 's3-accel-cmp', 'trans-cmp')]
+    T.append(('soc', 'gate_s3_accel', [py, '-B', SIM + '/ut/gate.py', 's3_accel'], 'synthesis that changes the function (DSP cascade with a constant -1, bitstream s13)'))
     return T + [('soc', 'frame_buffer_soc', [py, '-B', SIM + '/fuzz_lfb.py', '--soc', '--seeds', '24', '--jobs', '4'], '')]
 
 

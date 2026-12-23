@@ -107,6 +107,9 @@ if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
   report_utilization -hierarchical -hierarchical_depth 3 -file "${outdir}/synth_hier.rpt"
   report_timing_summary -delay_type max -max_paths 20 -file "${outdir}/synth_timing.rpt"
   write_checkpoint -force "${outdir}/post_synth.dcp"
+  # Vivado sometimes makes DSP cascades that add a constant -1: stop before hours of placement
+  source dsp_check.tcl
+  if {$dsp_bad > 0} { puts "ERROR: $dsp_bad DSP blocks give wrong results (see dsp_check.tcl): keep the sums behind the multiplier out of the DSP blocks"; exit 3 }
 }
 
 set_param general.maxThreads 8

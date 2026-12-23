@@ -30,7 +30,7 @@ static void pixel(U x, U y, bool fg, bool havesrc, U src, U cpu, bool force) {  
 struct Tr { int n; U v; };
 static void run(const std::vector<Tr>& T) {
     int op = e.cmd >> 13; bool xp = e.cmd >> 5 & 1, yp = e.cmd >> 7 & 1; U sb = ((e.mf[13] >> 4 & 7) ? e.mf[13] >> 4 & 3 : e.mf[14] >> 2 & 3) << 20; bool mono = ((e.mf[10] >> 6 & 3) == 2 || e.cmd & 2) && !((e.fm >> 5 & 3) == 2 && (e.bm >> 5 & 3) == 2);
-    if (op == 1) { U x = e.cx, y = e.cy; int er = e.err; for (int n = e.maj;; n--) { bool last = n == 0; if (!(e.cmd >> 3 & 1 && e.cmd >> 2 & 1 && last)) pixel(x, y, true, false, 0, 0, true); if (last) break;
+    if (op == 1) { U x = e.cx, y = e.cy; int er = e.err; for (int n = e.maj;; n--) { bool last = n == 0; if (!(e.cmd >> 2 & 1 && last)) pixel(x, y, true, false, 0, 0, false); if (last) break;
             if (e.cmd >> 3 & 1) { static const int X[] = { 1, 1, 0, -1, -1, -1, 0, 1 }, Y[] = { 0, -1, -1, -1, 0, 1, 1, 1 }; int k = e.cmd >> 5 & 7; x = (x + X[k]) & 4095; y = (y + Y[k]) & 4095; }
             else { bool st = er >= 0; if (e.cmd >> 6 & 1) { y = (y + (yp ? 1 : -1)) & 4095; if (st) x = (x + (xp ? 1 : -1)) & 4095; } else { x = (x + (xp ? 1 : -1)) & 4095; if (st) y = (y + (yp ? 1 : -1)) & 4095; } er = int16_t(er + (st ? e.dx : e.dy)); } }
         e.cx = x; e.cy = y; e.err = er; return; }

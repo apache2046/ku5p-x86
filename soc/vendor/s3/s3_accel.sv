@@ -235,13 +235,12 @@ module s3_accel (
         return (x >= mf[2] && x <= mf[4] && y >= mf[1] && y <= mf[3]) != mf[14][5];
     endfunction
 
-    // A pixel's byte address
-    function automatic logic [21:0] px_addr(logic [11:0] x, logic [11:0] y);
-        return 22'(y * pitch) + (px32 ? {8'd0, x, 2'b00} : px16 ? {9'd0, x, 1'b0} : {10'd0, x});
+    // A pixel's byte address: the start of its line and the column
+    function automatic logic [21:0] px_off(logic [11:0] x);
+        return px32 ? {8'd0, x, 2'b00} : px16 ? {9'd0, x, 1'b0} : {10'd0, x};
     endfunction
-    // (the destination's, with its base)
-    function automatic logic [21:0] px_dst(logic [11:0] x, logic [11:0] y);
-        return px_addr(x, y) + {dbase, 20'd0};
+    function automatic logic [21:0] px_addr(logic [11:0] x, logic [11:0] y);
+        return 22'(y * pitch) + px_off(x);
     endfunction
 
     // The mixes (86Box's MIX_READ)
@@ -277,14 +276,26 @@ module s3_accel (
     wire        two = op == 3'd6 || op == 3'd7;
     wire [11:0] px_x = two ? dx : cx;
     wire [11:0] px_y = two ? dy : cy;
+    // The line starts of destination and source. The sums behind these multipliers must not go into DSP blocks: of the cascade that Vivado 2025.2 makes of
+    // them the last block adds its unused C input, tied to ones, and every address is one byte too low (seen on the board, bitstream s13; the source is
+    // right in every simulation; fpga/dsp_check.tcl, sim/ut/gate.py)
+    (* keep = "true" *) wire [21:0] ln_dst, ln_src;
+    assign ln_dst = 22'(px_y * pitch);
+    assign ln_src = 22'((op == 3'd7 ? {9'd0, cy[2:0]} : cy) * pitch);
+    // (this pixel's destination, with the base)
+    (* use_dsp = "no" *) wire [21:0] px_dst;
+    assign px_dst = ln_dst + px_off(px_x) + {dbase, 20'd0};
     // (the source: the position for BitBLT; for patterns, its 8 x 8 cell)
-    wire [21:0] src_l = 22'((op == 3'd7 ? {9'd0, cy[2:0]} : cy) * pitch) + (op == 3'd7 ? pattern : 22'd0) + {sbase, 20'd0};
+    (* use_dsp = "no" *) wire [21:0] src_l;
+    assign src_l = ln_src + (op == 3'd7 ? pattern : 22'd0) + {sbase, 20'd0};
     wire [11:0] src_x = op == 3'd7 ? {9'd0, cx[2:0]} : cx;
-    wire [21:0] src_a = src_l + (px32 ? {8'd0, src_x, 2'b00} : px16 ? {9'd0, src_x, 1'b0} : {10'd0, src_x});
+    (* use_dsp = "no" *) wire [21:0] src_a;
+    assign src_a = src_l + px_off(src_x);
     // (the source of the first pixel of the destination's row of memory)
     wire [12:0] src_x0 = op == 3'd7 ? (px32 ? {10'd0, cx[2:1], 1'b0} : px16 ? {10'd0, cx[2], 2'b00} : 13'd0) :
                                       {1'b0, cx} - (px32 ? {12'd0, px_x[0]} : px16 ? {11'd0, px_x[1:0]} : {10'd0, px_x[2:0]});
-    wire [21:0] src_a0 = src_l + (px32 ? {{7{src_x0[12]}}, src_x0, 2'b00} : px16 ? {{8{src_x0[12]}}, src_x0, 1'b0} : {{9{src_x0[12]}}, src_x0});
+    (* use_dsp = "no" *) wire [21:0] src_a0;
+    assign src_a0 = src_l + (px32 ? {{7{src_x0[12]}}, src_x0, 2'b00} : px16 ? {{8{src_x0[12]}}, src_x0, 1'b0} : {{9{src_x0[12]}}, src_x0});
 
     // A pixel transfer's batches (86Box's s3_accel_out_pixtrans_w/_l):
     // {mono, the count, the data} for batch i of a transfer of n bytes
@@ -802,7 +813,7 @@ module s3_accel (
                         `S3_FLUSH(E_PIX)
                     else begin
                         logic [21:0] a;
-                        a = px_dst(px_x, px_y);
+                        a = px_dst;
                         f_dw <= a[21:3];
                         f_sa <= src_a0;
                         st <= E_BLT_FA;
@@ -845,7 +856,7 @@ module s3_accel (
                     ;
                 else if (op == 3'd1 && !in_clip(px_x, px_y))
                     st <= E_NEXT;
-                else if (need_dst && wc_valid && wc_row == 19'(px_dst(px_x, px_y) >> 3))
+                else if (need_dst && wc_valid && wc_row == 19'(px_dst >> 3))
                     `S3_FLUSH(E_DST)
                 else begin
                 logic [31:0] s;
@@ -857,16 +868,16 @@ module s3_accel (
                                  : 32'd0;
                 endcase
                 src_dat <= s;
-                w_a <= px_dst(px_x, px_y);
+                w_a <= px_dst;
                 if (mf[14][8] && ((s == (color_cmp & pmask)) != mf[14][7]))
                     st <= E_NEXT;       // (compare: not updated)
                 else if (!need_dst) begin
                     // (into the row at once when it is the one gathered)
                     logic [21:0] a;
-                    a = px_dst(px_x, px_y);
+                    a = px_dst;
                     old_dst <= 0;
                     dst_dat <= mix_fn(mix_f, s, 32'd0);
-                    if ((draw || op == 3'd1) && !(op == 3'd1 && cmd[3] && cmd[2] && sy == 0)) begin
+                    if (draw && !(op == 3'd1 && cmd[2] && sy == 0)) begin
                         if (wc_valid && wc_row != a[21:3]) begin
                             m_req <= 1;
                             m_we <= 1;
@@ -881,9 +892,9 @@ module s3_accel (
                     end
                     st <= E_NEXT;
                 end else begin
-                    m_req <= !rc_hit(px_dst(px_x, px_y));
+                    m_req <= !rc_hit(px_dst);
                     m_we <= 0;
-                    m_a <= px_dst(px_x, px_y);
+                    m_a <= px_dst;
                     st <= E_DSTW;
                 end
                 end
@@ -902,9 +913,9 @@ module s3_accel (
                     st <= E_WR;
                 end
             E_WR:
-                // The write (lines always; the others with CMD bit 4; radial
-                // lines' last pixel off with CMD bit 2), into the row
-                if (!(draw || op == 3'd1) || op == 3'd1 && cmd[3] && cmd[2] && sy == 0)
+                // The write (with CMD bit 4; the last pixel of a line not with
+                // CMD bit 2: LineTo leaves the end point out), into the row
+                if (!draw || op == 3'd1 && cmd[2] && sy == 0)
                     st <= E_NEXT;
                 else if (wc_valid && wc_row != w_a[21:3])
                     `S3_FLUSH(E_WR)

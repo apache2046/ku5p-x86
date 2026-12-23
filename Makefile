@@ -74,8 +74,12 @@ s3-big:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module top -Mdir soc/sim/s3_big/obj_dir -o ../tb_s3_big \
 		soc/sim/s3_big/top.sv soc/vendor/s3/ega.sv soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_overlay.sv soc/vendor/s3/s3_trio64.sv \
 		soc/vid_mem_port.sv soc/ku5p_ddr4_bridge.sv soc/sim/s3_big/tb.cpp > /dev/null
+	$(MAKE) -j3 s3-big-modes s3-big-dd s3-big-engine
+s3-big-modes:
 	soc/sim/s3_big/tb_s3_big raster soc/sim/s3_crtc/modes.txt 0 1
+s3-big-dd:
 	soc/sim/s3_big/tb_s3_big raster soc/sim/s3_crtc/modes_dd.txt 0 1
+s3-big-engine:
 	soc/sim/s3_big/tb_s3_big engine soc/sim/s3_crtc/modes.txt 1 3000
 
 # The drawing engine against an independent software model: 8, 16 and 32 bits a pixel, all bases and ways to write colours
