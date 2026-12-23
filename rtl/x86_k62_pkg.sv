@@ -43,8 +43,8 @@ package x86_k62_pkg;
   localparam int unsigned GHR_BITS    = 128;
   localparam int unsigned PHT_BITS    = 13;  // 8192-entry Base Bimodal T0 (1x RAMB18E2 TDP)
   localparam int unsigned BR_TAG_BITS = 5;   // 32-entry BPU snapshot buffer
-  localparam int unsigned RAS_SIZE    = 32;  // 32-entry Circular Stack RAS w/ Skadron TOS-val repair
-  localparam int unsigned RAS_BITS    = 5;
+  localparam int unsigned RAS_SIZE    = 64;  // entries of the linked return stack
+  localparam int unsigned RAS_BITS    = 6;
 
   // Architectural register indices
   localparam logic [3:0] REG_EAX = 4'd0;

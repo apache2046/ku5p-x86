@@ -234,6 +234,125 @@ PROBES = [
         dec ecx
         jnz .lp
     """),
+    ("u_ret_retf", 200, "cyc/iter", """
+        ; 16-bit Windows style: near calls that are left with RETF (the return stack keeps an entry too many each time), three levels up
+        mov esi, 200
+    .lp:
+        call .f1
+        dec esi
+        jnz .lp
+        jmp .end
+        align 16, nop
+    .f1:
+        call .f2
+        add ebx, 1
+        ret
+        align 16, nop
+    .f2:
+        push cs
+        call .f3
+        add ebx, 2
+        push cs
+        call .f3
+        ret
+        align 16, nop
+    .f3:
+        add ebx, 3
+        retf
+    .end:
+    """),
+
+    ("u_ret_jump", 400, "cyc/iter", """
+        ; PUSH / RET as a jump, and PUSH / JMP to a function that is also called: the address is not in the return stack
+        mov esi, 400
+    .lp:
+        call .f1
+        dec esi
+        jnz .lp
+        jmp .end
+        align 16, nop
+    .f1:
+        push .j1
+        ret
+        align 16, nop
+    .j1:
+        call .g
+        push .j2
+        jmp .g
+        align 16, nop
+    .j2:
+        add ebx, 1
+        ret
+        align 16, nop
+    .g:
+        add ebx, 3
+        ret
+    .end:
+    """),
+
+    ("u_ret_wrongpath", 512, "cyc/iter", """
+        ; A wrong path that returns twice and calls again must not spoil the return stack: random branch, slow to resolve, in the second level
+        mov esi, 0xACE1BEEF
+        mov edi, 512
+        xor ebx, ebx
+    .lp:
+        call .f1
+        call .h
+        dec edi
+        jnz .lp
+        jmp .end
+        align 16, nop
+    .f1:
+        call .f2
+        add ebx, 1
+        ret
+        align 16, nop
+    .f2:
+        mov eax, esi
+        shr eax, 1
+        jnc .n
+        xor eax, 0xB4000001
+    .n:
+        mov esi, eax
+        imul eax, eax, 0x10001
+        imul eax, eax, 0x0101
+        test eax, 0x10000
+        jz .x
+        add ebx, 7
+        ret
+        align 16, nop
+    .x:
+        nop
+        nop
+        call .h
+        ret
+        align 16, nop
+    .h:
+        inc ebx
+        ret
+    .end:
+    """),
+
+    ("u_ret_deep", 960, "cyc/level", """
+        ; Recursion of 48 levels
+        mov esi, 20
+    .lp:
+        mov ecx, 48
+        call .f
+        dec esi
+        jnz .lp
+        jmp .end
+        align 16, nop
+    .f:
+        dec ecx
+        jz .b
+        call .f
+        inc ebx
+    .b:
+        ret
+    .end:
+    """),
+
     ("u_rep_movsd_48b", 200, "cyc/copy48", """
         ; Dhrystone-exact 12-dword (48B) REP MOVSD * 200 copies!
         cld
