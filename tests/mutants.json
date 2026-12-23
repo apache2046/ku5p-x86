@@ -504,7 +504,8 @@
     "  wire d_lk  = d_ipl || d_flk || (wb_v_q && (wb_a_q == d_addr)) || ",
     "  wire d_lk  = d_ipl || d_flk || "
    ]
-  ]
+  ],
+  "repeat": 8
  },
  {
   "name": "l2_read_passes_the_posted_write",

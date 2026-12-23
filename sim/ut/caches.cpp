@@ -33,7 +33,7 @@ int main(int argc, char** argv) {
   struct Rd { uint64_t at; uint8_t d[32]; }; std::deque<Rd> q; bool cack = false, busy = false, bwr = false; uint64_t bat = 0; uint32_t baddr = 0; uint8_t bbuf[32];
   // phases
   enum { RUN, DRAIN, STRICT } ph = RUN; uint64_t ph_end = 0; size_t chk = 0; bool chk_wait = false; int kind = 0; uint32_t sa = 0, la = 0; int sdir = 1, ldir = 1; int pst = 4, pld = 1, pif = 2, pdma = 200;
-  auto newpool = [&]() { pool.clear(); int ns = 1 + R(3), l2 = R(3) ? -1 : int(R(8)); bool same = R(2); uint32_t tl[13]; for (auto& x : tl) x = R(256); for (int s = 0; s < ns; s++) { uint32_t set = R(1024); int nt = 5 + R(8); for (int k = 0; k < nt; k++) { uint32_t tg = same ? tl[k] : R(256); if (l2 >= 0) tg = (tg & 0xF8) | l2; uint32_t a = ((tg << 10) | set) << 5; if (!find(a)) pool.push_back({a, {}}); } }   // l2 >= 0: one set of the L2
+  auto newpool = [&]() { pool.clear(); int ns = R(2) ? 1 : 1 + R(3), l2 = R(5) < 3 ? -1 : int(R(8)); bool same = R(2); uint32_t tl[13]; for (auto& x : tl) x = R(256); for (int s = 0; s < ns; s++) { uint32_t set = R(1024); int nt = 5 + R(8); for (int k = 0; k < nt; k++) { uint32_t tg = same ? tl[k] : R(256); if (l2 >= 0) tg = (tg & 0xF8) | l2; uint32_t a = ((tg << 10) | set) << 5; if (!find(a)) pool.push_back({a, {}}); } }   // l2 >= 0: one set of the L2
     kind = R(4); sa = R(MEM / 4096 - 4) * 4096 + (R(2) ? 0 : R(1024) * 4); la = R(3) ? sa : R(MEM / 4096 - 4) * 4096; sdir = R(3) ? 1 : -1; ldir = R(3) ? 1 : -1; pst = 1 + R(6); pld = 1 + R(3); pif = 1 + R(5); pdma = R(3) ? 30 + R(400) : 2 + R(12); };                       // (in a third of the time dense DMA)
   newpool(); ph_end = 500; Store st; uint32_t pl = 0; bool plv = false; bool hold = false; bool hum1 = false; uint32_t lasta = 0; bool act1 = false, act2 = false;
   struct { bool v = false, w = false; uint32_t a = 0, d = 0; uint8_t be = 0; } dma;
@@ -50,6 +50,12 @@ int main(int argc, char** argv) {
     if (x < 8192) return; if (extra.a != x) extra = {x, {}}; scr.push_back({'s', x + R(4) * 8}); for (k = 1; k < 5; k++) scr.push_back({'l', la(t0 + k)}); uint32_t n = R(4);
     for (k = 0; k < 4; k++) { uint32_t y = la(t0 + 5 + k); bool hit = k == n; scr.push_back({hit ? (fx ? 'm' : 'f') : 'l', y}); if (hit) { scr.push_back({'w', R(14)}); scr.push_back({fx ? 'f' : 'l', x}); } }
     scr.push_back({'l', x}); ++n_scr; };
+  // Script 3: w is modified in the L1D and gone from the L2, x is modified in the L2 and the oldest line of the same set. The write-back of w pushes x out, then x is read.
+  // (a fetch miss at the same time keeps the port to the memory busy)  y: lines of this set of the L2; z: lines of the same set of the L1D, but of other sets of the L2.
+  auto script3 = [&]() { uint32_t set = R(8192), t0 = R(32), k, zi = 0; auto la = [&](uint32_t tg, uint32_t s) { return (((tg & 31) << 13) | s) << 5; }; uint32_t w = la(t0, set), x = la(t0 + 1, set); if (w < 8192 || x < 8192) return;
+    auto L = [&](uint32_t a) { scr.push_back({'l', a}); }; auto y = [&](uint32_t i) { return la(t0 + 2 + i, set); }; auto z = [&]() { ++zi; return la(t0 + zi, set ^ ((1 + zi % 7) << 10)); };
+    if (extra.a != x) extra = {x, {}}; scr.push_back({'s', w + R(4) * 8}); for (k = 0; k < 4; k++) { L(y(k)); L(w); } scr.push_back({'s', x + R(4) * 8}); for (k = 0; k < 4; k++) { L(z()); L(w); }
+    for (k = 0; k < 3; k++) { L(y(4 + k)); L(w); } uint32_t n = R(4); for (k = 0; k <= n; k++) L(z()); scr.push_back({'f', la(t0 + 9 + R(20), R(8192)) | 8192}); scr.push_back({'w', R(12)}); L(x); L(w); ++n_scr; };
   d->clk = 0; d->rst = 1; d->mem_pipe_en = pipe; for (int i = 0; i < 4; i++) { d->clk = 0; d->eval(); d->clk = 1; d->eval(); } d->rst = 0;
   uint32_t fa = 0; bool fv = false; struct { bool v; uint32_t a; uint8_t d[8]; } el{false, 0, {0}};
   for (; t < N && bad < 6; t++) {
@@ -65,7 +71,7 @@ int main(int argc, char** argv) {
     if (ph == STRICT && chk >= pool.size()) { if (R(2)) newpool(); ph = RUN; ph_end = t + 100 + R(2500); }
     // ---- store
     bool idle = d->lsu_busy == 0;
-    if (ph == RUN && scr.empty() && !st.v && !dma.v && !plv && !ff && R(120) == 0) { if (R(2)) script(); else script2(); }
+    if (ph == RUN && scr.empty() && !st.v && !dma.v && !plv && !ff && R(80) == 0) { uint32_t k = R(8); if (k < 4) script(); else if (k == 4) script2(); else script3(); }
     if (!plv) lw = false;
     if (!scr.empty() && scr.front().k == 'w') { if (scr.front().a == 0) scr.pop_front(); else --scr.front().a; }
     bool scripted = !scr.empty(), sgo = scripted && !lw;

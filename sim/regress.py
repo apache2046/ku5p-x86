@@ -168,14 +168,16 @@ def mutants(py, only, jobs, seed):
             if r.returncode: return m, None, 'build: ' + (r.stdout + r.stderr)[-400:], time.time() - t0
             found = []
             for n in m['tests']:
-                k = [t for t in tasks('quick', py, D + '/sim/tb_k62', seed, 2) if re.fullmatch(n, t[1])]
-                if not k: return m, None, f'no test {n}', time.time() - t0
-                f = 0
-                for g, name, c, w in k:
-                    c = [x.replace(ROOT, D) for x in c]
-                    try: f += subprocess.run(c, cwd=D, stdin=subprocess.DEVNULL, capture_output=True, timeout=900).returncode != 0
-                    except subprocess.TimeoutExpired: f += 1
-                found.append((n, f, len(k)))
+                f = nk = 0
+                for i in range(m.get('repeat', 1)):              # (a rare one: more seeds until it is found)
+                    k = [t for t in tasks('quick', py, D + '/sim/tb_k62', seed + 100 * i, 2) if re.fullmatch(n, t[1])]
+                    if not k: return m, None, f'no test {n}', time.time() - t0
+                    for g, name, c, w in k:
+                        c = [x.replace(ROOT, D) for x in c]; nk += 1
+                        try: f += subprocess.run(c, cwd=D, stdin=subprocess.DEVNULL, capture_output=True, timeout=900).returncode != 0
+                        except subprocess.TimeoutExpired: f += 1
+                    if f: break
+                found.append((n, f, nk))
             return m, all(f for _, f, _ in found), ', '.join(f'{n} {f}/{k}' for n, f, k in found), time.time() - t0
         finally: shutil.rmtree(D, ignore_errors=True)
 
