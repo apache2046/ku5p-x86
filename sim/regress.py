@@ -77,6 +77,8 @@ def tasks(tier, py, tb, seed, jobs):
     for s in range(1, (33 if full else 9)): T.append(('module', f'caches_{s}', [exe, '6000000' if full else '1500000', str(seed + s)], 'caches: lost stores, stale instruction lines, hangs'))
     for n in ('int_alu', 'uop_dec', 'x87_expand', 'x87_rem'): T.append(('module', 'eq_' + n, [py, '-B', SIM + '/ut/eq.py', n, '--jobs', '2'], 'function unchanged since the verified version'))
     for f in ('ut0_vivado_synth_safety_lint', 'ut1_len_dec', 'ut2_ddr4_bridge', 'ut2b_l2_ddr4_pipe', 'ut3_udp_client', 'ut4_hdmi_av', 'ut5_udp_server', 'ut5b_pcf8563_rtc', 'ut5c_ata_ide'): T.append(('module', f, me + ['func', 'run_ut_suite', f], ''))
+    T.append(('module', 'win_post', ['make', '-C', ROOT, 'win-post'], 'posted writes into the window at A0000h in every mode: order, banks, planes'))
+    T.append(('module', 's3_model', ['make', '-C', ROOT, 's3-model'], 'drawing engine against a software model: line ends, bases, colours'))
     for m in ('test_win98_std', 'test_sys_m12', 'test_paging_m13'):
         for f in functions(m): T.append(('directed', f if m == 'test_win98_std' else m.split('_')[1] + f[4:], me + ['func', m, f], ''))
     for f in ('unit_tests', 'func_conformance', 'test_mode16_seg', 'test_x87_trans', 'test_protected_mode', 'diff_unicorn'): T.append(('directed', f, [py, '-B', f'{SIM}/{f}.py'], ''))
@@ -99,6 +101,7 @@ def soc_tasks(py):
     me = [py, '-B', ME, '--one']
     T = [('soc', os.path.basename(f)[:-3], me + ['soc', f], '') for f in ('sim/test_soc_m2.py', 'sim/test_pc_chipset_std.py', 'sim/test_udp_server.py', 'sim/test_vesa_modes.py')]
     T += [('soc', n, ['make', '-C', ROOT, n], '') for n in ('s3-crtc', 's3-model', 's3-big', 'vid-port', 's3-accel-cmp', 'trans-cmp')]
+    T.append(('soc', 'vgawr', [py, '-B', SIM + '/soc_vgawr.py', '--check'], 'clocks for each write into the window at A0000h'))
     T.append(('soc', 'gate_s3_accel', [py, '-B', SIM + '/ut/gate.py', 's3_accel'], 'synthesis that changes the function (DSP cascade with a constant -1, bitstream s13)'))
     return T + [('soc', 'frame_buffer_soc', [py, '-B', SIM + '/fuzz_lfb.py', '--soc', '--seeds', '24', '--jobs', '4'], '')]
 
@@ -147,14 +150,17 @@ def mutants(py, only, jobs, seed):
         t0 = time.time(); D = tempfile.mkdtemp(prefix='mut_' + m['name'][:20] + '_')
         try:
             for d in ('rtl', 'sim', 'tests'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'out', '__pycache__', 'tb_*[!p]'), symlinks=True)
+            for d in ('soc/vendor', 'soc/firmware', 'soc/sim/win_post', 'soc/sim/s3_accel_cmp'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'tb_win_post', 'tb_s3_accel'))
+            for f in glob.glob(ROOT + '/soc/*.sv'): shutil.copy(f, D + '/soc/')
             shutil.copy(ROOT + '/Makefile', D)
             for f in glob.glob(SIM + '/tb_*.cpp'): shutil.copy(f, D + '/sim/')
             for f, x, y in m['edits']:
                 t = open(f'{D}/{f}').read()
                 if t.count(x) != 1: return m, None, f'the text to change is there {t.count(x)} times: {x[:90]}', time.time() - t0
                 open(f'{D}/{f}', 'w').write(t.replace(x, y))
+            r = subprocess.CompletedProcess([], 0, '', '')
             if any(n.startswith('caches') for n in m['tests']): r = subprocess.run(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), cwd=D, capture_output=True, text=True)
-            if not all(n.startswith('caches') for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
+            if not all(re.match('caches|win_post|s3_model', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
             if r.returncode: return m, None, 'build: ' + (r.stdout + r.stderr)[-400:], time.time() - t0
             found = []
             for n in m['tests']:

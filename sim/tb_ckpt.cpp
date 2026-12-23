@@ -274,7 +274,7 @@ int main(int argc, char** argv) {
   dut->sys_mode = 1; dut->ext_io_en = 1; dut->ext_mmio_en = 1; dut->ext_io_ack = 0; dut->ext_mmio_ack = 0;
   dut->ext_io_rdata = 0; dut->ext_mmio_rdata = 0;
 #ifndef NO_LFB_POST
-  dut->ext_lfb_en = lfb_post; dut->ext_lfb_tag = 0xFC0; dut->ext_lfb_rdy = 1;
+  dut->ext_win_en = lfb_post; dut->ext_lfb_en = lfb_post; dut->ext_lfb_tag = 0xFC0; dut->ext_lfb_rdy = 1;
   dut->ext_lfb_rv = 0; int ln_cnt = -1; uint32_t ln_line = 0, ln_row = 0; uint64_t ln_t = 0, ln_n = 0;   // line reads: the first row <line_lat> cycles after the pulse
 #endif
   dut->cfg_es_base = dut->cfg_cs_base = dut->cfg_ss_base = dut->cfg_ds_base = dut->cfg_fs_base = dut->cfg_gs_base = 0;
@@ -384,7 +384,7 @@ int main(int argc, char** argv) {
     // ---- MMIO / linear framebuffer ----
 #ifndef NO_LFB_POST   // RTL before the posted LFB write port
     if (dut->ext_lfb_v) { uint32_t m = 0, be = dut->ext_lfb_be; for (int b = 0; b < 4; ++b) if (be & (1 << b)) m |= 0xFFu << (8 * b);
-      uint32_t& w = lfb[(dut->ext_lfb_addr & 0x3FFFF)]; w = (w & ~m) | (dut->ext_lfb_wdata & m); ++mmio_wrs; }
+      uint32_t& w = lfb[dut->ext_lfb_win ? 0x28000 | (dut->ext_lfb_addr & 0x7FFF) : dut->ext_lfb_addr & 0x3FFFF]; w = (w & ~m) | (dut->ext_lfb_wdata & m); ++mmio_wrs; }
 #endif
 #ifndef NO_LFB_POST
     if (dut->ext_lfb_rreq) { if (ln_cnt >= 0) { std::printf("second line read\n"); return 1; } ln_cnt = 0; ln_line = dut->ext_lfb_rline; ln_row = dut->ext_lfb_rrow; ln_t = cyc + line_lat; ++ln_n; }

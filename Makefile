@@ -69,6 +69,12 @@ s3-accel-cmp:
 	soc/sim/s3_accel_cmp/tb_s3_accel 20000 1
 	soc/sim/s3_accel_cmp/tb_s3_accel 1 1 speed
 
+# Posted writes into the window at A0000h (all modes, banks, registers) against the same card with a handshake for every access
+win-post:
+	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module top -Mdir soc/sim/win_post/obj_dir -o ../tb_win_post \
+		soc/sim/win_post/top.sv soc/vendor/s3/ega.sv soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_overlay.sv soc/vendor/s3/s3_trio64.sv soc/pc_s3_pci_bridge.sv soc/sim/win_post/tb.cpp > /dev/null
+	for s in 1 2 3 4; do soc/sim/win_post/tb_win_post 60 $$s & p="$$p $$!"; done; for q in $$p; do wait $$q || exit 1; done
+
 # The S3 with 4 MB (memory port, DDR4 bridge) against the 1 MB version (every clock of the raster) and an ideal drawing engine
 s3-big:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module top -Mdir soc/sim/s3_big/obj_dir -o ../tb_s3_big \

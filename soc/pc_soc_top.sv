@@ -297,6 +297,7 @@ module pc_soc_top #(
   logic [31:0] cpu_mmio_addr, cpu_mmio_wdata, cpu_mmio_rdata;
   logic [3:0]  cpu_mmio_be;
   logic        cpu_lfb_en, cpu_lfb_rdy, cpu_lfb_v;   // posted LFB writes (CPU store queue -> S3 write combiner)
+  logic        cpu_win_en, cpu_lfb_win;              // ... and those into the window at A0000-BFFFF
   logic [11:0] cpu_lfb_tag;
   logic [21:2] cpu_lfb_addr;
   logic [31:0] cpu_lfb_wdata;
@@ -390,6 +391,8 @@ module pc_soc_top #(
     .ext_lfb_4m      (S3_MB > 1),
     .ext_lfb_rdy     (cpu_lfb_rdy),
     .ext_lfb_v       (cpu_lfb_v),
+    .ext_win_en      (cpu_win_en),
+    .ext_lfb_win     (cpu_lfb_win),
     .ext_lfb_addr    (cpu_lfb_addr),
     .ext_lfb_wdata   (cpu_lfb_wdata),
     .ext_lfb_be      (cpu_lfb_be),
@@ -639,6 +642,8 @@ module pc_soc_top #(
     .lfb_tag  (cpu_lfb_tag),
     .lfb_rdy  (cpu_lfb_rdy),
     .lfb_v    (cpu_lfb_v),
+    .win_en   (cpu_win_en),
+    .lfb_win  (cpu_lfb_win),
     .lfb_addr (cpu_lfb_addr),
     .lfb_wdata(cpu_lfb_wdata),
     .lfb_be   (cpu_lfb_be),
