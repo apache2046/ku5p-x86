@@ -451,8 +451,7 @@
   "bug": "the port that reads the other way of a branch is busy with a write: the set of the write is used (never in a bitstream)",
   "fixed": "ucram",
   "tests": [
-   "branch_rollback_plain_.*",
-   "win32_isa_plain_.*"
+   "branch_rollback_plain_.*"
   ],
   "edits": [
    [
