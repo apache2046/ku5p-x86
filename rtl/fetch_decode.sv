@@ -305,6 +305,7 @@ module fetch_decode #(
     .gen           (uc_gen),
     .scrub_start   (uc_scrub_start),
     .f1_read_en    (uc_f1_read_en),
+    .f1_data_en    (uc_mode_q),             // (whether it hits is known too late for the enable of 56 block RAMs)
     .f1_pc         (eff_f1_pc),
     .f1_hit        (uc_f1_hit),
     .f1_next_pc    (uc_f1_next_pc),

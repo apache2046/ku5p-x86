@@ -62,7 +62,10 @@ module sys_unit #(
   input  logic [15:0]           arch_fpcw,
   input  logic [3:0]            arch_fpcc,
   input  logic [2:0]            arch_fp_top,
-  input  logic [79:0]           arch_fp_rdata,
+  input  logic [79:0]           arch_fp_rdata,   // the register at arch_fp_top + fp_ridx of a clock ago
+`ifdef SIMULATION
+  input  logic [79:0]           arch_fp_rdata_c, // the register at arch_fp_top + fp_ridx (for a check)
+`endif
   output logic [2:0]            fp_ridx,
   input  logic                  arch_df,
   // Exception / External Interrupt inputs
@@ -588,11 +591,10 @@ module sys_unit #(
 
   assign fp_ridx          = arch_fp_top + freg_idx_q;
   // Its data a clock later (every use is at least two clocks behind the last change of the index)
-  logic [79:0] fpr_q;
-  always_ff @(posedge clk) fpr_q <= arch_fp_rdata;
+  wire  [79:0] fpr_q = arch_fp_rdata;
 `ifdef SIMULATION
   always_ff @(posedge clk)
-    if (!rst && (((st_q == S_FREG_SEQ) && (op_q == SYS_FSAVE) && !freg_done_q) || ((st_q == S_FBCD) && (op_q == SYS_FBSTP) && (seq_step_q == 5'd0) && seg_chk_done_q)) && (fpr_q != arch_fp_rdata))
+    if (!rst && (((st_q == S_FREG_SEQ) && (op_q == SYS_FSAVE) && !freg_done_q) || ((st_q == S_FBCD) && (op_q == SYS_FBSTP) && (seq_step_q == 5'd0) && seg_chk_done_q)) && (fpr_q != arch_fp_rdata_c))
       $fatal(1, "sys_unit: floating point register read too early");
 `endif
   logic [15:0] ftagw_q;               // tag word: 00 = valid, 01 = zero, 10 = denormal, infinity, NaN, MMX, 11 = empty

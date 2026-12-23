@@ -155,7 +155,8 @@ module uop_cache #(
   output logic                      list_ovf,    // the list is not complete
 
   // F1 Lookup Port (combinational 2-way meta hit/next_pc/br_meta + 1-cycle sync BRAM data!)
-  input  logic                      f1_read_en,
+  input  logic                      f1_read_en,     // this line is taken
+  input  logic                      f1_data_en,     // read the data (at least when f1_read_en; they are used in the next clock only)
   input  logic [31:0]               f1_pc,
   output logic                      f1_hit,
   output logic [31:0]               f1_next_pc,
@@ -611,9 +612,12 @@ module uop_cache #(
 `endif
     end
     if (lru_we) uc_lru[lru_wset] <= lru_wdat;
-    if (f1_read_en) begin
+    if (f1_data_en) begin
       r_data_raw_q <= uc_data[{r_way, r_set}];
     end
+`ifdef SIMULATION
+    if (!rst && f1_read_en && !f1_data_en) $fatal(1, "uop_cache: a line is taken but its data are not read");
+`endif
   end
 
   always_ff @(posedge clk) begin

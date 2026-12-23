@@ -175,6 +175,12 @@ module x87_trans (
   logic [83:0]        horn_x_q;        // Q4.80 Horner variable (r^2, |u|, or |x|)
   logic [83:0]        horn_base_q;     // Q4.80 base value to multiply by P at end
   logic signed [17:0] horn_exp_q;      // saved unbiased exponent of base value
+  logic               horn_m40_q, horn_m78_q;   // it is <= -40, -78 (a clock later: a multiplication or division always comes before their use)
+  always_ff @(posedge clk) begin horn_m40_q <= (horn_exp_q <= -18'sd40); horn_m78_q <= (horn_exp_q <= -18'sd78); end
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (((st_q == ST_DIV_RUN) && (div_cnt_q == 7'd1) && (div_ret_q == ST_HORN_R2) && (horn_m40_q != (horn_exp_q <= -18'sd40))) ||
+                               (((st_q == ST_F2XM1_PRE) || (st_q == ST_LOG2P1_PRE)) && (horn_m78_q != (horn_exp_q <= -18'sd78)))) $fatal(1, "x87_trans: the exponent's comparison is too late");
+`endif
   logic signed [17:0] log_e_q;         // unbiased integer exponent for FLOG2
   logic [7:0]         ph_lz_q;
 
@@ -1026,7 +1032,7 @@ module x87_trans (
               if (div_ret_q == ST_HORN_R2) begin
                 logic [80:0] qfin;
                 qfin = {div_quot_q[79:0], div_ge_c};
-                if (horn_exp_q <= -18'sd40) begin
+                if (horn_m40_q) begin
                   horn_base_q <= {3'd0, qfin};
                   cx_q        <= $signed({3'd0, qfin});
                   st_q        <= ST_ATAN_QUAD;
@@ -1255,7 +1261,7 @@ module x87_trans (
           end
 
           ST_F2XM1_PRE: begin
-            if (horn_exp_q <= -18'sd78) begin
+            if (horn_m78_q) begin
               horn_base_q <= mul_q80_res;
               fin_exp_q   <= horn_exp_q;
               fin_mag_q   <= {12'd0, mul_q80_res};
@@ -1284,7 +1290,7 @@ module x87_trans (
             logic [83:0] u_mag;
             u_mag = mul_q80_res;
             horn_base_q <= u_mag;
-            if (horn_exp_q <= -18'sd78) begin
+            if (horn_m78_q) begin
               fin_exp_q <= horn_exp_q;
               fin_mag_q <= {12'd0, u_mag};
               st_q      <= ST_NORM;
