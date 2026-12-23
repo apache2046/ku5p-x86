@@ -17,6 +17,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `boardq.py` | boardq.py <fullboard arguments>...: queue for the board: waits until neither after.py nor fullboard.py runs and it has the lock, then starts fullboard.py (the board can do one thing at a time) |
 | `bootloop.py` | bootloop.py <tag> <n> [timeout s]: reset the PC (JTAG) n times without configuring the FPGA; time until the desktop is there; a picture, the registers and the server's log when it is not |
 | `clk.py` | clk.py <png> <x> <y> [double]: click at a screen position, photograph |
+| `cpugames.py` | cpugames.py <tag>: the Windows games that are limited by the processor, measured so that versions can be compared: Half-Life Uplink: timedemo ku1 four times, the game's own result from its console log (-condebug); Tribes: the same |
 | `crashtime.py` | crashtime.py <command> <max seconds>: start a command in the DOS box; when does the crash message appear, or the prompt come back? (looks at the picture) |
 | `csmap.py` | csmap.py <n>: which code segments does the CPU spend its time in? selector, base, EIP of n samples |
 | `ddb.py` | ddb.py <n>: the same on the board |

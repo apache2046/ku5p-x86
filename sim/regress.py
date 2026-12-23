@@ -93,6 +93,7 @@ def tasks(tier, py, tb, seed, jobs):
             for p, s in enumerate(range(0, n1, step)): T.append(('random', f'{c}_{mode}_{p}', me + ['fuzz', c, mode, str(seed * 100 + i * 7000 + j * 2000 + s), str(min(step, n1 - s))], ''))
     n = 1200 if full else 60
     T.append(('random', 'frame_buffer', [py, '-B', SIM + '/fuzz_lfb.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000), '--jobs', '4' if full else '2'], 'early frame buffer reads next to device accesses'))
+    T.append(('random', 'frame_buffer_late_dev', [py, '-B', SIM + '/fuzz_lfb.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000 + 500000), '--only', 'late_dev', '--no-irq', '--jobs', '4' if full else '2'], 'a device write between the doublewords of an early frame buffer read'))
     T.append(('random', 'tag_word', [py, '-B', SIM + '/fuzz_tags.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000), '--jobs', '2'], 'x87 / MMX tag word'))
     b = sorted(glob.glob(ROOT + '/tests/baselines/r*.json'), key=lambda p: int(re.findall(r'\d+', os.path.basename(p))[0]))
     T.append(('speed', 'probes', [py, '-B', SIM + '/run_perf_suite.py', '--tb', tb, '--mode', 'fast' if full else 'probes', '--ddr-lat', '25', '--fmax', '160', *(['--compare', b[-1], '--fail-on-regress', '2.0'] if b else [])], 'no probe slower than the last baseline'))

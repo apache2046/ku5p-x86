@@ -15,7 +15,7 @@ def load(t):
     if M: put('StarCraft', '200 v 200, first 5 s, fps', sum(r[0][1] for r in M) / len(M)); put('StarCraft', '200 v 200, first 20 s, fps', sum(sum(q[1] for q in r[:4]) / 4 for r in M) / len(M))
     m = re.search(r'SUMMARY.*?avg_uniq_fps=([\d.]+)', rd(f'ra_{t}_fps.txt'))
     if m: put('Red Alert', 'battle, fps', float(m[1]))
-    x = rd(f'res64/{t}_full.txt'); m = re.findall(r'(\d+) frames, ([\d.]+) seconds: ([\d.]+) fps', x[x.rfind('=== diablo'):]) if '=== diablo' in x else []
+    x = rd(f'res64/{t}_full.txt'); m = [q for b in re.findall(r'^=== diablo.*?(?=^=== |^#####|\Z)', x, re.M | re.S) for q in re.findall(r'(4853) frames, ([\d.]+) seconds: ([\d.]+) fps', b)]
     m = m or re.findall(r'(\d+) frames, ([\d.]+) seconds: ([\d.]+) fps', rd(f'res64/{t}_diablo.txt'))
     if m: put('Diablo', 'timedemo, s', float(m[-1][1]), False)
     x = rd(f'res64/{t}_dg.txt'); g = ''
@@ -44,10 +44,14 @@ def load(t):
     for m in re.finditer(r'ERA name=(\w+) ok=(\d) ms=(\d+) crc=(\w+)', rd(f'res64/{t}_era.txt')):
         put('SPEC95-like', f'{m[1]}, s', float(m[3]) / 1000, False)
         if m[2] != '1' or m[4] not in REF.get(m[1], m[4]): WRONG.append(f'{t}: {m[1]} ok={m[2]} checksum {m[4]}, right is {REF[m[1]]}')
+    x = rd(f'res64/{t}_cg.txt'); m = re.findall(r'33[45] frames ([\d.]+) seconds', x)
+    if m: put('Windows games', 'Half-Life Uplink timedemo (best of 4), s', min(map(float, m)), False)
+    m = re.findall(r'tribes window \d: ([\d.]+) fps', x)
+    if m: put('Windows games', 'Tribes (mean of 3), fps', sum(map(float, m)) / len(m))
     x = rd(f'res64/{t}_wg.json')
     if x:
         for g, r in json.loads(x).items():
-            if r['size'] and list(map(int, r['size'])) != [720, 400]: put('Windows games', f'{g}, fps', r['fps'])
+            if g != 'uplink' and not (g == 'tribes' and ('Windows games', 'Tribes (mean of 3), fps') in D) and r['size'] and list(map(int, r['size'])) != [720, 400]: put('Windows games', f'{g}, fps', r['fps'])
     return D
 T = sys.argv[1:]; A = {t: load(t) for t in T}; K = list(dict.fromkeys(k for t in T for k in A[t]))
 print('| | ' + ' | '.join(T) + ' |' + ''.join(f' {t} : {T[0]} |' for t in T[1:])); print('|---' * (2 * len(T)) + '|'); G = collections.defaultdict(list); last = ''

@@ -4,7 +4,7 @@ parts (default: all): check = desktop, GDI pixel checks, VGA window speed | kern
 ra = Red Alert battle | diablo = Diablo timedemo | era = SPEC95-like programs | win = Windows games"""
 import os; os.chdir('/tmp/ku5/board/')
 import glob, subprocess, sys, time
-PY = '../venv/bin/python'; bit, tag = sys.argv[1:3]; want = sys.argv[3].split(',') if len(sys.argv) > 3 else ['check', 'win', 'sc', 'kern', 'dos', 'ra', 'era', 'diablo']; T0 = time.time()
+PY = '../venv/bin/python'; bit, tag = sys.argv[1:3]; want = sys.argv[3].split(',') if len(sys.argv) > 3 else ['check', 'win', 'cpu', 'sc', 'kern', 'dos', 'ra', 'era', 'diablo']; T0 = time.time()
 LOG = open(f'res64/{tag}_full.txt', 'a', buffering=1); V = glob.glob('../vid/VGAWR.COM')
 def out(*a): s = ' '.join(map(str, a)); print(s, flush=True); LOG.write(s + '\n')
 def run(*a, to=2400):
@@ -27,6 +27,7 @@ P = {
  'ra':     ('m031339', [], [('../t/ra95b.py', tag, '40')]),
  'diablo': ('m031339', [], [('suite.py', tag, 'diablo'), ('gfile.py', 'DIABLO/STDERR.TXT')]),
  'era':    ('m031339', [], [('era_run.py', tag, '1500')]),
+ 'cpu':    ('n23181726', [], [('cpugames.py', tag)]),
  'win':    ('n23181726', [], [('wingames.py', tag)]),
 }
 out(f'##### {tag} {bit} {time.strftime("%d.%m. %H:%M")} parts {want}')
