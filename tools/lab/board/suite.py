@@ -16,7 +16,7 @@ def leave_dos(): b.type('exit\n',0.03); time.sleep(1.5)
 if 's3' in what:
     dos(); b.type(f'd:\\bench\\s3bench.exe > d:\\s3{tag}.txt\n',0.03); print('s3bench desktop back',desk(90,28),flush=True); b.type('cls\n',0.03); b.type(f'more < d:\\s3{tag}.txt\n',0.03); time.sleep(1.5); shot(f'suite_{tag}_s3a.png'); b.key('Space',delay=1.0); shot(f'suite_{tag}_s3b.png'); b.key('Space',delay=0.6); b.key('Space',delay=0.6); leave_dos()
 if 'diablo' in what:
-    run.start('d:\\diablo\\devilutionx.exe --data-dir d:\\diablo --config-dir d:\\dxdemo --save-dir d:\\dxdemo --demo 0 --timedemo',b); t=desk(1000,60); print('diablo desktop back',t,flush=True)
+    import dosbox; print('diablo started, attempt',dosbox.start_prog(b,'d:\\diablo\\devilutionx.exe --data-dir d:\\diablo --config-dir d:\\dxdemo --save-dir d:\\dxdemo --demo 0 --timedemo'),flush=True); t=desk(1000,60); print('diablo desktop back',t,flush=True)
     dos(); b.type('cls\n',0.03); b.type('type d:\\diablo\\stderr.txt\n',0.03); time.sleep(1.5); shot(f'suite_{tag}_diablo.png'); leave_dos()
 if 'sc' in what or 'mass' in what:
     run.start('d:\\bwstart.exe',b); time.sleep(22); b.key('Escape',delay=2); b.key('Space',delay=2)

@@ -23,7 +23,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `dgcmp.py` | dgcmp.py <tag> [reference tag]: results of dosgames.py side by side (realtics: smaller is better; fps: larger is better) |
 | `diskspeed.py` | diskspeed.py <file on the guest>: DOS prompt copies the file to NUL; my server's log gives the rate |
 | `dos.py` | dos.py <png> <wait_s> <cmd> [<cmd> ...]: type commands into the open DOS box, wait after each, photograph the text area (found by its black background, x2) |
-| `dosbox.py` | dosbox.py <png>: close the window in front (Alt+F4), start a DOS box by Start / Run, photograph |
+| `dosbox.py` | dosbox.py: start programs on the board with a check on the picture (keys sent to a desktop that is not ready are lost), and marks that tell a new result file from an old one open_box(b): a DOS box with the prompt D:\>; start_prog( |
 | `dosgames.py` | dosgames.py <tag>: the DOS games of D:\ERAG\RUNG.BAT (Doom, Heretic, Hexen, Strife, Quake); results res64/<tag>_dg.txt, host times of the display modes in res64/<tag>_dg_times.txt |
 | `down.py` | down.py: close the DOS box and shut Windows down cleanly; wait for the 'safe to turn off' screen |
 | `era_run.py` | era_run.py <tag> [max_s]: run D:\ERA\RUNALL.BAT in a DOS box on the board, wait for the end, photograph the result table |
@@ -35,6 +35,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `flipwhy.py` | flipwhy.py: the screenshots of flip60.py that differ from their picture: is every pixel that of picture 0, picture 1 or not drawn yet (black / previous mode)? |
 | `fpsq.py` | fpsq.py <seconds> [label]: frame rate and the main counters on one line |
 | `fsbox.py` | fsbox.py <tag> [rounds]: DOS boxes on the full screen: open two boxes, switch each to the full screen, switch between them, back to windows; the text of the full screens is compared with the VGA font (any glyph that is not in the  |
+| `fullboard.py` | fullboard.py <bit> <tag> [parts]: the whole set of board tests for a bitstream, unattended. Every part starts Windows from a fresh copy of its image. Log: res64/<tag>_full.txt (one block per part, with the number of late answers o |
 | `gamet.py` | gamet.py <name> <start wait s> <fps seconds> <shots> <command> [keys before measuring ...]: start a program from the DOS box, press keys (kk syntax), measure unique frames, take pictures -> S/apps/_shots/<name>_<i>.png and a sheet |
 | `getd.py` | getd.py <file on D:> <local file>: copy a file of the running guest (through the server, only the blocks that are needed) |
 | `gfile.py` | gfile.py <file on D:>... [--to dir] [--ls dir]: files of the running guest's D: through my UDP server (image plus what the guest has written), reading only the blocks that are needed. As a module: Guest().read('ERAG/ALLRES.TXT') - |
@@ -95,6 +96,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `step1.py` | step1.py <bit> <tag> [tests]: start Windows with this bitstream on a fresh copy of the image, picture of the desktop, pixel checks of the drawing engine (firstcheck.py) |
 | `step2.py` | step2.py <tag> [skipdos]: DOS games (dosgames.py), then the Windows games with the same actions each time (wingames.py); from the desktop |
 | `step3.py` | step3.py <bit> <tag> [game,...]: start Windows with the image that holds the Windows games, check that every game's directory and GRUN.EXE are there, then wingames.py |
+| `step4.py` | step4.py <bit> <tag> [x16,fight,mass,prof]: start Windows with the image that holds StarCraft, check that it is there, then scall.py |
 | `strip.py` | strip.py [n]: put pictures next to each other: strip.py out.png a.png b.png ... |
 | `suite.py` | suite.py <tag> [diablo] [sc] [mass] [s3]: the board measurements in one go, starting from the desktop (or an open DOS box) |
 | `swapimg.py` | swapimg.py <image> <bitstream> [nodown]: shut Windows down, let my disk server serve another image (with its own overlay), program the board, wait for the desktop |

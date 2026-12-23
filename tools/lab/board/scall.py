@@ -7,11 +7,20 @@ b = sc.b; tag = sys.argv[1]; what = sys.argv[2].split(',') if len(sys.argv) > 2 
 def go(*a, n=12):
     r = subprocess.run(PY + list(a), capture_output=True, text=True); print('\n'.join((r.stdout or r.stderr[-800:]).strip().split('\n')[-n:]), flush=True)
 t0 = time.time()
+def green(a, x0, y0, x1, y1): r = a[y0:y1, x0:x1]; return float(((r[..., 1] > 130) & (r[..., 1] > r[..., 0] + 60) & (r[..., 1] > r[..., 2] + 60)).mean())
+def mainmenu():
+    """is the main menu there? (Escape skips the intro, but in the menu it means Exit)"""
+    a = sc.im(f'suite_{tag}_0.png'); return a.shape[:2] == (480, 640) and min(green(a, 150, 110, 286, 130), green(a, 488, 320, 530, 338), green(a, 77, 190, 192, 208)) > 0.08
 for attempt in range(3):
     if sc.state() != 'other': break
-    b.key('Escape', delay=1); b.key('Escape', delay=1); run.start('d:\\bwstart.exe', b); time.sleep(24); s = b.snap(f'suite_{tag}_0.png'); print('after the start:', s, flush=True)
-    if s != ('640', '480'): b.key('Enter', delay=1); continue
-    b.key('Escape', delay=2); b.key('Space', delay=2); b.snap(f'suite_{tag}_menu.png'); b.key('KeyS', delay=3); b.key('KeyE', delay=3); b.key('KeyO', delay=3); b.snap(f'suite_{tag}_ep.png')
+    b.key('Escape', delay=1); b.key('Escape', delay=1); run.start('d:\\bwstart.exe', b); time.sleep(12); t1 = time.time(); ok = False
+    while time.time() - t1 < 60:
+        ok = mainmenu()
+        if ok: break
+        b.key('Space', delay=1.5)                      # (skips the intro as well, and does nothing in the menu or on the desktop)
+    print('main menu' if ok else 'no main menu', f'{time.time() - t1 + 12:.0f} s after the start', flush=True)
+    if not ok: b.key('Enter', delay=1); continue
+    b.snap(f'suite_{tag}_menu.png'); b.key('KeyS', delay=3); b.key('KeyE', delay=3); b.key('KeyO', delay=3); b.snap(f'suite_{tag}_ep.png')
 if sc.state() == 'other': sys.exit('StarCraft does not run')
 if 'x16' in what:
     for i in (0, 7): go('screplay.py', str(i), tag, n=1); go('ana.py', f'res_{tag}_{i}.json'); time.sleep(3)

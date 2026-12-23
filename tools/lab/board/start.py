@@ -1,11 +1,12 @@
 """start.py <bitstream> [--image <img>] [--put <src> <dst on D:>]...: configure the board and boot Windows (it must be shut down, or its disk state is given up).
 With the direct cable the link goes down when the FPGA is configured: wait until it is back with 1000 Mbit/s (configure again otherwise), then reset only the PC.
---image: my server serves another image (with a new overlay); --put: files are copied into the image first (a new clone is made of it)"""
+--image: my server serves another image (with a new overlay); --put: files are copied into the image first (a new clone is made of it);
+--fresh: a new clone without earlier changes even without --put"""
 import os; os.chdir('/tmp/ku5/board/')
 import subprocess, sys, time
 sys.path.insert(0, '.'); from hostip import hostip
 from netup import BOARD, IF, linked, way
-W = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude'; PROBE = W + '/tools/ku5_jtag_probe.py'; A = sys.argv[1:]; bit = A.pop(0); assert os.path.exists(bit), bit; img = None; put = []
+W = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude'; PROBE = W + '/tools/ku5_jtag_probe.py'; A = sys.argv[1:]; bit = A.pop(0); assert os.path.exists(bit), bit; img = None; put = []; fresh = False
 def run(*a): return subprocess.run(a, capture_output=True, text=True)
 class Tee:
     def __init__(s, *f): s.f = f
@@ -16,9 +17,10 @@ while A:
     k = A.pop(0)
     if k == '--image': img = os.path.abspath(A.pop(0)); assert os.path.exists(img)
     elif k == '--put': put.append((A.pop(0), A.pop(0)))
+    elif k == '--fresh': fresh = True
     else: sys.exit('? ' + k)
-if put:
-    assert img, '--put needs --image'; n = time.strftime('img/n%d%H%M%S.img'); r = run('cp', '-c', img, n); assert r.returncode == 0, r.stderr; img = os.path.abspath(n); E = dict(os.environ, MTOOLS_SKIP_CHECK='1')
+if put or fresh:
+    assert img, '--put and --fresh need --image'; n = time.strftime('img/n%d%H%M%S.img'); r = run('cp', '-c', img, n); assert r.returncode == 0, r.stderr; img = os.path.abspath(n); E = dict(os.environ, MTOOLS_SKIP_CHECK='1')
     for s, d in put: r = subprocess.run(['mcopy', '-D', 'o', '-i', img + '@@314572800', s, '::/' + d], env=E, capture_output=True, text=True); assert r.returncode == 0, r.stderr
     print('new image', img)
 def serve(img):
