@@ -460,5 +460,115 @@
     "    redo_q   <= rst || (nx_alt && alt_bad);\n"
    ]
   ]
+ },
+ {
+  "name": "l2_fill_answers_with_old_line",
+  "bug": "a line from the memory answered a read of the L1 while a newer version of the line waited in the posted write (found by the module bench)",
+  "fixed": "l2pipe",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l2_uram_cache.sv",
+    "  wire        f_newer = (pw_v_q && (pw_a_q == f_ha)) || (d_req && d_wr && (d_addr == f_ha));\n",
+    "  wire        f_newer = 1'b0;\n"
+   ]
+  ]
+ },
+ {
+  "name": "l2_set_not_locked_by_a_fill",
+  "bug": "a set is looked up although a line for it is on its way (never in a bitstream)",
+  "fixed": "l2pipe",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l2_uram_cache.sv",
+    "  wire w_lk  = in_pipe(pw_a_q[17:5]) || in_fill(pw_a_q[17:5]) || (wb_v_q && (wb_a_q == pw_a_q));\n",
+    "  wire w_lk  = in_pipe(pw_a_q[17:5]) || (wb_v_q && (wb_a_q == pw_a_q));\n"
+   ]
+  ]
+ },
+ {
+  "name": "l2_read_passes_the_write_back",
+  "bug": "a line is read from the memory while its newest version waits in the write-back buffer (never in a bitstream)",
+  "fixed": "l2pipe",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l2_uram_cache.sv",
+    "  wire d_lk  = d_ipl || d_flk || (wb_v_q && (wb_a_q == d_addr)) || ",
+    "  wire d_lk  = d_ipl || d_flk || "
+   ]
+  ]
+ },
+ {
+  "name": "l2_read_passes_the_posted_write",
+  "bug": "a read of the L1D does not see the line that the L1D has just written back (never in a bitstream)",
+  "fixed": "l2pipe",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l2_uram_cache.sv",
+    " || (wb_v_q && (wb_a_q == d_addr)) || (pw_v_q && (pw_a_q[17:5] == d_addr[17:5]));\n",
+    " || (wb_v_q && (wb_a_q == d_addr));\n"
+   ]
+  ]
+ },
+ {
+  "name": "l2_write_back_starves",
+  "bug": "the write-back waits behind an endless row of prefetches (found by the module bench, simple memory)",
+  "fixed": "l2pipe",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l2_uram_cache.sv",
+    "  wire mc_wb_c = wb_uns && (&wb_age_q);\n",
+    "  wire mc_wb_c = 1'b0;\n"
+   ],
+   [
+    "rtl/l2_uram_cache.sv",
+    "  wire mc_wb  = wb_uns && (!f_uns || (&wb_age_q));",
+    "  wire mc_wb  = wb_uns && !f_uns;"
+   ]
+  ]
+ },
+ {
+  "name": "div_leading_zeros_at_the_edge",
+  "bug": "dividend and divisor with their first bits in the same place: -1 leading zeros were taken for 31 (found by the module bench)",
+  "fixed": "l2pipe",
+  "tests": [
+   "muldiv_.*"
+  ],
+  "edits": [
+   [
+    "rtl/int_muldiv.sv",
+    "            s_pairs = s_bits[5] ? 4'd0 : s_bits[4:1];\n",
+    "            s_pairs = s_bits[4:1];\n"
+   ]
+  ]
+ },
+ {
+  "name": "l1d_replayed_store_other_set",
+  "bug": "s14..s18: a store of the system unit or of a page walk that missed while all places of the store-gather buffer were taken was replayed in the clock in which the tag port read the set of a buffered line: wrong hit, data and modified bits written into another line",
+  "fixed": "l2pipe",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1d_cache.sv",
+    "&& !st_s1_v_q && (state == DC_IDLE) && !sgb_probe_s0;\n",
+    "&& !st_s1_v_q && (state == DC_IDLE);\n"
+   ]
+  ]
  }
 ]

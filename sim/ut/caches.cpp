@@ -1,5 +1,5 @@
 // caches.cpp - L1I + L1D + L2 (caches_wrap.sv) against a reference memory: random loads, stores, instruction fetches and DMA on a few sets that conflict in
-// all three caches, streams, stores next to loads of the same bytes, bursts and pauses; memory with random latency, simple or pipelined.
+// the first-level caches (in a third of the time in the L2 too), streams, stores next to loads of the same bytes, bursts and pauses; memory with random latency, simple or pipelined.
 //   caches <clocks> <seed> [verbose]
 // Loads and DMA reads must return exactly the committed data. A fetched line may be up to STALE clocks old while its line is being written; in the pauses
 // every line must be current (a lost invalidation stays visible there). No request may wait for more than HANG clocks.
@@ -33,10 +33,16 @@ int main(int argc, char** argv) {
   struct Rd { uint64_t at; uint8_t d[32]; }; std::deque<Rd> q; bool cack = false, busy = false, bwr = false; uint64_t bat = 0; uint32_t baddr = 0; uint8_t bbuf[32];
   // phases
   enum { RUN, DRAIN, STRICT } ph = RUN; uint64_t ph_end = 0; size_t chk = 0; bool chk_wait = false; int kind = 0; uint32_t sa = 0, la = 0; int sdir = 1, ldir = 1; int pst = 4, pld = 1, pif = 2, pdma = 200;
-  auto newpool = [&]() { pool.clear(); int ns = 1 + R(3); for (int s = 0; s < ns; s++) { uint32_t set = R(1024); int nt = 5 + R(8); for (int k = 0; k < nt; k++) { uint32_t a = ((R(256) << 10) | set) << 5; if (!find(a)) pool.push_back({a, {}}); } }
-    kind = R(4); sa = R(MEM / 4096 - 4) * 4096 + (R(2) ? 0 : R(1024) * 4); la = R(3) ? sa : R(MEM / 4096 - 4) * 4096; sdir = R(3) ? 1 : -1; ldir = R(3) ? 1 : -1; pst = 1 + R(6); pld = 1 + R(3); pif = 1 + R(5); pdma = 30 + R(400); };
+  auto newpool = [&]() { pool.clear(); int ns = 1 + R(3), l2 = R(3) ? -1 : int(R(8)); bool same = R(2); uint32_t tl[13]; for (auto& x : tl) x = R(256); for (int s = 0; s < ns; s++) { uint32_t set = R(1024); int nt = 5 + R(8); for (int k = 0; k < nt; k++) { uint32_t tg = same ? tl[k] : R(256); if (l2 >= 0) tg = (tg & 0xF8) | l2; uint32_t a = ((tg << 10) | set) << 5; if (!find(a)) pool.push_back({a, {}}); } }   // l2 >= 0: one set of the L2
+    kind = R(4); sa = R(MEM / 4096 - 4) * 4096 + (R(2) ? 0 : R(1024) * 4); la = R(3) ? sa : R(MEM / 4096 - 4) * 4096; sdir = R(3) ? 1 : -1; ldir = R(3) ? 1 : -1; pst = 1 + R(6); pld = 1 + R(3); pif = 1 + R(5); pdma = R(3) ? 30 + R(400) : 2 + R(12); };                       // (in a third of the time dense DMA)
   newpool(); ph_end = 500; Store st; uint32_t pl = 0; bool plv = false; bool hold = false; bool hum1 = false; uint32_t lasta = 0; bool act1 = false, act2 = false;
   struct { bool v = false, w = false; uint32_t a = 0, d = 0; uint8_t be = 0; } dma;
+  // Script: three lines are written completely behind a load that misses (they fill the store-gather buffer), then a DMA store misses: it is replayed when the first
+  // of the three has been installed, in the clock in which the tags of the second one are read. The line of the DMA store has the tag of a line in that set.
+  struct Cmd { char k; uint32_t a; }; std::deque<Cmd> scr; uint64_t n_scr = 0;    // l: load, wait for it;  m: load, go on;  s: store of 8 bytes;  d: DMA store
+  auto script = [&]() { uint32_t tg = R(256), sB = R(1024), sD = (sB + 1 + R(1000)) & 1023, sA = (sB + 7 + R(900)) & 1023, sC = (sB + 13 + R(900)) & 1023, x; auto la = [&](uint32_t t1, uint32_t s1) { return ((t1 << 10) | s1) << 5; };
+    scr.push_back({'l', la(tg, sB)}); scr.push_back({'m', la(R(256), (sB + 501) & 1023)}); uint32_t L[3] = {la(R(256), sA), la((tg + 1 + R(200)) & 255, sB), la(R(256), sC)}; for (uint32_t l : L) for (x = 0; x < 32; x += 8) scr.push_back({'s', l + x});
+    scr.push_back({'d', la(tg, sD) + R(8) * 4}); uint32_t dl = scr.back().a; scr.push_back({'l', dl & ~7u}); scr.push_back({'l', la(tg, sB)}); scr.push_back({'l', L[1]}); ++n_scr; };
   d->clk = 0; d->rst = 1; d->mem_pipe_en = pipe; for (int i = 0; i < 4; i++) { d->clk = 0; d->eval(); d->clk = 1; d->eval(); } d->rst = 0;
   uint32_t fa = 0; bool fv = false; struct { bool v; uint32_t a; uint8_t d[8]; } el{false, 0, {0}};
   for (; t < N && bad < 6; t++) {
@@ -46,28 +52,34 @@ int main(int argc, char** argv) {
     if (!pipe) { if (busy && t >= bat) { if (bwr) std::memcpy(&D[baddr], bbuf, 32); else std::memcpy(&d->mem_rdata[0], &D[baddr], 32); d->mem_ack = 1; } }
     else { d->mem_cmd_ack = cack; if (!q.empty() && t >= q.front().at) { std::memcpy(&d->mem_rdata[0], q.front().d, 32); d->mem_rd_valid = 1; } }
     // ---- phases: random traffic; stores stop; every line of the pool is fetched and must be current
-    if (ph == RUN && t >= ph_end) { ph = DRAIN; ph_end = t + STALE; }
+    if (ph == RUN && t >= ph_end && scr.empty()) { ph = DRAIN; ph_end = t + STALE; }
     if (ph == DRAIN && (st.v || dma.v)) ph_end = t + STALE;
     if (ph == DRAIN && t >= ph_end) { ph = STRICT; chk = 0; chk_wait = false; }
     if (ph == STRICT && chk >= pool.size()) { if (R(2)) newpool(); ph = RUN; ph_end = t + 100 + R(2500); }
     // ---- store
     bool idle = d->lsu_busy == 0;
-    if (!st.v && !dma.v && ph == RUN && R(8) < uint32_t(pst)) {
+    if (ph == RUN && scr.empty() && !st.v && !dma.v && !plv && R(1200) == 0) script();
+    bool scripted = !scr.empty();
+    if (scripted) {
+      if (!st.v && !dma.v && scr.front().k == 's') { st = {true, scr.front().a, R(), R(), 15, 15, t}; scr.pop_front(); }
+      else if (!st.v && !dma.v && scr.front().k == 'd') { dma.v = dma.w = true; dma.a = scr.front().a; dma.d = R(); dma.be = 15; dma_since = t; scr.pop_front(); }
+    } else if (!st.v && !dma.v && ph == RUN && R(8) < uint32_t(pst)) {
       uint32_t a; int sz = 1 << R(4);
       if (kind == 1 || (kind == 2 && R(2))) { sz = R(3) ? 8 : 4; a = sa & ~uint32_t(sz - 1); sa += sdir * sz; if ((sa & 4095) < 16 && R(4) == 0) sa = R(MEM / 4096 - 4) * 4096; if (sa >= MEM - 8192 || sa < 4096) sa = 4096 * (2 + R(1000)); }
       else { a = pool[R(pool.size())].a + R(32); if (R(3) == 0) a = (lasta & ~31u) + R(32); a &= MEM - 1; if ((a & 31) + sz > 32) a = (a & ~31u) + 32 - sz; }
       uint64_t m = (sz == 8 ? 0xFFull : (1ull << sz) - 1) << (a & 3); if (m >> 8) { a &= ~3u; m = 0xFF; if ((a & 31) == 28) a -= 4; }
       st = {true, a & ~3u, R(), R(), uint8_t(m & 15), uint8_t(m >> 4), t}; if ((st.a & 31) == 28) st.hbe = 0;
     }
-    if (!dma.v && !st.v && ph != STRICT && R(uint32_t(pdma)) == 0 && !d->quiet_busy) { dma.v = true; dma.w = ph == RUN && R(2); dma.a = R(4) ? pool[R(pool.size())].a + R(8) * 4 : (lasta & ~3u); dma.d = R(); dma.be = R(3) ? 15 : uint8_t(1 << R(4)); dma_since = t; }
+    if (!scripted && !dma.v && !st.v && (ph == RUN || (ph == DRAIN && pdma >= 30)) && R(uint32_t(pdma)) == 0 && (!d->quiet_busy || R(2))) { dma.v = true; dma.w = ph == RUN && R(2); dma.a = R(4) ? pool[R(pool.size())].a + R(8) * 4 : (lasta & ~3u); dma.d = R(); dma.be = R(3) ? 15 : uint8_t(1 << R(4)); dma_since = t; }
     hold = dma.v;
     d->st_req = st.v; d->st_addr = st.a; d->st_lo = st.lo; d->st_hi = st.hi; d->st_be = st.be; d->st_hbe = st.hbe;
     d->b_req = dma.v; d->b_wr = dma.w; d->b_addr = dma.a; d->b_wdata = dma.d; d->b_be = dma.be;
     d->sq_hits_ic = (act1 && !act2) || (act1 && st.v && d->miss_line == st.a >> 5); d->ld_req = 0; d->f1_req = 0; d->eval();
     // ---- load: as the LSU does, when the cache is free, or under a miss to another set
     bool hum = d->hum_ready && hum1; bool ok = !hold && !d->b_use && (!d->lsu_busy || hum); hum1 = d->hum_ready; bool lr = false; uint32_t a = 0;
-    if (ok && R(4) < uint32_t(pld + 1)) {
-      if (plv && R(3)) a = pl; else if (kind == 3 || (kind == 2 && R(2))) { a = la & ~3u; la += ldir * 4; if (la >= MEM - 8192 || la < 4096) la = 4096 * (2 + R(1000)); } else if (R(3) == 0) a = (lasta & ~31u) + R(8) * 4; else a = pool[R(pool.size())].a + R(8) * 4;
+    bool sl = scripted && !plv && !scr.empty() && (scr.front().k == 'l' || scr.front().k == 'm') && !st.v && !dma.v;
+    if (ok && (scripted ? (plv || sl) : R(4) < uint32_t(pld + 1))) {
+      if (sl) { a = scr.front().a; scr.pop_front(); } else if (plv && (scripted || R(3))) a = pl; else if (kind == 3 || (kind == 2 && R(2))) { a = la & ~3u; la += ldir * 4; if (la >= MEM - 8192 || la < 4096) la = 4096 * (2 + R(1000)); } else if (R(3) == 0) a = (lasta & ~31u) + R(8) * 4; else a = pool[R(pool.size())].a + R(8) * 4;
       a &= MEM - 1; if (!plv) { pl = a; plv = true; last_ld = t; } lr = d->lsu_busy == 0 || ((a >> 5 & 1023) != d->hum_set);
     }
     d->ld_req = lr; d->ld_addr = a;
@@ -96,5 +108,5 @@ int main(int argc, char** argv) {
   }
   std::printf("%s seed %llu: %llu clocks (%s memory, %u clocks): %llu loads, %llu stores, %llu fetches (%llu of a line just written), %llu DMA; misses: data %u, instructions %u, L2 %u; %llu wrong\n", bad ? "FAIL" : "PASS", (unsigned long long)seed,
     (unsigned long long)t, pipe ? "pipelined" : "simple", lat, (unsigned long long)n_ld, (unsigned long long)n_st, (unsigned long long)n_if, (unsigned long long)n_old, (unsigned long long)n_dma, d->n_ld_miss, d->n_ic_miss, d->n_l2_miss, (unsigned long long)bad);
-  if (vb) std::printf("current lines %llu\n", (unsigned long long)n_cur); return bad != 0;
+  if (vb) std::printf("current lines %llu, scripts %llu\n", (unsigned long long)n_cur, (unsigned long long)n_scr); return bad != 0;
 }

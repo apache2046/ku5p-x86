@@ -191,6 +191,9 @@ module l1d_cache (
   logic [31:5]         sgb_last_q;
   logic                sgb_force_q;     // resolve the oldest line although not full (needed elsewhere / idle for long)
   logic [1:0]          sgb_run_q;       // number of directly preceding, completely written lines (>=2: stream)
+  logic [SGN-1:0]      sg_hint_q;       // its old contents were asked for (hum_pf_*)
+  logic                hint2_v_q;       // ask for this line when the port to the L2 is free: the last line of a run that ended is only partly written
+  logic [31:5]         hint2_a_q;
   wire                 sgb_v_q    = sg_v_q[sg_hd_q];
   wire                 sgb_full_q = sg_full_q[sg_hd_q];
   wire [31:5]          sgb_line_q = sg_line_q[sg_hd_q];
@@ -249,7 +252,8 @@ module l1d_cache (
                                       ((state == DC_IDLE) ||
                                        ((state == DC_REFILL_WR) && !(miss_is_sgb_q && (miss_sg_q == sg_hd_q)) &&
                                         (sgb_line_q[14:5] != miss_addr_q[14:5])));
-  wire                 st_rep_s0   = st_rep_q && !sg_v_q[sg_tl_q] && !st_s1_v_q && (state == DC_IDLE);
+  // (not while the port reads the tags for the oldest line of the SGB: the replayed store would be compared with the tags of another set)
+  wire                 st_rep_s0   = st_rep_q && !sg_v_q[sg_tl_q] && !st_s1_v_q && (state == DC_IDLE) && !sgb_probe_s0;
   wire                 pf_probe_s0 = l1pf_pend_v_q && !sys_use_l1d_in && !pf_s1_v_q && !sgb_want &&
                                      (((state == DC_REFILL_WR) && !miss_is_pf_q &&
                                        (l1pf_pend_addr_q[14:5] != miss_addr_q[14:5])) ||
@@ -663,6 +667,9 @@ module l1d_cache (
       sgb_last_q          <= '0;
       sgb_force_q         <= 1'b0;
       sgb_run_q           <= 2'd0;
+      sg_hint_q           <= '0;
+      hint2_v_q           <= 1'b0;
+      hint2_a_q           <= '0;
       sgb_age_q           <= 6'd0;
       sgb_s1_v_q          <= 1'b0;
       st_rep_q            <= 1'b0;
@@ -696,6 +703,8 @@ module l1d_cache (
       cnt_st_hits         <= 32'd0;
       cnt_st_misses       <= 32'd0;
     end else begin
+      logic hint_now;                    // hum_pf_valid is set in this clock
+      hint_now     = 1'b0;
       hum_pf_valid <= 1'b0;
       sgb_s1_v_q   <= 1'b0;
       dp_fwd_v_q   <= dp_we;
@@ -1013,6 +1022,7 @@ module l1d_cache (
             // SGB busy: warm the L2 for a store miss that does not simply continue the SGB stream
             if (!l2_ack && !st_s1_hum_pf_sent_q && (st_s1_addr_q[31:5] != (sgb_last_q + 27'd1)) &&
                 !(wb_v_q && (wb_addr_q == st_s1_addr_q[31:5]))) begin
+              hint_now            = 1'b1;
               hum_pf_valid        <= 1'b1;
               hum_pf_addr         <= st_s1_addr_q[31:5];
               st_s1_hum_pf_sent_q <= 1'b1;
@@ -1032,6 +1042,7 @@ module l1d_cache (
               cnt_ld_hits <= cnt_ld_hits + 32'd1;
             end else if (!l2_ack && !(wb_v_q && (wb_addr_q == ld_s1_addr[31:5])) &&
                          (ld_s1_addr[31:5] != miss_addr_q[31:5])) begin
+              hint_now     = 1'b1;
               hum_pf_valid <= 1'b1;
               hum_pf_addr  <= ld_s1_addr[31:5];
             end
@@ -1142,8 +1153,16 @@ module l1d_cache (
       if (st_sgb_alloc) begin
         cnt_st_misses       <= cnt_st_misses + 32'd1;
         if (((st_s1_addr_q[31:5] != (sgb_last_q + 27'd1)) || (sgb_run_q == 2'd0)) && (st_eff_wbe != 32'hFFFF_FFFF) && !st_s1_hum_pf_sent_q && !(wb_v_q && (wb_addr_q == st_s1_addr_q[31:5]))) begin   // it will be merged with its old contents: fetch them into the L2 now
+          hint_now     = 1'b1;
           hum_pf_valid <= 1'b1;
           hum_pf_addr  <= st_s1_addr_q[31:5];
+        end
+        sg_hint_q[sg_tl_q] <= hint_now || st_s1_hum_pf_sent_q;
+        // The run ends with a line that is only partly written: it will be merged with its old contents
+        if ((st_s1_addr_q[31:5] != (sgb_last_q + 27'd1)) && sg_v_q[sg_la_q] && !sg_full_q[sg_la_q] && !sg_hint_q[sg_la_q]) begin
+          hint2_v_q <= 1'b1;
+          hint2_a_q <= sg_line_q[sg_la_q];
+          sg_hint_q[sg_la_q] <= 1'b1;
         end
         sg_v_q[sg_tl_q]     <= 1'b1;
         sg_line_q[sg_tl_q]  <= st_s1_addr_q[31:5];
@@ -1160,6 +1179,11 @@ module l1d_cache (
           if (sgb_run_q != 2'd3) sgb_run_q <= sgb_run_q + 2'd1;
           sg_strm_q[sg_tl_q] <= (sgb_run_q != 2'd0);
         end
+      end
+      if (hint2_v_q && !hint_now) begin
+        hint2_v_q    <= 1'b0;
+        hum_pf_valid <= !(wb_v_q && (wb_addr_q == hint2_a_q));
+        hum_pf_addr  <= hint2_a_q;
       end
     end
   end
