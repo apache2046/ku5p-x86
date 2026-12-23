@@ -1441,7 +1441,8 @@ module lsu (
           // Not in the buffer: the line is on its way; once more when it is here (the other loads go on)
           mmio_ld_busy_q <= 1'b0;
           s1_valid       <= 1'b0;
-          if (!(flush && rob_fl(flush_rng, mmio_ld_rob_q))) lq[mmio_ld_lq_q].issued <= 1'b0;
+          // (a later doubleword of the read: the first ones have been read, so it stays "issued" for the comparison with older stores)
+          if (!(flush && rob_fl(flush_rng, mmio_ld_rob_q)) && (mmio_ld_beat_q == 2'd0)) lq[mmio_ld_lq_q].issued <= 1'b0;
         end else if (mmio_ld_lfb_q || mmio_ack) begin
           mmio_ld_busy_q  <= 1'b0;
           mmio_ld_rdata_q <= mmio_ld_lfb_q ? lfb_rd_data : mmio_rdata;
