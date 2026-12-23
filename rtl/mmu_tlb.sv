@@ -53,6 +53,8 @@ module mmu_tlb (
   output logic [31:0] d_ld_paddr,
   output logic [19:0] d_ld_pfn1,
   output logic [19:0] d_ld_pfn_p1,    // pre-added PFN+1 (kills post-TLB 28b/20b CARRY8!)
+  input  logic        a20m,           // address bit 20 is forced to 0
+  output logic        d_ld_dev,       // the (masked) physical address belongs to a device: VGA window A0000h-BFFFFh or C0000000h and above
 
   input  logic        d_st_en,
   input  logic [31:0] d_st_vaddr,
@@ -120,9 +122,13 @@ module mmu_tlb (
   typedef struct packed {
     logic        rw;
     logic        d;
+    logic [1:0]  dev;            // device address: with address bit 20 masked, as it is
     logic [19:0] pfn;
     logic [19:0] pfn_p1;
   } l1t_dat_t;
+  function automatic logic dev_pfn(input logic [19:0] p);
+    return (p[19:5] == 15'h0005) || (p[19:18] == 2'b11);
+  endfunction
   localparam int L1T_TW = $bits(l1t_tag_t);
   localparam int L1T_DW = $bits(l1t_dat_t);
   // Fetch I-TLB
@@ -324,6 +330,7 @@ module mmu_tlb (
   assign d_ld_paddr  = !pg_en ? d_ld_vaddr : {ld_pfn_c, d_ld_vaddr[11:0]};
   assign d_ld_pfn1   = ld_pfn1_c;
   assign d_ld_pfn_p1 = ld_pfn_p1_c;
+  assign d_ld_dev    = !pg_en ? dev_pfn(d_ld_vaddr[31:12] & {11'h7FF, !a20m, 8'hFF}) : ld_h1 ? dl_d1.dev[a20m] : dl_d0.dev[a20m];
 
   assign d_st_ok     = !pg_en || (st_perm_ok_w && (!d_st_cross || st_cross_ok_c));
   assign d_st_paddr  = !pg_en ? d_st_vaddr : {st_pfn_c, d_st_vaddr[11:0]};
@@ -474,7 +481,8 @@ module mmu_tlb (
   end
   wire [L1T_BITS-1:0]  l1t_wi    = l1t_scrub_q ? l1t_scrub_i_q : ins_i;
   wire l1t_tag_t       l1t_wt    = l1t_scrub_q ? '0 : '{ep: l1t_ep_q, tag: ins_vpn_q[19 -: L1T_TAG], u: ins_u_q};
-  wire l1t_dat_t       l1t_wd    = '{rw: ins_rw_q, d: ins_dty_q, pfn: ins_pfn_q, pfn_p1: ins_pfn_q + 20'd1};
+  wire l1t_dat_t       l1t_wd    = '{rw: ins_rw_q, d: ins_dty_q, dev: {dev_pfn(ins_pfn_q & ~20'h00100), dev_pfn(ins_pfn_q)},
+                                      pfn: ins_pfn_q, pfn_p1: ins_pfn_q + 20'd1};
   wire                 it_we0    = l1t_scrub_q || (ins_go && ins_i_q && !ins_way);
   wire                 it_we1    = l1t_scrub_q || (ins_go && ins_i_q &&  ins_way);
   wire                 dt_we0    = l1t_scrub_q || (ins_go && ins_d_q && !ins_way);

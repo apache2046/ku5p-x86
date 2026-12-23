@@ -403,6 +403,7 @@ module x86_k62_top #(
   logic [31:0]        mmu_d_ld_vaddr, mmu_d_ld_paddr, mmu_d_st_vaddr, mmu_d_st_paddr;
   logic [19:0]        mmu_d_ld_pfn1, mmu_d_st_pfn1;
   logic [19:0]        mmu_d_ld_pfn_p1, mmu_d_st_pfn_p1;
+  logic               mmu_d_ld_dev;
   logic               mmu_d_ld_cross, mmu_d_ld_ok, mmu_d_st_cross, mmu_d_st_ok;
   logic               mmu_spec_d_req, mmu_spec_d_wr, mmu_spec_d_done, mmu_spec_d_hit;
   logic [31:0]        mmu_spec_d_vaddr;
@@ -1069,6 +1070,8 @@ module x86_k62_top #(
     .d_ld_paddr(mmu_d_ld_paddr),
     .d_ld_pfn1(mmu_d_ld_pfn1),
     .d_ld_pfn_p1(mmu_d_ld_pfn_p1),
+    .a20m(ext_a20m),
+    .d_ld_dev(mmu_d_ld_dev),
     .d_st_en(agu_st_en),
     .d_st_vaddr(mmu_d_st_vaddr),
     .d_st_cross(mmu_d_st_cross),
@@ -1545,6 +1548,7 @@ module x86_k62_top #(
     .agu_ld_valid(agu_ld_valid),
     .agu_ld_lq_idx(agu_ld_lq_idx),
     .agu_ld_addr(agu_ld_addr & a20_mask),
+    .agu_ld_dev(mmu_d_ld_dev),
     .agu_ld_addr_hi_p1(agu_ld_addr_hi_p1 & a20_mask[31:4]),
     .agu_ld_cross(agu_ld_cross),
     .agu_ld_pfn1(agu_ld_pfn1 & a20_mask[31:12]),
