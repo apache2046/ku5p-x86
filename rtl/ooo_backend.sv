@@ -579,82 +579,26 @@ module ooo_backend #(
       arch_regs[r] = arch_rf[r];
   end
 
-  // Circular Free Lists — v6.4 C7: 4x16 Banked 1W1R FF Banks for 64-entry FLs (-2.5K LUTs, -2 LL!)
+  // Rings of free physical registers (free_ring.sv, the small one for the control words here), heads and tails
   // & C6: Pre-registered pure-FF *_cap_q counters (kills tail-head subtractors on dispatch->SQ path!)
-  logic [PRF_BITS-1:0]  int_fl_b0 [0:15], int_fl_b1 [0:15], int_fl_b2 [0:15], int_fl_b3 [0:15];
   logic [PRF_BITS:0]    int_fl_head, int_fl_tail;
   logic [2:0]           ifl_cap_q;
 
-  logic [FLG_BITS-1:0]  flg_fl_b0 [0:15], flg_fl_b1 [0:15], flg_fl_b2 [0:15], flg_fl_b3 [0:15];
   logic [FLG_BITS:0]    flg_fl_head, flg_fl_tail;
   logic [1:0]           ffl_cap_q;
 
-  logic [CF_BITS-1:0]   cf_fl_b0  [0:15], cf_fl_b1  [0:15], cf_fl_b2  [0:15], cf_fl_b3  [0:15];
   logic [CF_BITS:0]     cf_fl_head, cf_fl_tail;
   logic [1:0]           cffl_cap_q;
 
-  logic [FPRF_BITS-1:0] fp_fl_b0  [0:15], fp_fl_b1  [0:15], fp_fl_b2  [0:15], fp_fl_b3  [0:15];
   logic [FPRF_BITS:0]   fp_fl_head, fp_fl_tail;
   logic [1:0]           fpfl_cap_q;
 
-  logic [FPCC_BITS-1:0] fpcc_fl [0:FPCC_SIZE-1];
   logic [FPCC_BITS:0]   fpcc_fl_head, fpcc_fl_tail;
   logic [1:0]           fpccfl_cap_q;
 
   logic [FPCW_BITS-1:0] fpcw_fl [0:FPCW_SIZE-1];
   logic [FPCW_BITS:0]   fpcw_fl_head, fpcw_fl_tail;
   logic                 fpcwfl_cap_q;   // at most one allocation per cycle
-
-  // 4-bank 1R parallel head-window read (4x 16:1 + 4:1 rotate instead of 6x 64:1 muxes!)
-  logic [PRF_BITS-1:0]  int_fl_win  [0:3];
-  logic [FLG_BITS-1:0]  flg_fl_win  [0:2];
-  logic [CF_BITS-1:0]   cf_fl_win   [0:2];
-  logic [FPRF_BITS-1:0] fp_fl_win   [0:2];
-  always_comb begin
-    logic [3:0] ih_hi, ih_p1, fh_hi, fh_p1, ch_hi, ch_p1, ph_hi, ph_p1;
-    logic [1:0] ih_lo, fh_lo, ch_lo, ph_lo;
-    logic [PRF_BITS-1:0]  ib [0:3];
-    logic [FLG_BITS-1:0]  fb [0:3];
-    logic [CF_BITS-1:0]   cb [0:3];
-    logic [FPRF_BITS-1:0] pb [0:3];
-
-    ih_hi = int_fl_head[5:2]; ih_p1 = ih_hi + 4'd1; ih_lo = int_fl_head[1:0];
-    ib[0] = int_fl_b0[(2'd0 < ih_lo) ? ih_p1 : ih_hi];
-    ib[1] = int_fl_b1[(2'd1 < ih_lo) ? ih_p1 : ih_hi];
-    ib[2] = int_fl_b2[(2'd2 < ih_lo) ? ih_p1 : ih_hi];
-    ib[3] = int_fl_b3[ih_hi];
-    int_fl_win[0] = ib[ih_lo];
-    int_fl_win[1] = ib[ih_lo + 2'd1];
-    int_fl_win[2] = ib[ih_lo + 2'd2];
-    int_fl_win[3] = ib[ih_lo + 2'd3];
-
-    fh_hi = flg_fl_head[5:2]; fh_p1 = fh_hi + 4'd1; fh_lo = flg_fl_head[1:0];
-    fb[0] = flg_fl_b0[(2'd0 < fh_lo) ? fh_p1 : fh_hi];
-    fb[1] = flg_fl_b1[(2'd1 < fh_lo) ? fh_p1 : fh_hi];
-    fb[2] = flg_fl_b2[(2'd2 < fh_lo) ? fh_p1 : fh_hi];
-    fb[3] = flg_fl_b3[fh_hi];
-    flg_fl_win[0] = fb[fh_lo];
-    flg_fl_win[1] = fb[fh_lo + 2'd1];
-    flg_fl_win[2] = fb[fh_lo + 2'd2];
-
-    ch_hi = cf_fl_head[5:2]; ch_p1 = ch_hi + 4'd1; ch_lo = cf_fl_head[1:0];
-    cb[0] = cf_fl_b0[(2'd0 < ch_lo) ? ch_p1 : ch_hi];
-    cb[1] = cf_fl_b1[(2'd1 < ch_lo) ? ch_p1 : ch_hi];
-    cb[2] = cf_fl_b2[(2'd2 < ch_lo) ? ch_p1 : ch_hi];
-    cb[3] = cf_fl_b3[ch_hi];
-    cf_fl_win[0] = cb[ch_lo];
-    cf_fl_win[1] = cb[ch_lo + 2'd1];
-    cf_fl_win[2] = cb[ch_lo + 2'd2];
-
-    ph_hi = fp_fl_head[5:2]; ph_p1 = ph_hi + 4'd1; ph_lo = fp_fl_head[1:0];
-    pb[0] = fp_fl_b0[(2'd0 < ph_lo) ? ph_p1 : ph_hi];
-    pb[1] = fp_fl_b1[(2'd1 < ph_lo) ? ph_p1 : ph_hi];
-    pb[2] = fp_fl_b2[(2'd2 < ph_lo) ? ph_p1 : ph_hi];
-    pb[3] = fp_fl_b3[ph_hi];
-    fp_fl_win[0] = pb[ph_lo];
-    fp_fl_win[1] = pb[ph_lo + 2'd1];
-    fp_fl_win[2] = pb[ph_lo + 2'd2];
-  end
 
   // --------------------------------------------------------------------------
   // 2. Branch / System Checkpoints (8 entries)
@@ -1135,6 +1079,43 @@ module ooo_backend #(
   logic [2:0]           aret_fp_top;
   logic [7:0]           aret_fp_tag;
   logic [31:0]          last_ret_next_pc_q;
+
+  // The next free registers, and what comes back at retirement (stage D2)
+  logic [PRF_BITS-1:0]  int_fl_win  [0:3];
+  logic [FLG_BITS-1:0]  flg_fl_win  [0:2];
+  logic [CF_BITS-1:0]   cf_fl_win   [0:2];
+  logic [FPRF_BITS-1:0] fp_fl_win   [0:2];
+  logic [FPCC_BITS-1:0] fpcc_fl_win [0:2];
+  logic [4:0]           fl_busy;
+  logic [PRF_BITS-1:0]  int_fl_wd   [0:3];
+  logic [FLG_BITS-1:0]  flg_fl_wd   [0:2];
+  logic [CF_BITS-1:0]   cf_fl_wd    [0:2];
+  logic [FPRF_BITS-1:0] fp_fl_wd    [0:2];
+  logic [FPCC_BITS-1:0] fpcc_fl_wd  [0:2];
+  logic [3:0]           int_fl_we;
+  logic [2:0]           flg_fl_we, cf_fl_we, fp_fl_we, fpcc_fl_we;
+  always_comb begin
+    int_fl_we = {ret_q[2].valid && ret_q[2].prd_en, ret_q[1].valid && ret_q[1].prd_en, ret_q[0].valid && ret_q[0].prd2_en, ret_q[0].valid && ret_q[0].prd_en};
+    int_fl_wd[0] = ret_q[0].old_prd;
+    int_fl_wd[1] = ret_q[0].old_prd2;
+    int_fl_wd[2] = ret_q[1].old_prd;
+    int_fl_wd[3] = ret_q[2].old_prd;
+    for (int k = 0; k < 3; k++) begin
+      flg_fl_we[k]  = ret_q[k].valid && ret_q[k].writes_flags;
+      cf_fl_we[k]   = ret_q[k].valid && ret_q[k].writes_cf;
+      fp_fl_we[k]   = ret_q[k].valid && ret_q[k].fprd_en;
+      fpcc_fl_we[k] = ret_q[k].valid && ret_q[k].fp_writes_cc;
+      flg_fl_wd[k]  = ret_q[k].old_pflg;
+      cf_fl_wd[k]   = ret_q[k].old_pcf;
+      fp_fl_wd[k]   = ret_q[k].old_fprd;
+      fpcc_fl_wd[k] = ret_q[k].old_fpcc;
+    end
+  end
+  free_ring #(.BITS(PRF_BITS), .NW(4), .NR(4)) u_int_fl  (.clk(clk), .rst(rst), .busy(fl_busy[0]), .head(int_fl_head[PRF_BITS-1:0]),   .rd(int_fl_win),  .tail(int_fl_tail[PRF_BITS-1:0]),   .we(int_fl_we),  .wd(int_fl_wd));
+  free_ring #(.BITS(FLG_BITS))                 u_flg_fl  (.clk(clk), .rst(rst), .busy(fl_busy[1]), .head(flg_fl_head[FLG_BITS-1:0]),   .rd(flg_fl_win),  .tail(flg_fl_tail[FLG_BITS-1:0]),   .we(flg_fl_we),  .wd(flg_fl_wd));
+  free_ring #(.BITS(CF_BITS))                  u_cf_fl   (.clk(clk), .rst(rst), .busy(fl_busy[2]), .head(cf_fl_head[CF_BITS-1:0]),     .rd(cf_fl_win),   .tail(cf_fl_tail[CF_BITS-1:0]),     .we(cf_fl_we),   .wd(cf_fl_wd));
+  free_ring #(.BITS(FPRF_BITS))                u_fp_fl   (.clk(clk), .rst(rst), .busy(fl_busy[3]), .head(fp_fl_head[FPRF_BITS-1:0]),   .rd(fp_fl_win),   .tail(fp_fl_tail[FPRF_BITS-1:0]),   .we(fp_fl_we),   .wd(fp_fl_wd));
+  free_ring #(.BITS(FPCC_BITS))                u_fpcc_fl (.clk(clk), .rst(rst), .busy(fl_busy[4]), .head(fpcc_fl_head[FPCC_BITS-1:0]), .rd(fpcc_fl_win), .tail(fpcc_fl_tail[FPCC_BITS-1:0]), .we(fpcc_fl_we), .wd(fpcc_fl_wd));
 
   // Hardware Self-Modifying Code (SMC) ROB-Head Drain & Refetch FSM
   typedef enum logic [1:0] { SMC_IDLE = 2'd0, SMC_DRAIN = 2'd1, SMC_SNOOP = 2'd2 } smc_st_t;
@@ -2936,7 +2917,7 @@ module ooo_backend #(
       alloc_flg[k]  = flg_fl_win[pre_flg[k]];
       alloc_cf[k]   = cf_fl_win[pre_cf[k]];
       alloc_fprd[k] = fp_fl_win[pre_fprd[k]];
-      alloc_fpcc[k] = fpcc_fl[FPCC_BITS'(fpcc_fl_head + (FPCC_BITS+1)'(pre_fpcc[k]))];
+      alloc_fpcc[k] = fpcc_fl_win[pre_fpcc[k]];
     end
     alloc_fpcw = fpcw_fl[fpcw_fl_head[FPCW_BITS-1:0]];
 
@@ -3570,66 +3551,26 @@ module ooo_backend #(
       sys_u_req_eerr_q   <= 16'd0;
       sys_u_req_ehas_q   <= 1'b0;
 
-      // Initialize 4-Bank Free Lists & Pure-FF Clamped Free Counts
-      for (int i = 0; i < 16; i++) begin
-        int_fl_b0[i] <= '0; int_fl_b1[i] <= '0; int_fl_b2[i] <= '0; int_fl_b3[i] <= '0;
-        flg_fl_b0[i] <= '0; flg_fl_b1[i] <= '0; flg_fl_b2[i] <= '0; flg_fl_b3[i] <= '0;
-        cf_fl_b0[i]  <= '0; cf_fl_b1[i]  <= '0; cf_fl_b2[i]  <= '0; cf_fl_b3[i]  <= '0;
-        fp_fl_b0[i]  <= '0; fp_fl_b1[i]  <= '0; fp_fl_b2[i]  <= '0; fp_fl_b3[i]  <= '0;
-      end
-      for (int i = 0; i < PRF_SIZE - ARCH_REGS; i++) begin
-        case (i[1:0])
-          2'd0: int_fl_b0[i[5:2]] <= PRF_BITS'(i + ARCH_REGS);
-          2'd1: int_fl_b1[i[5:2]] <= PRF_BITS'(i + ARCH_REGS);
-          2'd2: int_fl_b2[i[5:2]] <= PRF_BITS'(i + ARCH_REGS);
-          default: int_fl_b3[i[5:2]] <= PRF_BITS'(i + ARCH_REGS);
-        endcase
-      end
+      // Free registers: the rings write their start values themselves and are busy so long: nothing is free before
       int_fl_head <= '0;
       int_fl_tail <= (PRF_BITS+1)'(PRF_SIZE - ARCH_REGS);
-      ifl_cap_q   <= 3'd7;
+      ifl_cap_q   <= 3'd0;
 
-      for (int i = 0; i < FLG_SIZE - 1; i++) begin
-        case (i[1:0])
-          2'd0: flg_fl_b0[i[5:2]] <= FLG_BITS'(i + 1);
-          2'd1: flg_fl_b1[i[5:2]] <= FLG_BITS'(i + 1);
-          2'd2: flg_fl_b2[i[5:2]] <= FLG_BITS'(i + 1);
-          default: flg_fl_b3[i[5:2]] <= FLG_BITS'(i + 1);
-        endcase
-      end
       flg_fl_head <= '0;
       flg_fl_tail <= (FLG_BITS+1)'(FLG_SIZE - 1);
-      ffl_cap_q   <= 2'd3;
+      ffl_cap_q   <= 2'd0;
 
-      for (int i = 0; i < CF_SIZE - 1; i++) begin
-        case (i[1:0])
-          2'd0: cf_fl_b0[i[5:2]] <= CF_BITS'(i + 1);
-          2'd1: cf_fl_b1[i[5:2]] <= CF_BITS'(i + 1);
-          2'd2: cf_fl_b2[i[5:2]] <= CF_BITS'(i + 1);
-          default: cf_fl_b3[i[5:2]] <= CF_BITS'(i + 1);
-        endcase
-      end
       cf_fl_head <= '0;
       cf_fl_tail <= (CF_BITS+1)'(CF_SIZE - 1);
-      cffl_cap_q <= 2'd3;
+      cffl_cap_q <= 2'd0;
 
-      for (int i = 0; i < FPRF_SIZE - ARCH_FPREGS; i++) begin
-        case (i[1:0])
-          2'd0: fp_fl_b0[i[5:2]] <= FPRF_BITS'(i + ARCH_FPREGS);
-          2'd1: fp_fl_b1[i[5:2]] <= FPRF_BITS'(i + ARCH_FPREGS);
-          2'd2: fp_fl_b2[i[5:2]] <= FPRF_BITS'(i + ARCH_FPREGS);
-          default: fp_fl_b3[i[5:2]] <= FPRF_BITS'(i + ARCH_FPREGS);
-        endcase
-      end
       fp_fl_head <= '0;
       fp_fl_tail <= (FPRF_BITS+1)'(FPRF_SIZE - ARCH_FPREGS);
-      fpfl_cap_q <= 2'd3;
+      fpfl_cap_q <= 2'd0;
 
-      for (int i = 0; i < FPCC_SIZE - 1; i++)
-        fpcc_fl[i] <= FPCC_BITS'(i + 1);
       fpcc_fl_head <= '0;
       fpcc_fl_tail <= (FPCC_BITS+1)'(FPCC_SIZE - 1);
-      fpccfl_cap_q <= 2'd3;
+      fpccfl_cap_q <= 2'd0;
 
       for (int i = 0; i < FPCW_SIZE; i++)
         fpcw_fl[i] <= (i < CWP_FREE) ? FPCW_BITS'(i + CWP_ARCH) : '0;
@@ -5263,55 +5204,24 @@ module ooo_backend #(
         for (int k = 0; k < 3; k++) begin
           if (ret_q[k].valid) begin
             if (ret_q[k].prd_en) begin
-              case (n_ifl_t[1:0])
-                2'd0:    int_fl_b0[n_ifl_t[5:2]] <= ret_q[k].old_prd;
-                2'd1:    int_fl_b1[n_ifl_t[5:2]] <= ret_q[k].old_prd;
-                2'd2:    int_fl_b2[n_ifl_t[5:2]] <= ret_q[k].old_prd;
-                default: int_fl_b3[n_ifl_t[5:2]] <= ret_q[k].old_prd;
-              endcase
               n_ifl_t = n_ifl_t + 1'b1;
               if (ret_q[k].arch_rd < 4'd8)
                 arch_rf[ret_q[k].arch_rd[2:0]] <= (k == 0) ? prf_c_r0_v :
                                                   (k == 1) ? prf_c_r1_v : prf_c_r2_v;
             end
             if ((k == 0) && ret_q[0].prd2_en) begin
-              case (n_ifl_t[1:0])
-                2'd0:    int_fl_b0[n_ifl_t[5:2]] <= ret_q[0].old_prd2;
-                2'd1:    int_fl_b1[n_ifl_t[5:2]] <= ret_q[0].old_prd2;
-                2'd2:    int_fl_b2[n_ifl_t[5:2]] <= ret_q[0].old_prd2;
-                default: int_fl_b3[n_ifl_t[5:2]] <= ret_q[0].old_prd2;
-              endcase
               n_ifl_t = n_ifl_t + 1'b1;
             end
             if (ret_q[k].writes_flags) begin
-              case (n_ffl_t[1:0])
-                2'd0:    flg_fl_b0[n_ffl_t[5:2]] <= ret_q[k].old_pflg;
-                2'd1:    flg_fl_b1[n_ffl_t[5:2]] <= ret_q[k].old_pflg;
-                2'd2:    flg_fl_b2[n_ffl_t[5:2]] <= ret_q[k].old_pflg;
-                default: flg_fl_b3[n_ffl_t[5:2]] <= ret_q[k].old_pflg;
-              endcase
               n_ffl_t = n_ffl_t + 1'b1;
             end
             if (ret_q[k].writes_cf) begin
-              case (n_cfl_t[1:0])
-                2'd0:    cf_fl_b0[n_cfl_t[5:2]] <= ret_q[k].old_pcf;
-                2'd1:    cf_fl_b1[n_cfl_t[5:2]] <= ret_q[k].old_pcf;
-                2'd2:    cf_fl_b2[n_cfl_t[5:2]] <= ret_q[k].old_pcf;
-                default: cf_fl_b3[n_cfl_t[5:2]] <= ret_q[k].old_pcf;
-              endcase
               n_cfl_t = n_cfl_t + 1'b1;
             end
             if (ret_q[k].fprd_en) begin
-              case (n_fpfl_t[1:0])
-                2'd0:    fp_fl_b0[n_fpfl_t[5:2]] <= ret_q[k].old_fprd;
-                2'd1:    fp_fl_b1[n_fpfl_t[5:2]] <= ret_q[k].old_fprd;
-                2'd2:    fp_fl_b2[n_fpfl_t[5:2]] <= ret_q[k].old_fprd;
-                default: fp_fl_b3[n_fpfl_t[5:2]] <= ret_q[k].old_fprd;
-              endcase
               n_fpfl_t = n_fpfl_t + 1'b1;
             end
             if (ret_q[k].fp_writes_cc) begin
-              fpcc_fl[n_fpccfl_t[FPCC_BITS-1:0]] <= ret_q[k].old_fpcc;
               n_fpccfl_t = n_fpccfl_t + 1'b1;
             end
             if ((k == 0) && ret_q[0].writes_fpcw) begin
@@ -5448,6 +5358,13 @@ module ooo_backend #(
         fpccfl_cap_q <= (|n_fpccfl_cnt[FPCC_BITS:2])  ? 2'd3 : n_fpccfl_cnt[1:0];
         fpcwfl_cap_q <= (|n_fpcwfl_cnt);
         cwp_idle_q   <= (n_fpcwfl_cnt == (FPCW_BITS+1)'(CWP_FREE));
+        if (|fl_busy) begin
+          ifl_cap_q    <= 3'd0;
+          ffl_cap_q    <= 2'd0;
+          cffl_cap_q   <= 2'd0;
+          fpfl_cap_q   <= 2'd0;
+          fpccfl_cap_q <= 2'd0;
+        end
       end
 
       // ---- E. Flush Recovery OR 3-Wide Dispatch ----
