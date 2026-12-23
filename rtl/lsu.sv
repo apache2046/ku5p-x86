@@ -518,7 +518,8 @@ module lsu (
   cdb_t               s2_ld_wb_q;
 
   // Exact 100% Oldest-First 16-entry LQ Picker (1-LUT6 lq_can_issue + 2-LUT circular head picker!)
-  wire mm_common = sq_empty && !mmio_ld_busy_q && !s1_valid && !mb_active && mmio_rob_head_v;
+  // (no committed store is left then: mmio_rob_head_v was made with sq_empty, and nothing retires before the read at the ROB head is done)
+  wire mm_common = !mmio_ld_busy_q && !s1_valid && !mb_active && mmio_rob_head_v;
   // (a store whose address has just become known is compared in this clock with the reads already sent: none may leave now)
   wire lf_common = !mmio_ld_busy_q && !mb_active && !(s1_valid && (s1_max_beat != 2'd0)) && !viol_chk_v_q && !lfb_rd_wait && !dev_st_q;
   always_comb begin
@@ -1046,7 +1047,8 @@ module lsu (
   // Keep dep_zero 1-LUT fast on agu_st_valid while xpage_zero & alloc run 100% from pure FFs!
   logic [SQ_SIZE-1:0] lq_fl_clr_m_c, lq_old_clr_m_c;
   logic [SQ_SIZE-1:0] unk_no_c, unk_with_c, xp_nx_c;      // sq_unk without the flushed stores / and without the one in the AGU; sq_xp in the next clock
-  (* keep = "true" *) logic [LQ_SIZE-1:0] lq_dz_no_st_c, lq_dz_with_st_c;
+  // (dont_touch, not keep: opt_design joined the two again to save area, and the late agu_st_valid went through eight LUTs in a row)
+  (* dont_touch = "true" *) logic [LQ_SIZE-1:0] lq_dz_no_st_c, lq_dz_with_st_c;
   always_comb begin
     lq_fl_clr_m_c      = '0;
     lq_old_clr_m_c     = '0;
@@ -1666,4 +1668,8 @@ module lsu (
   end
 `endif
 
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst && s0_issue && !mb_active && lq[pick_idx].is_mmio && !(lf_common && lf_ok_q[pick_idx]) && !sq_empty)
+    $fatal(1, "lsu: a device read starts while a committed store waits");
+`endif
 endmodule

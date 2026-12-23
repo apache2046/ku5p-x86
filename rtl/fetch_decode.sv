@@ -494,6 +494,16 @@ module fetch_decode #(
   logic        rep_single_q;
   // v6.4: 16-entry PC-indexed REP Trip-Count Predictor (0-flush exit + 0-flush 4x->1x tail, compact 16-entry!)
   logic [15:0] rp_v;
+  logic        rt_v_q;               // training, one clock later, with the index ready
+  logic [3:0]  rt_i_q;
+  logic [15:0] rt_tag_q;
+  logic [8:0]  rt_cnt_q;
+  always_ff @(posedge clk) begin
+    rt_v_q   <= rep_train_v && !rst;
+    rt_i_q   <= rep_train_pc[5:2] ^ rep_train_pc[9:6];
+    rt_tag_q <= rep_train_pc[21:6];
+    rt_cnt_q <= rep_train_cnt;
+  end
   logic [15:0] rp_tag  [0:15];
   logic [8:0]  rp_cnt  [0:15];
   logic [1:0]  rp_conf [0:15];
@@ -2211,27 +2221,27 @@ module fetch_decode #(
         logic [3:0] rbi;
         rbi = redirect_pc[5:2] ^ redirect_pc[9:6];
         rp_conf[rbi] <= 2'd0;
-      end else if (rep_train_v) begin
+      end else if (rt_v_q) begin
         logic [3:0]  ti;
         logic [15:0] tt;
-        ti = rep_train_pc[5:2] ^ rep_train_pc[9:6];
-        tt = rep_train_pc[21:6];
+        ti = rt_i_q;
+        tt = rt_tag_q;
         if (rp_v[ti] && (rp_tag[ti] == tt)) begin
-          if (rep_train_cnt == 9'h1FF) begin
+          if (rt_cnt_q == 9'h1FF) begin
             rp_cnt[ti]  <= 9'h1FF;
             rp_conf[ti] <= 2'd0;
-          end else if (rp_cnt[ti] == rep_train_cnt) begin
+          end else if (rp_cnt[ti] == rt_cnt_q) begin
             if (rp_conf[ti] != 2'd3) rp_conf[ti] <= rp_conf[ti] + 2'd1;
           end else if (rp_conf[ti] == 2'd0) begin
-            rp_cnt[ti]  <= rep_train_cnt;
+            rp_cnt[ti]  <= rt_cnt_q;
             rp_conf[ti] <= 2'd1;
           end else begin
             rp_conf[ti] <= 2'd0;
           end
-        end else if (rep_train_cnt != 9'h1FF) begin
+        end else if (rt_cnt_q != 9'h1FF) begin
           rp_v[ti]    <= 1'b1;
           rp_tag[ti]  <= tt;
-          rp_cnt[ti]  <= rep_train_cnt;
+          rp_cnt[ti]  <= rt_cnt_q;
           rp_conf[ti] <= 2'd1;
         end
       end

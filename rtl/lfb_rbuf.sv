@@ -33,6 +33,8 @@ module lfb_rbuf (
   (* ram_style = "distributed" *) logic [63:0] ram [0:15];
   logic [1:0]  vict_q;
   logic        fill_q, first_q, drop_q;
+  logic        st_q, st_tm_q;       // a line was asked for in the last clock: now its tag is entered (the comparison is too late for the enables of 80 registers)
+  logic [1:0]  st_way_q;
   logic [1:0]  f_way_q, f_row_q, f_cnt_q;
 
   assign busy       = fill_q;
@@ -53,7 +55,7 @@ module lfb_rbuf (
   assign rd_data = rd_addr[2] ? r_row[63:32] : r_row[31:0];
   assign rd_hit  = rd_req && (|tm) && val_q[r_way][rd_addr[4:3]];
   wire   start   = rd_req && !rd_hit && !fill_q;
-  wire [1:0] n_way = (|tm) ? r_way : vict_q;
+  wire [1:0] n_way = st_tm_q ? st_way_q : vict_q;
 
   // One write port: a row coming in, or a posted write
   wire        we_f = ln_v;
@@ -66,7 +68,10 @@ module lfb_rbuf (
       if (wbe[b]) ram[wa][8*b +: 8] <= wd[8*b +: 8];
 
   always_ff @(posedge clk) begin
-    ln_req <= 1'b0;
+    ln_req   <= 1'b0;
+    st_q     <= start && !rst;
+    st_tm_q  <= |tm;
+    st_way_q <= r_way;
     if (rst) begin
       for (int w = 0; w < 4; w++) begin
         tag_q[w] <= 17'(w);
@@ -86,15 +91,17 @@ module lfb_rbuf (
         ln_req       <= 1'b1;
         ln_line      <= rd_addr[21:5];
         ln_row       <= rd_addr[4:3];
-        tag_q[n_way] <= rd_addr[21:5];
-        val_q[n_way] <= 4'd0;
-        f_way_q      <= n_way;
         f_row_q      <= rd_addr[4:3];
         f_cnt_q      <= 2'd0;
         fill_q       <= 1'b1;
         first_q      <= 1'b1;
         drop_q       <= 1'b0;
-        if (!(|tm)) vict_q <= vict_q + 2'd1;
+      end
+      if (st_q) begin                 // (until now a read could still hit the line that goes; the first row comes later)
+        tag_q[n_way] <= ln_line;
+        val_q[n_way] <= 4'd0;
+        f_way_q      <= n_way;
+        if (!st_tm_q) vict_q <= vict_q + 2'd1;
       end
       if (ln_v) begin
         if (!drop_q) val_q[f_way_q][f_row_q] <= 1'b1;
@@ -113,7 +120,7 @@ module lfb_rbuf (
 `ifdef SIMULATION
   always_ff @(posedge clk) if (!rst) begin
     if (ln_v && wr_v) $fatal(1, "lfb_rbuf: a posted write while a line comes in");
-    if (ln_v && !fill_q) $fatal(1, "lfb_rbuf: a row without a request");
+    if (ln_v && (!fill_q || st_q)) $fatal(1, "lfb_rbuf: a row without a request, or too early");
     if ((tag_q[0] == tag_q[1]) || (tag_q[0] == tag_q[2]) || (tag_q[0] == tag_q[3]) || (tag_q[1] == tag_q[2]) || (tag_q[1] == tag_q[3]) || (tag_q[2] == tag_q[3])) $fatal(1, "lfb_rbuf: two lines alike");
   end
 `endif

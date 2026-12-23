@@ -308,6 +308,17 @@ module l1d_cache (
   wire                ld_s1_h3      = r_ld_m3[TAG_BITS] && (r_ld_m3[TAG_BITS-1:0] == s1_cmp_tag);
   wire [3:0]          ld_s1_hit_oh  = {ld_s1_h3, ld_s1_h2, ld_s1_h1, ld_s1_h0};
   wire                ld_s1_any_hit = |ld_s1_hit_oh;
+  // The hit selects 64 bits of data and wakes up what waits for the load: copies of the comparison for each half of the data and for the answer
+  // (for loads only, so without the address of the probe for the instruction cache)
+  genvar gh;
+  wire [3:0]          ld_h_c [0:2];
+  generate
+    for (gh = 0; gh < 3; gh++) begin : g_ld_h
+      (* dont_touch = "true" *) wire [3:0] h = {r_ld_m3[TAG_BITS] && (r_ld_m3[TAG_BITS-1:0] == ld_s1_addr[31:15]), r_ld_m2[TAG_BITS] && (r_ld_m2[TAG_BITS-1:0] == ld_s1_addr[31:15]),
+                                                r_ld_m1[TAG_BITS] && (r_ld_m1[TAG_BITS-1:0] == ld_s1_addr[31:15]), r_ld_m0[TAG_BITS] && (r_ld_m0[TAG_BITS-1:0] == ld_s1_addr[31:15])};
+      assign ld_h_c[gh] = h;
+    end
+  endgenerate
   wire [1:0]          ld_s1_hway    = ld_s1_h0 ? 2'd0 : ld_s1_h1 ? 2'd1 : ld_s1_h2 ? 2'd2 : 2'd3;
   // The clock behind a refill (rf_q) starts no miss of a load that was let through under the last one: with a miss in each such clock the probes for the
   // instruction cache, the stores and the store-gather buffer would never get their turn. The LSU sends the load again.
@@ -561,10 +572,10 @@ module l1d_cache (
     q2   = pick_q64(ld_s1_data2, widx);
     q3   = pick_q64(ld_s1_data3, widx);
 
-    w_lo = (ld_s1_h0 ? q0[31:0]  : 32'd0) | (ld_s1_h1 ? q1[31:0]  : 32'd0) |
-           (ld_s1_h2 ? q2[31:0]  : 32'd0) | (ld_s1_h3 ? q3[31:0]  : 32'd0);
-    w_hi = (ld_s1_h0 ? q0[63:32] : 32'd0) | (ld_s1_h1 ? q1[63:32] : 32'd0) |
-           (ld_s1_h2 ? q2[63:32] : 32'd0) | (ld_s1_h3 ? q3[63:32] : 32'd0);
+    w_lo = (ld_h_c[0][0] ? q0[31:0]  : 32'd0) | (ld_h_c[0][1] ? q1[31:0]  : 32'd0) |
+           (ld_h_c[0][2] ? q2[31:0]  : 32'd0) | (ld_h_c[0][3] ? q3[31:0]  : 32'd0);
+    w_hi = (ld_h_c[1][0] ? q0[63:32] : 32'd0) | (ld_h_c[1][1] ? q1[63:32] : 32'd0) |
+           (ld_h_c[1][2] ? q2[63:32] : 32'd0) | (ld_h_c[1][3] ? q3[63:32] : 32'd0);
     for (int b = 0; b < 4; b++) begin
       if (ld_s1_byp_lo_be_q[b]) w_lo[b*8 +: 8] = ld_s1_byp_lo_data_q[b*8 +: 8];
       if (ld_s1_byp_hi_be_q[b]) w_hi[b*8 +: 8] = ld_s1_byp_hi_data_q[b*8 +: 8];
@@ -574,7 +585,7 @@ module l1d_cache (
   end
 
   assign ld_resp_valid    = ld_s1_valid && ((state == DC_IDLE) || in_hum_st || (state == DC_REFILL_WR) || (state == DC_WB_WAIT) || (state == DC_EVICT_RD));
-  assign ld_resp_hit      = ld_s1_any_hit;
+  assign ld_resp_hit      = |ld_h_c[2];
   assign st_ack           = st_eff_hit || st_sgb_hit || st_sgb_alloc;
   assign lsu_busy         = (state != DC_IDLE) || ld_s1_miss || ic_wait;
   assign busy             = lsu_busy || st_s1_v_q || st_rep_q || sgb_s1_v_q;

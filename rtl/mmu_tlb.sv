@@ -354,7 +354,8 @@ module mmu_tlb (
     PW_IF_CHK    = 4'd10, // 1-cycle registered non-speculative L1 I-TLB + L2 S-TLB check
     PW_DW_CHK    = 4'd11, // 1-cycle L2 S-TLB check before PTW (2-cycle D-TLB hit!)
     PW_COMMIT    = 4'd12, // Single shared L1/L2 TLB install & completion state (-2K LUTs!)
-    PW_DW_CHK_P1 = 4'd13  // 2nd-beat cross-page S-TLB check (vpn0+1 -> 0-PTW cross-page hit!)
+    PW_DW_CHK_P1 = 4'd13, // 2nd-beat cross-page S-TLB check (vpn0+1 -> 0-PTW cross-page hit!)
+    PW_DW_INS_P1 = 4'd14  // ... hit: its entry goes from registers into cross_q
   } pw_st_t;
 
   typedef enum logic [1:0] {
@@ -540,7 +541,7 @@ module mmu_tlb (
   logic [STLB_BITS-1:0] stlb_ridx_c;
   logic                 stlb_we0_c, stlb_we1_c, stlb_we2_c, stlb_we3_c, stlb_plru_we_c;
   logic [2:0]           stlb_plru_wd_c;
-  logic [STLB_BITS-1:0] stlb_wi_c;
+  logic [STLB_BITS-1:0] stlb_wi_c, stlb_pwi_c;       // of the four ways / of the replacement order (only this one is written after a hit)
   stlb_entry_t          stlb_wd_c;
 
   always_comb begin
@@ -563,7 +564,8 @@ module mmu_tlb (
     stlb_we1_c     = 1'b0;
     stlb_we2_c     = 1'b0;
     stlb_we3_c     = 1'b0;
-    stlb_wi_c      = stlb_scrub_cnt_q;
+    stlb_wi_c      = stlb_scrub_q ? stlb_scrub_cnt_q : invlpg_en ? invlpg_vaddr[22:12] : w_vaddr_q[22:12];   // (flip-flops only)
+    stlb_pwi_c     = stlb_scrub_q ? stlb_scrub_cnt_q : (pw_q == PW_COMMIT) ? w_vaddr_q[22:12] : stlb_va_w[22:12];
     stlb_wd_c      = '0;
     stlb_plru_we_c = 1'b0;
     stlb_plru_wd_c = 3'd0;
@@ -573,7 +575,6 @@ module mmu_tlb (
       stlb_we1_c     = 1'b1;
       stlb_we2_c     = 1'b1;
       stlb_we3_c     = 1'b1;
-      stlb_wi_c      = stlb_scrub_cnt_q;
       stlb_wd_c      = '0;
       stlb_plru_we_c = 1'b1;
       stlb_plru_wd_c = 3'd0;
@@ -582,7 +583,6 @@ module mmu_tlb (
       stlb_we1_c     = 1'b1;
       stlb_we2_c     = 1'b1;
       stlb_we3_c     = 1'b1;
-      stlb_wi_c      = invlpg_vaddr[22:12];
       stlb_wd_c      = '0;
     end else if ((pw_q == PW_COMMIT) &&
                  !((cli_q == CLI_IF) && (if_aborted_q || if_abort)) &&
@@ -593,7 +593,6 @@ module mmu_tlb (
       stlb_we1_c     = (wr_way == 2'd1);
       stlb_we2_c     = (wr_way == 2'd2);
       stlb_we3_c     = (wr_way == 2'd3);
-      stlb_wi_c      = w_vaddr_q[22:12];
       stlb_wd_c      = '{epoch: stlb_epoch_q, g: p0_g_q, tag: w_vaddr_q[31:23],
                          pfn: p0_pfn_q, u: p0_u_q, rw: p0_rw_q, d: p0_d_q};
       stlb_plru_we_c = 1'b1;
@@ -605,7 +604,6 @@ module mmu_tlb (
                  ((pw_q == PW_DW_CHK_P1) && stlb_dw_ok_c) ||
                  ((pw_q == PW_SYS_CHK) && stlb_dw_ok_c)) begin
       stlb_plru_we_c = 1'b1;
-      stlb_wi_c      = stlb_va_w[22:12];
       stlb_plru_wd_c = stlb_next_plru(stlb_rplru_q, stlb_hway_c);
     end
   end
@@ -614,7 +612,7 @@ module mmu_tlb (
   wire fl_g = flush_global || (invlpg_en && stlb_has_4m_q);
 
   // Free-running L1 TLB install payload: S-TLB hit entry or walked/cross page-0 registers
-  wire ins_from_p0 = (pw_q == PW_COMMIT) || (pw_q == PW_DW_CHK_P1);
+  wire ins_from_p0 = (pw_q == PW_COMMIT) || (pw_q == PW_DW_INS_P1);
   always_ff @(posedge clk) begin
     ins_vpn_q <= ins_from_p0 ? w_vaddr_q[31:12] : stlb_va_w[31:12];
     ins_pfn_q <= ins_from_p0 ? p0_pfn_q         : stlb_e_c.pfn;
@@ -630,7 +628,7 @@ module mmu_tlb (
     if (stlb_we1_c)     stlb_w1[stlb_wi_c]   <= stlb_wd_raw_c;
     if (stlb_we2_c)     stlb_w2[stlb_wi_c]   <= stlb_wd_raw_c;
     if (stlb_we3_c)     stlb_w3[stlb_wi_c]   <= stlb_wd_raw_c;
-    if (stlb_plru_we_c) stlb_plru[stlb_wi_c] <= stlb_plru_wd_c;
+    if (stlb_plru_we_c) stlb_plru[stlb_pwi_c] <= stlb_plru_wd_c;
     stlb_r0_raw_q <= stlb_w0[stlb_ridx_c];
     stlb_r1_raw_q <= stlb_w1[stlb_ridx_c];
     stlb_r2_raw_q <= stlb_w2[stlb_ridx_c];
@@ -895,18 +893,12 @@ module mmu_tlb (
 
           // ---- 2nd-Beat Cross-Page S-TLB Check (Page 1 = vpn0+1 -> 0-PTW cross-page hit!) ----
           PW_DW_CHK_P1: begin
+            p1_pfn_q <= stlb_e_c.pfn;                // (a page walk sets them again)
+            p1_u_q   <= stlb_e_c.u;
+            p1_rw_q  <= stlb_e_c.rw;
+            p1_d_q   <= stlb_e_c.d;
             if (stlb_dw_ok_c) begin
-              cross_entry_t ce;
-              ins_d_q             <= 1'b1;
-              ins_dw_q            <= 1'b1;
-              ce                  = '{valid: 1'b1, vpn0: w_vaddr_q[31:12], pfn1: stlb_e_c.pfn,
-                                      u1: stlb_e_c.u, rw1: stlb_e_c.rw, d1: stlb_e_c.d};
-              if (cross_exist_c) cross_q[cross_exist_i_c] <= ce;
-              else begin cross_q[cross_rr_q] <= ce; cross_rr_q <= ~cross_rr_q; end
-              dw_done   <= 1'b1;
-              dw_busy_q <= 1'b0;
-              pw_q      <= PW_IDLE;
-              cli_q     <= CLI_NONE;
+              pw_q <= PW_DW_INS_P1;
             end else begin
               p0_pde_pa_q    <= {cr3[31:12], w_vaddr_q[31:22], 2'b00};
               ptw_mem_req    <= 1'b1;
@@ -915,6 +907,19 @@ module mmu_tlb (
               mmu_hold_l1d_q <= 1'b1;
               pw_q           <= PW_PDE_RD;
             end
+          end
+
+          PW_DW_INS_P1: begin
+            cross_entry_t ce;
+            ins_d_q   <= 1'b1;
+            ins_dw_q  <= 1'b1;
+            ce        = '{valid: 1'b1, vpn0: w_vaddr_q[31:12], pfn1: p1_pfn_q, u1: p1_u_q, rw1: p1_rw_q, d1: p1_d_q};
+            if (cross_exist_c) cross_q[cross_exist_i_c] <= ce;
+            else begin cross_q[cross_rr_q] <= ce; cross_rr_q <= ~cross_rr_q; end
+            dw_done   <= 1'b1;
+            dw_busy_q <= 1'b0;
+            pw_q      <= PW_IDLE;
+            cli_q     <= CLI_NONE;
           end
 
           // ---- Registered 1-cycle Fetch 2048-Entry L2 S-TLB lookup -> PTW ----
