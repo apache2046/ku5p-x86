@@ -71,7 +71,7 @@ def gen(rng, soc=False):
         if k < 0.90: return p + [f"mov [0x{S + 0x210:x}], ebx", f"mov [0x{S + 0x214:x}], ebp", f"fild qword [0x{S + 0x210:x}]", f"fistp qword {ptr(8)}"]
         return p + [f"movd mm1, ebx", f"punpckldq mm1, mm1", f"movq {ptr(8)}, mm1", "emms"]
     def op():
-        k = rng.choice(ONLY or ["ld"] * 6 + ["st"] * 5 + ["rmw", "shade", "shade", "dep", "late_st", "late_st", "late_win", "late_win", "late_reg", "late_reg", "port", "engine", "engine", "movs", "stos", "ram", "ram", "br", "br", "win"])
+        k = rng.choice(ONLY or ["ld"] * 6 + ["st"] * 5 + ["rmw", "shade", "shade", "dep", "late_st", "late_st", "late_q", "late_q", "late_win", "late_win", "late_reg", "late_reg", "port", "engine", "engine", "movs", "stos", "ram", "ram", "br", "br", "win"])
         if k == "ld": return load()
         if k == "st": return store()
         if k == "rmw": return [f"{rng.choice(['add', 'xor'])} {rng.choice(['byte ' + ptr(1) + ', bl', 'dword ' + ptr(4) + ', ebx'])}"]
@@ -80,6 +80,10 @@ def gen(rng, soc=False):
         if k == "dep": return [f"movzx eax, byte {ptr(1)}", f"and eax, 0x{(span - 4) & ~3:x}", f"add ebp, [0x{L + hot:x}+eax]"]
         if k == "late_st":                                         # an older store with an address known late, then reads of the same place
             a = L + off(4); return chain("edx", a, rng.randint(1, 6)) + [f"mov {rng.choice(['[edx], ebx', '[edx], bl', '[edx], bx'])}"] + [f"add ebp, [0x{(a & ~3) + rng.choice([0, 0, 0, 4]):x}]"] + load()
+        if k == "late_q":                                          # a read of 8 bytes, mostly from two lines (the second one may have to be fetched), behind such a store
+            a = L + ((off(4) & ~31) + 28 if rng.random() < 0.7 else off(4) & ~3); t = a + rng.choice([0, 0, 4])
+            q = [f"movq mm0, [0x{a:x}]", "movd eax, mm0", "add ebp, eax", "psrlq mm0, 32", "movd eax, mm0", "xor ebp, eax", "emms"] if rng.random() < 0.5 else [f"fild qword [0x{a:x}]", f"fistp qword [0x{S + 0x200:x}]", f"add ebp, [0x{S + 0x200:x}]", f"xor ebp, [0x{S + 0x204:x}]"]
+            return (load() if rng.random() < 0.5 else []) + chain("edx", t, rng.randint(1, 14)) + slow("ebx", 1) + ["add ebx, 12345", f"mov {rng.choice(['[edx], ebx', '[edx], ebx', '[edx], bl'])}"] + q
         if soc and k in ("late_reg", "port", "win", "late_win"): return store() + load()      # (the linear frame buffer switches the window off)
         if k == "win": return [rng.choice([f"mov [0x{W + off(4) % 0x1000:x}], ebx", f"add ebp, [0x{W + off(4) % 0x1000:x}]"])]
         if k == "late_win":                                        # ... through the other window
