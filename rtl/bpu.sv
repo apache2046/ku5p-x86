@@ -116,6 +116,7 @@ module bpu (
 
   output logic                               d_pred_taken,
   output logic [31:0]                        d_pred_target,
+  output logic [31:0]                        d_tgt_taken,    // the target if it is taken (does not wait for the direction)
   output logic                               d_override,
   output logic [x86_k62_pkg::BR_TAG_BITS-1:0] d_br_tag,
 
@@ -725,6 +726,7 @@ module bpu (
 
   wire [31:0] d_tgt_if_taken = d_is_ret ? d_ras_top       :
                                d_is_ind ? d_ind_tgt       : d_direct_target;
+  assign d_tgt_taken = d_tgt_if_taken;
   // Parallel target comparisons IN PARALLEL with ITTAGE tag compare & 32b mux
   wire        d_dir_match    = (d_f1_pred_target == d_direct_target);
   wire        d_ras_match    = (d_f1_pred_target == d_ras_top);

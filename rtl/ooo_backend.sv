@@ -734,6 +734,11 @@ module ooo_backend #(
   (* equivalent_register_removal = "no" *) logic [ROB_BITS-1:0] rob_head_iq1_q;
   (* equivalent_register_removal = "no" *) logic [ROB_BITS-1:0] rob_head_iqm_q;
   wire  [ROB_BITS:0] rob_cnt  = rob_tail - rob_head;
+`ifdef SIMULATION
+  // An entry is valid exactly while it is between head and tail: the retirement relies on it
+  always_ff @(posedge clk) if (!rst) for (int i = 0; i < ROB_SIZE; i++)
+    if (rob_valid_v[i] != ({1'b0, ROB_BITS'(ROB_BITS'(i) - rob_head[ROB_BITS-1:0])} < rob_cnt)) $fatal(1, "ROB entry %0d: valid %b, head %0d, %0d entries", i, rob_valid_v[i], rob_head, rob_cnt);
+`endif
   // C6 (v6.4): Pure-FF clamped ROB free count (0 subtractors on dispatch->SQ path!)
   logic [2:0]        rob_cap_q;
 
@@ -1867,9 +1872,9 @@ module ooo_backend #(
     scan_undone_idx_c = '0;
     stop              = 1'b0;
     idx               = '0;
-    if (sys_mode && (rob_cnt != '0) && !in_atomic_ret_q && !sys_u_active_q && !sys_u_req_v_q && !mmu_dw_req_q && !mmu_dw_busy) begin
+    if (sys_mode && !in_atomic_ret_q && !sys_u_active_q && !sys_u_req_v_q && !mmu_dw_req_q && !mmu_dw_busy) begin
       for (int j = 0; j < 16; j++) begin
-        if (!stop && ((ROB_BITS+1)'(j) < rob_cnt)) begin
+        if (!stop) begin                                                 // (behind the last entry: not valid, the scan ends)
           idx = ROB_BITS'(rob_head + (ROB_BITS+1)'(j));
           if (rob_valid_v[idx] && rob_done_v[idx]) begin
             if (mem_viol_pend_q && (idx == mem_viol_rob_q)) begin
@@ -3323,7 +3328,8 @@ module ooo_backend #(
   assign uq_pop_cnt = disp_cnt;
 
   // Free places after this clock, clamped to what one clock can use, for 0, 1, 2 or 3 dispatched micro-ops (0 also in a flush: then the heads go back)
-  (* keep = "true" *) logic [2:0] cap_rob_c [0:3], cap_ifl_c [0:3];
+  (* keep = "true" *) logic [2:0] cap_ifl_c [0:3];
+  (* keep = "true" *) logic [2:0] cap_rob_r [0:3][0:3];              // [dispatched][retired]
   (* keep = "true" *) logic [1:0] cap_ffl_c [0:3], cap_cfl_c [0:3], cap_fpfl_c [0:3], cap_fpccfl_c [0:3];
   (* keep = "true" *) logic [3:0] cap_fpcwfl_c, cwp_idle_c;
   always_comb begin
@@ -3333,7 +3339,7 @@ module ooo_backend #(
     logic [FPRF_BITS:0] t_p, h_p, c_p;
     logic [FPCC_BITS:0] t_q, h_q, c_q;
     logic [FPCW_BITS:0] t_w, h_w, c_w;
-    logic [ROB_BITS:0]  h_r, t_r, c_r;
+    logic [ROB_BITS:0]  h_r, t_r, c_r, c_x;
     // the tails with the registers that come back in this clock
     t_i = int_fl_tail  + (PRF_BITS+1)'(ret_q[0].valid && ret_q[0].prd2_en);
     t_f = flg_fl_tail; t_c = cf_fl_tail; t_p = fp_fl_tail; t_q = fpcc_fl_tail;
@@ -3345,7 +3351,6 @@ module ooo_backend #(
       t_p = t_p + (FPRF_BITS+1)'(ret_q[k].valid && ret_q[k].fprd_en);
       t_q = t_q + (FPCC_BITS+1)'(ret_q[k].valid && ret_q[k].fp_writes_cc);
     end
-    h_r = rob_head + (ROB_BITS+1)'(ret_cnt);
     for (int j = 0; j < 4; j++) begin
       if (j == 0) begin
         h_i = !do_flush ? int_fl_head  : smc_flush_q ? int_fl_tail  - (PRF_BITS+1)'(PRF_SIZE - ARCH_REGS)      : flush_ckpt_rd.int_fl_head;
@@ -3365,8 +3370,13 @@ module ooo_backend #(
         t_r = rob_tail     + (ROB_BITS+1)'(j);
       end
       c_i = t_i - h_i; c_f = t_f - h_f; c_c = t_c - h_c; c_p = t_p - h_p; c_q = t_q - h_q; c_w = t_w - h_w;
+      // (the number of retired micro-ops is known last: free places for each number of them)
+      h_r = rob_head;
       c_r = {~h_r[ROB_BITS], h_r[ROB_BITS-1:0]} - t_r;
-      cap_rob_c[j]    = (|c_r[ROB_BITS:2])  ? 3'd4 : {1'b0, c_r[1:0]};
+      for (int r = 0; r < 4; r++) begin
+        c_x = c_r + (ROB_BITS+1)'(r);
+        cap_rob_r[j][r] = (|c_x[ROB_BITS:2]) ? 3'd4 : {1'b0, c_x[1:0]};
+      end
       cap_ifl_c[j]    = (|c_i[PRF_BITS:3])  ? 3'd7 : c_i[2:0];
       cap_ffl_c[j]    = (|c_f[FLG_BITS:2])  ? 2'd3 : c_f[1:0];
       cap_cfl_c[j]    = (|c_c[CF_BITS:2])   ? 2'd3 : c_c[1:0];
@@ -3435,8 +3445,7 @@ module ooo_backend #(
         rk        = ROB_BITS'(rob_head + (ROB_BITS+1)'(k));
         rek       = ret_info[k];
         u_last[k] = rob_last_v[rk];
-        u_ok[k]   = ((ROB_BITS+1)'(k) < rob_cnt) &&
-                    rob_valid_v[rk] && rob_done_v[rk] &&
+        u_ok[k]   = rob_valid_v[rk] && rob_done_v[rk] &&                 // (behind the last entry nothing is valid: no need to count)
                     !(sys_mode && rob_exc_v[rk]) &&
                     !((k > 0) && (rek.fp_xchg || rek.prd2_en || rek.writes_fpcw)) &&   // FXCH, FLDCW, segment load: slot 0 only
                     !((k == 0) && (rek.op == UOP_SEGLD) && seg_stale) &&
@@ -3446,14 +3455,13 @@ module ooo_backend #(
                     !(dbg_step_mode && (rek.pc != init_entry_pc));
       end
       u_last3 = rob_last_v[rk3];
-      u_ok3   = ((ROB_BITS+1)'(3) < rob_cnt) &&
-                rob_valid_v[rk3] && rob_done_v[rk3] &&
+      u_ok3   = rob_valid_v[rk3] && rob_done_v[rk3] &&
                 !(sys_mode && rob_exc_v[rk3]) &&
                 !(viol_chk_busy && (rk3 == viol_chk_rob)) &&
                 !(mem_viol_valid && (rk3 == mem_viol_rob)) &&
                 !(mem_viol_pend_q && (rk3 == mem_viol_rob_q));
       for (int k = 0; k < 3; k++) begin
-        if (cont && ((ROB_BITS+1)'(k) < rob_cnt)) begin
+        if (cont && rob_valid_v[ROB_BITS'(rob_head + (ROB_BITS+1)'(k))]) begin
           ridx    = ROB_BITS'(rob_head + (ROB_BITS+1)'(k));
           re      = ret_info[k];
           if (dbg_step_mode && rob_valid_v[ridx] && (re.pc != init_entry_pc)) begin
@@ -5431,7 +5439,7 @@ module ooo_backend #(
                              {31'd0, (sys_u_flush_fire && !sys_done_faulted && !sys_u_is_exc_intr_q)};
 
         // C6: free places after this clock (cap_*_c: for 0..3 dispatched micro-ops; the number of them only selects)
-        rob_cap_q    <= cap_rob_c[disp_cnt];
+        rob_cap_q    <= cap_rob_r[disp_cnt][ret_cnt];
         ifl_cap_q    <= cap_ifl_c[disp_cnt];
         ffl_cap_q    <= cap_ffl_c[disp_cnt];
         cffl_cap_q   <= cap_cfl_c[disp_cnt];
