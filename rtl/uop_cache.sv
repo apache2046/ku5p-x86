@@ -150,6 +150,9 @@ module uop_cache #(
   input  logic                      smc_inval,   // 1-cycle pulse: all lines stale (uc_ctx moves to a new generation)
   input  logic [GEN_W-1:0]          gen,         // current code-context generation
   input  logic                      scrub_start, // generation counter wrapped -> clear all tags
+  input  logic                      list_reset,  // every line is stale: the list below starts again
+  input  logic                      list_clear,  // changing code was changed: clear the lines of the list
+  output logic                      list_ovf,    // the list is not complete
 
   // F1 Lookup Port (combinational 2-way meta hit/next_pc/br_meta + 1-cycle sync BRAM data!)
   input  logic                      f1_read_en,
@@ -188,6 +191,7 @@ module uop_cache #(
   input  logic [31:0]               wr_fall_pc,
   input  logic                      wr_is_jmp_fold,
   input  logic [2:0]                wr_cnt,        // 1..4
+  input  logic                      wr_hot,        // has micro-ops of changing code (l1i_cache: marked lines)
   input  x86_k62_pkg::dec_uop_t     wr_u [0:3],
   input  logic                      wr_has_br,
   input  logic                      wr_xpage,
@@ -404,6 +408,7 @@ module uop_cache #(
   // + 1-Cycle Deferred Hit-LRU Pipeline into 1-bit LUTRAM uc_lru!
   logic                uc_scrub_q;
   logic [SET_BITS-1:0] uc_scrub_idx_q;
+  logic [WAYS-1:0]     uc_scrub_we_q;
   logic                uc_f2_lru_en_q;
   logic [SET_BITS-1:0] uc_f2_lru_set_q;
   logic [WAY_BITS-1:0] uc_f2_lru_way_q;
@@ -505,6 +510,7 @@ module uop_cache #(
     wr_pre_q <= wr_pre_pc;
     if (!rst && wr_en && (wr_pre_q != wr_start_pc)) $fatal(1, "uop_cache: the tag copy was read for another line");
     if (!rst && (rh != (rh & (~rh + 4'd1)))) $fatal(1, "uop_cache: two ways with one address %h", f1_pc);
+    if (!rst && list_clear && uc_scrub_q && !scrub_list_q && (list_n != '0)) $fatal(1, "uop_cache: a list during the scrub of everything");
   end
 `endif
 
@@ -556,7 +562,7 @@ module uop_cache #(
   always_comb begin
     for (int w = 0; w < WAYS; w++) begin
       m_we[w] = wr_ok && (w_way == WAY_BITS'(w));
-      t_we[w] = uc_scrub_q || m_we[w] || (wr_ok && wh[w]);
+      t_we[w] = uc_scrub_q ? uc_scrub_we_q[w] : (m_we[w] || (wr_ok && wh[w]));
       p_we[w] = pred_upd_en ? (pred_upd_idx[UC_BITS-1 -: WAY_BITS] == WAY_BITS'(w)) : m_we[w];
     end
   end
@@ -570,6 +576,19 @@ module uop_cache #(
   wire [SET_BITS-1:0] lru_wset = uc_scrub_q ? uc_scrub_idx_q : wr_ok ? w_set : uc_f2_lru_set_q;
   wire [2:0]          lru_cur  = uc_lru[lru_wset];
   wire [2:0]          lru_wdat = uc_scrub_q ? 3'd0 : plru_upd(lru_cur, wr_ok ? w_way : uc_f2_lru_way_q);
+
+  // Places with micro-ops of changing code. list_clear takes them out of the cache, one in a clock, through the port of the scrub; nothing hits and
+  // nothing is filled meanwhile. A place may be in the list twice or hold another line by now: that only costs a line.
+  localparam int LIST_BITS = 5;
+  (* ram_style = "distributed" *) logic [UC_BITS-1:0] list_m [0:(1<<LIST_BITS)-1];
+  logic [LIST_BITS:0]  list_n;
+  logic                scrub_list_q;             // the scrub works on the list
+  wire  [UC_BITS-1:0]  list_rd  = list_m[LIST_BITS'(list_n - 1'b1)];
+  wire                 list_add = wr_ok && wr_hot;
+`ifdef SIMULATION
+  initial for (int i = 0; i < (1 << LIST_BITS); i++) list_m[i] = '0;
+`endif
+  always_ff @(posedge clk) if (list_add && !list_n[LIST_BITS]) list_m[list_n[LIST_BITS-1:0]] <= w_idx;
 
   // Synchronous BRAM Read Output Register & Flat LUTRAM Tag/Meta/Pred/LRU Writes
   logic [UC_DATA_W-1:0] r_data_raw_q;
@@ -601,6 +620,10 @@ module uop_cache #(
     if (rst) begin
       uc_scrub_q      <= 1'b1;
       uc_scrub_idx_q  <= '0;
+      uc_scrub_we_q   <= '1;
+      scrub_list_q    <= 1'b0;
+      list_n          <= '0;
+      list_ovf        <= 1'b0;
       uc_f2_lru_en_q  <= 1'b0;
       uc_f2_lru_set_q <= '0;
       uc_f2_lru_way_q <= '0;
@@ -608,11 +631,28 @@ module uop_cache #(
       uc_f2_lru_en_q  <= 1'b0;
       uc_scrub_q      <= 1'b1;
       uc_scrub_idx_q  <= '0;
+      uc_scrub_we_q   <= '1;
+      scrub_list_q    <= 1'b0;
+      list_n          <= '0;
+      list_ovf        <= 1'b0;
     end else begin
       uc_f2_lru_en_q  <= f1_read_en && r_hit;
       uc_f2_lru_set_q <= r_set;
       uc_f2_lru_way_q <= r_way;
-      if (uc_scrub_q) begin
+      if (list_reset) begin
+        list_n   <= '0;
+        list_ovf <= 1'b0;
+      end else if (list_add) begin
+        if (list_n[LIST_BITS]) list_ovf <= 1'b1;
+        else                   list_n   <= list_n + 1'b1;
+      end
+      if (scrub_list_q || (list_clear && !uc_scrub_q)) begin
+        uc_scrub_q     <= (list_n != '0);
+        scrub_list_q   <= (list_n != '0);
+        uc_scrub_idx_q <= (list_n != '0) ? list_rd[SET_BITS-1:0] : '0;
+        uc_scrub_we_q  <= (list_n != '0) ? (WAYS'(1) << list_rd[UC_BITS-1 -: WAY_BITS]) : '1;
+        if (!list_reset && (list_n != '0)) list_n <= list_n - 1'b1;
+      end else if (uc_scrub_q) begin
         if (uc_scrub_idx_q == {SET_BITS{1'b1}}) begin
           uc_scrub_q     <= 1'b0;
           uc_scrub_idx_q <= '0;

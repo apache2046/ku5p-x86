@@ -48,7 +48,9 @@ module l1i_cache (
   // Self-Modifying Code Snoop from L1D Store Commit (registered)
   input  logic         snoop_valid,
   input  logic [31:5]  snoop_line_addr,
-  output logic         smc_inval_pulse,
+  output logic         smc_inval_pulse,   // a line with code was written: the micro-op cache is stale
+  output logic         smc_hot_pulse,     // the same for a marked line: only its micro-ops are stale
+  output logic         f2_hot,            // the line in F2 is marked
   output logic         evict_inval_pulse, // 1-cycle pulse on L1I victim eviction
   // Exact 4-Way L1I Shadow Tag Mirror & Eviction Exports -> LSU (0% false-positive SMC!)
   output logic [3:0]   meta_we_out,
@@ -139,6 +141,21 @@ module l1i_cache (
   wire [IDX_BITS-1:0]  snoop_idx      = eff_snoop_addr[13:5];
   wire [TAG_BITS-1:0]  snoop_tag      = eff_snoop_addr[31:14];
 
+  // Marked lines: code that patches itself, data next to code. The micro-op cache keeps a list of the places with micro-ops of marked lines, so that a
+  // store into a marked line clears only these. A mark is set only together with a wipe of the whole micro-op cache, that is all the correctness needs;
+  // it may be taken away at any time (the next store into the line wipes again). A line is marked when it is changed twice within 2,048 clocks (its
+  // first change is remembered in cand_m), for 260,000 clocks: marking every line that is ever changed makes the list long for nothing.
+  localparam int HOT_BITS = 9;
+  (* ram_style = "distributed" *) logic hot_m  [0:(1<<HOT_BITS)-1];
+  (* ram_style = "distributed" *) logic cand_m [0:(1<<HOT_BITS)-1];
+`ifdef SIMULATION
+  initial for (int i = 0; i < (1 << HOT_BITS); i++) begin hot_m[i] = 1'b0; cand_m[i] = 1'b0; end
+`endif
+  function automatic logic [HOT_BITS-1:0] hot_idx(input logic [31:5] l);
+    return l[13:5] ^ l[22:14] ^ l[31:23];
+  endfunction
+  logic [HOT_BITS+8:0] hot_age_q;
+
   // Snoop Stage 1 exact 4-way tag compare from pure BRAM OREGs!
   wire [3:0] snoop_hit_w = {
     sn_s1_v_q && sn_s1_val_q[3] && (sn_tag3_q == sn_s1_tag_q),
@@ -146,6 +163,18 @@ module l1i_cache (
     sn_s1_v_q && sn_s1_val_q[1] && (sn_tag1_q == sn_s1_tag_q),
     sn_s1_v_q && sn_s1_val_q[0] && (sn_tag0_q == sn_s1_tag_q)
   };
+
+  wire [HOT_BITS-1:0] sn_hidx  = hot_idx({sn_s1_tag_q, sn_s1_idx_q});
+  wire                sn_hot   = hot_m[sn_hidx];
+  wire                sn_mark  = (|snoop_hit_w) && cand_m[sn_hidx];
+  assign              f2_hot   = hot_m[hot_idx(f2_addr_q[31:5])];
+  always_ff @(posedge clk) begin
+    hot_age_q <= rst ? '0 : hot_age_q + 1'b1;
+    if (|snoop_hit_w)                            cand_m[sn_hidx] <= 1'b1;
+    else if (hot_age_q[1:0] == 2'd0)             cand_m[hot_age_q[HOT_BITS+1:2]] <= 1'b0;
+    if (sn_mark)                                 hot_m[sn_hidx] <= 1'b1;
+    else if (hot_age_q[8:0] == 9'd0)             hot_m[hot_age_q[HOT_BITS+8:9]] <= 1'b0;
+  end
 
   // F2 exact 4-way tag compare from pure BRAM OREGs (ZERO F1 tag-LUTRAM path!)
   wire [3:0] tag_eq = {
@@ -342,6 +371,7 @@ module l1i_cache (
       sn_s1_tag_q      <= '0;
       sn_s1_val_q      <= 4'd0;
       smc_inval_pulse  <= 1'b0;
+      smc_hot_pulse    <= 1'b0;
       cnt_hits         <= 32'd0;
       cnt_misses       <= 32'd0;
     end else begin
@@ -355,7 +385,8 @@ module l1i_cache (
       sn_s1_tag_q   <= snoop_tag;
       sn_s1_val_q   <= sn_val_c;
 
-      smc_inval_pulse <= (|snoop_hit_w) || (refill_go && snoop_matches_refill);
+      smc_inval_pulse <= ((|snoop_hit_w) && !sn_hot) || (refill_go && snoop_matches_refill);
+      smc_hot_pulse   <= (|snoop_hit_w) && sn_hot;
 
       // Lossless 4-entry snoop FIFO: push whenever snoop_v_q is NOT directly bypassed!
       if (snoop_v_q && (!sn_can_run || !sn_empty) && !sn_full) begin
