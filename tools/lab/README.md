@@ -162,6 +162,8 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `mutrate.py` | mutrate.py <tree> <defect> <clocks> <jobs> <first seed> <n>: how many seeds of the cache bench find a planted defect |
 | `dcptim.py` | dcptim.py <tag> <vm> <slack> <n>: full detail of the longest paths of a routed build: .build/tim_<tag>/fpga/paths_full.rpt (opens post_route.dcp in a Vivado of its own: about 9 GB) |
 | `soctier3.py` | soctier3.py <tree>: whole-PC simulator of a tree, then the SoC tier of the regression in three independent groups side by side (the long ones apart); log S/reg/soctier3.log |
+| `mshr.py` | mshr.py <raw file of missprof.py>...: load misses that are reported again for the same line within 150 clocks: the load missed under another miss and had to wait; how often, how long |
+| `pgrp2.py` | pgrp2.py <timing report> [slack limit]: like pgrp.py, all groups, sorted by the number of paths, start and end shortened |
 | `mktree.py` | mktree.py <new dir> <git tree> <rev> [script ...]: export a revision into a new directory and replay edit scripts (S/t/<name>.py <dir>) on it |
 | `area.py` | area.py <tag> [<tag2>] [report]: LUT / FF / memory by module of one or two builds (opt_hier.rpt by default) |
 | `getfile.py` | getfile.py <local dir> <dos path on D:> [...]: read the board's disk (image + overlay) through my server and copy files out of drive D: |
