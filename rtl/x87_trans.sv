@@ -135,6 +135,8 @@ module x87_trans (
   st_t st_q, mul_ret_q, div_ret_q, norm_ret_q, sh_ret_q;
 
   logic [2:0]         op_q;
+  logic               op_prem_q, op_log2_q;   // decoded, one clock later (ST_PREP comes several clocks behind the start)
+  always_ff @(posedge clk) begin op_prem_q <= (op_q[2:1] == 2'd0); op_log2_q <= (op_q == 3'd6); end
   logic [79:0]        fa_q, fb_q;
   logic               sa_q, sb_q;
   logic [63:0]        ma_q, mb_q;
@@ -318,13 +320,13 @@ module x87_trans (
     addA_sub_c = cd_mode_q[1] ? 1'b0 : cd_t_c;
     case (st_q)
       ST_PREP: begin
-        case (op_q)
-          3'd0, 3'd1: begin
+        case ({op_log2_q, op_prem_q})
+          2'b01: begin
             addA_a_c   = {20'd0, mb_q};
             addA_b_c   = {21'd0, ma_q[63:1]};
             addA_sub_c = 1'b1;
           end
-          3'd6: begin
+          2'b10: begin
             addA_a_c   = 84'd0;
             addA_b_c   = {20'd0, ma_q};
             addA_sub_c = 1'b1;

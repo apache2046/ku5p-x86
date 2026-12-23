@@ -680,8 +680,8 @@
   "edits": [
    [
     "rtl/uop_cache.sv",
-    "  assign f1_br_pc      = {r_bo[7] ? f1_hi1 : f1_pc[31:7], r_bo[6:0]};\n",
-    "  assign f1_br_pc      = {f1_pc[31:7], r_bo[6:0]};\n"
+    "  assign f1_br_pc      = {r_meta.br_cy ? f1_hi1 : f1_pc[31:7], r_meta.br_lo};\n",
+    "  assign f1_br_pc      = {f1_pc[31:7], r_meta.br_lo};\n"
    ]
   ]
  },
@@ -712,6 +712,41 @@
     "rtl/bpu.sv",
     "(ex_br_q.mispredict && !ex_ret_known)) : ex_br_q.is_ind);",
     "(1'b0 && ex_br_q.mispredict && !ex_ret_known)) : ex_br_q.is_ind);"
+   ]
+  ]
+ },
+ {
+  "name": "device_read_without_permission",
+  "bug": "a device read leaves in the clock in which the back end has withdrawn its permission (an interrupt or a flush is on the way): it is done twice, or while a store waits",
+  "fixed": "clk8 (planted, never in a bitstream)",
+  "tests": [
+   "test_w35_.*|frame_buffer|lfb_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "  wire s0_hold = !mb_active && lq_hold_c[pick_idx];\n",
+    "  wire s0_hold = 1'b0;\n"
+   ]
+  ]
+ },
+ {
+  "name": "second_page_number_too_late",
+  "bug": "the number of the second page of a load reaches the queue after the first beat has read it",
+  "fixed": "clk8 (planted, never in a bitstream)",
+  "tests": [
+   "paging_p4_.*|test_w7_.*|test_w13_.*|tlb_storm_.*|tlb_ways_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "      if (pf1_v_q) lq[pf1_i_q].pfn1 <= pf1_q;\n",
+    "      pf2_v_q <= pf1_v_q; pf2_i_q <= pf1_i_q; pf2_q <= pf1_q;\n      if (pf2_v_q) lq[pf2_i_q].pfn1 <= pf2_q;\n"
+   ],
+   [
+    "rtl/lsu.sv",
+    "  logic [19:0]        pf1_q;\n",
+    "  logic [19:0]        pf1_q;\n  logic pf2_v_q; logic [LQ_BITS-1:0] pf2_i_q; logic [19:0] pf2_q;\n"
    ]
   ]
  }

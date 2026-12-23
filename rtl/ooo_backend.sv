@@ -2274,18 +2274,18 @@ module ooo_backend #(
       fp0_cand[i] = iq_fp0[i].valid &&
                     iq_fp0[i].rdy_fa && iq_fp0[i].rdy_fb &&
                     iq_fp0[i].rdy_cc && iq_fp0[i].rdy_int && iq_fp0[i].rdy_cw &&
-                    !(iq_fp0[i].u.prd_en && fp0_int_stall_q) &&
                     !(ld_s2_cancel_q && iq_fp0[i].g2_int);
       fp1_cand[i] = iq_fp1[i].valid &&
                     iq_fp1[i].rdy_fa && iq_fp1[i].rdy_fb &&
                     iq_fp1[i].rdy_cw &&
-                    !(iq_fp1[i].u.prd_en && fp1_int_stall_q) &&
                     (!iq_fp1[i].is_ds || !fp_divsqrt_in_flight);
     end
   end
-  assign self0_v = pk_f0_v && pipe_issue_en && !fpu0_stall_q;
+  // No place for another integer result: looked at behind the choice (the chosen operation waits then, and with it the younger ones of its pipe: rare). Before it,
+  // the two flip-flops were the start of the longest ways through payload, register file and bypass.
+  assign self0_v = pk_f0_v && pipe_issue_en && !fpu0_stall_q && !(iq_fp0[pk_f0_i].u.prd_en && fp0_int_stall_q);
   assign self0_i = pk_f0_i;
-  assign self1_v = pk_f1_v && pipe_issue_en && !fpu1_stall_q;
+  assign self1_v = pk_f1_v && pipe_issue_en && !fpu1_stall_q && !(iq_fp1[pk_f1_i].u.prd_en && fp1_int_stall_q);
   assign self1_i = pk_f1_i;
 
   // Payload of the issue queues: read only when an entry issues, so it is kept in distributed RAM instead of flip-flops (whose write and read muxes

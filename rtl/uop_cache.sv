@@ -284,7 +284,8 @@ module uop_cache #(
   typedef struct packed {
     logic [SET_BITS-1:0] fall_set;  // set of the line behind this one (hash_set)
     logic [6:0] fall_off;
-    logic [6:0] br_off;
+    logic [6:0] br_lo;              // address of the branch: low bits, and whether they are those of the next 128 bytes
+    logic       br_cy;
     logic       has_br;
     logic       is_jmp_fold;
     logic       br_is_cond;
@@ -533,8 +534,19 @@ module uop_cache #(
   assign f1_pred_tkn   = r_meta.has_br && (r_meta.br_is_cond ? f1_dir : r_pred.tkn);
   assign f1_pred_tgt   = (r_meta.has_br && r_meta.br_is_ret) ? f1_ras : {f1_pc[31:PT_BITS], r_pred.tgt};
   assign f1_next_pc    = (f1_pred_tkn || r_meta.is_jmp_fold) ? f1_pred_tgt : r_fall;
-  assign f1_next_set   = (f1_pred_tkn || r_meta.is_jmp_fold) ? ((r_meta.has_br && r_meta.br_is_ret) ? hash_set(f1_ras) : r_pred.tgt[SET_BITS-1:0] ^ r_pred.tgt[2*SET_BITS-1:SET_BITS])
-                                                             : r_meta.fall_set;
+  // The set of the next line goes to the block RAMs in this clock: made for every way while the tags are compared, the way comes last
+  logic [SET_BITS-1:0] nset_c [0:WAYS-1];
+  wire  [SET_BITS-1:0] ras_set = hash_set(f1_ras);
+  logic [SET_BITS-1:0] nset_or;
+  always_comb begin
+    nset_or = '0;
+    for (int w = 0; w < WAYS; w++) begin
+      nset_c[w] = ((rm[w].has_br && (rm[w].br_is_cond ? f1_dir : rp[w].tkn)) || rm[w].is_jmp_fold)
+                  ? ((rm[w].has_br && rm[w].br_is_ret) ? ras_set : rp[w].tgt[SET_BITS-1:0] ^ rp[w].tgt[2*SET_BITS-1:SET_BITS]) : rm[w].fall_set;
+      nset_or  |= rh[w] ? nset_c[w] : '0;
+    end
+  end
+  assign f1_next_set   = nset_or;
 `ifdef SIMULATION
   always_ff @(posedge clk) if (!rst && f1_hit && (f1_next_set != hash_set(f1_next_pc))) $fatal(1, "uop_cache: set %h of the next address %h", f1_next_set, f1_next_pc);
 `endif
@@ -544,17 +556,16 @@ module uop_cache #(
   assign f1_br_is_call = r_meta.br_is_call;
   assign f1_br_is_ret  = r_meta.br_is_ret;
   assign f1_br_is_ind  = r_meta.br_is_ind;
-  // The branch's address goes on through the hash functions to the block RAMs of the predictor in this clock. So its low bits are added for every way while
-  // the tags are compared; the way selects them, and their carry one of two upper parts. (Without a hit nobody looks at it.)
-  logic [7:0]          r_bo;
+  // The branch's address goes on through the hash functions to the block RAMs of the predictor in this clock. So the line holds its low bits, not an offset to
+  // add; the upper part is that of the line or the next one. (Without a hit nobody looks at it.)
   wire  [31:7]         f1_hi1 = f1_pc[31:7] + 25'd1;
-  always_comb begin
-    r_bo = 8'd0;
-    for (int w = 0; w < WAYS; w++) r_bo |= rh[w] ? ({1'b0, f1_pc[6:0]} + {1'b0, rm[w].br_off}) : 8'd0;
-  end
-  assign f1_br_pc      = {r_bo[7] ? f1_hi1 : f1_pc[31:7], r_bo[6:0]};
+  assign f1_br_pc      = {r_meta.br_cy ? f1_hi1 : f1_pc[31:7], r_meta.br_lo};
 `ifdef SIMULATION
-  always_ff @(posedge clk) if (!rst && (|rh) && (f1_br_pc != f1_pc + {25'd0, r_meta.br_off})) $fatal(1, "uop_cache: address of the branch");
+  logic [31:0]         sim_br_pc [0:WAYS-1][0:UC_SETS-1];
+  always_ff @(posedge clk) begin
+    for (int w = 0; w < WAYS; w++) if (m_we[w]) sim_br_pc[w][tm_ab] <= wr_br_pc;
+    if (!rst && f1_hit && r_meta.has_br && (f1_br_pc != sim_br_pc[r_way][r_set])) $fatal(1, "uop_cache: address of the branch %h, not %h", f1_br_pc, sim_br_pc[r_way][r_set]);
+  end
 `endif
 
 `ifdef SIMULATION
@@ -600,7 +611,8 @@ module uop_cache #(
 
     w_meta.fall_set    = hash_set(wr_fall_pc);
     w_meta.fall_off    = 7'(wr_fall_pc - wr_start_pc);
-    w_meta.br_off      = 7'(wr_br_pc - wr_start_pc);
+    w_meta.br_lo       = wr_br_pc[6:0];
+    w_meta.br_cy       = wr_br_pc[7] ^ wr_start_pc[7];        // (at most 127 bytes behind the start)
     w_meta.has_br      = wr_has_br;
     w_meta.is_jmp_fold = wr_is_jmp_fold;
     w_meta.br_is_cond  = wr_br_is_cond;
