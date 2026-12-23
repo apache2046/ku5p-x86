@@ -1281,11 +1281,12 @@ module lsu (
       dev_st_q         <= dev_st_c;
       last_st_v        <= 1'b0;
       // Page-crossing stores keep the acknowledged path (their second half may leave the LFB window)
-      for (int s = 0; s < SQ_SIZE; s++) begin
-        sq[s].is_win <= sq[s].addr_ready && !sq[s].page_cross && (sq[s].addr[31:17] == 15'h0005);
-        sq[s].is_eng <= sq[s].addr_ready && !sq[s].page_cross && (sq[s].addr[31:26] == lfb_tag[11:6]) && (sq[s].addr[25:16] == 10'h100) &&
-                        (sq[s].addr[15:8] != 8'h83) && (sq[s].addr[15:7] != 9'h103);
-        sq[s].is_lfb <= sq[s].addr_ready && !sq[s].page_cross && (sq[s].addr[31:22] == lfb_tag[11:2]) && (lfb_4m || (sq[s].addr[21:20] == lfb_tag[1:0]));
+      // (once, a clock after the address has come: the windows do not move while stores wait)
+      if (viol_chk_v_q) begin
+        sq[viol_chk_sq_q].is_win <= !viol_chk_xpf_q && (viol_chk_addr_q[31:17] == 15'h0005);
+        sq[viol_chk_sq_q].is_eng <= !viol_chk_xpf_q && (viol_chk_addr_q[31:26] == lfb_tag[11:6]) && (viol_chk_addr_q[25:16] == 10'h100) &&
+                                    (viol_chk_addr_q[15:8] != 8'h83) && (viol_chk_addr_q[15:7] != 9'h103);
+        sq[viol_chk_sq_q].is_lfb <= !viol_chk_xpf_q && (viol_chk_addr_q[31:22] == lfb_tag[11:2]) && (lfb_4m || (viol_chk_addr_q[21:20] == lfb_tag[1:0]));
       end
       l1i_f1_req_q     <= l1i_f1_req_in;
       l1i_f1_line_q    <= l1i_f1_line_in;

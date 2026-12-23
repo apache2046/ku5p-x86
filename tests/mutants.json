@@ -354,5 +354,35 @@
     "if (draw && !(op == 3'd1 && cmd[3] && cmd[2] && sy == 0)) begin"
    ]
   ]
+ },
+ {
+  "name": "engine_pixels_as_registers",
+  "bug": "posted engine writes: pixel data taken for register writes (never in a bitstream)",
+  "fixed": "eng",
+  "tests": [
+   "win_post"
+  ],
+  "edits": [
+   [
+    "soc/vendor/s3/s3_trio64.sv",
+    "e_wpix <= !wc_row[13];",
+    "e_wpix <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "engine_queue_full_ignored",
+  "bug": "posted engine writes: the full queue of the drawing engine ignored (never in a bitstream)",
+  "fixed": "eng",
+  "tests": [
+   "win_post"
+  ],
+  "edits": [
+   [
+    "soc/vendor/s3/s3_trio64.sv",
+    "if (e_wvalid && e_wready) begin\n                        done <= !c_post;",
+    "if (e_wvalid) begin\n                        done <= !c_post;"
+   ]
+  ]
  }
 ]
