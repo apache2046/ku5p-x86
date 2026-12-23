@@ -4,7 +4,7 @@
 //   1. F1 Stage: 256-entry 2-way Fetch Target Buffer (128x2 LUTRAM) -> 0-bubble taken!
 //   2. Pre-Fetch -> D2a/UC_F2 1-Cycle Synchronous BRAM Lookup (~18.5 RAMB36E2, -1.8K LUTs vs v6.3!):
 //      - T0: 8192 x 2b Bimodal (1x RAMB18E2 TDP)
-//      - T1..T6: 6 x 4096 x 18b Tagged TAGE (12x RAMB36E2 width-cascaded 4K x 9, 0 mux!)
+//      - T1..T6: 6 x 16384 x 18b Tagged TAGE (54x RAMB36E2 16K x 2, no mux)
 //        (GHR=128b, odd/prime lengths [3, 7, 15, 31, 63, 127] + 24b PHR,
 //         13b dual-CSR tag, 3b signed ctr, 2b u[1:0] w/ idle-cycle periodic aging!)
 //      - 3-Table Statistical Corrector (SC): 3 x 2048 x 6b (3x RAMB18E2 TDP, 0 extra BRAM!)
@@ -74,6 +74,28 @@ module sdp_bram_bpu #(
   end
 endmodule
 
+// The same with the width cut into slices of 2 bits: 16384 x 2 is one RAMB36E2, so a table of 16384 entries needs no multiplexer behind the block RAMs
+module tdp_bram_bpu_sl #(
+  parameter int DEPTH     = 16384,
+  parameter int ADDR_BITS = 14,
+  parameter int DATA_W    = 18
+) (
+  input  logic                 clk,
+  input  logic                 en_a,
+  input  logic [ADDR_BITS-1:0] addr_a,
+  output logic [DATA_W-1:0]    dout_a,
+  input  logic                 we_b,
+  input  logic [ADDR_BITS-1:0] addr_b,
+  input  logic [DATA_W-1:0]    din_b,
+  output logic [DATA_W-1:0]    dout_b
+);
+  for (genvar s = 0; s < DATA_W / 2; s++) begin : g_sl
+    tdp_bram_bpu #(.DEPTH(DEPTH), .ADDR_BITS(ADDR_BITS), .DATA_W(2), .INIT_VAL('0)) u (
+      .clk(clk), .en_a(en_a), .addr_a(addr_a), .dout_a(dout_a[s*2 +: 2]), .we_b(we_b), .addr_b(addr_b), .din_b(din_b[s*2 +: 2]), .dout_b(dout_b[s*2 +: 2])
+    );
+  end
+endmodule
+
 module bpu (
   input  logic                               clk,
   input  logic                               rst,
@@ -126,7 +148,7 @@ module bpu (
   import x86_k62_pkg::*;
 
   localparam int PHR_BITS  = 24;
-  localparam int TAGE_BITS = 12; // 4096 entries x 18b per tagged table (2x RAMB36E2 4K x 9 TDP, 0 mux!)
+  localparam int TAGE_BITS = 14; // 16384 entries x 18b per tagged table (9x RAMB36E2 16K x 2 TDP, no mux)
   localparam int TAGE_SZ   = (1 << TAGE_BITS);
   localparam int TAG_W     = 13; // 13-bit dual-CSR tag
   localparam int TAGE_W    = TAG_W + 5; // {tag[12:0], ctr[2:0], u[1:0]} = 18 bits
@@ -206,21 +228,27 @@ module bpu (
   endfunction
 
   function automatic logic [TAGE_BITS-1:0] fold_idx1(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
-    return pc[11:0] ^ pc[23:12] ^ {9'd0, h[2:0]} ^ {4'd0, p[7:0]};
+    logic [11:0] lo;
+    lo = pc[11:0] ^ pc[23:12] ^ {9'd0, h[2:0]} ^ {4'd0, p[7:0]};
+    return {pc[13:12] ^ pc[1:0], lo};          // (two more bits: not the sums that are folded into the other twelve)
   endfunction
   function automatic logic [TAG_W-1:0] fold_tag1(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
     return pc[13:1] ^ {h[2:0], h[2:0], h[2:0], h[2:0], h[0]} ^ {5'd0, p[7:0]} ^ 13'h1555;
   endfunction
 
   function automatic logic [TAGE_BITS-1:0] fold_idx2(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
-    return pc[11:0] ^ pc[23:12] ^ {5'd0, h[6:0]} ^ p[11:0];
+    logic [11:0] lo;
+    lo = pc[11:0] ^ pc[23:12] ^ {5'd0, h[6:0]} ^ p[11:0];
+    return {pc[13:12] ^ pc[1:0] ^ h[4:3], lo};          // (two more bits: not the sums that are folded into the other twelve)
   endfunction
   function automatic logic [TAG_W-1:0] fold_tag2(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
     return pc[14:2] ^ {h[6:0], h[5:0]} ^ {1'b0, p[11:0]} ^ 13'h16A3;
   endfunction
 
   function automatic logic [TAGE_BITS-1:0] fold_idx3(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
-    return pc[11:0] ^ pc[23:12] ^ h[11:0] ^ {9'd0, h[14:12]} ^ p[11:0] ^ {8'd0, p[15:12]};
+    logic [11:0] lo;
+    lo = pc[11:0] ^ pc[23:12] ^ h[11:0] ^ {9'd0, h[14:12]} ^ p[11:0] ^ {8'd0, p[15:12]};
+    return {pc[13:12] ^ pc[1:0] ^ h[9:8] ^ h[13:12], lo};          // (two more bits: not the sums that are folded into the other twelve)
   endfunction
   function automatic logic [TAG_W-1:0] fold_tag3(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
     logic [11:0] f12;
@@ -229,7 +257,9 @@ module bpu (
   endfunction
 
   function automatic logic [TAGE_BITS-1:0] fold_idx4(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
-    return pc[11:0] ^ pc[23:12] ^ h[11:0] ^ h[23:12] ^ {5'd0, h[30:24]} ^ p[11:0] ^ {4'd0, p[19:12]};
+    logic [11:0] lo;
+    lo = pc[11:0] ^ pc[23:12] ^ h[11:0] ^ h[23:12] ^ {5'd0, h[30:24]} ^ p[11:0] ^ {4'd0, p[19:12]};
+    return {pc[13:12] ^ pc[1:0] ^ h[9:8] ^ h[21:20] ^ h[27:26], lo};          // (two more bits: not the sums that are folded into the other twelve)
   endfunction
   function automatic logic [TAG_W-1:0] fold_tag4(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
     logic [11:0] f12;
@@ -238,8 +268,9 @@ module bpu (
   endfunction
 
   function automatic logic [TAGE_BITS-1:0] fold_idx5(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
-    return pc[11:0] ^ pc[23:12] ^ h[11:0] ^ h[23:12] ^ h[35:24] ^ h[47:36] ^ h[59:48] ^
-           {9'd0, h[62:60]} ^ p[11:0] ^ p[23:12];
+    logic [11:0] lo;
+    lo = pc[11:0] ^ pc[23:12] ^ h[11:0] ^ h[23:12] ^ h[35:24] ^ h[47:36] ^ h[59:48] ^ {9'd0, h[62:60]} ^ p[11:0] ^ p[23:12];
+    return {pc[13:12] ^ pc[1:0] ^ h[9:8] ^ h[21:20] ^ h[41:40] ^ h[61:60], lo};          // (two more bits: not the sums that are folded into the other twelve)
   endfunction
   function automatic logic [TAG_W-1:0] fold_tag5(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
     logic [11:0] f12;
@@ -249,9 +280,9 @@ module bpu (
   endfunction
 
   function automatic logic [TAGE_BITS-1:0] fold_idx6(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
-    return pc[11:0] ^ pc[23:12] ^ h[11:0] ^ h[23:12] ^ h[35:24] ^ h[47:36] ^ h[59:48] ^ h[71:60] ^
-           h[83:72] ^ h[95:84] ^ h[107:96] ^ h[119:108] ^ {4'd0, h[127:120]} ^
-           p[11:0] ^ p[23:12];
+    logic [11:0] lo;
+    lo = pc[11:0] ^ pc[23:12] ^ h[11:0] ^ h[23:12] ^ h[35:24] ^ h[47:36] ^ h[59:48] ^ h[71:60] ^ h[83:72] ^ h[95:84] ^ h[107:96] ^ h[119:108] ^ {4'd0, h[127:120]} ^ p[11:0] ^ p[23:12];
+    return {pc[13:12] ^ pc[1:0] ^ h[9:8] ^ h[41:40] ^ h[79:78] ^ h[121:120], lo};          // (two more bits: not the sums that are folded into the other twelve)
   endfunction
   function automatic logic [TAG_W-1:0] fold_tag6(input logic [31:0] pc, input logic [GHR_BITS-1:0] h, input logic [PHR_BITS-1:0] p);
     logic [11:0] f12;
@@ -530,27 +561,27 @@ module bpu (
     .clk(clk), .en_a(pre_en), .addr_a(pa_idx0), .dout_a(d_e0_q),
     .we_b(we_t0), .addr_b(pb_idx0), .din_b(wd_t0), .dout_b(pb_e0_q)
   );
-  tdp_bram_bpu #(.DEPTH(TAGE_SZ),     .ADDR_BITS(TAGE_BITS), .DATA_W(TAGE_W), .INIT_VAL('0)) u_t1 (
+  tdp_bram_bpu_sl #(.DEPTH(TAGE_SZ), .ADDR_BITS(TAGE_BITS), .DATA_W(TAGE_W)) u_t1 (
     .clk(clk), .en_a(pre_en), .addr_a(pa_idx1), .dout_a(d_e1_q),
     .we_b(we_t1), .addr_b(pb_idx1), .din_b(wd_t1), .dout_b(pb_e1_q)
   );
-  tdp_bram_bpu #(.DEPTH(TAGE_SZ),     .ADDR_BITS(TAGE_BITS), .DATA_W(TAGE_W), .INIT_VAL('0)) u_t2 (
+  tdp_bram_bpu_sl #(.DEPTH(TAGE_SZ), .ADDR_BITS(TAGE_BITS), .DATA_W(TAGE_W)) u_t2 (
     .clk(clk), .en_a(pre_en), .addr_a(pa_idx2), .dout_a(d_e2_q),
     .we_b(we_t2), .addr_b(pb_idx2), .din_b(wd_t2), .dout_b(pb_e2_q)
   );
-  tdp_bram_bpu #(.DEPTH(TAGE_SZ),     .ADDR_BITS(TAGE_BITS), .DATA_W(TAGE_W), .INIT_VAL('0)) u_t3 (
+  tdp_bram_bpu_sl #(.DEPTH(TAGE_SZ), .ADDR_BITS(TAGE_BITS), .DATA_W(TAGE_W)) u_t3 (
     .clk(clk), .en_a(pre_en), .addr_a(pa_idx3), .dout_a(d_e3_q),
     .we_b(we_t3), .addr_b(pb_idx3), .din_b(wd_t3), .dout_b(pb_e3_q)
   );
-  tdp_bram_bpu #(.DEPTH(TAGE_SZ),     .ADDR_BITS(TAGE_BITS), .DATA_W(TAGE_W), .INIT_VAL('0)) u_t4 (
+  tdp_bram_bpu_sl #(.DEPTH(TAGE_SZ), .ADDR_BITS(TAGE_BITS), .DATA_W(TAGE_W)) u_t4 (
     .clk(clk), .en_a(pre_en), .addr_a(pa_idx4), .dout_a(d_e4_q),
     .we_b(we_t4), .addr_b(pb_idx4), .din_b(wd_t4), .dout_b(pb_e4_q)
   );
-  tdp_bram_bpu #(.DEPTH(TAGE_SZ),     .ADDR_BITS(TAGE_BITS), .DATA_W(TAGE_W), .INIT_VAL('0)) u_t5 (
+  tdp_bram_bpu_sl #(.DEPTH(TAGE_SZ), .ADDR_BITS(TAGE_BITS), .DATA_W(TAGE_W)) u_t5 (
     .clk(clk), .en_a(pre_en), .addr_a(pa_idx5), .dout_a(d_e5_q),
     .we_b(we_t5), .addr_b(pb_idx5), .din_b(wd_t5), .dout_b(pb_e5_q)
   );
-  tdp_bram_bpu #(.DEPTH(TAGE_SZ),     .ADDR_BITS(TAGE_BITS), .DATA_W(TAGE_W), .INIT_VAL('0)) u_t6 (
+  tdp_bram_bpu_sl #(.DEPTH(TAGE_SZ), .ADDR_BITS(TAGE_BITS), .DATA_W(TAGE_W)) u_t6 (
     .clk(clk), .en_a(pre_en), .addr_a(pa_idx6), .dout_a(d_e6_q),
     .we_b(we_t6), .addr_b(pb_idx6), .din_b(wd_t6), .dout_b(pb_e6_q)
   );
