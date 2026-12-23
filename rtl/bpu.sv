@@ -322,7 +322,10 @@ module bpu (
   // 5. 32-Entry Circular Stack RAS (Skadron TOS-val Repair) + 32-Entry Snapshot Buffer
   //    Zero 32-call wraparound self-loop bug!
   // --------------------------------------------------------------------------
-  logic [31:0]         ras_mem [0:RAS_SIZE-1];
+  (* ram_style = "distributed" *) logic [31:0] ras_mem [0:RAS_SIZE-1];   // (not reset: a wrong prediction at most)
+`ifdef SIMULATION
+  initial for (int i = 0; i < RAS_SIZE; i++) ras_mem[i] = 32'h0001_0000;
+`endif
   logic [RAS_BITS-1:0] ras_sp;
 
   // Architectural Committed BPU State (restored on ALL non-branch flushes -> zero RAS/GHR/PHR drift!)
@@ -474,7 +477,11 @@ module bpu (
     logic [6:0]          sc_abs;
   } tr_item_t;
 
-  tr_item_t   tr_fifo [0:3];
+  localparam int TR_W = $bits(tr_item_t);
+  (* ram_style = "distributed" *) logic [TR_W-1:0] tr_fifo [0:3];
+`ifdef SIMULATION
+  initial for (int i = 0; i < 4; i++) tr_fifo[i] = '0;
+`endif
   logic [1:0] tr_head, tr_tail;
   logic [2:0] tr_cnt;
   logic       tr_wr_phase; // 0=TR_RD (read Port B), 1=TR_WR (modify & write Port B)
@@ -482,7 +489,8 @@ module bpu (
 
   // Port-B addresses (from tr_fifo[tr_head] in RD phase, held in tr_cur for WR phase; u_age_idx when aging!)
   tr_item_t   tr_addr_src;
-  assign tr_addr_src = tr_wr_phase ? tr_cur : tr_fifo[tr_head];
+  wire  [TR_W-1:0] tr_rd = tr_fifo[tr_head];
+  assign tr_addr_src = tr_wr_phase ? tr_cur : tr_item_t'(tr_rd);
   wire u_age_rd_now  = u_age_active && !tr_wr_phase && !u_age_phase && (tr_cnt == 3'd0);
   wire u_age_bus     = u_age_phase || u_age_rd_now;
 
@@ -1088,9 +1096,6 @@ module bpu (
       dbg_pre_ghr_q     <= '0;
       dbg_pre_phr_q     <= '0;
 `endif
-      for (int i = 0; i < RAS_SIZE; i++) begin
-        ras_mem[i] <= 32'h0001_0000;
-      end
     end else begin
       ex_br_q    <= ex_br;
       ex_snap_q  <= ex_snap;
@@ -1145,28 +1150,12 @@ module bpu (
         push_tr = ex_train_cond && (tr_cnt < 3'd4);
         pop_tr  = !tr_wr_phase && !u_age_phase && (tr_cnt != 3'd0);
         if (push_tr) begin
-          tr_fifo[tr_tail] <= '{
-            pc:           ex_br_pc_q,
-            taken:        ex_br_q.taken,
-            mispredict:   ex_br_q.mispredict,
-            target_lt_pc: (ex_br_q.target < ex_br_pc_q),
-            loop_used:    ex_snap_q.loop_used,
-            ghr:          ex_snap_q.ghr,
-            phr:          ex_snap_q.phr,
-            lhist:        ex_snap_q.lhist,
-            prov:         ex_snap_q.prov,
-            tage_pred:    ex_snap_q.tage_pred,
-            tage_final:   ex_snap_q.tage_final,
-            alt_pred:     ex_snap_q.alt_pred,
-            sc_pred:      ex_snap_q.sc_pred,
-            sc_abs:       ex_snap_q.sc_abs
-          };
           tr_tail <= tr_tail + 2'd1;
         end
         if (tr_wr_phase) begin
           tr_wr_phase <= 1'b0;
         end else if (pop_tr) begin
-          tr_cur      <= tr_fifo[tr_head];
+          tr_cur      <= tr_item_t'(tr_rd);
           tr_head     <= tr_head + 2'd1;
           tr_wr_phase <= 1'b1;
         end
@@ -1249,14 +1238,12 @@ module bpu (
         ghr                               <= arch_ghr;
         phr                               <= arch_phr;
         ras_sp                            <= arch_ras_sp;
-        ras_mem[arch_ras_sp - 5'd1]       <= arch_ras_tos_val;
         br_alloc_ptr                      <= arch_br_alloc_ptr;
         loop_spec_valid                   <= '0; // instant exact resync to BRAM arch_iter!
       end else if (ex_misp_now) begin
         ghr                               <= ex_ghr_next;
         phr                               <= ex_phr_next;
         ras_sp                            <= ex_snap.ras_sp;
-        ras_mem[ex_snap.ras_sp - 5'd1]    <= ex_snap.ras_tos_val;
         br_alloc_ptr                      <= ex_br.br_tag + 5'd1;
         if (!ex_br.is_internal && ex_br.is_cond && ex_snap.loop_hit) begin
           loop_spec_valid[ex_snap.loop_slot] <= !ex_snap.loop_used;
@@ -1271,7 +1258,6 @@ module bpu (
             if (d_loop_hit) loop_spec_valid[d_lidx] <= 1'b1;
           end
           if (d_is_call) begin
-            ras_mem[ras_sp] <= d_next_pc;
             ras_sp          <= ras_sp + 5'd1;
           end else if (d_is_ret) begin
             ras_sp          <= ras_sp - 5'd1;
@@ -1292,6 +1278,37 @@ module bpu (
         ftb_tr_v_q   <= 1'b0;
       end
     end
+  end
+
+  // Writes of the return stack (one port: a restored top, or the return address of a call) and of the training queue
+  logic                ras_we;
+  logic [RAS_BITS-1:0] ras_wa;
+  logic [31:0]         ras_wd;
+  tr_item_t            tr_new;
+  always_comb begin
+    ras_we = !rst && (bpu_arch_restore || ex_misp_now || (d_br_valid && d_is_call));
+    ras_wa = bpu_arch_restore ? arch_ras_sp - 5'd1 : ex_misp_now ? ex_snap.ras_sp - 5'd1 : ras_sp;
+    ras_wd = bpu_arch_restore ? arch_ras_tos_val   : ex_misp_now ? ex_snap.ras_tos_val   : d_next_pc;
+    tr_new = '{
+      pc:           ex_br_pc_q,
+      taken:        ex_br_q.taken,
+      mispredict:   ex_br_q.mispredict,
+      target_lt_pc: (ex_br_q.target < ex_br_pc_q),
+      loop_used:    ex_snap_q.loop_used,
+      ghr:          ex_snap_q.ghr,
+      phr:          ex_snap_q.phr,
+      lhist:        ex_snap_q.lhist,
+      prov:         ex_snap_q.prov,
+      tage_pred:    ex_snap_q.tage_pred,
+      tage_final:   ex_snap_q.tage_final,
+      alt_pred:     ex_snap_q.alt_pred,
+      sc_pred:      ex_snap_q.sc_pred,
+      sc_abs:       ex_snap_q.sc_abs
+    };
+  end
+  always_ff @(posedge clk) begin
+    if (ras_we) ras_mem[ras_wa] <= ras_wd;
+    if (ex_train_cond && (tr_cnt < 3'd4)) tr_fifo[tr_tail] <= TR_W'(tr_new);
   end
 
 `ifdef PERF_PROBE

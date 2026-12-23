@@ -453,6 +453,9 @@ module ooo_backend #(
   logic [1:0]  fp_prf_lvt [0:FPRF_SIZE-1];
   logic [3:0]  fpcc_prf [0:FPCC_SIZE-1];
   (* ram_style = "distributed" *) logic [15:0] fpcw_prf [0:FPCW_SIZE-1]; // renamed x87 FPCW (OoO FLDCW/FNSTCW!)
+  logic                 fcw_we;                               // (its only write port)
+  logic [FPCW_BITS-1:0] fcw_wa;
+  logic [15:0]          fcw_wd;
   // Segment file, indexed like fpcw_prf: 0..29 renamed, 30 = CS, 31 = no segment. One write port (segment loads; registers changed by the
   // system unit are copied while nothing is in flight), one copy with the needed fields per reader.
   typedef struct packed {
@@ -991,7 +994,31 @@ module ooo_backend #(
   // Combinational writebacks from EX stage (latch ONLY into wb0_q/wb1_q/wb2_q!)
   cdb_t     wb0_c, wb1_c, wb2_c;
   // Slow-path auxiliary WB queue (v6.4 C8: shrunk 16->8 entries -> halves mux + 5-way write crossbar!)
-  aux_wb_t    aux_q [0:7];
+  // The queue for them: three results can arrive in one clock, so there is one RAM for each source; the entry remembers its source
+  typedef struct packed {
+    logic                 valid;
+    logic                 is_sys;
+    logic [1:0]           src;             // 0 = multiplier / divider, 1 = FP pipe 0, 2 = system operations
+    logic [ROB_BITS-1:0]  rob_idx;
+  } aux_ent_t;
+  typedef struct packed {
+    logic [PRF_BITS-1:0]  prd;
+    logic                 prd_en;
+    logic [31:0]          data;
+    logic [FLG_BITS-1:0]  pflg_dst;
+    logic                 writes_flags;
+    logic [CF_BITS-1:0]   pcf_dst;
+    logic                 writes_cf;
+    logic [5:0]           flags;
+  } aux_pl_t;
+  localparam int AUX_PLW = $bits(aux_pl_t);
+  aux_ent_t   aux_e [0:7];
+  (* ram_style = "distributed" *) logic [AUX_PLW-1:0]     aux_md  [0:7];
+  (* ram_style = "distributed" *) logic [PRF_BITS+31:0]   aux_fp  [0:7];
+  (* ram_style = "distributed" *) logic [AUX_PLW-1:0]     aux_sys [0:7];
+`ifdef SIMULATION
+  initial for (int i = 0; i < 8; i++) begin aux_md[i] = '0; aux_fp[i] = '0; aux_sys[i] = '0; end
+`endif
   logic [2:0] aux_head, aux_tail;
   logic [3:0] aux_cnt;
   logic       aux_hi_q;
@@ -1039,8 +1066,20 @@ module ooo_backend #(
   wire                 aux_idle    = (aux_cnt == 4'd0) && (fpi_cnt == 4'd0) && !fpo_v_q;
   aux_wb_t wb_aux_q;
   always_comb begin
+    aux_pl_t p;
+    p = '0;
     if (aux_cnt != 4'd0) begin
-      wb_aux_q = aux_q[aux_head];
+      p = (aux_e[aux_head].src == 2'd0) ? aux_pl_t'(aux_md[aux_head]) : aux_pl_t'(aux_sys[aux_head]);
+      if (aux_e[aux_head].src == 2'd1) begin
+        p              = '0;
+        {p.prd, p.data} = aux_fp[aux_head];
+        p.prd_en       = 1'b1;
+      end
+      wb_aux_q = '{
+        valid: aux_e[aux_head].valid, is_sys: aux_e[aux_head].is_sys, set_rob_done: 1'b1,
+        rob_idx: aux_e[aux_head].rob_idx, prd: p.prd, prd_en: p.prd_en, data: p.data,
+        pflg_dst: p.pflg_dst, writes_flags: p.writes_flags, pcf_dst: p.pcf_dst, writes_cf: p.writes_cf, flags: p.flags
+      };
     end else if (muldiv_wb.valid) begin
       wb_aux_q = '{
         valid: 1'b1, is_sys: 1'b0, set_rob_done: 1'b1,
@@ -1289,7 +1328,7 @@ module ooo_backend #(
   wire w2_v   = ld_int_wb.valid && !(do_flush && rob_fl(flush_rng, ld_int_wb.rob_idx));
   // Pure-FF aux_q flush gate (1-cycle safe stall on rare do_flush -> cuts 64:1 flush_mask mux off w3_fen->flg_spec_ready!)
   wire w3_v   = !sys_wb_any && ((aux_cnt != 4'd0)
-                ? (aux_q[aux_head].valid && !(do_flush && !aux_q[aux_head].is_sys))
+                ? (aux_e[aux_head].valid && !(do_flush && !aux_e[aux_head].is_sys))
                 : (muldiv_byp_v || fp0_byp_v || fpo_go));
 
   wire w0_en  = w0_v && wb0_q.prd_en;
@@ -1348,6 +1387,12 @@ module ooo_backend #(
     if (w3_cen && (wb_aux_q.pcf_dst == p)) return wb_aux_q.flags[0];
     return cf_prf[p];
   endfunction
+
+  always_comb begin
+    fcw_we = rst || sys_wb_fpcw_we || w4_cwen;
+    fcw_wa = rst ? '0         : sys_wb_fpcw_we ? aret_fpcw_rat    : wb2_q.pfpcw_dst;
+    fcw_wd = rst ? fpcw_reset : sys_wb_fpcw_we ? sys_wb_fpcw_data : wb2_q.data[15:0];
+  end
 
   function automatic logic [15:0] rr_fpcw(input logic [FPCW_BITS-1:0] p);
     if (w4_cwen && (wb2_q.pfpcw_dst == p)) return wb2_q.data[15:0];
@@ -1973,6 +2018,10 @@ module ooo_backend #(
   wire sys_u_flush_fire   = sys_unit_done && !sys_done_set_halt &&
                             (sys_done_faulted || sys_done_redirect || !sys_u_is_temp_io_q);
   wire [31:0] sys_io_in_hi     = sys_u_in_merge_q ? sys_u_req_v1_q : 32'd0;
+  // Results that go into the auxiliary queue in this clock, in this order
+  wire        aux_ap0         = muldiv_wb.valid && !muldiv_byp_v;
+  wire        aux_ap1         = fp_wb0.valid && fp_wb0.prd_en && !fp0_byp_v;
+  wire        aux_ap4         = (sys_fire && sys_wb_en) || sys_u_aux_fire;
   wire [31:0] sys_io_in_masked = (sys_u_width_q == W8)  ? {sys_io_in_hi[31:8],  sys_io_in_data[7:0]} :
                                  (sys_u_width_q == W16) ? {sys_io_in_hi[31:16], sys_io_in_data[15:0]} : sys_io_in_data;
 
@@ -3649,7 +3698,7 @@ module ooo_backend #(
       wb0_byp_data_q <= 32'd0; wb1_byp_data_q <= 32'd0; wb2_byp_data_q <= 32'd0;
       wb0_byp_flg_q  <= 5'd0;  wb1_byp_flg_q  <= 5'd0;  wb2_byp_flg_q  <= 5'd0;
       wb0_byp_cf_q   <= 1'b0;  wb1_byp_cf_q   <= 1'b0;  wb2_byp_cf_q   <= 1'b0;
-      for (int i = 0; i < 8; i++) aux_q[i] <= '0;
+      for (int i = 0; i < 8; i++) aux_e[i] <= '0;
       aux_head <= 3'd0; aux_tail <= 3'd0; aux_cnt <= 4'd0; aux_hi_q <= 1'b0;
       for (int k = 0; k < 3; k++) begin
         ret_q[k]           <= '0;
@@ -4410,7 +4459,7 @@ module ooo_backend #(
 
       // ROB-Head FU_SYS 2-Stage Pipeline (Stage 1: launch sys_q; Stage 2: execute from pure FFs!)
       sys_flush_q <= 1'b0;
-      if ((aux_cnt != 4'd0) && !sys_wb_any && aux_q[aux_head].valid && aux_q[aux_head].is_sys)
+      if ((aux_cnt != 4'd0) && !sys_wb_any && aux_e[aux_head].valid && aux_e[aux_head].is_sys)
         sys_wb_pending_q <= 1'b0;
       if (sys_u_aux_fire || (sys_fire && sys_wb_en))
         sys_wb_pending_q <= 1'b1;
@@ -4456,9 +4505,9 @@ module ooo_backend #(
         logic       av0, av1;
         logic [2:0] aw0, aw1, aw4;
         logic [2:0] ap_tot;
-        ap0    = muldiv_wb.valid && !muldiv_byp_v;
-        ap1    = fp_wb0.valid && fp_wb0.prd_en && !fp0_byp_v;
-        ap4    = (sys_fire && sys_wb_en) || sys_u_aux_fire;
+        ap0    = aux_ap0;
+        ap1    = aux_ap1;
+        ap4    = aux_ap4;
         av0    = !(do_flush && rob_fl(flush_rng, muldiv_wb.rob_idx));
         av1    = !(do_flush && rob_fl(flush_rng, fp_wb0.rob_idx));
         aw0    = aux_tail;
@@ -4466,7 +4515,7 @@ module ooo_backend #(
         aw4    = aux_tail + ({2'd0, ap0} + {2'd0, ap1});
         ap_tot = {2'd0, ap0} + {2'd0, ap1} + {2'd0, ap4};
 
-        aux_pop = (aux_cnt != 4'd0) && !sys_wb_any && !(do_flush && !aux_q[aux_head].is_sys);
+        aux_pop = (aux_cnt != 4'd0) && !sys_wb_any && !(do_flush && !aux_e[aux_head].is_sys);
         if (aux_pop) aux_head <= aux_head + 3'd1;
         aux_tail <= aux_tail + ap_tot;
         aux_cnt  <= aux_cnt - {3'd0, aux_pop} + {1'b0, ap_tot};
@@ -4481,27 +4530,14 @@ module ooo_backend #(
           m1 = ap1 && (aw1 == 3'(i));
           m4 = ap4 && (aw4 == 3'(i));
           if (m0 || m1 || m4) begin
-            aux_q[i].valid        <= m0 ? av0 : m1 ? av1 : 1'b1;
-            aux_q[i].is_sys       <= m4;
-            aux_q[i].set_rob_done <= 1'b1;
-            aux_q[i].rob_idx      <= m0 ? muldiv_wb.rob_idx :
+            aux_e[i].valid        <= m0 ? av0 : m1 ? av1 : 1'b1;
+            aux_e[i].is_sys       <= m4;
+            aux_e[i].src          <= m0 ? 2'd0 : m1 ? 2'd1 : 2'd2;
+            aux_e[i].rob_idx      <= m0 ? muldiv_wb.rob_idx :
                                      m1 ? fp_wb0.rob_idx :
                                      sys_u_aux_fire ? sys_u_rob_idx_q : sys_q.rob_idx;
-            aux_q[i].prd          <= m0 ? muldiv_wb.prd :
-                                     m1 ? fp_wb0.prd :
-                                     sys_u_temp_in_fire ? sys_u_prd_q : sys_q.prd;
-            aux_q[i].prd_en       <= m0 ? muldiv_wb.prd_en :
-                                     m4 ? !sys_u_popf_fire : 1'b1;
-            aux_q[i].data         <= m0 ? muldiv_wb.data :
-                                     m1 ? fp_wb0.idata :
-                                     sys_u_temp_in_fire ? sys_io_in_masked : sys_wb_data;
-            aux_q[i].pflg_dst     <= m0 ? muldiv_wb.pflg_dst : (m4 && sys_u_popf_fire) ? sys_u_pflg_q : '0;
-            aux_q[i].writes_flags <= m0 ? muldiv_wb.writes_flags : (m4 && sys_u_popf_fire);
-            aux_q[i].pcf_dst      <= m0 ? muldiv_wb.pcf_dst : (m4 && sys_u_popf_fire) ? sys_u_pcf_q : '0;
-            aux_q[i].writes_cf    <= m0 ? muldiv_wb.writes_cf : (m4 && sys_u_popf_fire);
-            aux_q[i].flags        <= m0 ? muldiv_wb.flags : (m4 && sys_u_popf_fire) ? sys_io_in_data[5:0] : 6'd0;
-          end else if (do_flush && aux_q[i].valid && !aux_q[i].is_sys && rob_fl(flush_rng, aux_q[i].rob_idx)) begin
-            aux_q[i].valid <= 1'b0;
+          end else if (do_flush && aux_e[i].valid && !aux_e[i].is_sys && rob_fl(flush_rng, aux_e[i].rob_idx)) begin
+            aux_e[i].valid <= 1'b0;
           end
         end
       end
@@ -5715,9 +5751,11 @@ module ooo_backend #(
     if (pw_fp1[0]) iqp_fp1_0[sn_fp1[2:0]] <= IQ_PLW'(disp_u[0]);
     if (pw_fp1[1]) iqp_fp1_1[sn_fp1[5:3]] <= IQ_PLW'(disp_u[1]);
     if (pw_fp1[2]) iqp_fp1_2[sn_fp1[8:6]] <= IQ_PLW'(disp_u[2]);
-    if (rst)                 fpcw_prf[0]               <= fpcw_reset;
-    else if (sys_wb_fpcw_we) fpcw_prf[aret_fpcw_rat]   <= sys_wb_fpcw_data;
-    else if (w4_cwen)        fpcw_prf[wb2_q.pfpcw_dst] <= wb2_q.data[15:0];
+    if (fcw_we) fpcw_prf[fcw_wa] <= fcw_wd;
+    if (aux_ap0) aux_md [aux_tail]                                      <= {muldiv_wb.prd, muldiv_wb.prd_en, muldiv_wb.data, muldiv_wb.pflg_dst, muldiv_wb.writes_flags, muldiv_wb.pcf_dst, muldiv_wb.writes_cf, muldiv_wb.flags};
+    if (aux_ap1) aux_fp [aux_tail + {2'd0, aux_ap0}]                    <= {fp_wb0.prd, fp_wb0.idata};
+    if (aux_ap4) aux_sys[aux_tail + ({2'd0, aux_ap0} + {2'd0, aux_ap1})] <= {sys_u_temp_in_fire ? sys_u_prd_q : sys_q.prd, !sys_u_popf_fire, sys_u_temp_in_fire ? sys_io_in_masked : sys_wb_data,
+                                                               sys_u_pflg_q, sys_u_popf_fire, sys_u_pcf_q, sys_u_popf_fire, sys_io_in_data[5:0]};
     if (segw_v_q) begin
       segf_m_t    m;
       logic [3:0] tp;

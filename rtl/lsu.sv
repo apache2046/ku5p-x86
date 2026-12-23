@@ -194,10 +194,8 @@ module lsu (
     logic [1:0]           max_beat;   // pre-computed at AGU write (kills end_off in S0!)
     logic                 int_1beat;  // pre-computed (!is_fp && prd_en && max_beat==0) for fast ld_wake_v!
     logic [SQ_SIZE-1:0]   sq_older;   // 1-bit mask of ALL older valid SQ entries (kills s1_sq_snap math!)
-    logic [SQ_SIZE-1:0]   sq_dep;     // 1-bit mask of older unresolved SQ entries
-    logic                 dep_zero;   // pre-computed 1-bit FF == ((sq_dep & wait_m) == '0) (kills 16-NOR in S0!)
-    logic [SQ_SIZE-1:0]   sq_xpage;   // 1-bit mask of older active cross-page SQ entries (wait drain!)
-    logic                 xpage_zero; // pre-computed 1-bit FF == (sq_xpage == '0) (0 LUTs in S0!)
+    logic                 dep_zero;   // pre-computed: no older store it has to wait for (wait_m) has an unknown address
+    logic                 xpage_zero; // pre-computed: no older store that crosses a page is in the queue
   } lq_entry_t;
 
   lq_entry_t lq [0:LQ_SIZE-1];
@@ -245,6 +243,13 @@ module lsu (
   logic [SQ_SIZE-1:0] sq_smc_q;
   wire  [SQ_BITS-1:0] sq_c0 = sq_commit_ptr[SQ_BITS-1:0];
   assign sq_smc_next = {sq_smc_q[SQ_BITS'(sq_c0 + SQ_BITS'(2))], sq_smc_q[SQ_BITS'(sq_c0 + SQ_BITS'(1))], sq_smc_q[sq_c0]};
+  // Classes of the stores in the queue. Together with the age matrix lq[i].sq_older they say what load i has to look at: sq_older & sq_unk = older stores
+  // with an unknown address, sq_older & sq_xp = older stores that cross a page (they are not forwarded: the load waits until they have left)
+  logic [SQ_SIZE-1:0] sq_unk, sq_xp;
+  always_comb for (int s = 0; s < SQ_SIZE; s++) begin
+    sq_unk[s] = sq[s].valid && !sq[s].addr_ready;
+    sq_xp[s]  = sq[s].valid && sq[s].addr_ready && sq[s].page_cross;
+  end
   // C5 (v6.4): Pre-latched 1-bit per-LQ HUM same-set bitmap (kills 16x10b comparators in lq_can_issue!)
   logic [LQ_SIZE-1:0] lq_hum_same_q;
   logic               l1d_hum_d1_q;
@@ -418,28 +423,23 @@ module lsu (
                                                     : (l1d_st_req && l1d_st_ack);
   wire               sq_drain_fin    = sq_drain_step && (!sq_h_line_cross || st_split_beat);
 
-  // Allocation slot index assignment, initial sq_older/sq_dep/sq_xpage bitmasks & 1-LUT dep_zero!
+  // Allocation slot index assignment, initial sq_older bitmask & 1-LUT dep_zero!
   logic [SQ_SIZE-1:0] ld_sq_older_c [0:2];
-  logic [SQ_SIZE-1:0] ld_sq_dep_c   [0:2];
-  logic [SQ_SIZE-1:0] ld_sq_xpage_c [0:2];
   logic [2:0]         ld_dep_zero_c;
   logic [2:0]         ld_xpage_zero_c;
   always_comb begin
     logic [LQ_PB-1:0]   lt;
     logic [SQ_BITS:0]   st;
-    logic [SQ_SIZE-1:0] cur_dep, cur_older, cur_xpage;
+    logic [SQ_SIZE-1:0] cur_older;
     logic               cur_dep_z, cur_xp_z;
     lt = lq_tail;
     st = sq_tail;
-    // 100% pure-FF initial dependency/cross-page bitmasks (agu_st_valid updates via 1-cycle viol_chk_*_q!)
-    // Eliminates agu_st_valid -> alloc/lq[*].dep_zero/sq_xpage (fo=200 -> 15, -4.5 ns!)
+    // 100% pure-FF: an address that arrives in this clock counts in the next one
     for (int s = 0; s < SQ_SIZE; s++) begin
       cur_older[s] = sq[s].valid;
-      cur_dep[s]   = sq[s].valid && !sq[s].addr_ready;
-      cur_xpage[s] = sq[s].valid && sq[s].page_cross;
     end
-    cur_dep_z          = (cur_dep == '0);
-    cur_xp_z           = (cur_xpage == '0);
+    cur_dep_z          = (sq_unk == '0);
+    cur_xp_z           = (sq_xp == '0);
     ld_dep_zero_c[0]   = cur_dep_z;
     ld_dep_zero_c[1]   = cur_dep_z && !alloc_st_en[0];
     ld_dep_zero_c[2]   = cur_dep_z && !alloc_st_en[0] && !alloc_st_en[1];
@@ -450,12 +450,9 @@ module lsu (
       alloc_lq_idx[i]  = lt[LQ_BITS-1:0];
       alloc_sq_idx[i]  = st[SQ_BITS-1:0];
       ld_sq_older_c[i] = cur_older;
-      ld_sq_dep_c[i]   = cur_dep;
-      ld_sq_xpage_c[i] = cur_xpage;
       if (alloc_ld_en[i]) lt = lt + 1'b1;
       if (alloc_st_en[i]) begin
         cur_older[st[SQ_BITS-1:0]] = 1'b1;
-        cur_dep[st[SQ_BITS-1:0]]   = 1'b1;
         st = st + 1'b1;
       end
     end
@@ -1040,14 +1037,13 @@ module lsu (
     viol_pc_hash_c = lq[v_idx].pc_hash;
   end
 
-  // Keep lq[i].sq_dep/dep_zero 1-LUT fast on agu_st_valid while sq_xpage & alloc run 100% from pure FFs!
-  logic [SQ_SIZE-1:0] lq_fl_clr_m_c, lq_old_clr_m_c, lq_st_prev_clr_m_c, lq_agu_bit_m_c;
+  // Keep dep_zero 1-LUT fast on agu_st_valid while xpage_zero & alloc run 100% from pure FFs!
+  logic [SQ_SIZE-1:0] lq_fl_clr_m_c, lq_old_clr_m_c;
+  logic [SQ_SIZE-1:0] unk_no_c, unk_with_c, xp_nx_c;      // sq_unk without the flushed stores / and without the one in the AGU; sq_xp in the next clock
   (* keep = "true" *) logic [LQ_SIZE-1:0] lq_dz_no_st_c, lq_dz_with_st_c;
   always_comb begin
     lq_fl_clr_m_c      = '0;
     lq_old_clr_m_c     = '0;
-    lq_st_prev_clr_m_c = viol_chk_v_q ? (SQ_SIZE'(1) << viol_chk_sq_q) : '0;
-    lq_agu_bit_m_c     = SQ_SIZE'(1) << agu_st_sq_idx;
     if (last_st_v) lq_old_clr_m_c[last_sq_h_q] = 1'b1;
     if (flush) begin
       for (int s = 0; s < SQ_SIZE; s++) begin
@@ -1057,12 +1053,12 @@ module lsu (
         end
       end
     end
+    unk_no_c   = sq_unk & ~lq_fl_clr_m_c;
+    unk_with_c = unk_no_c & ~(SQ_SIZE'(1) << agu_st_sq_idx);
+    xp_nx_c    = sq_xp & ~lq_old_clr_m_c;
     for (int i = 0; i < LQ_SIZE; i++) begin
-      logic [SQ_SIZE-1:0] nd_no, nd_with;
-      nd_no             = lq[i].sq_dep & ~(lq_fl_clr_m_c | lq_st_prev_clr_m_c);
-      nd_with           = nd_no & ~lq_agu_bit_m_c;
-      lq_dz_no_st_c[i]  = ((nd_no   & lq[i].wait_m) == '0);
-      lq_dz_with_st_c[i]= ((nd_with & lq[i].wait_m) == '0);
+      lq_dz_no_st_c[i]  = ((lq[i].sq_older & unk_no_c   & lq[i].wait_m) == '0);
+      lq_dz_with_st_c[i]= ((lq[i].sq_older & unk_with_c & lq[i].wait_m) == '0);
     end
   end
 
@@ -1199,7 +1195,6 @@ module lsu (
       for (int i = 0; i < LQ_SIZE; i++) begin
         lq[i].valid      <= 1'b0;
         lq[i].miss_wait  <= 1'b0;
-        lq[i].sq_xpage   <= '0;
         lq[i].xpage_zero <= 1'b1;
       end
       for (int i = 0; i < SQ_SIZE; i++) begin
@@ -1231,7 +1226,7 @@ module lsu (
       ev_clr_v_q         <= ev_snoop_hit_c;
       ev_clr_pg_q        <= sn_pg_q;
       for (int i = 0; i < LQ_SIZE; i++)
-        viol_chk_dep_q[i] <= lq[i].sq_dep[agu_st_sq_idx];
+        viol_chk_dep_q[i] <= lq[i].sq_older[agu_st_sq_idx] && sq_unk[agu_st_sq_idx];
       // Stage 1 -> Stage 2 (exact L1I shadow tag mirror -> st_ready_valid/smc AND addr-cmp -> viol_vec_q!)
       st_ready_valid <= viol_chk_v_q && !(flush && rob_fl(flush_rng, viol_chk_rob_q));
       st_ready_rob   <= viol_chk_rob_q;
@@ -1330,29 +1325,12 @@ module lsu (
         end
       end
 
-      // Keep lq[i].sq_dep/dep_zero & lq[i].sq_older/sq_xpage 100% synchronized!
-      // - lq[i].sq_xpage / xpage_zero & alloc use pure-FF viol_chk_*_q (cuts agu_st_valid fanout in half!)
-      // - lq[i].dep_zero uses (* keep *) pure-FF lq_dz_no_st_c / lq_dz_with_st_c -> EXACTLY 1 LUT after agu_st_valid!
-      begin
-        logic [SQ_SIZE-1:0] st_bit_prev_m;
-        logic               st_xp_fire;
-        st_bit_prev_m = SQ_SIZE'(1) << viol_chk_sq_q;
-        st_xp_fire    = viol_chk_xpf_q && sq[viol_chk_sq_q].valid &&
-                        !(flush && rob_fl(flush_rng, viol_chk_rob_q));
-        for (int i = 0; i < LQ_SIZE; i++) begin
-          logic [SQ_SIZE-1:0] nd_no, nd_with, nx_base;
-          logic               set_xp;
-          nd_no   = lq[i].sq_dep & ~(lq_fl_clr_m_c | lq_st_prev_clr_m_c);
-          nd_with = nd_no & ~lq_agu_bit_m_c;
-          nx_base = lq[i].sq_xpage & ~lq_old_clr_m_c;
-          set_xp  = st_xp_fire && lq[i].sq_older[viol_chk_sq_q];
-          lq[i].sq_dep     <= agu_st_valid ? nd_with : nd_no;
-          lq[i].dep_zero   <= agu_st_valid ? lq_dz_with_st_c[i] : lq_dz_no_st_c[i];
-          lq[i].sq_older   <= lq[i].sq_older & ~lq_old_clr_m_c;
-          lq_rel_q[i]      <= !lq[i].valid || (lq[i].done && (lq[i].sq_dep == '0));
-          lq[i].sq_xpage   <= set_xp ? (nx_base | st_bit_prev_m) : nx_base;
-          lq[i].xpage_zero <= (nx_base == '0) && !set_xp;
-        end
+      // The loads and the older stores (a store leaves sq_older one clock after it has left the queue, together with its shadow last_st_*)
+      for (int i = 0; i < LQ_SIZE; i++) begin
+        lq[i].dep_zero   <= agu_st_valid ? lq_dz_with_st_c[i] : lq_dz_no_st_c[i];
+        lq[i].sq_older   <= lq[i].sq_older & ~lq_old_clr_m_c;
+        lq_rel_q[i]      <= !lq[i].valid || (lq[i].done && ((lq[i].sq_older & sq_unk) == '0));
+        lq[i].xpage_zero <= ((lq[i].sq_older & xp_nx_c) == '0);
       end
 
       // Clear all LQ miss_wait flags on refill completion or whenever L1D returns to idle (0-deadlock!)
@@ -1650,9 +1628,7 @@ module lsu (
               sel = w0 ? 2'd0 : w1 ? 2'd1 : 2'd2;
               lq[s].valid      <= 1'b1;
               lq[s].sq_older   <= ld_sq_older_c[sel];
-              lq[s].sq_dep     <= ld_sq_dep_c[sel];
               lq[s].dep_zero   <= ld_dep_zero_c[sel];
-              lq[s].sq_xpage   <= ld_sq_xpage_c[sel];
               lq[s].xpage_zero <= ld_xpage_zero_c[sel];
             end
           end
