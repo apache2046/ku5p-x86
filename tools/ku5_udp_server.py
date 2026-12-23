@@ -435,8 +435,11 @@ class Ku5UdpServer:
             self.fb_done_ev.clear()
         lba = ((y_end & 0x7FF) << 12) | (y_start & 0x7FF)
         pkt = struct.pack(HDR_FMT, MAGIC, T_FB_SNAP_REQ, 0, seq, lba, 0)
-        with self.lock:
-            self.sock.sendto(pkt, self.last_peer)
+        try:
+            with self.lock:
+                self.sock.sendto(pkt, self.last_peer)
+        except OSError:                                  # (direct cable: no address while the board is being configured)
+            timeout = 0.2
         ok = self.fb_done_ev.wait(timeout)
         with self.fb_state_lock:
             self.fb_active_seq = None
