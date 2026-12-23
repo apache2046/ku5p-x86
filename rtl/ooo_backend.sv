@@ -919,7 +919,9 @@ module ooo_backend #(
   // while pure-FF spec_any_active pauses IQ_LD/IQ_ST -> kills 60-75% of avoidable mmu flushes
   // with ZERO u_mmu->exm_ld/st_q timing feedback!
   logic        spec_ld_v_q, spec_ld_rdy_q, spec_ld_miss_q;
-  logic                spec_lm_v_q;             // a parked load whose miss could not be reported at once
+  logic                spec_lm_v_q;             // an exception of the load in the AGU that came together with the miss of a parked load: reported one clock later
+  logic                spec_lm_tlb_q, spec_lm_cross_q;
+  logic [1:0]          spec_lm_code_q;
   logic [ROB_BITS-1:0] spec_lm_rob_q;
   logic [31:0]         spec_lm_va_q;
   logic        spec_st_v_q, spec_st_rdy_q, spec_st_miss_q;
@@ -943,7 +945,7 @@ module ooo_backend #(
   logic [15:0] spec_ld2_sbase_hi_p1_q;
   logic [3:0]  spec_ld2_len_m1_q;
   wire         spec_ld2_same_pg = (spec_ld2_va_q[31:12] == spec_ld_va_q[31:12]);
-  wire         spec_any_active = spec_ld_v_q || spec_ld2_v_q || spec_st_v_q || spec_mmu_busy_q;
+  wire         spec_any_active = spec_ld_v_q || spec_ld2_v_q || spec_st_v_q || spec_mmu_busy_q || spec_lm_v_q;
   assign mmu_spec_d_req   = mmu_spec_d_req_q;
   assign mmu_spec_d_vaddr = mmu_spec_d_va_q;
   assign mmu_spec_d_wr    = mmu_spec_d_wr_q;
@@ -4116,27 +4118,30 @@ module ooo_backend #(
       if (w3_v && wb_aux_q.set_rob_done) rob_done_v[wb_aux_q.rob_idx] <= 1'b1;
       // 1-cycle FF pipeline for rare AGU fault / TLB-miss / probe completion (incl. direct spec_ld/st S-TLB misses!)
       begin
-        logic ld_exm_exc_v, st_exm_exc_v, sst_miss_fire, sld_miss, sld_go, slm_live;
+        logic ld_exm_exc_v, st_exm_exc_v, sst_miss_fire, sld_miss, sld_go, slm_live, spk;
         ld_exm_exc_v  = exm_ld_q.valid && (agu_ld_fault || (agu_ld_tlb_miss && !ld_spec_take)) && !exm_ld_flushed;
         st_exm_exc_v  = exm_st_q.valid && (agu_st_fault || (agu_st_tlb_miss && !st_spec_take) || agu_st_is_probe) && !exm_st_flushed;
-        // Page not in the second-level TLB either: the parked load is reported like a miss of the load in the AGU. That one has priority; the parked load then
-        // waits in spec_lm_*. So place 1 is free after this clock in any case, and what loads its ~260 registers does not depend on the AGU and the TLB
+        // Page not in the second-level TLB either: the parked load is reported like a miss of the load in the AGU. When both come together the parked one goes
+        // first, the other waits for one clock in spec_lm_*. So place 1 is free after this clock in any case, and neither what loads its ~260 registers nor
+        // which address is recorded depends on the AGU and the TLB
+        spk           = spec_lm_v_q || (spec_ld_v_q && spec_ld_miss_q);                // (flip-flops only)
         slm_live      = spec_lm_v_q && !(init_we || (do_flush && rob_fl(flush_rng, spec_lm_rob_q)));
         sld_miss      = spec_ld_v_q && spec_ld_miss_q && !spec_ld_flushed && !spec_lm_v_q;
-        spec_lm_v_q   <= (sld_miss || slm_live) && ld_exm_exc_v;
-        if (!spec_lm_v_q) begin
-          spec_lm_rob_q <= spec_ld_q.u.rob_idx;
-          spec_lm_va_q  <= spec_ld_va_q;
-        end
+        spec_lm_v_q     <= spk && ld_exm_exc_v;
+        spec_lm_rob_q   <= exm_ld_q.u.rob_idx;
+        spec_lm_va_q    <= agu_ld_lin_w;
+        spec_lm_tlb_q   <= agu_ld_tlb_miss;
+        spec_lm_cross_q <= agu_ld_cross;
+        spec_lm_code_q  <= agu_ld_fault ? (exm_ld_is_ss_q ? 2'd1 : 2'd2) : 2'd3;
         sst_miss_fire = spec_st_v_q && spec_st_miss_q && !spec_st_flushed && !st_exm_exc_v;
         sld_go        = !spec_ld_v_q || spec_ld_flushed || sld_miss || spec_ld_rdy_q; // slot 1 is empty or leaves (flip-flops only)
 
-        agu_ld_exc_v_q     <= ld_exm_exc_v || sld_miss || slm_live;
-        agu_ld_exc_rob_q   <= ld_exm_exc_v ? exm_ld_q.u.rob_idx : spec_lm_v_q ? spec_lm_rob_q : spec_ld_q.u.rob_idx;
-        agu_ld_exc_tlb_q   <= ld_exm_exc_v ? agu_ld_tlb_miss    : 1'b1;
-        agu_ld_exc_cross_q <= ld_exm_exc_v ? agu_ld_cross       : 1'b0;
-        agu_ld_exc_code_q  <= ld_exm_exc_v ? (agu_ld_fault ? (exm_ld_is_ss_q ? 2'd1 : 2'd2) : 2'd3) : 2'd3;
-        agu_ld_exc_va_q    <= ld_exm_exc_v ? agu_ld_lin_w       : spec_lm_v_q ? spec_lm_va_q : spec_ld_va_q;
+        agu_ld_exc_v_q     <= spk ? (sld_miss || slm_live) : ld_exm_exc_v;
+        agu_ld_exc_rob_q   <= spec_lm_v_q ? spec_lm_rob_q   : spk ? spec_ld_q.u.rob_idx : exm_ld_q.u.rob_idx;
+        agu_ld_exc_tlb_q   <= spec_lm_v_q ? spec_lm_tlb_q   : spk ? 1'b1                : agu_ld_tlb_miss;
+        agu_ld_exc_cross_q <= spec_lm_v_q ? spec_lm_cross_q : spk ? 1'b0                : agu_ld_cross;
+        agu_ld_exc_code_q  <= spec_lm_v_q ? spec_lm_code_q  : spk ? 2'd3 : agu_ld_fault ? (exm_ld_is_ss_q ? 2'd1 : 2'd2) : 2'd3;
+        agu_ld_exc_va_q    <= spec_lm_v_q ? spec_lm_va_q    : spk ? spec_ld_va_q        : agu_ld_lin_w;
 
         agu_st_exc_v_q      <= st_exm_exc_v || sst_miss_fire;
         agu_st_exc_rob_q    <= st_exm_exc_v ? exm_st_q.u.rob_idx : spec_st_q.u.rob_idx;

@@ -636,5 +636,65 @@
     "          // (slot of the refill"
    ]
   ]
+ },
+ {
+  "name": "tlb_second_page_gets_the_first_frame",
+  "bug": "an access over two pages whose second page is found in the second-level TLB: the bytes behind the page boundary come from the frame of the first page",
+  "fixed": "clk6 (planted, never in a bitstream)",
+  "tests": [
+   "paging_p4_.*|test_w7_.*|test_w13_.*|tlb_storm_.*|tlb_ways_.*"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "vpn0: w_vaddr_q[31:12], pfn1: p1_pfn_q, u1: p1_u_q, rw1: p1_rw_q, d1: p1_d_q};\n            if (cross_exist_c) cross_q[cross_exist_i_c] <= ce;\n            else begin cross_q[cross_rr_q] <= ce; cross_rr_q <= ~cross_rr_q; end\n            dw_done   <= 1'b1;\n",
+    "vpn0: w_vaddr_q[31:12], pfn1: p0_pfn_q, u1: p1_u_q, rw1: p1_rw_q, d1: p1_d_q};\n            if (cross_exist_c) cross_q[cross_exist_i_c] <= ce;\n            else begin cross_q[cross_rr_q] <= ce; cross_rr_q <= ~cross_rr_q; end\n            dw_done   <= 1'b1;\n"
+   ]
+  ]
+ },
+ {
+  "name": "fault_next_to_a_parked_miss_wrong_address",
+  "bug": "a load whose TLB miss is reported one clock later, because a parked load reports its own in the same clock, gets the address of the parked load",
+  "fixed": "clk6 (planted, never in a bitstream)",
+  "tests": [
+   "test_w28_.*|tlb_storm_.*|tlb_ways_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "        spec_lm_va_q    <= agu_ld_lin_w;\n",
+    "        spec_lm_va_q    <= spec_ld_va_q;\n"
+   ]
+  ]
+ },
+ {
+  "name": "lfb_line_in_two_ways",
+  "bug": "a line of the read buffer of which one row is missing is fetched into another way: two ways with one line",
+  "fixed": "clk6 (planted, never in a bitstream)",
+  "tests": [
+   "lfb_.*|frame_buffer"
+  ],
+  "edits": [
+   [
+    "rtl/lfb_rbuf.sv",
+    "  wire [1:0] n_way = st_tm_q ? st_way_q : vict_q;\n",
+    "  wire [1:0] n_way = vict_q;\n"
+   ]
+  ]
+ },
+ {
+  "name": "uop_cache_branch_address_without_carry",
+  "bug": "the address of the branch at the end of a line loses the carry out of its low seven bits: wrong entries of the predictor",
+  "fixed": "clk6 (planted, never in a bitstream)",
+  "tests": [
+   "test_w25_.*|branch_rollback_.*"
+  ],
+  "edits": [
+   [
+    "rtl/uop_cache.sv",
+    "  assign f1_br_pc      = {r_bo[7] ? f1_hi1 : f1_pc[31:7], r_bo[6:0]};\n",
+    "  assign f1_br_pc      = {f1_pc[31:7], r_bo[6:0]};\n"
+   ]
+  ]
  }
 ]

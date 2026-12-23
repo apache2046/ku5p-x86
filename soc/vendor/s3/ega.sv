@@ -719,8 +719,15 @@ module ega #(
             assign lb_row = 0;
             assign tc_px = 0;
         end
-        wire [63:0] disp_r = lb_on ? lb_row : disp_row;
-        assign disp_q = disp_hi ? disp_r[63:32] : disp_r[31:0];
+        // (a register behind the memories: from an UltraRAM through these
+        // multiplexers to the fetch unit was one of the longest ways)
+        logic [63:0] disp_r;
+        logic        disp_hi_q;
+        always_ff @(posedge clk) begin
+            disp_r <= lb_on ? lb_row : disp_row;
+            disp_hi_q <= disp_hi;
+        end
+        assign disp_q = disp_hi_q ? disp_r[63:32] : disp_r[31:0];
         assign disp_q64 = disp_r;
     end else begin : g_vram
         (* ram_style = "block" *) logic [31:0] vram [0:65535];
@@ -731,8 +738,11 @@ module ega #(
                         vram[cpu_ram_a][p*8 +: 8] <= wr_q[p*8 +: 8];
             cpu_q <= vram[16'(cpu_ram_a)];
         end
-        always_ff @(posedge clk)
-            disp_q <= vram[disp_a];
+        logic [31:0] disp_q0;
+        always_ff @(posedge clk) begin
+            disp_q0 <= vram[disp_a];
+            disp_q <= disp_q0;
+        end
         assign disp_q64 = {32'd0, disp_q};
         assign eng_q = 0;
         assign tc_px = 0;
@@ -1240,7 +1250,7 @@ module ega #(
     logic [127:0] hc_buf;               // the next line's
     logic        hc_buf_vis;
 
-    logic [2:0]  fst;
+    logic [3:0]  fst;                   // (8, 9, 10: the register behind the RAM)
     logic [31:0] f_planes;
     logic [31:0] f_next;                // ET4000: the next address's four planes
     logic [7:0]  f_glyph;
@@ -1255,7 +1265,7 @@ module ega #(
             fst <= 1;                           // fetch_a is set now
         else
             case (fst)
-            3'd1:
+            4'd1:
                 if (S3 && cf[0].blank && hc_pend != 0) begin
                     // (blanked: the cursor's row instead)
                     disp_a <= VA'({hc_line_a, 2'b00} + {hc_pend == 2'd1, 1'b0});
@@ -1264,16 +1274,18 @@ module ega #(
                     disp_a <= fetch_a;
                     fst <= 2;
                 end
-            3'd6: fst <= 7;
-            3'd7: begin
+            4'd6: fst <= 10;
+            4'd10: fst <= 7;
+            4'd7: begin
                 if (hc_pend == 2'd2)
                     hc_buf[63:0] <= disp_q64;
                 else
                     hc_buf[127:64] <= disp_q64;
                 fst <= 0;
             end
-            3'd2: fst <= 3;                     // the RAM reads
-            3'd3: begin
+            4'd2: fst <= 8;                     // the RAM reads
+            4'd8: fst <= 3;
+            4'd3: begin
                 logic [2:0] font;
                 f_planes <= disp_q;
                 f_rs <= fetch_rs;
@@ -1291,8 +1303,9 @@ module ega #(
                     fst <= 4;
                 end
             end
-            3'd4: fst <= 5;
-            3'd5: begin
+            4'd4: fst <= 9;
+            4'd9: fst <= 5;
+            4'd5: begin
                 f_glyph <= disp_q[23:16];
                 f_next <= disp_q;
                 fst <= 0;
@@ -1316,7 +1329,7 @@ module ega #(
             ov_ln_first <= vc == vt;
             hc_line_a <= {s3_cr[6'h1c][3:0], s3_cr[6'h1d], 6'd0} + 18'(j[5:0]);
             hc_pend <= S3 && !BIG ? 2'd2 : 2'd0;
-        end else if (fst == 3'd7 && !cclk)
+        end else if (fst == 4'd7 && !cclk)
             hc_pend <= hc_pend - 1'b1;
         if (BIG && sc_cur_wr)
             hc_buf <= sc_d;

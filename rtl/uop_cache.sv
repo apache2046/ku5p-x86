@@ -544,7 +544,18 @@ module uop_cache #(
   assign f1_br_is_call = r_meta.br_is_call;
   assign f1_br_is_ret  = r_meta.br_is_ret;
   assign f1_br_is_ind  = r_meta.br_is_ind;
-  assign f1_br_pc      = f1_pc + {25'd0, r_meta.br_off};
+  // The branch's address goes on through the hash functions to the block RAMs of the predictor in this clock. So its low bits are added for every way while
+  // the tags are compared; the way selects them, and their carry one of two upper parts. (Without a hit nobody looks at it.)
+  logic [7:0]          r_bo;
+  wire  [31:7]         f1_hi1 = f1_pc[31:7] + 25'd1;
+  always_comb begin
+    r_bo = 8'd0;
+    for (int w = 0; w < WAYS; w++) r_bo |= rh[w] ? ({1'b0, f1_pc[6:0]} + {1'b0, rm[w].br_off}) : 8'd0;
+  end
+  assign f1_br_pc      = {r_bo[7] ? f1_hi1 : f1_pc[31:7], r_bo[6:0]};
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst && (|rh) && (f1_br_pc != f1_pc + {25'd0, r_meta.br_off})) $fatal(1, "uop_cache: address of the branch");
+`endif
 
 `ifdef SIMULATION
   logic [31:0] wr_pre_q;
