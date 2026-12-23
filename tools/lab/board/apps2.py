@@ -31,5 +31,5 @@ for n, fs in F.items():
         r = ''.join(open(m, errors='replace').read() for m in glob.glob(f'{A}/{n}/ref/mmx_{f.split("/")[-1]}')); a, q = c(t), c(r); bad = [k for k in a if q.get(k.split(chr(92))[-1], q.get(k)) != a[k]]; tot += len(a); ok += len(a) - len(bad)
         say(f'=== {n} {f}: {len(a)} checksums, different from the reference: {bad or "none"}' + (f', missing: {sorted(set(q) - set(a))}' if set(q) - set(a) else ''))
         for l in t.split('\n'):
-            if re.search(r'elapsed|fps|BENCHMARK|nodes|time|error|x real|MB/s|MOPS|passed|Total', l, re.I): say('   ' + l.rstrip()[:150])
+            if re.search(r'elapsed|decode ms|fps|BENCHMARK|nodes|time|error|x real|MB/s|MOPS|passed|Total', l, re.I): say('   ' + l.rstrip()[:150])
 say(f'{ok} of {tot} checksums right; late answers of the disk server: {open("server_run.log").read().count("[LATE]") - late0}')

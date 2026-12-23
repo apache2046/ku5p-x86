@@ -52,7 +52,12 @@ def load(t):
     x = rd(f'res64/{t}_apps.txt'); T0 = {}
     for m in re.finditer(r'^\s*(\d+) s  (start|done) (\w+) (\w+)', x, re.M):
         if m[2] == 'start': T0[m[3], m[4]] = int(m[1])
-        elif (m[3], m[4]) in T0: put('Applications', f'{m[3].capitalize()} {m[4].lower()}, s (10 s steps)', float(int(m[1]) - T0[m[3], m[4]]), False)
+        elif (m[3], m[4]) in T0 and m[3] in ('MPLAYER', 'XVID', 'PRIME95', 'VDUB'): put('Applications', {'MPLAYER': 'MPlayer: ' + ('three benchmarks' if m[4] == 'BENCH' else 'six decodings with checksums'), 'XVID': 'Xvid: all tests', 'PRIME95': 'Prime95: self-test and four LL tests', 'VDUB': 'VirtualDub: three filter chains'}[m[3]] + ', s (10 s steps)', float(int(m[1]) - T0[m[3], m[4]]), False)
+    for b in re.split(r'^=== ', x, flags=re.M)[1:]:
+        q = re.findall(r'elapsed ms (\d+)', b); nm = b.split(' ')[0]
+        w = re.search(r'decode ms (\d+)', b)
+        if w and nm == 'winamp': put('Applications', 'Winamp: 120 s of MP3 to WAV, s', int(w[1]) / 1000, False)
+        if q and nm in ('lame', 'crafty', 'mpeg2dec'): put('Applications', {'lame': 'LAME: two encodings, one decoding', 'crafty': 'Crafty: benchmark', 'mpeg2dec': 'mpeg2dec: three decodings'}[nm] + ', s', sum(map(int, q)) / 1000, False)
     x = rd(f'res64/{t}_wg.json')
     if x:
         for g, r in json.loads(x).items():

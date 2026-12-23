@@ -30,6 +30,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `dosbox.py` | dosbox.py: start programs on the board with a check on the picture (keys sent to a desktop that is not ready are lost), and marks that tell a new result file from an old one open_box(b): a DOS box with the prompt D:\>; start_prog( |
 | `dosgames.py` | dosgames.py <tag>: the DOS games of D:\ERAG\RUNG.BAT (Doom, Heretic, Hexen, Strife, Quake); results res64/<tag>_dg.txt, host times of the display modes in res64/<tag>_dg_times.txt |
 | `down.py` | down.py: close the DOS box and shut Windows down cleanly; wait for the 'safe to turn off' screen |
+| `endrun.py` | endrun.py <tag>: ends my running fullboard.py for this tag together with the script it is running (the board itself stays as it is) |
 | `era_run.py` | era_run.py <tag> [max_s]: run D:\ERA\RUNALL.BAT in a DOS box on the board, wait for the end, photograph the result table |
 | `film.py` | film.py <key> <seconds> [interval]: hold a key and take pictures meanwhile: how many are different, sheet of them in sheet.png |
 | `firstcheck.py` | firstcheck.py <tag>: the first checks of a new bitstream: GDICHK (random GDI operations against a DIB, pixel by pixel) in several modes, VGAWR (clocks per write through the window at A0000h). Results: res64/<tag>_gdi*.txt, res64/< |
@@ -59,6 +60,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `mkbat.py` | mkbat.py <name.bat> <line> ...: write a batch file on D: through the open DOS box (COPY CON) and start it |
 | `modeboard.py` | modeboard.py <tag>: run MODECHK.EXE on the board, capture every mode, fetch its log from the disk and verify all pictures exactly |
 | `netup.py` | netup.py check\|on\|off: direct cable to the board on the USB network port, without touching any other network. The host gets an address in a small range of its own (192.168.246.1/30). The board's address is fixed in its bitstream ( |
+| `oldrun.py` | oldrun.py <image name without ending> <file on D:>...: files of a finished run: image plus overlay (.cow), read without a server. As a module: Old(name).read(path) |
 | `opendos.py` | opendos.py: open a DOS box by Start / Run and check on the picture that it is there (window or full screen) |
 | `ovl60.py` | ovl60.py [hold ms]: DDPROBE.EXE (overlays) from the open DOS prompt; screenshots all the time (frames/ovl60), log resapps/PROBE.TXT |
 | `ovlnum.py` | ovlnum.py: every screenshot of ovl60.py that shows an overlay: position, size and colours against the formula (RGB565 as grabbed) |
