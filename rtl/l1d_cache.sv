@@ -573,7 +573,7 @@ module l1d_cache (
     ld_resp_rdata64 = {w_hi, w_lo};
   end
 
-  assign ld_resp_valid    = ld_s1_valid && ((state == DC_IDLE) || in_hum_st || (state == DC_REFILL_WR));
+  assign ld_resp_valid    = ld_s1_valid && ((state == DC_IDLE) || in_hum_st || (state == DC_REFILL_WR) || (state == DC_WB_WAIT) || (state == DC_EVICT_RD));
   assign ld_resp_hit      = ld_s1_any_hit;
   assign st_ack           = st_eff_hit || st_sgb_hit || st_sgb_alloc;
   assign lsu_busy         = (state != DC_IDLE) || ld_s1_miss || ic_wait;
@@ -896,7 +896,8 @@ module l1d_cache (
                                (mway == 2'd1) ? r_st_m1[TAG_BITS-1:0] :
                                (mway == 2'd2) ? r_st_m2[TAG_BITS-1:0] :
                                                 r_st_m3[TAG_BITS-1:0];
-            ld_s1_valid     <= 1'b0;
+            ld_s1_valid     <= ld_req;           // (a load sent in this clock has read the arrays: it is answered in the next state, whichever it is)
+            ld_s1_addr      <= ld_addr;
             st_s1_v_q       <= 1'b0;
             pf_s1_v_q       <= 1'b0;
             if (wb_still_v && !wb_inflight_q && !need_evict && (wb_addr_q == sgb_line_q)) begin
@@ -1001,13 +1002,17 @@ module l1d_cache (
         end
 
         DC_WB_WAIT: begin
+          ld_s1_valid <= 1'b0;
           if (!wb_inflight_q || l2_ack) begin
             hum_ready_q <= !miss_evict_q && !miss_is_sys_q && !miss_nofetch_q;
             state       <= miss_evict_q ? DC_EVICT_RD : miss_nofetch_q ? DC_REFILL_WR : DC_REFILL_REQ;
           end
         end
 
-        DC_EVICT_RD: state <= DC_EVICT_CAP;
+        DC_EVICT_RD: begin
+          ld_s1_valid <= 1'b0;
+          state       <= DC_EVICT_CAP;
+        end
 
         DC_EVICT_CAP: begin
           wb_v_q      <= 1'b1;
