@@ -394,8 +394,12 @@ module lsu (
   wire               sq_h_is_mmio    = sq[sq_h].is_mmio;
   wire               sq_h_same_line  = !sq_h_is_mmio && sq[sq_h].crosses && (sq[sq_h].addr[4:2] != 3'b111);
   wire               sq_h_line_cross = sq[sq_h].crosses && (sq_h_is_mmio || (sq[sq_h].addr[4:2] == 3'b111));
-  wire               mmio_st_go      = sq_h_req && sq_h_is_mmio && !mmio_ld_busy_q;
   wire               sq_h_lfb        = sq[sq_h].is_lfb && lfb_en;
+  // A device write keeps its request until the answer. Early frame buffer reads use the same bus; one that has begun before the address of the write was
+  // known (it will be repeated) still sends its later doublewords. So the write first holds them back (dev_st_q), then starts: nothing interrupts it.
+  logic              dev_st_q;
+  wire               dev_st_c        = sq_h_req && sq_h_is_mmio && !sq_h_lfb;
+  wire               mmio_st_go      = sq_h_req && sq_h_is_mmio && !mmio_ld_busy_q && (sq_h_lfb || dev_st_q);
   wire               lfb_post_ok     = lfb_rdy && !lfb_rd_busy;
   assign             lfb_post_v      = mmio_st_go && sq_h_lfb && lfb_post_ok;
   wire               sq_drain_step   = sq_h_is_mmio ? (mmio_st_go && (sq_h_lfb ? lfb_post_ok : mmio_ack))
@@ -506,7 +510,7 @@ module lsu (
   // Exact 100% Oldest-First 16-entry LQ Picker (1-LUT6 lq_can_issue + 2-LUT circular head picker!)
   wire mm_common = sq_empty && !mmio_ld_busy_q && !s1_valid && !mb_active && mmio_rob_head_v;
   // (a store whose address has just become known is compared in this clock with the reads already sent: none may leave now)
-  wire lf_common = !mmio_ld_busy_q && !mb_active && !(s1_valid && (s1_max_beat != 2'd0)) && !viol_chk_v_q && !lfb_rd_wait;
+  wire lf_common = !mmio_ld_busy_q && !mb_active && !(s1_valid && (s1_max_beat != 2'd0)) && !viol_chk_v_q && !lfb_rd_wait && !dev_st_q;
   always_comb begin
     logic [3:0] g_v, hm_raw, hm_hi;
     logic [1:0] g_i [0:3];
@@ -587,7 +591,9 @@ module lsu (
         (!l1d_busy || lq[s0_lq_idx].is_mmio || (l1d_hum_eff && !mb_active))) begin
       if (mb_active) begin
         // Wait for older cross-page stores to drain before issuing Beat 1/2 too!
-        if (!s1_valid && lq[mb_lq_idx].xpage_zero) s0_issue = 1'b1;
+        // Doublewords of a frame buffer read: not while its line is on the way or a device write is going on. They do not wait for such stores: the read
+        // will be repeated anyway, and a store that still needs a page walk would wait for the end of the read.
+        if (!s1_valid && (lq[mb_lq_idx].is_mmio ? !(lfb_rd_wait || dev_st_q) : lq[mb_lq_idx].xpage_zero)) s0_issue = 1'b1;
       end else if (pick_valid) begin
         s0_issue = 1'b1;
       end
@@ -1101,6 +1107,7 @@ module lsu (
       sq_cls_q        <= '0;
       dev_ld_q        <= 1'b0;
       dev_fire_q      <= 1'b0;
+      dev_st_q        <= 1'b0;
       mmio_ld_rob_q   <= '0;
       mmio_ld_lfb_q   <= 1'b0;
       lq_rel_q        <= '0;
@@ -1259,6 +1266,7 @@ module lsu (
         end
       end
       dev_fire_q       <= 1'b0;
+      dev_st_q         <= dev_st_c;
       last_st_v        <= 1'b0;
       // Page-crossing stores keep the acknowledged path (their second half may leave the LFB window)
       for (int s = 0; s < SQ_SIZE; s++)
@@ -1650,5 +1658,13 @@ module lsu (
       end
     end
   end
+
+`ifdef SIMULATION
+  logic chk_wr_q;
+  always_ff @(posedge clk) begin
+    chk_wr_q <= !rst && mmio_req && mmio_wr && !mmio_ack;
+    if (!rst && chk_wr_q && !(mmio_req && mmio_wr)) $fatal(1, "lsu: a device write was interrupted before its answer");
+  end
+`endif
 
 endmodule

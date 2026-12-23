@@ -7033,13 +7033,282 @@ idtr:
     print("  PASS  [W37] 0F 18..1F: 512 forms of the P6 hint NOPs, no fault")
 
 
+def test_w38_single_step():
+    """
+    [W38] EFLAGS.TF: vector 1 after every instruction that began with TF = 1, with the address of the next one and DR6.BS. Moves, stores, calls, a jump,
+    REP, a load of SS (no trap behind it), CLI / STI, INT n (its handler runs freely), POPFD that clears TF, HLT; in ring 3 with IF = 0 entered by IRETD, as the
+    VMM of Windows 98 does (it wants to be back after one instruction: without the trap the machine stops); before a page fault of the next instruction.
+    """
+    asm = PM32_PROLOG + r"""
+%macro STEP 1                       ; the trap behind the instruction before must show this address
+%1:
+%endmacro
+start:
+    ENTER_PM32
+    SET_IDT 0x01, isr1
+    SET_IDT 0x0E, isr14
+    SET_IDT 0x30, isr30
+    SET_IDT 0x31, isr31
+    mov word [0x20000+0x31*8+4], 0xEE00
+    mov dword [0x2C000], 0x2C100    ; log
+    mov dword [0x2C004], 0          ; ring 3 return address
+    mov dword [0x2C008], 0          ; page faults
+    mov word [gdt+0x28], 0x67       ; TSS at 0x2B000
+    mov word [gdt+0x2A], 0xB000
+    mov dword [gdt+0x2C], 0x00008902
+    mov dword [0x2B004], 0x1E000
+    mov dword [0x2B008], 0x10
+    mov ax, 0x28
+    ltr ax
+    ; ---- ring 0
+    xor eax, eax
+    pushfd
+    or  dword [esp], 0x100
+    popfd                           ; TF = 1 from here: no trap behind POPFD itself
+    mov eax, 1
+    STEP s1
+    add eax, 2
+    STEP s2
+    mov [0x2C080], eax
+    STEP s3
+    push eax
+    STEP s4
+    pop ebx
+    STEP s5
+    call f1
+    STEP s7
+    imul ebx, ebx, 5
+    STEP s8
+    jmp near s9
+    nop
+    nop
+    STEP s9
+    mov ax, ss
+    STEP s10
+    mov ss, ax                      ; no trap here
+    mov esp, esp
+    STEP s12
+    cli
+    STEP s13
+    int 0x30
+    inc edx                         ; IRETD set TF again: the first trap is behind this one
+    STEP s15
+    hlt
+    STEP s16
+    cmp eax, 0
+    STEP p1
+    je  short p3                    ; (the decoder makes one predicated operation of this pair)
+    STEP p2
+    add ebx, 3
+    STEP p3
+    fld1
+    STEP s17
+    fstp st0
+    STEP s18
+    nop
+    STEP s19
+    pushfd
+    STEP s20
+    and dword [esp], ~0x100
+    STEP s21
+    popfd                           ; TF = 0, but it was 1 when POPFD began
+    STEP s22
+    nop
+    nop
+    jmp chk1
+f1:
+    ret
+
+chk1:
+    mov esi, 0x2C100
+    mov edi, exp1
+.c: mov eax, [edi]
+    test eax, eax
+    jz  .e
+    cmp eax, [esi]
+    jne fail_38_a
+    test dword [esi+4], 0x4000      ; DR6.BS
+    jz  fail_38_b
+    add esi, 8
+    add edi, 4
+    jmp .c
+.e: cmp esi, [0x2C000]
+    jne fail_38_c
+    cmp dword [0x2C080], 3
+    jne fail_38_d
+    ; ---- REP: at least one trap, the last one behind the instruction
+    mov dword [0x2C000], 0x2C100
+    mov edi, 0x2C090
+    mov ecx, 5
+    mov al, 0x5A
+    pushfd
+    or  dword [esp], 0x100
+    popfd
+    rep stosb
+r1: pushfd
+    and dword [esp], ~0x100
+    popfd
+r2: nop
+    test ecx, ecx
+    jnz fail_38_e
+    cmp dword [0x2C091], 0x5A5A5A5A
+    jne fail_38_e
+    mov esi, 0x2C100
+.r: cmp esi, [0x2C000]
+    jae fail_38_e
+    cmp dword [esi], r1
+    lea esi, [esi+8]
+    jne .r
+    ; ---- ring 3, IF = 0, TF = 1: one instruction of an endless loop
+    mov dword [0x2C000], 0x2C100
+    mov dword [0x2C004], r3back
+    mov [0x2C00C], esp
+    mov ax, 0x23
+    mov ds, ax
+    mov es, ax
+    push dword 0x23
+    push dword 0x1C000
+    push dword 0x00000102           ; TF, IF = 0, IOPL = 0
+    push dword 0x1B
+    push dword u3
+    iretd
+r3back:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    cmp dword [0x2C100], u3b
+    jne fail_38_f
+    ; ---- a step whose next instruction is in a page that is not there
+    mov edi, 0x40000
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    mov dword [0x40000], 0x41007
+    mov edi, 0x41000
+    mov eax, 7
+    mov ecx, 1024
+.p: stosd
+    add eax, 0x1000
+    dec ecx
+    jnz .p
+    mov dword [0x41000+0x33*4], 0   ; page 0x33000 is missing
+    mov byte [0x32FFF], 0x42        ; inc edx, the last byte of page 0x32000
+    mov eax, 0x40000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+    jmp .q
+.q: mov dword [0x2C000], 0x2C100
+    mov dword [0x2C010], pback
+    mov edx, 7
+    mov eax, 0x32FFF
+    pushfd
+    or  dword [esp], 0x100
+    popfd
+    jmp eax                         ; trap: 0x32FFF, then INC EDX, trap: 0x33000, then #PF
+pback:
+    cmp dword [0x2C100], 0x32FFF
+    jne fail_38_g
+    cmp dword [0x2C108], 0x33000
+    jne fail_38_g
+    cmp dword [0x2C008], 1
+    jne fail_38_g
+    cmp edx, 8
+    jne fail_38_g
+    xor edx, edx
+    mov eax, 0xCAFE0038
+    EXIT_OK
+
+fail_38_a: mov edx, 0x3801
+    mov ebx, [esi]
+    mov ecx, [edi]
+    EXIT_OK
+fail_38_b: mov edx, 0x3802
+    EXIT_OK
+fail_38_c: mov edx, 0x3803
+    mov ebx, [0x2C000]
+    EXIT_OK
+fail_38_d: mov edx, 0x3804
+    EXIT_OK
+fail_38_e: mov edx, 0x3805
+    EXIT_OK
+fail_38_f: mov edx, 0x3806
+    mov ebx, [0x2C100]
+    EXIT_OK
+fail_38_g: mov edx, 0x3807
+    mov ebx, [0x2C100]
+    mov ecx, [0x2C108]
+    EXIT_OK
+
+isr1:
+    push eax
+    push edi
+    mov edi, [0x2C000]
+    mov eax, [esp+8]
+    mov [edi], eax
+    mov eax, dr6
+    mov [edi+4], eax
+    xor eax, eax
+    mov dr6, eax
+    add dword [0x2C000], 8
+    test byte [esp+12], 3           ; from ring 3: do not go back
+    jnz .r3
+    pop edi
+    pop eax
+    iretd
+.r3: mov esp, [0x2C00C]
+    jmp dword [0x2C004]
+isr14:
+    inc dword [0x2C008]
+    add esp, 4                      ; error code; go on elsewhere, without TF
+    push eax
+    mov eax, [0x2C010]
+    mov [esp+4], eax
+    and dword [esp+12], ~0x100
+    pop eax
+    iretd
+isr30:
+    push eax
+    mov eax, 3
+    add eax, eax
+    pop eax
+    iretd
+isr31:
+    iretd
+align 16
+u3: nop
+u3b: jmp u3b
+
+exp1: dd s1, s2, s3, s4, s5, f1, s7, s8, s9, s10, s12, s13, s15, s16, p1, p2, p3, s17, s18, s19, s20, s21, s22, 0
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+    dq 0x00CFFA000000FFFF           ; 0x18 ring 3 code
+    dq 0x00CFF2000000FFFF           ; 0x20 ring 3 data
+    dq 0                            ; 0x28 TSS
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w38_single_step", asm, max_cycles=400000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0038, f"W38 failed: {regs}"
+    print("  PASS  [W38] Single step: 23 addresses in ring 0, REP, ring 3 with IF = 0, before a page fault")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W37) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W38) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -7077,7 +7346,8 @@ def main():
     test_w35_device_read_once()
     test_w36_code_store_vs_icache_refill()
     test_w37_hint_nops()
-    print("=== ALL 37/37 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w38_single_step()
+    print("=== ALL 38/38 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

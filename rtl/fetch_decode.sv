@@ -28,6 +28,7 @@ module fetch_decode #(
   input  logic                             fpu_trap_nm, // CR0.EM || CR0.TS -> #NM on x87 D8..DF
   input  logic                             fpu_trap_fwait, // CR0.TS && CR0.MP -> #NM on FWAIT (9B)
   input  logic                             vm_mode,     // 1=V86 mode (PUSHF/POPF check IOPL)
+  input  logic                             tf_mode,     // EFLAGS.TF: one instruction at a time (nothing fused)
   input  logic                             tsc_trap,    // 1=CR0.PE && CR4.TSD && CPL!=0 (RDTSC #GP)
   input  logic                             pg_en,       // 1=CR0.PG paging enabled
 
@@ -250,10 +251,10 @@ module fetch_decode #(
   localparam int UC_GEN_W = 7;
   logic [UC_GEN_W-1:0] uc_gen;
   logic                uc_ctx_dirty, uc_scrub_start;
-  wire  [69:0] uc_ctx_key = {seg_base_cs, cs_limit, cs_d_mode, ss_b_mode, vm_mode, tsc_trap, fpu_trap_nm, fpu_trap_fwait};
+  wire  [70:0] uc_ctx_key = {tf_mode, seg_base_cs, cs_limit, cs_d_mode, ss_b_mode, vm_mode, tsc_trap, fpu_trap_nm, fpu_trap_fwait};
   wire  [4:0]  uc_ctx_idx = seg_base_cs[8:4] ^ seg_base_cs[13:9] ^ seg_base_cs[18:14] ^ seg_base_cs[23:19] ^
-                            {cs_limit[13:12], cs_d_mode, ss_b_mode, vm_mode ^ fpu_trap_nm};
-  uc_ctx #(.GEN_W(UC_GEN_W), .CTX_BITS(5), .KEY_W(70)) u_ctx (
+                            {cs_limit[13:12], cs_d_mode, ss_b_mode, vm_mode ^ fpu_trap_nm ^ tf_mode};
+  uc_ctx #(.GEN_W(UC_GEN_W), .CTX_BITS(5), .KEY_W(71)) u_ctx (
     .clk         (clk),
     .rst         (rst),
     .hard_inval  (smc_inval || uc_evict_inval),
@@ -266,6 +267,8 @@ module fetch_decode #(
     .scrub_start (uc_scrub_start)
   );
   assign bpu_ctx_gen = uc_gen;
+  logic tf_q;                        // single step: nothing is fused, folded or predicated
+  always_ff @(posedge clk) tf_q <= tf_mode;
 
   // Fast direction of the conditional branch at the end of the line in F1. The branch in F2 is not in the history yet: its F1 prediction stands in
   // (when F2 decides otherwise this lookup is dropped anyway)
@@ -682,7 +685,7 @@ module fetch_decode #(
   wire         eff_rep_pred = rep_active_q ? rep_pred_en_q : (rep_rinit_v_q || (rp_rd_hit && !rep_pred_bypass_q));
   wire [8:0]   eff_rep_rem  = rep_active_q ? rep_rem_q     : rep_rinit_v_q ? {7'd0, rep_rinit_q} : rp_cnt[rp_rd_idx];
   wire         rep_exit_emit = d2_is_rep && eff_rep_pred && (eff_rep_rem == 9'd0) && (rep_st_q == 2'd0);
-  wire         rep_use_4x   = (rep_w == W32) && rep_addr32 && !rep_single_q &&
+  wire         rep_use_4x   = (rep_w == W32) && rep_addr32 && !rep_single_q && !tf_q &&
                               (!eff_rep_pred || (eff_rep_rem >= 9'd4));
 
   function automatic dec_uop_t mk_rep_base(input uop_op_t op_i, input fu_t fu_i, input logic [31:0] p_i, input logic [31:0] np_i);
@@ -1152,7 +1155,7 @@ module fetch_decode #(
   wire        d1_peel            = (ibuf_cnt >= 6'd3) && ibuf_pa[0] && ibuf_pa[1] && ibuf_pa[2];
   // Ultra-lean D1 Issue Decision (pure FF ibuf_cnt!)
   wire        d1_v0              = !d1_peel && (ibuf_cnt >= {2'b0, s0_len});
-  wire        d1_hammock         = d1_v0 && s0_is_jcc2 && s1_ham_ok2;
+  wire        d1_hammock         = d1_v0 && s0_is_jcc2 && s1_ham_ok2 && !tf_q;
   wire        d1_v1              = (d1_v0 && fe_cs_d_q && !d1_pfx_acc_q.active && !s0_p67 && !s0_ser && !s0_br && s1_ok_sel) || d1_hammock;
   wire [4:0]  d1_consumed        = !d1_v0 ? 5'd0 :
                                    d1_hammock ? s1_tot_a[2] :
@@ -1287,11 +1290,11 @@ module fetch_decode #(
                                (uc_b_cnt == 3'd2) ? uc_b_u[1] : uc_b_u[0];
   wire        uc_b_contig    = uc_b_valid && !uc_b_pend_commit && !uc_b_has_br &&
                                (d3_start_pc == uc_b_next_pc);
-  wire        uc_b_can_fuse  = d3_fire && d3_pkt_cache && uc_b_contig &&
+  wire        uc_b_can_fuse  = d3_fire && !tf_q && d3_pkt_cache && uc_b_contig &&
                                (d3_n == 3'd1) && (d3_u[0].op == UOP_JCC) &&
                                !d3_u[0].has_base && is_fusable_alu(uc_b_last);
   // Zero-Uop JMP rel Folding: absorb trailing unconditional JMP rel into uc_b_next_pc (0 uops, 0 BR!)
-  wire        uc_b_can_jmp   = d3_fire && d3_pkt_cache && uc_b_contig &&
+  wire        uc_b_can_jmp   = d3_fire && !tf_q && d3_pkt_cache && uc_b_contig &&
                                (d3_n == 3'd1) && (d3_u[0].op == UOP_JMP_REL) &&
                                !(sys_mode && (d3_u[0].imm > cs_limit));
   wire        uc_b_can_app   = d3_fire && d3_pkt_cache && uc_b_contig && !uc_b_can_fuse && !uc_b_can_jmp &&

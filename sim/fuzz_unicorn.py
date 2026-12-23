@@ -1225,6 +1225,12 @@ pm: mov ax, 0x10
     mov word [IDT+0x40*8+4], 0x8E00
     shr eax, 16
     mov word [IDT+0x40*8+6], ax
+    mov eax, isr_db
+    mov word [IDT+1*8], ax
+    mov word [IDT+1*8+2], 8
+    mov word [IDT+1*8+4], 0x8E00
+    shr eax, 16
+    mov word [IDT+1*8+6], ax
     lidt [idtr]
     mov edi, PD
     xor eax, eax
@@ -1276,6 +1282,10 @@ pm: mov ax, 0x10
     push dword IFLAGS
     popfd
     jmp dword 0x08:0x10010
+
+isr_db:                              ; single step (--tf): after every instruction of the program
+    inc dword [cnt]
+    iretd
 
 isr:
     pushad
@@ -1341,9 +1351,9 @@ PT  equ 0x701000
 remap:
 """
 
-def sys_shim(seed, irq=True):
+def sys_shim(seed, irq=True, tf=False):
     rng = random.Random(seed ^ 0x5A5A)
-    head = f"%define RSEED 0x{rng.getrandbits(32) | 1:08x}\n%define DMIN {rng.choice([4, 8, 16, 32, 64])}\n%define IFLAGS {'0x202' if irq else '2'}\n"
+    head = f"%define RSEED 0x{rng.getrandbits(32) | 1:08x}\n%define DMIN {rng.choice([4, 8, 16, 32, 64])}\n%define IFLAGS {(0x202 if irq else 2) | (0x100 if tf else 0)}\n"
     m = []
     if rng.random() < 0.75:                                   # scratch and stack pages anywhere in physical memory
         phys = rng.sample(range(0x900, 0x1000), 18)
@@ -1389,14 +1399,14 @@ def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True, sysmode=False):
         if sysmode:
             shim_f, prog_f = os.path.join(td, "shim"), os.path.join(td, "prog")
             assert asm_text.rstrip().endswith("hlt")
-            for f, s in ((shim_f, sys_shim(seed, cat != "tlb_ways" or seed % 2 == 0)), (prog_f, asm_text.rstrip()[:-3] + "cli\nout 0xF4, al\nhlt\n")):
+            for f, s in ((shim_f, sys_shim(seed, cat != "tlb_ways" or seed % 2 == 0, tf=sysmode == 'tf')), (prog_f, asm_text.rstrip()[:-3] + "cli\nout 0xF4, al\nhlt\n")):
                 open(f + ".asm", "w").write(s)
                 p = subprocess.run(["nasm", "-f", "bin", f + ".asm", "-o", f + ".bin"], capture_output=True, text=True)
                 if p.returncode != 0:
                     print(f"[ASM-ERR] {cat} seed={seed}:\n{p.stderr}")
                     return False, 0
             cmd = [TB, "--sys-mode", "--mode16", "--bin", shim_f + ".bin", "--load", "1000", "--entry", "1000", "--esp", "7000",
-                   "--extra", f"10010:{prog_f}.bin", "--max-cycles", "6000000"] + lat + (["--pipe"] if seed % 4 else [])
+                   "--extra", f"10010:{prog_f}.bin", "--max-cycles", "60000000" if sysmode == 'tf' else "6000000"] + lat + (["--pipe"] if seed % 4 else [])
         else:
             cmd = [TB, "--bin", bin_f, "--load", "10010", "--entry", "10010", "--max-cycles", "900000"] + lat \
                   + (["--pipe"] if cat == "mem_conflict" and seed % 4 else [])
@@ -1435,6 +1445,7 @@ def main():
     ap.add_argument("--seed-base", type=int, default=1000)
     ap.add_argument("--stop-on-fail", action="store_true")
     ap.add_argument("--sys", action="store_true", help="paging, scattered pages and TLB-disturbing interrupts around every program")
+    ap.add_argument("--tf", action="store_true", help="like --sys, and every instruction is single-stepped (EFLAGS.TF)")
     args = ap.parse_args()
 
     cats = list(CATEGORIES.keys()) if args.cat == "all" else [args.cat]
@@ -1454,7 +1465,7 @@ def main():
             seed = args.seed_base + ci * 1000 + s
             rng = random.Random(seed)
             asm = fn(rng)
-            ok, ni = run_one(cat, seed, asm, sysmode=args.sys)
+            ok, ni = run_one(cat, seed, asm, sysmode='tf' if args.tf else args.sys)
             total_tests += 1
             total_insns += ni
             c_insns += ni
