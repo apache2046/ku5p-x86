@@ -4,6 +4,7 @@ With the direct cable the link goes down when the FPGA is configured: wait until
 import os; os.chdir('/tmp/ku5/board/')
 import subprocess, sys, time
 sys.path.insert(0, '.'); from hostip import hostip
+from netup import BOARD, IF, linked, way
 W = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude'; PROBE = W + '/tools/ku5_jtag_probe.py'; A = sys.argv[1:]; bit = A.pop(0); assert os.path.exists(bit), bit; img = None; put = []
 def run(*a): return subprocess.run(a, capture_output=True, text=True)
 class Tee:
@@ -31,8 +32,7 @@ for i in range(4):
     while time.time() - t0 < 30:
         o = run('ifconfig', 'en13').stdout
         if '1000baseT' in o and 'inet ' in o:
-            subprocess.run(['ping', '-c', '1', '-t', '1', '10.10.23.246'], capture_output=True)
-            if 'incomplete' not in run('arp', '-n', '10.10.23.246').stdout: ok = True; break
+            if way(BOARD) == IF and linked(): ok = True; break          # (the route comes a little later than the address)
         time.sleep(0.5)
     print(f'link {"1000 Mbit/s" if ok else o.split("media:")[-1].split(chr(10))[0]} after {time.time() - t0:.0f} s')
     if not ok: continue

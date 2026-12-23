@@ -8,6 +8,6 @@ J = [x for x in [('gdi16', '\\gdichk 1500 \\r_gdi16.txt', 26), ('gdi32', '\\gdic
 for n, c, w in J:
     subprocess.run([PY, '-B', 'opendos.py'], capture_output=True); b.click(400, 250); time.sleep(0.4); b.type('d:\ncls\n' + c + '\n', 0.03); time.sleep(w); b.snap(f'fc_{n}.png')
 time.sleep(4); F = [{'gdi16': 'R_GDI16.TXT', 'gdi32': 'R_GDI32.TXT', 'gdi6416': 'R_GDI64.TXT', 'gdi1024': 'R_GDI10.TXT', 'vgawr': 'R_VGAWR.TXT'}[x[0]] for x in J]
-print(subprocess.run([PY, '-B', 'peek.py', *F], capture_output=True, text=True).stdout[-6000:])
+print(subprocess.run([PY, '-B', 'gfile.py', *F, '--to', 'resapps'], capture_output=True, text=True).stdout[-6000:])
 for (n, _, _), f in zip(J, F):
     if os.path.exists('resapps/' + f): os.replace('resapps/' + f, f'res64/{tag}_{n}.txt')
