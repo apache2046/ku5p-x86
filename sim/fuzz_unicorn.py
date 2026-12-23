@@ -1171,6 +1171,56 @@ def gen_smc_storm(rng):
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Category: smc_hot. Loops that change their own code in every pass, as the software renderers of the 1990s do with constants, opcodes and jumps of their
+# inner loops: just before the changed instruction, far away from it, in several lines of code at once, in few places or in more than the micro-op cache's
+# list of changing code can hold; instructions and groups of micro-ops that reach from one line into the next one, instructions with many prefixes.
+# ---------------------------------------------------------------------------
+def gen_smc_hot(rng):
+    lines = emit_header(rng, init_scratch=True); r32 = lambda: f"0x{rng.getrandbits(32):08x}"
+    lines += ["mov dword [0x21f20], 0x0d2d3505", "mov dword [0x21f24], 0x3e66", f"mov eax, {r32()}", f"mov ebx, 0x{rng.getrandbits(32) | 1:08x}"]          # opcodes: ADD, XOR, SUB, OR EAX, imm32
+    for lp in range(rng.randint(1, 3)):
+        n = rng.choice([4, 8, 14, 30, 60, 110]); F, body = [], []; dense = rng.random() < 0.35
+        for i in range(n):
+            k, f = rng.random(), f".f{lp}_{i}"
+            if dense and k < 0.75: body.append([f"times {rng.randrange(1, 12)} {rng.choice(['inc eax', 'inc eax', 'dec ebx', 'cwde'])}"]); continue
+            # the next item reaches from one line of code into the next one
+            def reach(r):                                                   # the next item starts r bytes before the end of a line, usually as the target of a jump
+                j = rng.random() < 0.7
+                body.append([f"times ({32 - r - (2 if j else 0)} - (($ - $$ + 16) & 31)) & 31 nop"] + ([f"jmp short .g{lp}_{len(body)}", f".g{lp}_{len(body)}:"] if j else []))
+            if rng.random() < 0.25: reach(rng.randrange(1, 6))
+            if rng.random() < 0.10:                                                                                        # one of several prefixes changes: 16 or 32 bits
+                a, b = rng.randrange(2, 5), rng.randrange(1, 4)
+                if rng.random() < 0.8: reach(a + 1 + rng.randrange(0, b + 1))
+                body.append([f"times {a} db 0x{rng.choice([0x2e, 0x3e]):02x}", f"{f}: db 0x{rng.choice([0x66, 0x3e]):02x}", f"times {b} db 0x36", f"db 0xC1, 0xC0, {rng.randrange(1, 15)}"]); F.append((f, "p"))
+            elif k < 0.18:   body.append([f"db 0x{rng.choice([0x05, 0x35, 0x2D]):02x}", f"{f}: dd {r32()}"]); F.append((f, "d"))
+            elif k < 0.28: body.append([f"db 0x83, 0x{rng.choice([0xC0, 0xF0, 0xE8]):02x}", f"{f}: db {rng.randrange(256)}"]); F.append((f, "b"))
+            elif k < 0.38: body.append([f"{f}: db 0x05", f"dd {r32()}"]); F.append((f, "o"))
+            elif k < 0.48: body.append([f"test eax, {1 << rng.randrange(12)}", "db 0x74", f"{f}: db {rng.choice([0, 5])}", "db 0x35", f"dd {r32()}"]); F.append((f, "j"))
+            elif k < 0.56: body.append([f"db {rng.choice(['0x66, 0x66, 0x66', '0x2e, 0x3e, 0x66', '0x66, 0x66, 0x66, 0x66, 0x66'])}, 0x05", f"{f}: dw {rng.getrandbits(16)}"]); F.append((f, "w"))
+            elif k < 0.66: body.append(["db 0x8D, 0x84, 0x18", f"{f}: dd {r32()}"]); F.append((f, "d"))                          # lea eax, [eax+ebx+disp32]
+            elif k < 0.86: body.append([rng.choice(["rol eax, 5", "xor eax, ebx", "lea eax, [eax*8+eax]", "add [0x2000c], eax", "xor eax, [0x20010]", "inc eax", "bswap eax", "neg eax"])])
+            else:          body.append([f"times {rng.randrange(1, 14)} nop"])
+        if not F: continue
+        hot = rng.sample(F, min(len(F), rng.choice([1, 1, 2, 3, 6, 12, 40])))
+        for f, k in hot:
+            c = ["imul ebx, ebx, 0x01000193", "add ebx, 0x3039"] if rng.random() < 0.8 else []; d = f"[{f}]"
+            if rng.random() < 0.4: c += [f"mov edi, {f}"] + ["lea edi, [edi+0]"] * (rng.randrange(20) if rng.random() < 0.5 else 0); d = "[edi]"
+            at = lambda o: d[:-1] + f"+{o}]"
+            if k == "d":   c += rng.choice([[f"mov {d}, ebx"], [f"mov {d}, ebx"], [f"xor {d}, ebx"], [f"mov {at(1)}, bx"], [f"mov {at(3)}, bl"], [f"mov {d}, bx", f"mov {at(2)}, bx"]])
+            elif k == "b": c += [f"mov {d}, bl"]
+            elif k == "w": c += [f"mov {d}, bx"]
+            elif k == "p": c += ["mov edx, ebx", "shr edx, 11", "and edx, 1", "mov dl, [0x21f24+edx]", f"mov {d}, dl"]
+            elif k == "o": c += ["mov edx, ebx", "shr edx, 13", "and edx, 3", "mov dl, [0x21f20+edx]", f"mov {d}, dl"]
+            else:          c += ["mov edx, ebx", "shr edx, 9", "and edx, 1", "lea edx, [edx*4+edx]", f"mov {d}, dl"]
+            pos = [i for i, b in enumerate(body) if any(x.startswith(f + ":") for x in b)][0]
+            body.insert(max(0, pos - rng.randrange(4)) if rng.random() < 0.4 else rng.randrange(len(body) + 1), c)
+        lines += [f"times {rng.randrange(32)} nop", f"mov dword [0x21f00], {min(rng.choice([12, 40, 120]), 9000 // len(body))}", f".l{lp}:"] + [x for b in body for x in b] + ["dec dword [0x21f00]", f"jnz .l{lp}"]
+    lines += [f"mov [0x{SCRATCH_BASE:x}], eax", f"mov [0x{SCRATCH_BASE + 4:x}], ebx", "xor edx, edx", "xor edi, edi"]
+    lines += emit_epilogue_hash(8)
+    return "\n".join(lines)
+
+
 CATEGORIES = {
     "int_alu":         (gen_int_alu,         45),
     "mul_div":         (gen_muldiv,          35),
@@ -1186,6 +1236,7 @@ CATEGORIES = {
     "mmx":             (gen_mmx,             60),
     "tlb_ways":        (gen_tlb_ways,        60),
     "smc_storm":       (gen_smc_storm,       80),
+    "smc_hot":         (gen_smc_hot,         60),
 }
 
 # ---------------------------------------------------------------------------

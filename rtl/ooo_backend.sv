@@ -179,6 +179,7 @@ module ooo_backend #(
   input  logic                             mem_viol_valid,
   input  logic [x86_k62_pkg::ROB_BITS-1:0] mem_viol_rob,
   input  logic                             smc_inval_in,
+  input  logic                             smc_hot_in,        // the written line is marked: nothing of it in the micro-op cache
   input  logic                             l1d_busy_in,
   input  logic                             ld_wake_v,
   input  logic [x86_k62_pkg::PRF_BITS-1:0] ld_wake_prd,
@@ -1142,6 +1143,7 @@ module ooo_backend #(
   logic [1:0]           smc_wait_cnt;
   logic [31:0]          smc_redir_pc_q;
   logic                 smc_inval_pend_q;
+  logic                 smc_hot_q;
   logic                 mid_insn_q;
   // A device read cannot be taken back: once it has left for the bus its instruction counts as begun and retires before an interrupt is taken
   // or changed code is fetched again; otherwise the instruction would start again and read the device twice.
@@ -1158,7 +1160,8 @@ module ooo_backend #(
   logic [ROB_BITS-1:0]  mem_viol_rob_q;
   wire                  smc_flush_fire = (smc_st == SMC_SNOOP) && (smc_wait_cnt == 2'd0);
   assign                smc_full_flush_out   = smc_flush_q;
-  assign                smc_uc_inval_out     = (smc_st == SMC_SNOOP) || sys_inval_uc_q || init_we;
+  // The snoops of the drained stores have arrived in the last clock of SMC_SNOOP. A store into an unmarked line has wiped the micro-op cache itself.
+  assign                smc_uc_inval_out     = (smc_flush_fire && !smc_hot_q) || sys_inval_uc_q || init_we;
   assign                uc_ctx_switch_out    = uc_ctx_sw_q;
   assign                bpu_mode_flush_out   = sys_mode_flush_q;
   assign                bpu_arch_restore_out = smc_flush_q || sys_flush_q;
@@ -3508,6 +3511,7 @@ module ooo_backend #(
       smc_wait_cnt       <= 2'd0;
       smc_redir_pc_q     <= 32'd0;
       smc_inval_pend_q   <= 1'b0;
+      smc_hot_q          <= 1'b0;
       mid_insn_q         <= 1'b0;
       smc_insn_pend_q    <= 1'b0;
       smc_flush_q        <= 1'b0;
@@ -3883,8 +3887,10 @@ module ooo_backend #(
       smc_insn_pend_q <= smc_flush_q ? 1'b0 : ret_next_smc_insn;
       if (sys_u_flush_fire || init_we) begin
         smc_inval_pend_q <= 1'b0;
+        smc_hot_q        <= 1'b0;
         smc_st           <= SMC_IDLE;
       end else begin
+        smc_hot_q <= smc_hot_in || (smc_hot_q && !smc_flush_fire);
         if (((smc_inval_in && (!sys_u_in_flight || sys_u_is_temp_io_q)) || ret_smc_defer_inval) &&
             (smc_st != SMC_DRAIN))
           smc_inval_pend_q <= 1'b1;

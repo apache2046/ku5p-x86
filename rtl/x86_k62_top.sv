@@ -236,6 +236,7 @@ module x86_k62_top #(
   logic [31:0]        l1i_f2_addr;
   logic               l1i_miss_busy;
   logic               smc_inval_pulse, l1i_evict_inval;
+  logic               smc_hot_pulse, l1i_f2_hot;   // stores into marked lines (code that is changed again and again)
   logic [3:0]         l1i_meta_we;
   logic               l1i_miss_active, uc_cam_evict_inval, ev_snoop_hit, lsu_sq_hits_ic;
   logic [8:0]         l1i_meta_wi;
@@ -795,6 +796,8 @@ module x86_k62_top #(
     .snoop_valid(smc_snoop_valid),
     .snoop_line_addr(smc_snoop_line_addr),
     .smc_inval_pulse(smc_inval_pulse),
+    .smc_hot_pulse(smc_hot_pulse),
+    .f2_hot(l1i_f2_hot),
     .evict_inval_pulse(l1i_evict_inval),
     .meta_we_out(l1i_meta_we),
     .meta_wi_out(l1i_meta_wi),
@@ -1147,8 +1150,10 @@ module x86_k62_top #(
     .l1i_f2_hit(l1i_f2_hit),
     .l1i_f2_line(l1i_f2_line),
     .l1i_f2_addr(l1i_f2_addr),
+    .l1i_f2_hot(l1i_f2_hot),
     .l1i_miss_busy(l1i_miss_busy),
     .smc_inval(smc_any_snoop_pulse || smc_uc_inval),
+    .smc_hot_inval(smc_hot_pulse),
     .uc_evict_inval(uc_cam_evict_inval),
     .ctx_switch(uc_ctx_switch),
     .bpu_ctx_gen(bpu_ctx_gen),
@@ -1278,7 +1283,8 @@ module x86_k62_top #(
     .viol_chk_rob(viol_chk_rob),
     .mem_viol_valid(mem_viol_valid),
     .mem_viol_rob(mem_viol_rob),
-    .smc_inval_in(smc_any_snoop_pulse || sq_smc_inval),
+    .smc_inval_in(smc_any_snoop_pulse || smc_hot_pulse || sq_smc_inval),
+    .smc_hot_in(smc_hot_pulse),
     .l1d_busy_in(l1d_quiet_busy || lsu_mmio_busy || dma_req || dma_grant_q || mmu_hold_l1d || (sm_st_q != SM_IDLE)),
     .ld_wake_v(ld_wake_v),
     .ld_wake_prd(ld_wake_prd),

@@ -60,8 +60,10 @@ module fetch_decode #(
   input  logic                             l1i_f2_hit,
   input  logic [255:0]                     l1i_f2_line,
   input  logic [31:0]                      l1i_f2_addr,
+  input  logic                             l1i_f2_hot,    // changing code
   input  logic                             l1i_miss_busy,
   input  logic                             smc_inval,
+  input  logic                             smc_hot_inval, // a store into a line with changing code
   input  logic                             uc_evict_inval,
   input  logic                             ctx_switch,       // sys_unit finished with a flush: code context may differ
 
@@ -123,6 +125,7 @@ module fetch_decode #(
     logic [31:0]      fetch_pc;     // F1 chunk PC for FTB training
     logic             pred_taken;
     logic [31:0]      pred_target;
+    logic             hot;          // from a line with changing code
   } fb_entry_t;
 
   fb_entry_t  fb_q [0:3];
@@ -140,6 +143,7 @@ module fetch_decode #(
     logic [31:0] fetch_pc;
     logic        pred_taken;
     logic [31:0] pred_target;
+    logic        hot;
   } cm_store_t;
 
   typedef struct packed {
@@ -149,6 +153,7 @@ module fetch_decode #(
     logic [31:0] fetch_pc;
     logic        pred_taken;
     logic [31:0] pred_target;
+    logic        hot;
   } cm_entry_t;
 
   logic [31:0][7:0] ibuf_b;
@@ -177,6 +182,7 @@ module fetch_decode #(
     logic        has_f2;
     logic [2:0]  seg;
     logic [31:0] orig_pc;
+    logic        hot;
   } pfx_acc_t;
   pfx_acc_t         d1_pfx_acc_q;
   cm_store_t        cm [0:3];
@@ -251,13 +257,16 @@ module fetch_decode #(
   localparam int UC_GEN_W = 7;
   logic [UC_GEN_W-1:0] uc_gen;
   logic                uc_ctx_dirty, uc_scrub_start;
+  logic                uc_list_ovf;             // more places with changing code than the list holds: the next change wipes everything
+  wire                 uc_wipe = smc_inval || uc_evict_inval || (smc_hot_inval && uc_list_ovf);
+  logic                d3_hot_q, uc_b_hot, uc_c_hot;
   wire  [70:0] uc_ctx_key = {tf_mode, seg_base_cs, cs_limit, cs_d_mode, ss_b_mode, vm_mode, tsc_trap, fpu_trap_nm, fpu_trap_fwait};
   wire  [4:0]  uc_ctx_idx = seg_base_cs[8:4] ^ seg_base_cs[13:9] ^ seg_base_cs[18:14] ^ seg_base_cs[23:19] ^
                             {cs_limit[13:12], cs_d_mode, ss_b_mode, vm_mode ^ fpu_trap_nm ^ tf_mode};
   uc_ctx #(.GEN_W(UC_GEN_W), .CTX_BITS(5), .KEY_W(71)) u_ctx (
     .clk         (clk),
     .rst         (rst),
-    .hard_inval  (smc_inval || uc_evict_inval),
+    .hard_inval  (uc_wipe),
     .ctx_switch  (ctx_switch),
     .uc_fill     (uc_wr_en),
     .key_in      (uc_ctx_key),
@@ -288,7 +297,11 @@ module fetch_decode #(
   uop_cache #(.UC_BITS(UC_BITS), .GEN_W(UC_GEN_W)) u_uc (
     .clk           (clk),
     .rst           (rst),
-    .smc_inval     (smc_inval || uc_evict_inval),
+    .smc_inval     (uc_inval_any),
+    .list_reset    (uc_wipe),
+    .list_clear    (smc_hot_inval && !uc_list_ovf),
+    .list_ovf      (uc_list_ovf),
+    .wr_hot        (uc_c_hot),
     .gen           (uc_gen),
     .scrub_start   (uc_scrub_start),
     .f1_read_en    (uc_f1_read_en),
@@ -409,6 +422,7 @@ module fetch_decode #(
     f2_new.fetch_pc    = f2_meta_pc;
     f2_new.pred_taken  = f2_meta_pred_taken;
     f2_new.pred_target = f2_meta_pred_target;
+    f2_new.hot         = l1i_f2_hot;
   end
 
   // --------------------------------------------------------------------------
@@ -564,6 +578,10 @@ module fetch_decode #(
                                             : (d2_bpu_active && d2_br.br_valid);
   assign bpu_d_snap_req       = uc_f2_valid ? (!redirect_valid && uc_f2_has_br)
                                             : (d2_bpu_active && (d2_br.br_valid || (d2_p0.valid && (d2_p0.pfx_rep || d2_p0.pfx_f2))));
+  // The group in D2 has bytes of a line with changing code
+  wire   [5:0] d2_rem01       = {1'b0, d2_br.c0.rem} + {1'b0, d2_br.c1.rem};
+  logic  d2_pfx_hot_q;
+  wire   d2_hot_c             = d2_pfx_hot_q || d2_br.c0.hot || ((d2_br.consumed > d2_br.c0.rem) && d2_br.c1.hot) || (({1'b0, d2_br.consumed} > d2_rem01) && d2_br.c2.hot);
   assign bpu_d_ftb_ok         = uc_f2_valid ? 1'b0 : (d2_br.consumed != 5'd0);
   assign bpu_d_ftb_clear      = uc_f2_valid ? 1'b0 : (d2_bpu_active && (d2_br.false_ftb_trunc || d2_false_ftb_nonbr));
   assign bpu_d_br_pc          = uc_f2_valid ? uc_f2_br_pc          : d2_br_pc_w;
@@ -585,7 +603,7 @@ module fetch_decode #(
   wire [31:0] uc_override_pc  = bpu_d_pred_taken ? bpu_d_pred_target : uc_f2_fall_pc;
 
   // 1-cycle registered UC prediction update from pure FFs (cuts u_bpu/u_scl1 -> u_uc LUTRAM!)
-  assign uc_pred_upd_en  = uc_upd_en_q && !uc_wr_en && !smc_inval && !uc_evict_inval && !redirect_valid;
+  assign uc_pred_upd_en  = uc_upd_en_q && !uc_wr_en && !smc_inval && !uc_evict_inval && !smc_hot_inval && !redirect_valid;
   assign uc_pred_upd_idx = uc_upd_idx_q;
   assign uc_pred_upd_tkn = d3_bpu_tkn;
   assign uc_pred_upd_tgt = d3_bpu_tgt;
@@ -1299,13 +1317,13 @@ module fetch_decode #(
                                !(sys_mode && (d3_u[0].imm > cs_limit));
   wire        uc_b_can_app   = d3_fire && d3_pkt_cache && uc_b_contig && !uc_b_can_fuse && !uc_b_can_jmp &&
                                ({1'b0, uc_b_cnt} + {1'b0, d3_n} <= 4'd4);
-  wire        uc_inval_any   = smc_inval || uc_evict_inval;
+  wire        uc_inval_any   = smc_inval || uc_evict_inval || smc_hot_inval;
   // Pure-FF commit enable (NO dec_want_uc -> cuts f1_pc -> mmu_if_utlb_hit -> uc_c_u/CE path!)
   wire        uc_b_do_commit = !rst && !redirect_valid && !uc_inval_any && !uc_f2_valid && uc_b_valid &&
                                (uc_b_pend_commit ||
                                 (d3_fire && !uc_b_can_fuse && !uc_b_can_jmp && !uc_b_can_app));
   // 1-cycle pure-FF commit stage -> 1-LUT u_uc write enable!
-  assign      uc_wr_en       = !rst && !redirect_valid && !smc_inval && !uc_evict_inval && !uc_f2_valid && uc_c_valid && !uc_ctx_dirty;
+  assign      uc_wr_en       = !rst && !redirect_valid && !uc_inval_any && !uc_f2_valid && uc_c_valid && !uc_ctx_dirty;
 
   // Mode Switch & F1 Request Gating (UC_MODE vs DEC_MODE; seamless re-entry when pipe already empty!)
   wire if_tlb_ok      = !pg_en || mmu_if_utlb_hit;
@@ -1563,7 +1581,7 @@ module fetch_decode #(
       ibuf_cnt             <= 6'd0;
       ibuf_pc              <= entry_pc;
       ibuf_has_taken       <= 1'b0;
-      d1_pfx_acc_q         <= '{active: 1'b0, has_66: 1'b0, has_67: 1'b0, has_f3: 1'b0, has_f2: 1'b0, seg: 3'd7, orig_pc: 32'd0};
+      d1_pfx_acc_q         <= '{active: 1'b0, has_66: 1'b0, has_67: 1'b0, has_f3: 1'b0, has_f2: 1'b0, seg: 3'd7, orig_pc: 32'd0, hot: 1'b0};
       cm_head              <= 2'd0;
       cm_tail              <= 2'd0;
       cm_cnt               <= 3'd0;
@@ -1628,7 +1646,7 @@ module fetch_decode #(
       d2_no_uc_q       <= 1'b0;
       ibuf_cnt         <= 6'd0;
       ibuf_has_taken   <= 1'b0;
-      d1_pfx_acc_q     <= '{active: 1'b0, has_66: 1'b0, has_67: 1'b0, has_f3: 1'b0, has_f2: 1'b0, seg: 3'd7, orig_pc: 32'd0};
+      d1_pfx_acc_q     <= '{active: 1'b0, has_66: 1'b0, has_67: 1'b0, has_f3: 1'b0, has_f2: 1'b0, seg: 3'd7, orig_pc: 32'd0, hot: 1'b0};
       cm_head          <= 2'd0;
       cm_tail          <= 2'd0;
       cm_cnt           <= 3'd0;
@@ -1680,7 +1698,7 @@ module fetch_decode #(
       end
 
       // 1-cycle registered UC prediction update capture (pure FF -> zero u_bpu -> u_uc path!)
-      uc_upd_en_q  <= !smc_inval && !uc_evict_inval && uc_f2_valid && uc_f2_has_br && uc_f2_br_is_ind;
+      uc_upd_en_q  <= !uc_inval_any && uc_f2_valid && uc_f2_has_br && uc_f2_br_is_ind;
       uc_upd_idx_q <= uc_f2_idx;
 
       // ---- 2. UC_F2 / D2a -> D2b Latch (`uc_f2_valid` and `d2_p0.valid` mutually exclusive!) ----
@@ -1710,6 +1728,7 @@ module fetch_decode #(
         d3_cache_ok <= d2_p0.valid && !d2_emit_hi && !d2_needs_hi &&
                        !d2_is_ucode && !d2_df_str && !d2_no_uc_q && !uc_inval_any &&
                        !d2_p0.pfx_rep && !d2_p0.pfx_f2 && !d2_br.false_ftb_trunc;
+        d3_hot_q    <= d2_hot_c;
         d3_start_pc <= d2_p0.pc;
         d3_end_pc   <= d2_p1.valid ? d2_p1.next_pc : d2_p0.next_pc;
         d3_br_cond  <= d2_br.is_cond;
@@ -1766,6 +1785,7 @@ module fetch_decode #(
         uc_c_cnt      <= uc_b_cnt;
         for (int k = 0; k < 4; k++) uc_c_u[k] <= uc_dfe[k];
         uc_c_has_br   <= uc_b_has_br;
+        uc_c_hot      <= uc_b_hot;
         uc_c_xpg      <= uc_b_xpg;
         uc_c_br_cond  <= uc_b_br_cond;
         uc_c_br_call  <= uc_b_br_call;
@@ -1775,7 +1795,7 @@ module fetch_decode #(
         uc_c_jmp_fold <= uc_b_jmp_fold;
       end
 
-      if (smc_inval || uc_evict_inval || uc_f2_valid || uc_bpu_override || (dec_want_uc && dec_pipe_empty)) begin
+      if (uc_inval_any || uc_f2_valid || uc_bpu_override || (dec_want_uc && dec_pipe_empty)) begin
         uc_b_valid       <= 1'b0;
         uc_b_pend_commit <= 1'b0;
         uc_b_jmp_fold    <= 1'b0;
@@ -1846,6 +1866,7 @@ module fetch_decode #(
         uc_b_jmp_fold    <= 1'b0;
       end
 
+      if (d3_fire && d3_pkt_cache) uc_b_hot <= d3_hot_q || ((uc_b_can_fuse || uc_b_can_jmp || uc_b_can_app) && uc_b_hot);
       if (d3_fire && d3_pkt_cache)
         uc_b_xpg <= d3_xpg_w || ((uc_b_can_fuse || uc_b_can_jmp || uc_b_can_app) && (uc_b_xpg || (d3_lin_lo == 12'd0)));
 
@@ -1907,15 +1928,18 @@ module fetch_decode #(
         d2_br.c0              <= '{rem: cm_rem0_q, off: cm_off0_q, len: cm[cm_head].len,
                                    fetch_pc: cm[cm_head].fetch_pc,
                                    pred_taken: cm[cm_head].pred_taken,
-                                   pred_target: cm[cm_head].pred_target};
+                                   pred_target: cm[cm_head].pred_target,
+                                   hot: cm[cm_head].hot};
         d2_br.c1              <= '{rem: cm[cm_head + 2'd1].len, off: 4'd0, len: cm[cm_head + 2'd1].len,
                                    fetch_pc: cm[cm_head + 2'd1].fetch_pc,
                                    pred_taken: cm[cm_head + 2'd1].pred_taken,
-                                   pred_target: cm[cm_head + 2'd1].pred_target};
+                                   pred_target: cm[cm_head + 2'd1].pred_target,
+                                   hot: cm[cm_head + 2'd1].hot};
         d2_br.c2              <= '{rem: cm[cm_head + 2'd2].len, off: 4'd0, len: cm[cm_head + 2'd2].len,
                                    fetch_pc: cm[cm_head + 2'd2].fetch_pc,
                                    pred_taken: cm[cm_head + 2'd2].pred_taken,
-                                   pred_target: cm[cm_head + 2'd2].pred_target};
+                                   pred_target: cm[cm_head + 2'd2].pred_target,
+                                   hot: cm[cm_head + 2'd2].hot};
         d2_br.trunc_pc        <= d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc;
         d2_br.trunc_fpc       <= last_cm_fpc;
         d2_br.br_rel          <= s0_brel;
@@ -1926,6 +1950,7 @@ module fetch_decode #(
 
         d2_p0.valid        <= !d2_redirect && d1_v0;
         d2_no_uc_q         <= (!d2_redirect && d1_v0) ? (uc_inval_any || ibuf_no_uc_q) : 1'b0;
+        d2_pfx_hot_q       <= d1_pfx_acc_q.hot;
         d2_p0.pc           <= d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc;
         d2_p0.next_pc      <= d1_pc0_next;
         d2_p0.pfx_66       <= s0_p66;
@@ -2022,7 +2047,7 @@ module fetch_decode #(
         ibuf_no_uc_q         <= 1'b0;
         ibuf_cnt             <= 6'd0;
         ibuf_has_taken       <= 1'b0;
-        d1_pfx_acc_q         <= '{active: 1'b0, has_66: 1'b0, has_67: 1'b0, has_f3: 1'b0, has_f2: 1'b0, seg: 3'd7, orig_pc: 32'd0};
+        d1_pfx_acc_q         <= '{active: 1'b0, has_66: 1'b0, has_67: 1'b0, has_f3: 1'b0, has_f2: 1'b0, seg: 3'd7, orig_pc: 32'd0, hot: 1'b0};
         cm_head              <= 2'd0;
         cm_tail              <= 2'd0;
         cm_cnt               <= 3'd0;
@@ -2078,10 +2103,11 @@ module fetch_decode #(
             d1_pfx_acc_q.has_67  <= d1_pfx_acc_q.has_67 || ib_p67[0] || ib_p67[1];
             d1_pfx_acc_q.has_f3  <= d1_pfx_acc_q.has_f3 || ib_pf3[0] || ib_pf3[1];
             d1_pfx_acc_q.has_f2  <= d1_pfx_acc_q.has_f2 || ib_pf2[0] || ib_pf2[1];
+            d1_pfx_acc_q.hot     <= d1_pfx_acc_q.hot || cm[cm_head].hot || ((cm_cnt > 3'd1) && cm[cm_head + 2'd1].hot);
             if (ib_pseg[1] != 3'd7)      d1_pfx_acc_q.seg <= ib_pseg[1];
             else if (ib_pseg[0] != 3'd7) d1_pfx_acc_q.seg <= ib_pseg[0];
           end else if (d1_adv) begin
-            d1_pfx_acc_q <= '{active: 1'b0, has_66: 1'b0, has_67: 1'b0, has_f3: 1'b0, has_f2: 1'b0, seg: 3'd7, orig_pc: 32'd0};
+            d1_pfx_acc_q <= '{active: 1'b0, has_66: 1'b0, has_67: 1'b0, has_f3: 1'b0, has_f2: 1'b0, seg: 3'd7, orig_pc: 32'd0, hot: 1'b0};
           end
         end
 
@@ -2126,7 +2152,7 @@ module fetch_decode #(
           ibuf_0f[15:0]   <= f2_new.is_0f;
           ibuf_mrm[15:0]  <= f2_new.mrm_1b;
           cm[cm_tail]     <= '{len: f2_new.len, fetch_pc: f2_new.fetch_pc,
-                               pred_taken: f2_new.pred_taken, pred_target: f2_new.pred_target};
+                               pred_taken: f2_new.pred_taken, pred_target: f2_new.pred_target, hot: f2_new.hot};
           cm_rem0_q       <= f2_new.len;
           cm_off0_q       <= 4'd0;
         end else begin
@@ -2138,10 +2164,10 @@ module fetch_decode #(
           cm_off0_q <= cm_off0_lut[d1_sh_cm];
           if (cm_cnt < 3'd4)
             cm[cm_tail]        <= '{len: fh.len, fetch_pc: fh.fetch_pc,
-                                    pred_taken: fh.pred_taken, pred_target: fh.pred_target};
+                                    pred_taken: fh.pred_taken, pred_target: fh.pred_target, hot: fh.hot};
           if (cm_cnt < 3'd3)
             cm[cm_tail + 2'd1] <= '{len: fh1.len, fetch_pc: fh1.fetch_pc,
-                                    pred_taken: fh1.pred_taken, pred_target: fh1.pred_target};
+                                    pred_taken: fh1.pred_taken, pred_target: fh1.pred_target, hot: fh1.hot};
         end
       end
     end

@@ -354,5 +354,50 @@
     "if (draw && !(op == 3'd1 && cmd[3] && cmd[2] && sy == 0)) begin"
    ]
   ]
+ },
+ {
+  "name": "changed_code_mark_without_wipe",
+  "bug": "a line of changing code gets its mark without the wipe of the micro-op cache (never in a bitstream)",
+  "fixed": "smc",
+  "tests": [
+   "smc_hot_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1i_cache.sv",
+    "  wire                sn_hot   = hot_m[sn_hidx];\n",
+    "  wire                sn_hot   = hot_m[sn_hidx] || cand_m[sn_hidx];\n"
+   ]
+  ]
+ },
+ {
+  "name": "changed_code_list_overflow",
+  "bug": "more places with changing code than the list of the micro-op cache holds: the rest stays in the cache (never in a bitstream)",
+  "fixed": "smc",
+  "tests": [
+   "smc_hot_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "(smc_hot_inval && uc_list_ovf);",
+    "1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "changed_code_in_the_pipeline",
+  "bug": "micro-ops decoded before the change go into the micro-op cache behind it (never in a bitstream)",
+  "fixed": "smc",
+  "tests": [
+   "smc_storm_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "  wire        uc_inval_any   = smc_inval || uc_evict_inval || smc_hot_inval;\n",
+    "  wire        uc_inval_any   = smc_inval || uc_evict_inval;\n"
+   ]
+  ]
  }
 ]
