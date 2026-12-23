@@ -361,6 +361,8 @@ module ooo_backend #(
   input  logic [63:0]                      sys_tsc_in,
   input  logic                             sys_int_shadow,
   input  logic                             sys_intr_ready,
+  input  logic                             sys_tf,          // EFLAGS.TF
+  input  logic                             sys_ss_ld,       // the instruction the system unit has just finished loaded SS
   input  logic [31:0]                      sys_io_in_data,
   input  logic                             sys_wb_gpr_we,
   input  logic [2:0]                       sys_wb_gpr_idx,
@@ -1183,6 +1185,11 @@ module ooo_backend #(
   logic        mmio_rob_head_v_q;
   logic [ROB_BITS-1:0] mmio_rob_head_q;
   logic        step_done_q, step_hit_next_c;
+  // Single step (EFLAGS.TF): an instruction that began with TF = 1 is followed by vector 1 with the address of the next one, before any
+  // interrupt. Not after a load of SS.
+  logic        tf_arm_q;                   // TF was set when the instruction at the head began
+  logic        ss_pend_q;                  // it has finished: vector 1 is due
+  wire         intr_rdy = sys_intr_ready || ss_pend_q;
   logic [1:0]  scan_exc_code_q;
   logic [ROB_BITS-1:0] scan_exc_rob_q;
   // Split 1W1R Distributed LUTRAMs for TLB-miss VA (saves ~3,000 LUTs + 2,048 FFs vs 64x32b FF mux!)
@@ -1896,7 +1903,7 @@ module ooo_backend #(
                             (smc_st == SMC_IDLE) && !sys_u_in_flight &&
                             !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !mmu_if_pf_pulse &&
                             (rob_cnt != '0) && rob_h0_valid &&
-                            ((sys_mode && sys_intr_ready && !begun_insn && !in_atomic_ret_q && !sys_h0_committed_se) ||
+                            ((sys_mode && intr_rdy && !begun_insn && !in_atomic_ret_q && !sys_h0_committed_se) ||
                              (sys_mode && (rob_h0_exc || scan_exc_q) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) ||
                              (sys_mode && !rob_h0_done && (rob_h0.op == UOP_FAULT) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) ||
                              (((rob_h0.is_sys && !rob_h0_done && sys_h0_is_u_sys) || rob_h0_seg_slow) && sys_h0_srdy && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))));
@@ -1925,7 +1932,7 @@ module ooo_backend #(
                        !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !mmu_if_pf_pulse &&
                        sq_empty && !l1d_busy_in && aux_idle &&
                        !ret_q[0].valid && !ret_q[1].valid && !ret_q[2].valid;
-  wire sys_u_launch_intr  = sys_drain_rdy && sys_mode && sys_intr_ready &&
+  wire sys_u_launch_intr  = sys_drain_rdy && sys_mode && intr_rdy &&
                             !begun_insn && !in_atomic_ret_q && !sys_h0_committed_se &&
                             (rob_cnt != '0) && rob_h0_valid;
   wire mmu_dw_launch      = sys_drain_rdy && !sys_u_launch_intr && sys_mode &&
@@ -1966,7 +1973,7 @@ module ooo_backend #(
                             (!sys_mode
                               ? ((rob_cnt != '0) && rob_valid_v[rob_head[ROB_BITS-1:0]])
                               : ((mmio_h0_undone || scan_undone_v_q) &&
-                                 !(sys_intr_ready && !begun_insn && !in_atomic_ret_q && !sys_h0_committed_se) &&
+                                 !(intr_rdy && !begun_insn && !in_atomic_ret_q && !sys_h0_committed_se) &&
                                  !(rob_h0_exc || scan_exc_q)));
   assign mmio_rob_head    = mmio_rob_head_q;
   assign mmio_rob_head_v  = mmio_rob_head_v_q;
@@ -1991,7 +1998,7 @@ module ooo_backend #(
     if (!halted && !do_flush && !init_we && (smc_st == SMC_IDLE) && !(dbg_step_mode && step_done_q) &&
         (!mem_viol_pend_q || mv_has_older_insn || mid_insn_q) && !sys_wb_pending_q && !sys_q.valid &&
         !ret_q[0].valid && !ret_q[1].valid &&
-        !(sys_mode && sys_intr_ready && !begun_insn && !in_atomic_ret_q) &&
+        !(sys_mode && intr_rdy && !begun_insn && !in_atomic_ret_q) &&
         !sys_u_active_q && !sys_u_req_v_q && !sys_unit_busy && !sys_unit_done &&
         !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !ss_block &&
         (rob_cnt != '0) && rob_h0_valid && rob_h0.is_sys && !rob_h0_done && !sys_h0_is_u_sys && sys_h0_srdy &&
@@ -2043,7 +2050,7 @@ module ooo_backend #(
   end
 
   // Precise ROB-head Memory Ordering Violation / u_sys / Init Flush (reuses Commit RAT rollback!)
-  // Do NOT gate on !rob_h0.is_fused (causes 3-way circular deadlock with sys_intr_ready + mem_viol_pend_q!);
+  // Do NOT gate on !rob_h0.is_fused (causes 3-way circular deadlock with intr_rdy + mem_viol_pend_q!);
   // instead guard !sys_h0_committed_se so committed I/O side effects retire before flushing!
   wire mem_viol_flush_fire  = !halted && !do_flush && !init_we && (smc_st == SMC_IDLE) && !ss_block &&
                               !sys_u_active_q && !sys_u_req_v_q && !sys_unit_busy && !sys_unit_done &&
@@ -3314,7 +3321,7 @@ module ooo_backend #(
     if (!halted && !do_flush && !init_we && !(dbg_step_mode && step_done_q) && (smc_st == SMC_IDLE) &&
         !sys_u_active_q && !sys_u_req_v_q && !sys_unit_busy && !sys_unit_done &&
         !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !ss_block &&
-        !(sys_mode && sys_intr_ready && !begun_insn && !in_atomic_ret_q && !sys_h0_committed_se) &&
+        !(sys_mode && intr_rdy && !begun_insn && !in_atomic_ret_q && !sys_h0_committed_se) &&
         !(sys_mode && (rob_h0_exc || scan_exc_q) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) &&
         (!smc_inval_pend_q || begun_insn || sys_h0_committed_se) &&
         (!mem_viol_valid || mid_insn_q || sys_h0_committed_se) &&
@@ -3395,7 +3402,7 @@ module ooo_backend #(
                     ret_smc_drain_now = 1'b1;
                     ret_smc_redir_pc  = re.next_pc;
                   end
-                end else if (ret_ss_seen_c || smc_inval_pend_q || mem_viol_pend_q || mem_viol_valid || (sys_mode && (sys_intr_ready || sys_int_shadow || rob_sys_v[ridx]))) begin
+                end else if (ret_ss_seen_c || smc_inval_pend_q || mem_viol_pend_q || mem_viol_valid || (sys_mode && (intr_rdy || tf_arm_q || sys_int_shadow || rob_sys_v[ridx]))) begin
                   // Reached clean x86 instruction boundary while async SMC, mem-viol, INTR, shadow, or non-flushing FU_SYS retires
                   cont = 1'b0;
                 end
@@ -3530,6 +3537,8 @@ module ooo_backend #(
       sys_u_req_pf_cr2_q <= 32'd0;
       in_atomic_ret_q    <= 1'b0;
       step_done_q        <= 1'b0;
+      tf_arm_q           <= 1'b0;
+      ss_pend_q          <= 1'b0;
       sys_u_active_q     <= 1'b0;
       sys_u_is_exc_intr_q<= 1'b0;
       sys_u_is_temp_io_q <= 1'b0;
@@ -4285,6 +4294,21 @@ module ooo_backend #(
       end else if (dbg_step_mode && (step_hit_next_c || sys_u_flush_fire)) begin
         step_done_q <= 1'b1;
       end
+      if (init_we) begin
+        tf_arm_q  <= 1'b0;
+        ss_pend_q <= 1'b0;
+      end else begin
+        if (sys_u_req_v_q && (sys_u_req_subop_q == SYS_EXC_TRAP) && (sys_u_req_evec_q == EXC_DB)) ss_pend_q <= 1'b0;   // on its way
+        if (ret_insn_fin_c) begin
+          tf_arm_q <= sys_tf;
+          if (tf_arm_q && !ret_ss_end_c) ss_pend_q <= 1'b1;
+        end
+        if (sys_u_flush_fire) begin                          // an instruction of the system unit, or an exception / interrupt was delivered (TF is 0 then)
+          tf_arm_q  <= sys_tf;
+          ss_pend_q <= tf_arm_q && !sys_u_is_exc_intr_q && !sys_done_faulted && !sys_ss_ld &&
+                       !((sys_u_req_subop_q inside {SYS_INT_SW, SYS_INTO_CHK}) && !sys_tf);
+        end
+      end
       if (do_flush || init_we) begin
         in_atomic_ret_q <= 1'b0;
       end else if (ret_cnt != 2'd0) begin
@@ -4326,9 +4350,9 @@ module ooo_backend #(
         sys_u_req_imm_q     <= {26'd0, SYS_EXC_TRAP};
         sys_u_req_pc_q      <= fe_pf_eip;
         sys_u_req_npc_q     <= fe_pf_eip;
-        sys_u_req_evec_q    <= EXC_PF;
-        sys_u_req_eerr_q    <= mmu_if_pf_err;
-        sys_u_req_ehas_q    <= 1'b1;
+        sys_u_req_evec_q    <= ss_pend_q ? EXC_DB : EXC_PF;      // (the step before it goes first; the page fault comes again)
+        sys_u_req_eerr_q    <= ss_pend_q ? 16'd0 : mmu_if_pf_err;
+        sys_u_req_ehas_q    <= !ss_pend_q;
         sys_u_req_pf_cr2_q  <= fe_pf_straddle ? {mmu_if_pf_cr2[31:12], 12'h000} : mmu_if_pf_cr2;
         sys_u_is_exc_intr_q <= 1'b1;
         sys_u_is_temp_io_q  <= 1'b0;
@@ -4357,9 +4381,9 @@ module ooo_backend #(
         sys_u_req_ehas_q  <= 1'b0;
         sys_u_is_popf_q   <= 1'b0;
         if (sys_u_launch_intr) begin
-          sys_u_req_subop_q   <= SYS_EXT_INTR;
-          sys_u_req_imm_q     <= {26'd0, SYS_EXT_INTR};
-          sys_u_req_evec_q    <= 5'd0;
+          sys_u_req_subop_q   <= ss_pend_q ? SYS_EXC_TRAP : SYS_EXT_INTR;
+          sys_u_req_imm_q     <= {26'd0, ss_pend_q ? SYS_EXC_TRAP : SYS_EXT_INTR};
+          sys_u_req_evec_q    <= ss_pend_q ? EXC_DB : 5'd0;
           sys_u_req_eerr_q    <= 16'd0;
           sys_u_is_exc_intr_q <= 1'b1;
           sys_u_is_temp_io_q  <= 1'b0;

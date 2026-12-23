@@ -151,6 +151,8 @@ module sys_unit #(
   output logic [4:0]            done_fault_vec,
   output logic [15:0]           done_fault_err,
   output logic                  int_shadow_out, // 1 -> inhibit INTR on next 1 insn (STI / MOV SS)
+  output logic                  tf_out,         // EFLAGS.TF
+  output logic                  ss_ld_out,      // the last request loaded SS (no single-step trap behind it)
   output logic                  intr_ready,     // 1 -> unmasked INTR or NMI ready to take!
 
   // Live Architectural System State -> Fetch / Decode / AGU / MMU / TB
@@ -252,6 +254,9 @@ module sys_unit #(
   assign idtr_lim_out   = idtr_lim_q;
   assign tsc_out        = tsc_q;
   assign int_shadow_out = (int_shadow_q != 2'd0);
+  logic ss_ld_q;
+  assign tf_out         = sys_mode && eflags_q[8];
+  assign ss_ld_out      = ss_ld_q;
   assign intr_ready     = sys_mode && (nmi_latched_q || (ext_intr && if_w && (int_shadow_q == 2'd0)));
 
   always_comb begin
@@ -793,6 +798,7 @@ module sys_unit #(
       eflags_q       <= 32'h0000_0002;
       cpl_q          <= 2'd0;
       int_shadow_q   <= 2'd0;
+      ss_ld_q        <= 1'b0;
       nmi_latched_q  <= 1'b0;
       nmi_prev_q     <= 1'b0;
       hlt_sleep_q    <= 1'b0;
@@ -1012,6 +1018,7 @@ module sys_unit #(
               last_faulted_q <= 1'b0;
               in_fault_q     <= 1'b0;
               fault_cnt_q    <= 2'd0;
+              ss_ld_q        <= 1'b0;
               is_sw_int_q    <= 1'b0;
               is_far_call_q  <= 1'b0;
               is_iret_q      <= 1'b0;
@@ -1021,6 +1028,7 @@ module sys_unit #(
               vec_ext_q      <= 1'b0;
               if (req_subop == SYS_EXC_TRAP) begin
                 if (req_exc_vec == EXC_PF) cr2_q <= req_pf_cr2;
+                if (req_exc_vec == EXC_DB) dr_q[6][14] <= 1'b1;            // BS: single step
                 vec_num_q  <= {3'd0, req_exc_vec};
                 vec_err_q  <= req_exc_err;
                 push_err_q <= req_exc_has_err || exc_pushes_err(req_exc_vec);
@@ -1102,7 +1110,7 @@ module sys_unit #(
                   logic [31:0] ne;
                   logic        df_chg;
                   ne     = mask_eflags_update(cur_eflags, v1_q, op32_q, pe_w, vm_w, cpl_q, iopl_w, 1'b0);
-                  df_chg = (ne[10] != arch_df);
+                  df_chg = (ne[10] != arch_df) || (ne[8] != eflags_q[8]);    // (or TF: part of the code context of the uop cache)
                   eflags_q       <= ne;
                   io_in_data_out <= {26'd0, ne[11], ne[7], ne[6], ne[4], ne[2], ne[0]};
                   if (df_chg) begin
@@ -1516,7 +1524,7 @@ module sys_unit #(
                   // Real / V86 Mode: update selector & base = sel<<4 (preserve RM limit/flags!)
                   sw_we[aux_sel_q] = 1'b1; sw_rm = 1'b1; sw_sel = sel;
                   sd_q[aux_sel_q]       <= 1'b1;
-                  if (aux_sel_q == SEG_SS) int_shadow_q <= 2'd1;
+                  if (aux_sel_q == SEG_SS) begin int_shadow_q <= 2'd1; ss_ld_q <= 1'b1; end
                   if (op_q == SYS_LOAD_FAR) begin
                     wb_gpr_we   <= 1'b1;
                     wb_gpr_idx  <= treg_q;
@@ -2165,7 +2173,7 @@ module sys_unit #(
             if (!pe_w || vm_w) begin
               sw_we[aux_sel_q] = 1'b1; sw_rm = 1'b1; sw_sel = sel;
               sd_q[aux_sel_q]       <= 1'b1;
-              if (aux_sel_q == SEG_SS) int_shadow_q <= 2'd1;
+              if (aux_sel_q == SEG_SS) begin int_shadow_q <= 2'd1; ss_ld_q <= 1'b1; end
               cur_esp_q   <= stk_sp_q;
               fin_redir_q <= 1'b1;
               st_q        <= S_WRITE_ESP;
@@ -2245,7 +2253,7 @@ module sys_unit #(
           S_LOAD_SEG_FIN: begin
             sw_we[aux_sel_q] = 1'b1; sw_cand = 1'b1;
             sd_q[aux_sel_q]  <= 1'b1;
-            if (aux_sel_q == SEG_SS) int_shadow_q <= 2'd1;
+            if (aux_sel_q == SEG_SS) begin int_shadow_q <= 2'd1; ss_ld_q <= 1'b1; end
             fin_redir_q <= 1'b1;
             if (op_q == SYS_LOAD_FAR) begin
               wb_gpr_we   <= 1'b1;
@@ -3580,6 +3588,9 @@ module sys_unit #(
                 ext_inta <= 1'b1;
                 st_q     <= S_INTA;
               end
+            end else if (eflags_q[8]) begin                                  // single step: HLT is over at once
+              hlt_sleep_q <= 1'b0;
+              st_q        <= S_FINISH;
             end
           end
 

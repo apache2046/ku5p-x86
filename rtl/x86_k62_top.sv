@@ -357,7 +357,7 @@ module x86_k62_top #(
   logic [31:0]        sys_done_eip, sys_io_in_data;
   logic [4:0]         sys_done_fault_vec;
   logic [15:0]        sys_done_fault_err;
-  logic               sys_int_shadow;
+  logic               sys_int_shadow, sys_tf, sys_ss_ld;
   logic               sys_wb_gpr_we, sys_wb_flg_we, sys_wb_cf_we, sys_wb_df_we, sys_wb_fpcw_we;
   logic [2:0]         sys_wb_gpr_idx;
   logic [31:0]        sys_wb_gpr_data;
@@ -1002,7 +1002,7 @@ module x86_k62_top #(
     .done_faulted(sys_done_faulted),
     .done_fault_vec(sys_done_fault_vec),
     .done_fault_err(sys_done_fault_err),
-    .int_shadow_out(sys_int_shadow),
+    .int_shadow_out(sys_int_shadow), .tf_out(sys_tf), .ss_ld_out(sys_ss_ld),
     .intr_ready(sys_intr_ready),
     .cr0_out(arch_cr0),
     .cr2_out(arch_cr2),
@@ -1117,6 +1117,7 @@ module x86_k62_top #(
     .vm_mode(eff_sys_mode && sys_vm_out),
     .cpl3(arch_cpl == 2'd3),
     .itlb_chg(mmu_itlb_chg),
+    .tf_mode(sys_tf),
     .tsc_trap(eff_sys_mode && arch_cr0[0] && arch_cr4[2] && (arch_cpl != 2'd0)),
     .pg_en(pg_en_w),
     .mmu_if_vaddr(mmu_if_vaddr),
@@ -1441,7 +1442,7 @@ module x86_k62_top #(
     .sys_done_faulted(sys_done_faulted),
     .sys_eflags_in(arch_eflags),
     .sys_tsc_in(sys_tsc_out),
-    .sys_int_shadow(sys_int_shadow),
+    .sys_int_shadow(sys_int_shadow), .sys_tf(sys_tf), .sys_ss_ld(sys_ss_ld),
     .sys_intr_ready(sys_intr_ready),
     .sys_io_in_data(sys_io_in_data),
     .sys_wb_gpr_we(sys_wb_gpr_we),
