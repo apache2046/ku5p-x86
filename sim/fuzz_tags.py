@@ -81,11 +81,11 @@ def reference(code):
     mu.hook_add(UC_HOOK_CODE, h); mu.emu_start(0x10010, 0x20000); return [mu.reg_read(r) for r in F.REG_IDS], n[0]
 
 
-def one(a):
+def one(a, text=None, shell=None):
     tb, seed = a
     with tempfile.TemporaryDirectory() as td:
-        t = gen(random.Random(seed))
-        for k, s in (("prog", t), ("shim", F.sys_shim(seed, irq=seed % 2 == 0))):
+        t = text or gen(random.Random(seed))
+        for k, s in (("prog", t), ("shim", shell or F.sys_shim(seed, irq=seed % 2 == 0))):
             open(f"{td}/{k}.asm", "w").write(s); p = subprocess.run(["nasm", "-f", "bin", f"{td}/{k}.asm", "-o", f"{td}/{k}.bin"], capture_output=True, text=True)
             if p.returncode: return seed, f"nasm: {p.stderr[:300]}", 0
         try: regs, n = reference(open(f"{td}/prog.bin", "rb").read())

@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""
+One command for the regression after a change of the SystemVerilog code.
+
+  make regress             quick: lint, module benches, all directed tests, the corpus of programs that once failed, new random programs, probes (minutes)
+  make regress-full        the same with many more random programs and the long comparisons
+  make regress-soc         the PC around the core: chipset, disk, network, VESA modes, drawing engine, video memory (builds the SoC simulator)
+  make regress-mutants     puts every known defect back into a copy of the RTL, one at a time: the named tests have to find it (checks the tests)
+
+  python3 sim/regress.py [quick|full|soc|mutants] [--only REGEX] [--list] [--jobs N] [--seed N] [--tb FILE] [--no-build]
+
+The simulator is built when a source is newer. Every task is a process of its own; output of failed ones: sim/out/regress/<task>.log. Random programs use new
+seeds every day (--seed repeats a run). A new defect gets a directed test, a module bench or a program in tests/corpus, and an entry in tests/mutants.json.
+"""
+import argparse, concurrent.futures as cf, glob, importlib.util, json, os, random, re, shutil, subprocess, sys, tempfile, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SIM, OUT, CORPUS = ROOT + '/sim', ROOT + '/sim/out/regress', ROOT + '/tests/corpus'
+ME = os.path.abspath(__file__)
+CACHES = ['rtl/l1i_cache.sv', 'rtl/l1d_cache.sv', 'rtl/l2_uram_cache.sv', 'sim/ut/caches_wrap.sv', 'sim/ut/caches.cpp']
+
+
+def python():
+    """an interpreter with unicorn"""
+    for p in (sys.executable, ROOT + '/sim/.venv/bin/python', ROOT + '/.venv/bin/python', '/tmp/kudbg/venv/bin/python3', 'python3'):
+        try:
+            if subprocess.run([p, '-c', 'import unicorn'], capture_output=True).returncode == 0: return p
+        except OSError: pass
+    sys.exit('no python with the package "unicorn" (pip install unicorn)')
+
+
+def module(n):
+    sys.path.insert(0, SIM); sp = importlib.util.spec_from_file_location(n, f'{SIM}/{n}.py'); m = importlib.util.module_from_spec(sp); sys.modules[n] = m; sp.loader.exec_module(m); return m
+
+
+def newer(target, files):
+    return not os.path.exists(target) or any(os.path.getmtime(f) > os.path.getmtime(target) for f in files)
+
+
+def verilate(top, src, exe, mdir, extra=()):
+    return ['verilator', '--cc', '--exe', '--build', '-j', '4', '-O3', '--x-assign', '0', '-CFLAGS', '-O3', '-Wno-fatal', '-Wno-lint', '-DSIMULATION', '--top-module', top, '-Mdir', mdir, '-o', exe, *extra, *src]
+
+
+# ---- single tasks (run in a process of their own: regress.py --one ...)
+def one(a, tb):
+    k = a[0]
+    if k == 'func':                                                     # a test function of one of the directed suites
+        m = module(a[1])
+        for n in ('TB', 'TB_BIN', 'tb_k62'):
+            if hasattr(m, n): setattr(m, n, tb)
+        getattr(m, a[2])(); return 0
+    if k == 'corpus':
+        t = open(a[1]).read(); h = json.loads(re.match(r'; corpus (.*)', t)[1]); s = a[1][:-4] + '.shell'; shell = open(s).read() if os.path.exists(s) else None
+        if h['kind'] == 'lfb': r = module('fuzz_lfb').one((tb, h['seed'], []), t, shell)[1]
+        elif h['kind'] == 'tags': r = module('fuzz_tags').one((tb, h['seed']), t, shell)[1]
+        else: F = module('fuzz_unicorn'); F.TB = tb; r = '' if F.run_one(h['cat'], h['seed'], t, verbose_fail=False, sysmode={'sys': True, 'tf': 'tf'}.get(h['mode'], False), shell=shell)[0] else 'wrong registers'
+        print(r or 'right'); print('guards against:', h['guards'], '- repaired in', h['fixed']); return bool(r)
+    if k == 'fuzz':                                                     # category, mode, first seed, number
+        F = module('fuzz_unicorn'); F.TB = tb; cat, mode, s0, n = a[1], a[2], int(a[3]), int(a[4]); bad = 0
+        for s in range(s0, s0 + n):
+            if not F.run_one(cat, s, F.CATEGORIES[cat][0](random.Random(s)), sysmode={'sys': True, 'tf': 'tf'}.get(mode, False))[0]: bad += 1; print(f'repeat with: python3 sim/regress.py --one fuzz {cat} {mode} {s} 1')
+        return bool(bad)
+    if k == 'soc':                                                      # a script of the SoC suite
+        return subprocess.run([sys.executable, *a[1:]], cwd=ROOT).returncode
+    raise SystemExit(f'unknown task {a}')
+
+
+def functions(n):
+    return re.findall(r'^def (test_\w+)\(\)', open(f'{SIM}/{n}.py').read(), re.M)
+
+
+def tasks(tier, py, tb, seed, jobs):
+    """[(group, name, command, guards)]"""
+    me = [py, '-B', ME, '--tb', tb, '--one']; T = []; full = tier == 'full'
+    exe = f'{SIM}/obj_caches/caches'
+    for s in range(1, (33 if full else 9)): T.append(('module', f'caches_{s}', [exe, '6000000' if full else '1500000', str(seed + s)], 'caches: lost stores, stale instruction lines, hangs'))
+    for n in ('int_alu', 'uop_dec', 'x87_expand', 'x87_rem'): T.append(('module', 'eq_' + n, [py, '-B', SIM + '/ut/eq.py', n, '--jobs', '2'], 'function unchanged since the verified version'))
+    for f in ('ut0_vivado_synth_safety_lint', 'ut1_len_dec', 'ut2_ddr4_bridge', 'ut2b_l2_ddr4_pipe', 'ut3_udp_client', 'ut4_hdmi_av', 'ut5_udp_server', 'ut5b_pcf8563_rtc', 'ut5c_ata_ide'): T.append(('module', f, me + ['func', 'run_ut_suite', f], ''))
+    for m in ('test_win98_std', 'test_sys_m12', 'test_paging_m13'):
+        for f in functions(m): T.append(('directed', f if m == 'test_win98_std' else m.split('_')[1] + f[4:], me + ['func', m, f], ''))
+    for f in ('unit_tests', 'func_conformance', 'test_mode16_seg', 'test_x87_trans', 'test_protected_mode', 'diff_unicorn'): T.append(('directed', f, [py, '-B', f'{SIM}/{f}.py'], ''))
+    for f in sorted(glob.glob(CORPUS + '/*.asm')): T.append(('corpus', os.path.basename(f)[:-4], me + ['corpus', f], ''))
+    cats = re.findall(r'^    "(\w+)":\s+\(gen_\w+,\s+(\d+)\)', open(SIM + '/fuzz_unicorn.py').read(), re.M); k = 1.5 if full else 0.15
+    for i, (c, n) in enumerate(cats):
+        for j, mode in enumerate(('plain', 'sys', 'tf')):
+            if mode == 'tf' and not full and c in ('tlb_storm', 'mem_conflict'): continue        # minutes a program
+            n1 = max(2, round(int(n) * k * (0.15 if mode == 'tf' else 1))); step = max(2, n1 // (8 if full else 1))
+            for p, s in enumerate(range(0, n1, step)): T.append(('random', f'{c}_{mode}_{p}', me + ['fuzz', c, mode, str(seed * 100 + i * 7000 + j * 2000 + s), str(min(step, n1 - s))], ''))
+    n = 1200 if full else 60
+    T.append(('random', 'frame_buffer', [py, '-B', SIM + '/fuzz_lfb.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000), '--jobs', '4' if full else '2'], 'early frame buffer reads next to device accesses'))
+    T.append(('random', 'tag_word', [py, '-B', SIM + '/fuzz_tags.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000), '--jobs', '2'], 'x87 / MMX tag word'))
+    b = sorted(glob.glob(ROOT + '/tests/baselines/r*.json'), key=os.path.getmtime)
+    T.append(('speed', 'probes', [py, '-B', SIM + '/run_perf_suite.py', '--mode', 'fast' if full else 'probes', '--ddr-lat', '25', '--fmax', '160', *(['--compare', b[-1], '--fail-on-regress', '2.0'] if b else [])], 'no probe slower than the last baseline'))
+    return T
+
+
+def soc_tasks(py):
+    me = [py, '-B', ME, '--one']
+    T = [('soc', os.path.basename(f)[:-3], me + ['soc', f], '') for f in ('sim/test_soc_m2.py', 'sim/test_pc_chipset_std.py', 'sim/test_udp_server.py', 'sim/test_vesa_modes.py')]
+    T += [('soc', n, ['make', '-C', ROOT, n], '') for n in ('s3-crtc', 's3-model', 's3-big', 'vid-port', 's3-accel-cmp', 'trans-cmp')]
+    return T + [('soc', 'frame_buffer_soc', [py, '-B', SIM + '/fuzz_lfb.py', '--soc', '--seeds', '24', '--jobs', '4'], '')]
+
+
+def run(T, jobs, verbose):
+    os.makedirs(OUT, exist_ok=True); t0 = time.time(); res = {}; bad = []; TF = OUT + '/times.json'; times = json.load(open(TF)) if os.path.exists(TF) else {}
+    T = sorted(T, key=lambda t: -times.get(t[1], 60))                   # the long ones first
+
+    def go(t):
+        g, n, c, w = t; t1 = time.time()
+        try: r = subprocess.run(c, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=7200); rc, o = r.returncode, r.stdout
+        except subprocess.TimeoutExpired as e: rc, o = 'time is up', str(e.stdout or '')
+        open(f'{OUT}/{n}.log', 'w').write(' '.join(c) + '\n' + o); return t, rc, o, time.time() - t1
+
+    with cf.ThreadPoolExecutor(jobs) as ex:
+        for f in cf.as_completed([ex.submit(go, t) for t in T]):
+            (g, n, c, w), rc, o, dt = f.result(); r = res.setdefault(g, [0, 0, 0.0, '']); r[0] += rc == 0; r[1] += 1; r[2] += dt
+            if dt > float(r[3].split()[1] if r[3] else 0): r[3] = f'{n} {dt:.0f}'
+            times[n] = round(dt, 1)
+            if verbose or rc: print(f'  {"ok  " if rc == 0 else "FAIL"} {g:9s} {n:44s} {dt:5.0f} s' + ('' if rc == 0 else f'  ({rc}) {OUT}/{n}.log'), flush=True)
+            if rc: bad.append(n); L = [l for l in o.strip().split('\n') if l.strip()]; print('\n'.join('         ' + l[:230] for l in ([l for l in L if re.search('FAIL|WRONG|HANG|DEADLOCK|rror|differ', l)] or L)[-6:]), flush=True)
+    json.dump(times, open(TF, 'w'))
+    for g, r in res.items(): print(f'  {"ok  " if r[0] == r[1] else "FAIL"} {g:9s} {r[0]}/{r[1]}   (longest: {r[3]} s)')
+    return bad, time.time() - t0
+
+
+def build(py, tb, jobs, soc=False):
+    t0 = time.time(); R = [f for f in glob.glob(ROOT + '/rtl/*.sv')]
+    r = subprocess.run(['make', 'lint'], cwd=ROOT, capture_output=True, text=True); e = [l for l in (r.stdout + r.stderr).split('\n') if re.search('%(Error|Warning)', l)]
+    if r.returncode or e: print('\n'.join(e[:12])); sys.exit('!!! lint')
+    B = []
+    if tb == SIM + '/tb_k62' and newer(tb, R + [SIM + '/tb_k62.cpp', SIM + '/lfb_card.h']): B.append(['make', 'build'])
+    if newer(SIM + '/obj_caches/caches', [ROOT + '/' + f for f in CACHES]): os.makedirs(SIM + '/obj_caches', exist_ok=True); B.append(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'))
+    if soc: B.append(['make', 'soc-build', 'SOC_VFLAGS=-GS3_MB=4'])
+    with cf.ThreadPoolExecutor(2) as ex:
+        for c, r in zip(B, ex.map(lambda c: subprocess.run(c, cwd=ROOT, capture_output=True, text=True), B)):
+            if r.returncode: print((r.stdout + r.stderr)[-3000:]); sys.exit('!!! ' + ' '.join(c)[:200])
+    print(f'  ok   build     lint{", simulators" if B else ""} ({time.time() - t0:.0f} s)', flush=True)
+
+
+def mutants(py, only, jobs, seed):
+    """every known defect, one at a time, in a copy of the sources; the tests named in tests/mutants.json must fail"""
+    M = json.load(open(ROOT + '/tests/mutants.json')); M = [m for m in M if not only or re.search(only, m['name'])]
+
+    def go(m):
+        t0 = time.time(); D = tempfile.mkdtemp(prefix='mut_' + m['name'][:20] + '_')
+        try:
+            for d in ('rtl', 'sim', 'tests'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'out', '__pycache__', 'tb_*[!p]'), symlinks=True)
+            shutil.copy(ROOT + '/Makefile', D)
+            for f in glob.glob(SIM + '/tb_*.cpp'): shutil.copy(f, D + '/sim/')
+            for f, x, y in m['edits']:
+                t = open(f'{D}/{f}').read()
+                if t.count(x) != 1: return m, None, f'the text to change is there {t.count(x)} times: {x[:90]}', time.time() - t0
+                open(f'{D}/{f}', 'w').write(t.replace(x, y))
+            if any(n.startswith('caches') for n in m['tests']): r = subprocess.run(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), cwd=D, capture_output=True, text=True)
+            if not all(n.startswith('caches') for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
+            if r.returncode: return m, None, 'build: ' + (r.stdout + r.stderr)[-400:], time.time() - t0
+            found = []
+            for n in m['tests']:
+                k = [t for t in tasks('quick', py, D + '/sim/tb_k62', seed, 2) if re.fullmatch(n, t[1])]
+                if not k: return m, None, f'no test {n}', time.time() - t0
+                f = 0
+                for g, name, c, w in k:
+                    c = [x.replace(ROOT, D) for x in c]
+                    try: f += subprocess.run(c, cwd=D, stdin=subprocess.DEVNULL, capture_output=True, timeout=900).returncode != 0
+                    except subprocess.TimeoutExpired: f += 1
+                found.append((n, f, len(k)))
+            return m, all(f for _, f, _ in found), ', '.join(f'{n} {f}/{k}' for n, f, k in found), time.time() - t0
+        finally: shutil.rmtree(D, ignore_errors=True)
+
+    bad = 0
+    with cf.ThreadPoolExecutor(max(1, jobs // 4)) as ex:
+        for f in cf.as_completed([ex.submit(go, m) for m in M]): m, ok, t, dt = f.result(); bad += ok is not True; print(f'  {"found    " if ok else "ERROR    " if ok is None else "NOT FOUND"} {m["name"]:34s} {t[:200]}  ({dt:.0f} s)', flush=True)
+    print(f'=== {len(M) - bad}/{len(M)} known defects are found by their tests ==='); return bad
+
+
+def main():
+    if '--one' in sys.argv:
+        i = sys.argv.index('--one'); tb = sys.argv[sys.argv.index('--tb') + 1] if '--tb' in sys.argv[:i] else SIM + '/tb_k62'; sys.exit(one(sys.argv[i + 1:], tb))
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument('tier', nargs='?', default='quick', choices=['quick', 'full', 'soc', 'mutants'])
+    ap.add_argument('--only', help='only tasks (or mutants) whose name matches'); ap.add_argument('--list', action='store_true'); ap.add_argument('--jobs', type=int, default=max(2, (os.cpu_count() or 8) // 2)); ap.add_argument('--seed', type=int, default=int(time.strftime('%y%j'))); ap.add_argument('--tb', default=SIM + '/tb_k62'); ap.add_argument('--no-build', action='store_true'); ap.add_argument('-v', action='store_true', help='one line for every task')
+    a = ap.parse_args(); py = python()
+    if a.tier == 'mutants': sys.exit(mutants(py, a.only, a.jobs, a.seed))
+    T = soc_tasks(py) if a.tier == 'soc' else tasks(a.tier, py, a.tb, a.seed, a.jobs)
+    if a.only: T = [t for t in T if re.search(a.only, t[1]) or re.search(a.only, t[0])]
+    if a.list: print('\n'.join(f'{g:9s} {n:44s} {w}' for g, n, c, w in T)); return
+    print(f'=== regression ({a.tier}): {len(T)} tasks, {a.jobs} at a time, seed {a.seed} ===', flush=True)
+    if not a.no_build: build(py, a.tb, a.jobs, a.tier == 'soc')
+    bad, dt = run(T, a.jobs, a.v)
+    print(f'=== REGRESSION {"FAILED: " + ", ".join(bad[:12]) if bad else "PASSED"} ({len(T) - len(bad)}/{len(T)} tasks, {dt:.0f} s, seed {a.seed}) ==='); sys.exit(bool(bad))
+
+
+if __name__ == '__main__':
+    main()

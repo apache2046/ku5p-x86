@@ -1,0 +1,168 @@
+%define RSEED 0xa77121a5
+%define DMIN 64
+%define IFLAGS 2
+
+bits 16
+org 0x1000
+    cli
+    xor ax, ax
+    mov ds, ax
+    mov ss, ax
+    mov sp, 0x7000
+    lgdt [gdtr]
+    mov eax, cr0
+    or  eax, 1
+    mov cr0, eax
+    jmp dword 0x0008:pm
+bits 32
+pm: mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov esp, 0x7000
+    cld
+    mov edi, IDT
+    xor eax, eax
+    mov ecx, 512
+    rep stosd
+    mov eax, isr
+    mov word [IDT+0x40*8], ax
+    mov word [IDT+0x40*8+2], 8
+    mov word [IDT+0x40*8+4], 0x8E00
+    shr eax, 16
+    mov word [IDT+0x40*8+6], ax
+    lidt [idtr]
+    mov edi, PD
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    mov edi, PD
+    mov eax, PT+7
+    mov ecx, 4
+.d: stosd
+    add eax, 0x1000
+    dec ecx
+    jnz .d
+    mov edi, PT
+    mov eax, 7
+    mov ecx, 4*1024
+.p: stosd
+    add eax, 0x1000
+    dec ecx
+    jnz .p
+    mov esi, remap              ; pairs: linear page, physical page
+.m: mov eax, [esi]
+    cmp eax, -1
+    je .mx
+    mov edx, [esi+4]
+    or  edx, 7
+    mov [PT+eax*4], edx
+    add esi, 8
+    jmp .m
+.mx:
+    mov eax, PD
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+    jmp .pg
+.pg:
+    mov al, 0x60
+    out 0xF3, al
+    mov al, 0x40
+    out 0xF0, al
+    mov esp, 0x90000
+    xor eax, eax
+    xor ecx, ecx
+    xor edx, edx
+    xor ebx, ebx
+    xor ebp, ebp
+    xor esi, esi
+    xor edi, edi
+    push dword IFLAGS
+    popfd
+    jmp dword 0x08:0x10010
+
+isr:
+    pushad
+    push ds
+    push es
+    cld
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov eax, [rnd]
+    imul eax, eax, 1664525
+    add eax, 1013904223
+    mov [rnd], eax
+    inc dword [cnt]
+    mov ecx, eax
+    shr ecx, 13
+    and ecx, 7
+    jmp [act+ecx*4]
+a_cr3:
+    mov edx, cr3
+    mov cr3, edx
+    jmp a_none
+a_inv:
+    invlpg [0x20000]
+    invlpg [0x21000]
+    invlpg [0x8F000]
+    jmp a_none
+a_evict:                        ; more pages than the D-TLB has entries; they stay in the second-level TLB
+    mov edx, eax
+    shr edx, 8
+    and edx, 0x7F000
+    mov ecx, 80
+.t: mov ebx, [0x800000+edx]
+    add edx, 0x1000
+    dec ecx
+    jnz .t
+a_none:
+    mov eax, [rnd]
+    shr eax, 24
+    or  al, DMIN
+    out 0xF3, al
+    mov al, 0x40
+    out 0xF0, al
+    pop es
+    pop ds
+    popad
+    iretd
+
+align 8
+act: dd a_none, a_evict, a_evict, a_cr3, a_inv, a_evict, a_none, a_evict
+rnd: dd RSEED
+cnt: dd 0
+gdt: dq 0
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr: dw 23
+    dd gdt
+idtr: dw 0x7FF
+    dd IDT
+IDT equ 0x8000
+PD  equ 0x700000
+PT  equ 0x701000
+remap:
+    dd 0x20, 0x920000
+    dd 0x21, 0xad9000
+    dd 0x22, 0x971000
+    dd 0x23, 0xf24000
+    dd 0x24, 0x9be000
+    dd 0x25, 0xc25000
+    dd 0x26, 0xe6c000
+    dd 0x27, 0xe90000
+    dd 0x28, 0xbd4000
+    dd 0x29, 0xb21000
+    dd 0x2a, 0xbb0000
+    dd 0x2b, 0xa0f000
+    dd 0x2c, 0xf02000
+    dd 0x2d, 0xd65000
+    dd 0x2e, 0xb03000
+    dd 0x2f, 0xf98000
+    dd 0x8e, 0xe41000
+    dd 0x8f, 0xf1a000
+    dd -1

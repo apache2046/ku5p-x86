@@ -5760,6 +5760,23 @@ def test_w29_fp_int_writeback_burst():
         L += ["    fstp qword [0x31000]", "    fstp st0", "    fstp st0", f"    mov ecx, {k}", "    mov esi, 0x30000", f".c{v}:", "    mov eax, [esi]", "    cmp eax, [0x31000]", f"    mov edx, {0x2900 + v}", "    jne fail",
               "    mov eax, [esi+4]", "    cmp eax, [0x31004]", "    jne fail", "    mov dword [esi], 0", "    mov dword [esi+4], 0", "    add esi, 8", "    dec ecx", f"    jnz .c{v}"]
         body.append("\n".join(L))
+    # the queue behind the FP unit runs full: one multiply a clock (three chains) has the write port, every 64-bit store needs it twice
+    for v in range(24, 32):
+        slow = ["fdiv st0, st1", "fsqrt"][v & 1]; reg = {"ebx": 7, "esi": 11, "edi": 13}; n = 14 + v - 24; k = 0
+        L = ["    fild dword [n144]", "    fild dword [n9]"] + [f"    mov {x}, {y}" for x, y in reg.items()] + ["    " + slow]
+        for i in range(n):
+            L.append(f"    fst qword [0x30000+{8 * k}]"); k += 1
+            for x, m in list(zip(reg, (77, 5, 9)))[i % 3:][:1 + (v >> 1 & 1)]: L.append(f"    imul {x}, {x}, {m}"); reg[x] = reg[x] * m & 0xFFFFFFFF
+        L += ["    fstp qword [0x31000]", "    fstp st0", f"    mov edx, {0x2900 + v}"] + [c for x, y in reg.items() for c in (f"    cmp {x}, 0x{y:x}", "    jne fail")] + [f"    mov ecx, {k}", "    mov esi, 0x30000", f".c{v}:", "    mov eax, [esi]", "    cmp eax, [0x31000]", "    jne fail",
+              "    mov eax, [esi+4]", "    cmp eax, [0x31004]", "    jne fail", "    mov dword [esi], 0", "    mov dword [esi+4], 0", "    add esi, 8", "    dec ecx", f"    jnz .c{v}"]
+        body.append("\n".join(L))
+    # the same with MOVD r32, mm: these need no place in the store queue, so nothing else limits their number
+    for v in range(32, 38):
+        reg = {"ebx": 7, "esi": 11, "edi": 13}; n = 20 + 5 * (v - 32); G = ["eax", "ecx", "ebp"]
+        L = ["    emms", "    movq mm0, [m0]", "    movq mm1, [m1]", "    movq mm2, [m2]", "    pmaddwd mm3, mm0"] + [f"    mov {x}, {y}" for x, y in reg.items()]
+        for i in range(n): x, m = list(zip(reg, (77, 5, 9)))[i % 3]; L += [f"    movd {G[i % 3]}, mm{i % 3}", f"    imul {x}, {x}, {m}"]; reg[x] = reg[x] * m & 0xFFFFFFFF
+        L += [f"    mov edx, {0x2900 + v}"] + [c for x, y in (*reg.items(), ("eax", 0x11111111), ("ecx", 0x22222222), ("ebp", 0x33333333)) for c in (f"    cmp {x}, 0x{y:x}", "    jne fail")] + ["    emms", "    xor ebp, ebp"]
+        body.append("\n".join(L))
     asm = PM32_PROLOG + r"""
 start:
     ENTER_PM32
@@ -5779,6 +5796,10 @@ align 8
 n144: dd 144
 n9:   dd 9
 n16:  dd 16
+align 8
+m0:   dq 0x1234567811111111
+m1:   dq 0x1234567822222222
+m2:   dq 0x1234567833333333
 gdt:
     dq 0x0000000000000000
     dq 0x00CF9A000000FFFF
@@ -7302,13 +7323,117 @@ idtr:
     print("  PASS  [W38] Single step: 23 addresses in ring 0, REP, ring 3 with IF = 0, before a page fault")
 
 
+def test_w39_rep_under_single_step():
+    """
+    [W39] REP string instructions with TF = 1: a trap after every element (addresses: the instruction itself, at last the next one), and the same result as
+    without. The fast loops for doublewords made no progress there: the check for overlapping operands ended an "instruction" without having copied anything.
+    (One more trap than on a P6 is allowed: the pass that finds ECX = 0.)
+    """
+    runs = []
+    for k, (ins, size, si, di) in enumerate([("rep movsd", 4, 1, 1), ("rep stosd", 4, 0, 1), ("rep movsb", 1, 1, 1), ("rep stosb", 1, 0, 1), ("rep lodsd", 4, 1, 0), ("repe cmpsb", 1, 1, 1), ("repne scasb", 1, 0, 1)]):
+        for n in (1, 3, 4, 5, 9, 40):
+            runs.append(f"""
+    mov dword [0x2C000], 0          ; traps at the instruction / behind it / elsewhere
+    mov dword [0x2C004], 0
+    mov dword [0x2C008], 0
+    mov dword [0x2C010], .i{k}_{n}
+    mov dword [0x2C014], .j{k}_{n}
+    mov esi, 0x30000
+    mov edi, 0x30000 + {0x400 if ins != 'repe cmpsb' else 0x800}
+    mov ecx, {n}
+    mov eax, {'0xA5' if 'scas' in ins else '0x5A5A5A5A'}
+    pushfd
+    or  dword [esp], 0x100
+    popfd
+.i{k}_{n}: {ins}
+.j{k}_{n}: pushfd
+    and dword [esp], ~0x100
+    popfd
+    mov edx, 0x3900 + {k * 8}
+    mov ebx, {n}
+    test ecx, ecx
+    jnz fail_39
+    cmp esi, 0x30000 + {n * size * si}
+    jne fail_39
+    cmp edi, 0x30000 + {(0x400 if ins != 'repe cmpsb' else 0x800) + n * size * di}
+    jne fail_39
+    inc edx
+    mov eax, [0x2C000]              ; {n - 1} or {n} traps with the address of the instruction
+    sub eax, {n - 1}
+    cmp eax, 1
+    ja  fail_39
+    inc edx
+    cmp dword [0x2C004], 1
+    jne fail_39""" + (f"""
+    inc edx                         ; the bytes
+    mov esi, 0x30000
+    mov edi, 0x30400
+    mov ecx, {n * size}
+.c{k}_{n}: mov al, [edi]
+    cmp al, {'[esi]' if 'movs' in ins else '0x5A'}
+    jne fail_39
+    inc esi
+    inc edi
+    dec ecx
+    jnz .c{k}_{n}""" if "movs" in ins or "stos" in ins else ""))
+    asm = PM32_PROLOG + """
+start:
+    ENTER_PM32
+    SET_IDT 0x01, isr1
+    mov edi, 0x30000                ; source 30000h, the same again at 30800h
+    mov eax, 0x01020304
+    mov ecx, 64
+.f: mov [edi], eax
+    mov [edi+0x800], eax
+    add eax, 0x04040404
+    add edi, 4
+    dec ecx
+    jnz .f
+""" + "\n".join(runs) + """
+    xor edx, edx
+    mov eax, 0xCAFE0039
+    EXIT_OK
+fail_39:
+    EXIT_OK
+isr1:
+    push eax
+    mov eax, [esp+4]
+    cmp eax, [0x2C010]
+    jne .a
+    inc dword [0x2C000]
+    jmp .x
+.a: cmp eax, [0x2C014]
+    jne .b
+    inc dword [0x2C004]
+    jmp .x
+.b: inc dword [0x2C008]
+.x: pop eax
+    iretd
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w39_rep_under_single_step", asm, max_cycles=900000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0039, f"W39 failed (edx: 3900h + 8 * instruction + step, ebx: count): {regs}"
+    print("  PASS  [W39] REP under single step: 7 instructions, 1 to 40 elements")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W38) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W39) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -7347,7 +7472,8 @@ def main():
     test_w36_code_store_vs_icache_refill()
     test_w37_hint_nops()
     test_w38_single_step()
-    print("=== ALL 38/38 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w39_rep_under_single_step()
+    print("=== ALL 39/39 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

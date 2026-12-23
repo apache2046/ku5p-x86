@@ -1353,7 +1353,7 @@ remap:
 
 def sys_shim(seed, irq=True, tf=False):
     rng = random.Random(seed ^ 0x5A5A)
-    head = f"%define RSEED 0x{rng.getrandbits(32) | 1:08x}\n%define DMIN {rng.choice([4, 8, 16, 32, 64])}\n%define IFLAGS {(0x202 if irq else 2) | (0x100 if tf else 0)}\n"
+    head = f"%define RSEED 0x{rng.getrandbits(32) | 1:08x}\n%define DMIN {rng.choice([4, 8, 16, 32, 64]) | (0xC0 if tf else 0)}\n%define IFLAGS {(0x202 if irq else 2) | (0x100 if tf else 0)}\n"
     m = []
     if rng.random() < 0.75:                                   # scratch and stack pages anywhere in physical memory
         phys = rng.sample(range(0x900, 0x1000), 18)
@@ -1361,7 +1361,7 @@ def sys_shim(seed, irq=True, tf=False):
     body = "\n".join(f"    dd 0x{a:x}, 0x{b << 12:x}" for a, b in m)
     return head + SYS_SHIM + body + "\n    dd -1\n"
 
-def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True, sysmode=False):
+def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True, sysmode=False, shell=None):
     with tempfile.TemporaryDirectory() as td:
         asm_f = os.path.join(td, "t.asm")
         bin_f = os.path.join(td, "t.bin")
@@ -1399,7 +1399,7 @@ def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True, sysmode=False):
         if sysmode:
             shim_f, prog_f = os.path.join(td, "shim"), os.path.join(td, "prog")
             assert asm_text.rstrip().endswith("hlt")
-            for f, s in ((shim_f, sys_shim(seed, cat != "tlb_ways" or seed % 2 == 0, tf=sysmode == 'tf')), (prog_f, asm_text.rstrip()[:-3] + "cli\nout 0xF4, al\nhlt\n")):
+            for f, s in ((shim_f, shell or sys_shim(seed, cat != "tlb_ways" or seed % 2 == 0, tf=sysmode == 'tf')), (prog_f, asm_text.rstrip()[:-3] + "cli\nout 0xF4, al\nhlt\n")):
                 open(f + ".asm", "w").write(s)
                 p = subprocess.run(["nasm", "-f", "bin", f + ".asm", "-o", f + ".bin"], capture_output=True, text=True)
                 if p.returncode != 0:

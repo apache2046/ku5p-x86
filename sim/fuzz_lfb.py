@@ -261,11 +261,11 @@ def one_soc(a):
         return seed, bad, n, ""
 
 
-def one(a):
-    tb, seed, opt = a
+def one(a, text=None, shell=None):
+    tb, seed, opt = a                                       # text, shell: a stored program (tests/corpus) and the code around it instead of new ones
     with tempfile.TemporaryDirectory() as td:
-        t = gen(random.Random(seed)); f = {}
-        for k, s in (("prog", t), ("shim", shim(seed))):
+        t = text or gen(random.Random(seed))
+        for k, s in (("prog", t), ("shim", shell or shim(seed))):
             open(f"{td}/{k}.asm", "w").write(s); p = subprocess.run(["nasm", "-f", "bin", f"{td}/{k}.asm", "-o", f"{td}/{k}.bin"], capture_output=True, text=True)
             if p.returncode: return seed, f"nasm: {p.stderr[:300]}", 0, ""
         try: regs, crc, (n, efx) = reference(open(f"{td}/prog.bin", "rb").read())

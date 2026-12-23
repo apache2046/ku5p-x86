@@ -1,0 +1,293 @@
+[
+ {
+  "name": "l1d_victim_copy_without_store",
+  "bug": "v6.4: a store that hit the victim line in the clock in which the line was read for its write-back was lost",
+  "fixed": "5fd713f",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1d_cache.sv",
+    "ld_s1_st_col_q      <= st_eff_hit && (st_eff_addr[14:5] == ld_addr[14:5]);",
+    "ld_s1_st_col_q      <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "l1i_invalidation_lost",
+  "bug": "an invalidation that compared its tags in the clock of a refill was lost: old instructions stayed",
+  "fixed": "fde90d4",
+  "tests": [
+   "caches_.*",
+   "test_w36_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1i_cache.sv",
+    "(state == IC_REFILL) && !sn_s1_v_q;     // refill_go",
+    "(state == IC_REFILL);"
+   ],
+   [
+    "rtl/l1i_cache.sv",
+    "wire refill_go = (state == IC_REFILL) && !sn_s1_v_q;",
+    "wire refill_go = (state == IC_REFILL);"
+   ],
+   [
+    "rtl/l1i_cache.sv",
+    "IC_REFILL: if (!sn_s1_v_q) begin",
+    "IC_REFILL: begin"
+   ]
+  ]
+ },
+ {
+  "name": "l1i_stale_l2_copy",
+  "bug": "planted: the L2 copy read before the write-back of the same line is used",
+  "fixed": "",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1i_cache.sv",
+    "if (dc_wb_line) l2_stale_q <= 1'b1;",
+    "if (1'b0) l2_stale_q <= 1'b1;"
+   ],
+   [
+    "rtl/l1i_cache.sv",
+    "if (l2_stale_q || dc_wb_line) begin",
+    "if (l2_stale_q) begin"
+   ]
+  ]
+ },
+ {
+  "name": "l1d_bypass_high_half",
+  "bug": "planted: a store of 8 bytes next to a load in the same clock, upper half",
+  "fixed": "",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1d_cache.sv",
+    "byp_hi_be_c = st_eff_hbe;",
+    "byp_hi_be_c = 4'd0;"
+   ]
+  ]
+ },
+ {
+  "name": "lfb_second_dword_lost",
+  "bug": "early frame buffer read over two lines: the second half was marked \"not issued\"",
+  "fixed": "2e821ed",
+  "tests": [
+   "lfb_second_dword_lost|frame_buffer"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "&& (mmio_ld_beat_q == 2'd0)) lq[mmio_ld_lq_q].issued <= 1'b0;",
+    ") lq[mmio_ld_lq_q].issued <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "lfb_device_write_twice",
+  "bug": "early frame buffer reads between request and answer of a device write",
+  "fixed": "0309bbc",
+  "tests": [
+   "lfb_device_write_twice.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "wire               dev_st_c        = sq_h_req && sq_h_is_mmio && !sq_h_lfb;",
+    "wire               dev_st_c        = 1'b0;"
+   ],
+   [
+    "rtl/lsu.sv",
+    "&& !mmio_ld_busy_q && (sq_h_lfb || dev_st_q);",
+    "&& !mmio_ld_busy_q;"
+   ]
+  ]
+ },
+ {
+  "name": "lfb_deadlock",
+  "bug": "early read waits for a page-crossing store, that for a page walk, that for the read",
+  "fixed": "0309bbc",
+  "tests": [
+   "lfb_deadlock_page_crossing_store"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "(lq[mb_lq_idx].is_mmio ? !(lfb_rd_wait || dev_st_q) : lq[mb_lq_idx].xpage_zero)",
+    "(lq[mb_lq_idx].xpage_zero && !(lq[mb_lq_idx].is_mmio && (lfb_rd_wait || dev_st_q)))"
+   ]
+  ]
+ },
+ {
+  "name": "no_single_step_trap",
+  "bug": "v6.4: EFLAGS.TF without effect (Windows 98 stops in DOS games)",
+  "fixed": "0309bbc",
+  "tests": [
+   "test_w38_single_step"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "if (tf_arm_q && !ret_ss_end_c) ss_pend_q <= 1'b1;",
+    "if (tf_arm_q && !ret_ss_end_c) ss_pend_q <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "rep_movsd_stepped_hangs",
+  "bug": "REP MOVSD makes no progress under single step",
+  "fixed": "0309bbc",
+  "tests": [
+   "test_w39_.*"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "rep_addr32 && !rep_single_q && !tf_q &&",
+    "rep_addr32 && !rep_single_q &&"
+   ]
+  ]
+ },
+ {
+  "name": "dtlb_livelock",
+  "bug": "pages of one D-TLB set push each other out between a page walk and its retry",
+  "fixed": "6520c06",
+  "tests": [
+   "dtlb_livelock.*"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "pr_v_q    <= {pr_v_q[0] && !prog_q, 1'b1};",
+    "pr_v_q    <= 2'b00;"
+   ]
+  ]
+ },
+ {
+  "name": "dtlb_second_slot_lost",
+  "bug": "a load parked in the second D-TLB slot stays there when the first is flushed in the same clock",
+  "fixed": "db68515",
+  "tests": [
+   "test_w28_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "sld_free      = !spec_ld_v_q || spec_ld_flushed",
+    "sld_free      = spec_ld_flushed"
+   ]
+  ]
+ },
+ {
+  "name": "div_prep_completion_lost",
+  "bug": "SHLD/SHRD CL behind IMUL: the completion of the first one is overwritten",
+  "fixed": "084cded",
+  "tests": [
+   "test_w31_.*"
+  ],
+  "edits": [
+   [
+    "rtl/int_muldiv.sv",
+    "assign prep_busy = (req_valid && (req_op == UOP_DIV_PREP)) || ",
+    "assign prep_busy = "
+   ]
+  ]
+ },
+ {
+  "name": "device_read_twice",
+  "bug": "v6.4: an interrupt between a device read and the retirement repeats the read",
+  "fixed": "a4bff31",
+  "tests": [
+   "test_w35_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "begun_insn = mid_insn_q || dev_rd_q;",
+    "begun_insn = mid_insn_q;"
+   ]
+  ]
+ },
+ {
+  "name": "x87_reciprocal_of_rounded_root",
+  "bug": "v6.4: 1/sqrt(x) cached as reciprocal of a root rounded to 53 / 24 bits",
+  "fixed": "0b9f3db",
+  "tests": [
+   "func_conformance"
+  ],
+  "edits": [
+   [
+    "rtl/x87_fpu.sv",
+    "ds_rc_pend_q <= ds_is_sqrt && (ds_meta.pc != 2'd0) && (ds_meta.pc != 2'd2) && (ds_meta.rc == 2'd0);",
+    "ds_rc_pend_q <= ds_is_sqrt;"
+   ]
+  ]
+ },
+ {
+  "name": "ss_width_flush_too_early",
+  "bug": "flush behind a change of SS.B before the uop cache knows the new context",
+  "fixed": "49284fd",
+  "tests": [
+   "test_w33_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "ssb_pend_q && ssb_rdy_q && !halted",
+    "ssb_pend_q && !halted"
+   ]
+  ]
+ },
+ {
+  "name": "tag_word_after_emms",
+  "bug": "v6.4: the tag word was always 0 (VirtualDub complains about missing EMMS)",
+  "fixed": "fde90d4",
+  "tests": [
+   "tag_word"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "if (ret_q[k].fp_tg == 3'd4)                             tg = 8'h00;",
+    "if (ret_q[k].fp_tg == 3'd4)                             tg = 8'hFF;"
+   ]
+  ]
+ },
+ {
+  "name": "hint_nops_undefined",
+  "bug": "v6.4: PREFETCHx / 0F 18..1F raised #UD (Prime95)",
+  "fixed": "fde90d4",
+  "tests": [
+   "test_w37_.*"
+  ],
+  "edits": [
+   [
+    "rtl/x86_uop_dec.sv",
+    "8'b0001_1???: begin // 0F 18..1F r/m",
+    "8'b0001_1111: begin // 0F 1F r/m"
+   ]
+  ]
+ },
+ {
+  "name": "fbstp_wrong",
+  "bug": "v6.4: FBLD / FBSTP ignored",
+  "fixed": "a067230",
+  "tests": [
+   "test_w32_.*"
+  ],
+  "edits": [
+   [
+    "rtl/x86_uop_dec.sv",
+    "mk_sys(reg_f[1] ? SYS_FBSTP : SYS_FBLD,",
+    "mk_sys(SYS_FBLD,"
+   ]
+  ]
+ }
+]

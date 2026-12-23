@@ -7,10 +7,12 @@ RTL := \
 	rtl/uop_cache.sv rtl/fetch_decode.sv rtl/sys_unit.sv rtl/mmu_tlb.sv rtl/ooo_backend.sv \
 	rtl/x86_k62_top.sv
 
-.PHONY: help lint build ut smoke test fuzz test-sys test-paging test-soc perf-sys probes bench bench-full soc-build clean
+.PHONY: regress regress-full regress-soc regress-mutants help lint build ut smoke test fuzz test-sys test-paging test-soc perf-sys probes bench bench-full soc-build clean
 
 help:
 	@echo "Targets:"
+	@echo "  make regress     - AFTER EVERY CHANGE: lint, module benches, directed tests, corpus of old failures, random programs, probes"
+	@echo "  make regress-full | regress-soc | regress-mutants - long version | the PC around the core | do the tests find the known defects?"
 	@echo "  make lint        - Verilator -Wall zero-warning lint"
 	@echo "  make build       - Compile Verilator simulator (sim/tb_k62)"
 	@echo "  make soc-build   - Compile standalone PC SoC Verilator simulator (soc/sim/tb_pc_soc)"
@@ -102,6 +104,16 @@ s3-crtc:
 		-Mdir soc/sim/s3_crtc/obj_dir -o ../tb_s3_crtc soc/sim/s3_crtc/top.sv soc/vendor/s3/ega.sv \
 		soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_overlay.sv soc/vendor/s3/s3_trio64.sv soc/sim/s3_crtc/tb.cpp > /dev/null
 	soc/sim/s3_crtc/tb_s3_crtc soc/sim/s3_crtc/modes.txt
+
+# Quick regression after a change of the RTL (sim/regress.py; tests/README.md)
+regress:
+	python3 sim/regress.py quick
+regress-full:
+	python3 sim/regress.py full
+regress-soc:
+	python3 sim/regress.py soc
+regress-mutants:
+	python3 sim/regress.py mutants
 
 ut:
 	python3 sim/run_ut_suite.py

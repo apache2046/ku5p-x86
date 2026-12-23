@@ -2,6 +2,32 @@
 
 本目录与 `sim/` 配套维护两套独立、可累计、可持续向完整 x86-32 / Windows 98 兼容扩展的验证与防退化门禁体系：
 
+## 0. 快速回归（每次改完 SystemVerilog 先跑这个）
+
+```
+make regress            # 快速档：几分钟。lint、模块级随机对拍、全部定向测试、“历史失败程序”语料库、当天新种子的随机程序、性能探针
+make regress-full       # 随机程序数量放大约 10 倍，长时间对拍；合并前或综合前跑
+make regress-soc        # CPU 以外的整机：芯片组、磁盘、网络、VESA 模式、绘图引擎、显存端口
+make regress-mutants    # 自检：把 mutants.json 里的每个已知缺陷逐个植回 RTL 副本，指定的测试必须报错
+python3 sim/regress.py quick --only 'w3[0-9]|caches'     # 只跑名字匹配的；--list 列出全部；--seed N 重现某天的随机程序；--jobs N 并行数
+```
+
+失败时会打印单独重跑的命令，完整输出在 `sim/out/regress/<任务>.log`。需要带 `unicorn` 包的 Python、`verilator`、`nasm`。
+
+| 组 | 内容 | 能抓什么 |
+| :--- | :--- | :--- |
+| module | `sim/ut/caches.cpp`：L1I＋L1D＋L2 按顶层方式连接，随机装载/存储/取指/DMA 对参考内存；`sim/ut/eq.py`：改动过的模块（整数 ALU、微指令译码器、x87 展开、余数修正）与最后一次验证过的版本逐拍对拍；`run_ut_suite.py` 的外设模块 | 丢存储、旧指令残留、死等；面积/时序改写时悄悄改变功能 |
+| directed | `test_win98_std.py` W1～W39、`test_sys_m12.py`、`test_paging_m13.py`、`func_conformance.py`、`diff_unicorn.py` 等 | 每个修过的缺陷都有一个会在旧模型上失败的定向测试 |
+| corpus | `tests/corpus/*.asm`（同名 `.shell` 是外层的分页/中断代码） | 随机测试中真正失败过的程序，原样保存；时序窗口很窄，所以外壳也要一起存 |
+| random | `fuzz_unicorn.py` 14 类 ×（平坦 / 分页＋中断 / 全程单步）、`fuzz_lfb.py` 显存读缓冲、`fuzz_tags.py` 标记字 | 新问题。种子每天变化：**同样的种子跑再多遍也不会发现新问题** |
+| speed | `run_perf_suite.py` 探针，对比 `tests/baselines/r*.json` 最新一份，慢 2% 以上报错 | 不小心变慢 |
+
+**新增缺陷的处理规则**（修完不算完，下面都做了才算）：
+1. 写一个旧模型失败、新模型通过的测试：能在模块级重现就写进 `sim/ut/`，否则写定向测试；随机测试抓到的程序存进 `tests/corpus/`（首行 `; corpus {...}` 注明防的是什么、哪个提交修复）。
+2. 在 `tests/mutants.json` 加一条：怎样用一处文字替换把缺陷植回去、哪个测试必须发现它；跑 `make regress-mutants --only 名字` 确认。
+3. 记进 `docs/WIN98-NOTES.md`。
+4. 功能有意改变后，把 `sim/ut/eq.py` 里的 `REF` 改成通过完整回归的提交；性能有意改变后存新的 `tests/baselines/r*.json`。
+
 ## 1. 功能一致性测试集（零容忍比特精确门禁 vs Unicorn 2.1.4）
 
 统一入口：`python3 sim/run_func_suite.py --rebuild --mode <smoke|fast|full>`
