@@ -1055,10 +1055,13 @@ module ku5p_pc_top #(
     pmu_fl_cond_q
   };
 
-  // Bank 7: HDMI output (magic 0x55A7): CRC-32 of the source pixels of the last frame sent (compare with a screenshot)
+  // Bank 7 (magic 0x55A7): CRC-32 of the source pixels of the last HDMI frame (compare with a screenshot); a sample for the profiler
+  // (ku5_jtag_probe.py --profile): address of the instruction at the head of the ROB, entries, CPL, its operation, halted / waiting for a device
   wire [255:0] jtag_bank7 = {
     {16'h55A7, 16'd0},
-    192'd0,
+    128'd0,
+    {dbg_rob_cnt, dbg_cpl, dbg_rob_head_op, 13'd0, dbg_io_pending, dbg_mmio_pending, dbg_cpu_halted},
+    dbg_rob_head_pc,
     hdmi_frame_crc
   };
 
