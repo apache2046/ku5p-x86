@@ -164,6 +164,9 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `soctier3.py` | soctier3.py <tree>: whole-PC simulator of a tree, then the SoC tier of the regression in three independent groups side by side (the long ones apart); log S/reg/soctier3.log |
 | `mshr.py` | mshr.py <raw file of missprof.py>...: load misses that are reported again for the same line within 150 clocks: the load missed under another miss and had to wait; how often, how long |
 | `pgrp2.py` | pgrp2.py <timing report> [slack limit]: like pgrp.py, all groups, sorted by the number of paths, start and end shortened |
+| `lmcov.py` | lmcov.py <jobs> <seeds>: how often does a load in the AGU report an exception in the clock in which a parked load reports its miss? copy v/lmcov of clk6 with a counter, random programs with many page misses |
+| `lmone.py` | lmone.py <category> <seed>: one random program on the counting simulator: command line, clocks, instructions, reports of parked misses, their distance in clocks |
+| `guardmem.py` | guardmem.py <context> <limit GB> <tag to stop> <max s>: stops my build <tag> when the containers of a VM need more memory than the limit; ends when only one container is left |
 | `mktree.py` | mktree.py <new dir> <git tree> <rev> [script ...]: export a revision into a new directory and replay edit scripts (S/t/<name>.py <dir>) on it |
 | `area.py` | area.py <tag> [<tag2>] [report]: LUT / FF / memory by module of one or two builds (opt_hier.rpt by default) |
 | `getfile.py` | getfile.py <local dir> <dos path on D:> [...]: read the board's disk (image + overlay) through my server and copy files out of drive D: |
