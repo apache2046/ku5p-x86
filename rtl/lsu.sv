@@ -520,6 +520,15 @@ module lsu (
   // Exact 100% Oldest-First 16-entry LQ Picker (1-LUT6 lq_can_issue + 2-LUT circular head picker!)
   // (no committed store is left then: mmio_rob_head_v was made with sq_empty, and nothing retires before the read at the ROB head is done)
   wire mm_common = !mmio_ld_busy_q && !s1_valid && !mb_active && mmio_rob_head_v;
+  // Is this load the oldest instruction? Compared a clock ahead: when the number of the oldest one is valid in both clocks, it changes only after that load is
+  // done or killed, and a new entry has no address in its first clock.
+  logic [LQ_SIZE-1:0] lq_athd_q;
+  always_ff @(posedge clk) for (int i = 0; i < LQ_SIZE; i++) lq_athd_q[i] <= mmio_rob_head_v && (lq[i].rob_idx == mmio_rob_head);
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst) for (int i = 0; i < LQ_SIZE; i++)
+    if (lq[i].valid && lq[i].addr_ready && !lq[i].done && lq[i].is_mmio && mm_common && lq_drdy_q[i] && lq_athd_q[i] && (lq[i].rob_idx != mmio_rob_head))
+      $fatal(1, "lsu: a device read is taken for the oldest instruction");
+`endif
   // (a store whose address has just become known is compared in this clock with the reads already sent: none may leave now)
   wire lf_common = !mmio_ld_busy_q && !mb_active && !(s1_valid && (s1_max_beat != 2'd0)) && !viol_chk_v_q && !lfb_rd_wait && !dev_st_q;
   always_comb begin
@@ -530,7 +539,7 @@ module lsu (
     for (int i = 0; i < LQ_SIZE; i++) begin
       logic mmio_ok, hum_skip;
       mmio_ok = !lq[i].is_mmio ||
-                (mm_common && lq_drdy_q[i] && (lq[i].rob_idx == mmio_rob_head)) ||
+                (mm_common && lq_drdy_q[i] && lq_athd_q[i]) ||
                 (lf_common && lf_ok_q[i]);
       // During L1D Hit-Under-Miss (DC_REFILL_REQ), skip multi-beat & same-set entries so pick_idx
       // seamlessly serves younger independent 1-beat loads! (C5: pure-FF lq_hum_same_q, 0 comparators!)

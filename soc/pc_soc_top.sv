@@ -182,7 +182,9 @@ module pc_soc_top #(
     end
   end
 
-  wire cpu_hard_rst = rst || !init_done;
+  logic init_done_q;                                   // (a flip-flop of its own: the reset reaches every corner of the core)
+  always_ff @(posedge clk) init_done_q <= !rst && init_done;
+  wire cpu_hard_rst = rst || !init_done_q;
   wire cpu_warm_rst = (warm_rst_cnt_q != 5'd0);
   wire cpu_rst      = cpu_hard_rst || cpu_warm_rst;
   wire ps2_rst_n    = !rst && (warm_rst_cnt_q == 5'd0);
