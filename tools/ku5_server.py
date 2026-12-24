@@ -12,7 +12,7 @@ Control   HTTP on 127.0.0.1:8652 (page with keyboard and mouse, /type /hotkey /m
           datagrams on UDP 127.0.0.1:8653 for the window KU5View.
 FPGA      protocol version 2 (soc/net/ku5_net.sv); bitstreams with version 1 (up to s29) are served, too, without the store and the numbered input.
 """
-import argparse, array, collections, errno, http.server, json, os, select, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
+import argparse, array, collections, errno, fcntl, functools, http.server, json, os, select, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ku5_keys import KEYS, CHARS, make, brk
 
@@ -31,22 +31,47 @@ def say(*a):
 def c16(x): return (x & 0xFFFF ^ 0x8000) - 0x8000                                          # difference of two numbers of 16 bits
 
 
+@functools.lru_cache()
 def boot():
     """another one after every start of this computer: what programs had written just before may be lost then"""
     try: return open('/proc/sys/kernel/random/boot_id').read().strip()
     except OSError: return subprocess.run(['/usr/sbin/sysctl', '-n', 'kern.bootsessionuuid'], capture_output=True, text=True).stdout.strip()
 
 
+def patient(f, what, t=20):
+    """f(), again and again while something is in use that another server has (t seconds at most: it may be about to end), or while an address is not there (the cable is out, the FPGA is being configured)"""
+    e = time.monotonic() + t; told = 0
+    while True:
+        try: return f()
+        except OSError as x:
+            if x.errno not in (errno.EADDRINUSE, errno.EWOULDBLOCK, errno.EADDRNOTAVAIL): raise
+            if x.errno != told: told = x.errno; say(f'[WAIT] {what} ' + ('is not there yet' if told == errno.EADDRNOTAVAIL else 'is in use: another server?'))
+            if told != errno.EADDRNOTAVAIL and time.monotonic() > e: sys.exit(f'[WAIT] {what} is still in use. Only one server at a time')
+        time.sleep(0.05)
+
+
+def alone(path):
+    """the file, open to append, for this program only: two servers in one file would lose each other's sectors"""
+    f = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.exists(path) or os.fstat(f).st_ino != os.stat(path).st_ino: raise OSError(errno.EWOULDBLOCK, 'another file by now')          # (put there by the server that has just ended)
+    except OSError as x:
+        if x.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK): say(f'[DISK] {path}: no locks here, take care that there is only one server'); return f
+        os.close(f); raise
+    return f
+
+
 class Disk:
-    def __init__(s, path, cow=None):
+    def __init__(s, path, cow=None, wait=20):
         s.path, s.cow = os.path.abspath(path), cow; s.fd = os.open(path, os.O_RDONLY); s.size = os.fstat(s.fd).st_size // 512; s.over = {}; s.n = 0; s.log = None    # over: 4 KB block -> [data, mask of the changed sectors]
         s.new = bytearray(); s.t_bad = -1e9                                                # records that are not yet in the file
-        if cow and os.path.exists(cow):
-            d = open(cow, 'rb').read(); n = len(d) // 516
+        if cow:
+            s.log = patient(lambda: alone(cow), cow, wait); d = open(cow, 'rb').read(); n = len(d) // 516
             for i in range(n): s.put(int.from_bytes(d[516 * i:516 * i + 4], 'little'), d[516 * i + 4:516 * i + 516])
-            if len(d) % 516: os.truncate(cow, n * 516)                                     # (killed in the middle of a record)
+            if len(d) % 516: os.ftruncate(s.log, n * 516)                                  # (killed in the middle of a record)
         s.id = s.number()
-        if cow: s.log = os.open(cow, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644); s.note()
+        if cow: s.note()
         say(f'[DISK] {path}: {s.size} sectors, {s.size / 2048:.0f} MB, {s.n} changed ones from earlier; number {s.id:08x}')
 
     def sign(s, cow=None):                                                                 # changes when somebody else has written the files
@@ -141,10 +166,10 @@ class Disk:
 class Link:
     AHEAD = 64                                                                             # KB sent behind a sector that was wanted
 
-    def __init__(s, disk, bind, fpga, port=PORT, ahead=AHEAD, preload=True, hot=None, trace=None, fpga_port=None):
+    def __init__(s, disk, bind, fpga, port=PORT, ahead=AHEAD, preload=True, hot=None, trace=None, fpga_port=None, wait=20):
         s.disk, s.peer, s.ahead, s.hot_f = disk, (fpga, fpga_port or port), ahead * 2, hot; s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        for o, v in ((socket.SO_REUSEADDR, 1), (socket.SO_RCVBUF, 4 << 20), (socket.SO_SNDBUF, 4 << 20)): s.k.setsockopt(socket.SOL_SOCKET, o, v)
-        s.k.bind((bind, port)); s.k.setblocking(False); s.wk, s.wk2 = socket.socketpair(); s.wk.setblocking(False); s.run = True; s.ver = 0; s.lock = threading.Lock()
+        for o, v in ((socket.SO_RCVBUF, 4 << 20), (socket.SO_SNDBUF, 4 << 20)): s.k.setsockopt(socket.SOL_SOCKET, o, v)          # (with SO_REUSEADDR a server at 0.0.0.0 would start beside one at 192.168.246.1)
+        patient(lambda: s.k.bind((bind, port)), f'{bind}:{port}', wait); s.k.setblocking(False); s.wk, s.wk2 = socket.socketpair(); s.wk.setblocking(False); s.run = True; s.ver = 0; s.lock = threading.Lock()
         s.st = {}; s.st_n = 0; s.st_t = 0.0; s.st_ev = threading.Condition(); s.trace = open(trace, 'wb', buffering=1 << 16) if trace else None; s.t0 = time.monotonic()
         if s.trace: s.trace.write(struct.pack('<dBI', s.t0, 0, 0))
         # writes: number of the next one, of the first one the FPGA still has; the last ones (number, sector, data)
@@ -462,9 +487,8 @@ def png(w, h, rgb):
     return b'\x89PNG\r\n\x1a\n' + c(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + c(b'IDAT', zlib.compress(raw, 4)) + c(b'IEND', b'')
 
 
-def view_port(pc, port):
+def view_port(pc, k):
     """JSON datagrams of KU5View"""
-    k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); k.bind(('127.0.0.1', port))
     while pc.l.run:
         d, a = k.recvfrom(4096)
         try:
@@ -489,7 +513,7 @@ for(const t of['keydown','keyup'])document.addEventListener(t,e=>{if(on()){e.pre
 setInterval(()=>{P.src='/screenshot.png?'+Date.now()},1000);</script>"""
 
 
-def web(pc, port):
+def web(pc, port, wait=20):
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
@@ -529,7 +553,7 @@ def web(pc, port):
                 elif e.get('t') == 'm': pc.l.put_mouse(int(e.get('dx', 0)), int(e.get('dy', 0)), -int(e.get('dz', 0)), int(e.get('b', 0)))
             else: return s.out({'error': 'unknown'}, code=404)
             s.out({'ok': True})
-    http.server.ThreadingHTTPServer.daemon_threads = True; h = http.server.ThreadingHTTPServer(('127.0.0.1', port), H); threading.Thread(target=h.serve_forever, daemon=True).start(); return h
+    http.server.ThreadingHTTPServer.daemon_threads = True; h = patient(lambda: http.server.ThreadingHTTPServer(('127.0.0.1', port), H), f'port {port}', wait); threading.Thread(target=h.serve_forever, args=(0.1,), daemon=True).start(); return h
 
 
 def main():
@@ -537,17 +561,19 @@ def main():
     a('--disk', required=True, help='raw image of the disk (never written)'); a('--cow', help='file for the changed sectors (default: image name with .cow)'); a('--bind', default='0.0.0.0'); a('--fpga-ip', default='10.10.23.246'); a('--port', type=int, default=PORT); a('--fpga-port', type=int)
     a('--web-port', type=int, default=8652); a('--view-port', type=int, default=8653); a('--ahead', type=int, default=Link.AHEAD, help='KB sent behind a wanted sector'); a('--no-preload', action='store_true', help='send only what is wanted, and --ahead')
     a('--hot', help='file with the sectors wanted in earlier runs (default: ku5.hot next to the image)'); a('--trace', help='write every request of the FPGA to this file: "<dBI" seconds, 1 wanted / 2 written, sector'); a('--logo', action='store_true', help='leave MSDOS.SYS as it is')
-    o = ap.parse_args(); d = Disk(o.disk, o.cow or os.path.splitext(o.disk)[0] + '.cow')
+    a('--wait', type=float, default=20, help='seconds to wait for the end of another server that has the same file or port')
+    o = ap.parse_args(); d = Disk(o.disk, o.cow or os.path.splitext(o.disk)[0] + '.cow', o.wait)
+    l = Link(d, o.bind, o.fpga_ip, o.port, o.ahead, not o.no_preload, o.hot or os.path.join(os.path.dirname(os.path.abspath(o.disk)), 'ku5.hot'), o.trace, o.fpga_port, o.wait); pc = Pc(l)
+    k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); patient(lambda: k.bind(('127.0.0.1', o.view_port)), f'port {o.view_port}', o.wait); w = web(pc, o.web_port, o.wait)          # (first all that may be in use, then the first word to the FPGA)
     if not o.logo: d.quick_boot(); d.flush()
-    l = Link(d, o.bind, o.fpga_ip, o.port, o.ahead, not o.no_preload, o.hot or os.path.join(os.path.dirname(os.path.abspath(o.disk)), 'ku5.hot'), o.trace, o.fpga_port); pc = Pc(l); t = threading.Thread(target=l.loop, daemon=True); t.start()
-    threading.Thread(target=view_port, args=(pc, o.view_port), daemon=True).start(); web(pc, o.web_port); say(f'[NET] {o.bind}:{o.port} -> {o.fpga_ip}; http://127.0.0.1:{o.web_port}/')
+    t = threading.Thread(target=l.loop, daemon=True); t.start(); threading.Thread(target=view_port, args=(pc, k), daemon=True).start(); say(f'[NET] {o.bind}:{o.port} -> {o.fpga_ip}; http://127.0.0.1:{o.web_port}/')
     import signal
     def stop(*_): raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop)
     try:
         while t.is_alive(): t.join(1)
     except KeyboardInterrupt: pass
-    finally: signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGINT, signal.SIG_IGN); l.close(); d.close()
+    finally: signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGINT, signal.SIG_IGN); w.shutdown(); w.server_close(); k.close(); l.close(); d.close()          # (ports first: the next server may be waiting for them)
 
 
 if __name__ == '__main__': main()

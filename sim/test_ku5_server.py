@@ -232,7 +232,29 @@ def again():
     stop(p); F.k.close(); v.close(); print('PASS FPGA configured again after the first writes, during input: no write lost, keys go on')
 
 
-PARTS = [basic, killed, again]
+def two():
+    """two servers with the same .cow file: the second one waits for the end of the first"""
+    F = Fpga(P); a = T + '/t.img'; c = Pc(F, image(a, 8, 5)[0]); p = start(a, '--no-preload'); c.write(20); F.drain(); i0 = F.id
+    q = start(a, '--no-preload', '--port', str(P + 5), '--fpga-port', str(P + 6), '--web-port', str(P + 7), '--view-port', str(P + 8), wait=False); e = time.monotonic() + 1.5
+    while time.monotonic() < e and q.poll() is None: F.poll(0.02)
+    stop(q); c.write(20); F.drain(); stop(p, signal.SIGKILL); c.saved(T + '/t.cow', 'a second server with the same file came and went')
+    p = start(a, '--no-preload'); c.write(5); F.drain(); q = start(a, '--no-preload', wait=False); F.poll(0.7); c.write(5); F.drain(); stop(p); c.write(5); F.drain(10); assert F.id == i0; stop(q, signal.SIGKILL); c.saved(T + '/t.cow', 'the second server went on after the end of the first')
+    F.k.close(); print('PASS two servers with one .cow file: one after the other')
+
+
+def rivals():
+    """a second server for the same FPGA with another image does not start: both would tell the FPGA their disk four times a second, and each time it forgets everything"""
+    F = Fpga(P); a, b = T + '/v.img', T + '/w.img'; c = Pc(F, image(a, 8, 5)[0]); image(b, 8, 6); p = start(a, '--no-preload'); c.write(5); F.drain(); ids = {F.id}; e = time.monotonic() + 1.5
+    q = start(b, '--no-preload', '--bind', '0.0.0.0', '--web-port', str(P + 7), '--view-port', str(P + 8), '--wait', '0.3', wait=False)
+    while time.monotonic() < e: F.poll(0.02); ids.add(F.id)
+    assert len(ids) == 1 and q.poll() not in (None, 0), f'two servers at one FPGA: numbers of the disk {[f"{i:x}" for i in ids]}'; L.remove(q); c.write(5); F.drain(); c.check(50)
+    q = start(b, '--no-preload', '--port', str(P + 5), '--fpga-port', str(P + 1), '--wait', '0.3', wait=False); e = time.monotonic() + 1.5                    # (the port of its web page is taken: it must not have said anything to the FPGA before it notices)
+    while time.monotonic() < e: F.poll(0.02); ids.add(F.id)
+    assert len(ids) == 1 and q.poll() not in (None, 0), f'the port of the web page is taken: numbers of the disk {[f"{i:x}" for i in ids]}'; L.remove(q)
+    stop(p); c.saved(T + '/v.cow', 'at the end'); F.k.close(); print('PASS a second server for the same FPGA does not start')
+
+
+PARTS = [basic, killed, again, two, rivals]
 
 
 if __name__ == '__main__':
