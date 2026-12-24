@@ -24,7 +24,7 @@ class Fpga:
 
     def __init__(s, port):
         s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.k.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20); s.k.bind(('127.0.0.1', port + 1)); s.k.setblocking(False); s.host = ('127.0.0.1', port)
-        s.loss = 0.0; s.away = s.still = False; s.first = None; s.reset()                                  # away: the cable is out; still: no reports of the state
+        s.loss = 0.0; s.away = s.still = False; s.first = None; s.known = -9; s.reset()                                  # away: the cable is out; still: no reports of the state
 
     def reset(s):                                                                          # configured: everything is forgotten
         s.id = s.size = 0; s.clear(); s.piece = s.miss = s.waits = s.drop = s.short = s.n_rd = s.n_wr = 0; s.in_no = 0; s.input = []; s.rd_no = 0; s.mouse_on = True
@@ -60,7 +60,7 @@ class Fpga:
             if fl != s.id: s.id = fl; s.clear()
         elif ty == 6:
             if len(d) != 1024: s.short += 1; return                                        # (no other length is taken)
-            s.piece += 1; b = lba >> 7; o = s.own.get(s.place(b), b)
+            s.piece += 1; b = lba >> 7; o = s.own.get(s.place(b), b); s.known = max(s.known, c16(fl - s.head))                 # (how many writes more than there are the host pretends to have)
             if not s.id or fl >> 16 != s.id & 0xFFFF or c16(fl - s.old) < 0 or o != b and (not sub & 1 or s.head != s.tail): s.drop += 1; return
             s.take(b); lba &= ~1
             for i in (0, 1): s.mem.setdefault(lba + i, d[512 * i:512 * i + 512])
@@ -247,7 +247,7 @@ def again():
 
 def two():
     """two servers with the same .cow file: the second one waits for the end of the first"""
-    F = Fpga(P); a = T + '/t.img'; c = Pc(F, image(a, 8, 5)[0]); p = start(a, '--no-preload'); c.write(20); F.drain(); i0 = F.id
+    F = Fpga(P); a = T + '/t.img'; c = Pc(F, image(a, 8, 5)[0], 1000, 1012); p = start(a, '--no-preload'); c.write(20); F.drain(); i0 = F.id           # (sectors written twice: at its end a server writes the file anew then)
     q = start(a, '--no-preload', '--port', str(P + 5), '--fpga-port', str(P + 6), '--web-port', str(P + 7), '--view-port', str(P + 8), wait=False); e = time.monotonic() + 1.5
     while time.monotonic() < e and q.poll() is None: F.poll(0.02)
     stop(q); c.write(20); F.drain(); stop(p, signal.SIGKILL); c.saved(T + '/t.cow', 'a second server with the same file came and went')
@@ -371,7 +371,7 @@ def numbers():
     F = Fpga(P); a = T + '/m.img'; img, used = image(a, 16, 14); c = Pc(F, img); p = start(a, '--no-preload'); F.poll(0.3); stop(p)
     for n in (20000, 65300):
         F.head = F.tail = F.sent = n; F.old = n - 5000; F.mem = {}; F.own = {}; F.drop = 0; p = start(a); F.poll(0.2); filled(F); miss = [l for l in used if l not in F.mem]; assert not miss, f'after {n} writes and a restart of the server {len(miss)} of {len(used)} sectors are not there, {F.drop} pieces refused'
-        c.write(700); F.drain(); c.check(100); stop(p, signal.SIGKILL); c.saved(T + '/m.cow', f'writes {n} to {F.head}')
+        F.known = -9; F.mem = {}; F.own = {}; c.write(700); c.check(100); assert F.known <= 0, f'pieces say they have {F.known} writes more than the PC has made'; F.drain(); stop(p, signal.SIGKILL); c.saved(T + '/m.cow', f'writes {n} to {F.head}')
     F.k.close(); print('PASS server started again after 20000 writes, numbers of the writes over 65535')
 
 
@@ -499,7 +499,111 @@ document.pointerLockElement = null; document.onpointerlockchange?.(); key('keyup
     want = [k('KeyA', 1), k('KeyA', 0), mv(27, -18, 0, 0), mv(0, 0, 1, 0), mv(0, 0, 0, 2), k('KeyW', 1), {'t': 'r'}, k('KeyS', 1), 'beacon {"t":"r"}']; assert r['L'] == want and r['most'] == 1, r; print('PASS script of the web page: in order, one request at a time, released with the pointer')
 
 
-PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside, sticks, strangers, page]
+class Old(Fpga):
+    """an FPGA with the old link (soc/net/udp_disk_hid_client.sv, bitstreams up to s29): 4 KB at a time, one sector at a time, key and mouse bytes into queues of 32 + 64 bytes that nobody guards; a byte needs 0.9 ms"""
+    def reset(s): s.mem = {}; s.size = 0; s.seq = 0; s.want = None; s.part = {}; s.ok = False; s.b = {0x10: b'', 0x11: b''}; s.n = {0x10: 0.0, 0x11: 0.0}; s.t = {0x10: 0.0, 0x11: 0.0}; s.full = 0; s.ids = set()
+
+    def work(s): pass
+
+    def hear(s, d):
+        m, ty, sub, seq, lba, fl = H.unpack_from(d); d = d[16:]; s.ids.add(ty)
+        if ty == 5: s.size = lba
+        elif ty == 2 and (seq, lba) == s.want and len(d) == 1024: s.part[sub] = d
+        elif ty == 4 and (seq, lba) == s.want: s.ok = True
+        elif ty in s.b: now = time.monotonic(); s.n[ty] = max(0.0, s.n[ty] - (now - s.t[ty]) / 0.0009) + sub; s.t[ty] = now; s.b[ty] += d[:sub]; s.full += s.n[ty] > 63
+
+    def read(s, lba):
+        s.seq += 1; s.want = (s.seq & 0xFFFF, lba); s.part = {}; e = time.monotonic() + 3; again = 0
+        while len(s.part) < 4:
+            now = time.monotonic(); assert now < e, f'sector {lba} never came'
+            if now >= again: again = now + 0.025; s.tx(1, 0, s.seq, lba, 0)
+            s.poll(0.0005)
+        return b''.join(s.part[i] for i in range(4))[512 * (lba & 7):][:512]
+
+    def write(s, lba, d):
+        s.seq += 1; s.want = (s.seq & 0xFFFF, lba); s.ok = False; e = time.monotonic() + 3; again = 0
+        while not s.ok:
+            now = time.monotonic(); assert now < e, f'sector {lba}: the write was never confirmed'
+            if now >= again: again = now + 0.025; s.tx(3, 0, s.seq, lba, 0, d)
+            s.poll(0.0005)
+
+
+def older():
+    """bitstreams with version 1 of the link: disk, kill -9, places for the pointer as the window sends them, without overrunning the queues of the FPGA"""
+    F = Old(P); a = T + '/1.img'; img, _ = image(a, 8, 19); c = Pc(F, img); p = start(a); F.poll(0.3); F.loss = 0.03; c.check(60); c.write(150); c.check(60); F.loss = 0; stop(p, signal.SIGKILL); c.saved(T + '/1.cow', 'kill -9 with the old link'); p = start(a); F.poll(0.3); c.check(40); v = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    assert json.loads(meanwhile(F, web, '/stat'))['ver'] == 1; F.b[0x11] = b''; F.full = 0; meanwhile(F, web, '/click', {'x': 700, 'y': 500}); view(v, x=100, y=100, b=0); view(v, k='KeyA', d=1); view(v, k='KeyA', d=0); F.poll(0.8); meanwhile(F, web, '/type', {'text': 'The quick brown fox', 'delay': 0.001}); F.poll(1.0)
+    q = [F.b[0x11][i:i + 3] for i in range(0, len(F.b[0x11]), 3)]; x, y = 400, 300; down = []
+    for b in q:
+        x = max(0, min(799, x + b[1] - (b[0] << 4 & 256))); y = max(0, min(599, y - b[2] + (b[0] << 3 & 256)))
+        if b[0] & 7 and not (down and down[-1][2]): down.append((x, y, 1))
+        elif not b[0] & 7 and down: down[-1] = down[-1][:2] + (0,)
+    assert not F.full, f'the queues for key and mouse bytes were overrun {F.full} times'; assert down == [(700, 500, 0)] and (x, y) == (100, 100), (down, x, y); assert typed(F.b[0x10]) == ('aThe quick brown fox', set()), typed(F.b[0x10]); assert not F.ids - {2, 4, 5, 0x40, 0x10, 0x11}, F.ids
+    stop(p); F.k.close(); v.close(); print(f'PASS old link (version 1): disk, killed server, {len(q)} mouse reports and {len(F.b[0x10])} key bytes without overrunning its queues')
+
+
+def pointer():
+    """places and movement: the pointer is brought to the corner again when it is not known where it is; the wheel; sums"""
+    F = Fpga(P); a = T + '/w.img'; image(a, 8, 18); p = start(a, '--no-preload'); F.poll(0.4); v = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); ev = lambda: [struct.unpack('<hhbB', d[:6]) for d in F.input if d[5] & 0x80]
+    def at():                                                                              # where the pointer of a PC is that begins in the middle of 800 x 600
+        x, y = at.p
+        for dx, dy, _, _ in ev(): x, y = max(0, min(799, x + dx)), max(0, min(599, y - dy))
+        return x, y
+    at.p = 400, 300; F.input = []; meanwhile(F, web, '/move', {'x': 100, 'y': 200}); F.poll(0.1); assert at() == (100, 200), at(); n = len(ev()); meanwhile(F, web, '/move', {'x': 110, 'y': 190}); F.poll(0.1); assert at() == (110, 190) and len(ev()) == n + 1
+    for path, o in (('/hid', {'t': 'm', 'dx': 50, 'dy': 20}), ('/mouse', {'dx': 30, 'dy': -10})): meanwhile(F, web, path, o); meanwhile(F, web, '/move', {'x': 300, 'y': 310}); F.poll(0.1); assert at() == (300, 310), f'after {path} the pointer goes to {at()}, not to (300, 310)'
+    F.input = []; at.p = 5, 5; F.mouse_on = False; F.poll(0.6); F.mouse_on = True; F.poll(0.6); at.p = 400, 300; meanwhile(F, web, '/move', {'x': 20, 'y': 30}); F.poll(0.1); assert at() == (20, 30), f'after a restart of Windows the pointer goes to {at()}, not to (20, 30)'
+    F.input = []; view(v, dx=0, dy=0, dz=1, b=0); F.poll(0.1); meanwhile(F, web, '/hid', {'t': 'm', 'dz': 1, 'b': 0}); F.poll(0.1); assert [e[2] for e in ev()] == [-1, -1], f'wheel away from the user: {ev()} (-1: the IntelliMouse says so for up)'
+    F.input = []; X = 0
+    for i in range(300): d = R.randrange(-9000, 9000); X += d; view(v, dx=d, dy=-d, b=0)
+    F.poll(1); assert (sum(e[0] for e in ev()), sum(e[1] for e in ev())) == (X, -X); F.input = []; view(v, x=5, y=6, b=1); view(v, x=7, y=6, b=0); F.poll(0.6); b = [e[3] & 7 for e in ev()]; assert b[-1] == 0 and 1 in b
+    stop(p); F.k.close(); v.close(); print('PASS places, movement and wheel of the mouse')
+
+
+def chaos():
+    """a disk of 2 GB, where the ends share places in the FPGA's memory; the PC reads and writes at both ends while everything happens in any order: kill -9, end and start of the server, the FPGA configured again, lost packets,
+    the cable out, a second server. Every sector read is compared, and at the end the files. KU5_CHAOS=<seed>:<events> for other runs"""
+    seed, events = map(int, os.environ.get('KU5_CHAOS', '1:22').split(':')); C = random.Random(seed); F = Fpga(P); a = T + '/c.img'; far = 28672 * 128; n = 4 << 20; zone = 6000; sec = lambda l: struct.pack('<Q', l * 0x9E3779B97F4A7C15 % 2 ** 64) * 64; m = bytearray(sec(0))
+    struct.pack_into('<BBBBBBBBII', m, 446, 0x80, 0, 0, 0, 0x83, 0, 0, 0, 1, zone); struct.pack_into('<BBBBBBBBII', m, 462, 0, 0, 0, 0, 0x83, 0, 0, 0, far, zone); m[478:510] = bytes(32); m[510:] = b'\x55\xaa'; truth = {0: [bytes(m)]}; base = {}; count = collections.Counter()
+    with open(a, 'wb') as f:
+        f.truncate(n * 512); f.write(m); f.write(b''.join(sec(l) for l in range(1, zone))); f.seek(far * 512); f.write(b''.join(sec(l) for l in range(far, far + zone)))
+    def right(l): return truth.get(l) or [sec(l)]                                          # what a sector may be (truth), what it may be at the host without the writes in the queue (base)
+    def pick(): return C.choice((0, far)) + (C.randrange(zone - 70) if C.random() < 0.5 else C.randrange(300))
+    def confirm():                                                                         # what has left the queue is confirmed
+        while len(sent) > len(F.q): l, d = sent.popleft(); base[l] = [d]
+    def read(l):
+        d = F.read(l, 6); confirm(); assert d in right(l), f'sector {l} is wrong ({"not what the PC has written" if l in truth else "not from the image"}) after {last}'; truth[l] = [d]
+        if all(x != l for x, _ in F.q): base[l] = [d]
+    def write(l): d = C.randbytes(512); F.write(l, d, 6); sent.append((l, d)); confirm(); truth[l] = [d]
+    def work(k):
+        for _ in range(k):
+            l = pick(); w = C.random() < 0.45
+            for i in range(C.choice((1, 1, 2, 8, 40))): write(l + i) if w else read(l + i); count['written' if w else 'read'] += 1
+    def alone(k):                                                                          # nobody serves the disk: only what goes without
+        for _ in range(k):
+            l = pick()
+            if F.id and len(F.q) < 500 and not F.used(l >> 7): write(l); count['written alone'] += 1
+    sent = collections.deque(); last = []; p = start(a); work(20)
+    for _ in range(events):
+        e = C.choice(('kill', 'kill', 'term', 'term', 'conf', 'conf', 'loss', 'away', 'second', 'both')); last = last[-3:] + [e]; count[e] += 1
+        if e in ('kill', 'both'): p.kill(); p.wait(); L.remove(p); alone(C.randrange(30))
+        if e == 'term':
+            p.send_signal(signal.SIGTERM); t = time.monotonic() + 15
+            while p.poll() is None: alone(C.randrange(3)); F.poll(0.001); confirm(); assert time.monotonic() < t
+            L.remove(p); alone(C.randrange(30))
+        if e in ('conf', 'both'):                                                          # what was still in the queue may be on the disk or not
+            confirm()
+            for l in {l for l, _ in F.q}: base[l] = truth[l] = base.get(l, [bytes(m) if l == 0 else sec(l)]) + [d for x, d in F.q if x == l]
+            sent.clear(); F.first = C.choice((None, None, 0, F.tail, F.head)); F.reset(); F.still = C.random() < 0.3
+        if e in ('kill', 'term', 'both'): p = start(a, *C.choice(((), ('--no-preload',), ('--ahead', '0'))))
+        if e == 'loss': F.loss = 0.08; work(4); F.loss = 0
+        if e == 'away': F.away = True; F.poll(C.random() * 0.2); F.away = False
+        if e == 'second': q = start(a, '--port', str(P + 5), '--web-port', str(P + 6), '--view-port', str(P + 7), wait=False); work(3); stop(q, signal.SIGKILL)
+        work(C.randrange(3, 14)); F.still = False; bad = [l for l, d in F.mem.items() if (l in truth or l < zone or 0 <= l - far < zone) and d not in right(l)]; assert not bad, f'in the memory of the FPGA after {last}: {bad[:5]}'
+    F.drain(10); confirm(); stop(p); got = changed(T + '/c.cow'); f = open(a, 'rb')
+    for l in truth: f.seek(512 * l); d = got.get(l) or f.read(512); assert d in truth[l], f'sector {l} in the files is wrong at the end ({last})'
+    f.close(); F.k.close(); print('PASS everything in any order: ' + ', '.join(f'{v} {k}' for k, v in sorted(count.items())))
+
+
+PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside, sticks, strangers, page, pointer, older, chaos]
 
 
 if __name__ == '__main__':

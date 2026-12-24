@@ -260,6 +260,7 @@ class Link:
         except OSError as e: say(f'[DISK] {hot}: {e.strerror}')
         # input: key bytes, mouse events [dx, dy, dz, buttons, may be added to]; the packet on its way (number, data, time)
         s.keys = bytearray(); s.mouse = collections.deque(); s.air = None; s.in_no = None; s.btn = 0; s.in_ev = threading.Condition(s.lock); s.looks = {}
+        s.n_view = 0; s.t_v1 = 0.0                                                         # changes when the pointer of the PC may be somewhere else: another picture size, the mouse driver begins or ends, a new start
 
     def claim(s, b, rep):
         """the place of 64 KB number b in the memory of the FPGA (ku5_store.sv: 7 parts of 256 MB): True if these 64 KB have it, or may take it from others"""
@@ -374,6 +375,7 @@ class Link:
         if s.ver != 2: s.ver = 2; say(f'[NET] linked with the FPGA (version 2, {n["hz"] / 1e6:.1f} MHz)')
         new = bool(o) and (any(n[k] < o[k] for k in ('piece', 'rd', 'wr', 'miss')) or c16(seq - o['seq']) < 0)               # configured again
         if new or o and n['id'] != o['id']: s.again()
+        if new or o and any(n[k] != o[k] for k in ('w', 'h')) or o and (n['fl'] ^ o['fl']) & 2: s.n_view += 1
         if n['id'] == s.disk.id:
             if s.next is None: s.next = s.tail = n['tail']                                  # (its numbers begin anywhere)
             if s.n_seen is None: s.n_sent = n['piece']; s.t_link = now
@@ -447,8 +449,10 @@ class Link:
     def pump(s, now):
         with s.lock:
             if s.ver == 1:
-                while s.keys: s.send(V1_KEYS, min(32, len(s.keys)), 0, 0, 0, data=bytes(s.keys[:32])); del s.keys[:32]
-                while s.mouse:
+                if now < s.t_v1 or not s.keys and not s.mouse: return                      # (its queues of 32 and 64 bytes are not guarded, and a byte needs 1 ms on the emulated wire: 8 keys and a report every 10 ms)
+                s.t_v1 = now + 0.01
+                if s.keys: s.send(V1_KEYS, min(8, len(s.keys)), 0, 0, 0, data=bytes(s.keys[:8])); del s.keys[:8]
+                if s.mouse:
                     x, y, z, b, _ = m = s.mouse[0]; a, c = max(-127, min(127, x)), max(-127, min(127, y)); s.send(V1_MOUSE, 3, 0, 0, 0, data=bytes((8 | b | (a < 0) << 4 | (c < 0) << 5, a & 255, c & 255)))
                     m[0] -= a; m[1] -= c; m[2] = 0
                     if not m[0] and not m[1]: s.mouse.popleft()
@@ -511,6 +515,7 @@ class Link:
             s.pump(now); wait = s.urgent() if s.soon else s.fill()
             if now - t_info >= 0.25: t_info = now; s.send(INFO, 0, 0, s.disk.size, s.disk.id); s.send(ASK, 0, 0, 0, 0)
             if s.air: wait = min(wait, 0.004)
+            if s.ver == 1 and (s.keys or s.mouse): wait = min(wait, max(0.0005, s.t_v1 - now))
             if now - t_stat >= 5:
                 x = (s.st['rd'], s.st['wr']) if s.ver == 2 and s.st else (8 * s.n_want, s.n_write)
                 if last and x != last and x[0] >= last[0]:
@@ -537,7 +542,7 @@ class Link:
 class Pc:
     """keyboard, mouse and screen as a user sees them"""
     def __init__(s, link):
-        s.l = link; s.p = None; s.scale = 1.0; s.old = (640, 480); s.down = []; s.lk = threading.RLock()        # p: where the pointer is; scale: dots for a count of the mouse
+        s.l = link; s.p = None; s.at = 0; s.scale = 1.0; s.old = (640, 480); s.down = []; s.lk = threading.RLock()        # p: where the pointer is, as long as l.n_view is at; scale: dots for a count of the mouse
         s.kl = threading.RLock(); s.one = threading.Lock(); s.over = False                 # kl: keys and "down", which has those that are held; one: one text after the other; over: nothing is pressed any more
 
     def hotkey(s, keys, hold=0.05):
@@ -574,16 +579,22 @@ class Pc:
     def end(s): s.over = True; s.release()
 
     def mode(s):
-        t = s.l.st; return (t.get('w') or 640, t.get('h') or 480)
+        t = s.l.st; return (4096, 4096) if s.l.ver == 1 else (t.get('w') or 640, t.get('h') or 480)      # (old bitstreams do not tell it)
 
     def home(s):
-        s.l.put_mouse(-4000, 4000, own=True); s.l.drained(); time.sleep(0.1); s.p = [0.0, 0.0]
+        s.at = s.l.n_view; s.l.put_mouse(-4000, 4000, own=True); s.l.drained(); time.sleep(0.1); s.p = [0.0, 0.0]
+
+    def move(s, dx, dy, dz=0, b=None):
+        """by so much: right, up and the wheel away from the user are positive"""
+        if dx or dy: s.p = None
+        s.l.put_mouse(dx, dy, -dz, 0 if s.over else b)
 
     def point(s, x, y, b=None):
         """the pointer to a dot of the picture (needs a pointer without acceleration in the PC)"""
         with s.lk:
-            w, h = s.mode()
-            if s.p is None: s.home()
+            x, y, b = num(x, -1e6, 1e6), num(y, -1e6, 1e6), 0 if s.over else b; w, h = s.mode()
+            if s.l.ver == 2 and not s.l.st.get('fl', 2) & 2: s.l.put_mouse(b=b); return    # (nobody in the PC listens to the mouse: movement would be lost)
+            if s.p is None or s.at != s.l.n_view: s.home()
             x, y = max(0, min(w - 1, x)), max(0, min(h - 1, y)); cx, cy = round((x - s.p[0]) / s.scale), round((y - s.p[1]) / s.scale); s.p = [s.p[0] + cx * s.scale, s.p[1] + cy * s.scale]; s.l.put_mouse(cx, -cy, 0, b)
 
     def click(s, b=1, double=False):
@@ -599,7 +610,7 @@ class Pc:
                 for _ in range(24): s.l.put_mouse(-60, 60, b=0, own=True); time.sleep(0.008)
                 time.sleep(0.03)
         while dx or dy:
-            a, c = max(-40, min(40, dx)), max(-40, min(40, dy)); s.l.put_mouse(a, -c, b=b, own=True); dx -= a; dy -= c; time.sleep(0.012)
+            a, c = max(-40, min(40, dx)), max(-40, min(40, dy)); s.p = None; s.l.put_mouse(a, -c, b=b, own=True); dx -= a; dy -= c; time.sleep(0.012)
 
     def screen(s):
         """(width, height, RGB) of the PC's picture, from the HDMI capture (uvcrgb serve has to run); the scaler's enlargement is undone. (close_fds=False: posix_spawn instead of fork, which stops all threads for 25 ms when there is a gigabyte of changed sectors)"""
@@ -610,9 +621,9 @@ class Pc:
         if len(d) != 1280 * 720 * 3: raise RuntimeError(f'picture of {len(d)} bytes')
         if not w or not h: w, h = s.v1_mode()
         zx, zy = (3, 3) if w <= 426 and h <= 240 else (2, 2) if w <= 640 and h <= 360 else (2, 1) if h > w and w <= 640 else (1, 1)
-        R = [r for r in range(h) if h <= 720 or r % 16 != 15]; n = min(w, 1280 // zx); x0 = max(0, 1280 - w * zx >> 1); y0 = max(0, 720 - len(R) * zy >> 1); o = bytearray(w * h * 3); y = 0
+        S = [h <= 720 or r % 16 != 15 for r in range(h)]; n = min(w, 1280 // zx); x0 = max(0, 1280 - w * zx >> 1); y0 = max(0, 720 - sum(S) * zy >> 1); o = bytearray(w * h * 3); y = 0
         for r in range(h):
-            if r in _set(R) and y0 + y * zy < 720:
+            if S[r] and y0 + y * zy < 720:
                 a = ((y0 + y * zy) * 1280 + x0) * 3; l = d[a:a + n * zx * 3]; y += 1; q = bytearray(n * 3)
                 if zx == 1: q[:] = l
                 else:
@@ -625,11 +636,6 @@ class Pc:
         r = subprocess.run([sys.executable, '-B', HERE + '/tools/ku5_jtag_probe.py', '--mode'], capture_output=True, text=True, timeout=10, close_fds=False).stdout.split()[-2:]
         if len(r) == 2 and r[0].isdigit() and int(r[0]): s.old = int(r[0]), int(r[1])
         return s.old
-
-
-_S = {}
-def _set(R):
-    k = len(R); _S.setdefault(k, set(R)); return _S[k]
 
 
 def png(w, h, rgb):
@@ -662,8 +668,8 @@ def view_port(pc, k):
             e = json.loads(d)
             if e.get('d') or e.get('b'): who = a
             if 'k' in e: pc.key(e['k'], int(e.get('d', 0)))
-            elif 'x' in e: pc.point(float(e['x']), float(e['y']), e.get('b')); e.get('dz') and pc.l.put_mouse(dz=-int(e['dz']))
-            elif 'dx' in e or 'dz' in e or 'b' in e: pc.p = None if e.get('dx') or e.get('dy') else pc.p; pc.l.put_mouse(int(e.get('dx', 0)), int(e.get('dy', 0)), -int(e.get('dz', 0)), e.get('b'))
+            elif 'x' in e: pc.point(e['x'], e['y'], e.get('b')); e.get('dz') and pc.move(0, 0, int(e['dz']))
+            elif 'dx' in e or 'dz' in e or 'b' in e: pc.move(int(e.get('dx', 0)), int(e.get('dy', 0)), int(e.get('dz', 0)), e.get('b'))
             elif 'release' in e: pc.release()
             elif 'state' in e:
                 t = pc.l.st; k.sendto(json.dumps(dict(v=pc.l.ver, w=t.get('w', 0), h=t.get('h', 0), leds=t.get('leds', 0), cx=t.get('cx', 0), cy=t.get('cy', 0), con=bool(t.get('fl2', 0) & 1), mouse=bool(t.get('fl', 0) & 2))).encode(), a)
@@ -742,7 +748,7 @@ def web(pc, port, wait=20):
                 if e.get('double_click') or e.get('right_click') or e.get('click'): pc.click(2 if e.get('right_click') else int(e.get('click_btn', 1)), bool(e.get('double_click')))
             elif p == '/hid':
                 if e.get('t') == 'k': pc.key(e.get('c', ''), int(bool(e.get('d'))))
-                elif e.get('t') == 'm': pc.l.put_mouse(int(e.get('dx', 0)), int(e.get('dy', 0)), -int(e.get('dz', 0)), int(e.get('b', 0)))
+                elif e.get('t') == 'm': pc.move(int(e.get('dx', 0)), int(e.get('dy', 0)), int(e.get('dz', 0)), int(e.get('b', 0)))
                 elif e.get('t') == 'r': pc.release()
             else: return s.out({'error': 'unknown'}, code=404)
             s.out({'ok': True})
