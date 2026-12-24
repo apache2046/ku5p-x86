@@ -9,6 +9,7 @@
 //     reset  the shortest reset of the PC in every clock of a request (a check, no bug known)
 //     look   packets 42 and 43 (a check, no bug known)
 //     disk   another disk; pieces of the one before come late (a check of the rule)
+//     full   the host is away: as many writes as the queue has places are taken at once, the next one waits; when the host is back it gets all of them in order (trials = places)
 //     old    a piece the host read before a write, arriving after the sector's place was taken by others (a check of the rule, no bug known)
 // ============================================================================
 #include <array>
@@ -48,13 +49,14 @@ static void send(uint8_t type, uint8_t sub, uint16_t seq, uint32_t lba, uint32_t
   if (b.size() < 60) b.resize(60, 0); net.push_back({t + delay, b});
 }
 // ---- the host: only what the protocol says ----
-struct Wr { uint16_t seq; uint32_t lba; Sec s; uint64_t at; }; struct Host { uint32_t id = 0x5A5A1234, sectors = 0xC00000; std::map<uint32_t, Sec> img; uint16_t next = 0; int tail = -1; bool ack = true, answer = true; std::vector<Wr> got; std::vector<std::pair<uint32_t, uint64_t>> want; uint64_t again = 0; } h;
+struct Wr { uint16_t seq; uint32_t lba; Sec s; uint64_t at; }; struct Host { uint32_t id = 0x5A5A1234, sectors = 0xC00000; std::map<uint32_t, Sec> img; uint16_t next = 0; int tail = -1; bool ack = true, answer = true, away = false; std::vector<Wr> got; std::vector<std::pair<uint32_t, uint64_t>> want; uint64_t again = 0; } h;
 static Sec img(uint32_t l) { auto i = h.img.find(l); if (i != h.img.end()) return i->second; Sec s; for (int k = 0; k < 512; k++) s[k] = (l * 31 + k * 7 + (l >> 8)) & 0xFF; return s; }
 static V two(uint32_t l) { V p(1024); Sec a = img(l), b = img(l + 1); std::memcpy(&p[0], a.data(), 512); std::memcpy(&p[512], b.data(), 512); return p; }
 static void piece(uint32_t l, bool rep, uint64_t delay = 0) { l &= ~1u; send(6, rep, 0, l, h.id << 16 | h.next, two(l), delay); }
 static void ack(uint64_t delay = 0) { send(7, 0, h.next, 0, h.id << 16 | h.next, {}, delay); }
 static std::vector<V> looked;
 static void host_frame(const V& f) {
+  if (h.away) return;
   uint8_t ty = f[46]; uint16_t seq; uint32_t lba, fl; std::memcpy(&seq, &f[48], 2); std::memcpy(&lba, &f[50], 4); std::memcpy(&fl, &f[54], 4); if (ty == 0x41) return; if (ty == 0x43) { looked.push_back(f); return; } if ((fl >> 16) != (h.id & 0xFFFF)) return;
   uint16_t f0 = fl; if (h.tail < 0 || (f0 != h.tail && ((int16_t)(f0 - h.next) > 0 || (int16_t)(f0 - h.tail) < 0))) h.next = f0; h.tail = f0;     // (as ku5_server.py: a new run of the server, or of the FPGA)
   if (ty == 1) { h.want.push_back({lba, t}); if (h.answer) piece(lba, true, US); }
@@ -174,7 +176,16 @@ static int t_disk() {        // another disk: pieces of the one before that come
   std::printf("disk: %d of 64 pairs of sectors with the data of the disk before\n", bad); std::printf(bad ? "disk: BUG\n" : "disk: ok\n"); return bad;
 }
 
+static int t_full(int n) {
+  const uint32_t a = 0xC000; int bad = 0, slow = 0; h.away = true;
+  for (int i = 0; i < n; i++) { uint64_t t0 = t; if (!wr_now(a + i, pattern(i))) { std::printf("full: write %d of %d is not taken\n", i, n); bad++; break; } if (t - t0 > 60 * US) slow++; }
+  wr(a + n, pattern(n)); if (finish(3 * RETRY)) { std::printf("full: a write more than the queue has places is taken\n"); bad++; }
+  h.away = false; if (!finish(20 * RETRY)) { std::printf("full: the last write never ends\n"); bad++; } guest_n++; if (!until([] { return d->q_tail == d->q_head; }, 40 * RETRY)) { std::printf("full: not all confirmed\n"); bad++; }
+  int wrong = 0; for (int i = 0; i <= n; i++) if (img(a + i) != pattern(i)) wrong++; for (int i = 0; i <= n; i += 1 + n / 200) if (rd_now(a + i) != pattern(i)) wrong++;
+  std::printf("full: %d writes without a host, %d of them slow, %d sectors wrong afterwards\n", n, slow, wrong); bad += wrong + slow; std::printf(bad ? "full: BUG\n" : "full: ok\n"); return bad;
+}
+
 int main(int argc, char** argv) {
   std::string w = argc > 1 ? argv[1] : ""; int n = argc > 2 ? atoi(argv[2]) : 400; if (argc > 3) rs ^= strtoull(argv[3], 0, 0) * 0xD1342543DE82EF95ULL; d = new Vlink_wrap; start();
-  int r = w == "ack" ? t_ack(n) : w == "wake" ? t_wake(n) : w == "late" ? t_late(n > 60 ? 60 : n) : w == "abort" ? t_abort() : w == "reset" ? t_reset() : w == "look" ? t_look() : w == "again" ? t_again() : w == "old" ? t_old() : w == "disk" ? t_disk() : (std::printf("ack | wake | late | abort | again | reset | look | old | disk\n"), 2); return r ? 1 : 0;
+  int r = w == "ack" ? t_ack(n) : w == "wake" ? t_wake(n) : w == "late" ? t_late(n > 60 ? 60 : n) : w == "abort" ? t_abort() : w == "reset" ? t_reset() : w == "look" ? t_look() : w == "again" ? t_again() : w == "old" ? t_old() : w == "disk" ? t_disk() : w == "full" ? t_full(n) : (std::printf("ack | wake | late | abort | again | reset | look | old | disk | full\n"), 2); return r ? 1 : 0;
 }

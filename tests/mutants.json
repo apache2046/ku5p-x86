@@ -2113,5 +2113,20 @@
     "(fp1_wb_ok && fp_wb1.fprd_en "
    ]
   ]
+ },
+ {
+  "name": "link_queue_overflows",
+  "bug": "planted: one write more than the queue has places is taken while the host is away (the oldest one is lost)",
+  "fixed": "",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "if (dq_n[QB] || ",
+    "if ((dq_n > 16'(1 << QB)) || "
+   ]
+  ]
  }
 ]
