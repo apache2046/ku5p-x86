@@ -65,7 +65,7 @@ module ku5_vhid #(
       else if (kc == 8'hF0) begin if (v_cmd_d == 8'h00) begin ka_n <= 2'd2; ka <= 24'h0002FA; end end
       else if (kc != 8'hF3)
         case (v_cmd_d)
-          8'hFF: begin ka_n <= 2'd2; ka <= 24'h00AAFA; leds <= 3'd0; kb_on <= 1'b1; kr <= kw; end
+          8'hFF: begin ka_n <= 2'd2; ka <= 24'h00AAFA; leds <= 3'd0; kb_on <= 1'b1; kr <= kw + 7'(fill); end     // (also what is still to be put in)
           8'hF2: begin ka_n <= 2'd3; ka <= 24'h83ABFA; end
           8'hEE: ka <= 24'h0000EE;
           8'hFE: ka <= {16'd0, vk_take ? vk_d : klast};
