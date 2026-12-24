@@ -1250,5 +1250,305 @@
     ""
    ]
   ]
+ },
+ {
+  "name": "vhid_status_bit5",
+  "bug": "virtual keyboard and mouse before their first bitstream: status bit 5: the mouse has a byte, too",
+  "fixed": "8042: status bit 5 tells the source of the byte at port 60h",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "status_mousebufferfull,      // Bit 5",
+    "~(mouse_fifo_empty),         // Bit 5"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_read_again",
+  "bug": "virtual keyboard and mouse before their first bitstream: port 60h read again behind a byte of the mouse gives an old key",
+  "fixed": "8042: port 60h read again gives the last byte, also when it was from the mouse",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "    else if(status_mousebufferfull)  keyb_fifo_q_last <= mouse_fifo_q;",
+    "    else if(1'b0)  keyb_fifo_q_last <= mouse_fifo_q;"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_selftest_flags",
+  "bug": "virtual keyboard and mouse before their first bitstream: self-test leaves the full output buffer",
+  "fixed": "8042: the self-test (AA) empties the output buffer, too; 55h is the first byte behind it",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "if(rst_n == 1'b0 || cmd_self_test)                  status_mousebufferfull",
+    "if(rst_n == 1'b0)                  status_mousebufferfull"
+   ],
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "if(rst_n == 1'b0 || cmd_self_test)                                          status_outputbufferfull",
+    "if(rst_n == 1'b0)                                          status_outputbufferfull"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_key_twice",
+  "bug": "virtual keyboard and mouse before their first bitstream: a byte that is taken in the clock of a command is sent again",
+  "fixed": "ku5_vhid: a key byte that is taken in the clock in which a command arrives was sent twice",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "if (vk_v && vk_take) begin\n      vk_v <= 1'b0; klast",
+    "if (vk_v && vk_take && !vk_cmd) begin\n      vk_v <= 1'b0; klast"
+   ],
+   [
+    "soc/ku5_vhid.sv",
+    "vk_take ? vk_d : klast",
+    "klast"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_reset_half_packet",
+  "bug": "virtual keyboard and mouse before their first bitstream: keyboard reset leaves the rest of a packet",
+  "fixed": "ku5_vhid: a reset of the keyboard forgets a packet as a whole",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "kr <= kw + 7'(fill)",
+    "kr <= kw"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_parameter",
+  "bug": "virtual keyboard and mouse before their first bitstream: a command in place of a parameter is taken for the parameter",
+  "fixed": "ku5_vhid: a command in place of the parameter of the one before is a command",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "kc[7] && !v_cmd_d[7];",
+    "kc[7];"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_release_press",
+  "bug": "virtual keyboard and mouse before their first bitstream: an answer between F0 and the code turns a release into a press",
+  "fixed": "8042, ku5_vhid: an answer between the F0 and the code of a key turned the release into a press",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "keyb_recv_buffer != 8'hF0 && ~(keyb_recv_ans))",
+    "keyb_recv_buffer != 8'hF0)"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_two_bytes",
+  "bug": "virtual keyboard and mouse before their first bitstream: both devices hand over a byte at the same time",
+  "fixed": "8042, ku5_vhid: one byte at a time from both devices, answers first",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "keyb_state == PS2_IDLE  && ~(vm_open && ~(vk_first))",
+    "keyb_state == PS2_IDLE"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_answer_not_first",
+  "bug": "virtual keyboard and mouse before their first bitstream: a key or a report goes before the answer to a command",
+  "fixed": "8042, ku5_vhid: one byte at a time from both devices, answers first",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "(vk_a == vm_a)? v_turn : vk_a;",
+    "v_turn;"
+   ],
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "wire        v_ask    = (",
+    "wire        v_ask    = 1'b0 && ("
+   ]
+  ]
+ },
+ {
+  "name": "vhid_press_with_movement",
+  "bug": "virtual keyboard and mouse before their first bitstream: movement behind a press is added to it",
+  "fixed": "ku5_vhid: a button changes at the place where the host changed it",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "sum_v && (sum_c || e_big);",
+    "sum_v && (e_new || e_big);"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_press_too_early",
+  "bug": "virtual keyboard and mouse before their first bitstream: a long way has the new buttons from its first report on",
+  "fixed": "ku5_vhid: a button changes at the place where the host changed it",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "r_last ? cur.b : rb",
+    "cur.b"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_clipping",
+  "bug": "virtual keyboard and mouse before their first bitstream: sums are cut at 16 bits",
+  "fixed": "ku5_vhid: no movement is lost when the sum gets bigger than 16 bits",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "wire          e_big = ",
+    "wire          e_big = 1'b0 && "
+   ]
+  ]
+ },
+ {
+  "name": "vhid_keys_stopped",
+  "bug": "virtual keyboard and mouse before their first bitstream: a mouse that may not report stops the keys",
+  "fixed": "ku5_vhid: a mouse that may not report does not stop the keys",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "stuck <= 1'b1; end",
+    "stuck <= 1'b0; end"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_mouse_stopped",
+  "bug": "virtual keyboard and mouse before their first bitstream: a full queue of keys stops packets without keys",
+  "fixed": "ku5_vhid: a mouse that may not report does not stop the keys",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "(kq_n <= 7'd48 || i_n == 0)",
+    "(kq_n <= 7'd48)"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_report_lost",
+  "bug": "virtual keyboard and mouse before their first bitstream: a report that is cut off is lost",
+  "fixed": "ku5_vhid: a report that is cut off by a command comes again",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "    if (vm_cmd) begin\n      mc <= 8'h00;",
+    "    if (vm_cmd) begin\n      if (m_rep) take_part;\n      mc <= 8'h00;"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_f4_keeps",
+  "bug": "virtual keyboard and mouse before their first bitstream: F4 does not forget what was before",
+  "fixed": "ku5_vhid: F4 forgets what was before, a report that was asked for ends with the next command",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "(!listen || (vm_cmd && !mpar && v_cmd_d == 8'hF4))",
+    "(!listen)"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_eb_left",
+  "bug": "virtual keyboard and mouse before their first bitstream: a report that was asked for comes behind the next command",
+  "fixed": "ku5_vhid: F4 forgets what was before, a report that was asked for ends with the next command",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "m_rep <= 1'b0; m_more <= 1'b0;      // (",
+    "m_rep <= 1'b0;      // ("
+   ]
+  ]
+ },
+ {
+  "name": "vhid_wheel_unknown",
+  "bug": "virtual keyboard and mouse before their first bitstream: reports of nothing for the wheel before its knock",
+  "fixed": "ku5_vhid: no reports of nothing for the wheel before its knock; F6 is no part of the knock",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "z: wheel ? i_z : 8'sd0}",
+    "z: i_z}"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_d4_opens",
+  "bug": "virtual keyboard and mouse before their first bitstream: D4 opens a closed interface for reports, too",
+  "fixed": "8042: a command to the mouse (D4) opens a closed interface for its answer, not for reports",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "~(v_ask || disable_mouse_visible)",
+    "~(v_ask)"
+   ]
+  ]
  }
 ]
