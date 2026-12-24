@@ -61,6 +61,36 @@
   ]
  },
  {
+  "name": "l1i_predecode_bits_of_another_line",
+  "bug": "planted: the prefix bits written with a line are those of the data that the L2 shows in this clock",
+  "fixed": "",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1i_cache.sv",
+    "refill_w[256 + i] = is_pfx_byte(refill_buf[i*8 +: 8]);",
+    "refill_w[256 + i] = is_pfx_byte(l2_rdata[i*8 +: 8]);"
+   ]
+  ]
+ },
+ {
+  "name": "l1i_predecode_bits_of_another_way",
+  "bug": "planted: ways 0 and 1 exchanged for the predecode bits",
+  "fixed": "",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1i_cache.sv",
+    "(way == 2'd0) ? r_data0[P +: 4] : (way == 2'd1) ? r_data1[P +: 4]",
+    "(way == 2'd0) ? r_data1[P +: 4] : (way == 2'd1) ? r_data0[P +: 4]"
+   ]
+  ]
+ },
+ {
   "name": "l1d_bypass_high_half",
   "bug": "planted: a store of 8 bytes next to a load in the same clock, upper half",
   "fixed": "",

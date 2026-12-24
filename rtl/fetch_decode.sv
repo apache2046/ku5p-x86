@@ -73,6 +73,7 @@ module fetch_decode #(
   input  logic                             l1i_f2_valid,
   input  logic                             l1i_f2_hit,
   input  logic [255:0]                     l1i_f2_line,
+  input  logic [95:0]                      l1i_f2_pd,     // predecode bits of its bytes: {opcode with ModRM, 0Fh, prefix}
   input  logic [31:0]                      l1i_f2_addr,
   input  logic                             l1i_f2_hot,    // changing code
   input  logic                             l1i_miss_busy,
@@ -416,6 +417,8 @@ module fetch_decode #(
   assign dbg_f1_pc  = f1_pc;
   assign dbg_fb_cnt = fb_cnt;
 
+`ifdef SIMULATION
+  // The predecode bits of the L1I (made there when a line is written) are checked against these
   function automatic logic is_pfx_byte(input logic [7:0] x);
     return (x == 8'h66) || (x == 8'h67) || (x == 8'hF3) || (x == 8'hF2) ||
            (x == 8'h2E) || (x == 8'h3E) || (x == 8'h26) ||
@@ -433,6 +436,7 @@ module fetch_decode #(
            (x == 8'hD0) || (x == 8'hD1) || (x == 8'hD2) || (x == 8'hD3) ||
            (x == 8'hF6) || (x == 8'hF7) || (x == 8'hFE) || (x == 8'hFF);
   endfunction
+`endif
 
   function automatic logic [2:0] byte_seg_pfx(input logic [7:0] x);
     case (x)
@@ -446,22 +450,19 @@ module fetch_decode #(
     endcase
   endfunction
 
-  // F2: Extract 16 bytes from 32-byte L1I line & pre-decode prefix/0F/ModR/M bitvectors
+  // F2: Extract 16 bytes and their predecode bits (prefix / 0F / ModR/M) from the 32-byte L1I line
   fb_entry_t f2_new;
   always_comb begin
     logic [4:0] off, bi;
-    logic [7:0] bt;
     off    = l1i_f2_addr[4:0];
     bi     = 5'd0;
-    bt     = 8'd0;
     f2_new = '0;
     for (int i = 0; i < 16; i++) begin
       bi = off + 5'(i);
-      bt = l1i_f2_line[{bi, 3'b000} +: 8];
-      f2_new.bytes[i]   = bt;
-      f2_new.pfx_any[i] = is_pfx_byte(bt);
-      f2_new.is_0f[i]   = (bt == 8'h0F);
-      f2_new.mrm_1b[i]  = byte_has_modrm_1b(bt);
+      f2_new.bytes[i]   = l1i_f2_line[{bi, 3'b000} +: 8];
+      f2_new.pfx_any[i] = l1i_f2_pd[{2'd0, bi}];
+      f2_new.is_0f[i]   = l1i_f2_pd[{2'd1, bi}];
+      f2_new.mrm_1b[i]  = l1i_f2_pd[{2'd2, bi}];
     end
     f2_new.len         = f2_meta_len;
     f2_new.pc          = f2_meta_pc;
@@ -470,6 +471,11 @@ module fetch_decode #(
     f2_new.pred_target = f2_meta_pred_target;
     f2_new.hot         = l1i_f2_hot;
   end
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst && l1i_f2_valid && l1i_f2_hit)
+    for (int i = 0; i < 32; i++) if ({l1i_f2_pd[64 + i], l1i_f2_pd[32 + i], l1i_f2_pd[i]} != {byte_has_modrm_1b(l1i_f2_line[i*8 +: 8]), l1i_f2_line[i*8 +: 8] == 8'h0F, is_pfx_byte(l1i_f2_line[i*8 +: 8])})
+      $fatal(1, "fetch: predecode bits of byte %0d of the line at %h do not belong to it", i, l1i_f2_addr);
+`endif
 
   // --------------------------------------------------------------------------
   // 3. D2a -> D2b (`d3_u`/`d3_bpu`) -> Uop Queue (`uq[0:11]`)
