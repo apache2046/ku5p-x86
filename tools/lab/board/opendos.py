@@ -6,6 +6,7 @@ from PIL import Image
 b = B()
 def state():
     b.snap('now.png'); im = Image.open('now.png').convert('RGB'); c = dict((v, k) for k, v in im.getcolors(1 << 24)); return im.size, c.get((0, 0, 0), 0) / (im.size[0] * im.size[1])
+if state()[1] > 0.999: b.key('Escape', delay=3)         # (all black: the monitor is on standby after 15 minutes without input)
 for i in range(6):
     (sz, f) = state()
     if sz == (720, 400): b.key('Escape', delay=0.3); b.type('d:\ncd \\\n', 0.03); print('full screen DOS box'); break
