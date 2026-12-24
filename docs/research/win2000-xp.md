@@ -312,7 +312,7 @@ ReactOS 用本项目的 BIOS 在 QEMU 里能启动到桌面。下文改动过的
 ### 9.1 做完的
 
 - 第 1 项的 B：54b67a3（PIIX3 的 IDE 功能）。第 2 项的光驱：c284ce7（ATAPI，主通道从盘）；从光盘安装 ReactOS 还没有试过。
-- 第 3 项的 TLB 部分：见 1.2 末尾。没有综合过，时序要看下一次布线。
+- 第 3 项的 TLB 部分：见 1.2 末尾。s32（bfc4ee4）里有；写这一行时还在综合，时序没有结果。
 - 第 3 节的程序：`sim/test_nt5.py`。对应的四个已知缺陷在 `tests/mutants.json`（`large_page_*`）。
 - ReactOS 0.4.16 的硬盘镜像，见下。
 
@@ -324,7 +324,7 @@ ReactOS 用本项目的 BIOS 在 QEMU 里能启动到桌面。下文改动过的
 
 在 QEMU 里安装：`pc-i440fx-9.0`，关掉 ACPI 和 HPET，128 MB，没有网络，CPUID 与本核相同（58Ch，家族 **5**）。脚本在 `.build/lab/t/nt/`，不在 git 里。
 
-`[仿]` 用本项目的 BIOS（`boot0_pci.rom`）在 QEMU 里能到桌面，键盘可用，能正常关机；换一块安装时没见过的显卡也一样。遇到两个问题：
+`[仿]` 用本项目的 BIOS（`boot0_pci.rom`，包括 fbbd2bb 的新版）在 QEMU 里能到桌面，键盘和鼠标可用，能正常关机；换一块安装时没见过的显卡也一样。遇到两个问题：
 
 1. **键盘和鼠标没有反应**（装好后的下一次启动起，与 BIOS 无关）。这是 ReactOS 的问题 `[源]`：没有 ACPI 时，它先枚举 `Root\*PNP030b` 和 `*PNP0F03`（`pnpinit.c:452`），
    后写它们的资源（`:455`），而那个键是易失的。镜像里已把两份资源写进 SYSTEM 注册表文件（`LogConf\BootConfig`：IRQ1、60h、64h；IRQ12）。
@@ -333,7 +333,7 @@ ReactOS 用本项目的 BIOS 在 QEMU 里能启动到桌面。下文改动过的
 
 ### 9.3 上板
 
-需要带 54b67a3 的位流。Windows 要先关机。
+需要带 54b67a3 的位流（s31 起；s30 没有这个控制器，预计停在 0x7B，没有试过）。Windows 要先关机。
 
 ```
 python3 -B tools/lab/setup.py                 # 只要一次：给新脚本建链接
@@ -350,4 +350,12 @@ python3 -B rosstage.py server_run.log --wait 180
 
 ### 9.4 整机仿真
 
-（还没有结果）
+**没有到 ReactOS。** `[仿]` `tb_pc_soc`（合并后的 e37c49a）编译好了，从 `reactos_sim.img`（菜单不等待）启动，两个多小时只走了约 500 万拍，还在 BIOS 自检，没有停住，也没有读盘。
+原因是主机：夜里负载 100 以上，本任务的进程限在 4 个能效核上，只有 0.7 kHz。到启动驱动程序估计要几亿拍，主机空闲时（50～90 kHz）是一两个小时：
+
+```
+python3 -B .build/lab/t/nt/socrun.py soc2 600        # 最多 6 亿拍；控制台写到 .build/lab/ros/soc2.con.txt
+python3 -B .build/wt/nt/tools/lab/board/rosstage.py .build/lab/ros/soc2.con.txt
+```
+
+所以本核、S3 和 `pc_piix_ide.sv` 上还没有跑过 ReactOS。只看过源码 `[源]`：它的磁盘驱动只用我们的盘认识的命令，键盘和鼠标的检测步骤 `ps2.v` 都能应答。有 s31 位流时，直接上板比仿真快。
