@@ -16,6 +16,8 @@ def free(p):
 
 P = next(p for p in range(18650 + os.getpid() % 500 * 10, 30000, 10) if free(p)); W, V = P + 2, P + 3                # (server, FPGA, web, window: two tests at once do not disturb each other)
 def c16(x): return (x & 0xFFFF ^ 0x8000) - 0x8000
+CD = 1 << 27; NONE, NEW, OPEN = (2, 0x3A, 1), (6, 0x28, 0), (2, 0x3A, 2)                   # sectors of the CD-ROM drive; its errors: no disc, it may be another one, the tray is open
+def READ(b, n): return 0x28, 0, *b.to_bytes(4, 'big'), 0, *n.to_bytes(2, 'big')
 
 
 class Fpga:
@@ -24,13 +26,13 @@ class Fpga:
 
     def __init__(s, port):
         s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.k.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20); s.k.bind(('127.0.0.1', port + 1)); s.k.setblocking(False); s.host = ('127.0.0.1', port)
-        s.loss = 0.0; s.away = s.still = False; s.first = None; s.known = -9; s.reset()                                  # away: the cable is out; still: no reports of the state
+        s.loss = 0.0; s.away = s.still = False; s.first = None; s.known = -9; s.deaf = 0; s.reset()                                  # away: the cable is out; still: no reports of the state
 
     def reset(s):                                                                          # configured: everything is forgotten
-        s.id = s.size = 0; s.clear(); s.piece = s.miss = s.waits = s.drop = s.short = s.n_rd = s.n_wr = 0; s.in_no = 0; s.input = []; s.rd_no = 0; s.mouse_on = True
+        s.id = s.size = 0; s.clear(); s.piece = s.miss = s.waits = s.drop = s.short = s.n_rd = s.n_wr = 0; s.in_no = 0; s.input = []; s.rd_no = 0; s.mouse_on = True; s.cd_on = s.cmd = s.ans = None; s.cd_no = s.med = s.twice = s.cd_waits = 0
 
     def clear(s):                                                                          # first: number of the first write (None: anywhere, as the hardware has it since 3390d2a)
-        s.mem = {}; s.own = {}; s.q = collections.deque(); s.head = s.tail = s.sent = s.old = R.randrange(65536) if s.first is None else s.first; s.t_wr = 0.0
+        s.mem = {}; s.cds = {}; s.own = {}; s.q = collections.deque(); s.head = s.tail = s.sent = s.old = R.randrange(65536) if s.first is None else s.first; s.t_wr = 0.0
 
     def tx(s, ty, sub, seq, lba, fl, d=b''):
         if not s.away and R.random() >= s.loss: s.k.sendto(H.pack(M, ty, sub, seq & 0xFFFF, lba, fl) + d, s.host)
@@ -41,35 +43,45 @@ class Fpga:
         d = struct.pack('<HHHHIIIIIHHI', 0, 0, s.tail & 0xFFFF, s.head & 0xFFFF, s.id, s.n_rd, s.n_wr, s.miss, s.piece, s.drop & 0xFFFF, 0, 0)
         if not s.still: s.tx(0x41, 2, s.in_no, 0, 0, d + struct.pack('<BBBBHHhhBBHIII', 1 | s.mouse_on << 1, 2, 0, 0, 800, 600, 10, 20, 1, 0, 0, 5, 6, 164383562))
 
-    def place(s, b): return (b >> 12) % 7 * 4096 + (b & 4095)
+    def place(s, b): b = b[0] if type(b) is tuple else b; return (b >> 12) % 7 * 4096 + (b & 4095)
 
-    def take(s, b):                                                                        # the place of 64 KB number b: what others had there is gone
+    def take(s, b):                                                                        # the place of 64 KB number b (of the CD-ROM drive: number, medium): what others had there is gone
         p = s.place(b); o = s.own.get(p)
         if o == b: return
-        if o is not None:
+        if type(o) is tuple:
+            for l in range(128 * o[0], 128 * o[0] + 128): s.cds.pop((o[1], l), None)
+        elif o is not None:
             s.old = s.head
             for l in range(128 * o, 128 * o + 128): s.mem.pop(l, None)
         s.own[p] = b
 
-    def used(s, b): return s.own.get(s.place(b), b) != b and s.head != s.tail              # the place is needed, but the host has not got all writes
+    def used(s, b): o = s.own.get(s.place(b), b); return o != b and type(o) is int and s.head != s.tail          # the place is needed, but the host has not got all writes (nobody writes a CD: its places are free)
 
     def hear(s, d):
         m, ty, sub, seq, lba, fl = H.unpack_from(d); d = d[16:]
         if ty == 5:
-            s.size = lba
+            s.size = lba; s.cd_on = sub & 1
             if fl != s.id: s.id = fl; s.clear()
         elif ty == 6:
             if len(d) != 1024: s.short += 1; return                                        # (no other length is taken)
-            s.piece += 1; b = lba >> 7; o = s.own.get(s.place(b), b); s.known = max(s.known, c16(fl - s.head))                 # (how many writes more than there are the host pretends to have)
-            if not s.id or fl >> 16 != s.id & 0xFFFF or c16(fl - s.old) < 0 or o != b and (not sub & 1 or s.head != s.tail): s.drop += 1; return
-            s.take(b); lba &= ~1
-            for i in (0, 1): s.mem.setdefault(lba + i, d[512 * i:512 * i + 512])
+            s.piece += 1; cd = lba >> 27; b = (lba >> 7, fl & 0xFFFF) if cd else lba >> 7; o = s.own.get(s.place(b), b)
+            if not cd: s.known = max(s.known, c16(fl - s.head))                            # (how many writes more than there are the host pretends to have)
+            if not s.id or not cd and (fl >> 16 != s.id & 0xFFFF or c16(fl - s.old) < 0) or o != b and type(o) is int and (not sub & 1 or s.head != s.tail): s.drop += 1; return
+            s.take(b); lba &= ~1; s.twice += lba in s.mem and lba + 1 in s.mem
+            for i in (0, 1):
+                x = d[512 * i:512 * i + 512]
+                if cd: assert s.cds.setdefault((fl & 0xFFFF, lba + i), x) == x, f'two versions of sector {lba + i - CD} of medium {fl & 0xFFFF}: the first one stays'
+                else: s.mem.setdefault(lba + i, x)
         elif ty == 7:
             n = seq - s.tail & 0xFFFF
             if s.id and fl >> 16 == s.id & 0xFFFF and 0 < n <= s.head - s.tail:
                 if s.tail - s.old >= 0x2000: s.old = s.tail - 0x1000
                 s.tail += n; s.sent = max(s.sent, s.tail); s.t_wr = time.monotonic()
                 for _ in range(n): s.q.popleft()
+        elif ty == 0x13:                                                                   # (it does not wait in the queue of the pieces, ku5_net.sv)
+            if s.cmd and s.ans is None and seq & 255 == s.cd_no and len(d) == 12:
+                if s.deaf: s.deaf -= 1
+                else: s.ans = (lba, *struct.unpack('<4BIHH', d)); s.med = s.ans[6]
         elif ty == 0x40: s.state()
         elif ty == 0x42: s.tx(0x43, 2, seq, lba, fl, bytes(512))
         elif ty == 0x12:
@@ -95,12 +107,24 @@ class Fpga:
 
     # ---- the PC ----
     def read(s, lba, t=3.0):
-        e = time.monotonic() + t; ask = 0; s.waits += lba not in s.mem                     # (waits: without the repeats, which depend on how busy this computer is)
-        while lba not in s.mem:
+        e = time.monotonic() + t; ask = 0; cd = lba >> 27; k, b = ((s.med, lba), (lba >> 7, s.med)) if cd else (lba, lba >> 7); mem = lambda: s.cds if cd else s.mem
+        if k not in mem(): s.waits += not cd; s.cd_waits += cd                                 # (without the repeats, which depend on how busy this computer is)
+        while k not in mem():
             now = time.monotonic(); assert now < e, f'sector {lba} never came'
-            if now >= ask and s.id and not s.used(lba >> 7): ask = now + s.AGAIN; s.miss += 1; s.rd_no += 1; s.tx(1, 2, s.rd_no, lba, s.fl())
+            if now >= ask and s.id and not s.used(b): ask = now + s.AGAIN; s.miss += 1; s.rd_no += 1; s.tx(1, 2, s.rd_no, lba, (s.id & 0xFFFF) << 16 | s.med if cd else s.fl())
             s.poll(0.0005)
-        s.n_rd += 1; return s.mem[lba]
+        s.n_rd += 1; return mem()[k]
+
+    def cd(s, *p, t=5.0, work=None):
+        """a command to the CD-ROM drive (soc/pc_atapi_cd.sv), repeated every 2 ms until its answer is here: (status, sense key, ASC, ASCQ), data. work(): what the PC does in the meantime"""
+        s.cd_no = s.cd_no + 1 & 255; s.ans = None; s.cmd = bytes(p).ljust(12, b'\0') + struct.pack('<HH', 0xFFFE, s.med); e = time.monotonic() + t; again = 0; d = []
+        while s.ans is None:
+            now = time.monotonic(); assert now < e, f'no answer to the command {bytes(p).hex()}'
+            if now >= again: again = now + 0.002; s.tx(0x21, 2, s.cd_no, 0, 0, s.cmd)
+            work() if work else s.poll(0.0005)
+        s.cmd = None; lba, *q, n, _, _ = s.ans
+        if lba & CD: d = [s.read(l, t) for l in range(lba, lba + (n + 511) // 512)]
+        return tuple(q), b''.join(d)[:n]
 
     def write(s, lba, d, t=3.0):
         e = time.monotonic() + t
@@ -112,8 +136,8 @@ class Fpga:
         while s.q: s.poll(0.0005); assert time.monotonic() < e, f'{len(s.q)} writes not confirmed'
 
 
-def start(img, *a, wait=True, logo=False, **k):
-    p = subprocess.Popen([sys.executable, '-B', SERVER, '--disk', img, '--bind', '127.0.0.1', '--port', str(P), '--fpga-ip', '127.0.0.1', '--fpga-port', str(P + 1), '--web-port', str(W), '--view-port', str(V), *([] if logo else ['--logo']), *a],
+def start(img, *a, wait=True, logo=False, program=None, **k):
+    p = subprocess.Popen([sys.executable, '-B', program or SERVER, '--disk', img, '--bind', '127.0.0.1', '--port', str(P), '--fpga-ip', '127.0.0.1', '--fpga-port', str(P + 1), '--web-port', str(W), '--view-port', str(V), *([] if logo else ['--logo']), *a],
                          **{**dict(stdout=subprocess.DEVNULL, stderr=open(T + '/log', 'a')), **k}); L.append(p); e = time.monotonic() + 15
     while wait and p.poll() is None and time.monotonic() < e:
         try: web('/stat'); break
@@ -245,6 +269,169 @@ def again():
     stop(p); F.k.close(); v.close(); print('PASS FPGA configured again after the first writes, during input: no write lost, keys go on')
 
 
+def disc(name, n, seed, first=0):
+    """an image with n blocks that say whose they are; there is a hole in the file before block first"""
+    with open(T + '/' + name, 'wb') as f: f.truncate(n * 2048); f.seek(16 * 2048); f.write((b'\1CD001\1'.ljust(40, b'\0') + b'DISC_%d' % seed).ljust(2048)); f.seek(max(first, 17) * 2048); f.write(blocks(seed, max(first, 17), n - max(first, 17)))
+    return T + '/' + name
+
+
+def blocks(seed, b, n): return b''.join(struct.pack('<II', seed, i) * 256 for i in range(b, b + n))
+
+
+def ready(F):
+    """what the drive says until it is ready, four times at most"""
+    L = []
+    while len(L) < 4 and (q := F.cd(0)[0])[0]: L.append(q[1:])
+    return L
+
+
+def address():
+    """of this computer in its network; without a network 127.0.0.1"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as k:
+        try: k.connect(('10.255.255.255', 9)); return k.getsockname()[0]                   # (nothing is sent)
+        except OSError: return '127.0.0.1'
+
+
+def cdrom():
+    """the CD-ROM drive is there or not (--cd); a disc is put in and taken out, by the PC too; its state, the log; what is refused changes nothing; nothing is left over at the end"""
+    F = Fpga(P); a = T + '/cd.img'; img, _ = image(a, 8, 21); c = Pc(F, img); A, B = disc('a.iso', 700, 1), disc('b.iso', 900, 2); tmp = T + '/tmp'; os.mkdir(tmp); env = dict(env={**os.environ, 'TMPDIR': tmp}, cwd=T); log = lambda: (time.sleep(0.05), open(T + '/log').read())[1]
+    def hand(o=None, **h):
+        try: return json.loads(meanwhile(F, web, '/cd', o, **h))
+        except urllib.error.HTTPError as e: return e.code
+    # no drive: a wanted sector with bit 27 can only be one far behind the end of the disk. The number of the medium in it is not a number of writes
+    F.first = 0; p = start(a)
+    while not F.id: F.poll(0.001)
+    F.med = 500; assert F.read(CD + 9) == bytes(512); F.med = 0; filled(F); assert F.known <= 0, f'a sector with bit 27: pieces say now that they have {F.known} writes more than there are'; assert F.cd_on == 0 and hand() == {'drive': False} and hand({'insert': A}) == 409 and 'cd' not in json.loads(meanwhile(F, web, '/state'))
+    c.check(20); c.write(20); F.drain(); stop(p)
+    # an empty one
+    p = start(a, '--no-preload', '--cd', '-', **env); F.poll(0.4); assert F.cd_on == 1, 'the FPGA is not told that there is a drive'; assert ready(F) == [NONE] * 4; q, d = F.cd(0x12, 0, 0, 0, 36); assert q[0] == 0 and d[8:12] == b'KU5P'; s = hand(); assert s['drive'] and s['disc'] is None and s['tray'] == 'closed' and s['commands'] == 5, s
+    # a disc: the PC hears of it, reads it
+    s = hand({'insert': A}); assert (s['disc'], s['name'], s['mb'], s['tracks']) == (A, 'DISC_1', 1.4, 1), s; assert ready(F) == [NONE, NEW] and F.cd(0x25)[1] == struct.pack('>II', 699, 2048); data = open(A, 'rb').read(); assert f"[CD] {A} is in the drive: 'DISC_1', 1 MB, 1 track\n" in log()
+    for b, n in ((0, 1), (1, 16), (17, 32), (49, 32), (81, 32), (16, 1), (650, 50), (3, 100)): q, d = F.cd(*READ(b, n)); assert q[0] == 0 and d == data[2048 * b:2048 * (b + n)], (b, n, q)
+    # out, in and in while the PC is in the middle of a command: the rest of it comes from the disc it has begun with
+    assert F.cd(*READ(60, 4))[0][0] == 0; m = F.med; F.cds.clear(); F.own.clear()
+    for o in ({'eject': True}, {'insert': B}, {'insert': B}, {'insert': A}, {'insert': B}): hand(o)
+    d = b''.join(F.read(CD + 240 + i) for i in range(16)); assert d == data[60 * 2048:64 * 2048], f'the disc was changed in the middle of a command: data of disc {d[0]}'; assert F.med == m; hand({'insert': A}); assert ready(F) == [NONE, NEW]
+    assert F.cd(*READ(690, 20))[0] == (2, 5, 0x21, 0); assert json.loads(meanwhile(F, web, '/state'))['cd']['disc'] == A
+    # out by hand; by the PC, and in again; locked
+    s = hand({'eject': True}); assert s['disc'] is None and s['tray'] == 'open' and f'[CD] the tray is open, {A} is out\n' in log() and ready(F)[0] == OPEN; hand({'insert': B}); assert ready(F) == [NONE, NEW]
+    assert F.cd(0x1B, 0, 0, 0, 2)[0][0] == 0; s = hand(); assert s['disc'] is None and s['tray'] == 'open' and f'[CD] the PC has opened the tray, {B} is out\n' in log(); assert F.cd(0x1B, 0, 0, 0, 3)[0][0] == 0 and hand()['disc'] == B and f'[CD] the PC has closed the tray: {B} is in' in log() and ready(F) == [NONE, NEW]
+    F.cd(0x1E, 0, 0, 0, 1); assert hand()['locked']; open(T + '/empty.iso', 'wb'); evil = 'http://evil.example'
+    # what is refused
+    for o in ({'insert': 'b.iso'}, {'insert': T + '/none.iso'}, {'insert': T + '/empty.iso'}, {'insert': 5}, {'eject': False}, {}, [1]): x = hand(o); assert x == 400, (o, x)
+    for h in (dict(Origin=evil), dict(Host=f'evil.example:{W}'), dict(Host=f'evil.example:{W}', Origin=f'{evil}:{W}')):
+        for o in ({'insert': A}, {'eject': True}, None): x = hand(o, **h); assert x == 403, f'{o} from {h}: {x}'
+    me = address()
+    if me != '127.0.0.1':
+        try: socket.create_connection((me, W), 1).close(); assert False, f'other computers can reach the web port at {me}'
+        except OSError: pass
+    s = json.loads(meanwhile(F, web, '/cd?eject=1&insert=' + A)); assert s['disc'] == B and ready(F) == [], f'a GET (any page can cause one, with a picture) has changed the disc: {s}'
+    # any command gets an answer; a write with bit 27 is confirmed, but goes nowhere
+    for _ in range(250):
+        q = bytearray(R.randbytes(12)); q[0] = R.choice((0, 1, 3, 0x12, 0x15, 0x1A, 0x1B, 0x1E, 0x25, 0x28, 0x2B, 0x42, 0x43, 0x44, 0x46, 0x4A, 0x51, 0x55, 0x5A, 0xA8, 0xBB, 0xBD, 0xBE, q[0]))
+        if q[0] in (0x28, 0xA8, 0xBE): q[2:5] = bytes(3); q[6:10] = bytes((0, 0, 9, 0x10)) if q[0] == 0xBE else bytes((0, 0, 0, 9)) if q[0] == 0xA8 else bytes((0, 0, 9, 0))
+        F.cd(*q)
+    F.head += 1; F.q.append((CD + 5, b'w' * 512)); F.drain(); assert p.poll() is None and 'Traceback' not in log(), log()[-900:]
+    # a folder: an image is made of it, and removed at the end
+    if os.path.exists('/usr/bin/hdiutil'):
+        os.mkdir(T + '/My Disc'); x = R.randbytes(100000); open(T + '/My Disc/A long name.bin', 'wb').write(x); s = hand({'insert': T + '/My Disc'}); assert s['disc'] == T + '/My Disc' and s['name'] == 'MY_DISC' and os.listdir(tmp), s; ready(F)
+        n = int.from_bytes(F.cd(0x25)[1][:4], 'big') + 1; assert x in b''.join(F.cd(*READ(b, min(32, n - b)))[1] for b in range(0, n, 32)), 'the file in the folder is not on the disc'
+    stop(p); assert not os.listdir(tmp), f'left over: {os.listdir(tmp)}'; assert CD + 5 not in changed(T + '/cd.cow'); c.saved(T + '/cd.cow', 'at the end')
+    # a disc from the beginning; another server while the PC is on: the disc may be another one
+    F.reset(); p = start(a, '--no-preload', '--cd', A); F.poll(0.4); assert ready(F) == [], 'the disc was in the drive before the PC was switched on'; assert F.cd(*READ(20, 8))[1] == blocks(1, 20, 8); stop(p, signal.SIGKILL); p = start(a, '--no-preload', '--cd', B); assert ready(F) == [NONE, NEW] and F.cd(*READ(20, 8))[1] == blocks(2, 20, 8); stop(p)
+    open(T + '/bad.cue', 'w').write('FILE\nTRACK\n'); p = start(a, '--no-preload', '--cd', T + '/bad.cue'); F.poll(0.3); assert ready(F) == [NONE] * 4 and 'the drive stays empty' in log() and hand({'insert': T + '/bad.cue'}) == 400; c.check(20); stop(p)
+    with open(T + '/big.img', 'wb') as f: f.truncate(65 << 30)
+    for x in ([a, '--cd', T + '/none.iso'], [T + '/big.img', '--cd', '-']): p = start(*x, wait=False); assert p.wait(5), x; L.remove(p)
+    F.k.close(); print('PASS CD-ROM drive: there or not, disc in and out by hand and by the PC, state, log, wrong and foreign requests, 250 random commands, a folder')
+
+
+def discs():
+    """the disc is changed while the PC reads, packets get lost, the disk is at work at the same time: each command has the data of one disc, and nothing of a new one comes before the PC has been told"""
+    F = Fpga(P); a = T + '/ds.img'; c = Pc(F, image(a, 8, 22)[0]); D = [disc(f'd{i}.iso', 1500, 10 + i) for i in range(4)]; p = start(a, '--no-preload', '--cd', D[0]); F.poll(0.3); end = []; last = [10]; n = collections.Counter(); W_ = []
+    def hand():
+        r = random.Random(5)
+        while not end: time.sleep(0.02 + r.random() * 0.1); i = r.randrange(4); web('/cd', {'insert': D[i]}); last.append(10 + i)
+    h = threading.Thread(target=hand, daemon=True); h.start(); at = 17; seen = 10; news = []
+    while n['read'] < 400:
+        F.loss = 0.1 * (n['read'] > 150); k = R.choice((1, 4, 16, 32)); at = at if at + k < 1500 and R.random() < 0.8 else R.randrange(17, 1400); t = time.monotonic(); q, d = F.cd(*READ(at, k)); W_.append((time.monotonic() - t) / k)
+        if q[0]: assert q[1:] in (NONE, NEW), q; news.append(q[1:]); n['told'] += 1
+        else:
+            who = struct.unpack_from('<I', d)[0]; assert d == blocks(who, at, k), f'blocks {at} to {at + k - 1}: data of several discs'; assert who == seen or news[-2:] == [NONE, NEW], f'disc {who} after disc {seen}, and the PC was not told: {news}'; n['changes'] += who != seen; seen = who; news = []; n['read'] += 1; at += k
+        c.write(R.randrange(4)); c.check(R.randrange(2))
+    F.loss = 0; end.append(1); meanwhile(F, h.join); ready(F); assert F.cd(*READ(50, 1))[1] == blocks(last[-1], 50, 1), 'the disc put in last is not in the drive'; F.drain(); c.check(100); stop(p); c.saved(T + '/ds.cow', 'at the end'); assert n['changes'] > 5, n; F.k.close(); W_.sort()
+    print(f'PASS disc changed {n["changes"]} times during {n["read"]} commands, 10 % lost, the disk at work: {F.cd_waits} waits, {W_[len(W_) // 2] * 1e3:.1f} ms a block')
+
+
+def answer(F, lba):
+    """the PC wants a sector of its disk: ms until it is here by the time stamps of the kernel, so that this program's own slowness does not count; None if it was kept from running while it asked"""
+    F.k.setsockopt(socket.SOL_SOCKET, 0x0400 if sys.platform == 'darwin' else 29, 1); F.rd_no += 1; F.miss += 1; t0 = time.time(); F.tx(1, 2, F.rd_no, lba, F.fl()); t1 = time.time(); again = t1 + 0.016; ms = None
+    while ms is None:
+        now = time.time(); assert now < t1 + 5, f'sector {lba} never came'
+        if now > again: F.tx(1, 2, F.rd_no, lba, F.fl()); again += 0.016
+        select.select([F.k], [], [], 0.0003)
+        for _ in range(256):
+            try: d, x, _, _ = F.k.recvmsg(2048, 64)
+            except BlockingIOError: break
+            F.hear(d)
+            if ms is None and d[4] == 6 and int.from_bytes(d[8:12], 'little') == lba & ~1: s, u = struct.unpack('<qi', x[0][2][:12]); ms = (s + u * 1e-6 - t0) * 1e3
+    return ms if t1 - t0 < 0.0001 else None
+
+
+def server(m, a, **k):
+    """the server in this program: disk, link with its loop, CD-ROM drive"""
+    d = m.Disk(a, os.path.splitext(a)[0] + '.cow'); l = m.Link(d, '127.0.0.1', '127.0.0.1', P, fpga_port=P + 1, **k); l.cd = m.Cdrom(l); m.say = lambda *x: open(T + '/log', 'a').write(' '.join(map(str, x)) + '\n'); t = threading.Thread(target=l.loop, daemon=True); t.start(); return l, t
+
+
+def displaced():
+    """the CD takes places of the disk in the memory of the FPGA, and the other way round: everything comes back right, also what the PC has written; the image goes on being sent, and nothing twice"""
+    m = program(); F = Fpga(P); a = T + '/y.img'; zone = 16384 * 128; sec = lambda l: struct.pack('<Q', l * 0x9E3779B97F4A7C15 % 2 ** 64) * 64; A = disc('y.iso', 2400, 3)       # (row 16384 of the disk and row 0 of the CD share a place)
+    with open(a, 'wb') as f: f.truncate(1100 << 20); f.seek(zone * 512); f.write(b''.join(sec(l) for l in range(zone, zone + 9600)))
+    l, t = server(m, a, preload=False); l.cd.insert(A); F.poll(0.4); truth = {}; assert ready(F) == []
+    for i in range(12):
+        for _ in range(60): x = zone + R.randrange(9500); d = R.randbytes(512); F.write(x, d); truth[x] = d
+        if i % 2: F.drain()
+        b = R.randrange(17, 1800); q = [F.cd(*READ(b + 32 * j, 32))[1] for j in range(R.randrange(1, 16))]; assert b''.join(q) == blocks(3, b, 32 * len(q)), 'the CD is wrong'
+        for _ in range(40):
+            x = zone + R.randrange(9500)
+            for y in range(x, x + 8): assert F.read(y) == truth.get(y, sec(y)), f'sector {y} of the disk is wrong after the CD had its place'
+    F.drain(); F.poll(0.3); F.cd(*READ(40, 32)); F.poll(0.4); assert l.n_sent == l.n_seen == F.piece, f'{l.n_sent} pieces sent, the FPGA has counted {F.piece}'; k = {F.place(b) for b in F.own.values() if type(b) is tuple}; assert k and not k & set(l.own), 'places of the CD are taken for places of the disk'
+    x = [b for b in l.own.values() if b * 64 < len(l.there) and any(l.there[b * 64:b * 64 + 64]) and F.own.get(F.place(b)) != b]; assert not x, f'the server thinks that these 64 KB of the disk are there: {x[:5]}'; assert len(l.there) < l.disk.size // 2 + 200
+    l.close(t); l.disk.close(); l.cd.close(); got = changed(T + '/y.cow'); assert all(got[x] == d for x, d in truth.items()); F.k.close()
+    F = Fpga(P); a = T + '/yy.img'; img, used = image(a, 30, 23); p = start(a, '--cd', A); n = 0
+    while not F.id: F.poll(0.001)
+    while len(F.mem) < 0.9 * len(used): b = R.randrange(17, 2300); assert F.cd(*READ(b, 16))[1] == blocks(3, b, 16); n += 1
+    filled(F); miss = [x for x in used if x not in F.mem]; assert not miss, f'{len(miss)} of {len(used)} sectors were not sent'; assert F.twice < 100, f'{F.twice} KB of the image were sent twice because of the CD'; stop(p); F.k.close(); print(f'PASS disk and CD take places from each other: all right; image sent beside {n} CD commands, {F.twice} KB twice')
+
+
+def slow():
+    """an image on a disk that sleeps: the disk of the PC and web requests are served meanwhile, the command is carried out once although it is repeated all the time; an image that makes trouble; the end while it is being read"""
+    F = Fpga(P); a = T + '/sl.img'; img, _ = image(a, 8, 24); w = T + '/slow.py'; T_ = []; A = disc('s.iso', 900, 4)
+    open(w, 'w').write(f'import sys, time; sys.path.insert(0, {os.path.dirname(SERVER)!r}); import ku5_atapi as a, ku5_server as s; r = a.Disc.read\ndef read(*x): time.sleep(0.8); return r(*x)\na.Disc.read = read; s.main()\n')
+    def work():
+        x = answer(F, R.randrange(16000)); F.mem.clear(); F.own.clear()
+        if x is not None: T_.append(x)
+    p = start(a, '--no-preload', '--cd', A, program=w); F.poll(1.2); ready(F); F.cds.clear(); assert F.cd(*READ(100, 8), work=work)[1] == blocks(4, 100, 8); stop(p); T_.sort(); n = len(T_)
+    assert n > 50 and T_[n // 2] < 1 and T_[n * 99 // 100] < 4 and T_[-1] < 40, f'the disk beside a slow CD: {n} sectors, median {T_[n // 2]:.2f}, 99 % {T_[n * 99 // 100]:.2f}, worst {T_[-1]:.2f} ms'
+    F.reset(); m = program(); N = []; wait = [1.3]; K = []; S_ = []; l, t = server(m, a, preload=False); w = m.web(m.Pc(l), W); x = l.cd.insert(A); assert not F.poll(0.4) and ready(F) == []; real = x.read
+    def read(b, n): N.append(b); time.sleep(wait[0]); return real(b, n)
+    def work():
+        s = R.randrange(16000); assert F.read(s) == img[512 * s:512 * s + 512]; K.append(s); F.mem.clear(); F.own.clear()
+    def look(): time.sleep(0.4); t0 = time.monotonic(); s = json.loads(web('/state')); S_.append((time.monotonic() - t0, s['cd']['disc']))
+    x.read = read; h = threading.Thread(target=look, daemon=True); h.start(); F.deaf = 1; q, d = F.cd(*READ(100, 8), work=work); assert q[0] == 0 and d == blocks(4, 100, 8); F.poll(0.1)
+    assert N == [100], f'read {len(N)} times: {N}'; assert len(K) > 20, f'{len(K)} sectors of the disk in 1.3 s'; assert S_ and S_[0][0] < 0.5 and S_[0][1] == x.path, S_
+    # an answer gets lost, then the cable is out for more than a second: still the same command, "no disc" is not left out
+    y = l.cd.insert(disc('s2.iso', 900, 4)); F.deaf = 1; G = []
+    def out():
+        F.poll(0.0005)
+        if not F.deaf and not G: G.append(1); time.sleep(1.2)
+    assert F.cd(0, work=out)[0][1:] == NONE and ready(F) == [NEW], 'a command was carried out twice'; x = y; real = x.read; x.read = read
+    N.clear(); wait[0] = 0.25; F.cds.clear(); F.own.clear(); assert F.read(CD + 4 * 400) == blocks(4, 400, 1)[:512]; F.poll(0.8); assert len(N) <= 2, f'a sector wanted from a slow image was read {len(N)} times'
+    def broken(b, n): raise ValueError('nobody expects this')
+    x.read = broken; assert F.cd(*READ(300, 8))[0] == (2, 4, 0x44, 0); x.read = real; assert ready(F) == [] and F.cd(*READ(300, 8))[1] == blocks(4, 300, 8); x.read = broken; F.own.clear(); F.cds.clear(); assert F.read(CD + 4 * 700) == bytes(512); x.read = real
+    x.read = read; wait[0] = 6; F.tx(0x21, 2, F.cd_no + 1, 0, 0, bytes(READ(500, 1)).ljust(12, b'\0') + struct.pack('<HH', 0xFFFE, F.med)); F.poll(0.1); t0 = time.monotonic(); l.close(t); l.disk.close(); l.cd.close(); w.shutdown(); w.server_close(); assert time.monotonic() - t0 < 4, 'the end waits for the image'; F.k.close()
+    print(f'PASS slow image: {n} sectors of the disk in the meantime, median {T_[n // 2]:.2f} ms, 99 % {T_[n * 99 // 100]:.2f} ms, worst {T_[-1]:.2f} ms; each command carried out once, any error answered')
+
+
 def two():
     """two servers with the same .cow file: the second one waits for the end of the first"""
     F = Fpga(P); a = T + '/t.img'; c = Pc(F, image(a, 8, 5)[0], 1000, 1012); p = start(a, '--no-preload'); c.write(20); F.drain(); i0 = F.id           # (sectors written twice: at its end a server writes the file anew then)
@@ -360,10 +547,13 @@ def queue():
     l.k.bad = lambda: errno.ENOBUFS if time.monotonic() - l.k.t < 0.001 else 0; W = []
     for i in range(40): s = R.randrange(0, 24 * 2048) & ~127; t0 = time.monotonic(); assert F.read(s) == img[512 * s:512 * s + 512]; W.append(time.monotonic() - t0); F.poll(0.004)
     W.sort(); assert W[20] < 0.009, f'queue full for a millisecond after each question: the answer takes {W[20] * 1e3:.1f} ms'
+    l.cd = m.Cdrom(l); l.cd.insert(disc('q.iso', 700, 6)); F.poll(0.3); assert ready(F) == []; V_ = []
+    for i in range(40): b = R.randrange(17, 660); t0 = time.monotonic(); assert F.cd(*READ(b, 32))[1] == blocks(6, b, 32); V_.append(time.monotonic() - t0)
+    V_.sort(); assert V_[20] < 0.03, f'64 KB of the CD take {V_[20] * 1e3:.0f} ms'
     l.k.bad = lambda: errno.EADDRNOTAVAIL if time.monotonic() % 0.1 > 0.05 else 0; l.preload = True; e = time.monotonic() + 30
     while not l.done: F.poll(0.01); assert time.monotonic() < e
     l.k.bad = lambda: 0; F.poll(0.2); miss = [x for x in used if x not in F.mem]; assert not miss, f'address of the port gone now and then: {len(miss)} of {len(used)} sectors were never sent'
-    l.run = False; t.join(5); l.k.close(); F.k.close(); print(f'PASS queue of the network port full: answer after {W[20] * 1e3:.1f} ms; address gone while the image is sent: nothing left out')
+    l.run = False; t.join(5); l.k.close(); l.cd.close(); F.k.close(); print(f'PASS queue of the network port full: answer after {W[20] * 1e3:.1f} ms; address gone while the image is sent: nothing left out')
 
 
 def numbers():
@@ -376,9 +566,9 @@ def numbers():
 
 
 def late():
-    """how long the PC waits for a sector while the image is sent: with a table of 24 MB (FAT32, nearly empty) in it, with web requests. Time stamps of the kernel, so that this program's own slowness does not count"""
+    """how long the PC waits for a sector while the image is sent: with a table of 24 MB (FAT32, nearly empty) in it, with web requests"""
     import array
-    a = T + '/l.img'; n = 9 << 20; half = 6 << 20; fs = 47000; t = array.array('I', bytes(fs * 512)); m = bytearray(512); b = bytearray(512); F = Fpga(P); F.k.setsockopt(socket.SOL_SOCKET, 0x0400 if sys.platform == 'darwin' else 29, 1)
+    a = T + '/l.img'; n = 9 << 20; half = 6 << 20; fs = 47000; t = array.array('I', bytes(fs * 512)); m = bytearray(512); b = bytearray(512); F = Fpga(P)
     for i in range(len(t) // 200): t[i] = 0x0FFFFFFF
     struct.pack_into('<BBBBBBBBII', m, 446, 0x80, 0, 0, 0, 12, 0, 0, 0, 63, half - 63); struct.pack_into('<BBBBBBBBII', m, 462, 0, 0, 0, 0, 0x83, 0, 0, 0, half, n - half); struct.pack_into('<HBHBHHBHHHII', b, 11, 512, 1, 32, 2, 0, 0, 0xF8, 0, 63, 255, 63, half - 63); struct.pack_into('<I', b, 36, fs); m[510:] = b[510:] = b'\x55\xaa'
     with open(a, 'wb') as f: f.truncate(n * 512); f.write(m); f.seek(63 * 512); f.write(b); f.seek(95 * 512); f.write(t.tobytes())
@@ -388,23 +578,18 @@ def late():
         while not stop_:
             try: web('/disk?lba=1000000&n=16384'); web('/stat'); time.sleep(0.02)
             except OSError: pass
-    h = threading.Thread(target=load, daemon=True); h.start(); want = None; again = 0; got = set(); e = time.monotonic() + 60
+    h = threading.Thread(target=load, daemon=True); h.start(); e = time.monotonic() + 60
     while len(W) < 500:
         assert time.monotonic() < e and p.poll() is None, f'{len(W)} answers in 60 s'
-        if want is None:
-            F.poll(R.random() * 0.006); want = R.randrange(half, n) & ~127
-            if want in got: want = None; continue
-            t0 = time.time(); F.rd_no += 1; F.miss += 1; F.tx(1, 2, F.rd_no, want, F.fl()); t1 = time.time(); again = t1 + 0.016
-        elif time.time() > again: F.tx(1, 2, F.rd_no, want, F.fl()); again += 0.016
-        select.select([F.k], [], [], 0.0003)
-        for _ in range(64):
-            try: d, x, _, _ = F.k.recvmsg(2048, 64)
-            except BlockingIOError: break
-            if d[4] == 6: got.add(int.from_bytes(d[8:12], 'little') & ~127)
-            if d[4] == 6 and int.from_bytes(d[8:12], 'little') == want:
-                s, u = struct.unpack('<qi', x[0][2][:12]); want = None
-                if t1 - t0 < 0.0001: W.append((s + u * 1e-6 - t0) * 1e3)                                      # (else this program was kept from running in between)
-            F.hear(d)
+        F.poll(R.random() * 0.006); want = R.randrange(half, n) & ~127
+        if want in F.mem: continue
+        x = answer(F, want)
+        if x is not None: W.append(x)
+    B = []
+    for _ in range(40):                                                                    # the place of the sector is taken by something else, and it is wanted again
+        want = R.randrange(half, n) & ~127; answer(F, want); F.poll(0.001); F.mem.clear(); F.own.clear(); x = answer(F, want)
+        if x is not None: B.append(x)
+    B.sort(); assert B[len(B) // 2] < 4, f'the same sector wanted again at once: {B[len(B) // 2]:.1f} ms'
     stop_.append(1); h.join(6); stop(p); F.k.close(); W.sort(); m = len(W); assert W[m // 2] < 1 and W[m * 99 // 100] < 4 and W[-1] < 40, f'median {W[m // 2]:.2f}, 99 % {W[m * 99 // 100]:.2f}, worst {W[-1]:.2f} ms'
     print(f'PASS answer for a wanted sector while the image is sent: median {W[m // 2]:.2f} ms, 99 % {W[m * 99 // 100]:.2f} ms, worst {W[-1]:.2f} ms ({F.piece >> 10} MB beside it)')
 
@@ -505,7 +690,7 @@ def owner():
     """whose packets, whose files: a sector sent by somebody else in the network, MSDOS.SYS changed once and not at every start, a .cow file of another image, given as the image, full of old records; nohup"""
     F = Fpga(P); a = T + '/j.img'; w = T + '/j.cow'; img = bytearray(image(a, 16, 20)[0]); data = 63 + 1 + 128 + 32; text = b'[Paths]\r\nWinDir=C:\\WINDOWS\r\n[Options]\r\nBootMenu=1\r\nAutoScan=1\r\n;\r\n;' + b'x' * 600; img[512 * (data - 32):512 * data] = b'WIN98      \x08'.ljust(32, b'\0') + b'MSDOS   SYS'.ljust(26, b'\0') + struct.pack('<HI', 2, len(text)) + bytes(31 * 512 + 448); img[512 * data:512 * data + 512] = text[:512]
     open(a, 'wb').write(img); c = Pc(F, bytes(img), 5000, 5100); boot = lambda **k: start(a, '--no-preload', logo=True, **k); p = boot(preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN)); F.poll(0.4); d = F.read(data)
-    assert d == text[:512].replace(b'BootMenu=1', b'BootMenu=0').replace(b'AutoScan=1', b'AutoScan=0').replace(b'\r\n;\r\n', b'\r\nLogo=0\r\nBootDelay=0\r\n;\r\n')[:512], d; k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); k.connect(('10.255.255.255', 9)); me = k.getsockname()[0]; k.close()
+    assert d == text[:512].replace(b'BootMenu=1', b'BootMenu=0').replace(b'AutoScan=1', b'AutoScan=0').replace(b'\r\n;\r\n', b'\r\nLogo=0\r\nBootDelay=0\r\n;\r\n')[:512], d; me = address()
     k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); k.bind((me, 0)); k.sendto(H.pack(M, 3, 0, 0, 0, 0) + bytes(512), ('127.0.0.1', P)); F.poll(0.2); F.mem.pop(0, None); assert F.read(0) == c.right(0), f'a packet from {me} has overwritten the partition table'; k.close()
     p.send_signal(signal.SIGHUP); F.poll(0.3); assert p.poll() is None, 'nohup'; stop(p, signal.SIGKILL); n = os.path.getsize(w); p = boot(); F.poll(0.3); stop(p, signal.SIGKILL); assert os.path.getsize(w) == n, 'the same MSDOS.SYS is written again at every start'; i0 = F.id
     c.write(3); open(w, 'ab').write(b''.join(struct.pack('<I', 5200 + i % 10) + struct.pack('<Q', i) * 64 for i in range(60000))); p = boot(); F.drain(); c.write(3); F.drain(); assert os.path.getsize(w) < 100 * 516 and F.id == i0; assert F.read(5203) == struct.pack('<Q', 59993) * 64; stop(p); got = changed(w); assert all(got[l] == d for l, d in c.new.items())
@@ -545,7 +730,7 @@ class Old(Fpga):
 
 def older():
     """bitstreams with version 1 of the link: disk, kill -9, places for the pointer as the window sends them, without overrunning the queues of the FPGA"""
-    F = Old(P); a = T + '/1.img'; img, _ = image(a, 8, 19); c = Pc(F, img); p = start(a); F.poll(0.3); F.loss = 0.03; c.check(60); c.write(150); c.check(60); F.loss = 0; stop(p, signal.SIGKILL); c.saved(T + '/1.cow', 'kill -9 with the old link'); p = start(a); F.poll(0.3); c.check(40); v = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    F = Old(P); a = T + '/1.img'; img, _ = image(a, 8, 19); c = Pc(F, img); p = start(a); F.poll(0.3); F.loss = 0.03; c.check(60); c.write(150); c.check(60); F.loss = 0; stop(p, signal.SIGKILL); c.saved(T + '/1.cow', 'kill -9 with the old link'); p = start(a, '--cd', '-'); F.poll(0.3); c.check(40); v = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     assert json.loads(meanwhile(F, web, '/stat'))['ver'] == 1; F.b[0x11] = b''; F.full = 0; meanwhile(F, web, '/click', {'x': 700, 'y': 500}); view(v, x=100, y=100, b=0); view(v, k='KeyA', d=1); view(v, k='KeyA', d=0); F.poll(0.8); meanwhile(F, web, '/type', {'text': 'The quick brown fox', 'delay': 0.001}); F.poll(1.0)
     q = [F.b[0x11][i:i + 3] for i in range(0, len(F.b[0x11]), 3)]; x, y = 400, 300; down = []
     for b in q:
@@ -575,8 +760,9 @@ def pointer():
 
 def chaos():
     """a disk of 2 GB, where the ends share places in the FPGA's memory; the PC reads and writes at both ends while everything happens in any order: kill -9, end and start of the server, the FPGA configured again, lost packets,
-    the cable out, a second server. Every sector read is compared, and at the end the files. KU5_CHAOS=<seed>:<events> for other runs"""
-    seed, events = map(int, os.environ.get('KU5_CHAOS', '1:22').split(':')); C = random.Random(seed); F = Fpga(P); a = T + '/c.img'; far = 28672 * 128; n = 4 << 20; zone = 6000; sec = lambda l: struct.pack('<Q', l * 0x9E3779B97F4A7C15 % 2 ** 64) * 64; m = bytearray(sec(0))
+    the cable out, a second server, another disc in the CD-ROM drive (its blocks share these places, too), another server in the middle of a CD command. Every sector read is compared, and at the end the files.
+    KU5_CHAOS=<seed>:<events> for other runs"""
+    seed, events = map(int, os.environ.get('KU5_CHAOS', '1:26').split(':')); Z = 3 << 17; E = [disc(f'e{i}.iso', Z + 1500, 30 + i, Z) for i in (0, 1)]; cur = 0; C = random.Random(seed); F = Fpga(P); a = T + '/c.img'; far = 28672 * 128; n = 4 << 20; zone = 6000; sec = lambda l: struct.pack('<Q', l * 0x9E3779B97F4A7C15 % 2 ** 64) * 64; m = bytearray(sec(0))
     struct.pack_into('<BBBBBBBBII', m, 446, 0x80, 0, 0, 0, 0x83, 0, 0, 0, 1, zone); struct.pack_into('<BBBBBBBBII', m, 462, 0, 0, 0, 0, 0x83, 0, 0, 0, far, zone); m[478:510] = bytes(32); m[510:] = b'\x55\xaa'; truth = {0: [bytes(m)]}; base = {}; count = collections.Counter()
     with open(a, 'wb') as f:
         f.truncate(n * 512); f.write(m); f.write(b''.join(sec(l) for l in range(1, zone))); f.seek(far * 512); f.write(b''.join(sec(l) for l in range(far, far + zone)))
@@ -588,17 +774,32 @@ def chaos():
         d = F.read(l, 6); confirm(); assert d in right(l), f'sector {l} is wrong ({"not what the PC has written" if l in truth else "not from the image"}) after {last}'; truth[l] = [d]
         if all(x != l for x, _ in F.q): base[l] = [d]
     def write(l): d = C.randbytes(512); F.write(l, d, 6); sent.append((l, d)); confirm(); truth[l] = [d]
+    def cdread():
+        b = Z + C.randrange(1400); k = C.choice((1, 2, 16, 32)); count['read from the disc'] += 1
+        for _ in range(4):
+            q, d = F.cd(*READ(b, k), t=8); confirm()
+            if not q[0]: assert cur is not None and d == blocks(30 + cur, b, k), f'blocks {b} to {b + k - 1} of the CD are wrong after {last}'; return
+            assert q[1:] in (NONE, NEW, OPEN), q
+        assert cur is None, f'the drive is not ready after {last}'
+    def inside(): return '--cd', '-' if cur is None else E[cur]
     def work(k):
         for _ in range(k):
+            if C.random() < 0.2: cdread(); continue
             l = pick(); w = C.random() < 0.45
             for i in range(C.choice((1, 1, 2, 8, 40))): write(l + i) if w else read(l + i); count['written' if w else 'read'] += 1
     def alone(k):                                                                          # nobody serves the disk: only what goes without
         for _ in range(k):
             l = pick()
             if F.id and len(F.q) < 500 and not F.used(l >> 7): write(l); count['written alone'] += 1
-    sent = collections.deque(); last = []; p = start(a); work(20)
+    sent = collections.deque(); last = []; p = start(a, *inside()); work(20)
     for _ in range(events):
-        e = C.choice(('kill', 'kill', 'term', 'term', 'conf', 'conf', 'loss', 'away', 'second', 'both')); last = last[-3:] + [e]; count[e] += 1
+        e = C.choice(('kill', 'kill', 'term', 'term', 'conf', 'conf', 'loss', 'away', 'second', 'both', 'disc', 'disc', 'middle')); last = last[-3:] + [e]; count[e] += 1
+        if e == 'disc': cur = C.choice((0, 1, 1, None)); meanwhile(F, web, '/cd', dict(eject=True) if cur is None else dict(insert=E[cur]))
+        if e == 'middle':                                                                  # (the new server knows nothing of the command, or gets a question for a sector of it first)
+            t = C.random() * 0.01
+            def swap(): nonlocal p; time.sleep(t); p.kill(); p.wait(); L.remove(p); p = start(a, *inside())
+            h = threading.Thread(target=swap); h.start()
+            while h.is_alive(): cdread()
         if e in ('kill', 'both'): p.kill(); p.wait(); L.remove(p); alone(C.randrange(30))
         if e == 'term':
             p.send_signal(signal.SIGTERM); t = time.monotonic() + 15
@@ -608,7 +809,7 @@ def chaos():
             confirm()
             for l in {l for l, _ in F.q}: base[l] = truth[l] = base.get(l, [bytes(m) if l == 0 else sec(l)]) + [d for x, d in F.q if x == l]
             sent.clear(); F.first = C.choice((None, None, 0, F.tail, F.head)); F.reset(); F.still = C.random() < 0.3
-        if e in ('kill', 'term', 'both'): p = start(a, *C.choice(((), ('--no-preload',), ('--ahead', '0'))))
+        if e in ('kill', 'term', 'both'): p = start(a, *inside(), *C.choice(((), ('--no-preload',), ('--ahead', '0'))))
         if e == 'loss': F.loss = 0.08; work(4); F.loss = 0
         if e == 'away': F.away = True; F.poll(C.random() * 0.2); F.away = False
         if e == 'second': q = start(a, '--port', str(P + 5), '--web-port', str(P + 6), '--view-port', str(P + 7), wait=False); work(3); stop(q, signal.SIGKILL)
@@ -618,14 +819,14 @@ def chaos():
     f.close(); F.k.close(); print('PASS everything in any order: ' + ', '.join(f'{v} {k}' for k, v in sorted(count.items())))
 
 
-PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside, sticks, strangers, page, pointer, owner, older, chaos]
+PARTS = [basic, cdrom, discs, displaced, slow, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside, sticks, strangers, page, pointer, owner, older, chaos]
 
 
 def together():
-    """all parts, four at a time, each in a process of its own (70 s one after the other); the one that measures times alone at the end"""
+    """all parts, four at a time (KU5_JOBS), each in a process of its own (2 minutes one after the other); the one that measures times alone at the end"""
     from concurrent.futures import ThreadPoolExecutor
     run = lambda f: subprocess.run([sys.executable, '-B', os.path.abspath(__file__), f.__name__], capture_output=True, text=True); bad = 0
-    with ThreadPoolExecutor(4) as x: L = [(f, x.submit(run, f)) for f in PARTS if f is not late]; L = [(f, r.result()) for f, r in L]
+    with ThreadPoolExecutor(int(os.environ.get('KU5_JOBS', 4))) as x: L = [(f, x.submit(run, f)) for f in PARTS if f is not late]; L = [(f, r.result()) for f, r in L]
     for f, r in L + [(late, run(late))]:
         o = r.stdout.strip().split('\n'); print('\n'.join(l for l in o if l != 'test_ku5_server: PASS'), flush=True); bad += r.returncode != 0
         if r.returncode: print(f'FAILED: {f.__name__}\n' + r.stderr[-3000:], flush=True)
