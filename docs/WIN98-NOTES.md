@@ -466,9 +466,9 @@
 | **s14** | 81d2da8 | WNS +0.013，WHS +0.007（opt 后 166,686 LUT，76.83%；布线第一轮 −1.82/−2526，12 轮后收敛，**不要提前停**） | 引擎修正、窗口投递写、3 行存储缓冲；板上已验证：桌面、GDICHK、VGAWR、DOS 游戏 |
 | s16 | ef5f409 | **WNS −0.013，未收敛，不上板**（布线后 −0.035，`fpga/closing.tcl` 多跑 4 轮后 −0.013 停住）；opt 后 160,843 LUT（74.13%） | s15 ＋ 3.1t 的 `clk`/`clk2` |
 | s18 | 7152dd1 | **收敛 WNS +0.017 / WHS +0.010**；opt 后 **154,628 LUT（71.27%）**；板上连续重启 13/13 进桌面 `[板]` | s16 ＋ `clk4`/`ucram`/`clk5`；**带 L1D 重放缺陷（2.2），不作发布用** |
-| s26 | ac67444 | 164.4 MHz，`ExtraTimingOpt`，布局布线中（第一次启动时和 s24 同机，内存到 29 GB 被保护脚本停掉，重启过一次） | 同 s23 ＋ `clk8` |
+| **s26** | ac67444 | **164.4 MHz，`ExtraTimingOpt`：布局后 −0.383，第一次布线就收敛 WNS +0.016 / WHS +0.011，没用收尾**（同样时钟、没有 `clk8` 的 s23/s25 布线后是 −0.06～−0.09）；**正式版候选**，板测中 | 同 s23 ＋ `clk8` |
 | s25 | 6ae25c7 | 164.4 MHz，与 s23 同一份网表换布局策略 `ExtraTimingOpt`（`t/second.py`）：布线中间值 −1.131 → 布线完 −0.094 → 收尾 −0.072 → −0.047，停掉让位给 s26 | 同 s23 |
-| s27 | 7dabda9 | 166.7 MHz（`SOC_CLK_DIV_F=9.0`），`ExtraTimingOpt`，综合中（尝试，不影响发布） | 同 s26 |
+| s27 | 7dabda9 | 166.7 MHz，`ExtraTimingOpt`；第一次在 24 GB 的 `vivado2025` 里综合到 “Technology Mapping” 时被系统杀掉（日志末尾只有 `Killed`，等待脚本不会发现），改到 32 GB 的 `vivado` 重跑 | 同 s26 |
 | **s23d** | 6ae25c7 | **164.4 MHz 严格收敛：建立 0.000 / 保持 0.000 / 脉宽 0.000，失败端点 0**（s23 的布线结果再微调，`t/tiny.py`）；布线 237,802 条网全通，DRC 无错误；**发布候选** | 同 s23 |
 | **s23** | 6ae25c7 | **164.4 MHz**（`SOC_CLK_DIV_F=9.125`，`AltSpreadLogic_high`）：布局后 −0.515，布线首个中间值 −1.079（TNS −2305），收尾 6 轮 −0.062 → −0.034 → −0.024 → −0.010 → −0.002 → **WNS −0.001 / WHS 0.000**（6 个端点各差 1 皮秒）；LUT 152,959（70.5%），BRAM 303 | s22 ＋链表返回栈（`rasal`）＋ `clk7` |
 | s24 | d4cd0a8 | 160 MHz，与 s23 相同的代码：布局后 −0.486，收尾第 2 轮停在 **−0.060**，不用（**同一份代码换个布局，160 MHz 反而比 164.4 MHz 差：布局运气比 2.7% 的时钟影响大**） | 同 s23 |
@@ -805,6 +805,96 @@ WAR2DEMO 在 QEMU 里：`playuv` 后在 UVCONFIG 界面按两次回车；幻灯�
 | Monster Truck Madness | 29.3 | 37.5～38.0（IPC 1.02） | 受 CPU 限制 |
 | Need for Speed（驾驶） | 46.87 | 47.25（IPC 1.25） | |
 | 半条命 Uplink timedemo（`-vid_mode 3`） | 未测到（那次排在 MTM 之后，图形界面已卡死） | **16.26**（335 帧 20.6 s，画面 640×480，正确） | `vid_mode` 的编号随驱动列出的模式变：1 MB 显存的 s11 上同一命令是低分辨率，14.9 |
+
+**s23d（164.4 MHz，严格收敛）整套板测** `[板]`（2026-12-24 06:44～08:39，主机负载 2～6，读盘告警 0，所有画面已核对；由 `board/report.py` 从原始文件生成）：
+
+| | v64 | s21 | s23d | s21 : v64 | s23d : v64 |
+|---|---|---|---|---|---|
+| **StarCraft** | | | | | |
+| BOTA replay x16, s | 170.1 | 121.3 | 117.9 | +40% | +44% |
+| LONG replay x16, s | 188.9 | 140.8 | 137.0 | +34% | +38% |
+| 200 v 200, first 5 s, fps | 21.3 | 29.6 | 30.8 | +39% | +45% |
+| 200 v 200, first 20 s, fps | 28.3 | 31.2 | 31.7 | +10% | +12% |
+| **Red Alert** | | | | | |
+| battle, fps | 26.1 | 35.6 | 35.4 | +37% | +36% |
+| **Diablo** | | | | | |
+| timedemo, s | 576.9 | 372.6 | 363.4 | +55% | +59% |
+| **Windows games** | | | | | |
+| Half-Life Uplink timedemo (best of 4), s | 26.6 | 18.2 | 17.8 | +46% | +50% |
+| Tribes (mean of 3), fps | 12.2 | 16.9 | 17.7 | +39% | +45% |
+| outpost2, map scroll speed | 45.1 | 43.9 | 47.1 | -3% | +4% |
+| caesar3, map scroll speed | 0.0 | 0.0 | 11.3 | | |
+| heroes3, fps | 20.3 | 20.4 | 21.8 | +0% | +7% |
+| caesar3, fps | 22.8 | 21.6 | 23.4 | -5% | +3% |
+| thosp, fps | 31.3 | 32.0 | 33.5 | +2% | +7% |
+| outpost2, fps | 35.2 | 32.0 | 32.5 | -9% | -8% |
+| nfs1, fps | 46.2 | 46.9 | 47.0 | +1% | +2% |
+| mtm, fps | 29.4 | 37.7 | 39.7 | +28% | +35% |
+| **DOS** | | | | | |
+| Doom demo1, fps | 141.6 | 207.4 | 210.4 | +46% | +49% |
+| Doom demo2, fps | 143.1 | 212.8 | 217.6 | +49% | +52% |
+| Doom demo3, fps | 137.6 | 199.2 | 204.6 | +45% | +49% |
+| Heretic demo1, fps | 176.2 | 277.1 | 285.3 | +57% | +62% |
+| Heretic demo2, fps | 117.1 | 177.4 | 182.7 | +51% | +56% |
+| Heretic demo3, fps | 141.5 | 227.1 | 233.9 | +60% | +65% |
+| Hexen demo1, fps | 190.6 | 291.4 | 302.1 | +53% | +58% |
+| Hexen demo2, fps | 140.6 | 217.7 | 223.4 | +55% | +59% |
+| Hexen demo3, fps | 172.7 | 266.2 | 272.7 | +54% | +58% |
+| Strife demo1, fps | 146.2 | 205.5 | 210.8 | +41% | +44% |
+| Quake demo1, fps | 58.6 | 77.9 | 79.4 | +33% | +35% |
+| Quake demo2, fps | 59.7 | 78.2 | 79.8 | +31% | +34% |
+| Quake demo3, fps | 55.5 | 72.5 | 74.8 | +31% | +35% |
+| **Windows** | | | | | |
+| WinQuake 320x200 run1, fps | 64.9 | 85.9 | 88.6 | +32% | +37% |
+| WinQuake 320x200 run2, fps | 67.8 | 89.0 | 91.7 | +31% | +35% |
+| WinQuake 320x200 run3, fps | 61.2 | 80.0 | 82.6 | +31% | +35% |
+| WinQuake 640x480 window run1, fps | 21.9 | 27.8 | 28.6 | +27% | +31% |
+| WinQuake 640x480 window run2, fps | 25.0 | 31.3 | 32.3 | +25% | +29% |
+| WinQuake 640x480 window run3, fps | 21.4 | 27.0 | 27.8 | +26% | +30% |
+| Quake II 320x240 run1, fps | 29.9 | 40.2 | 41.5 | +34% | +39% |
+| Quake II 320x240 run2, fps | 30.0 | 40.5 | 41.7 | +35% | +39% |
+| Quake II 640x480 run1, fps | 15.8 | 20.4 | 21.1 | +29% | +34% |
+| Quake II 640x480 run2, fps | 15.8 | 20.6 | 21.2 | +30% | +34% |
+| 7-Zip, MIPS | 170.0 | 208.0 | 214.0 | +22% | +26% |
+| nbench integer (old index) | 6.8 | 8.4 | 8.6 | +23% | +26% |
+| nbench floating-point (old index) | 1.4 | 2.8 | 2.9 | +101% | +106% |
+| Super PI 16K, s | 7.9 | 3.7 | 3.6 | +114% | +121% |
+| Super PI 128K, s | 84.3 | 40.5 | 37.5 | +108% | +125% |
+| Super PI 512K, s | error | 217.6 | 204.9 | | |
+| **SPEC95-like** | | | | | |
+| compress, s | 15.3 | 10.8 | 10.6 | +41% | +45% |
+| gcc, s | 27.8 | 18.4 | 17.0 | +51% | +63% |
+| li, s | 24.5 | 18.1 | 17.8 | +35% | +38% |
+| ijpeg, s | 19.1 | 15.5 | 15.1 | +23% | +27% |
+| perl, s | 18.6 | 12.5 | 12.0 | +49% | +56% |
+| go, s | 30.2 | 23.6 | 22.7 | +28% | +33% |
+| vortexdb, s | 41.6 | 32.6 | 31.8 | +28% | +31% |
+| m88ksim, s | 19.5 | 16.5 | 16.0 | +18% | +22% |
+| swim, s | 27.2 | 14.8 | 14.4 | +84% | +88% |
+| mgrid, s | 14.5 | 11.2 | 11.0 | +30% | +31% |
+| applu, s | 15.4 | 11.8 | 11.5 | +31% | +34% |
+| turb3dft, s | 20.4 | 14.0 | 13.7 | +46% | +49% |
+| hydro2d, s | 72.8 | 46.4 | 45.3 | +57% | +61% |
+| tomcatv, s | 35.5 | 22.3 | 21.8 | +59% | +63% |
+| **Applications** | | | | | |
+| MPlayer: three benchmarks, s (10 s steps) | 100.0 | 40.0 | 50.0 | +150% | +100% |
+| MPlayer: six decodings with checksums, s (10 s steps) | 331.0 | 240.0 | 231.0 | +38% | +43% |
+| Xvid: all tests, s (10 s steps) | 271.0 | 210.0 | 200.0 | +29% | +36% |
+| mpeg2dec: three decodings, s | 49.3 | 29.9 | 29.2 | +65% | +69% |
+| LAME: two encodings, one decoding, s | 86.4 | 51.2 | 49.7 | +69% | +74% |
+| Crafty: benchmark, s | 673.6 | 405.2 | 395.4 | +66% | +70% |
+| Winamp: 120 s of MP3 to WAV, s | 29.0 | 22.9 | 21.2 | +26% | +37% |
+| Prime95: self-test and four LL tests, s (10 s steps) | – | 390.0 | 391.0 | | |
+| VirtualDub: three filter chains, s (10 s steps) | – | 91.0 | 60.0 | | |
+
+s21 against v64, geometric mean: StarCraft +30% (4), Red Alert +37% (1), Diablo +55% (1), Windows games +9% (9), DOS +46% (13), Windows +42% (15), SPEC95-like +40% (14), Applications +59% (7)
+
+s23d against v64, geometric mean: StarCraft +34% (4), Red Alert +36% (1), Diablo +59% (1), Windows games +14% (9), DOS +50% (13), Windows +46% (15), SPEC95-like +45% (14), Applications +60% (7)
+
+Wrong results: v64: hydro2d ok=1 checksum EA20F5E6, right is 6729CD98; v64: tomcatv ok=0 checksum 937A8749, right is DFD71B4E
+
+- 主机安静时 gcc 17.0 s（主机忙时测的 s21 是 18.4 s）：要读输入文件的项目受主机负载影响，**最终数字只用主机空闲时测的**。
+- 原版的 `caesar3, map scroll speed` 0.0 是当时脚本把鼠标停在 x=798（凯撒 3 只认最后一列），不是硬件问题，已改并补测。
 
 **s21（160 MHz，−4 ps，只作测试）整套板测** `[板]`（2026-12-24，`fullboard.py`；对照为同日同一脚本测的 v6.4）：
 桌面正确，GDICHK 四种模式 0/5100 错。BOTA x16 170.1 → **121.3 s**（IPC 1.196），LONG 188.9 → **140.8 s**（IPC 1.156），200v200 开战 5 s 平均 29.6 fps（v6.4 21.3），红警大战 35.6（26.1），

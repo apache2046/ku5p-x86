@@ -31,8 +31,10 @@ P = {
  'apps':   ('n23181726', [('../bat/APPS.BAT', 'APPS.BAT')], [('apps2.py', tag)]),
  'scroll': ('n23181726', [], [('scrollspd.py', tag)]),
  'soak':   ('m031339', [], [('soak.py', tag, os.environ.get('SOAK', '120'))]),
+ 'dospix': ('m031339', [], [('opendos.py',), ('dospix.py', tag)]),
  'win':    ('n23181726', [], [('wingames.py', tag)]),
 }
+if 'dos' in want and 'dospix' not in want: want.insert(want.index('dos') + 1, 'dospix')
 out(f'##### {tag} {bit} {time.strftime("%d.%m. %H:%M")} parts {want}')
 for w in want:
     img, put, jobs = P[w]; out(f'=== {w} at {time.time() - T0:.0f} s ({time.strftime("%H:%M")}, load {os.getloadavg()[0]:.0f})')
