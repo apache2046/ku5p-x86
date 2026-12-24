@@ -1314,7 +1314,9 @@ module ooo_backend #(
   logic [1:0]           ex1_div_hold, exf1_ds_hold;
   logic                 muldiv_prep_busy_q;
   logic                 muldiv_busy_q, fpu_ds_busy_q, fpu0_stall_q, fpu1_stall_q;
-  logic                 ld_s2_cancel_q; // pure-FF 2nd-gen speculative wakeup cancel (cuts u_l1d -> wake0..2!)
+  // pure-FF 2nd-gen speculative wakeup cancel (cuts u_l1d -> wake0..2!): one for each queue (0 ALU0, 1 ALU1, 2 ALU2, 3 LD, 4 ST, 5 FP0), because it stands
+  // before the choice of all of them (one flip-flop had 185 loads; dont_touch: opt_design would join them again)
+  (* dont_touch = "true" *) logic [5:0] ld_s2_cancel_q;
 
   // Speculative wakeup broadcasts from IS/RR (Port 0, Port 1, Port 4 1-cycle ALUs)
   logic                wake0_v, wake1_v, wake2_v;
@@ -2212,7 +2214,7 @@ module ooo_backend #(
     for (int i = 0; i < 8; i++) begin
       alu0_cand[i] = iq_alu0[i].valid && iq_alu0[i].rdy1 &&
                 iq_alu0[i].rdy2 && iq_alu0[i].rdy_flg && iq_alu0[i].rdy_cf &&
-                !(ld_s2_cancel_q && (iq_alu0[i].g2_1 || iq_alu0[i].g2_2 || iq_alu0[i].g2_flg || iq_alu0[i].g2_cf));
+                !(ld_s2_cancel_q[0] && (iq_alu0[i].g2_1 || iq_alu0[i].g2_2 || iq_alu0[i].g2_flg || iq_alu0[i].g2_cf));
     end
   end
   assign sel0_v = pk_alu0_v && pipe_issue_en;
@@ -2233,7 +2235,7 @@ module ooo_backend #(
       alu1_cand[i] = iq_alu1[i].valid && iq_alu1[i].rdy1 &&
                 iq_alu1[i].rdy2 && iq_alu1[i].rdy_flg && iq_alu1[i].rdy_cf && div_ok &&
                 !((iq_alu1[i].u.fu == FU_MUL) && aux_hi_q) &&
-                !(ld_s2_cancel_q && (iq_alu1[i].g2_1 || iq_alu1[i].g2_2 || iq_alu1[i].g2_flg || iq_alu1[i].g2_cf));
+                !(ld_s2_cancel_q[1] && (iq_alu1[i].g2_1 || iq_alu1[i].g2_2 || iq_alu1[i].g2_flg || iq_alu1[i].g2_cf));
     end
   end
   assign sel1_v = pk_alu1_v && pipe_issue_en;
@@ -2246,7 +2248,7 @@ module ooo_backend #(
       alu2_cand[i] = iq_alu2[i].valid && iq_alu2[i].rdy1 &&
                 iq_alu2[i].rdy2 && iq_alu2[i].rdy_flg && iq_alu2[i].rdy_cf && iq_alu2[i].rdy_cw &&
                 (!iq_alu2[i].is_div || (iq_alu2[i].u.rob_idx == rob_head_iq1_q)) &&
-                !(ld_s2_cancel_q && (iq_alu2[i].g2_1 || iq_alu2[i].g2_2 || iq_alu2[i].g2_flg || iq_alu2[i].g2_cf));
+                !(ld_s2_cancel_q[2] && (iq_alu2[i].g2_1 || iq_alu2[i].g2_2 || iq_alu2[i].g2_flg || iq_alu2[i].g2_cf));
     end
   end
   assign sel2_v = pk_alu2_v && pipe_issue_en;
@@ -2257,9 +2259,9 @@ module ooo_backend #(
   always_comb begin
     for (int i = 0; i < 8; i++) begin
       ld_cand[i] = iq_ld[i].valid && iq_ld[i].rdy1 && iq_ld[i].rdy2 && iq_ld[i].rdy_cw &&
-                   !(ld_s2_cancel_q && (iq_ld[i].g2_1 || iq_ld[i].g2_2));
+                   !(ld_s2_cancel_q[3] && (iq_ld[i].g2_1 || iq_ld[i].g2_2));
       st_cand[i] = iq_st[i].valid && iq_st[i].rdy1 && iq_st[i].rdy2 && iq_st[i].rdy_cw &&
-                   !(ld_s2_cancel_q && (iq_st[i].g2_1 || iq_st[i].g2_2));
+                   !(ld_s2_cancel_q[4] && (iq_st[i].g2_1 || iq_st[i].g2_2));
     end
   end
   assign sel_ld_v = pk_ld_v && pipe_issue_en && !spec_any_active;
@@ -2274,7 +2276,7 @@ module ooo_backend #(
       fp0_cand[i] = iq_fp0[i].valid &&
                     iq_fp0[i].rdy_fa && iq_fp0[i].rdy_fb &&
                     iq_fp0[i].rdy_cc && iq_fp0[i].rdy_int && iq_fp0[i].rdy_cw &&
-                    !(ld_s2_cancel_q && iq_fp0[i].g2_int);
+                    !(ld_s2_cancel_q[5] && iq_fp0[i].g2_int);
       fp1_cand[i] = iq_fp1[i].valid &&
                     iq_fp1[i].rdy_fa && iq_fp1[i].rdy_fb &&
                     iq_fp1[i].rdy_cw &&
@@ -3633,7 +3635,7 @@ module ooo_backend #(
       sys_smc_inval_q    <= 1'b0;
       mem_viol_pend_q    <= 1'b0;
       mem_viol_rob_q     <= '0;
-      ld_s2_cancel_q     <= 1'b0;
+      ld_s2_cancel_q     <= 6'd0;
       scan_ok_q          <= 1'b0;
       scan_undone_v_q    <= 1'b0;
       scan_undone_idx_q  <= '0;
@@ -4659,7 +4661,7 @@ module ooo_backend #(
 
       // Set early speculative ready bits on non-spec ALU IS/RR + confirmed EX-stage spec-ALU + S1 L1D-hit + FPU!
       // (Non-spec gate guarantees int_spec_ready/flg_spec_ready/cf_spec_ready are NEVER poisoned by L1D miss!)
-      ld_s2_cancel_q <= ld_s1_cancel;
+      ld_s2_cancel_q <= {6{ld_s1_cancel}};
       if (wake0_prd_en && !sel0_is_spec)  int_spec_ready[wake0_prd] <= 1'b1;
       if (wake0_flg_en && !sel0_is_spec)  flg_spec_ready[wake0_flg] <= 1'b1;
       if (wake0_cf_en  && !sel0_is_spec)  cf_spec_ready[wake0_cf]   <= 1'b1;
@@ -4933,7 +4935,7 @@ module ooo_backend #(
               if (ld_s1_cancel) iq_alu0[i].rdy1 <= 1'b0;
             end else if (iq_alu0[i].g2_1) begin
               iq_alu0[i].g2_1 <= 1'b0;
-              if (ld_s2_cancel_q) iq_alu0[i].rdy1 <= 1'b0;
+              if (ld_s2_cancel_q[0]) iq_alu0[i].rdy1 <= 1'b0;
             end else if (!iq_alu0[i].rdy1) begin
               if ((int_is_ready(iq_alu0[i].u.prs1) || (iq_alu0[i].nw && late_r1[iq_alu0[i].ln]))) iq_alu0[i].rdy1 <= 1'b1;
               else if (int_wake_g2(iq_alu0[i].u.prs1)) begin
@@ -4947,7 +4949,7 @@ module ooo_backend #(
               if (ld_s1_cancel) iq_alu0[i].rdy2 <= 1'b0;
             end else if (iq_alu0[i].g2_2) begin
               iq_alu0[i].g2_2 <= 1'b0;
-              if (ld_s2_cancel_q) iq_alu0[i].rdy2 <= 1'b0;
+              if (ld_s2_cancel_q[0]) iq_alu0[i].rdy2 <= 1'b0;
             end else if (!iq_alu0[i].rdy2) begin
               if ((int_is_ready(iq_alu0[i].u.prs2) || (iq_alu0[i].nw && late_r2[iq_alu0[i].ln]))) iq_alu0[i].rdy2 <= 1'b1;
               else if (int_wake_g2(iq_alu0[i].u.prs2)) begin
@@ -4958,7 +4960,7 @@ module ooo_backend #(
             end
             if (iq_alu0[i].g2_flg) begin
               iq_alu0[i].g2_flg <= 1'b0;
-              if (ld_s2_cancel_q) iq_alu0[i].rdy_flg <= 1'b0;
+              if (ld_s2_cancel_q[0]) iq_alu0[i].rdy_flg <= 1'b0;
             end else if (!iq_alu0[i].rdy_flg) begin
               if ((flg_is_ready(iq_alu0[i].u.pflg_src) || (iq_alu0[i].nw && late_fl[iq_alu0[i].ln]))) iq_alu0[i].rdy_flg <= 1'b1;
               else if (flg_wake_g2(iq_alu0[i].u.pflg_src)) begin
@@ -4967,7 +4969,7 @@ module ooo_backend #(
             end
             if (iq_alu0[i].g2_cf) begin
               iq_alu0[i].g2_cf <= 1'b0;
-              if (ld_s2_cancel_q) iq_alu0[i].rdy_cf <= 1'b0;
+              if (ld_s2_cancel_q[0]) iq_alu0[i].rdy_cf <= 1'b0;
             end else if (!iq_alu0[i].rdy_cf) begin
               if ((cf_is_ready(iq_alu0[i].u.pcf_src) || (iq_alu0[i].nw && late_cf[iq_alu0[i].ln]))) iq_alu0[i].rdy_cf <= 1'b1;
               else if (cf_wake_g2(iq_alu0[i].u.pcf_src)) begin
@@ -4987,7 +4989,7 @@ module ooo_backend #(
               if (ld_s1_cancel) iq_alu1[i].rdy1 <= 1'b0;
             end else if (iq_alu1[i].g2_1) begin
               iq_alu1[i].g2_1 <= 1'b0;
-              if (ld_s2_cancel_q) iq_alu1[i].rdy1 <= 1'b0;
+              if (ld_s2_cancel_q[1]) iq_alu1[i].rdy1 <= 1'b0;
             end else if (!iq_alu1[i].rdy1) begin
               if ((int_is_ready(iq_alu1[i].u.prs1) || (iq_alu1[i].nw && late_r1[iq_alu1[i].ln]))) iq_alu1[i].rdy1 <= 1'b1;
               else if (int_wake_g2(iq_alu1[i].u.prs1)) begin
@@ -5001,7 +5003,7 @@ module ooo_backend #(
               if (ld_s1_cancel) iq_alu1[i].rdy2 <= 1'b0;
             end else if (iq_alu1[i].g2_2) begin
               iq_alu1[i].g2_2 <= 1'b0;
-              if (ld_s2_cancel_q) iq_alu1[i].rdy2 <= 1'b0;
+              if (ld_s2_cancel_q[1]) iq_alu1[i].rdy2 <= 1'b0;
             end else if (!iq_alu1[i].rdy2) begin
               if ((int_is_ready(iq_alu1[i].u.prs2) || (iq_alu1[i].nw && late_r2[iq_alu1[i].ln]))) iq_alu1[i].rdy2 <= 1'b1;
               else if (int_wake_g2(iq_alu1[i].u.prs2)) begin
@@ -5012,7 +5014,7 @@ module ooo_backend #(
             end
             if (iq_alu1[i].g2_flg) begin
               iq_alu1[i].g2_flg <= 1'b0;
-              if (ld_s2_cancel_q) iq_alu1[i].rdy_flg <= 1'b0;
+              if (ld_s2_cancel_q[1]) iq_alu1[i].rdy_flg <= 1'b0;
             end else if (!iq_alu1[i].rdy_flg) begin
               if ((flg_is_ready(iq_alu1[i].u.pflg_src) || (iq_alu1[i].nw && late_fl[iq_alu1[i].ln]))) iq_alu1[i].rdy_flg <= 1'b1;
               else if (flg_wake_g2(iq_alu1[i].u.pflg_src)) begin
@@ -5021,7 +5023,7 @@ module ooo_backend #(
             end
             if (iq_alu1[i].g2_cf) begin
               iq_alu1[i].g2_cf <= 1'b0;
-              if (ld_s2_cancel_q) iq_alu1[i].rdy_cf <= 1'b0;
+              if (ld_s2_cancel_q[1]) iq_alu1[i].rdy_cf <= 1'b0;
             end else if (!iq_alu1[i].rdy_cf) begin
               if ((cf_is_ready(iq_alu1[i].u.pcf_src) || (iq_alu1[i].nw && late_cf[iq_alu1[i].ln]))) iq_alu1[i].rdy_cf <= 1'b1;
               else if (cf_wake_g2(iq_alu1[i].u.pcf_src)) begin
@@ -5041,7 +5043,7 @@ module ooo_backend #(
               if (ld_s1_cancel) iq_alu2[i].rdy1 <= 1'b0;
             end else if (iq_alu2[i].g2_1) begin
               iq_alu2[i].g2_1 <= 1'b0;
-              if (ld_s2_cancel_q) iq_alu2[i].rdy1 <= 1'b0;
+              if (ld_s2_cancel_q[2]) iq_alu2[i].rdy1 <= 1'b0;
             end else if (!iq_alu2[i].rdy1) begin
               if ((int_is_ready(iq_alu2[i].u.prs1) || (iq_alu2[i].nw && late_r1[iq_alu2[i].ln]))) iq_alu2[i].rdy1 <= 1'b1;
               else if (int_wake_g2(iq_alu2[i].u.prs1)) begin
@@ -5055,7 +5057,7 @@ module ooo_backend #(
               if (ld_s1_cancel) iq_alu2[i].rdy2 <= 1'b0;
             end else if (iq_alu2[i].g2_2) begin
               iq_alu2[i].g2_2 <= 1'b0;
-              if (ld_s2_cancel_q) iq_alu2[i].rdy2 <= 1'b0;
+              if (ld_s2_cancel_q[2]) iq_alu2[i].rdy2 <= 1'b0;
             end else if (!iq_alu2[i].rdy2) begin
               if ((int_is_ready(iq_alu2[i].u.prs2) || (iq_alu2[i].nw && late_r2[iq_alu2[i].ln]))) iq_alu2[i].rdy2 <= 1'b1;
               else if (int_wake_g2(iq_alu2[i].u.prs2)) begin
@@ -5066,7 +5068,7 @@ module ooo_backend #(
             end
             if (iq_alu2[i].g2_flg) begin
               iq_alu2[i].g2_flg <= 1'b0;
-              if (ld_s2_cancel_q) iq_alu2[i].rdy_flg <= 1'b0;
+              if (ld_s2_cancel_q[2]) iq_alu2[i].rdy_flg <= 1'b0;
             end else if (!iq_alu2[i].rdy_flg) begin
               if ((flg_is_ready(iq_alu2[i].u.pflg_src) || (iq_alu2[i].nw && late_fl[iq_alu2[i].ln]))) iq_alu2[i].rdy_flg <= 1'b1;
               else if (flg_wake_g2(iq_alu2[i].u.pflg_src)) begin
@@ -5075,7 +5077,7 @@ module ooo_backend #(
             end
             if (iq_alu2[i].g2_cf) begin
               iq_alu2[i].g2_cf <= 1'b0;
-              if (ld_s2_cancel_q) iq_alu2[i].rdy_cf <= 1'b0;
+              if (ld_s2_cancel_q[2]) iq_alu2[i].rdy_cf <= 1'b0;
             end else if (!iq_alu2[i].rdy_cf) begin
               if ((cf_is_ready(iq_alu2[i].u.pcf_src) || (iq_alu2[i].nw && late_cf[iq_alu2[i].ln]))) iq_alu2[i].rdy_cf <= 1'b1;
               else if (cf_wake_g2(iq_alu2[i].u.pcf_src)) begin
@@ -5097,7 +5099,7 @@ module ooo_backend #(
               if (ld_s1_cancel) iq_ld[i].rdy1 <= 1'b0;
             end else if (iq_ld[i].g2_1) begin
               iq_ld[i].g2_1 <= 1'b0;
-              if (ld_s2_cancel_q) iq_ld[i].rdy1 <= 1'b0;
+              if (ld_s2_cancel_q[3]) iq_ld[i].rdy1 <= 1'b0;
             end else if (!iq_ld[i].rdy1) begin
               if ((int_is_ready(iq_ld[i].u.prs1) || (iq_ld[i].nw && late_r1[iq_ld[i].ln]))) iq_ld[i].rdy1 <= 1'b1;
               else if (int_wake_g2(iq_ld[i].u.prs1)) begin
@@ -5111,7 +5113,7 @@ module ooo_backend #(
               if (ld_s1_cancel) iq_ld[i].rdy2 <= 1'b0;
             end else if (iq_ld[i].g2_2) begin
               iq_ld[i].g2_2 <= 1'b0;
-              if (ld_s2_cancel_q) iq_ld[i].rdy2 <= 1'b0;
+              if (ld_s2_cancel_q[3]) iq_ld[i].rdy2 <= 1'b0;
             end else if (!iq_ld[i].rdy2) begin
               if ((int_is_ready(iq_ld[i].u.prs2) || (iq_ld[i].nw && late_r2[iq_ld[i].ln]))) iq_ld[i].rdy2 <= 1'b1;
               else if (int_wake_g2(iq_ld[i].u.prs2)) begin
@@ -5134,7 +5136,7 @@ module ooo_backend #(
               if (ld_s1_cancel) iq_st[i].rdy1 <= 1'b0;
             end else if (iq_st[i].g2_1) begin
               iq_st[i].g2_1 <= 1'b0;
-              if (ld_s2_cancel_q) iq_st[i].rdy1 <= 1'b0;
+              if (ld_s2_cancel_q[4]) iq_st[i].rdy1 <= 1'b0;
             end else if (!iq_st[i].rdy1) begin
               if ((int_is_ready(iq_st[i].u.prs1) || (iq_st[i].nw && late_r1[iq_st[i].ln]))) iq_st[i].rdy1 <= 1'b1;
               else if (int_wake_g2(iq_st[i].u.prs1)) begin
@@ -5148,7 +5150,7 @@ module ooo_backend #(
               if (ld_s1_cancel) iq_st[i].rdy2 <= 1'b0;
             end else if (iq_st[i].g2_2) begin
               iq_st[i].g2_2 <= 1'b0;
-              if (ld_s2_cancel_q) iq_st[i].rdy2 <= 1'b0;
+              if (ld_s2_cancel_q[4]) iq_st[i].rdy2 <= 1'b0;
             end else if (!iq_st[i].rdy2) begin
               if ((int_is_ready(iq_st[i].u.prs2) || (iq_st[i].nw && late_r2[iq_st[i].ln]))) iq_st[i].rdy2 <= 1'b1;
               else if (int_wake_g2(iq_st[i].u.prs2)) begin
@@ -5175,7 +5177,7 @@ module ooo_backend #(
               if (ld_s1_cancel) iq_fp0[i].rdy_int <= 1'b0;
             end else if (iq_fp0[i].g2_int) begin
               iq_fp0[i].g2_int <= 1'b0;
-              if (ld_s2_cancel_q) iq_fp0[i].rdy_int <= 1'b0;
+              if (ld_s2_cancel_q[5]) iq_fp0[i].rdy_int <= 1'b0;
             end else if (!iq_fp0[i].rdy_int) begin
               if ((int_is_ready(iq_fp0[i].u.prs1) || (iq_fp0[i].nw && late_r1[iq_fp0[i].ln]))) iq_fp0[i].rdy_int <= 1'b1;
               else if (int_wake_g2(iq_fp0[i].u.prs1)) begin
