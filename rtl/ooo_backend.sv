@@ -5203,44 +5203,43 @@ module ooo_backend #(
       // ---- D. 2-Stage Pipelined 3-Wide In-Order ROB Retirement ----
       // Stage D1: Pop rob_head -> latch ret_q[0..2] & tiny 2-bit ret_rep_kind_q[0..2] (reads 4-bank LUTRAM ret_info[0..2]!)
       begin
+        // The packet is loaded in every clock: only its valid bit (and the state of the ROB) waits for the number of retired operations. Whoever reads
+        // it looks at the valid bit first; dbg_ret_insn_pc without dbg_ret_insn_v is the instruction at the head.
         for (int k = 0; k < 3; k++) begin
-          if (2'(k) < ret_cnt) begin
-            logic [ROB_BITS-1:0] ridx;
-            rob_info_t re;
-            ridx = ROB_BITS'(rob_head + (ROB_BITS+1)'(k));
-            re   = ret_info[k];
+          logic                go;
+          logic [ROB_BITS-1:0] ridx;
+          rob_info_t re;
+          go   = 2'(k) < ret_cnt;
+          ridx = ROB_BITS'(rob_head + (ROB_BITS+1)'(k));
+          re   = ret_info[k];
+          if ((re.op == UOP_SUB) && (re.arch_rd == REG_ECX) && re.use_imm &&
+              (re.next_pc == re.pc) && ((re.imm[2:0] == 3'd4) || (re.imm[2:0] == 3'd1)))
+            ret_rep_kind_q[k] <= (re.imm[2:0] == 3'd4) ? 2'd2 : 2'd1;
+          else if ((re.op == UOP_JCC) && re.prs1_en && !re.is_last_uop && rob_last_v[ridx])
+            ret_rep_kind_q[k] <= 2'd3;
+          else
+            ret_rep_kind_q[k] <= 2'd0;
+          ret_rep_pc_q[k] <= re.pc;
+          ret_q[k] <= '{
+            valid: go, is_last_uop: rob_last_v[ridx], is_fused: re.is_fused,
+            prd_en: re.prd_en, arch_rd: re.arch_rd, prd: re.prd, old_prd: re.old_prd,
+            prd2_en: re.prd2_en, prd2: re.prd2, old_prd2: re.old_prd2,
+            writes_flags: re.writes_flags, pflg_dst: re.pflg_dst, old_pflg: re.old_pflg,
+            writes_cf: re.writes_cf, pcf_dst: re.pcf_dst, old_pcf: re.old_pcf,
+            fprd_en: re.fprd_en, fprd: re.fprd, old_fprd: re.old_fprd,
+            fp_dst_a: re.fp_dst_a, fp_xchg: re.fp_xchg,
+            fp_xchg_si: re.fp_xchg_si, fp_new_top: re.fp_new_top, fp_tg: re.fp_tg,
+            fp_writes_cc: re.fp_writes_cc, fpcc_dst: re.fpcc_dst, old_fpcc: re.old_fpcc,
+            writes_fpcw: re.writes_fpcw, is_seg: (re.op == UOP_SEGLD), seg_id: re.seg_id, pfpcw_dst: re.pfpcw_dst, old_pfpcw: re.old_pfpcw,
+            has_ckpt: re.has_ckpt, ckpt_id: re.ckpt_id,
+            is_branch: re.is_branch, br_tag: re.br_tag
+          };
+          dbg_ret_insn_v[k]  <= go && rob_last_v[ridx];
+          dbg_ret_insn_pc[k] <= re.pc;
+          if (go) begin
             rob_valid_v[ridx]  <= 1'b0;
             rob_if_mod_v[ridx] <= 1'b0;
-            if ((re.op == UOP_SUB) && (re.arch_rd == REG_ECX) && re.use_imm &&
-                (re.next_pc == re.pc) && ((re.imm[2:0] == 3'd4) || (re.imm[2:0] == 3'd1)))
-              ret_rep_kind_q[k] <= (re.imm[2:0] == 3'd4) ? 2'd2 : 2'd1;
-            else if ((re.op == UOP_JCC) && re.prs1_en && !re.is_last_uop && rob_last_v[ridx])
-              ret_rep_kind_q[k] <= 2'd3;
-            else
-              ret_rep_kind_q[k] <= 2'd0;
-            ret_rep_pc_q[k] <= re.pc;
-            ret_q[k] <= '{
-              valid: 1'b1, is_last_uop: rob_last_v[ridx], is_fused: re.is_fused,
-              prd_en: re.prd_en, arch_rd: re.arch_rd, prd: re.prd, old_prd: re.old_prd,
-              prd2_en: re.prd2_en, prd2: re.prd2, old_prd2: re.old_prd2,
-              writes_flags: re.writes_flags, pflg_dst: re.pflg_dst, old_pflg: re.old_pflg,
-              writes_cf: re.writes_cf, pcf_dst: re.pcf_dst, old_pcf: re.old_pcf,
-              fprd_en: re.fprd_en, fprd: re.fprd, old_fprd: re.old_fprd,
-              fp_dst_a: re.fp_dst_a, fp_xchg: re.fp_xchg,
-              fp_xchg_si: re.fp_xchg_si, fp_new_top: re.fp_new_top, fp_tg: re.fp_tg,
-              fp_writes_cc: re.fp_writes_cc, fpcc_dst: re.fpcc_dst, old_fpcc: re.old_fpcc,
-              writes_fpcw: re.writes_fpcw, is_seg: (re.op == UOP_SEGLD), seg_id: re.seg_id, pfpcw_dst: re.pfpcw_dst, old_pfpcw: re.old_pfpcw,
-              has_ckpt: re.has_ckpt, ckpt_id: re.ckpt_id,
-              is_branch: re.is_branch, br_tag: re.br_tag
-            };
             last_ret_next_pc_q <= re.next_pc;
-            dbg_ret_insn_v[k]  <= rob_last_v[ridx];
-            dbg_ret_insn_pc[k] <= rob_last_v[ridx] ? re.pc : 32'd0;
-          end else begin
-            ret_q[k]           <= '0;
-            ret_rep_kind_q[k]  <= 2'd0;
-            dbg_ret_insn_v[k]  <= 1'b0;
-            dbg_ret_insn_pc[k] <= 32'd0;
           end
         end
       end
