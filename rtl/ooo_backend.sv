@@ -2248,12 +2248,19 @@ module ooo_backend #(
   assign sel1_i = pk_alu1_i;
 
   // Select ready from IQ_ALU2 (3rd parallel 1-cycle Integer ALU + OoO FLDCW/FNSTCW!)
-  logic [7:0] alu2_cand;
+  // (PUSHFD behind an older CLI, STI or POPF (is_div here) waits for the head of the ROB. Compared one clock ahead, in alu2_head_q: once at the head, it stays
+  // there until it has been executed; it issues a clock later than it could.)
+  logic [7:0] alu2_cand, alu2_head_q;
+  always_ff @(posedge clk) for (int i = 0; i < 8; i++) alu2_head_q[i] <= iq_alu2[i].valid && (iq_alu2[i].u.rob_idx == rob_head_iq1_q);
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst) for (int i = 0; i < 8; i++)
+    if (iq_alu2[i].valid && iq_alu2[i].is_div && alu2_head_q[i] && (iq_alu2[i].u.rob_idx != rob_head_iq1_q)) $fatal(1, "IQ_ALU2 entry %0d: not at the head of the ROB", i);
+`endif
   always_comb begin
     for (int i = 0; i < 8; i++) begin
       alu2_cand[i] = iq_alu2[i].valid && iq_alu2[i].rdy1 &&
                 iq_alu2[i].rdy2 && iq_alu2[i].rdy_flg && iq_alu2[i].rdy_cf && iq_alu2[i].rdy_cw &&
-                (!iq_alu2[i].is_div || (iq_alu2[i].u.rob_idx == rob_head_iq1_q)) &&
+                (!iq_alu2[i].is_div || alu2_head_q[i]) &&
                 !(ld_s2_cancel_q[2] && (iq_alu2[i].g2_1 || iq_alu2[i].g2_2 || iq_alu2[i].g2_flg || iq_alu2[i].g2_cf));
     end
   end

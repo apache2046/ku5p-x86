@@ -7427,13 +7427,77 @@ idtr:
     print("  PASS  [W39] REP under single step: 7 instructions, 1 to 40 elements")
 
 
+# ============================================================================
+# [W40] PUSHFD shortly behind CLI, STI and POPFD: it waits for the head of the ROB (IQ_ALU2, alu2_head_q) and has to store their IF, not the older one.
+# Loads that miss and divisions keep the head back; 0 to 6 instructions between the two; six times each (decoder, then micro-op cache).
+# ============================================================================
+def test_w40_pushf_behind_flag_writers():
+    import random
+    blocks, MASK = [], 0xAD5                                             # OF IF SF ZF AF PF CF
+    for v in range(60):
+        rng = random.Random(4000 + v); fl = rng.getrandbits(12) & MASK
+        L, want, depth = [f"push dword 0x{fl | 2:x}", "popfd"], [], 0
+        slow = [f"mov ecx, [0x{0x40000 + 0x1040 * v + 64 * k:x}]" for k in range(8)]
+        fill = ["nop", "mov ebx, 5", "lea esi, [esi + 3]", "mov edi, [0x30000]", "movzx ebx, bl", "lea ecx, [ecx + ebx]", "bswap ebx"]
+        for _ in range(rng.randint(2, 5)):
+            if rng.random() < 0.6: L.append(slow.pop())
+            k = rng.randrange(3)
+            if k == 0: L.append("cli"); fl &= ~0x200
+            elif k == 1: L.append("sti"); fl |= 0x200
+            else: fl = rng.getrandbits(12) & MASK; L += [f"push dword 0x{fl | 2:x}", "popfd"]
+            L += [rng.choice(fill) for _ in range(rng.choice([0, 0, 1, 2, 3, 6]))]
+            for _ in range(rng.choice([1, 1, 2])): L.append("pushfd"); want.append(fl)
+        checks = "".join(f"""
+    pop eax
+    and eax, 0x{MASK:x}
+    cmp eax, 0x{w:x}
+    jne fail""" for w in reversed(want))
+        blocks.append(f"""
+    mov dword [0x30000], 6
+.v{v}:
+    """ + "\n    ".join(L) + checks + f"""
+    dec dword [0x30000]
+    jnz .v{v}
+    inc dword [0x30004]""")
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    mov dword [0x30004], 0
+""" + "\n".join(blocks) + r"""
+    cli
+    xor edx, edx
+    mov eax, 0xCAFE0040
+    EXIT_OK
+fail:
+    cli
+    mov edx, [0x30004]
+    or  edx, 0x4000
+    mov eax, 0xDEAD0040
+    EXIT_OK
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw 23
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w40_pushf", asm, max_cycles=400000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0040, f"W40 failed (edx: 4000h + variant): {regs}\n{out}"
+    print("  PASS  [W40] PUSHFD behind CLI, STI and POPFD stores the new IF")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W39) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W40) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -7473,7 +7537,8 @@ def main():
     test_w37_hint_nops()
     test_w38_single_step()
     test_w39_rep_under_single_step()
-    print("=== ALL 39/39 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w40_pushf_behind_flag_writers()
+    print("=== ALL 40/40 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":
