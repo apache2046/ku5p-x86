@@ -2,15 +2,19 @@
 // tb_ckpt.cpp — run x86_k62_top from a full-system checkpoint of a REAL workload
 //
 // A checkpoint = 128 MiB guest physical RAM image + CPU architectural state taken
-// from QEMU while Win98 runs a real game (StarCraft MASS200, WarCraft II, ...).
+// from QEMU while Win98 runs a real game (StarCraft MASS200, WarCraft II, ...), or
+// from the FPGA board or QEMU with SNAP.EXE (tools/lab/guest/snap.c, sim/snap_ckpt.py).
 // The RTL then executes the same guest code with real page tables, real kernel,
 // real timer interrupts and a small PC device model, so every RTL variant can be
 // compared on identical real-world instruction streams.
 //
 //   tb_ckpt --ram sc.ram --regs sc.regs [--insns N] [--warm N] [--ddr-lat 25]
 //           [--irq0-us 1000] [--no-irq] [--mhz 160] [--br-trace f] [--quiet]
+//           [--vram sc.vram] [--dump-ram f]   (writes the memory when SNAP's code says "SNAP ready", and ends)
+// Without --vram the display memory comes from the file of that name beside the regs file, if there is one (tools/lab/board/snap.py writes it).
 //
-// regs file: "key hex [hex...]" lines written by sim/qemu_ckpt.py
+// regs file: "key hex [hex...]" lines written by sim/qemu_ckpt.py or sim/snap_ckpt.py. Besides the registers: lfb <address> <MB> (place of
+// the frame buffer; without it FC000000 and 1 MB, QEMU's Cirrus), vga <PCI device and vendor>, cmos <128 bytes>
 // ============================================================================
 #include <verilated.h>
 #include "Vx86_k62_top.h"
@@ -152,6 +156,8 @@ static uint32_t pci_addr = 0;
 static uint64_t io_rds = 0, io_wrs = 0, mmio_rds = 0, mmio_wrs = 0, irqs_taken = 0;
 static std::map<uint32_t, uint64_t> io_hist;
 static bool     verbose_io = false;
+static bool     s3 = false;                // the display card is an S3 Trio64V+ (the board): its drawing engine is always idle here
+static std::string e9_line; static int e9_ready = 0;     // Bochs' console port: SNAP's code writes there
 
 static double pit_ticks_per_cyc() { return 1.193182 / g_mhz; }
 static uint16_t pit_count() {
@@ -198,6 +204,8 @@ static uint8_t io_rb(uint16_t p) {
     case 0x1F7: case 0x3F6: return 0x50; case 0x177: case 0x376: return 0x00;
     case 0x22A: return 0xAA; case 0x22E: return 0x00; case 0x22C: return 0x00; case 0x388: return 0x06;
     case 0x3FD: return 0x60; case 0x3FA: return 0x01;
+    case 0x42E8: case 0x42E9: case 0x9AE8: if (s3) return 0x00; return 0xFF;         // S3: no vertical interrupt; engine: queue empty, not busy
+    case 0x9AE9: if (s3) return 0x04; return 0xFF;
     default: return 0xFF;
   }
 }
@@ -213,6 +221,8 @@ static void io_wb(uint16_t p, uint8_t v) {
     case 0x3C4: seq_i = v; break; case 0x3C5: seqr[seq_i] = v; break;
     case 0x3CE: gr_i = v; break; case 0x3CF: grr[gr_i] = v; break;
     case 0x3D4: crtc_i = v; break; case 0x3D5: crtc[crtc_i] = v; break;
+    case 0xE9: if (v != '\n') { e9_line += (char)v; break; }
+      std::printf("E9: %s\n", e9_line.c_str()); if (e9_line.compare(0, 10, "SNAP ready") == 0) ++e9_ready; e9_line.clear(); break;
     default: break;
   }
 }
@@ -224,7 +234,7 @@ static uint32_t hx(const std::string& s) { return (uint32_t)std::strtoul(s.c_str
 
 int main(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
-  std::string ram_f, regs_f, br_f, pc_f, hash_f, prof_f;
+  std::string ram_f, regs_f, br_f, pc_f, hash_f, prof_f, vram_f, dump_f;
   uint64_t n_insns = 10'000'000, n_warm = 2'000'000, max_cyc = ~0ULL;
   uint32_t ddr_lat = 25; double irq0_us = 0; bool quiet = false; uint32_t io_lat = 4, mmio_wlat = 1, mmio_rlat = 8, line_lat = 6; bool lfb_post = true, lfb_line = true; // write: 2 cycles per dword = 304 MB/s as measured on the board (S3BENCH LFB write)
   uint64_t pc_n = 0, st_from = 0; FILE* stf = nullptr; FILE* mmf = nullptr;
@@ -251,6 +261,8 @@ int main(int argc, char** argv) {
     else if (a == "--pc-trace") { pc_f = nx(); pc_n = std::strtoull(nx().c_str(), 0, 0); }
     else if (a == "--io-hist") verbose_io = true;
     else if (a == "--quiet") quiet = true;
+    else if (a == "--vram") vram_f = nx();
+    else if (a == "--dump-ram") dump_f = nx();
     else if (a == "--no-post") lfb_post = false;
     else if (a == "--no-line") lfb_line = false;
     else if (a == "--line-lat") line_lat = std::atoi(nx().c_str());
@@ -267,6 +279,10 @@ int main(int argc, char** argv) {
   std::map<std::string, std::vector<uint32_t>> R;
   { std::ifstream f(regs_f); std::string ln; while (std::getline(f, ln)) { std::istringstream s(ln); std::string k, v; s >> k; if (k.empty() || k[0] == '#') continue; while (s >> v) R[k].push_back(hx(v)); } }
   auto r1 = [&](const char* k, uint32_t d = 0) { auto it = R.find(k); return it == R.end() || it->second.empty() ? d : it->second[0]; };
+  uint32_t lfb_at = 0xFC000000, lfb_sz = 1u << 20; if (R.count("lfb") && R["lfb"].size() > 1) { lfb_at = R["lfb"][0]; lfb_sz = R["lfb"][1] >= 4 ? 4u << 20 : 1u << 20; }
+  s3 = (r1("vga") & 0xFFFF) == 0x5333;
+  if (vram_f.empty()) { std::string v = regs_f.substr(0, regs_f.rfind('.')) + ".vram"; if (std::ifstream(v).good()) vram_f = v; }
+  if (!vram_f.empty()) { std::ifstream f(vram_f, std::ios::binary); f.read((char*)lfb.data(), 4 << 20); if (f.gcount() < 1024) { std::fprintf(stderr, "bad vram\n"); return 2; } }
 
   dut = new Vx86_k62_top;
   dut->warm_rst = 0; dut->ext_nmi = 0; dut->ext_a20m = 0; dut->dma_req = 0; dut->dma_wr = 0; dut->dma_addr = 0; dut->dma_wdata = 0; dut->dma_be = 0;
@@ -274,7 +290,7 @@ int main(int argc, char** argv) {
   dut->sys_mode = 1; dut->ext_io_en = 1; dut->ext_mmio_en = 1; dut->ext_io_ack = 0; dut->ext_mmio_ack = 0;
   dut->ext_io_rdata = 0; dut->ext_mmio_rdata = 0;
 #ifndef NO_LFB_POST
-  dut->ext_win_en = lfb_post; dut->ext_lfb_en = lfb_post; dut->ext_lfb_tag = 0xFC0; dut->ext_lfb_rdy = 1;
+  dut->ext_win_en = lfb_post; dut->ext_lfb_en = lfb_post; dut->ext_lfb_tag = lfb_at >> 20; dut->ext_lfb_4m = lfb_sz > (1u << 20); dut->ext_lfb_rdy = 1;
   dut->ext_lfb_rv = 0; int ln_cnt = -1; uint32_t ln_line = 0, ln_row = 0; uint64_t ln_t = 0, ln_n = 0;   // line reads: the first row <line_lat> cycles after the pulse
 #endif
   dut->cfg_es_base = dut->cfg_cs_base = dut->cfg_ss_base = dut->cfg_ds_base = dut->cfg_fs_base = dut->cfg_gs_base = 0;
@@ -297,6 +313,7 @@ int main(int argc, char** argv) {
   pic0.irr &= 1; pic1.irr = 0;
   for (int i = 0; i < 128; ++i) cmos[i] = 0;
   cmos[0x0A] = 0x26; cmos[0x0B] = 0x02; cmos[0x0D] = 0x80; cmos[0x32] = 0x20;
+  if (R.count("cmos")) for (size_t i = 0; i < R["cmos"].size() && i < 128; ++i) cmos[i] = (uint8_t)R["cmos"][i];
 
   dut->mem_ack = 0; dut->mem_pipe_en = 1; dut->mem_cmd_ack = 0; dut->mem_rd_valid = 0;
   for (int w = 0; w < 8; ++w) dut->mem_rdata[w] = 0;
@@ -336,7 +353,7 @@ int main(int argc, char** argv) {
 #ifndef NO_LFB_POST
     dut->ext_lfb_rd_en = lfb_line;     // (here: the first eval() gives the ports their default values)
     dut->ext_lfb_rv = 0;
-    if (ln_cnt >= 0 && cyc >= ln_t) { uint32_t ix = (ln_line & 0x7FFF) * 8 + ((ln_row + ln_cnt) & 3) * 2; dut->ext_lfb_rv = 1; dut->ext_lfb_rdata = (uint64_t)lfb[ix + 1] << 32 | lfb[ix]; if (++ln_cnt == 4) ln_cnt = -1; }
+    if (ln_cnt >= 0 && cyc >= ln_t) { uint32_t ix = (ln_line & ((lfb_sz >> 5) - 1)) * 8 + ((ln_row + ln_cnt) & 3) * 2; dut->ext_lfb_rv = 1; dut->ext_lfb_rdata = (uint64_t)lfb[ix + 1] << 32 | lfb[ix]; if (++ln_cnt == 4) ln_cnt = -1; }
 #endif
     dut->ext_io_ack = io_ack_q; dut->ext_io_rdata = io_rd_q; dut->ext_mmio_ack = mm_ack_q; dut->ext_mmio_rdata = mm_rd_q;
     if (irq_enable && cyc >= pit_next_cyc) { raise_irq(0); pit_next_cyc = cyc + (irq_cyc ? irq_cyc : (uint64_t)(pit_reload / pit_ticks_per_cyc())); }
@@ -358,7 +375,7 @@ int main(int argc, char** argv) {
     cmd_ack_q = false;
     if (acc) {
       cmd_ack_q = true; uint64_t ba = (uint64_t)la << 5;
-      if (wr) { if (ba + 32 <= mem.size()) std::memcpy(&mem[ba], wd, 32); }
+      if (wr) { if (ba + 32 <= mem.size() && (!s3 || ba < 0xA0000 || ba >= 0x100000)) std::memcpy(&mem[ba], wd, 32); }      // (the board has ROMs in block RAM there)
       else {
         PipeRd p; p.ret = cyc + ddr_lat; if (!rdq.empty() && p.ret < rdq.back().ret + 4) p.ret = rdq.back().ret + 4;
         if (ba + 32 <= mem.size()) std::memcpy(p.d, &mem[ba], 32); else std::memset(p.d, 0xFF, 32);
@@ -384,7 +401,7 @@ int main(int argc, char** argv) {
     // ---- MMIO / linear framebuffer ----
 #ifndef NO_LFB_POST   // RTL before the posted LFB write port
     if (dut->ext_lfb_v) { uint32_t m = 0, be = dut->ext_lfb_be; for (int b = 0; b < 4; ++b) if (be & (1 << b)) m |= 0xFFu << (8 * b);
-      uint32_t& w = lfb[dut->ext_lfb_win ? 0x28000 | (dut->ext_lfb_addr & 0x7FFF) : dut->ext_lfb_addr & 0x3FFFF]; w = (w & ~m) | (dut->ext_lfb_wdata & m); ++mmio_wrs; }
+      uint32_t& w = lfb[dut->ext_lfb_win ? 0x28000 | (dut->ext_lfb_addr & 0x7FFF) : dut->ext_lfb_addr & ((lfb_sz >> 2) - 1)]; w = (w & ~m) | (dut->ext_lfb_wdata & m); ++mmio_wrs; }
 #endif
 #ifndef NO_LFB_POST
     if (dut->ext_lfb_rreq) { if (ln_cnt >= 0) { std::printf("second line read\n"); return 1; } ln_cnt = 0; ln_line = dut->ext_lfb_rline; ln_row = dut->ext_lfb_rrow; ln_t = cyc + line_lat; ++ln_n; }
@@ -393,9 +410,9 @@ int main(int argc, char** argv) {
     else if (mreq) {
       if (++mm_cnt >= (mwr ? mmio_wlat : mmio_rlat)) {
         mm_cnt = 0; mm_ack_q = true; uint32_t ix = (ma & 0x3FFFFF) >> 2;
-        bool is_lfb = (ma >> 24) == 0xFC || (ma >> 17) == 5;
+        bool is_lfb = ma - lfb_at < (16u << 20) || (ma >> 17) == 5;
         if (mwr) { ++mmio_wrs; if (is_lfb) { uint32_t m = 0; for (int b = 0; b < 4; ++b) if (mbe & (1 << b)) m |= 0xFFu << (8 * b); lfb[ix] = (lfb[ix] & ~m) | (md & m); } }
-        else { ++mmio_rds; mm_rd_q = is_lfb ? lfb[ix] : 0; if (mmf) { uint32_t w[4] = {(uint32_t)cyc, (uint32_t)dut->dbg_rob_head_pc, ma, mbe}; std::fwrite(w, 4, 4, mmf); } }
+        else { ++mmio_rds; mm_rd_q = is_lfb ? lfb[ix] : s3 && ma - lfb_at == 0x1008118 ? 0x0400 : 0; if (mmf) { uint32_t w[4] = {(uint32_t)cyc, (uint32_t)dut->dbg_rob_head_pc, ma, mbe}; std::fwrite(w, 4, 4, mmf); } }
       }
     }
     // ---- counters ----
@@ -429,6 +446,7 @@ int main(int argc, char** argv) {
     if (cyb) { uint32_t w[4] = {dut->cnt_retired_uops, dut->cnt_branches, dut->cnt_mispredicts, last_pc}; std::fwrite(w, 4, 4, cyb); }
     if (dut->cnt_retired_uops != last_uops) { last_uops = dut->cnt_retired_uops; last_ret_cyc = cyc; }
     if (!measuring && insns >= n_warm) { measuring = true; pp_on = 1; base_cyc = cyc; c0 = c; c0_user = user_ins; c0_halt = halt_cyc; }
+    if (e9_ready && !dump_f.empty()) { std::ofstream f(dump_f, std::ios::binary); f.write((char*)mem.data(), (std::streamsize)mem.size()); std::printf("memory written after %llu instructions, %llu cycles\n", (unsigned long long)insns, (unsigned long long)cyc); break; }
     if (insns >= end_ins) break;
     if (cyc - last_ret_cyc > 3'000'000) { status = "STUCK";
 #ifdef DBG_STUCK

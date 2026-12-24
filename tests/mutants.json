@@ -1763,6 +1763,21 @@
   ]
  },
  {
+  "name": "vhid_input_buffer_stuck",
+  "bug": "all versions up to s31: a program writes to the mouse (D4) or the keyboard and closes the interface before the answer: \"input buffer full\" (bit 1 of port 64h) stays, the next byte for the controller is lost",
+  "fixed": "8042: the input buffer is free again when the interface is closed before the answer",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "(status_outputbufferfull || (input_for_mouse? disable_mouse : disable_keyboard))",
+    "status_outputbufferfull"
+   ]
+  ]
+ },
+ {
   "name": "cd_data_of_the_disc_before",
   "bug": "rule: after a change of the disc no sector of the old one",
   "fixed": "this commit",
@@ -2111,6 +2126,21 @@
     "rtl/ooo_backend.sv",
     "(!sys_u_active_q && fp1_wb_ok && fp_wb1.fprd_en ",
     "(fp1_wb_ok && fp_wb1.fprd_en "
+   ]
+  ]
+ },
+ {
+  "name": "link_queue_overflows",
+  "bug": "planted: one write more than the queue has places is taken while the host is away (the oldest one is lost)",
+  "fixed": "",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "if (dq_n[QB] || ",
+    "if ((dq_n > 16'(1 << QB)) || "
    ]
   ]
  }

@@ -154,13 +154,9 @@ again:
 .idx:
     TEXT 'IDENTIFY: interrupts, stale ones'
     call counts
-    cmp dword [slowest], 4 * 256
-    jbe .quick
-    TEXT 'THE WORDS OF IDENTIFY COME SLOWLY, clocks:'
+    TEXT 'IDENTIFY: clocks for 256 words'
     mov ebx, [slowest]
     call hex
-    jmp fail
-.quick:
 
     mov si, tries               ; READ(10): 1, 2, 3 ... blocks from block 20 on
     mov word [n], 1
@@ -558,6 +554,9 @@ def test_cdrom_soc():
                            cwd=ROOT, capture_output=True, text=True)
     con = [x[6:].rstrip() for x in r.stdout.splitlines() if x.startswith('[CON] ')]; print('\n'.join('  ' + x for x in con if x)); print(*[x for x in r.stderr.splitlines() if '[DONE]' in x or '[STALL]' in x], sep='\n')
     if not any(re.fullmatch(r'IDE0 +slave: CD-ROM KU5P-X86 CD-ROM DRIVE', x.strip()) for x in con): print('!!! the BIOS does not list the CD-ROM drive'); print(r.stderr[-3000:]); sys.exit(1)
+    k = con.index('IDENTIFY: clocks for 256 words') if 'IDENTIFY: clocks for 256 words' in con else -1; clocks = int(con[k + 1], 16) if k >= 0 else 0       # (one at a time they would need 18 each)
+    if not 256 <= clocks <= 4 * 256: print(f'!!! REP INSW: {clocks} clocks for the 256 words of IDENTIFY, wanted: 256 to {4 * 256}'); sys.exit(1)
+    del con[k:k + 2]
     h = lambda x: f'{x:08X}'; all_ = 0
     for n in range(1, TRIES + 1): all_ = total(D[1], n, all_)
     reads = sum(n + 1 for n in range(1, TRIES + 1))
@@ -569,7 +568,7 @@ def test_cdrom_soc():
     at = con.index(N[0]) if N[0] in con else len(con)
     if con[at:at + len(want)] != want:
         print('!!! line by line, wanted and got:'); [print(f'  {"  " if a == b else "->"} {a:50s} {b}') for a, b in zip(want, con[at:] + [''] * len(want))]; print(r.stderr[-1500:]); sys.exit(1)
-    print('+++ PASSED test_cdrom_soc: BIOS and INT 13h, a driver with IRQ14, discs changed while the PC runs')
+    print(f'+++ PASSED test_cdrom_soc: BIOS and INT 13h, a driver with IRQ14, discs changed while the PC runs; REP INSW from the drive: {clocks / 256:.2f} clocks a word')
 
 
 if __name__ == '__main__': test_cdrom_soc()
