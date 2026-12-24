@@ -83,6 +83,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `q2match.py` | q2match.py <tag> [seconds]: Quake II timedemo at 640x480 on the board: every captured picture against the complete reference sequence from QEMU (vid/ref/q2demo640.npy); a DOS window is open |
 | `report.py` | report.py <reference tag> <tag>...: all board results of some versions side by side, read from the raw result files (nothing typed in by hand): markdown table, change against the reference in percent speed (times and realtics: old |
 | `resp.py` | resp.py [n]: time from Ctrl+Esc until the start menu is on the screen, and from Escape until it is gone |
+| `rosstage.py` | rosstage.py [LOG [--wait SECONDS]]: how far has ReactOS come? Its messages on COM1 (server_run.log, tb_pc_soc, QEMU) against the stages of a good start; without LOG: the list |
 | `run.py` |  |
 | `rung.py` | rung.py <tag> <dir on D:> <batch> <result file> [max_s] [still_s]: run a batch file of D: in a DOS box, wait until the 800x600 screen has not changed for still_s seconds, fetch the result file (res64/<tag>_<batch>.txt) |
 | `savers.py` | savers.py <name>...: OpenGL screen savers from the DOS prompt in D:\SAVERS: 14 s each, frame rate over 7 s, two pictures each -> sheet.png |

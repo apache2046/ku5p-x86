@@ -1,12 +1,13 @@
 """start.py <bitstream> [--image <img>] [--put <src> <dst on D:>]...: configure the board and boot Windows (it must be shut down, or its disk state is given up).
 With the direct cable the link goes down when the FPGA is configured: wait until it is back with 1000 Mbit/s (configure again otherwise), then reset only the PC.
 --image: my server serves another image (with a new overlay); --put: files are copied into the image first (a new clone is made of it);
---fresh: a new clone without earlier changes even without --put"""
+--fresh: a new clone without earlier changes even without --put;
+--no-desktop: another system than Windows 98: end after the reset (waiting for the teal desktop would configure the FPGA again after 60 s)"""
 import os, labpath; labpath.cd('board')
 import subprocess, sys, time
 sys.path.insert(0, '.'); from hostip import hostip
 from netup import BOARD, IF, linked, way
-W = labpath.W; PROBE = W + '/tools/ku5_jtag_probe.py'; A = sys.argv[1:]; bit = A.pop(0); assert os.path.exists(bit), bit; img = None; put = []; fresh = False; more = []
+W = labpath.W; PROBE = W + '/tools/ku5_jtag_probe.py'; A = sys.argv[1:]; bit = A.pop(0); assert os.path.exists(bit), bit; img = None; put = []; fresh = False; desk = True; more = []
 def run(*a): return subprocess.run(a, capture_output=True, text=True)
 class Tee:
     def __init__(s, *f): s.f = f
@@ -18,6 +19,7 @@ while A:
     if k == '--image': img = os.path.abspath(A.pop(0)); assert os.path.exists(img)
     elif k == '--put': put.append((A.pop(0), A.pop(0)))
     elif k == '--fresh': fresh = True
+    elif k == '--no-desktop': desk = False
     elif k == '--trace': more += ['--trace', os.path.abspath(A.pop(0))]
     elif k == '--no-preload': more += [k]
     elif k == '--ahead': more += [k, A.pop(0)]
@@ -42,6 +44,8 @@ for i in range(4):
     print(f'link {"1000 Mbit/s" if ok else o.split("media:")[-1].split(chr(10))[0]} after {time.time() - t0:.0f} s')
     if not ok: continue
     time.sleep(1)
-    print(run('python3', '-B', PROBE, '--soft-reset').stdout.strip()[-80:]); run('python3', '-B', PROBE, '--set-rtc', 'now'); r = run('../venv/bin/python', '-B', 'deskwait.py', '60'); print(r.stdout.strip()[-200:])
+    print(run('python3', '-B', PROBE, '--soft-reset').stdout.strip()[-80:]); run('python3', '-B', PROBE, '--set-rtc', 'now')
+    if not desk: print('reset; its messages are in server_run.log'); break
+    r = run('../venv/bin/python', '-B', 'deskwait.py', '60'); print(r.stdout.strip()[-200:])
     if r.returncode == 0: break
 else: sys.exit('not booted')
