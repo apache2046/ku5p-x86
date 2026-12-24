@@ -8168,6 +8168,82 @@ idtr:
     print(f"  PASS  [W44] REP INS / OUTS go on with interrupts every {a} clocks (handler included), sent back or not: INSD {a} and {b}, OUTSD {c} and {d}")
 
 
+# ============================================================================
+# [W43] A load in several parts that has begun, and an older store whose address comes then and crosses a page: the load has to wait until the store has left. It kept
+# the way into the L1D while it waited; the store waited for an older load whose address came last, and that load found the way blocked. Nothing moved until the next
+# interrupt (up to int32; found by fuzz_isa.py --mode pf --cat fp_sq_fwd). No interrupts here, and the address of the store comes one clock later in each step.
+# ============================================================================
+def test_w43_parts_give_way():
+    LOADS = {"mov": ("mov ecx, [esi+6]", "add ebx, ecx"), "fild": ("fild qword [esi+10]", "fistp qword [0x100800]\n    add ebx, [0x100804]"), "movq": ("movq mm0, [esi+13]", "movd ecx, mm0\n    emms\n    add ebx, ecx"),
+             "page": ("mov ecx, [esi+0xBFE]", "add ebx, ecx")}
+    body = ""
+    for name, (ld, use) in LOADS.items():
+        for step in range(16):
+            body += f"""
+    mov edi, 0x100FFD
+    mov edx, 0x100400
+{"    imul edx, edx, 1" + chr(10) + ("    imul edx, edx, 1" + chr(10)) * 9}{("    add edi, 0" + chr(10)) * step}    add ebx, [edx]
+    mov [edi], ebp
+    {ld}
+    {use}
+    rol ebx, 3
+"""
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    mov edi, 0x30000
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    mov dword [0x30000], 0x00031007
+    mov edi, 0x31000
+    mov eax, 7
+    mov ecx, 1024
+.pt:
+    stosd
+    add eax, 0x1000
+    loop .pt
+    mov dword [0x31000 + 0x100*4], 0x00060007
+    mov dword [0x31000 + 0x101*4], 0x00080007
+    mov eax, 0x30000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+    fninit
+    mov edi, 0x100400
+    mov ecx, 1024
+.fill:
+    imul eax, ecx, 0x01234567
+    stosd
+    loop .fill
+    mov esi, 0x100400
+    xor ebx, ebx
+    mov ebp, 3
+.again:
+""" + body + r"""
+    dec ebp
+    jnz near .again
+    mov eax, 0xCAFE0043
+    EXIT_OK
+align 8
+gdt:
+    dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w43_parts_give_way", asm)
+    # the same without any overlap in time: every step is finished before the next instruction starts
+    ser = asm.replace("    add ebx, [edx]\n", "    pusha\n    cpuid\n    popa\n    add ebx, [edx]\n    pusha\n    cpuid\n    popa\n").replace("    mov [edi], ebp\n", "    mov [edi], ebp\n    pusha\n    cpuid\n    popa\n")
+    ref, _, _ = run_asm("w43_reference", ser, max_cycles=900000)
+    assert regs["EAX"] == 0xCAFE0043 and regs["EBX"] == ref["EBX"], f"W43 failed: {regs} want {ref}"
+    print(f"  PASS  [W43] {3 * 16 * len(LOADS)} loads in several parts beside a store that crosses a page and an older load whose address comes last")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
@@ -8220,6 +8296,7 @@ def main():
     test_w42_wide_device_read_once()
     test_w43_rep_io_through_64k()
     test_w44_rep_io_progress()
+    test_w43_parts_give_way()
     print("=== ALL 44/44 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 

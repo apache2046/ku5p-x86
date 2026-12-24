@@ -2073,5 +2073,20 @@
     ";"
    ]
   ]
+ },
+ {
+  "name": "parts_keep_the_way",
+  "bug": "a load in several parts keeps stage S0 while it waits for a store that crosses a page; an older load whose address comes last cannot pass, nothing moves until the next interrupt",
+  "fixed": "fpst (int32 and before)",
+  "tests": [
+   "test_w43_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "if (mb_active && !s1_valid && !lq[mb_lq_idx].is_mmio && !lq[mb_lq_idx].xpage_zero) begin",
+    "if (1'b0) begin"
+   ]
+  ]
  }
 ]
