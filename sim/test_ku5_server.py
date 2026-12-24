@@ -165,12 +165,9 @@ def basic():
         if i % 50 == 0: F.drain()
     F.drain(); F.loss = 0; time.sleep(1.2); stop(p, signal.SIGKILL); i0 = F.id
     for i in range(40): l = R.randrange(1000, 3000); d = R.randbytes(512); F.write(l, d); truth[l] = d                          # (nobody listens)
-    p = start(a, '--no-preload', '--ahead', '0'); F.poll(0.6); assert F.id != i0, 'after a kill the number of the disk has to change'; assert not F.q
-    print('PASS writes with lost packets, killed server')
-    # after a kill the last writes nobody had confirmed are gone; everything confirmed is there
-    ok = 0
-    for l, d in truth.items(): ok += F.read(l) == d
-    assert ok >= len(truth) - 40, (ok, len(truth)); base = {l: F.mem[l] for l in truth}
+    p = start(a, '--no-preload', '--ahead', '0'); F.poll(0.6); assert F.id == i0 and not F.q
+    for l, d in truth.items(): assert F.read(l) == d, l
+    base = dict(truth); print('PASS writes with lost packets, killed server')
     # clean end and start: same number, the FPGA keeps its sectors, unconfirmed writes arrive
     for i in range(30): l = R.randrange(1000, 3000); d = R.randbytes(512); F.write(l, d); base[l] = d
     F.drain(); i0 = F.id; stop(p); assert not F.q
@@ -198,7 +195,32 @@ def basic():
     print('PASS another disk; images untouched, changed sectors in the .cow file')
 
 
-PARTS = [basic]
+class Pc:
+    """a PC that reads and writes a few sectors here and there and knows what has to be on its disk"""
+    def __init__(s, F, img, lo=1000, hi=3000): s.F, s.img, s.new, s.lo, s.hi = F, img, {}, lo, hi
+
+    def write(s, n):
+        for _ in range(n): l = R.randrange(s.lo, s.hi); d = R.randbytes(512); s.F.write(l, d); s.new[l] = d
+
+    def right(s, l): return s.new.get(l, s.img[512 * l:512 * l + 512])
+
+    def check(s, n):
+        for _ in range(n): l = R.randrange(s.lo, s.hi); assert s.F.read(l) == s.right(l), f'sector {l} is wrong'
+
+    def saved(s, cow, when):
+        got = changed(cow) if os.path.exists(cow) else {}; bad = [l for l, d in s.new.items() if got.get(l) != d]; assert not bad, f'{when}: {len(bad)} of {len(s.new)} sectors the PC has written are not in the file: {bad[:4]}'
+        bad = [l for l in got if got[l] != s.right(l)]; assert not bad, f'{when}: sectors in the file the PC has not written: {bad[:4]}'
+
+
+def killed():
+    """a confirmed write is in the file, however the server ends; the next one goes on with the same disk, so that nothing the PC has written meanwhile is lost"""
+    F = Fpga(P); a = T + '/k.img'; c = Pc(F, image(a, 8, 3)[0]); p = start(a, '--no-preload'); c.write(100); F.drain(); stop(p, signal.SIGKILL); c.saved(T + '/k.cow', 'kill -9 right after the last answer'); i0 = F.id
+    c.write(300); p = start(a, '--no-preload'); F.drain(); assert F.id == i0, 'another number: the FPGA has forgotten what the PC had written'; c.check(100); stop(p, signal.SIGKILL); c.saved(T + '/k.cow', 'writes made while nobody listened')
+    p = start(a, '--no-preload'); c.write(50); F.drain(); stop(p); c.saved(T + '/k.cow', 'clean end'); p = start(a, '--no-preload'); c.write(5); F.drain(); stop(p, signal.SIGKILL); c.saved(T + '/k.cow', 'killed soon after a clean start'); F.k.close()
+    print('PASS killed at any time: everything confirmed is in the file, the rest arrives later, same disk number')
+
+
+PARTS = [basic, killed]
 
 
 if __name__ == '__main__':

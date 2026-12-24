@@ -3,8 +3,8 @@
 ku5_server.py: the host side of the FPGA PC - its disk, keyboard, mouse and console over one network cable, pictures of its screen from the HDMI capture.
 Python 3 only, no other packages.   python3 tools/ku5_server.py --disk win98.img [--cow win98.cow] [--bind 192.168.246.1]
 
-Disk      The image file is only read. Sectors the PC writes go into the .cow file at once (records <sector><512 bytes>, the last one counts), so nothing is
-          lost when this program is killed. The FPGA keeps 1.75 GB of sectors in its memory; this program decides what is there: the sector the PC waits
+Disk      The image file is only read. Sectors the PC writes go into the .cow file (records <sector><512 bytes>, the last one counts) before they are
+          confirmed, so nothing is lost when this program is killed: started again it goes on with the same disk number, and what was not confirmed comes. The FPGA keeps 1.75 GB of sectors in its memory; this program decides what is there: the sector the PC waits
           for first, then what follows it (--ahead), then everything that was wanted in earlier runs (the .hot file), then all files of the image, boot
           partition first. After that the PC never waits for the network. Written sectors are confirmed in the background.
 Input     Key bytes and mouse movement in numbered packets, sent again until the FPGA has taken them: nothing is lost, nothing comes twice.
@@ -28,27 +28,43 @@ def say(*a):
     print(*a, file=sys.stderr, flush=True)
 
 
+def boot():
+    """another one after every start of this computer: what programs had written just before may be lost then"""
+    try: return open('/proc/sys/kernel/random/boot_id').read().strip()
+    except OSError: return subprocess.run(['/usr/sbin/sysctl', '-n', 'kern.bootsessionuuid'], capture_output=True, text=True).stdout.strip()
+
+
 class Disk:
     def __init__(s, path, cow=None):
-        s.path, s.cow = path, cow; s.fd = os.open(path, os.O_RDONLY); s.size = os.fstat(s.fd).st_size // 512; s.over = {}; s.n = 0; s.log = None    # over: 4 KB block -> [data, mask of the changed sectors]
+        s.path, s.cow = os.path.abspath(path), cow; s.fd = os.open(path, os.O_RDONLY); s.size = os.fstat(s.fd).st_size // 512; s.over = {}; s.n = 0; s.log = None    # over: 4 KB block -> [data, mask of the changed sectors]
+        s.new = bytearray(); s.t_bad = -1e9                                                # records that are not yet in the file
         if cow and os.path.exists(cow):
             d = open(cow, 'rb').read(); n = len(d) // 516
             for i in range(n): s.put(int.from_bytes(d[516 * i:516 * i + 4], 'little'), d[516 * i + 4:516 * i + 516])
             if len(d) % 516: os.truncate(cow, n * 516)                                     # (killed in the middle of a record)
         s.id = s.number()
-        if cow: s.log = open(cow, 'ab', buffering=1 << 16)
+        if cow: s.log = os.open(cow, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644); s.note()
         say(f'[DISK] {path}: {s.size} sectors, {s.size / 2048:.0f} MB, {s.n} changed ones from earlier; number {s.id:08x}')
 
-    def sign(s):                                                                           # changes when somebody else has written the files
+    def sign(s, cow=None):                                                                 # changes when somebody else has written the files
         f = lambda p: [os.stat(p).st_size, os.stat(p).st_mtime_ns] if p and os.path.exists(p) else []
-        return json.dumps([s.path, f(s.path), f(s.cow)])
+        return json.dumps([s.path, f(s.path)] + ([f(cow)] if cow else []))
 
-    def number(s):                                                                         # the same number again: what the FPGA has in its memory still counts
+    def number(s):
+        """the same number again if the file has everything that was confirmed: what the FPGA has in its memory still counts, and the writes nobody has confirmed will come"""
         try:
-            a, b = json.load(open(s.cow + '.id'))
-            if a == s.sign(): return b
-        except (OSError, ValueError, TypeError): pass
+            o = json.load(open(s.cow + '.id')); i = os.stat(s.cow); o = o if isinstance(o, dict) else dict(id=o[1], closed=o[0])
+            if o.get('closed') == s.sign(s.cow): return o['id']
+            if o.get('boot') and o['boot'] == boot() and o['image'] == s.sign() and o['file'] == i.st_ino and o['size'] <= i.st_size: return o['id']      # (killed: whatever was confirmed is there, as this computer has not stopped since)
+        except (OSError, ValueError, TypeError, KeyError, IndexError): pass
         return int.from_bytes(os.urandom(4), 'little') | 1
+
+    def note(s, closed=None):                                                              # for number(), in one step
+        i = os.fstat(s.log); f = s.cow + '.id'
+        try:
+            with open(f + '.tmp', 'w') as t: json.dump(dict(id=s.id, image=s.sign(), boot=boot(), file=i.st_ino, size=i.st_size, closed=closed), t)
+            os.replace(f + '.tmp', f)
+        except OSError as e: say(f'[DISK] {f}: {e.strerror}'); os.path.exists(f) and os.unlink(f)
 
     def put(s, lba, d):
         o = s.over.get(lba >> 3)
@@ -59,7 +75,7 @@ class Disk:
     def write(s, lba, d):
         if lba >= s.size: return
         s.put(lba, d)
-        if s.log: s.log.write(lba.to_bytes(4, 'little') + d)
+        if s.log is not None: s.new += lba.to_bytes(4, 'little') + d
 
     def read(s, lba, n):
         a, e = lba >> 3, (lba + n + 7) >> 3; d = os.pread(s.fd, (e - a) * 4096, a * 4096)
@@ -72,16 +88,22 @@ class Disk:
         o = (lba - a * 8) * 512; return bytes(d) if o == 0 and n * 512 == len(d) else bytes(d[o:o + n * 512])
 
     def flush(s):
-        if s.log: s.log.flush()
+        """True: everything is in the file. Only then it may be confirmed: a kill of this program does not matter any more"""
+        try:
+            while s.new: del s.new[:os.write(s.log, s.new)]
+            return True
+        except OSError as e:
+            if time.monotonic() - s.t_bad > 10: s.t_bad = time.monotonic(); say(f'[DISK] {s.cow}: {e.strerror}. The writes of the PC wait until that is over')
+            return False
 
     def close(s):
-        if s.log:
-            s.log.close(); s.log = None; t = s.cow + '.tmp'
-            with open(t, 'wb') as f:                                                       # every sector once
-                for b, (d, m) in sorted(s.over.items()):
-                    for k in range(8):
-                        if m >> k & 1: f.write((8 * b + k).to_bytes(4, 'little') + d[512 * k:512 * k + 512])
-            os.replace(t, s.cow); json.dump([s.sign(), s.id], open(s.cow + '.id', 'w')); say(f'[DISK] {s.n} changed sectors in {s.cow}')
+        if s.log is None or not s.flush(): return
+        t = s.cow + '.tmp'
+        with open(t, 'wb') as f:                                                           # every sector once
+            for b, (d, m) in sorted(s.over.items()):
+                for k in range(8):
+                    if m >> k & 1: f.write((8 * b + k).to_bytes(4, 'little') + d[512 * k:512 * k + 512])
+        s.note(s.sign(t)); os.replace(t, s.cow); os.close(s.log); s.log = None; say(f'[DISK] {s.n} changed sectors in {s.cow}')
 
     def files(s):
         """ranges (first sector, number) of everything the file systems use, boot partition first; the whole disk if it is not FAT"""
@@ -196,7 +218,9 @@ class Link:
         if ty == WANT:
             s.n_want += 1; b = s.disk.read(lba & ~7, 8)
             for i in range(4): s.send(V1_DATA, i, seq, lba, 0, data=b[1024 * i:1024 * i + 1024])
-        else: s.disk.write(lba, d[16:528]); s.n_write += 1; s.send(V1_ACK, 0, seq, lba, 0)
+        else:
+            s.disk.write(lba, d[16:528]); s.n_write += 1
+            if s.disk.flush(): s.send(V1_ACK, 0, seq, lba, 0)
         if s.trace: s.trace.write(struct.pack('<dBI', time.monotonic() - s.t0, 1 if ty == WANT else 2, lba))
 
     def state(s, seq, d):
@@ -293,7 +317,7 @@ class Link:
             import ctypes
             ctypes.CDLL(None).pthread_set_qos_class_self_np(0x21, 0)
         except (OSError, AttributeError): pass
-        t_info = t_stat = t_fl = 0.0; last = None; seen = time.monotonic(); wait = 0.01
+        t_info = t_stat = 0.0; last = None; seen = time.monotonic(); wait = 0.01
         while s.run:
             try: r, _, _ = select.select([s.k, s.wk], [], [], wait)
             except (OSError, ValueError): break
@@ -314,11 +338,10 @@ class Link:
                         if a != s.peer and a[0] in (s.k.getsockname()[0], '127.0.0.1'): continue        # (not the FPGA)
                         if a != s.peer: s.peer = a; say('[NET] the FPGA is', a[0])
                         s.packet(d, a)
-                if s.ack: s.ack = False; s.send(WRITTEN, 0, s.next, 0, s.tag())
+            if s.ack and s.disk.flush(): s.ack = False; s.send(WRITTEN, 0, s.next, 0, s.tag())
             s.pump(now); wait = s.fill()
             if now - t_info >= 0.25: t_info = now; s.send(INFO, 0, 0, s.disk.size, s.disk.id); s.send(ASK, 0, 0, 0, 0)
             if s.air: wait = min(wait, 0.004)
-            if now - t_fl > 1: t_fl = now; s.disk.flush()
             if now - t_stat >= 5:
                 x = (s.st['rd'], s.st['wr']) if s.ver == 2 and s.st else (8 * s.n_want, s.n_write)
                 if last and x != last and x[0] >= last[0]:
@@ -504,7 +527,7 @@ def main():
     a('--web-port', type=int, default=8652); a('--view-port', type=int, default=8653); a('--ahead', type=int, default=Link.AHEAD, help='KB sent behind a wanted sector'); a('--no-preload', action='store_true', help='send only what is wanted, and --ahead')
     a('--hot', help='file with the sectors wanted in earlier runs (default: ku5.hot next to the image)'); a('--trace', help='write every request of the FPGA to this file: "<dBI" seconds, 1 wanted / 2 written, sector'); a('--logo', action='store_true', help='leave MSDOS.SYS as it is')
     o = ap.parse_args(); d = Disk(o.disk, o.cow or os.path.splitext(o.disk)[0] + '.cow')
-    if not o.logo: d.quick_boot()
+    if not o.logo: d.quick_boot(); d.flush()
     l = Link(d, o.bind, o.fpga_ip, o.port, o.ahead, not o.no_preload, o.hot or os.path.join(os.path.dirname(os.path.abspath(o.disk)), 'ku5.hot'), o.trace, o.fpga_port); pc = Pc(l); t = threading.Thread(target=l.loop, daemon=True); t.start()
     threading.Thread(target=view_port, args=(pc, o.view_port), daemon=True).start(); web(pc, o.web_port); say(f'[NET] {o.bind}:{o.port} -> {o.fpga_ip}; http://127.0.0.1:{o.web_port}/')
     import signal
