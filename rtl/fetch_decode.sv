@@ -27,6 +27,7 @@ module fetch_decode #(
   input  logic                             sys_mode_in, // 1=enforce CS limit faults
   input  logic                             fpu_trap_nm, // CR0.EM || CR0.TS -> #NM on x87 D8..DF
   input  logic                             fpu_trap_fwait, // CR0.TS && CR0.MP -> #NM on FWAIT (9B)
+  input  logic                             mmx_ud,         // CR0.EM -> #UD on MMX instructions
   input  logic                             vm_mode,     // 1=V86 mode (PUSHF/POPF check IOPL)
   input  logic                             tf_mode,     // EFLAGS.TF: one instruction at a time (nothing fused)
   input  logic                             tsc_trap,    // 1=CR0.PE && CR4.TSD && CPL!=0 (RDTSC #GP)
@@ -703,6 +704,7 @@ module fetch_decode #(
   // D2 has no time left behind the decoders: the exceptions below are decided from the bytes, in parallel, and take effect one stage later (d3_alt_q).
   // INT1 (F1): the decoder makes a NOP of it. LOCK: allowed in front of a read-modify-write of memory by ADD OR ADC SBB AND SUB XOR, INC DEC NOT NEG, XCHG XADD CMPXCHG
   // CMPXCHG8B, BTS BTR BTC, else #UD; the decoder does not see it (each of these is atomic anyway).
+  // MMX instructions with CR0.EM = 1: #UD (the decoder makes #NM of them); all of 0F 6x, 7x, Dx, Ex and Fx are MMX or undefined.
   // More than 15 bytes: #GP. That takes three prefixes, so two of them were taken out alone (d1_peel) and there is no slot 1; behind the seventh time there are at least two bytes.
   function automatic logic lock_ok(input logic i0f, input logic [7:0] o, input logic [7:0] m);
     logic x;
@@ -727,7 +729,10 @@ module fetch_decode #(
   logic [2:0] d2_pk_q;
   wire        d2_long  = (&d2_pk_q) || ({1'b0, d2_pk_q, 1'b0} + d2_br.consumed > 5'd15);
   wire        d2_int1  = !d2_p0.is_0f && (d2_p0.op == 8'hF1);
-  wire        d2_ud    = d2_lock_q && !lock_ok(d2_p0.is_0f, d2_p0.op, d2_p0.modrm);
+  logic       fe_mmx_ud_q;
+  always_ff @(posedge clk) fe_mmx_ud_q <= mmx_ud;
+  wire        d2_mmx_ud = fe_mmx_ud_q && d2_p0.is_0f && (d2_p0.op[7:4] inside {4'h6, 4'h7, 4'hD, 4'hE, 4'hF});
+  wire        d2_ud    = (d2_lock_q && !lock_ok(d2_p0.is_0f, d2_p0.op, d2_p0.modrm)) || d2_mmx_ud;
   wire        d2_alt   = d2_int1 || d2_ud || d2_long;
 
   dec_uop_t   d2_push_u [0:3];

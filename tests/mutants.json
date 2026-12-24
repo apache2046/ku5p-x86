@@ -1024,5 +1024,20 @@
     "d1_pk_q + 3'd1;"
    ]
   ]
+ },
+ {
+  "name": "mmx_em_is_nm",
+  "bug": "v6.4 to s28: MMX instructions with CR0.EM = 1 raised #NM instead of #UD",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "d2_p0.modrm)) || d2_mmx_ud;",
+    "d2_p0.modrm));"
+   ]
+  ]
  }
 ]

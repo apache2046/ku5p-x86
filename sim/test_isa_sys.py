@@ -20,7 +20,7 @@ import argparse, os, random, re, struct, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); SYS = 0x2000000; D = 0x30000
 GPR, SEG = ['eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi'], ['es', 'cs', 'ss', 'ds', 'fs', 'gs']
 OPEN = {'tasks .*': 'no hardware task switches: IRET ignores NT, task gates and JMP / CALL to a TSS raise #GP (rtl/sys_unit.sv S_VEC_IDT_CHK, S_FAR_DESC_CHK, SYS_IRET)',
-        'debug .*breakpoint.*': 'breakpoints in DR0..DR3 never fire', 'stack enter 0x20,0': 'ENTER does not check the final ESP', 'x87 MMX, EM=1': '#NM instead of #UD'}
+        'debug .*breakpoint.*': 'breakpoints in DR0..DR3 never fire', 'stack enter 0x20,0': 'ENTER does not check the final ESP'}
 
 
 class Tb:
@@ -73,15 +73,15 @@ class Suite:
         if k and not s.a.open: s.opened.setdefault(k, []).append(name); return
         s.bad += 1; print(f'  WRONG {name}: {"; ".join(e)[:300]}')
 
-    def many(s, group, L):
+    def many(s, group, L, **kw):
         """one program with all instructions of L = [(name, bytes, vector or None, offset of the instruction in the bytes)], run twice, 0..4 bytes of another instruction in front of
         each: the handler of a fault notes its address and goes on behind it; EBX -> memory"""
         A, H, d, F = 0x100000, SYS + 0x3000, lambda v: struct.pack('<I', v & 0xFFFFFFFF), (b'', b'\x40', b'\x8B\xC1', b'\x8B\x43\x04', b'\x8B\x44\x23\x08'); c = b'\xC7\x05' + d(A - 4) + d(2); W = []
         for i, (n, b, v, o) in enumerate(L):
             x = 0x10000 + len(c) + 20 + len(F[i % 5]); W.append(2 if v is None else 2 * (x + o + (v << 24)) & 0xFFFFFFFF)
             c += b'\xBC' + d(0x80000) + b'\xBB' + d(D) + b'\xB9' + d(i) + b'\xBA' + d(x + len(b) + 7) + F[i % 5] + b + b'\x83\x05' + d(A + 4 * i) + b'\x01'
-        c += b'\xFF\x0D' + d(A - 4); c += b'\x0F\x85' + d(10 - len(c) - 6); assert len(c) < 0x20000; h = {v: H + 0x40 * v for v in (6, 13)}
-        o = s.t.run(c, maxc=3000000, chk=[A + i for i in range(4 * len(L))], idt={v: a & 0xFFFF | 0x10 << 16 | 0x8E << 40 | a >> 16 << 48 for v, a in h.items()},
+        c += b'\xFF\x0D' + d(A - 4); c += b'\x0F\x85' + d(10 - len(c) - 6); assert len(c) < 0x20000; h = {v: H + 0x40 * v for v in (6, 7, 13)}
+        o = s.t.run(c, maxc=3000000, **kw, chk=[A + i for i in range(4 * len(L))], idt={v: a & 0xFFFF | 0x10 << 16 | 0x8E << 40 | a >> 16 << 48 for v, a in h.items()},
                     mem={a: (b'\x83\xC4\x04' if v == 13 else b'') + b'\x8B\x04\x24\x05' + d(v << 24) + b'\x01\x04\x8D' + d(A) + b'\x89\x14\x24\xCF' for v, a in h.items()})
         if not o['ok'] or o['eip'] != 0x10000 + len(c): s.n += 1; s.report(f'{group} program', [f'does not get to its end: eip {o["eip"]:x}, vector {o["vec"]}'])
         for (n, b, v, _), w, g in zip(L, W, struct.unpack(f'<{len(L)}I', o['mem'])): s.n += 1; s.report(f'{group} {n} {b.hex()}', [] if g == w else [f'noted {g:x} want {w:x} (vector {v})'])
@@ -174,6 +174,7 @@ class Suite:
         s.check('debug data breakpoint', s.t.run(asm('mov eax, 0x30000\nmov dr1, eax\nmov eax, 0xD0040C\nmov dr7, eax\nmov eax, 5\nmov [0x30000], eax\nmov eax, 9')), vec=1, eax=5)
 
     def x87(s):
+        for ts in (0, 8): s.many(f'x87 EM=1 TS={ts >> 3}', [('MMX', bytes([0x0F, o, m, 5]), 6, 0) for o in (*range(0x60, 0x80), *range(0xD0, 0x100)) for m in (3, 0xC1)] + [('x87', bytes([o, m]), 7, 0) for o in range(0xD8, 0xE0) for m in (3, 0xC1)], cr0=0x15 | ts)
         for n, c, cr0, v in (('x87, EM=1', 'fld1', 0x15, 7), ('x87, TS=1', 'fld1', 0x19, 7), ('MMX, EM=1', 'movd mm0, eax', 0x15, 6), ('MMX, TS=1', 'movd mm0, eax', 0x19, 7), ('FWAIT, TS=1 MP=0', 'fwait', 0x19, None), ('FWAIT, TS=1 MP=1', 'fwait', 0x1B, 7), ('EMMS, TS=1', 'emms', 0x19, 7), ('FNINIT, TS=1', 'fninit', 0x19, 7)): s.check('x87 ' + n, s.t.run(asm(c), cr0=cr0), vec=v)
         third = {(3, 0): 'abaaaaaaaaaaaaaafd3f', (2, 0): '00a8aaaaaaaaaaaafd3f', (0, 0): '0000000000abaaaafd3f', (3, 3): 'aaaaaaaaaaaaaaaafd3f', (2, 2): '00b0aaaaaaaaaaaafd3f', (0, 3): '0000000000aaaaaafd3f'}; div = '\nfld1\npush dword 3\nfidiv dword [esp]\nfstp tword [0x30100]'
         for (pc, rc), w in third.items():
