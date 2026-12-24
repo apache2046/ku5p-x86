@@ -679,10 +679,11 @@ module x87_trans (
                   end else if (ed >= 18'sd64) begin
                     div_rem_q     <= {21'd0, ma_q};
                     div_den_q     <= {21'd0, mb_q};
-                    div_cnt_q     <= 7'd64;
+                    // the exponents come nearer by 32 to 63, so that the rest is a multiple of 32: this part of the quotient has no bits below 2^32, and the three lowest bits of the last part are those of the whole quotient
+                    div_cnt_q     <= {2'b01, ed[4:0]} + 7'd1;
                     rem_q3_q      <= 3'd0;
                     rem_partial_q <= 1'b1;
-                    rem_exp_q     <= ea_q - 18'sd63;
+                    rem_exp_q     <= ea_q - $signed({12'd0, 1'b1, ed[4:0]});
                     st_q          <= ST_FPREM_LOOP;
                   end else begin
                     div_rem_q     <= {21'd0, ma_q};
@@ -994,7 +995,7 @@ module x87_trans (
               if (div_rem_q[64:0] == 65'd0) begin
                 logic signed [17:0] ed_rem;
                 logic [2:0] q_sh;
-                ed_rem = (ea_q - eb_q) - 18'sd63;
+                ed_rem = 18'sd32;                      // (at least)
                 q_sh   = (ed_rem == 18'sd1) ? {rem_q3_q[1:0], 1'b0} :
                          (ed_rem == 18'sd2) ? {rem_q3_q[0], 2'b00}  : 3'd0;
                 res      <= {sa_q, 79'd0};
