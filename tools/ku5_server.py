@@ -252,6 +252,7 @@ class Link:
         # what the FPGA has been sent: a byte for each KB; pieces sent and pieces it has counted, those since the last moment when none was missing; what the PC waits for and what follows it; what has to be sent again
         s.there = bytearray(disk.size // 2 + 64); s.own = {}; s.back = None; s.n_sent = 0; s.n_seen = None; s.t_prog = 0.0; s.t_want = 0.0; s.preload = preload; s.jobs = None; s.done = False; s.t_link = None
         s.fly = collections.deque(maxlen=8192); s.soon = collections.deque(); s.redo = collections.deque(); s.t_ask = 0.0; s.most = 2000
+        s.mark = 0; s.marked = s.based = False; s.n_mark = None; s.t_mark = 0.0; s.tries = 0
         s.hot = array.array('I'); s.hot_new = []; s.hot_set = set()
         try: b = open(hot, 'rb').read(4 << 20) if hot else b''; s.hot.frombytes(b[:len(b) & ~3]); s.hot_set = set(s.hot)
         except FileNotFoundError: pass
@@ -312,19 +313,25 @@ class Link:
         elif n > 32: s.soon.appendleft((lba + 32, n - 32, force))
         return 0
 
+    def settle_up(s, now):
+        """have all pieces come? A look into the memory takes its turn behind them (ku5_store.sv has one queue for both), so the first report after its answer has counted them all: see state. The time until the next step"""
+        if s.n_mark != s.n_sent: s.n_mark = s.n_sent; s.mark = 0x8000 | s.mark + 1 & 0x7FFF; s.marked = False; s.t_mark = 0.0; s.tries = 0
+        if now - s.t_mark > 0.003: s.t_mark = now; s.tries += 1; s.marked |= s.tries > 300; s.send(ASK, 0, 0, 0, 0) if s.marked else s.send(LOOK, 0, s.mark, 0, 0)
+        return 0.0005
+
     def missing(s):
-        """not all pieces have come: all since the last moment when none was missing are sent again"""
+        """not all pieces have come: all since the last time when none was missing are sent again"""
         L = []
         for p in sorted(set(s.fly)):
             s.there[p] = 0
             if L and L[-1][0] + L[-1][1] == 2 * p and L[-1][1] < 32: L[-1][1] += 2
             else: L.append([2 * p, 2])
         if s.preload: s.redo += L; s.done = False
-        s.fly.clear(); s.n_sent = s.n_seen; s.most = max(16, s.most // 4)
+        s.most = max(16, s.most // 4)
 
     def again(s):
         """the FPGA has started again, or has another disk now: its memory is empty, its numbers begin anywhere"""
-        s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = s.n_seen = s.next = s.tail = None; s.done = False; s.fly.clear(); s.redo.clear(); s.soon.clear()
+        s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = s.n_seen = s.n_mark = s.next = s.tail = None; s.done = s.based = False; s.fly.clear(); s.redo.clear(); s.soon.clear()
 
     def packet(s, d, a):
         m, ty, sub, seq, lba, fl = HDR.unpack_from(d)
@@ -344,6 +351,7 @@ class Link:
                 else: s.n_again += 1
         elif ty == STATE: s.state(seq, d[16:80])
         elif ty == CONSOLE: aside(show, d[16:16 + sub].decode('latin1'))
+        elif ty == LOOKED and seq == s.mark: s.marked = True; s.t_mark = 0.0
         elif ty == LOOKED: s.looks[lba] = d[16:528]
 
     def v1(s, ty, seq, lba, d):
@@ -372,10 +380,10 @@ class Link:
             s.n_seen = n['piece']
             if o and n['drop'] != o['drop']:                                               # (refused: too old, or the place is in use. It is not there, but will only be sent when it is wanted)
                 for p in s.fly: s.there[p] = 0
-            if s.n_sent - s.n_seen <= 0:
-                if len(s.fly) > s.most // 2: s.most = min(2000, s.most * 2)
-                s.n_sent = s.n_seen; s.fly.clear()
-            elif now - s.t_prog > 0.006: s.missing()
+            if s.marked and s.n_mark == s.n_sent:                                          # nothing is on its way
+                if s.n_seen != s.n_sent: s.missing()
+                elif len(s.fly) >= s.most: s.most = min(2000, s.most * 2)
+                s.fly.clear(); s.n_sent = s.n_seen; s.n_mark = None; s.marked = False; s.based = True
         with s.lock:
             if new: s.air = None; s.keys.clear(); s.mouse.clear(); s.btn = 0               # (meant for the PC that was there before)
             if s.air and seq == s.air[0]: s.air = None
@@ -389,13 +397,15 @@ class Link:
         now = time.monotonic()
         if s.n_seen is None or s.done or not s.preload: return 0.05
         if now - s.st_t > 0.1: return 0.02                                                 # nobody answers: the cable is out, or the FPGA is being configured
-        if s.n_sent - s.n_seen >= (48 if now - s.t_want < 0.03 else 160) or len(s.fly) > s.most: s.count(now, 0.002); return 0.0005           # (now and then it waits until all have been counted, more often after a loss)
+        full = s.n_sent - s.n_seen >= (48 if now - s.t_want < 0.03 else 160)
+        if len(s.fly) >= s.most or not s.based or full and now - s.t_prog > 0.004: return s.settle_up(now)                   # (every 2000 pieces, more often after a loss; and at the beginning)
+        if full: s.count(now, 0.002); return 0.0005
         if s.jobs is None: s.jobs = s.todo()
         t = s.n_piece; e = now + 0.0003
         while s.n_piece - t < 16 and time.monotonic() < e:
             j, s.back = s.back or (s.redo.popleft() if s.redo else next(s.jobs, None)), None
             if j is None:
-                if s.n_sent != s.n_seen: s.count(now, 0.002); return 0.001
+                if s.fly: return s.settle_up(now)
                 s.done = True; say(f'[DISK] everything is in the memory of the FPGA: {s.n_piece >> 10} MB sent, {now - s.t_link:.1f} s after the link was up'); return 0.05
             r = s.pieces(j[0], j[1], 0)
             if not r: s.back = j; s.count(now, 0.002); return 0.0005 if r is False else 0.05
