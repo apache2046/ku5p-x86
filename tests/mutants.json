@@ -1745,5 +1745,20 @@
     "if (st_q == IDE_WR_DATA) begin"
    ]
   ]
+ },
+ {
+  "name": "device_read_begins_again",
+  "bug": "v6.4: an ordinary load went between the two halves of a device read; its end ended the read, which began again from its first half",
+  "fixed": "int32",
+  "tests": [
+   "test_w42_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "            if (mmio_ld_beat_q != mmio_ld_max_beat_q) begin    // the next one",
+    "            if (1'b0) begin    // the next one"
+   ]
+  ]
  }
 ]

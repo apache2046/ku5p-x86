@@ -5367,7 +5367,7 @@ module ooo_backend #(
       rob_head         <= rob_head + (ROB_BITS+1)'(ret_cnt);
       rob_head_iq1_q   <= ROB_BITS'(rob_head + (ROB_BITS+1)'(ret_cnt));
       rob_head_iqm_q   <= ROB_BITS'(rob_head + (ROB_BITS+1)'(ret_cnt));
-      if (sys_u_flush_fire && !sys_done_faulted && !sys_u_is_exc_intr_q) begin
+      if (sys_u_flush_fire && !sys_done_faulted && !sys_done_rep_1x && !sys_u_is_exc_intr_q) begin
         cnt_retired_uops   <= cnt_retired_uops + 32'd1;
         dbg_ret_insn_v[0]  <= 1'b1;
         dbg_ret_insn_pc[0] <= sys_u_pc_q;
@@ -5503,7 +5503,7 @@ module ooo_backend #(
         fpcc_fl_tail      <= n_fpccfl_t;
         fpcw_fl_tail      <= n_fpcwfl_t;
         cnt_retired_insns <= cnt_retired_insns + {28'd0, inc_insns} +
-                             {31'd0, (sys_u_flush_fire && !sys_done_faulted && !sys_u_is_exc_intr_q)};
+                             {31'd0, (sys_u_flush_fire && !sys_done_faulted && !sys_done_rep_1x && !sys_u_is_exc_intr_q)};
 
         // C6: free places after this clock (cap_*_c: for 0..3 dispatched micro-ops; the number of them only selects)
         rob_cap_q    <= cap_rob_r[disp_cnt][ret_cnt];
