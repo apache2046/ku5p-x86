@@ -163,6 +163,7 @@ module uop_cache #(
   input  logic [UC_BITS-3:0]        alt_set,        // ... and of the one after a branch that is finally predicted otherwise
   input  logic                      nx_alt,         // the next address is that one
   input  logic                      alt_bad,        // ... but alt_set is not its set
+  input  logic                      nx_bad,         // nx_set is not the set of the next address, that was known too late (looked at only if the next address is not that of alt_set)
   output logic                      f1_stale,       // the arrays do not show the set of f1_pc: keep the address, it is read again
   output logic [UC_BITS-3:0]        f1_next_set,    // set of f1_next_pc
   output logic                      f1_hit,
@@ -470,6 +471,7 @@ module uop_cache #(
   always_ff @(posedge clk) begin
     alt_q    <= !rst && nx_alt;
     redo_q   <= rst || (nx_alt && (t_any || p_any || alt_bad));
+    if (nx_bad && !nx_alt) redo_q <= 1'b1;
     t_any_q  <= t_any;
     p_any_q  <= p_any;
     t_wset_q <= t_wset;

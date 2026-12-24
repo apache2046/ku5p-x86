@@ -44,6 +44,7 @@ module l1i_cache (
   output logic [255:0] f2_line,
   output logic [31:0]  f2_addr,
   output logic         miss_busy,
+  output logic         refill_busy,       // the same without a miss that F2 finds in this clock (from flip-flops)
 
   // Self-Modifying Code Snoop from L1D Store Commit (registered)
   input  logic         snoop_valid,
@@ -331,6 +332,7 @@ module l1i_cache (
   assign f2_line           = f2_line_w;
   assign f2_addr           = f2_addr_q;
   assign miss_busy         = (state != IC_IDLE) || (f2_req_q && !is_hit && !just_refilled);
+  assign refill_busy       = (state != IC_IDLE);
   assign evict_inval_pulse = refill_go && miss_evict_q;
   assign meta_we_out       = m_we;
   assign meta_wi_out       = m_wi;

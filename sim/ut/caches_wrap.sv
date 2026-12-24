@@ -47,6 +47,7 @@ module caches_wrap (
   l1i_cache u_l1i (.clk, .rst, .f1_req, .f1_addr, .f2_valid(f2_v), .f2_hit, .f2_line, .f2_addr, .miss_busy, .snoop_valid(sn_v), .snoop_line_addr(sn_a),
     .smc_inval_pulse(smc_pulse), .evict_inval_pulse(), .meta_we_out(), .meta_wi_out(), .meta_wd_out(), .miss_active_out(miss_act), .miss_line_out(miss_line), .evict_line_out(),
     .l2_req(i_req), .l2_addr(i_addr), .l2_ack(i_ack), .l2_rdata(i_rd), .dc_req(ic_req), .dc_checked(ic_chk), .dc_hit_ack(ic_hit), .dc_rdata(ic_data), .dc_wb_line(wb_line_q),
+    .refill_busy(),
     .cnt_hits(), .cnt_misses(n_ic_miss));
   l1d_cache u_l1d (.clk, .rst, .ld_req(l1d_ld_req), .ld_addr(l1d_ld_addr), .ld_resp_valid(rv), .ld_resp_hit(rh), .ld_resp_rdata(r32), .ld_resp_rdata64(r64),
     .st_req(l1d_st_req), .st_addr(l1d_st_addr), .st_wdata(l1d_st_lo), .st_be(l1d_st_be), .st_hi_wdata(l1d_st_hi), .st_hi_be(l1d_st_hbe), .st_ack(l1d_st_ack),

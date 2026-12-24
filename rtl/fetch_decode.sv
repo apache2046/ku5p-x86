@@ -76,6 +76,7 @@ module fetch_decode #(
   input  logic [31:0]                      l1i_f2_addr,
   input  logic                             l1i_f2_hot,    // changing code
   input  logic                             l1i_miss_busy,
+  input  logic                             l1i_refill_busy, // the same without a miss that is found in this clock (early)
   input  logic                             smc_inval,
   input  logic                             smc_hot_inval, // a store into a line with changing code
   input  logic                             uc_evict_inval,
@@ -318,13 +319,15 @@ module fetch_decode #(
   );
 
   // The set of f1_pc in the micro-op cache, changed together with it. The arrays of the cache are block RAMs: they get the set of the next address one
-  // clock ahead, f1_set_early_c, or f1_set_alt_c if the final prediction of the branch in F2 changes the way (its direction is known too late for an address)
+  // clock ahead, f1_set_nx_c, or f1_set_alt_c if the final prediction of the branch in F2 changes the way (its direction is known too late for an address)
   function automatic logic [UC_BITS-3:0] uc_hash(input logic [31:0] pc);
     return pc[UC_BITS-3:0] ^ pc[2*(UC_BITS-2)-1:UC_BITS-2];
   endfunction
   (* extract_enable = "no" *) logic [UC_BITS-3:0] f1_set_q;
   logic [UC_BITS-3:0] f1_set_early_c, f1_set_alt_c, uc_f1_next_set;
   logic               f1_alt_go_c, f1_alt_bad_c, uc_f1_stale;
+  logic [UC_BITS-3:0] f1_set_nx_c;             // f1_set_early_c as if the L1I had no miss
+  logic               f1_miss_c;               // it has one: the fetch goes back
   uop_cache #(.UC_BITS(UC_BITS), .GEN_W(UC_GEN_W)) u_uc (
     .clk           (clk),
     .rst           (rst),
@@ -339,10 +342,11 @@ module fetch_decode #(
     .f1_data_en    (uc_mode_q),             // (whether it hits is known too late for the enable of 56 block RAMs)
     .f1_pc         (eff_f1_pc),
     .f1_set        (f1_set_q),
-    .nx_set        (f1_set_early_c),
+    .nx_set        (f1_set_nx_c),
     .alt_set       (f1_set_alt_c),
     .nx_alt        (f1_alt_go_c),
     .alt_bad       (f1_alt_bad_c),
+    .nx_bad        (f1_miss_c),
     .f1_stale      (uc_f1_stale),
     .f1_next_set   (uc_f1_next_set),
     .f1_hit        (uc_f1_hit),
@@ -1574,22 +1578,24 @@ module fetch_decode #(
     end else if (d2_false_redir_c) begin
       f1_pc_early_c  = d2_nonbr_next_pc_w;
       f1_set_early_c = uc_hash(d2_nonbr_next_pc_w);
-    end else if (uc_mode_q) begin
-      if (uc_f1_raw_req) begin
-        f1_pc_early_c  = uc_f1_next_pc;
-        f1_set_early_c = uc_f1_next_set;
-      end else if (!uc_f1_hit_eff && !uc_f1_stale && !l1i_miss_busy && if_tlb_ok) begin
-        f1_pc_early_c  = f1_next_pc;
-        f1_set_early_c = uc_hash(f1_next_pc);
-      end
-    end else begin
-      if (l1i_f2_valid && f2_meta_valid && !l1i_f2_hit) begin
-        f1_pc_early_c  = f2_meta_pc;
-        f1_set_early_c = uc_hash(f2_meta_pc);
-      end else if (!dec_want_uc && !uc_f1_stale && !l1i_miss_busy && if_tlb_ok && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4)) begin
-        f1_pc_early_c  = f1_next_pc;
-        f1_set_early_c = uc_hash(f1_next_pc);
-      end
+    end
+    // An L1I miss sends the fetch back. It is found too late for the block RAMs of the micro-op cache: they get the set as if there was no miss, and the right one a clock later
+    // (nx_bad -> uc_f1_stale), while the fetch waits for the line. So neither l1i_f2_hit nor l1i_miss_busy is in front of their address pins. The next line of the micro-op cache and
+    // the sequential address are late as well: they come behind everything else (f1_go_* are exclusive).
+    f1_set_nx_c = f1_set_early_c;
+    if (f1_miss_c) begin
+      f1_pc_early_c  = f2_meta_pc;
+      f1_set_early_c = uc_hash(f2_meta_pc);
+    end
+    if (f1_go_nx_c) f1_set_nx_c = uc_hash(f1_next_pc);
+    if (f1_go_nx_c && !f1_miss_c) begin
+      f1_pc_early_c  = f1_next_pc;
+      f1_set_early_c = uc_hash(f1_next_pc);
+    end
+    if (f1_go_uc_c) begin
+      f1_pc_early_c  = uc_f1_next_pc;
+      f1_set_early_c = uc_f1_next_set;
+      f1_set_nx_c    = uc_f1_next_set;
     end
 
     ibuf_pc_early_c = ibuf_pc;
@@ -1604,6 +1610,15 @@ module fetch_decode #(
         ibuf_pc_early_c = ((ibuf_pop_cnt != 2'd0) && (ibuf_cnt == 6'd0)) ? fh.pc : ibuf_pc_adv_c;
     end
   end
+  wire         f1_go_uc_c  = uc_f1_raw_req && !d2_false_redir_c;
+  wire         f1_go_nx_c  = !rst && !redirect_valid && !d2_false_redir_c && !uc_f1_stale && !l1i_refill_busy && if_tlb_ok &&
+                             (uc_mode_q ? !uc_f1_hit_eff : (!dec_want_uc && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4)));
+  assign       f1_miss_c   = !rst && !redirect_valid && !d2_false_redir_c && !uc_mode_q && l1i_f2_valid && f2_meta_valid && !l1i_f2_hit;
+`ifdef SIMULATION
+  // A line in F2 is always one that the decoder path has asked for: then l1i_miss_busy without f1_miss_c is l1i_refill_busy
+  always_ff @(posedge clk) if (!rst && l1i_f2_valid && (uc_mode_q || !f2_meta_valid)) $fatal(1, "fetch: a line in F2 that nobody waits for");
+  always_ff @(posedge clk) if (!rst && f1_go_uc_c && f1_go_nx_c) $fatal(1, "fetch: two next addresses");
+`endif
 
   // 4-bank 1R1W LUTRAM UQ parallel read from pre-registered uq_ra0..3_q FFs (kills 2 LUT2 levels + fo=116 before RAMD32, -0.88 ns!)
   wire [1:0] uh_lo    = uq_head[1:0];

@@ -463,6 +463,21 @@
   ]
  },
  {
+  "name": "uop_cache_set_not_read_again_behind_a_miss",
+  "bug": "planted: the set that was read while the L1I found a miss is taken for that of the missed address",
+  "fixed": "",
+  "tests": [
+   "smc_.*_plain_.*|branch_rollback_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/uop_cache.sv",
+    "if (nx_bad && !nx_alt) redo_q <= 1'b1;",
+    "if (1'b0) redo_q <= 1'b1;"
+   ]
+  ]
+ },
+ {
   "name": "l2_fill_answers_with_old_line",
   "bug": "a line from the memory answered a read of the L1 while a newer version of the line waited in the posted write (found by the module bench)",
   "fixed": "l2pipe",

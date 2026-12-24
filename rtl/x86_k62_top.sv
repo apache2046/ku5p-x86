@@ -239,7 +239,7 @@ module x86_k62_top #(
   logic               l1i_f2_valid, l1i_f2_hit;
   logic [255:0]       l1i_f2_line;
   logic [31:0]        l1i_f2_addr;
-  logic               l1i_miss_busy;
+  logic               l1i_miss_busy, l1i_refill_busy;
   logic               smc_inval_pulse, l1i_evict_inval;
   logic               smc_hot_pulse, l1i_f2_hot;   // stores into marked lines (code that is changed again and again)
   logic [3:0]         l1i_meta_we;
@@ -814,6 +814,7 @@ module x86_k62_top #(
     .f2_line(l1i_f2_line),
     .f2_addr(l1i_f2_addr),
     .miss_busy(l1i_miss_busy),
+    .refill_busy(l1i_refill_busy),
     .snoop_valid(smc_snoop_valid),
     .snoop_line_addr(smc_snoop_line_addr),
     .smc_inval_pulse(smc_inval_pulse),
@@ -1180,6 +1181,7 @@ module x86_k62_top #(
     .l1i_f2_addr(l1i_f2_addr),
     .l1i_f2_hot(l1i_f2_hot),
     .l1i_miss_busy(l1i_miss_busy),
+    .l1i_refill_busy(l1i_refill_busy),
     .smc_inval(smc_any_snoop_pulse || smc_uc_inval),
     .smc_hot_inval(smc_hot_pulse),
     .uc_evict_inval(uc_cam_evict_inval),
