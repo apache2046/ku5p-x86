@@ -1069,5 +1069,20 @@
     "op32 ? {25'h1FFFFFF, 5'h1F, 2'b00}"
    ]
   ]
+ },
+ {
+  "name": "fprem1_loses_a_bit",
+  "bug": "v6.4 to s28: FPREM1 of a dividend between half and one divisor lost its lowest bit",
+  "fixed": "this commit",
+  "tests": [
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "            addA_b_c   = {20'd0, ma_q};\n            addA_sub_c = 1'b1;\n          end\n          2'b10",
+    "            addA_b_c   = {20'd0, ma_q[63:1], 1'b0};\n            addA_sub_c = 1'b1;\n          end\n          2'b10"
+   ]
+  ]
  }
 ]

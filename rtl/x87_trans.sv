@@ -321,9 +321,9 @@ module x87_trans (
     case (st_q)
       ST_PREP: begin
         case ({op_log2_q, op_prem_q})
-          2'b01: begin
-            addA_a_c   = {20'd0, mb_q};
-            addA_b_c   = {21'd0, ma_q[63:1]};
+          2'b01: begin                           // FPREM1 with b/2 < a < b: 2 * b - a, in units of half a bit of b
+            addA_a_c   = {19'd0, mb_q, 1'b0};
+            addA_b_c   = {20'd0, ma_q};
             addA_sub_c = 1'b1;
           end
           2'b10: begin
@@ -652,7 +652,7 @@ module x87_trans (
                     if ((op_q == 3'd1) && (ed == -18'sd1) && (ma_q > mb_q)) begin
                       fin_sgn_q  <= ~fa_q[79];
                       fin_exp_q  <= eb_q;
-                      fin_mag_q  <= {15'd0, addA_res_c[63:0], 17'd0};
+                      fin_mag_q  <= {15'd0, addA_res_c[64:0], 16'd0};
                       fin_fpcc_q <= 4'b0010; // Q=1 -> C3=0, C2=0, C1=1, C0=0
                       st_q       <= ST_NORM;
                     end else begin

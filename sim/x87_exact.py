@@ -25,7 +25,6 @@ NEAR, DOWN, UP, ZERO = range(4)
 
 OPEN = {
     'quotient': 'FPREM / FPREM1: wrong quotient bits when a partial step leaves an exponent difference of 1 or 2 (rtl/x87_trans.sv: steps of 63 instead of 32 + D mod 32)',
-    'half': 'FPREM1 loses the lowest bit of the dividend when its exponent is one less than that of the divisor and it is larger than half of it (rtl/x87_trans.sv ST_PREP, ed == -1)',
     'constant': 'FLDPI, FLDL2E, FLDL2T, FLDLG2, FLDLN2 ignore the rounding control (rtl/x87_fpu.sv fp_const_val)',
     'scale': 'FSCALE: overflow and underflow ignore the rounding control',
     'nan': 'two NaNs with the same significand, or a signalling m32 / m64 next to a quiet NaN: the other one is returned',
@@ -35,7 +34,7 @@ OPEN = {
 
 def open_defect(k, cw, a, b, res):
     rc, ca, cb = cw >> 10 & 3, cls(a), cls(b)
-    if k in ('fprem', 'fprem1'): return 'quotient' if a[1] - b[1] >= 60 else 'half' if k == 'fprem1' and b[1] - a[1] == 1 and a[2] & 1 else 'nan' if nan(ca) and nan(cb) else ''
+    if k in ('fprem', 'fprem1'): return 'quotient' if a[1] - b[1] >= 60 else 'nan' if nan(ca) and nan(cb) else ''
     if k in K and rc: return 'constant'
     if k == 'fscale' and rc and res[0][1] in (0, 0x7FFE): return 'scale'
     return 'nan' if nan(cls(res[0])) and (nan(ca) or nan(cb)) else ''
