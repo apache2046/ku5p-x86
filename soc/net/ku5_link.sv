@@ -75,12 +75,15 @@ module ku5_link #(
   typedef enum logic [2:0] { B_IDLE, B_FILL, B_WAIT, B_COPY, B_END } bst_t;
   bst_t         bst;
   logic [7:0]   bn;
+  logic         gone;                                // the controller has given this request up
+  wire          same = !gone && blk_lba == b_lba && (b_wr ? blk_wr_req : blk_rd_req);
   (* ASYNC_REG = "TRUE" *) logic [2:0] back_s;
   wire  [255:0] rb_q = rb[bn[6:3]];
   assign blk_buf_raddr = bn[6:0];
   always_ff @(posedge soc_clk) begin
     blk_done <= 1'b0; blk_buf_we <= 1'b0; back_s <= {back_s[1:0], b_ack};
     blk_buf_waddr <= bn[6:0]; blk_buf_wdata <= rb_q[32*bn[2:0] +: 32];
+    gone <= (bst != B_IDLE) && !same;
     case (bst)
       B_IDLE: begin
         bn <= '0;
@@ -91,14 +94,14 @@ module ku5_link #(
       B_FILL: begin bn <= bn + 8'd1; if (bn == 8'd127) begin b_req <= 1'b1; bst <= B_WAIT; end end
       B_WAIT: begin
         bn <= '0;
-        if (back_s[2]) begin bst <= b_wr ? B_END : B_COPY; blk_done <= b_wr && blk_wr_req && blk_lba == b_lba; end
+        if (back_s[2]) begin bst <= b_wr ? B_END : B_COPY; blk_done <= b_wr && same; end
       end
       B_COPY: begin
-        blk_buf_we <= blk_rd_req && blk_lba == b_lba; bn <= bn + 8'd1;
+        blk_buf_we <= same; bn <= bn + 8'd1;
         if (bn == 8'd127) bst <= B_END;
       end
       default: begin                                 // (reading: the last word is written in this clock)
-        blk_done <= !b_wr && b_req && blk_rd_req && blk_lba == b_lba; b_req <= 1'b0;
+        blk_done <= !b_wr && b_req && same; b_req <= 1'b0;
         if (!b_req) bst <= B_IDLE;
       end
     endcase

@@ -119,8 +119,9 @@ module ku5_store #(
   always_ff @(posedge clk) breq_s <= rst ? 3'd0 : {breq_s[1:0], b_req_a};
   wire b_req = breq_s[2];
 
-  assign ready = have && (st != S_CLEAR);
+  always_ff @(posedge clk) ready <= have && (st != S_CLEAR);
   assign busy  = asked;
+  logic [15:0] n_start = '0; always_ff @(posedge clk) n_start <= n_start + 16'd1;       // the numbers of a new start are not those of the last one
   wire [25:0] c_line = {c_s[14:12] + 3'd1, c_lba[18:0], 4'd0};       // first line of the sector
 
   // data that comes back: to the controller's buffer or into a packet
@@ -144,10 +145,10 @@ module ku5_store #(
     // time: ask again, send again
     if (asked) begin
       t_rd <= t_rd + 1'b1; t_us <= t_us + 8'd1; if (&t_us) n_wait <= n_wait + 32'd1;
-      if (t_rd == ($bits(t_rd))'(RETRY)) begin asked <= 1'b0; hopeful <= 1'b1; n_again <= n_again + 32'd1; end
+      if (t_rd >= ($bits(t_rd))'(RETRY) && st != S_DO) begin asked <= 1'b0; hopeful <= 1'b1; n_again <= n_again + 32'd1; end
     end else t_rd <= '0;
     wr_late <= (t_wr == ($bits(t_wr))'(RETRY));
-    if (send_q == q_tail) t_wr <= '0; else if (!wr_late) t_wr <= t_wr + 1'b1;
+    if (send_q == q_tail) t_wr <= '0; else if (t_wr != ($bits(t_wr))'(RETRY)) t_wr <= t_wr + 1'b1;
 
     case (st)
       S_START: if (start) st <= S_IDLE;
@@ -168,7 +169,7 @@ module ku5_store #(
       end
 
       S_RX: begin                                    // a packet of the host
-        st <= S_IDLE; e_old <= !have || !id_ok || d_old[15];
+        st <= S_IDLE; can_send <= 1'b0; e_old <= !have || !id_ok || d_old[15];
         case (rx_kind)
           2'd0: begin job <= J_PIECE; c_lba <= {rx_lba[27:1], 1'b0}; n_piece <= n_piece + 32'd1; st <= S_PLACE; end
           2'd1: begin                                // the host has all writes before number rx_seq
@@ -182,7 +183,7 @@ module ku5_store #(
           2'd2: begin
             rx_pop <= 1'b1; sectors <= rx_lba;
             if (!have || !id_same) begin
-              have <= 1'b1; disk_id <= rx_fl; q_head <= '0; q_tail <= '0; send_q <= '0; old_q <= '0; asked <= 1'b0; st <= S_CLEAR;
+              have <= 1'b1; disk_id <= rx_fl; q_head <= n_start; q_tail <= n_start; send_q <= n_start; old_q <= n_start; asked <= 1'b0; st <= S_CLEAR;
             end
           end
           default: if (!tx_full && !tx_push) begin job <= J_LOOK; c_lba <= rx_lba; st <= S_RD; end
