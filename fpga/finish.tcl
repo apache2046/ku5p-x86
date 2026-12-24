@@ -1,0 +1,11 @@
+# finish.tcl - reports and bitstream of the routed design in memory (route_trial.tcl, lastmile.tcl)
+report_paths "${outdir}/route_paths.rpt"
+report_design_analysis -congestion -file "${outdir}/congestion.rpt"
+report_utilization -file "${outdir}/route_util.rpt"
+report_utilization -hierarchical -hierarchical_depth 3 -file "${outdir}/route_hier.rpt"
+report_timing_summary -delay_type min_max -report_unconstrained -max_paths 20 -file "${outdir}/route_timing.rpt"
+report_bus_skew -file "${outdir}/bus_skew.rpt"
+puts [format ">>> [clock format [clock seconds]] FINAL POST-ROUTE TIMING: WNS=%+.3f ns  WHS=%+.3f ns" [wns_now] [whs_now]]
+set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]
+write_bitstream -force "${outdir}/ku5p_x86_pc_soc.bit"
+puts ">>> [clock format [clock seconds]] BITSTREAM READY: ${outdir}/ku5p_x86_pc_soc.bit"

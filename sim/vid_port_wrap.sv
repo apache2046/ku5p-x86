@@ -12,6 +12,8 @@ module vid_port_wrap (
   input  logic ov_go, input logic [17:0] ov_line, input logic [8:0] ov_beats, input logic ov_bank, output logic ov_wr,
   input  logic fw_v, input logic [18:0] fw_line, input logic [255:0] fw_d, output logic fw_rdy,
   input  logic fr_go, input logic [18:0] fr_line, input logic [7:0] fr_n, output logic fr_v, output logic [6:0] fr_i, output logic [255:0] fr_d, input logic fr_rdy,
+  // the disk store (soc/net/ku5_store.sv), in the clock of the memory controller
+  input  logic k_valid, k_wr, input logic [25:0] k_addr, input logic [255:0] k_data, output logic k_ready, kd_valid, output logic [255:0] kd_data,
   // controller
   output logic [28:0] app_addr, output logic [2:0] app_cmd, output logic app_en, output logic [255:0] app_wdf_data, output logic app_wdf_end,
   output logic [31:0] app_wdf_mask, output logic app_wdf_wren, input logic [255:0] app_rd_data, input logic app_rd_data_valid, app_rdy, app_wdf_rdy

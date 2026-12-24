@@ -5,6 +5,8 @@ module vid_scaler_wrap (
   output logic [10:0] hdmi_x, output logic [9:0] hdmi_y, output logic hdmi_de, hdmi_hs, hdmi_vs, output logic [23:0] hdmi_rgb,
   output logic [63:0] scaler_info, output logic [31:0] frame_crc, lost,
   input  logic vm_go, input logic [18:0] vm_row, input logic [7:0] vm_be, input logic [63:0] vm_wd, output logic vm_room,
+  // the disk store (soc/net/ku5_store.sv), in the clock of the memory controller
+  input  logic k_valid, k_wr, input logic [25:0] k_addr, input logic [255:0] k_data, output logic k_ready, kd_valid, output logic [255:0] kd_data,
   output logic [28:0] app_addr, output logic [2:0] app_cmd, output logic app_en, output logic [255:0] app_wdf_data, output logic app_wdf_end,
   output logic [31:0] app_wdf_mask, output logic app_wdf_wren, input logic [255:0] app_rd_data, input logic app_rd_data_valid, app_rdy, app_wdf_rdy
 );
