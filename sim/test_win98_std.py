@@ -7871,13 +7871,124 @@ idtr:
     print(f"  PASS  [W41] REP INS / OUTS with {regs['ECX']} interrupts, {regs['EBX']} of them between two elements: ECX, address and accesses agree")
 
 
+# ============================================================================
+# [W40] PUSHFD shortly behind CLI, STI and POPFD: it waits for the head of the ROB (IQ_ALU2, alu2_head_q) and has to store their IF, not the older one.
+# Loads that miss and divisions keep the head back; 0 to 6 instructions between the two; six times each (decoder, then micro-op cache).
+# ============================================================================
+def test_w40_pushf_behind_flag_writers():
+    import random
+    blocks, MASK = [], 0xAD5                                             # OF IF SF ZF AF PF CF
+    for v in range(60):
+        rng = random.Random(4000 + v); fl = rng.getrandbits(12) & MASK
+        L, want, depth = [f"push dword 0x{fl | 2:x}", "popfd"], [], 0
+        slow = [f"mov ecx, [0x{0x40000 + 0x1040 * v + 64 * k:x}]" for k in range(8)]
+        fill = ["nop", "mov ebx, 5", "lea esi, [esi + 3]", "mov edi, [0x30000]", "movzx ebx, bl", "lea ecx, [ecx + ebx]", "bswap ebx"]
+        for _ in range(rng.randint(2, 5)):
+            if rng.random() < 0.6: L.append(slow.pop())
+            k = rng.randrange(3)
+            if k == 0: L.append("cli"); fl &= ~0x200
+            elif k == 1: L.append("sti"); fl |= 0x200
+            else: fl = rng.getrandbits(12) & MASK; L += [f"push dword 0x{fl | 2:x}", "popfd"]
+            L += [rng.choice(fill) for _ in range(rng.choice([0, 0, 1, 2, 3, 6]))]
+            for _ in range(rng.choice([1, 1, 2])): L.append("pushfd"); want.append(fl)
+        checks = "".join(f"""
+    pop eax
+    and eax, 0x{MASK:x}
+    cmp eax, 0x{w:x}
+    jne fail""" for w in reversed(want))
+        blocks.append(f"""
+    mov dword [0x30000], 6
+.v{v}:
+    """ + "\n    ".join(L) + checks + f"""
+    dec dword [0x30000]
+    jnz .v{v}
+    inc dword [0x30004]""")
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    mov dword [0x30004], 0
+""" + "\n".join(blocks) + r"""
+    cli
+    xor edx, edx
+    mov eax, 0xCAFE0040
+    EXIT_OK
+fail:
+    cli
+    mov edx, [0x30004]
+    or  edx, 0x4000
+    mov eax, 0xDEAD0040
+    EXIT_OK
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw 23
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w40_pushf", asm, max_cycles=400000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0040, f"W40 failed (edx: 4000h + variant): {regs}\n{out}"
+    print("  PASS  [W40] PUSHFD behind CLI, STI and POPFD stores the new IF")
+
+
+# ============================================================================
+# [W42] A device read of two doublewords (FLD m64, MOVQ, one that crosses a doubleword) is made once, also when ordinary loads get their addresses at the moment
+# the first doubleword arrives: one of them went in between, its end ended the read, and the read began again (up to seven times).
+# ============================================================================
+def test_w42_wide_device_read_once():
+    READS = {"fld": "fld qword [0xE1008200]\n    fstp st0", "movq": "movq mm0, [0xE1008200]\n    emms", "crossing": "mov eax, [0xE10081FE]", "single": "mov eax, [0xE1008200]"}
+    n = 0
+    for name, rd in READS.items():
+        body = ""
+        for step in range(8):                                            # the loads behind it get their addresses later and later
+            body += "\n    " + rd.split("\n")[0] + "\n" + "".join("    imul ebx, ebx, 1\n" * (step % 4) + "    mov edx, [esi+ebx*4]\n" * (1 + step // 4) for _ in range(12)) + "\n".join(rd.split("\n")[1:]) + "\n    xor eax, eax\n    cpuid\n    mov ebx, 1\n    mov esi, 0x30000\n"
+        asm = PM32_PROLOG + """
+start:
+    ENTER_PM32
+    fninit
+    mov esi, 0x30000
+    mov ecx, 256
+.w: mov [esi+ecx*4-4], ecx
+    dec ecx
+    jnz .w
+    mov dword [0xE0000040], 0
+    mov eax, [0xE0000040]
+    xor eax, eax
+    cpuid
+    mov esi, 0x30000
+    mov ebx, 1
+""" + body + """
+    mov edx, [0xE0000040]
+    mov eax, 0xCAFE0042
+    EXIT_OK
+align 8
+gdt:
+    dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+        for seed in (1, 3, 4):
+            regs, _, out = run_asm("w42_" + name, asm, max_cycles=200000, extra_args=["--card", str(seed)])
+            e = int(re.search(r"effects=(\d+)", out)[1]); n += 8
+            assert regs["EAX"] == 0xCAFE0042 and e == 8 and regs["EDX"] == 8, f"W42 {name}, card {seed}: 8 reads, the register was read {e} times: {regs}"
+    print(f"  PASS  [W42] {n} device reads of one and two doublewords, each made once")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W41) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W42) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -7919,7 +8030,9 @@ def main():
     test_w39_rep_under_single_step()
     test_w40_rep_io_blocks()
     test_w41_rep_io_interrupts()
-    print("=== ALL 41/41 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w40_pushf_behind_flag_writers()
+    test_w42_wide_device_read_once()
+    print("=== ALL 42/42 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

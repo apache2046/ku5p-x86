@@ -120,7 +120,9 @@ module bpu (
 
   // 1-Cycle-Ahead Pre-Fetch BRAM TAGE/SC/Loop Launch (from UC_F1 or D1)
   input  logic                               pre_en,
-  input  logic [31:0]                        pre_pc,
+  input  logic [31:0]                        pre_pc,         // (tags, tables without a history; without a micro-op cache hit any address)
+  input  x86_k62_pkg::bpu_x_t                pre_xa,         // bpu_x(pre_pc) = pre_xa | pre_xb: what the indices need of it, ready with the hit of the micro-op cache
+  input  x86_k62_pkg::bpu_x_t                pre_xb,
 
   // D2a / UC_F2 Decode-Time Exact Prediction & FTB Training
   input  logic                               d_br_valid,
@@ -143,7 +145,13 @@ module bpu (
   output logic                               d_pred_taken,
   output logic [31:0]                        d_pred_target,
   output logic [31:0]                        d_tgt_taken,    // the target if it is taken (does not wait for the direction)
-  output logic                               d_override,
+  // The direction in two parts: d_pred_taken = d_dir_known ? d_dir_val : d_dir_cnt. d_dir_cnt (counters of the tables) comes last, so fetch makes everything for both
+  // directions and chooses with by_dir. The branch changes the way of the fetch: d_ovr_tkn if it is taken, d_ovr_not if it is not
+  output logic                               d_dir_known,
+  output logic                               d_dir_val,
+  output logic                               d_dir_cnt,
+  output logic                               d_ovr_tkn,
+  output logic                               d_ovr_not,
   output logic [x86_k62_pkg::BR_TAG_BITS-1:0] d_br_tag,
 
   // EX Branch Resolution & Training (from Port 0 ALU0 registered br_res_q)
@@ -464,7 +472,8 @@ module bpu (
                                   ? {phr[PHR_BITS-2:0], d_f1_pbit} : phr;
 
   // 64-entry RAM64M LHT read w/ exact 1-entry forwarding bypass (fixes tight-loop SC train/predict mismatch!)
-  wire [5:0] pre_lh_idx    = pre_pc[5:0]   ^ pre_pc[11:6];
+  wire bpu_x_t pre_x       = pre_xa | pre_xb;
+  wire [5:0] pre_lh_idx    = pre_x.l;                             // pre_pc[5:0] ^ pre_pc[11:6]
   wire [5:0] d_lh_idx      = d_br_pc[5:0]  ^ d_br_pc[11:6];
   wire [5:0] ex_lh_idx     = ex_br_pc[5:0] ^ ex_br_pc[11:6];
   wire [7:0] pre_lhist_raw = lht_mem[pre_lh_idx];
@@ -475,29 +484,40 @@ module bpu (
                                ? {d_lhist_raw[6:0], d_f1_pred_taken}
                                : pre_lhist_raw;
 
+  // Indices: XOR sum of the address (bpu_x) ^ index of address 0 with the histories. The parts of the histories are nets of their own (keep): in one long XOR synthesis puts
+  // the late address anywhere, two LUTs before the end for table 6.
+  (* keep = "true" *) wire [TAGE_BITS-1:0] ph_idx1 = fold_idx1(32'd0, pre_ghr, pre_phr);
+  (* keep = "true" *) wire [TAGE_BITS-1:0] ph_idx2 = fold_idx2(32'd0, pre_ghr, pre_phr);
+  (* keep = "true" *) wire [TAGE_BITS-1:0] ph_idx3 = fold_idx3(32'd0, pre_ghr, pre_phr);
+  (* keep = "true" *) wire [TAGE_BITS-1:0] ph_idx4 = fold_idx4(32'd0, pre_ghr, pre_phr);
+  (* keep = "true" *) wire [TAGE_BITS-1:0] ph_idx5 = fold_idx5(32'd0, pre_ghr, pre_phr);
+  (* keep = "true" *) wire [TAGE_BITS-1:0] ph_idx6 = fold_idx6(32'd0, pre_ghr, pre_phr);
+  (* keep = "true" *) wire [8:0] ph_i1_idx = itb1_idx(32'd0, pre_ghr, pre_phr);
+  (* keep = "true" *) wire [8:0] ph_i2_idx = itb2_idx(32'd0, pre_ghr, pre_phr);
+  (* keep = "true" *) wire [8:0] ph_i3_idx = itb3_idx(32'd0, pre_ghr, pre_phr);
   wire [PHT_BITS-1:0]  pa_idx0   = bim_hash(pre_pc);
-  wire [TAGE_BITS-1:0] pa_idx1   = fold_idx1(pre_pc, pre_ghr, pre_phr);
+  wire [TAGE_BITS-1:0] pa_idx1   = pre_x.t ^ ph_idx1;
   wire [TAG_W-1:0]     pa_tag1   = fold_tag1(pre_pc, pre_ghr, pre_phr);
-  wire [TAGE_BITS-1:0] pa_idx2   = fold_idx2(pre_pc, pre_ghr, pre_phr);
+  wire [TAGE_BITS-1:0] pa_idx2   = pre_x.t ^ ph_idx2;
   wire [TAG_W-1:0]     pa_tag2   = fold_tag2(pre_pc, pre_ghr, pre_phr);
-  wire [TAGE_BITS-1:0] pa_idx3   = fold_idx3(pre_pc, pre_ghr, pre_phr);
+  wire [TAGE_BITS-1:0] pa_idx3   = pre_x.t ^ ph_idx3;
   wire [TAG_W-1:0]     pa_tag3   = fold_tag3(pre_pc, pre_ghr, pre_phr);
-  wire [TAGE_BITS-1:0] pa_idx4   = fold_idx4(pre_pc, pre_ghr, pre_phr);
+  wire [TAGE_BITS-1:0] pa_idx4   = pre_x.t ^ ph_idx4;
   wire [TAG_W-1:0]     pa_tag4   = fold_tag4(pre_pc, pre_ghr, pre_phr);
-  wire [TAGE_BITS-1:0] pa_idx5   = fold_idx5(pre_pc, pre_ghr, pre_phr);
+  wire [TAGE_BITS-1:0] pa_idx5   = pre_x.t ^ ph_idx5;
   wire [TAG_W-1:0]     pa_tag5   = fold_tag5(pre_pc, pre_ghr, pre_phr);
-  wire [TAGE_BITS-1:0] pa_idx6   = fold_idx6(pre_pc, pre_ghr, pre_phr);
+  wire [TAGE_BITS-1:0] pa_idx6   = pre_x.t ^ ph_idx6;
   wire [TAG_W-1:0]     pa_tag6   = fold_tag6(pre_pc, pre_ghr, pre_phr);
-  wire [SC_BITS-1:0]   pa_scl1   = sc_loc1_idx(pre_pc, pre_lhist);
-  wire [SC_BITS-1:0]   pa_scl2   = sc_glo_idx(pre_pc, pre_ghr);
-  wire [SC_BITS-1:0]   pa_scb    = sc_bias_idx(pre_pc, pre_ghr);
-  wire [LOOP_BITS-1:0] pa_lidx   = loop_idx(pre_pc);
+  wire [SC_BITS-1:0]   pa_scl1   = {pre_x.s, 5'd0} ^ sc_loc1_idx(32'd0, pre_lhist);
+  wire [SC_BITS-1:0]   pa_scl2   = pre_x.g         ^ sc_glo_idx(32'd0, pre_ghr);
+  wire [SC_BITS-1:0]   pa_scb    = {pre_x.b, 2'd0} ^ sc_bias_idx(32'd0, pre_ghr);
+  wire [LOOP_BITS-1:0] pa_lidx   = pre_x.l;                       // loop_idx(pre_pc)
   wire [9:0]           pa_i0_idx = itb0_idx(pre_pc);
-  wire [8:0]           pa_i1_idx = itb1_idx(pre_pc, pre_ghr, pre_phr);
+  wire [8:0]           pa_i1_idx = pre_x.b ^ ph_i1_idx;
   wire [12:0]          pa_i1_tag = itb1_tag(pre_pc, pre_ghr, pre_phr);
-  wire [8:0]           pa_i2_idx = itb2_idx(pre_pc, pre_ghr, pre_phr);
+  wire [8:0]           pa_i2_idx = pre_x.b ^ ph_i2_idx;
   wire [12:0]          pa_i2_tag = itb2_tag(pre_pc, pre_ghr, pre_phr);
-  wire [8:0]           pa_i3_idx = itb3_idx(pre_pc, pre_ghr, pre_phr);
+  wire [8:0]           pa_i3_idx = pre_x.b ^ ph_i3_idx;
   wire [12:0]          pa_i3_tag = itb3_tag(pre_pc, pre_ghr, pre_phr);
 
   // Registered tags aligned with 1-cycle BRAM Port-A read outputs!
@@ -759,7 +779,10 @@ module bpu (
   wire                 d_loop_use  = d_loop_hit && (d_l_conf >= 3'd3) && (d_l_past >= 10'd2);
   wire                 d_loop_pred = (d_l_spec == d_l_past) ? !d_l_dir : d_l_dir;
 
-  wire d_cond_taken = d_loop_use ? d_loop_pred : d_tage_sc_final;
+  wire d_uncond      = d_is_ret || d_is_ind || !d_is_cond;
+  assign d_dir_known = d_uncond || d_loop_use;
+  assign d_dir_val   = d_uncond || d_loop_pred;
+  assign d_dir_cnt   = d_tage_sc_final;
 
   // 4-Level Tagged BRAM ITTAGE lookup (pure BRAM OREGs -> 13-bit tag compare!)
   wire        d_i3_hit   = (d_i3_e_q[44:32] == d_i3_tag_q);
@@ -800,18 +823,10 @@ module bpu (
   wire        d_ind_match    = d_i3_hit ? d_i3_match : d_i2_hit ? d_i2_match : d_i1_hit ? d_i1_match : d_is_ret ? d_ras_match : d_i0_match;
   wire        d_tgt_match    = (d_is_ret || d_is_ind) ? d_ind_match : d_dir_match;
 
-  always_comb begin
-    d_pred_taken  = (d_is_ret || d_is_ind || !d_is_cond) ? 1'b1 : d_cond_taken;
-    d_pred_target = d_pred_taken ? d_tgt_if_taken : d_next_pc;
-
-    if (!d_br_valid) begin
-      d_override = 1'b0;
-    end else if (d_pred_taken) begin
-      d_override = !(d_f1_pred_taken && d_tgt_match);
-    end else begin
-      d_override = d_f1_pred_taken;
-    end
-  end
+  assign d_pred_taken  = d_dir_known ? d_dir_val : d_dir_cnt;
+  assign d_pred_target = d_pred_taken ? d_tgt_if_taken : d_next_pc;
+  assign d_ovr_tkn     = d_br_valid && !(d_f1_pred_taken && d_tgt_match);
+  assign d_ovr_not     = d_br_valid && d_f1_pred_taken;
 
   // --------------------------------------------------------------------------
   // 9. Port-B TAGE + SC + Loop Combinational Update Logic (tr_wr_phase / u_age_phase)
@@ -1116,7 +1131,7 @@ module bpu (
   end
 
   // Control FFs, BRAM-Tag Alignment, Training FIFO, Idle u-Aging & Circular Stack RAS
-  wire d_pbit = d_br_pc[2] ^ d_br_pc[4] ^ d_pred_target[2] ^ d_pred_target[4];
+  wire d_pbit = d_br_pc[2] ^ d_br_pc[4] ^ d_tgt_if_taken[2] ^ d_tgt_if_taken[4];   // (looked at only if the branch is taken)
 
   always_ff @(posedge clk) begin
     if (rst) begin

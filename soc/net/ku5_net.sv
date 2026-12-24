@@ -2,15 +2,22 @@
 // ku5_net.sv — the network side of the link to the host (gmii_clk, 125 or 25 MHz): Ethernet with CRC, ARP, IPv4/UDP, version 2 of the protocol.
 //
 // Every packet: 42 bytes Ethernet/IPv4/UDP, then 'K''U''5''P', type, sub, seq (16), lba (32), flags (32), little-endian; then the data.
-//   from the host   05 disk       lba = sectors, flags = number of the disk (another number: everything about the old one is forgotten)
+//   from the host   05 disk       lba = sectors, flags = number of the disk (another number: everything about the old one is forgotten); sub 1: the host
+//                                 has a CD-ROM drive for the PC, too
 //                   06 piece      1 KB for the sectors lba, lba + 1; sub 1: may take the place of others; flags = disk number (low half) : writes the host has
+//                                 (lba bit 27 set, a sector of the CD-ROM drive: number of the medium in the low half, the other one does not matter)
 //                   07 written    the host has all writes before number seq; flags as above
 //                   12 input      seq: one more than in the last state; 24 bytes: dx dy (16, right and up) dz buttons (bit 7: these are valid) n x 0 and 16 key bytes
+//                   13 CD answer  seq = number of the command, lba = first sector of its data (bit 27 set; clear: the PC sends the data, they are dropped);
+//                                 12 bytes: status (0 good, 2 CHECK CONDITION) sense key, ASC, ASCQ, bytes of data (32), number of the medium (16), 0 (16)
 //                   40 question   answered with 41
 //                   42 look       512 bytes of the DDR4 from line lba
 //   to the host     01 wanted     the PC waits for sector lba; sub 2 (the version), flags = disk number : first write the host has not confirmed
+//                                 (lba bit 27 set: disk number : number of the medium)
 //                   03 write      number seq, sector lba, 512 bytes
 //                   20 console    sub characters
+//                   21 CD command seq = its number, until the answer is here; sub 2, or 3: the drive was reset since the command before; 16 bytes: the
+//                                 packet (12), byte count limit (16), number of the medium in the last answer (16)
 //                   41 state      seq = input packet taken last, 64 bytes (ku5_link.sv); after every input packet and every question
 //                   43 looked     512 bytes
 // The host is whoever sent the last good packet.
@@ -44,7 +51,8 @@ endmodule
 module ku5_net #(
   parameter logic [47:0] FPGA_MAC = 48'h02_4B_55_35_50_86,
   parameter logic [31:0] FPGA_IP  = 32'h0A_0A_17_F6,                 // 10.10.23.246
-  parameter logic [15:0] UDP_PORT = 16'd8650
+  parameter logic [15:0] UDP_PORT = 16'd8650,
+  parameter int          CD_AGAIN = 18                                // the command for the CD-ROM drive is repeated after 2^18 clocks (2 ms)
 ) (
   input  logic         gmii_clk, gmii_rst,
   input  logic         gmii_rx_dv, gmii_rx_valid, gmii_rx_er, input logic [7:0] gmii_rxd,
@@ -62,6 +70,8 @@ module ku5_net #(
   output logic         in_req, output logic [191:0] in_d, input logic in_ack_a,
   // ---- state: st_req until st_ack comes back, st_d stands then ----
   output logic         st_req, input logic [1:0] st_ack_a, input logic [479:0] st_d,        // (an answer from each of the two other clocks)
+  // ---- CD-ROM drive (pc_atapi_cd.sv): the command stands from cd_req until cd_busy is gone, the answer from cd_ans until cd_req is gone ----
+  input  logic         cd_req_a, input logic [120:0] cd_c, output logic cd_busy, cd_ans, output logic [59:0] cd_a, output logic [15:0] cd_med,
   // ---- console characters ----
   input  logic         con_v, input logic [7:0] con_d, output logic con_pop,
 
@@ -100,6 +110,7 @@ module ku5_net #(
   logic [15:0]  in_no;                               // input packet taken last: only the next one is taken
   (* ASYNC_REG = "TRUE" *) logic [1:0] in_ack_s, st_a0, st_a1;
   wire          st_up = st_a1[0] && st_a1[1], st_down = !st_a1[0] && !st_a1[1];
+  (* ASYNC_REG = "TRUE" *) logic [2:0] cd_req_s;
   wire          in_busy = in_req || in_ack_s[1];
   wire  [11:0]  po = rp - 12'd58;                    // place in the data
 
@@ -124,6 +135,7 @@ module ku5_net #(
     rg_we <= 1'b0; in_ack_s <= {in_ack_s[0], in_ack_a}; st_a0 <= st_ack_a; st_a1 <= st_a0;
     if (tx_go && tp_nx == P_ARP)   arp_due <= 1'b0;
     if (tx_go && tp_nx == P_STATE) q_due   <= 1'b0;
+    cd_req_s <= {cd_req_s[1:0], cd_req_a}; if (!cd_req_s[2]) cd_ans <= 1'b0;
     if (in_req && in_ack_s[1]) begin in_req <= 1'b0; in_no <= in_no + 16'd1; q_due <= 1'b1; end       // taken: tell the host
 
     if (!gmii_rx_dv) begin
@@ -134,6 +146,9 @@ module ku5_net #(
         n_ok <= n_ok + 8'd1; h_mac <= r_mac; h_ip <= r_ip; link <= 1'b1;
         if (rq_push && rq_full || r_type == 8'h06 && !r_store) n_full <= n_full + 16'd1;
         if (r_type == 8'h40) q_due <= 1'b1;
+        if (r_type == 8'h13 && cd_req_s[2] && !cd_ans && r_seq[7:0] == cd_c[119:112] && rp == 12'd74) begin      // (byte n of its data is at acc[128 + 8n])
+          cd_ans <= 1'b1; cd_a <= {acc[129], !r_lba[27], acc[139:136], r_lba[26:0], acc[186:160]}; cd_med <= acc[207:192];
+        end
         if (r_type == 8'h12) begin
           if (r_seq != in_no + 16'd1) q_due <= 1'b1;                 // (taken already: the answer was lost; or a new host: it learns the number)
           else if (r_input && rp == 12'd86) in_req <= 1'b1;
@@ -187,13 +202,13 @@ module ku5_net #(
       endcase
     end
     if (gmii_rst) begin
-      rs <= R_WAIT; link <= 1'b0; arp_due <= 1'b0; q_due <= 1'b0; in_req <= 1'b0; in_no <= '0; h_mac <= '1; h_ip <= '1; n_ok <= '0; n_crc <= '0; n_full <= '0;
+      rs <= R_WAIT; link <= 1'b0; arp_due <= 1'b0; q_due <= 1'b0; in_req <= 1'b0; in_no <= '0; cd_ans <= 1'b0; cd_med <= '0; h_mac <= '1; h_ip <= '1; n_ok <= '0; n_crc <= '0; n_full <= '0;
       ok <= 1'b0; bc_us <= 1'b0; is_ip <= 1'b0; is_arp <= 1'b0; r_store <= 1'b0; r_input <= 1'b0; rcrc <= '1; rp <= '0;
     end
   end
 
   // --------------------------------------------------------------------------
-  // Packets out: 8 with 512 bytes each from the disk store, the state, the console, ARP answers
+  // Packets out: 8 with 512 bytes each from the disk store, the state, the command for the CD-ROM drive, the console, ARP answers
   // --------------------------------------------------------------------------
   (* ram_style = "block" *) logic [255:0] obuf [0:127];
   logic [2:0]   tq_wa, tq_ra; logic tq_v, tq_pop; logic [1:0] t_kind; logic [27:0] t_lba; logic [15:0] t_seq; logic [31:0] t_fl;
@@ -204,20 +219,22 @@ module ku5_net #(
                                    .rclk(gmii_clk), .rrst(gmii_rst), .pop(tq_pop), .rv(tq_v), .rd({t_kind, t_lba, t_seq, t_fl}), .ra(tq_ra));
 
   typedef enum logic [2:0] { T_IDLE, T_PRE, T_BODY, T_FCS, T_GAP } ts_t;
-  typedef enum logic [1:0] { P_ARP, P_STATE, P_DISK, P_CON } tp_t;
+  typedef enum logic [2:0] { P_ARP, P_STATE, P_CD, P_DISK, P_CON } tp_t;
   ts_t          ts; tp_t tp, tp_nx;
   logic [10:0]  tn, tend;                            // byte of the frame, its length
   logic [3:0]   tk;
   logic [31:0]  tcrc;
   logic [15:0]  ip_id;
   logic [7:0]   con_buf [0:31]; logic [5:0] con_n; logic [17:0] con_t; logic con_due;
+  logic         cd_due; logic [CD_AGAIN-1:0] cd_t;   // the command is to be sent (again)
+  wire          cd_go = cd_req_s[2] && cd_due && !cd_ans;
   logic         tx_go;
-  assign tx_go = (ts == T_IDLE) && (arp_due || (link && (st_up || tq_v || con_due)));
-  assign tp_nx = arp_due ? P_ARP : st_up ? P_STATE : (tq_v && !(con_due && tp == P_DISK)) ? P_DISK : P_CON;      // (the console after a sector at the latest)
+  assign tx_go = (ts == T_IDLE) && (arp_due || (link && (st_up || cd_go || tq_v || con_due)));
+  assign tp_nx = arp_due ? P_ARP : st_up ? P_STATE : cd_go ? P_CD : (tq_v && !(con_due && tp == P_DISK)) ? P_DISK : P_CON;      // (the console after a sector at the latest)
 
   // state: asked for with a level, the registers stand while the answer is up
   wire          st_free = !st_req && st_down;
-  wire [15:0]   udp_len = 16'd24 + ((tp == P_STATE) ? 16'd64 : (tp == P_CON) ? 16'(con_n) : (t_kind == 2'd0) ? 16'd0 : 16'd512);
+  wire [15:0]   udp_len = 16'd24 + ((tp == P_STATE) ? 16'd64 : (tp == P_CD) ? 16'd16 : (tp == P_CON) ? 16'(con_n) : (t_kind == 2'd0) ? 16'd0 : 16'd512);
   wire [15:0]   ip_len  = udp_len + 16'd20;
   logic [15:0]  ip_sum;
   always_comb begin
@@ -227,10 +244,11 @@ module ku5_net #(
   end
   wire [335:0] ip_head  = {h_mac, FPGA_MAC, 16'h0800, 16'h4500, ip_len, ip_id, 16'h4000, 16'h4011, ip_sum, FPGA_IP, h_ip, UDP_PORT, UDP_PORT, udp_len, 16'h0000};
   wire [335:0] arp_head = {arp_mac, FPGA_MAC, 16'h0806, 16'h0001, 16'h0800, 16'h0604, 16'h0002, FPGA_MAC, FPGA_IP, arp_mac, arp_ip};
-  wire [7:0]   k_type   = (tp == P_STATE) ? 8'h41 : (tp == P_CON) ? 8'h20 : (t_kind == 2'd0) ? 8'h01 : (t_kind == 2'd1) ? 8'h03 : 8'h43;
-  wire [7:0]   k_sub    = (tp == P_CON) ? {2'd0, con_n} : 8'd2;
-  wire [95:0]  k_head   = {(tp == P_DISK) ? t_fl : 32'd0, 4'd0, (tp == P_DISK) ? t_lba : 28'd0, (tp == P_DISK) ? t_seq : in_no, k_sub, k_type};       // (bytes 46 .. 57, the first one lowest)
+  wire [7:0]   k_type   = (tp == P_STATE) ? 8'h41 : (tp == P_CD) ? 8'h21 : (tp == P_CON) ? 8'h20 : (t_kind == 2'd0) ? 8'h01 : (t_kind == 2'd1) ? 8'h03 : 8'h43;
+  wire [7:0]   k_sub    = (tp == P_CON) ? {2'd0, con_n} : {7'd1, tp == P_CD && cd_c[120]};
+  wire [95:0]  k_head   = {(tp == P_DISK) ? t_fl : 32'd0, 4'd0, (tp == P_DISK) ? t_lba : 28'd0, (tp == P_DISK) ? t_seq : (tp == P_CD) ? {8'd0, cd_c[119:112]} : in_no, k_sub, k_type};       // (bytes 46 .. 57, the first one lowest)
   wire [511:0] st_all   = {st_d, n_full, n_crc};                      // (the first bytes lowest)
+  wire [127:0] cd_all   = {cd_med, cd_c[111:0]};
   wire [10:0]  dn       = tn - 11'd58;
   logic [7:0]  tb;
   always_comb begin
@@ -241,6 +259,7 @@ module ku5_net #(
       else if (tn < 11'd58) tb = k_head[8*4'(4'(tn) - 4'd14) +: 8];
       else case (tp)
         P_STATE: tb = st_all[8*dn[5:0] +: 8];
+        P_CD:    tb = cd_all[8*dn[3:0] +: 8];
         P_CON:   tb = (dn < 11'(con_n)) ? con_buf[dn[4:0]] : 8'h00;
         default: tb = (t_kind == 2'd0) ? 8'h00 : osh[7:0];
       endcase
@@ -251,6 +270,8 @@ module ku5_net #(
   assign con_pop = con_v && !con_due && !(ts != T_IDLE && tp == P_CON);
   always_ff @(posedge gmii_clk) begin
     tq_pop <= 1'b0;
+    cd_busy <= cd_req_s[2] || (ts != T_IDLE && tp == P_CD); cd_t <= cd_t + 1'b1;
+    if (!cd_req_s[2] || (&cd_t)) cd_due <= 1'b1; else if (tx_go && tp_nx == P_CD) begin cd_due <= 1'b0; cd_t <= '0; end
     if (q_due && st_free && !(ts != T_IDLE && tp == P_STATE)) st_req <= 1'b1;
     if (con_pop) begin con_buf[con_n[4:0]] <= con_d; con_n <= con_n + 6'd1; con_t <= '0; con_due <= (con_n == 6'd31) || (con_d == 8'h0A); end
     else if (con_n != 0 && !con_due) begin con_t <= con_t + 18'd1; if (&con_t) con_due <= 1'b1; end            // (2 ms without a character)
@@ -259,7 +280,7 @@ module ku5_net #(
         gmii_tx_en <= 1'b0; gmii_txd <= 8'h00; tk <= '0; ol <= '0;
         if (tx_go) begin
           tp <= tp_nx; ts <= T_PRE; ip_id <= ip_id + 16'd1;
-          case (tp_nx) P_ARP: tend <= 11'd60; P_STATE: tend <= 11'd122; P_CON: tend <= (con_n < 6'd2) ? 11'd60 : 11'd58 + 11'(con_n); default: tend <= (t_kind == 2'd0) ? 11'd60 : 11'd570; endcase
+          case (tp_nx) P_ARP: tend <= 11'd60; P_STATE: tend <= 11'd122; P_CD: tend <= 11'd74; P_CON: tend <= (con_n < 6'd2) ? 11'd60 : 11'd58 + 11'(con_n); default: tend <= (t_kind == 2'd0) ? 11'd60 : 11'd570; endcase
         end
       end
       T_PRE: begin

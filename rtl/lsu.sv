@@ -1301,7 +1301,10 @@ module lsu (
       end
       dev_fire_q       <= 1'b0;
       dev_st_q         <= dev_st_c;
+      // (place and data of the store that leaves are taken along in every clock, last_st_v says whether there was one)
       last_st_v        <= 1'b0;
+      last_sq_h_q      <= sq_h;
+      last_st_wdata    <= sq[sq_h].wdata;
       // Page-crossing stores keep the acknowledged path (their second half may leave the LFB window)
       // (once, a clock after the address has come: the windows do not move while stores wait)
       if (viol_chk_v_q) begin
@@ -1403,6 +1406,13 @@ module lsu (
         end
       end
 
+      // A part of a load that is not the last one: kept whether it hits or not. s1_final_raw changes only the doubleword of this part, and a part that has
+      // missed is read again before the next one, so the late hit of the L1D does not have to reach 96 clock enables.
+      if (s1_valid && (s1_beat != s1_max_beat)) mb_accum <= s1_final_raw;
+`ifdef SIMULATION
+      if (s1_valid && (s1_beat != s1_max_beat) && mb_active && (mb_lq_idx != s1_lq_idx)) $fatal(1, "lsu: parts of two loads are collected at the same time");
+`endif
+
       // 2. Complete S1 Load -> Latch S2 Integer WB (only reset 1-bit valid -> kills /R fanout!)
       s2_ld_wb_q.valid <= 1'b0;
       if (s1_valid) begin
@@ -1431,7 +1441,6 @@ module lsu (
             mb_max_beat    <= s1_max_beat;
             mb_word_addr_q <= mb_next_w;
             mb_hi_p1_q     <= mb_next_w[31:4] + 28'd1;
-            mb_accum       <= s1_final_raw;
           end
         end else if (!s1_is_mmio_q && !l1d_refill_done) begin
           // Load missed L1D: park in miss_wait so HUM picker immediately serves younger LQ hits!
@@ -1491,6 +1500,10 @@ module lsu (
             s1_is_q64              <= 1'b0;
             s1_beat                <= mmio_ld_beat_q;
             s1_max_beat            <= mmio_ld_max_beat_q;
+            if (mmio_ld_beat_q != mmio_ld_max_beat_q) begin    // the next one is asked for now: no other load in between (its end would end the read, which would begin again)
+              mb_active <= 1'b1;
+              mb_lq_idx <= mmio_ld_lq_q;
+            end
             s1_is_fp               <= lq[mmio_ld_lq_q].is_fp;
             s1_width               <= lq[mmio_ld_lq_q].width;
             s1_cc                  <= lq[mmio_ld_lq_q].cc;
@@ -1563,8 +1576,6 @@ module lsu (
           sq_head          <= sq_head + 1'b1;
           // Shadow drained store for 1 cycle so concurrent S0->S1 load sees it + clears sq_older from pure FF!
           last_st_v        <= 1'b1;
-          last_sq_h_q      <= sq_h;
-          last_st_wdata    <= sq[sq_h].wdata;
         end
       end
 
