@@ -3,7 +3,7 @@
 // Core:     ku5p-x86 Superscalar OoO x86-32 + ext80 x87 + PIPT Paging MMU
 // Video:    S3 Trio64V+ 86C765 (PCI 0:2.0, 5333:8811, 1 MiB URAM288 VRAM, 64V1506.ROM)
 // Audio:    Sound Blaster 16 (0x220, IRQ5, DMA ch1/5) + OPL3 (0x388) + PC Speaker
-// Storage:  Primary ATA/IDE (0x1F0/3F6, IRQ14, 8/16/32-bit PIO) -> Unified Block Port
+// Storage:  Primary ATA/IDE (0x1F0/3F6, IRQ14, 8/16/32-bit PIO) -> Unified Block Port; slave: ATAPI CD-ROM drive, its commands go to the host
 // Input:    IBM 8042 PS/2 (IRQ1 KBD + IRQ12 MSE) w/ Built-in Device Responder +
 //           Dual Open-Drain Wired-AND (Virtual UDP/Sim HID + Physical J16 PS/2)
 // Firmware: Bochs ROM BIOS + PCI BIOS (boot0_pci_256.hex) + S3 VBIOS (64V1506_256.hex)
@@ -44,6 +44,15 @@ module pc_soc_top #(
   output logic [31:0] blk_buf_rdata,
   input  logic        blk_done,
   input  logic        blk_err,
+
+  // CD-ROM drive (slave of the primary channel, pc_atapi_cd.sv): the host has one; its commands and the answers. Its sectors have bit 27 of blk_lba set
+  input  logic         cd_on   = 1'b0,
+  output logic         cd_req,
+  output logic [120:0] cd_c,
+  input  logic         cd_busy = 1'b0,
+  input  logic         cd_ans  = 1'b0,
+  input  logic [59:0]  cd_a    = 60'd0,
+  output logic         cd_irq,
 
   // Keys and mouse movement for the virtual PS/2 devices (ku5_vhid.sv): in_req stands with a packet until in_ack (one clock)
   input  logic         in_req,
@@ -600,7 +609,8 @@ module pc_soc_top #(
     .blk_buf_raddr (blk_buf_raddr),
     .blk_buf_rdata (blk_buf_rdata),
     .blk_done      (blk_done),
-    .blk_err       (blk_err)
+    .blk_err       (blk_err),
+    .cd_on, .cd_req, .cd_c, .cd_busy, .cd_ans, .cd_a, .cd_irq
   );
 
   // ---- S3 Trio64V+ + PCI Bus 0 Bridge (shared cleanly between S3 I/O & MMIO) ----

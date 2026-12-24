@@ -5,6 +5,9 @@
 // READ/WRITE MULTIPLE (0xC4/C5/C6), VERIFY (0x40/41), SEEK/RECAL/DIAG/FLUSH.
 // Unified 512B sector-buffer backend compatible with BOTH Verilator COW disk
 // and pure-RTL Gigabit RGMII UDP Block Client.
+//
+// Slave position: an ATAPI CD-ROM drive while the host program has one (cd_on = 1, registers in pc_atapi_cd.sv), otherwise nobody (status 0). The
+// disk behaves the same in both cases. The drive uses the sector buffer and the data port of this module; its sectors have bit 27 of blk_lba set.
 // ============================================================================
 module pc_ata_ide (
   input  logic        clk,
@@ -35,7 +38,16 @@ module pc_ata_ide (
   input  logic [6:0]  blk_buf_raddr,
   output logic [31:0] blk_buf_rdata,
   input  logic        blk_done,
-  input  logic        blk_err
+  input  logic        blk_err,
+
+  // CD-ROM drive (slave): a command for the host program and its answer, see pc_atapi_cd.sv
+  input  logic         cd_on   = 1'b0,
+  output logic         cd_req,
+  output logic [120:0] cd_c,
+  input  logic         cd_busy = 1'b0,
+  input  logic         cd_ans  = 1'b0,
+  input  logic [59:0]  cd_a    = 60'd0,
+  output logic         cd_irq                  // its interrupt (for the state report)
 );
   // --------------------------------------------------------------------------
   // ATA Task File Registers
@@ -58,10 +70,12 @@ module pc_ata_ide (
   logic        irq_rearm_q;
 
   wire         slave_sel = reg_dev_head[4];
-  wire [7:0]   status_byte = slave_sel ? 8'h00 :
+  logic        cd_sel;                         // the slave is selected and there is a drive
+  logic [7:0]  cd_reg;                         // its register (0 without a drive)
+  wire [7:0]   status_byte = slave_sel ? cd_reg :
                              {st_bsy, st_drdy, 1'b0, 1'b1, st_drq, 1'b0, 1'b0, st_err};
 
-  assign irq = irq_q && !reg_dev_ctrl[1];
+  assign irq = (cd_sel ? cd_irq : irq_q) && !reg_dev_ctrl[1];
 
   // Dynamic CHS calculation: 16 heads, 63 sectors/track -> 1008 sectors/cyl
   // Compute cyls = min(disk_sectors / 1008, 16383) cleanly without division:
@@ -143,7 +157,13 @@ module pc_ata_ide (
   logic        is_multi_q;
   logic [7:0]  mult_rem_q;    // remaining sectors in current multiple-sector block
 
-  assign blk_lba = cur_lba_q;
+  logic        rd_req_q, wr_req_q;             // the disk wants a sector read, written
+  logic        cd_rd;                          // the drive wants one
+  logic [26:0] cd_sec;
+  wire         cd_go = cd_rd && cd_sel && !rd_req_q && !wr_req_q;
+  assign blk_rd_req = rd_req_q || cd_go;
+  assign blk_wr_req = wr_req_q;
+  assign blk_lba    = cd_go ? {1'b1, cd_sec} : cur_lba_q;
 
   // Compute starting LBA from Task File (either LBA28 or CHS)
   function automatic logic [27:0] calc_task_lba(
@@ -164,14 +184,23 @@ module pc_ata_ide (
     end
   endfunction
 
-  // IDENTIFY DEVICE (0xEC) 16-bit word generator (256 words)
+  // IDENTIFY DEVICE (0xEC) 16-bit word generator (256 words); cd: IDENTIFY PACKET DEVICE (0xA1) of the drive, only what is different
   function automatic logic [15:0] ident_word(
+    input logic        cd,
     input logic [7:0]  widx,
     input logic [15:0] cyls,
     input logic [31:0] chs_tot,
     input logic [27:0] lba_tot,
     input logic [7:0]  mcur
   );
+    if (cd)
+      case (widx)
+        8'd0:  return 16'h85C0;        // Packet device, CD-ROM, removable, DRQ within 50 us, 12 bytes
+        8'd1, 8'd3, 8'd6, 8'd47, 8'd53, 8'd54, 8'd55, 8'd56, 8'd57, 8'd58, 8'd59, 8'd60, 8'd61: return 16'h0000;
+        8'd31: return " C"; 8'd32: return "D-"; 8'd33: return "RO"; 8'd34: return "M ";
+        8'd35: return "DR"; 8'd36: return "IV"; 8'd37: return "E "; 8'd38: return "  ";
+        default: ;
+      endcase
     case (widx)
       8'd0:  return 16'h0040;          // Fixed hard disk
       8'd1:  return cyls;              // Logical cylinders
@@ -218,7 +247,34 @@ module pc_ata_ide (
   wire ide_data_stall = !is_alt_ctrl && (reg_idx == 3'd0) &&
                         ((!io_wr && (st_q == IDE_RD_WAIT)) ||
                          ( io_wr && (st_q == IDE_WR_WAIT)));
-  wire cpu_fire       = io_req && !io_ack && !ide_data_stall;
+  // The drive: a register is there one clock later; its data port waits for the next sector in the middle of a block
+  wire is_data        = !is_alt_ctrl && (reg_idx == 3'd0);
+  logic cd_seen, cd_hold, cd_din, cd_id, cd_pos0;
+  wire cd_first       = io_req && !io_ack && cd_sel && !is_data && !cd_seen;
+  wire cpu_fire       = io_req && !io_ack && !(cd_sel ? (is_data ? cd_hold : !cd_seen) : ide_data_stall);
+
+  logic        acc_q, acc_wr_q, acc_alt_q, acc_dw_q;   // the access one clock later, for the drive
+  logic [2:0]  acc_reg_q;
+  logic [31:0] acc_data_q;
+  always_ff @(posedge clk) begin
+    cd_sel     <= slave_sel && cd_on && !rst;
+    cd_seen    <= cd_first;
+    acc_q      <= cpu_fire && !rst;
+    acc_wr_q   <= io_wr;
+    acc_alt_q  <= is_alt_ctrl;
+    acc_dw_q   <= (io_width == 2'd2);
+    acc_reg_q  <= reg_idx;
+    acc_data_q <= io_wdata;
+  end
+
+  pc_atapi_cd u_cd (
+    .clk, .rst, .on(cd_on), .srst(reg_dev_ctrl[2]), .sel(cd_sel),
+    .av(acc_q), .awr(acc_wr_q), .aalt(acc_alt_q), .adw(acc_dw_q), .areg(acc_reg_q), .ad(acc_data_q), .feat(reg_features[1:0]),
+    .astat(cd_first && !io_wr && !is_alt_ctrl && (reg_idx == 3'd7)), .rreg(reg_idx), .rq(cd_reg), .irq(cd_irq),
+    .din(cd_din), .id(cd_id), .hold(cd_hold), .pos0(cd_pos0), .pos_z(buf_byte_q[8:1] == 8'd0),
+    .rd_req(cd_rd), .rd_sec(cd_sec), .rd_done(blk_done && cd_go),
+    .cd_req, .cd_c, .cd_busy, .cd_ans, .cd_a
+  );
 
   always_comb begin
     sec_wr_be   = 4'b0000;
@@ -229,7 +285,7 @@ module pc_ata_ide (
         sec_wr_be   = 4'b1111;
         sec_wr_addr = blk_buf_waddr;
         sec_wr_data = blk_buf_wdata;
-      end else if (cpu_fire && io_wr && !is_alt_ctrl && (reg_idx == 3'd0) && (st_q == IDE_WR_DATA)) begin
+      end else if (cpu_fire && io_wr && !is_alt_ctrl && (reg_idx == 3'd0) && (st_q == IDE_WR_DATA) && !cd_sel) begin
         sec_wr_addr = buf_byte_q[8:2];
         if (io_width == 2'd2) begin
           sec_wr_be   = 4'b1111;
@@ -264,8 +320,8 @@ module pc_ata_ide (
       st_err        <= 1'b0;
       irq_q         <= 1'b0;
       irq_rearm_q   <= 1'b0;
-      blk_rd_req    <= 1'b0;
-      blk_wr_req    <= 1'b0;
+      rd_req_q      <= 1'b0;
+      wr_req_q      <= 1'b0;
       buf_byte_q    <= 9'd0;
       rem_secs_q    <= 9'd0;
       cur_lba_q     <= 28'd0;
@@ -283,7 +339,7 @@ module pc_ata_ide (
 
       // Backend completion handling
       if (st_q == IDE_RD_WAIT && blk_done) begin
-        blk_rd_req <= 1'b0;
+        rd_req_q   <= 1'b0;
         st_bsy     <= 1'b0;
         if (blk_err) begin
           st_drq    <= 1'b0;
@@ -302,7 +358,7 @@ module pc_ata_ide (
           end
         end
       end else if (st_q == IDE_WR_WAIT && blk_done) begin
-        blk_wr_req <= 1'b0;
+        wr_req_q   <= 1'b0;
         st_bsy     <= 1'b0;
         if (blk_err) begin
           st_drq    <= 1'b0;
@@ -359,10 +415,10 @@ module pc_ata_ide (
                 logic [9:0]  adv, next_b;
                 logic [6:0]  widx;
                 widx = buf_byte_q[8:2];
-                if (st_q == IDE_IDENT_RD) begin
+                if (cd_sel ? cd_id : (st_q == IDE_IDENT_RD)) begin
                   logic [15:0] wlo, whi;
-                  wlo = ident_word({widx, 1'b0}, chs_cyls_q, chs_total_sectors, disk_sectors, mult_cur_q);
-                  whi = ident_word({widx, 1'b1}, chs_cyls_q, chs_total_sectors, disk_sectors, mult_cur_q);
+                  wlo = ident_word(cd_sel, {widx, 1'b0}, chs_cyls_q, chs_total_sectors, disk_sectors, mult_cur_q);
+                  whi = ident_word(cd_sel, {widx, 1'b1}, chs_cyls_q, chs_total_sectors, disk_sectors, mult_cur_q);
                   dw  = {whi, wlo};
                 end else begin
                   dw = sec_buf[widx];
@@ -376,10 +432,12 @@ module pc_ata_ide (
                   adv = 10'd2;
                 end else begin
                   io_rdata <= {24'd0, dw[8*buf_byte_q[1:0] +: 8]};
-                  adv = 10'd1;
+                  adv = cd_sel ? 10'd2 : 10'd1;
                 end
 
-                if (st_q == IDE_RD_DATA || st_q == IDE_IDENT_RD) begin
+                if (cd_sel) begin
+                  if (cd_din) buf_byte_q <= buf_byte_q + adv[8:0];
+                end else if (st_q == IDE_RD_DATA || st_q == IDE_IDENT_RD) begin
                   next_b = {1'b0, buf_byte_q} + adv;
                   if (next_b >= 10'd512) begin
                     buf_byte_q <= 9'd0;
@@ -408,7 +466,7 @@ module pc_ata_ide (
                       end else begin
                         st_drq     <= 1'b0;
                         st_bsy     <= 1'b1;
-                        blk_rd_req <= 1'b1;
+                        rd_req_q   <= 1'b1;
                         st_q       <= IDE_RD_WAIT;
                       end
                     end
@@ -417,11 +475,11 @@ module pc_ata_ide (
                   end
                 end
               end
-              3'd1: io_rdata <= {24'd0, slave_sel ? 8'h00 : reg_error};
-              3'd2: io_rdata <= {24'd0, slave_sel ? 8'h00 : reg_sec_cnt};
-              3'd3: io_rdata <= {24'd0, slave_sel ? 8'h00 : reg_sec_num};
-              3'd4: io_rdata <= {24'd0, slave_sel ? 8'h00 : reg_cyl_lo};
-              3'd5: io_rdata <= {24'd0, slave_sel ? 8'h00 : reg_cyl_hi};
+              3'd1: io_rdata <= {24'd0, slave_sel ? cd_reg : reg_error};
+              3'd2: io_rdata <= {24'd0, slave_sel ? cd_reg : reg_sec_cnt};
+              3'd3: io_rdata <= {24'd0, slave_sel ? cd_reg : reg_sec_num};
+              3'd4: io_rdata <= {24'd0, slave_sel ? cd_reg : reg_cyl_lo};
+              3'd5: io_rdata <= {24'd0, slave_sel ? cd_reg : reg_cyl_hi};
               3'd6: io_rdata <= {24'd0, reg_dev_head};
               3'd7: begin
                 io_rdata <= {24'd0, status_byte};
@@ -447,8 +505,8 @@ module pc_ata_ide (
               st_err      <= 1'b0;
               irq_q       <= 1'b0;
               irq_rearm_q <= 1'b0;
-              blk_rd_req  <= 1'b0;
-              blk_wr_req <= 1'b0;
+              rd_req_q    <= 1'b0;
+              wr_req_q   <= 1'b0;
               st_q       <= IDE_IDLE;
             end else if (prev_srst && !io_wdata[2]) begin
               // Release software reset -> ATA signature
@@ -467,7 +525,7 @@ module pc_ata_ide (
             case (reg_idx)
               3'd0: begin
                 // 0x1F0: Data Port (8/16/32-bit PIO write; data written by LUTRAM port)
-                if (st_q == IDE_WR_DATA) begin
+                if (st_q == IDE_WR_DATA && !cd_sel) begin
                   logic [9:0] adv, next_b;
                   adv    = (io_width == 2'd2) ? 10'd4 : (io_width == 2'd1) ? 10'd2 : 10'd1;
                   next_b = {1'b0, buf_byte_q} + adv;
@@ -475,7 +533,7 @@ module pc_ata_ide (
                     buf_byte_q <= 9'd0;
                     st_drq     <= 1'b0;
                     st_bsy     <= 1'b1;
-                    blk_wr_req <= 1'b1;
+                    wr_req_q   <= 1'b1;
                     st_q       <= IDE_WR_WAIT;
                   end else begin
                     buf_byte_q <= next_b[8:0];
@@ -513,7 +571,7 @@ module pc_ata_ide (
                       mult_rem_q <= 8'd0;
                       st_bsy     <= 1'b1;
                       st_drq     <= 1'b0;
-                      blk_rd_req <= 1'b1;
+                      rd_req_q   <= 1'b1;
                       st_q       <= IDE_RD_WAIT;
                     end
                     8'h30, 8'h31, 8'hC5: begin // WRITE SECTORS / WRITE MULTIPLE
@@ -575,6 +633,8 @@ module pc_ata_ide (
           end
         end
       end
+
+      if (cd_pos0) buf_byte_q <= 9'd0;           // a sector for the drive, its IDENTIFY words
     end
   end
 endmodule

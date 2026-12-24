@@ -214,13 +214,13 @@ def ut5b_pcf8563_rtc():
 def ut5c_ata_ide():
     print("\n>>> [UT5c] pc_ata_ide ATA PIO Multi-Sector (0xC4/0xC5) Slow-Backend UT")
     exe = os.path.join(SIM, "tb_ata_ide")
-    deps = ["soc/pc_ata_ide.sv", "sim/tb_ata_ide.cpp"]
+    deps = ["soc/pc_atapi_cd.sv", "soc/pc_ata_ide.sv", "sim/tb_ata_ide.cpp"]
     if needs_rebuild(exe, deps):
         run_cmd([
             "verilator", "--cc", "--exe", "--build", "-j", "0", "-O3", "--x-assign", "0",
             "-Wall", "-Wno-UNUSEDSIGNAL", "-Wno-UNUSEDPARAM",
             "--top-module", "pc_ata_ide", "-Mdir", "sim/obj_ata_ide",
-            "-o", "../tb_ata_ide", "soc/pc_ata_ide.sv", "sim/tb_ata_ide.cpp",
+            "-o", "../tb_ata_ide", "soc/pc_atapi_cd.sv", "soc/pc_ata_ide.sv", "sim/tb_ata_ide.cpp",
         ], label="build tb_ata_ide")
     run_cmd([exe], must_contain="ALL 5/5", label="[UT5c] tb_ata_ide")
 
