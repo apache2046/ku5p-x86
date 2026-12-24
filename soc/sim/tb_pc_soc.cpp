@@ -6,7 +6,7 @@
 //   - Live Bochs 0xE9/0x402 + COM1 0x3F8 console output & POST 0x80 trace
 //   - Native S3 Trio64V+ raster frame capture -> PPM snapshots
 //   - 48 kHz 16-bit stereo WAV audio recorder (SB16 + OPL3 + PC Speaker)
-//   - Scripted PS/2 Set-2 keyboard & mouse injection
+//   - Scripted PS/2 Set-2 keyboard & mouse injection; --mouse-on text:x,y,wheel,buttons moves the mouse after this line on the debug port
 //   - CD-ROM drive (--cd image): its commands go to tools/ku5_atapi.py; --cd-on text:image puts in another disc after this line on the debug port
 // ============================================================================
 #include <array>
@@ -265,6 +265,9 @@ int main(int argc, char **argv) {
     std::vector<ScheduledKey> mouse_events;
     CdHost cd;
     std::vector<std::pair<std::string, std::string>> cd_events;
+    struct MouseMove { std::string line; int x, y, wheel, buttons; };
+    std::vector<MouseMove> mouse_on;
+    std::deque<MouseMove> mouse_moves;                 // to be sent
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -288,6 +291,10 @@ int main(int argc, char **argv) {
             if (!cd.start({"python3", "-B", root + "/tools/ku5_atapi.py", "pipe", argv[++i]})) return 1;
         } else if (a == "--cd-on" && i + 1 < argc) {
             std::string spec = argv[++i]; auto sep = spec.find(':'); cd_events.push_back({spec.substr(0, sep), spec.substr(sep + 1)});
+        } else if (a == "--mouse-on" && i + 1 < argc) {
+            std::string spec = argv[++i]; auto sep = spec.find(':'); MouseMove m{spec.substr(0, sep), 0, 0, 0, 0};
+            if (sep != std::string::npos) std::sscanf(spec.c_str() + sep + 1, "%d,%d,%d,%d", &m.x, &m.y, &m.wheel, &m.buttons);
+            mouse_on.push_back(m);
         }
         else if (a == "--key" && i + 1 < argc) {
             // Format: cycle:hexbyte (PS/2 Set 2 byte)
@@ -674,6 +681,9 @@ int main(int argc, char **argv) {
             else if (mouse_pos + 2 < mouse_events.size() && cyc >= mouse_events[mouse_pos + 2].cycle) {
                 uint8_t f = mouse_events[mouse_pos].byte; int16_t dx = int16_t(mouse_events[mouse_pos + 1].byte - ((f & 0x10) ? 256 : 0)), dy = int16_t(mouse_events[mouse_pos + 2].byte - ((f & 0x20) ? 256 : 0));
                 std::memcpy(p, &dx, 2); std::memcpy(p + 2, &dy, 2); p[5] = 0x80 | (f & 7); mouse_pos += 3; dut->in_req = 1;
+            } else if (!mouse_moves.empty()) {
+                MouseMove m = mouse_moves.front(); mouse_moves.pop_front(); int16_t dx = int16_t(m.x), dy = int16_t(m.y);
+                std::memcpy(p, &dx, 2); std::memcpy(p + 2, &dy, 2); p[4] = uint8_t(m.wheel); p[5] = 0x80 | (m.buttons & 7); dut->in_req = 1;
             }
             if (dut->in_req) std::memcpy(&dut->in_d[0], p, 24);
         }
@@ -748,6 +758,8 @@ int main(int argc, char **argv) {
             last_pc = dut->dbg_cpu_pc;
             last_ret_cyc = cyc;
             stall_dumped = false;
+        } else if (dut->dbg_cpu_halted && ((dut->dbg_eflags >> 9) & 1)) {
+            last_ret_cyc = cyc;                                                     // (HLT with interrupts on: an idle system waits up to 10 ms for its clock)
         } else if (!stall_dumped && cyc > 1000 && (cyc - last_ret_cyc) == 500000) {
             stall_dumped = true;
             uint32_t lin_pc = dut->dbg_cs_base + last_pc;
@@ -826,6 +838,7 @@ int main(int argc, char **argv) {
                 std::fflush(stdout);
                 if (!stop_on.empty() && console_line == stop_on) stop = true;
                 for (auto &e : cd_events) if (console_line == e.first) cd.insert(e.second);
+                for (auto &m : mouse_on) if (console_line == m.line) mouse_moves.push_back(m);
                 console_line.clear();
             } else if (ch != '\r') {
                 console_line.push_back(ch);

@@ -15,6 +15,186 @@
   ]
  },
  {
+  "name": "int1_is_nop",
+  "bug": "v6.4 to s28: F1h (INT1, ICEBP) did nothing instead of vector 1",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "wire        d2_int1  = !d2_p0.is_0f && (d2_p0.op == 8'hF1);",
+    "wire        d2_int1  = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "int1_from_the_uop_cache",
+  "bug": "an exception that is found beside the decoder (d3_alt_q) must not go into the micro-op cache, which has the uops of the decoder",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "!d2_br.false_ftb_trunc && !d2_alt;",
+    "!d2_br.false_ftb_trunc;"
+   ]
+  ]
+ },
+ {
+  "name": "int1_second_slot",
+  "bug": "only slot 0 has the check for INT1 and LOCK: such an instruction must not go into slot 1",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "&& !d1_pfx_acc_q.active && !s1_only0 &&",
+    "&& !d1_pfx_acc_q.active && !s1_p67_a[g] &&"
+   ]
+  ]
+ },
+ {
+  "name": "int1_looks_at_the_dpl",
+  "bug": "INT1 is delivered as a trap of the hardware: the DPL of the gate does not matter, the bit EXT is set",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "is_sw_int_q <= !(imm_q[15] && !imm16_q[1]);",
+    "is_sw_int_q <= 1'b1;"
+   ]
+  ]
+ },
+ {
+  "name": "lock_never_faults",
+  "bug": "v6.4 to s28: LOCK in front of an instruction that cannot be locked was ignored instead of #UD",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "(d2_lock_q && !lock_ok(d2_p0.is_0f, d2_p0.op, d2_p0.modrm)) || d2_mmx_ud;",
+    "d2_mmx_ud;"
+   ]
+  ]
+ },
+ {
+  "name": "lock_lost_with_the_first_prefixes",
+  "bug": "LOCK as one of the prefixes that are taken out before the instruction (three or more)",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "d2_lock_q          <= (d1_pfx_acc_q.active && d1_lock_q) || ib_pf0[0]",
+    "d2_lock_q          <= ib_pf0[0]"
+   ]
+  ]
+ },
+ {
+  "name": "lock_second_slot",
+  "bug": "LOCK must keep an instruction out of slot 1 and out of the hammocks, which do not look at it",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "ibuf_b[i] inside {8'h67, 8'hF0, 8'hF1};",
+    "ibuf_b[i] inside {8'h67, 8'hF1};"
+   ]
+  ]
+ },
+ {
+  "name": "no_limit_of_15_bytes",
+  "bug": "v6.4 to s28: instructions of more than 15 bytes were executed instead of #GP",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "wire        d2_long  = (&d2_pk_q) || ({1'b0, d2_pk_q, 1'b0} + d2_br.consumed > 5'd15);",
+    "wire        d2_long  = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "limit_of_16_bytes",
+  "bug": "the limit is 15 bytes",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "+ d2_br.consumed > 5'd15);",
+    "+ d2_br.consumed > 5'd16);"
+   ]
+  ]
+ },
+ {
+  "name": "long_instruction_count_wraps",
+  "bug": "the number of prefix pairs taken out must stay at its maximum",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "(&d1_pk_q) ? 3'd7 : d1_pk_q + 3'd1;",
+    "d1_pk_q + 3'd1;"
+   ]
+  ]
+ },
+ {
+  "name": "mmx_em_is_nm",
+  "bug": "v6.4 to s28: MMX instructions with CR0.EM = 1 raised #NM instead of #UD",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "d2_p0.modrm)) || d2_mmx_ud;",
+    "d2_p0.modrm));"
+   ]
+  ]
+ },
+ {
+  "name": "fprem1_loses_a_bit",
+  "bug": "v6.4 to s28: FPREM1 of a dividend between half and one divisor lost its lowest bit",
+  "fixed": "this commit",
+  "tests": [
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "            addA_b_c   = {20'd0, ma_q};\n            addA_sub_c = 1'b1;\n          end\n          2'b10",
+    "            addA_b_c   = {20'd0, ma_q[63:1], 1'b0};\n            addA_sub_c = 1'b1;\n          end\n          2'b10"
+   ]
+  ]
+ },
+ {
   "name": "l1i_invalidation_lost",
   "bug": "an invalidation that compared its tags in the clock of a refill was lost: old instructions stayed",
   "fixed": "fde90d4",
@@ -1151,7 +1331,7 @@
   "bug": "REP INS / OUTS at an odd address made no progress when interrupts came at a short distance (found by the random programs, never in a bitstream)",
   "fixed": "",
   "tests": [
-   "test_w41_.*"
+   "test_w44_.*"
   ],
   "edits": [
    [
@@ -1193,9 +1373,10 @@
  },
  {
   "name": "rep_io_beyond_64k",
-  "bug": "planted: a block with 16-bit addresses goes on behind 64 KB instead of at 0",
+  "bug": "planted: a block with 16-bit addresses in a segment larger than 64 KB goes on behind 64 KB instead of at 0",
   "fixed": "",
   "tests": [
+   "test_w43_.*",
    "rep_io"
   ],
   "edits": [
@@ -1211,7 +1392,7 @@
   "bug": "planted: a DMA request waits for the end of the block",
   "fixed": "",
   "tests": [
-   "test_w40_.*"
+   "test_w40_rep_io_blocks"
   ],
   "edits": [
    [
@@ -1226,7 +1407,7 @@
   "bug": "planted: a block goes to video memory with 8 bytes at a time",
   "fixed": "",
   "tests": [
-   "test_w40_.*"
+   "test_w40_rep_io_blocks"
   ],
   "edits": [
    [
@@ -1582,6 +1763,21 @@
   ]
  },
  {
+  "name": "vhid_input_buffer_stuck",
+  "bug": "all versions up to s31: a program writes to the mouse (D4) or the keyboard and closes the interface before the answer: \"input buffer full\" (bit 1 of port 64h) stays, the next byte for the controller is lost",
+  "fixed": "8042: the input buffer is free again when the interface is closed before the answer",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "(status_outputbufferfull || (input_for_mouse? disable_mouse : disable_keyboard))",
+    "status_outputbufferfull"
+   ]
+  ]
+ },
+ {
   "name": "cd_data_of_the_disc_before",
   "bug": "rule: after a change of the disc no sector of the old one",
   "fixed": "this commit",
@@ -1747,6 +1943,21 @@
   ]
  },
  {
+  "name": "cd_data_port_waits_too_late",
+  "bug": "planted: at the end of a sector in the middle of a block the data port waits one clock too late: only a processor that asks for the next element at once (REP INS by blocks) reads old data",
+  "fixed": "",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "  assign hold   = (st == A_MORE);",
+    "  logic more_q; always_ff @(posedge clk) more_q <= (st == A_MORE);\n  assign hold   = (st == A_MORE) && more_q;"
+   ]
+  ]
+ },
+ {
   "name": "device_read_begins_again",
   "bug": "v6.4: an ordinary load went between the two halves of a device read; its end ended the read, which began again from its first half",
   "fixed": "int32",
@@ -1758,6 +1969,178 @@
     "rtl/lsu.sv",
     "            if (mmio_ld_beat_q != mmio_ld_max_beat_q) begin    // the next one",
     "            if (1'b0) begin    // the next one"
+   ]
+  ]
+ },
+ {
+  "name": "fprem_partial_step_leaves_quotient_bits",
+  "bug": "v6.4: a partial step of FPREM took 63 off the difference of the exponents; with a rest of 1 or 2 the three quotient bits of the last step were wrong (argument reduction of old run-time libraries)",
+  "fixed": "int32",
+  "tests": [
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "div_cnt_q     <= {2'b01, ed[4:0]} + 7'd1;",
+    "div_cnt_q     <= 7'd64;"
+   ],
+   [
+    "rtl/x87_trans.sv",
+    "rem_exp_q     <= ea_q - $signed({12'd0, 1'b1, ed[4:0]});",
+    "rem_exp_q     <= ea_q - 18'sd63;"
+   ]
+  ]
+ },
+ {
+  "name": "large_page_one_flag",
+  "bug": "one flag for the whole TLB: once any 4 MB page was in use every INVLPG flushed everything (31 clocks an access instead of 6)",
+  "fixed": "this commit",
+  "tests": [
+   "nt5_large_page_clocks"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "lp_mem[inv_lp_q ? inv_lpa_q : w_vaddr_q[31:22]] <= !inv_lp_q;",
+    "lp_mem[inv_lp_q ? inv_lpa_q : w_vaddr_q[31:22]] <= !inv_lp_q;\n  logic lp_any_q; always_ff @(posedge clk) lp_any_q <= !rst && (lp_any_q || lp_set_q);"
+   ],
+   [
+    "rtl/mmu_tlb.sv",
+    "inv_lp_q  <= invlpg_en && lp_rd;",
+    "inv_lp_q  <= invlpg_en && lp_any_q;"
+   ]
+  ]
+ },
+ {
+  "name": "large_page_scrub_again",
+  "bug": "every walk of a 4 MB page retires the older translations, not only the first one of its 4 MB: with global pages one scrub after the other",
+  "fixed": "this commit",
+  "tests": [
+   "nt5_large_page_clocks"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "if (!lp_w_q) begin",
+    "if (1'b1) begin"
+   ]
+  ]
+ },
+ {
+  "name": "large_page_invlpg_one_set",
+  "bug": "rule: INVLPG of an address in a 4 MB page has to drop all 4 KB pieces of it",
+  "fixed": "",
+  "tests": [
+   "nt5_large_page_invalidation",
+   "nt5_random_page_sizes"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "inv_lp_q  <= invlpg_en && lp_rd;",
+    "inv_lp_q  <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "large_page_old_small_pages",
+  "bug": "rule: the first 4 MB page of a range retires the 4 KB translations that were there before",
+  "fixed": "",
+  "tests": [
+   "nt5_switch_to_large_pages",
+   "nt5_random_page_sizes"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "if (!lp_w_q) begin",
+    "if (1'b0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "sincos_pair_not_cleared",
+  "bug": "planted: another operation between FSIN and FCOS of the same operand overwrites the registers of the pair, and the second one still uses them",
+  "fixed": "never there",
+  "tests": [
+   "test_x87_trans"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "            pair_v_q <= pair_hit_c;             // (every",
+    "            if (pair_hit_c) pair_v_q <= 1'b1;             // (every"
+   ]
+  ]
+ },
+ {
+  "name": "sincos_pair_any_operand",
+  "bug": "planted: the second instruction of a sine and cosine pair takes the result of another operand",
+  "fixed": "never there",
+  "tests": [
+   "test_x87_trans"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "&& (fa_q == pair_fa_q);",
+    ";"
+   ]
+  ]
+ },
+ {
+  "name": "parts_keep_the_way",
+  "bug": "a load in several parts keeps stage S0 while it waits for a store that crosses a page; an older load whose address comes last cannot pass, nothing moves until the next interrupt",
+  "fixed": "fpst (int32 and before)",
+  "tests": [
+   "test_w43_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "if (mb_active && !s1_valid && !lq[mb_lq_idx].is_mmio && !lq[mb_lq_idx].xpage_zero) begin",
+    "if (1'b0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "fbstp_takes_a_bypass",
+  "bug": "FBSTP and FNSAVE read the x87 registers through the operand register of FP pipe 0 and took a result bus that was meant for the (younger) operation selected there",
+  "fixed": "int32",
+  "tests": [
+   "test_w45_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "(!sys_u_active_q && ld_fp_ok ",
+    "(ld_fp_ok "
+   ],
+   [
+    "rtl/ooo_backend.sv",
+    "(!sys_u_active_q && fp0_wb_ok && fp_wb0.fprd_en ",
+    "(fp0_wb_ok && fp_wb0.fprd_en "
+   ],
+   [
+    "rtl/ooo_backend.sv",
+    "(!sys_u_active_q && fp1_wb_ok && fp_wb1.fprd_en ",
+    "(fp1_wb_ok && fp_wb1.fprd_en "
+   ]
+  ]
+ },
+ {
+  "name": "link_queue_overflows",
+  "bug": "planted: one write more than the queue has places is taken while the host is away (the oldest one is lost)",
+  "fixed": "",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "if (dq_n[QB] || ",
+    "if ((dq_n > 16'(1 << QB)) || "
    ]
   ]
  }

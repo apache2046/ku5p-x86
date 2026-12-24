@@ -9,7 +9,8 @@
 module ku5_link #(
   parameter logic [31:0] FPGA_IP = 32'h0A_0A_17_F6,
   parameter int          RETRY   = 4_000_000,
-  parameter int          CD_AGAIN = 18
+  parameter int          CD_AGAIN = 18,
+  parameter int          QB      = 14
 ) (
   // ---- the PC (soc_clk) ----
   input  logic         soc_clk, soc_rst,
@@ -56,7 +57,7 @@ module ku5_link #(
 
   logic         b_req, b_wr, b_ack, rb_we, s_ready; logic [27:0] b_lba, s_sectors; logic [3:0] rb_a, wb_a; logic [255:0] rb_d, wb_q;
   logic [31:0]  disk_id, n_rd, n_wr, n_miss, n_piece, n_drop, n_wait, n_again; logic [15:0] q_tail, q_head;
-  ku5_store #(.RETRY(RETRY)) u_store (
+  ku5_store #(.RETRY(RETRY), .QB(QB)) u_store (
     .clk(ui_clk), .rst(ui_rst), .start(mem_ready),
     .b_req_a(b_req), .b_wr, .b_lba, .b_med, .b_ack, .rb_we, .rb_a, .rb_d, .wb_a, .wb_q,
     .rx_v, .rx_kind, .rx_rep, .rx_lba, .rx_seq, .rx_fl, .rx_pop, .rx_ln, .rx_q,

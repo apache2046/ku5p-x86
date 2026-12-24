@@ -5,7 +5,8 @@ test_cdrom_soc.py — the CD-ROM drive in the simulated PC, with the host progra
   driver   the same program with IRQ14, the way Windows 98's own driver works (ESDI_506.PDR): the status port is read back to back with interrupts off,
            then the interrupt is waited for. IDENTIFY PACKET DEVICE; packets with REP OUTSW; READ(10) with 2048 bytes a block and one interrupt for every block
            and one for the end; TEST UNIT READY while the disc is changed; the disk selected in between while a request is pending; requests that polled
-           commands of the disk have left in the interrupt controller
+           commands of the disk have left in the interrupt controller. The blocks are read with REP INSW and REP INSD in turn: the processor then asks for the next
+           element right after the last one, also over the end of a sector in the middle of a block (measured with the words of IDENTIFY: fewer than 4 clocks each)
 About four minutes.
 """
 import os, random, re, struct, subprocess, sys, tempfile
@@ -134,8 +135,17 @@ again:
     in al, dx
     xor di, di
     mov cx, 256
+    cli                         ; (settle enables interrupts again)
+    rdtsc
+    mov [t0], eax
     mov dx, 0x1F0
     rep insw
+    rdtsc
+    sub eax, [t0]
+    cmp eax, [slowest]
+    jbe .fast
+    mov [slowest], eax
+.fast:
     call settle
     pop si
     cmp word [es:0], 0x85C0
@@ -144,6 +154,13 @@ again:
 .idx:
     TEXT 'IDENTIFY: interrupts, stale ones'
     call counts
+    cmp dword [slowest], 4 * 256
+    jbe .quick
+    TEXT 'THE WORDS OF IDENTIFY COME SLOWLY, clocks:'
+    mov ebx, [slowest]
+    call hex
+    jmp fail
+.quick:
 
     mov si, tries               ; READ(10): 1, 2, 3 ... blocks from block 20 on
     mov word [n], 1
@@ -327,7 +344,14 @@ packet:                         ; si: 12 bytes, bx: byte count limit; data to 10
     shr cx, 1
     mov dx, 0x1F0
     cli
+    test byte [blocks], 1       ; words and doublewords in turn
+    jnz .dw
     rep insw
+    jmp .got
+.dw:
+    shr cx, 1
+    rep insd
+.got:
     inc word [blocks]
     jmp .next
 .end:
@@ -492,6 +516,8 @@ dap:    db 16, 0
         dw 0, 0, 0x1000
         dd 0, 0
 sum:    dd 0
+t0:     dd 0
+slowest: dd 0
 cnt:    dw 0
 stale:  dw 0
 others: dw 0

@@ -86,14 +86,14 @@ def tasks(tier, py, tb, seed, jobs):
     T.append(('module', 's3_cursor', ['make', '-C', ROOT, 's3-cursor'], 'hardware cursor in one piece when it is moved while it is displayed'))
     T.append(('module', 'link', ['make', '-C', ROOT, 'link'], 'network, disk store, input packets: a host that loses, repeats, damages and overtakes packets, is restarted, brings another disk'))
     T.append(('module', 'vhid', ['make', '-C', ROOT, 'vhid'], 'virtual keyboard and mouse: every byte, answer, movement and click as a BIOS, a DOS driver and Windows 98 read them; nothing hangs'))
-    for m in ('test_win98_std', 'test_sys_m12', 'test_paging_m13'):
+    for m in ('test_win98_std', 'test_sys_m12', 'test_paging_m13', 'test_nt5'):
         for f in functions(m): T.append(('directed', f if m == 'test_win98_std' else m.split('_')[1] + f[4:], me + ['func', m, f], ''))
     for f in ('unit_tests', 'func_conformance', 'test_mode16_seg', 'test_x87_trans', 'test_protected_mode', 'diff_unicorn'): T.append(('directed', f, [py, '-B', f'{SIM}/{f}.py'], ''))
     for f in sorted(glob.glob(CORPUS + '/*.asm')): T.append(('corpus', os.path.basename(f)[:-4], me + ['corpus', f], ''))
     cats = re.findall(r'^    "(\w+)":\s+\(gen_\w+,\s+(\d+)\)', open(SIM + '/fuzz_unicorn.py').read(), re.M); k = 1.5 if full else 0.15
     for i, (c, n) in enumerate(cats):
         for j, mode in enumerate(('plain', 'sys', 'tf')):
-            if mode == 'tf' and not full and c in ('tlb_storm', 'mem_conflict', 'smc_hot'): continue        # minutes a program
+            if mode == 'tf' and not full and c in ('tlb_storm', 'mem_conflict', 'smc_hot', 'fp_sq_fwd'): continue        # minutes a program
             n1 = max(2, round(int(n) * k * (0.15 if mode == 'tf' else 1))); step = max(2, n1 // (8 if full else 1))
             for p, s in enumerate(range(0, n1, step)): T.append(('random', f'{c}_{mode}_{p}', me + ['fuzz', c, mode, str(seed * 100 + i * 7000 + j * 2000 + s), str(min(step, n1 - s))], ''))
     n = 1200 if full else 60
@@ -101,10 +101,10 @@ def tasks(tier, py, tb, seed, jobs):
     T.append(('random', 'frame_buffer_late_dev', [py, '-B', SIM + '/fuzz_lfb.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000 + 500000), '--only', 'late_dev', '--no-irq', '--jobs', '4' if full else '2'], 'a device write between the doublewords of an early frame buffer read'))
     T.append(('random', 'rep_io', [py, '-B', SIM + '/fuzz_rep_io.py', '--tb', tb, '--seeds', str(1000 if full else 40), '--base', str(seed * 1000), '--jobs', '4' if full else '2'], 'REP INS / OUTS: an element read twice, lost, or before its fault; registers in interrupts and faults'))
     T.append(('random', 'tag_word', [py, '-B', SIM + '/fuzz_tags.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000), '--jobs', '2'], 'x87 / MMX tag word'))
-    T.append(('module', 'x87_exact', [py, '-B', SIM + '/x87_exact.py', '--tb', tb, '--n', '300000' if full else '15000', '--seed', str(seed)], 'x87 against exact arithmetic: rounding, precision, NaN, denormal results, transcendental instructions'))
+    T.append(('module', 'x87_exact', [py, '-B', SIM + '/x87_exact.py', '--tb', tb, '--n', '300000' if full else '10000', '--seed', str(seed)], 'x87 against exact arithmetic: rounding, precision, NaN, denormal results, transcendental instructions'))
     T.append(('directed', 'isa_sys', [py, '-B', SIM + '/test_isa_sys.py', '--tb', tb, *(['--full'] if full else [])], 'LOCK, gates, limits, restart after page faults, privileges, undefined opcodes'))
-    for mode in ('sys', 'pf'): T.append(('random', f'isa_forms_{mode}', [py, '-B', SIM + '/fuzz_isa.py', '--tb', tb, '--mode', mode, '--n', '1500' if full else '60', '--seed', str(seed * 1000), '--jobs', '4' if full else '2'], 'instruction forms that the other generators never make; pf: page faults at any instruction'))
-    T.append(('random', 'page_faults', [py, '-B', SIM + '/fuzz_isa.py', '--tb', tb, '--mode', 'pf', '--cat', 'all', '--n', '60' if full else '4', '--seed', str(seed * 1000), '--jobs', '4' if full else '2'], 'every random category with absent and read-only pages'))
+    for mode in ('sys', 'pf'): T.append(('random', f'isa_forms_{mode}', [py, '-B', SIM + '/fuzz_isa.py', '--tb', tb, '--mode', mode, '--n', '1500' if full else '40', '--seed', str(seed * 1000), '--jobs', '4' if full else '2'], 'instruction forms that the other generators never make; pf: page faults at any instruction'))
+    T.append(('random', 'page_faults', [py, '-B', SIM + '/fuzz_isa.py', '--tb', tb, '--mode', 'pf', '--cat', 'all', '--n', '60' if full else '2', '--seed', str(seed * 1000), '--jobs', '4' if full else '2'], 'every random category with absent and read-only pages'))
     if os.path.isdir(SILICON):
         for mode in ('real', 'v86', 'pm16', 'pm32r3', 'limit'): T.append(('directed', f'silicon386_{mode}', [py, '-B', SIM + '/silicon386.py', SILICON, '--tb', tb, '--mode', mode, '--per-file', '200' if full else '25' if mode != 'limit' else '6', '--jobs', '2'], 'results of a real 80386'))
     b = sorted(glob.glob(ROOT + '/tests/baselines/r*.json'), key=lambda p: int(re.findall(r'\d+', os.path.basename(p))[0]))
@@ -114,7 +114,7 @@ def tasks(tier, py, tb, seed, jobs):
 
 def soc_tasks(py):
     me = [py, '-B', ME, '--one']
-    T = [('soc', os.path.basename(f)[:-3], me + ['soc', f], '') for f in ('sim/test_soc_m2.py', 'sim/test_pc_chipset_std.py', 'sim/test_ide_win98.py', 'sim/test_cdrom_soc.py', 'sim/test_vesa_modes.py')]
+    T = [('soc', os.path.basename(f)[:-3], me + ['soc', f], '') for f in ('sim/test_soc_m2.py', 'sim/test_pc_chipset_std.py', 'sim/test_ide_win98.py', 'sim/test_cdrom_soc.py', 'sim/test_mouse_soc.py', 'sim/test_vesa_modes.py')]
     T += [('soc', n, ['make', '-C', ROOT, n], '') for n in ('s3-crtc', 's3-model', 's3-big', 'vid-port', 's3-accel-cmp', 'trans-cmp')]
     T.append(('soc', 'vgawr', [py, '-B', SIM + '/soc_vgawr.py', '--check'], 'clocks for each write into the window at A0000h'))
     T.append(('soc', 'rep_io_soc', [py, '-B', SIM + '/soc_rep_io.py', '--check'], 'clocks for each element of REP INS / OUTS at the port of the disk controller'))

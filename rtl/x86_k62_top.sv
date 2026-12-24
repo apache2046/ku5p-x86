@@ -320,7 +320,11 @@ module x86_k62_top #(
   logic               agu_ld_en, agu_ld_valid, agu_st_en, agu_st_valid;
   logic [LQ_BITS-1:0] agu_ld_lq_idx;
   logic [SQ_BITS-1:0] agu_st_sq_idx;
-  logic [31:0]        agu_ld_addr, agu_st_addr, agu_st_addr_p3, agu_st_wdata;
+  logic [31:0]        agu_ld_addr, agu_st_addr, agu_st_addr_px, agu_st_wdata;
+  logic               agu_st_fpd, fps_v, fps_w64, fps_ev_v;
+  logic [ROB_BITS-1:0] fps_rob;
+  logic [SQ_BITS-1:0] fps_idx, fps_ev_idx;
+  logic [63:0]        fps_data;
   logic [27:0]        agu_ld_addr_hi_p1;
   logic [19:0]        agu_ld_pfn1, agu_st_pfn1;
   logic               agu_ld_cross, agu_st_cross;
@@ -333,6 +337,8 @@ module x86_k62_top #(
   logic [PRF_BITS-1:0] ld_wake_prd, ld_s1_prd;
   cdb_t               ld_int_wb;
   fp_cdb_t            ld_fp_wb;
+  logic               ld_fpw_v, ld_fpw_ok;
+  logic [FPRF_BITS-1:0] ld_fpw_fprd;
   logic               sq_empty;
 
   // LSU <-> L1D & sys_unit Coherent L1D Bridge
@@ -464,13 +470,15 @@ module x86_k62_top #(
   logic [79:0]        fpu0_req_fa, fpu0_req_fb;
   logic [1:0]         fpu0_req_bypa, fpu0_req_bypb;
 
-  logic               fpu1_req_valid, fpu1_req_fprd_en, fpu1_req_fp_writes_cc, fpu1_req_prd_en, fpu1_req_prd2_en;
+  logic               fpu1_req_valid, fpu1_req_fprd_en, fpu1_req_fp_writes_cc, fpu1_req_prd_en;
   uop_op_t            fpu1_req_op;
   logic [3:0]         fpu1_req_cc, fpu1_req_fpcw_mode;
   logic [ROB_BITS-1:0] fpu1_req_rob_idx;
   logic [FPRF_BITS-1:0] fpu1_req_fprd;
   logic [FPCC_BITS-1:0] fpu1_req_fpcc_dst;
-  logic [PRF_BITS-1:0] fpu1_req_prd, fpu1_req_prd2;
+  logic [PRF_BITS-1:0] fpu1_req_prd;
+  logic [SQ_BITS-1:0]  fpu1_req_sq;
+  logic                fpu1_req_pks;
   logic [79:0]        fpu1_req_fa, fpu1_req_fb;
   logic [1:0]         fpu1_req_bypa, fpu1_req_bypb;
 
@@ -1154,6 +1162,7 @@ module x86_k62_top #(
     .sys_mode_in(eff_sys_mode),
     .fpu_trap_nm(eff_sys_mode && (arch_cr0[2] || arch_cr0[3])),
     .fpu_trap_fwait(eff_sys_mode && arch_cr0[3] && arch_cr0[1]),
+    .mmx_ud(eff_sys_mode && arch_cr0[2]),
     .vm_mode(eff_sys_mode && sys_vm_out),
     .cpl3(arch_cpl == 2'd3),
     .itlb_chg(mmu_itlb_chg),
@@ -1314,7 +1323,9 @@ module x86_k62_top #(
     .agu_st_valid(agu_st_valid),
     .agu_st_sq_idx(agu_st_sq_idx),
     .agu_st_addr(agu_st_addr),
-    .agu_st_addr_p3(agu_st_addr_p3),
+    .agu_st_addr_px(agu_st_addr_px),
+    .agu_st_fpd(agu_st_fpd),
+    .fps_v(fps_v), .fps_rob(fps_rob),
     .agu_st_cross_out(agu_st_cross),
     .agu_st_pfn1(agu_st_pfn1),
     .agu_st_wdata(agu_st_wdata),
@@ -1337,6 +1348,7 @@ module x86_k62_top #(
     .ld_s1_cancel(ld_s1_cancel),
     .ld_int_wb(ld_int_wb),
     .ld_fp_wb(ld_fp_wb),
+    .ld_fpw_v(ld_fpw_v), .ld_fpw_fprd(ld_fpw_fprd), .ld_fpw_ok(ld_fpw_ok),
     .sq_empty(sq_empty),
     .muldiv_req_valid(muldiv_req_valid),
     .muldiv_req_op(muldiv_req_op),
@@ -1387,8 +1399,7 @@ module x86_k62_top #(
     .fpu1_req_fp_writes_cc(fpu1_req_fp_writes_cc),
     .fpu1_req_prd(fpu1_req_prd),
     .fpu1_req_prd_en(fpu1_req_prd_en),
-    .fpu1_req_prd2(fpu1_req_prd2),
-    .fpu1_req_prd2_en(fpu1_req_prd2_en),
+    .fpu1_req_sq(fpu1_req_sq), .fpu1_req_pks(fpu1_req_pks),
     .fpu1_req_width(fpu1_req_width),
     .fpu1_req_use_imm(fpu1_req_use_imm),
     .fpu1_req_fnx(fpu1_req_fnx),
@@ -1597,7 +1608,9 @@ module x86_k62_top #(
     .agu_st_valid(agu_st_valid),
     .agu_st_sq_idx(agu_st_sq_idx),
     .agu_st_addr(agu_st_addr & a20_mask),
-    .agu_st_addr_p3(agu_st_addr_p3 & a20_mask),
+    .agu_st_addr_px(agu_st_addr_px & a20_mask),
+    .agu_st_fpd(agu_st_fpd),
+    .fps_v(fps_v), .fps_rob(fps_rob), .fps_idx(fps_idx), .fps_w64(fps_w64), .fps_data(fps_data), .fps_ev_v(fps_ev_v), .fps_ev_idx(fps_ev_idx),
     .agu_st_cross(agu_st_cross),
     .agu_st_pfn1(agu_st_pfn1 & a20_mask[31:12]),
     .agu_st_wdata(agu_st_wdata),
@@ -1660,6 +1673,7 @@ module x86_k62_top #(
     .ld_s1_cancel(ld_s1_cancel),
     .ld_int_wb(ld_int_wb),
     .ld_fp_wb(ld_fp_wb),
+    .ld_fpw_v(ld_fpw_v), .ld_fpw_fprd(ld_fpw_fprd), .ld_fpw_ok(ld_fpw_ok),
     .sq_empty(sq_empty),
     .mmio_busy(lsu_mmio_busy),
     .cnt_sq_forwards(cnt_sq_forwards)
@@ -1726,8 +1740,7 @@ module x86_k62_top #(
     .req1_fp_writes_cc(fpu1_req_fp_writes_cc),
     .req1_prd(fpu1_req_prd),
     .req1_prd_en(fpu1_req_prd_en),
-    .req1_prd2(fpu1_req_prd2),
-    .req1_prd2_en(fpu1_req_prd2_en),
+    .req1_sq(fpu1_req_sq), .req1_pks(fpu1_req_pks),
     .req1_width(fpu1_req_width),
     .req1_use_imm(fpu1_req_use_imm),
     .req1_fnx(fpu1_req_fnx),
@@ -1759,6 +1772,7 @@ module x86_k62_top #(
     .fp_s1_fprd1(fp_s1_fprd1),
     .fp_wb0(fp_wb0),
     .fp_int1(fp_int1),
+    .fps_v(fps_v), .fps_rob(fps_rob), .fps_idx(fps_idx), .fps_w64(fps_w64), .fps_data(fps_data), .fps_ev_v(fps_ev_v), .fps_ev_idx(fps_ev_idx),
     .fp_wb1(fp_wb1)
   );
 
