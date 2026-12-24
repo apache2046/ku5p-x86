@@ -24,7 +24,6 @@ NEAR, DOWN, UP, ZERO = range(4)
 
 
 OPEN = {
-    'pc': 'transcendental instructions, FPREM and FPREM1 round to the precision control (rtl/x87_fpu.sv ds_meta.pc of a trans request; FYL2X, FYL2XP1, FPTAN also in their UOP_FP_MUL / UOP_FP_DIV)',
     'quotient': 'FPREM / FPREM1: wrong quotient bits when a partial step leaves an exponent difference of 1 or 2 (rtl/x87_trans.sv: steps of 63 instead of 32 + D mod 32)',
     'half': 'FPREM1 loses the lowest bit of the dividend when its exponent is one less than that of the divisor and it is larger than half of it (rtl/x87_trans.sv ST_PREP, ed == -1)',
     'constant': 'FLDPI, FLDL2E, FLDL2T, FLDLG2, FLDLN2 ignore the rounding control (rtl/x87_fpu.sv fp_const_val)',
@@ -35,8 +34,8 @@ OPEN = {
 
 
 def open_defect(k, cw, a, b, res):
-    pc, rc, ca, cb = cw >> 8 & 3, cw >> 10 & 3, cls(a), cls(b)
-    if k in ('fprem', 'fprem1'): return 'pc' if pc != 3 else 'quotient' if a[1] - b[1] >= 60 else 'half' if k == 'fprem1' and b[1] - a[1] == 1 and a[2] & 1 else 'nan' if nan(ca) and nan(cb) else ''
+    rc, ca, cb = cw >> 10 & 3, cls(a), cls(b)
+    if k in ('fprem', 'fprem1'): return 'quotient' if a[1] - b[1] >= 60 else 'half' if k == 'fprem1' and b[1] - a[1] == 1 and a[2] & 1 else 'nan' if nan(ca) and nan(cb) else ''
     if k in K and rc: return 'constant'
     if k == 'fscale' and rc and res[0][1] in (0, 0x7FFE): return 'scale'
     return 'nan' if nan(cls(res[0])) and (nan(ca) or nan(cb)) else ''
@@ -373,10 +372,10 @@ def transcendental(a, r, bad, opened, tot):
     for i in range(0, len(T) - len(P), 3):
         n = T[i][0]; v = [results(m[(i + k) * SLOT:(i + k + 1) * SLOT], len(T[i][5])) for k in range(3)]; tot[n] += 2
         for k, cw in ((1, 0x27F), (2, 0x07F)):
-            if v[k] != v[0]: (bad[n] if a.open else opened['pc']).append(f'{n} st0={show(T[i][2])} st1={show(T[i][3])} cw={cw:04x}: {" ".join(map(show, v[k]))} want {" ".join(map(show, v[0]))}')
+            if v[k] != v[0]: bad[n].append(f'{n} st0={show(T[i][2])} st1={show(T[i][3])} cw={cw:04x}: {" ".join(map(show, v[k]))} want {" ".join(map(show, v[0]))}')
     for i, (x, y, cw) in enumerate(P):
         q = m[(len(T) - len(P) + i) * SLOT:]; v = struct.unpack_from('<d', q, 68)[0]; tot['pow'] += 1
-        if v != x ** y: (bad['pow'] if a.open or cw == 0x37F else opened['pc']).insert(0, f'pow({x:g}, {y:g}) with cw={cw:04x}: {v!r} want {x ** y!r}')
+        if v != x ** y: bad['pow'].append(f'pow({x:g}, {y:g}) with cw={cw:04x}: {v!r} want {x ** y!r}')
 
 
 def main():

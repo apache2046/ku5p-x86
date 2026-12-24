@@ -844,5 +844,35 @@
     "= {8'd0, src_rgb & 24'hf8fcf8};"
    ]
   ]
+ },
+ {
+  "name": "transcendental_rounds_to_pc",
+  "bug": "v6.4 to s28: transcendental instructions, FPREM and FPREM1 rounded to the precision control: pow(10, 2) = 99.99999999999997 with the control word of Windows programs",
+  "fixed": "this commit",
+  "tests": [
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_fpu.sv",
+    "req1_fpcw_mode[1:0] | {2{req1_cc[3]}};",
+    "req1_fpcw_mode[1:0];"
+   ]
+  ]
+ },
+ {
+  "name": "fptan_division_rounds_to_pc",
+  "bug": "v6.4 to s28: the division at the end of FPTAN rounded to the precision control (as the multiplications of FYL2X and FYL2XP1)",
+  "fixed": "this commit",
+  "tests": [
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x86_uop_dec.sv",
+    "                  u[2].cc = 4'd8; // 64 bits, whatever the precision control says\n",
+    ""
+   ]
+  ]
  }
 ]
