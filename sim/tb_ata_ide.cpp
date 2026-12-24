@@ -8,6 +8,7 @@
 //   [A3] Same-cycle 0x1F7 Status read vs blk_done never swallows IRQ14
 //   [A4] Immediate-completion cmd (0xEC/0xC6) while IRQ14=1 forces 0->1 edge
 //   [A5] 32-bit INSD/OUTSD + 8-bit INSB multi-sector reads under slow backend
+//   [A6] 32-bit OUTSD, INSD and 16-bit INSW with the request up from one element to the next (REP by blocks): an element every 2 clocks
 // ============================================================================
 #include <cassert>
 #include <cstdint>
@@ -321,6 +322,45 @@ int main(int argc, char** argv) {
     std::printf("PASS [A5] 32-bit INSD 4-sector READ MULTIPLE @ 1500-cyc slow backend bit-exact\n");
   }
 
-  std::printf("=== ALL 5/5 ATA/IDE PIO MULTI-SECTOR & SLOW-BACKEND TESTS PASSED ===\n");
+  // [A6] The request stays up from one element to the next, as the core does it for REP INS / REP OUTS
+  {
+    h.hit_lat = 130;
+    h.miss_lat = 300;
+    auto cmd = [&](uint8_t c) {
+      h.io_out(0x1F2, 0, 2);
+      h.io_out(0x1F3, 0, 70);
+      h.io_out(0x1F6, 0, 0xE0);
+      h.io_out(0x1F7, 0, c);
+      if (c == 0xC4) h.wait_irq_and_ack(); else (void)h.io_in(0x1F7, 0);
+      h.tick();
+    };
+    auto val = [](uint32_t s, uint32_t d) { return (s * 128 + d + 1) * 0x9E3779B1U; };
+    uint64_t t0, clk[3];
+    cmd(0xC5);
+    for (uint32_t s = 0; s < 2; s++) {
+      t0 = h.cycles;
+      for (uint32_t d = 0; d < 128; d++) h.io_out(0x1F0, 2, val(s, d));
+      if (s == 0) clk[0] = h.cycles - t0;           // (the second sector waits for the first)
+    }
+    h.wait_irq_and_ack();
+    for (uint32_t s = 0; s < 2; s++)
+      for (uint32_t d = 0; d < 128; d++)
+        if (h.disk[70 + s][d] != val(s, d)) { std::fprintf(stderr, "FAIL [A6] written sector %u doubleword %u: %08x\n", s, d, h.disk[70 + s][d]); return 1; }
+    for (int w = 2; w >= 1; w--) {
+      cmd(0xC4);
+      for (uint32_t s = 0; s < 2; s++) {
+        t0 = h.cycles;
+        for (uint32_t i = 0; i < (w == 2 ? 128u : 256u); i++) {
+          uint32_t got = h.io_in(0x1F0, w), dw = val(s, w == 2 ? i : i >> 1), exp = w == 2 ? dw : (i & 1) ? dw >> 16 : dw & 0xFFFF;
+          if (got != exp) { std::fprintf(stderr, "FAIL [A6] read, %d bytes, sector %u element %u: %08x expected %08x\n", 2 * w, s, i, got, exp); return 1; }
+        }
+        if (s == 0) clk[w] = h.cycles - t0;
+      }
+    }
+    if (clk[0] > 256 || clk[2] > 256 || clk[1] > 512) { std::fprintf(stderr, "FAIL [A6] clocks for a sector: OUTSD %llu INSD %llu INSW %llu\n", (unsigned long long)clk[0], (unsigned long long)clk[2], (unsigned long long)clk[1]); return 1; }
+    std::printf("PASS [A6] request held between the elements: OUTSD %llu, INSD %llu, INSW %llu clocks for a sector, data exact\n", (unsigned long long)clk[0], (unsigned long long)clk[2], (unsigned long long)clk[1]);
+  }
+
+  std::printf("=== ALL 6/6 ATA/IDE PIO MULTI-SECTOR & SLOW-BACKEND TESTS PASSED ===\n");
   return 0;
 }

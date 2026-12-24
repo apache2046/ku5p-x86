@@ -96,6 +96,7 @@ def tasks(tier, py, tb, seed, jobs):
     n = 1200 if full else 60
     T.append(('random', 'frame_buffer', [py, '-B', SIM + '/fuzz_lfb.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000), '--jobs', '4' if full else '2'], 'early frame buffer reads next to device accesses'))
     T.append(('random', 'frame_buffer_late_dev', [py, '-B', SIM + '/fuzz_lfb.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000 + 500000), '--only', 'late_dev', '--no-irq', '--jobs', '4' if full else '2'], 'a device write between the doublewords of an early frame buffer read'))
+    T.append(('random', 'rep_io', [py, '-B', SIM + '/fuzz_rep_io.py', '--tb', tb, '--seeds', str(1000 if full else 40), '--base', str(seed * 1000), '--jobs', '4' if full else '2'], 'REP INS / OUTS: an element read twice, lost, or before its fault; registers in interrupts and faults'))
     T.append(('random', 'tag_word', [py, '-B', SIM + '/fuzz_tags.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000), '--jobs', '2'], 'x87 / MMX tag word'))
     b = sorted(glob.glob(ROOT + '/tests/baselines/r*.json'), key=lambda p: int(re.findall(r'\d+', os.path.basename(p))[0]))
     T.append(('speed', 'probes', [py, '-B', SIM + '/run_perf_suite.py', '--tb', tb, '--mode', 'fast' if full else 'probes', '--ddr-lat', '25', '--fmax', '160', *(['--compare', b[-1], '--fail-on-regress', '2.0'] if b else [])], 'no probe slower than the last baseline'))
@@ -107,6 +108,7 @@ def soc_tasks(py):
     T = [('soc', os.path.basename(f)[:-3], me + ['soc', f], '') for f in ('sim/test_soc_m2.py', 'sim/test_pc_chipset_std.py', 'sim/test_udp_server.py', 'sim/test_vesa_modes.py')]
     T += [('soc', n, ['make', '-C', ROOT, n], '') for n in ('s3-crtc', 's3-model', 's3-big', 'vid-port', 's3-accel-cmp', 'trans-cmp')]
     T.append(('soc', 'vgawr', [py, '-B', SIM + '/soc_vgawr.py', '--check'], 'clocks for each write into the window at A0000h'))
+    T.append(('soc', 'rep_io_soc', [py, '-B', SIM + '/soc_rep_io.py', '--check'], 'clocks for each element of REP INS / OUTS at the port of the disk controller'))
     T.append(('soc', 'gate_s3_accel', [py, '-B', SIM + '/ut/gate.py', 's3_accel'], 'synthesis that changes the function (DSP cascade with a constant -1, bitstream s13)'))
     return T + [('soc', 'frame_buffer_soc', [py, '-B', SIM + '/fuzz_lfb.py', '--soc', '--seeds', '24', '--jobs', '4'], '')]
 

@@ -357,6 +357,7 @@ module ooo_backend #(
   input  logic                             sys_unit_busy,
   input  logic                             sys_unit_done,
   input  logic                             sys_done_redirect,
+  input  logic                             sys_done_rep_1x,     // ... to the same REP INS / OUTS again, one element at a time (only with done)
   input  logic [31:0]                      sys_done_eip,
   input  logic                             sys_done_inval_uc,
   input  logic                             sys_done_flush_bpu,
@@ -1176,7 +1177,9 @@ module ooo_backend #(
   logic                 mid_insn_q;
   // A device read cannot be taken back: once it has left for the bus its instruction counts as begun and retires before an interrupt is taken
   // or changed code is fetched again; otherwise the instruction would start again and read the device twice.
-  logic                 dev_rd_q;
+  // A REP INS / OUTS that the system unit has sent back counts as begun, too (from the clock of its flush, rio_1x_q): it does its element, or the fault is
+  // delivered, before the next interrupt. Otherwise interrupts at a short distance could keep it between the two forms for ever.
+  logic                 dev_rd_q, rio_1x_q;
   wire                  begun_insn = mid_insn_q || dev_rd_q;
   logic                 smc_insn_pend_q;
   logic                 smc_flush_q;
@@ -3534,7 +3537,10 @@ module ooo_backend #(
   assign ret_ld_cnt     = ret_ld_c;
   assign ret_st_cnt     = ret_st_c;
   assign ret_insn_pulse = ret_insn_fin_c;
-  always_ff @(posedge clk) dev_rd_q <= !rst && !(do_flush && flush_rng_q.all) && !ret_insn_fin_c && (dev_ld_go || dev_rd_q);
+  always_ff @(posedge clk) begin
+    rio_1x_q <= !rst && sys_done_rep_1x;
+    dev_rd_q <= !rst && (rio_1x_q || (!(do_flush && flush_rng_q.all) && !ret_insn_fin_c && (dev_ld_go || dev_rd_q)));
+  end
 
   // Shared 3-Port rd_int_prf_c (C3 v6.3: pure-FF ret_q[k].valid select cuts +2.8 ns off rob_head->arch_rf!)
   // Safe: sys_u_launch_any & sys_launch strictly require !ret_q[0].valid && !ret_q[1].valid!
@@ -3892,7 +3898,7 @@ module ooo_backend #(
                               !(do_flush && rob_fl(flush_rng, br_res_c.rob_idx)) &&
                               (ex0_q.u.op == UOP_JCC) && ex0_q.u.has_base && (ex0_q.u.cc == 4'd2);
       redirect_rep_rem_q   <= ex0_a[1:0];
-      redirect_rep_1x_q <= rep4_pf_downgrade || rep4_sf_fire ||
+      redirect_rep_1x_q <= rep4_pf_downgrade || rep4_sf_fire || sys_done_rep_1x ||
                            ((smc_flush_fire || mem_viol_flush_fire) && rob_h0_is_rep4) ||
                            (!full_arch_flush_fire && !(sys_fire && sys_flush) &&
                             br_res_c.valid && br_res_c.mispredict && !rep_jlt4_zero &&
@@ -3928,7 +3934,7 @@ module ooo_backend #(
       uc_ctx_sw_q      <= sys_u_flush_fire || ssb_flush_fire || init_we_dly_q[2];
       init_we_dly_q    <= {init_we_dly_q[1:0], init_we};
       sys_mode_flush_q <= (sys_unit_done && sys_done_flush_bpu) || init_we;
-      sys_redir_out    <= sys_unit_done && sys_done_redirect;
+      sys_redir_out    <= sys_unit_done && sys_done_redirect && !sys_done_rep_1x;
       flush_rng_q      <= next_flush_rng_c;
       flush_rng_lsu_q  <= next_flush_rng_c;
       flush_rng_fpu_q  <= next_flush_rng_c;
@@ -4376,7 +4382,7 @@ module ooo_backend #(
       end
       if (init_we) begin
         step_done_q <= 1'b0;
-      end else if (dbg_step_mode && (step_hit_next_c || sys_u_flush_fire)) begin
+      end else if (dbg_step_mode && (step_hit_next_c || (sys_u_flush_fire && !sys_done_rep_1x))) begin
         step_done_q <= 1'b1;
       end
       if (init_we) begin
@@ -4499,7 +4505,8 @@ module ooo_backend #(
           sys_u_is_temp_in_q  <= 1'b0;
         end else if (rob_h0.op == UOP_IN) begin
           // v6.3: ZERO-FLUSH IN (both INS/T0 and standalone IN AL/AX/EAX via aux_q + upper-EAX merge!)
-          sys_u_req_subop_q   <= SYS_IN_OP;
+          // (cc[3]: a block of REP INS / REP OUTS, the answer is the number of its elements)
+          sys_u_req_subop_q   <= rob_h0.cc[3] ? SYS_REP_IO : SYS_IN_OP;
           sys_u_req_imm_q     <= {rob_h0.imm[15:0], rob_h0.use_imm, 2'b00, 1'b1, 6'd0, SYS_IN_OP};
           sys_u_req_evec_q    <= 5'd0;
           sys_u_req_eerr_q    <= 16'd0;

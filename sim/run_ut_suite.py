@@ -222,7 +222,7 @@ def ut5c_ata_ide():
             "--top-module", "pc_ata_ide", "-Mdir", "sim/obj_ata_ide",
             "-o", "../tb_ata_ide", "soc/pc_ata_ide.sv", "sim/tb_ata_ide.cpp",
         ], label="build tb_ata_ide")
-    run_cmd([exe], must_contain="ALL 5/5", label="[UT5c] tb_ata_ide")
+    run_cmd([exe], must_contain="ALL 6/6", label="[UT5c] tb_ata_ide")
 
 
 def unicorn_py():

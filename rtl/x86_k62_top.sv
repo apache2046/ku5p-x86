@@ -359,7 +359,7 @@ module x86_k62_top #(
   logic [15:0]        arch_fpcw;
   logic [3:0]         arch_fpcc;
   logic [2:0]         arch_fp_top;
-  logic               sys_unit_busy, sys_unit_done, sys_done_redirect, sys_done_inval_uc, sys_done_flush_bpu;
+  logic               sys_unit_busy, sys_unit_done, sys_done_redirect, sys_done_rep_1x, sys_done_inval_uc, sys_done_flush_bpu;
   logic               sys_done_set_halt, sys_done_faulted, sys_intr_ready;
   logic [31:0]        sys_done_eip, sys_io_in_data;
   logic [4:0]         sys_done_fault_vec;
@@ -1001,6 +1001,7 @@ module x86_k62_top #(
     .io_rdata(io_rdata),
     .io_ack(io_ack),
     .io_in_data_out(sys_io_in_data),
+    .rio_stop(dma_req), .a20m(ext_a20m),
     .wb_gpr_we(sys_wb_gpr_we),
     .wb_gpr_idx(sys_wb_gpr_idx),
     .wb_gpr_data(sys_wb_gpr_data),
@@ -1020,6 +1021,7 @@ module x86_k62_top #(
     .busy(sys_unit_busy),
     .done(sys_unit_done),
     .done_redirect(sys_done_redirect),
+    .done_rep_1x(sys_done_rep_1x),
     .done_eip(sys_done_eip),
     .done_inval_uc(sys_done_inval_uc),
     .done_flush_bpu(sys_done_flush_bpu),
@@ -1471,6 +1473,7 @@ module x86_k62_top #(
     .sys_unit_busy(sys_unit_busy),
     .sys_unit_done(sys_unit_done),
     .sys_done_redirect(sys_done_redirect),
+    .sys_done_rep_1x(sys_done_rep_1x),
     .sys_done_eip(sys_done_eip),
     .sys_done_inval_uc(sys_done_inval_uc),
     .sys_done_flush_bpu(sys_done_flush_bpu),

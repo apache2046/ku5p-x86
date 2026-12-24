@@ -229,7 +229,8 @@ package x86_k62_pkg;
     SYS_CMPXCHG8B  = 6'd58,  // 0F C7 /1 CMPXCHG8B m64 (required by Win98 VMM32/NTKERN when CPUID.CX8=1!)
     SYS_ENTER      = 6'd59,  // C8 ENTER alloc16, nest>=2 (runs in sys_unit -> zero sq_xpage deadlock!)
     SYS_FBLD       = 6'd60,  // FBLD m80bcd  (serial BCD -> binary conversion, about 100 cycles)
-    SYS_FBSTP      = 6'd61   // FBSTP m80bcd (serial binary -> BCD conversion, about 130 cycles)
+    SYS_FBSTP      = 6'd61,  // FBSTP m80bcd (serial binary -> BCD conversion, about 130 cycles)
+    SYS_REP_IO     = 6'd62   // REP INS / REP OUTS: the elements up to the end of the page (UOP_IN with cc = {1, INS, element width})
   } sys_subop_t;
 
   // Internal RISC86 Micro-Operation Opcodes (7-bit for clean system/x87/ALU2 expansion)
