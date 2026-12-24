@@ -163,6 +163,7 @@ module pc_soc_top #(
   // ==========================================================================
   logic [5:0]  init_cnt_q;
   logic [4:0]  warm_rst_cnt_q;
+  logic        warm_rst_q;                             // warm_rst_cnt_q != 0
   wire         init_done = (init_cnt_q == 6'd32);
   wire         ps2_output_reset_n;
 
@@ -170,23 +171,30 @@ module pc_soc_top #(
     if (rst) begin
       init_cnt_q     <= 6'd0;
       warm_rst_cnt_q <= 5'd0;
+      warm_rst_q     <= 1'b0;
     end else begin
       if (init_cnt_q < 6'd32)
         init_cnt_q <= init_cnt_q + 6'd1;
 
-      if (warm_rst_cnt_q != 5'd0)
+      if (warm_rst_cnt_q != 5'd0) begin
         warm_rst_cnt_q <= warm_rst_cnt_q - 5'd1;
-      else if (init_done && !ps2_output_reset_n)
+        warm_rst_q     <= (warm_rst_cnt_q != 5'd1);
+      end else if (init_done && !ps2_output_reset_n) begin
         warm_rst_cnt_q <= 5'd16;
+        warm_rst_q     <= 1'b1;
+      end
     end
+`ifdef SIMULATION
+    if (warm_rst_q != (warm_rst_cnt_q != 5'd0)) $fatal(1, "warm reset: flip-flop %b, count %0d", warm_rst_q, warm_rst_cnt_q);
+`endif
   end
 
   logic init_done_q;                                   // (a flip-flop of its own: the reset reaches every corner of the core)
   always_ff @(posedge clk) init_done_q <= !rst && init_done;
   wire cpu_hard_rst = rst || !init_done_q;
-  wire cpu_warm_rst = (warm_rst_cnt_q != 5'd0);
+  wire cpu_warm_rst = warm_rst_q;                      // (so does this one)
   wire cpu_rst      = cpu_hard_rst || cpu_warm_rst;
-  wire ps2_rst_n    = !rst && (warm_rst_cnt_q == 5'd0);
+  wire ps2_rst_n    = !rst && !warm_rst_q;
 
   // 16-entry CMOS RAM default table (sum of 0x10..0x2D = 0x01E3; rtc.v auto-adjusts
   // 0x14 FPU+Mouse bits, 0x17/18/30/31/34/35 128 MiB RAM, and 0x2E/2F checksum!)
