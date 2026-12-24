@@ -1302,6 +1302,18 @@ def gen_fp_sq_fwd(rng, n_ops=110):
             lab[0] += 1; lines += ["test ebx, %d" % (1 << rng.randrange(9)), f"{rng.choice(['jz', 'jnz'])} .b{lab[0]}"]
             store(rng.choice([k for k in sk if ST[k] <= 10]), at("edi", off + rng.randint(-2, 2)))
             lines += [f".b{lab[0]}:"]
+        u = rng.random()
+        if u < 0.04 and not idx:                                                    # more stores than the queue has places, behind an operation that takes long
+            lines.append("fld1\n    fdiv st0, st3\n    fsqrt" if not mmx else "imul ecx, ecx, 1\n    " * 6 + "movd mm0, ecx")
+            for q in range(rng.randint(14, 26)): lines.append(rng.choice(["fst qword", "fst qword", "fst dword", "fist dword"]) + f" [edi{off - 16 + 4 * q:+d}]" if not mmx else f"movq [edi{off - 16 + 4 * q:+d}], mm{q % 8}")
+            if not mmx: lines.append("fstp st0")
+            load(rng.choice(lk), at("esi", off + rng.randint(0, 8))); continue
+        if u < 0.14:                                                                # the data of the store comes from a load whose own address is known late
+            lines += [f"mov edx, 0x{S + 0x400 + 8 * rng.randrange(8):x}"] + ["imul edx, edx, 1"] * rng.randint(1, 5)
+            q = off + rng.randint(-3, 3)
+            lines += [f"fild qword [edx]\n    fistp qword {at('edi', q)}" if rng.random() < 0.5 else f"fild dword [edx]\n    fstp qword {at('edi', q)}"] if not mmx else [f"movq mm5, [edx]\n    movq {at('edi', q)}, mm5"]
+            for _ in range(rng.randint(1, 3)): k = rng.choice(["f64", "i64", "f80"] if not mmx else ["movq"]); load(k, at("esi", q + rng.randint(1 - LD[k], 7)))
+            continue
         if kind == "fnsave" and idx: idx = ""
         if kind == "fnsave":
             o = off; lines.append(f"lea esi, [edi{o:+d}]"); store(kind, "[esi]")

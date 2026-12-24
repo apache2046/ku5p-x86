@@ -26,6 +26,14 @@ def shim(seed):
     a = "    mov eax, PD\n    mov cr3, eax\n"; assert t.count(a) == 1
     return t.replace(a, """    mov dword [PD+0x380*4], 0x705007
     mov dword [PD+0x384*4], 0x706007
+    mov edi, 0x707000               ; RAM directly below the frame buffer and behind it
+    xor eax, eax
+    mov ecx, 2048
+    rep stosd
+    mov dword [PD+0x37F*4], 0x707007
+    mov dword [PD+0x381*4], 0x708007
+    mov dword [0x707FFC], 0x30007
+    mov dword [0x708000], 0x31007
     mov edi, 0x705000
     mov eax, 0xE0000007
     mov ecx, 1024
@@ -71,7 +79,7 @@ def gen(rng, soc=False):
         if k < 0.90: return p + [f"mov [0x{S + 0x210:x}], ebx", f"mov [0x{S + 0x214:x}], ebp", f"fild qword [0x{S + 0x210:x}]", f"fistp qword {ptr(8)}"]
         return p + [f"movd mm1, ebx", f"punpckldq mm1, mm1", f"movq {ptr(8)}, mm1", "emms"]
     def op():
-        k = rng.choice(ONLY or ["ld"] * 6 + ["st"] * 5 + ["rmw", "shade", "shade", "dep", "late_st", "late_st", "late_q", "late_q", "late_dev", "late_dev", "late_win", "late_win", "late_reg", "late_reg", "port", "engine", "engine", "movs", "stos", "ram", "ram", "br", "br", "win", "win", "winb", "winb"])
+        k = rng.choice(ONLY or ["ld"] * 6 + ["st"] * 5 + ["rmw", "shade", "shade", "dep", "late_st", "late_st", "late_q", "late_q", "late_dev", "late_dev", "late_win", "late_win", "late_reg", "late_reg", "port", "engine", "engine", "movs", "edge", "stos", "ram", "ram", "br", "br", "win", "win", "winb", "winb"])
         if k == "ld": return load()
         if k == "st": return store()
         if k == "rmw": return [f"{rng.choice(['add', 'xor'])} {rng.choice(['byte ' + ptr(1) + ', bl', 'dword ' + ptr(4) + ', ebx'])}"]
@@ -90,6 +98,14 @@ def gen(rng, soc=False):
             q = [f"movq mm0, [0x{a:x}]", "movd eax, mm0", "add ebp, eax", "psrlq mm0, 32", "movd eax, mm0", "xor ebp, eax", "emms"] if rng.random() < 0.5 else [f"fild qword [0x{a:x}]", f"fistp qword [0x{S + 0x200:x}]", f"add ebp, [0x{S + 0x200:x}]", f"xor ebp, [0x{S + 0x204:x}]"]
             return (load() if rng.random() < 0.5 else []) + chain("edx", D + 0x8200, rng.randrange(4)) + ["imul edx, edx, 0x01000193", f"imul edx, edx, 0x{pow(0x01000193, -1, 1 << 32):x}"] * rng.randint(0, 13) + ["mov [edx], ebx"] + ["nop"] * rng.randrange(4) + q
         if soc and k in ("late_reg", "port", "win", "winb", "late_win"): return store() + load()      # (the linear frame buffer switches the window off)
+        if k == "edge":                                            # a store over the border between RAM and frame buffer: each part to its own side
+            if soc: return store()
+            b = rng.choice([L, L, L + 0x400000]); z = rng.random(); a = b - rng.randint(1, 7 if z < 0.8 else 3); n = rng.randrange(5); m = "[edx]" if n else f"[0x{a:x}]"
+            p = slow("ebx", rng.randrange(3)) + ["add ebx, 12345"] + (chain("edx", a, n) if n else [])
+            p += (["movd mm1, ebx", "punpckldq mm1, mm1", f"movq {m}, mm1", "emms"] if z < 0.4 else
+                  [f"mov [0x{S + 0x210:x}], ebx", f"mov [0x{S + 0x214:x}], ebp", f"fild qword [0x{S + 0x210:x}]", f"fistp qword {m}"] if z < 0.8 else [f"mov {m}, {rng.choice(['ebx', 'ebx', 'bx'])}"])
+            for q in rng.sample([-8, -4, 0, 4], rng.randint(1, 4)): p += [f"add ebp, [0x{b + q:x}]", "rol ebp, 3"]
+            return p
         if k == "win": return [rng.choice([f"mov [0x{W + off(4) % 0x1000:x}], ebx", f"add ebp, [0x{W + off(4) % 0x1000:x}]"])]
         if k == "winb":                                            # a burst into the window, then the other way to the same memory
             q = off(4) & ~3; n = rng.randint(2, 24); return ["push edi", "push ecx", f"mov edi, 0x{W + q % 0x1000:x}", f"mov ecx, {n}", "lea eax, [ebx+7]", rng.choice(["rep stosd", "rep stosd", "rep stosw", "rep stosb"]), "pop ecx", "pop edi"] + ([f"add ebp, [0x{L + q % 0x1000 + rng.randrange(n) * 4:x}]"] if rng.random() < 0.8 else []) + (load() if rng.random() < 0.5 else [])
@@ -217,7 +233,7 @@ dw 0xAA55
 
 
 def reference(code, soc=False):
-    mu = Uc(UC_ARCH_X86, UC_MODE_32); mu.mem_map(0, W); mu.mem_map(W + 0x10000, 0x400000 - W - 0x10000); mu.mem_map(L, 0x400000); mu.mem_write(0x10010, code); mu.reg_write(UC_X86_REG_ESP, 0x90000); n = [0, 0]
+    mu = Uc(UC_ARCH_X86, UC_MODE_32); mu.mem_map(0, W); mu.mem_map(W + 0x10000, 0x400000 - W - 0x10000); mu.mem_map(L, 0x400000); mu.mem_map(L - 0x1000, 0x1000); mu.mem_map(L + 0x400000, 0x1000); mu.mem_write(0x10010, code); mu.reg_write(UC_X86_REG_ESP, 0x90000); n = [0, 0]
     r32 = lambda a: int.from_bytes(mu.mem_read(L + a, 4), 'little'); w32 = lambda a, v: mu.mem_write(L + a, (v & 0xFFFFFFFF).to_bytes(4, 'little'))
     def cmd(c):
         a, k, x = (c & 0xFFFF) * 8, (c >> 16 & 255) + 1, c >> 24; mu.mem_write(L + a, bytes(b ^ x for b in mu.mem_read(L + a, 8 * k)))
