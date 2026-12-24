@@ -979,5 +979,50 @@
     "ibuf_b[i] inside {8'h67, 8'hF1};"
    ]
   ]
+ },
+ {
+  "name": "no_limit_of_15_bytes",
+  "bug": "v6.4 to s28: instructions of more than 15 bytes were executed instead of #GP",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "wire        d2_long  = (&d2_pk_q) || ({1'b0, d2_pk_q, 1'b0} + d2_br.consumed > 5'd15);",
+    "wire        d2_long  = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "limit_of_16_bytes",
+  "bug": "the limit is 15 bytes",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "+ d2_br.consumed > 5'd15);",
+    "+ d2_br.consumed > 5'd16);"
+   ]
+  ]
+ },
+ {
+  "name": "long_instruction_count_wraps",
+  "bug": "the number of prefix pairs taken out must stay at its maximum",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "(&d1_pk_q) ? 3'd7 : d1_pk_q + 3'd1;",
+    "d1_pk_q + 3'd1;"
+   ]
+  ]
  }
 ]

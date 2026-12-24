@@ -15,12 +15,11 @@ TSS): the expected result is written down from the manual, or is that of the sam
 
 OPEN: known defects, printed but not counted as errors (--open: counted). Take an entry out when the RTL is repaired.
 """
-import argparse, os, re, struct, subprocess, sys, tempfile
+import argparse, os, random, re, struct, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); SYS = 0x2000000; D = 0x30000
 GPR, SEG = ['eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi'], ['es', 'cs', 'ss', 'ds', 'fs', 'gs']
-OPEN = {'length 1[67].*': 'no limit of 15 bytes for an instruction',
-        'tasks .*': 'no hardware task switches: IRET ignores NT, task gates and JMP / CALL to a TSS raise #GP (rtl/sys_unit.sv S_VEC_IDT_CHK, S_FAR_DESC_CHK, SYS_IRET)',
+OPEN = {'tasks .*': 'no hardware task switches: IRET ignores NT, task gates and JMP / CALL to a TSS raise #GP (rtl/sys_unit.sv S_VEC_IDT_CHK, S_FAR_DESC_CHK, SYS_IRET)',
         'debug .*breakpoint.*': 'breakpoints in DR0..DR3 never fire', 'stack enter 0x20,0': 'ENTER does not check the final ESP', 'x87 MMX, EM=1': '#NM instead of #UD'}
 
 
@@ -100,7 +99,14 @@ class Suite:
         L += [('behind a jump over it', b'\x39\xC9' + bytes([j, len(c)]) + c, v, 4) for c in (b'\xF0\x89\xC8', b'\xF0\x40', b'\xF0\xB0\x05') for j, v in ((0x75, 6), (0x74, None))]; s.many('lock', L)
 
     def length(s):
-        for k in (13, 14, 15, 16): s.check(f'length {k + 1}: {k} prefixes and INC EAX', s.t.run(b'\x2E' * k + b'\x40'), **(dict(vec=13) if k > 14 else dict(eax=1)))
+        r = random.Random(15); L = []; S = b'\x26\x36\x3E\x64\x65\xF2\xF3'                                                    # (body, whether LOCK is allowed, whether 66h / 67h leave its length)
+        B = [(bytes.fromhex(b), k, w) for b, k, w in (('40', 0, 1), ('8B03', 0, 1), ('0FAF03', 0, 1), ('0103', 1, 1), ('A905050505', 0, 0), ('810305050505', 1, 0), ('0FBAAC230500000005', 1, 0), ('81830500000005050505', 1, 0), ('8184230500000005050505', 1, 0), ('90', 0, 1), ('E800000000', 0, 0), ('60', 0, 1), ('AC', 0, 1))]
+        for n in [*range(1, 21)] * 3 + [30, 31, 47, 64, 100]:
+            for b, k, w in B:
+                if n < len(b): continue
+                p = bytes(r.choice(S + b'\x66' * w + b'\xF0' * k * (n < 60)) for _ in range(n - len(b))); L.append((f'{n}', p + b, None if n < 16 else 13, 0))
+                if n - len(b) > 1 and not k: i = r.randrange(n - len(b)); L.append((f'{n} with LOCK', p[:i] + b'\xF0' + p[i + 1:] + b, 6 if n < 16 else 13, 0))
+        s.many('length', L)
 
     def tasks(s):
         d = lambda base, lim, tp: lim | (base & 0xFFFFFF) << 16 | (tp | 0x80) << 40 | (base >> 24) << 56; T = SYS + 0x3400; g = {7: d(T, 0x67, 9)}; F4 = b'\xF4'

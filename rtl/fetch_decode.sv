@@ -191,7 +191,8 @@ module fetch_decode #(
     logic        hot;
   } pfx_acc_t;
   pfx_acc_t         d1_pfx_acc_q;
-  logic             d1_lock_q;     // LOCK is among the prefixes taken out before (means something only with d1_pfx_acc_q.active)
+  logic             d1_lock_q;     // LOCK is among the prefixes taken out before (this and the next mean something only with d1_pfx_acc_q.active)
+  logic [2:0]       d1_pk_q;       // how many times two prefixes were taken out; 7: at least
   cm_store_t        cm [0:3];
   logic [1:0]       cm_head, cm_tail;
   logic [2:0]       cm_cnt;
@@ -524,7 +525,7 @@ module fetch_decode #(
   dec_uop_t            d3_u [0:3];
   logic [2:0]          d3_n;
   // Found out beside the decoder: the instruction in slot 0 is not what the decoder makes of it. Its first uop is replaced in D2b, the others never retire.
-  typedef enum logic [1:0] {ALT_NO, ALT_INT1, ALT_UD} alt_t;
+  typedef enum logic [1:0] {ALT_NO, ALT_INT1, ALT_UD, ALT_GP} alt_t;
   alt_t                d3_alt_q;
   logic                d3_br_valid;
   logic                d3_bpu_tkn;
@@ -702,6 +703,7 @@ module fetch_decode #(
   // D2 has no time left behind the decoders: the exceptions below are decided from the bytes, in parallel, and take effect one stage later (d3_alt_q).
   // INT1 (F1): the decoder makes a NOP of it. LOCK: allowed in front of a read-modify-write of memory by ADD OR ADC SBB AND SUB XOR, INC DEC NOT NEG, XCHG XADD CMPXCHG
   // CMPXCHG8B, BTS BTR BTC, else #UD; the decoder does not see it (each of these is atomic anyway).
+  // More than 15 bytes: #GP. That takes three prefixes, so two of them were taken out alone (d1_peel) and there is no slot 1; behind the seventh time there are at least two bytes.
   function automatic logic lock_ok(input logic i0f, input logic [7:0] o, input logic [7:0] m);
     logic x;
     if (i0f)
@@ -722,9 +724,11 @@ module fetch_decode #(
     return x && (m[7:6] != 2'b11);
   endfunction
   logic       d2_lock_q;
+  logic [2:0] d2_pk_q;
+  wire        d2_long  = (&d2_pk_q) || ({1'b0, d2_pk_q, 1'b0} + d2_br.consumed > 5'd15);
   wire        d2_int1  = !d2_p0.is_0f && (d2_p0.op == 8'hF1);
   wire        d2_ud    = d2_lock_q && !lock_ok(d2_p0.is_0f, d2_p0.op, d2_p0.modrm);
-  wire        d2_alt   = d2_int1 || d2_ud;
+  wire        d2_alt   = d2_int1 || d2_ud || d2_long;
 
   dec_uop_t   d2_push_u [0:3];
   logic [2:0] d2_push_n;
@@ -1033,7 +1037,7 @@ module fetch_decode #(
     end
     if (d3_alt_q != ALT_NO) begin
       d3_push_u[0]             = mk_rep_base((d3_alt_q == ALT_INT1) ? UOP_SYS_OP : UOP_FAULT, FU_SYS, d3_u[0].pc, d3_u[0].next_pc);
-      d3_push_u[0].imm         = (d3_alt_q == ALT_INT1) ? {16'd1, 3'b101, 7'd0, SYS_INT_SW} : {27'd0, EXC_UD};         // vector 1; bit 15: as INT3, no look at the IOPL
+      d3_push_u[0].imm         = (d3_alt_q == ALT_INT1) ? {16'd1, 3'b101, 7'd0, SYS_INT_SW} : {27'd0, (d3_alt_q == ALT_GP) ? EXC_GP : EXC_UD};         // vector 1; bit 15: as INT3, no look at the IOPL
       d3_push_u[0].is_last_uop = 1'b1;
     end
     // Gate DFE off in sys_mode so #PF/#GP/#SS/#DE and external IRQ frames ALWAYS capture precise EFLAGS!
@@ -1814,7 +1818,7 @@ module fetch_decode #(
             else if (d2_push_u[k].op inside {UOP_MMX_M, UOP_FP_PACK})     mx_pipe1_q <= 1'b0;
           end
         d3_n        <= d2_push_n;
-        d3_alt_q    <= (!d2_p0.valid || d2_p0_cs_flt) ? ALT_NO : d2_ud ? ALT_UD : d2_int1 ? ALT_INT1 : ALT_NO;
+        d3_alt_q    <= (!d2_p0.valid || d2_p0_cs_flt) ? ALT_NO : d2_long ? ALT_GP : d2_ud ? ALT_UD : d2_int1 ? ALT_INT1 : ALT_NO;
         d3_br_valid <= d2_br.br_valid;
         d3_bpu_tkn  <= eff_bpu_tkn;
         d3_bpu_tgt  <= eff_bpu_tgt;
@@ -2047,6 +2051,7 @@ module fetch_decode #(
         d2_no_uc_q         <= (!d2_redirect && d1_v0) ? (uc_inval_any || ibuf_no_uc_q) : 1'b0;
         d2_pfx_hot_q       <= d1_pfx_acc_q.hot;
         d2_lock_q          <= (d1_pfx_acc_q.active && d1_lock_q) || ib_pf0[0] || (ibuf_pa[0] && ib_pf0[1]);
+        d2_pk_q            <= d1_pfx_acc_q.active ? d1_pk_q : 3'd0;
         d2_p0.pc           <= d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc;
         d2_p0.next_pc      <= d1_pc0_next;
         d2_p0.pfx_66       <= s0_p66;
@@ -2312,7 +2317,10 @@ module fetch_decode #(
     end
   end
 
-  always_ff @(posedge clk) if (d1_peel_go) d1_lock_q <= (d1_pfx_acc_q.active && d1_lock_q) || (|ib_pf0);
+  always_ff @(posedge clk) if (d1_peel_go) begin
+    d1_lock_q <= (d1_pfx_acc_q.active && d1_lock_q) || (|ib_pf0);
+    d1_pk_q   <= !d1_pfx_acc_q.active ? 3'd1 : (&d1_pk_q) ? 3'd7 : d1_pk_q + 3'd1;
+  end
 
   // Dedicated reset-free 4-bank 1R1W LUTRAM write block for Uop Queue (`uq_b0..b3`) + 4-bank `uq_meta_b0..b3`
   always_ff @(posedge clk) begin
