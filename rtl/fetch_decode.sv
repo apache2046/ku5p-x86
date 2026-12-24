@@ -1846,7 +1846,8 @@ module fetch_decode #(
         uc_c_jmp_fold <= uc_b_jmp_fold;
       end
 
-      if (uc_inval_any || uc_f2_valid || uc_bpu_override || (dec_want_uc && dec_pipe_empty)) begin
+      // (an override of the predictor in UC mode is a case of uc_f2_valid: naming it here led the predictor's late answer to 130 clock enables)
+      if (uc_inval_any || uc_f2_valid || (dec_want_uc && dec_pipe_empty)) begin
         uc_b_valid       <= 1'b0;
         uc_b_pend_commit <= 1'b0;
         uc_b_jmp_fold    <= 1'b0;
