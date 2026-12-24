@@ -1,7 +1,7 @@
 """copycheck.py [rounds] [kill]: is what Windows writes really on the disk? Windows runs. Each round: a DOS box copies a big file (StarCraft's BROODAT.MPQ, 23.5 MB; D: of the test image has 90 MB free) and a tree of small ones, compares them itself (FC),
 then the host reads both through the disk server (image plus the changes the PC sent) and compares them byte by byte. With 'kill' the disk server is killed (-9) in the middle of the copy and started again."""
 import os, labpath; labpath.cd('board')
-import hashlib, signal, subprocess, sys, time
+import hashlib, json, signal, subprocess, sys, time
 sys.path.insert(0, '.')
 from bd import B
 from gfile import Guest
@@ -16,8 +16,8 @@ subprocess.run(PY + ['opendos.py'], capture_output=True)
 for r in range(N):
     b.type('d:\ncd \\\ndeltree /y ccc\nmd ccc\ndel cc.txt\n', 0.02); time.sleep(2); t0 = time.time(); b.type('copy /b bw\\broodat.mpq ccc\\x.bin\nxcopy c:\\windows\\help ccc\\help\\ /s /e /y >nul\nfc /b bw\\broodat.mpq ccc\\x.bin >cc.txt\necho end>>cc.txt\n', 0.02)
     if KILL:
-        time.sleep(4); p = ps(); print('  server killed in the middle of the copy, disk', b.stat() if p else '?', flush=True); cmd = subprocess.run(['ps', '-o', 'command=', '-p', p[0][0]], capture_output=True, text=True).stdout.strip().split(); [os.kill(int(q[0]), signal.SIGKILL) for q in p]; time.sleep(3)
-        i = next(k for k, x in enumerate(cmd) if x.endswith('ku5_server.py')); subprocess.Popen(['/opt/homebrew/bin/python3', '-B', '-u', labpath.W + '/tools/ku5_server.py', *cmd[i + 1:]], cwd=labpath.W, stdin=subprocess.DEVNULL, stdout=open('server_run.log', 'a'), stderr=subprocess.STDOUT, start_new_session=True)
+        time.sleep(4); p = ps(); print('  server killed in the middle of the copy, disk', b.stat() if p else '?', flush=True); [os.kill(int(q[0]), signal.SIGKILL) for q in p]; time.sleep(3)
+        subprocess.Popen(json.load(open('server_args.json')), cwd=labpath.W, stdin=subprocess.DEVNULL, stdout=open('server_run.log', 'a'), stderr=subprocess.STDOUT, start_new_session=True)
     t = ''
     while time.time() - t0 < 300:
         time.sleep(3)

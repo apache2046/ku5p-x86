@@ -21,7 +21,7 @@ GU = labpath.W + '/tools/lab/guest/'; EX = labpath.LAB + '/guest/'              
 # part: image (board/img), files that are copied to D: first, scripts. lab = StarCraft, Red Alert, Diablo, ERA, ERAG, test programs; apps = applications; games_b = the Windows games of wingames.py
 P = {
  'check':  ('lab', [(EX + x, x) for x in ('GDICHK.EXE', 'VGAWR.COM') if os.path.exists(EX + x)], [('firstcheck.py', tag)]),
- 'colors': ('lab', [], [('opendos.py',), ('colorshd.py',)]),
+ 'colors': ('lab', [], [('colorshd.py',)]),
  'kern':   ('lab', [(GU + 'RUNS.BAT', 'ERAG/RUNS.BAT')], [('rung.py', tag, 'erag', 'runs', 'allres.txt', '3600', '900')]),
  'kern2':  ('lab', [(GU + 'RUNN.BAT', 'ERAG/RUNN.BAT')], [('rung.py', tag, 'erag', 'runn', 'allres.txt', '3600', '1500')]),
  'dos':    ('lab', [], [('opendos.py',), ('dosgames.py', tag)]),

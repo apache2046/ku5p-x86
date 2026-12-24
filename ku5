@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """ku5 - 一条命令使用板子
 
-  ./ku5 start [--bit 位流或版本号] [--image 镜像]   启动磁盘/键鼠服务，烧写位流，启动 Windows 98，打开画面窗口
+  ./ku5 start [--bit 位流或版本号] [--image 镜像] [--cd 光盘]
+                                                    启动磁盘/键鼠服务，烧写位流，启动 Windows 98，打开画面窗口
+  ./ku5 cd 光盘 | ./ku5 eject                       运行中换光盘 / 弹出（光盘 = ISO、BIN、CUE 或一个目录；启动时要带 --cd，空光驱写 --cd -）
   ./ku5 stop                                        正常关闭 Windows，停止服务
   ./ku5 view                                        只打开画面窗口（⌘K 键鼠控制板子，⌘G 游戏模式）
   ./ku5 shot 文件.png                               存一张 HDMI 画面（无损 RGB）
@@ -10,7 +12,7 @@
 
 默认位流是 release/current；默认镜像是 .build/lab/board/img/win98.img（第一次从 lab.img 克隆），
 对它的修改保存在旁边的 win98.cow 里，下次启动还在。"""
-import os, subprocess, sys
+import json, os, subprocess, sys, urllib.error, urllib.request
 W = os.path.dirname(os.path.realpath(__file__)); sys.path.insert(0, W + '/tools/lab')
 from labpath import LAB, PY
 B = LAB + '/board'; IMG = B + '/img/win98.img'; UVC = W + '/.build/bin/uvcrgb'; APP = W + '/.build/KU5View.app'; PORT = 8652
@@ -37,21 +39,30 @@ def view():
     if not capture_on(): capture_help()
 
 
+def cd(o=None):
+    """光驱：o = {'insert': 路径}、{'eject': True} 或没有（只看状态）"""
+    r = urllib.request.Request(f'http://127.0.0.1:{PORT}/cd', json.dumps(o).encode() if o else None, {'Content-Type': 'application/json'})
+    try: print(urllib.request.urlopen(r, timeout=30).read().decode())
+    except urllib.error.HTTPError as e: sys.exit('不行：' + e.read().decode()[:300])
+    except OSError: sys.exit('服务没有在运行（先 ./ku5 start --cd …）')
+
+
 def start(a):
-    bit = W + '/release/current/ku5p_x86_pc_soc.bit'; img = IMG
+    bit = W + '/release/current/ku5p_x86_pc_soc.bit'; img = IMG; more = []
     while a:
         k = a.pop(0)
         if k == '--bit':
             v = a.pop(0); c = [v, f'{W}/release/{v}/ku5p_x86_pc_soc.bit', f'{W}/.build/{v}/fpga/out_pc_soc/ku5p_x86_pc_soc.bit']; bit = next((x for x in c if os.path.isfile(x)), None)
             if not bit: sys.exit('找不到位流 ' + v)
         elif k == '--image': img = os.path.abspath(a.pop(0))
+        elif k == '--cd': v = a.pop(0); more += [k, v if v == '-' else os.path.abspath(v)]
         else: sys.exit('不认识的参数 ' + k)
     if img == IMG and not os.path.exists(img):
         src = B + '/img/lab.img'
         if not os.path.exists(src): sys.exit('没有磁盘镜像：' + src)
         subprocess.run(['cp', '-c', src, img], check=True)
     print('位流', os.path.relpath(os.path.realpath(bit), W), '\n镜像', img)
-    r = subprocess.run([PY, '-B', 'start.py', bit, '--image', img], cwd=B)
+    r = subprocess.run([PY, '-B', 'start.py', bit, '--image', img, *more], cwd=B)
     if r.returncode: sys.exit('没有启动成功。网线和网口：' + run(PY, '-B', 'netup.py', 'check', cwd=B).stdout.strip()[-300:])
     view()
 
@@ -73,6 +84,8 @@ a = sys.argv[1:]; c = a.pop(0) if a else ''
 if c == 'start': start(a)
 elif c == 'stop': stop()
 elif c == 'view': view()
+elif c == 'cd': cd({'insert': os.path.abspath(a[0])} if a else None)
+elif c == 'eject': cd({'eject': True})
 elif c == 'status': status()
 elif c == 'capture': print(run(UVC, 'state').stdout.strip()) if capture_on() else capture_help()
 elif c == 'shot' and a: print(run(PY, '-B', W + '/tools/hdmicap/rgbpng.py', os.path.abspath(a[0])).stderr.strip() or '已保存 ' + os.path.abspath(a[0])) if capture_on() else capture_help()
