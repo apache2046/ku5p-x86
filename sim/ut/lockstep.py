@@ -97,7 +97,9 @@ def build(d, jobs):
 def one(exe, p, env):
     """a program, as the suite started it; returns the message of an assertion"""
     c = [x.replace('@/', p + '/') for x in json.load(open(p + '/cmd.json'))]; i = open(p + '/stdin') if os.path.exists(p + '/stdin') else subprocess.DEVNULL
-    r = subprocess.run(['nice', '-n', '15', exe, *c], stdin=i, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**os.environ, **env}).stdout.decode('latin-1')
+    r = subprocess.run(['nice', '-n', '15', exe, *c], stdin=i, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**os.environ, **env})
+    if r.returncode in (-2, -9, -15): raise SystemExit('stopped from outside')                         # (its trace must not be kept)
+    r = r.stdout.decode('latin-1')
     m = re.search(r'%(?:Fatal|Error): (.*)', r); return m[1].strip()[:240] if m else ''
 
 
