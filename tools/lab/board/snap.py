@@ -13,14 +13,14 @@ import http.client, json, os, struct, subprocess, sys, time, urllib.error, urlli
 sys.path.insert(0, labpath.W + '/sim'); PORT = int(os.environ.get('KU5_WEB', 8652)); MB = 1 << 20
 
 
-def web(path, o=None, t=120):
+def web(path, o=None, t=300):
     for i in (1, 2, 3):
         try: return urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{PORT}{path}', json.dumps(o).encode() if o is not None else None), timeout=t).read()
         except urllib.error.HTTPError as e:
             if e.code != 504 or i == 3: raise SystemExit(f'{path}: the server says {e.code} {e.reason} {e.read()[:200].decode(errors="replace")}')
             print('no answer from the FPGA, once more', flush=True)
         except urllib.error.URLError as e: raise SystemExit(f'no server at port {PORT}: {e.reason}')
-        except (http.client.HTTPException, OSError) as e:                                  # (the FPGA did not answer any more in the middle of it, or nothing came for two minutes)
+        except (http.client.HTTPException, OSError) as e:                                  # (the FPGA did not answer any more in the middle of it, or nothing came for five minutes)
             if o is not None or i == 3: raise SystemExit(f'{path}: {type(e).__name__} {e}')
             print(f'{path}: {type(e).__name__}, once more', flush=True)
 

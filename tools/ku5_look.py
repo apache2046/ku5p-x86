@@ -14,17 +14,17 @@ Sockets   standard input: what is wanted (JSON, with the connection of the web c
 import json, mmap, os, select, signal, socket, struct, sys, time
 
 N = 512                                                                                    # pieces of 512 bytes in the memory; a part ends where the places begin again, and goes to the client
-MOST = int(os.environ.get('KU5_LOOKS', 32))                                                # questions on their way, at most
-BURST, PAUSE = 8, 4e-5                                                                     # at most 8 at once, then 40 us nothing: the FPGA needs 5 us for each, and its queue has 16 places for all packets. What does not
-                                                                                           # fit in is lost - also a sector the PC waits for
+MOST = int(os.environ.get('KU5_LOOKS', 16))                                                # questions on their way: never more than the queue of the FPGA has places for all packets. What does not fit in is lost, also a
+                                                                                           # sector the PC waits for (another number: for tests)
+BURST, PAUSE = 8, 6e-5                                                                     # at most 8 at once, then 60 us nothing: the FPGA needs 5 us for each
 
 
 class Reader:
-    def __init__(s, ctl, m, new): s.ctl, s.m, s.new = ctl, m, new; s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.no = int.from_bytes(os.urandom(2), 'little') & 0x7FFF; s.win = min(16.0, MOST); s.rto = 0.005
+    def __init__(s, ctl, m, new): s.ctl, s.m, s.new = ctl, m, new; s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.no = int.from_bytes(os.urandom(2), 'little') & 0x7FFF; s.win = float(MOST); s.rto = 0.005
 
     def part(s, a, n, to):
         """pieces a to a + n - 1 into the memory. False: no answer. A question is repeated after 5 ms, or later if answers take longer (after a fixed time an FPGA that is slow for once gets the same questions again and again,
-        and answers little else). It gives up after 18 times without any answer in between, about 7 s"""
+        and answers little else). It gives up after 16 times without any answer in between, 7 s when answers are usually quick"""
         s.no = s.no % 0x7FFF + 1; no = s.no.to_bytes(2, 'little'); s.m[:2] = no; head = b'KU5P\x42\0' + no                     # (numbers from 8000h on are the server's own)
         here = bytearray(n); twice = bytearray(n); left = n; nxt = vain = 0; air = {}; again = []; t_next = 0.0; rest = time.monotonic()
         while left:
@@ -46,9 +46,9 @@ class Reader:
             if s.ctl in r: sys.exit()                                                      # (the server has ended)
             now = time.monotonic()
             if not r and air and now - next(iter(air.values())) > s.rto:                   # (they stand in the order in which they were sent. Only when nothing is there to be read: this program may have been kept from running)
-                late = [i for i, t in air.items() if now - t > s.rto]; again += late; s.win = max(2.0, s.win / 2); s.rto = min(1.0, 1.5 * s.rto); vain += 1
+                late = [i for i, t in air.items() if now - t > s.rto]; again += late; s.win = MOST / 2; s.rto = min(4.0, 1.5 * s.rto); vain += 1
                 for i in late: del air[i]; twice[i] = 1
-                if vain >= 18: return False
+                if vain >= 16: return False
             while r:
                 try: d = s.new.recv(65536)
                 except BlockingIOError: break
@@ -57,7 +57,7 @@ class Reader:
                     i = (l >> 4) - a
                     if q != s.no or not 0 <= i < n or here[i]: continue
                     here[i] = 1; left -= 1; t = air.pop(i, None)
-                    if t and not twice[i]: s.rto += (max(0.005, min(1.0, 4 * (now - t))) - s.rto) / 8                # (asked twice: nobody knows which question this answers)
+                    if t and not twice[i]: s.rto += (max(0.005, min(4.0, 4 * (now - t))) - s.rto) / 8                # (asked twice: nobody knows which question this answers)
                     if s.win < MOST: s.win = min(MOST, s.win + 1 / s.win)
         return True
 
