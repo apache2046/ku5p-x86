@@ -257,7 +257,7 @@ module ku5p_pc_top #(
   logic [255:0] ram_wdata, ram_rdata;
 
   logic         v_rst, vw_valid, vw_ready, vq_valid, vq_ready, vd_valid;
-  logic [18:0]  vw_addr, vq_addr;
+  logic [19:0]  vw_addr, vq_addr;
   logic [255:0] vw_data, vd_data;
   logic [31:0]  vw_be;
 
@@ -312,9 +312,10 @@ module ku5p_pc_top #(
   logic [21:4]  ov_line;
   logic [8:0]   ov_beats;
   logic         fw_v, fw_rdy, fr_go, fr_v, fr_rdy;
-  logic [17:0]  fw_line, fr_line;
+  logic [18:0]  fw_line, fr_line;
   logic [255:0] fw_d, fr_d;
-  logic [6:0]   fr_n, fr_i;
+  logic [7:0]   fr_n;
+  logic [6:0]   fr_i;
   vid_mem_port u_vid_mem (
     .clk(clk_soc), .rst(soc_rst),
     .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),

@@ -8,7 +8,7 @@
 //   fw_*  the frame store of the HDMI output: lines written by the capture side
 //   fr_*  and rows of it read back for the output
 //
-// Memory map (32-byte lines): 0x00000 - 0x1FFFF video memory (4 MB), 0x40000 - 0x7FFFF frame store (8 MB).
+// Memory map (32-byte lines): 0x00000 - 0x1FFFF video memory (4 MB), 0x80000 - 0xFFFFF frame store (16 MB).
 // Order: a read of video memory waits for writes of the same line that have not reached the memory controller yet; the controller keeps the
 // order of accesses to one address. The display and the frame store read whatever is in memory.
 // ============================================================================
@@ -103,12 +103,12 @@ module vid_mem_port #(
 
   // HDMI frame store
   input  logic         fw_v,
-  input  logic [17:0]  fw_line,
+  input  logic [18:0]  fw_line,
   input  logic [255:0] fw_d,
   output logic         fw_rdy,
   input  logic         fr_go,             // read fr_n lines from fr_line on; a new request replaces one that is not finished
-  input  logic [17:0]  fr_line,
-  input  logic [6:0]   fr_n,
+  input  logic [18:0]  fr_line,
+  input  logic [7:0]   fr_n,
   output logic         fr_v,              // one line of the current request, in order
   output logic [6:0]   fr_i,
   output logic [255:0] fr_d,
@@ -118,12 +118,12 @@ module vid_mem_port #(
   input  logic         ui_clk,
   input  logic         ui_rst,            // follows rst (synchronised), too
   output logic         vw_valid,
-  output logic [18:0]  vw_addr,
+  output logic [19:0]  vw_addr,
   output logic [255:0] vw_data,
   output logic [31:0]  vw_be,
   input  logic         vw_ready,
   output logic         vq_valid,
-  output logic [18:0]  vq_addr,
+  output logic [19:0]  vq_addr,
   input  logic         vq_ready,
   input  logic         vd_valid,
   input  logic [255:0] vd_data
@@ -137,15 +137,33 @@ module vid_mem_port #(
   logic [255:0] wo_d;
   logic [4:0]   wo_age;
   logic         wq_we, wq_full, wq_re, wq_empty;
-  logic [306:0] wq_wd, wq_rd;
+  logic [307:0] wq_wd, wq_rd;
   logic [4:0]   wq_cnt;
   logic         hold_wr;                  // a read waits for the open line
   logic         clr_busy;                 // video memory is being cleared after configuration
 
   wire        wo_same = wo_v && (wo_line == vm_row[18:2]);
   wire        wo_push = wo_v && !wq_full && (vm_go ? !wo_same : ((&wo_be) || (&wo_age) || hold_wr));
-  wire        fw_take = fw_v && !clr_busy && !wo_push && (wq_cnt <= 5'd7);
-  assign fw_rdy = fw_take;
+  // The frame store's writes cannot wait long (the dots of the picture come at a fixed rate): 32 entries. They get through whatever the program
+  // draws: when the write FIFO is down to 7 entries they go before the next write of the video memory, which sees vm_room a clock later
+  (* ram_style = "distributed" *) logic [274:0] fq [0:31];
+  logic [5:0]   fq_wp, fq_rp;
+  logic         fo_v;
+  logic [274:0] fo_q;
+  wire  [5:0]   fq_cnt = fq_wp - fq_rp;
+  wire          fw_take = fo_v && !clr_busy && !wo_push && (wq_cnt <= 5'd7);
+  wire          fq_pop  = (fq_cnt != 6'd0) && (!fo_v || fw_take);
+  assign fw_rdy = !fq_cnt[5];
+  always_ff @(posedge clk) begin
+    if (fw_v && fw_rdy) fq[fq_wp[4:0]] <= {fw_line, fw_d};
+    if (fq_pop) fo_q <= fq[fq_rp[4:0]];
+    if (rst) begin fq_wp <= 6'd0; fq_rp <= 6'd0; fo_v <= 1'b0; end
+    else begin
+      if (fw_v && fw_rdy) fq_wp <= fq_wp + 6'd1;
+      if (fq_pop) fq_rp <= fq_rp + 6'd1;
+      fo_v <= fq_pop || (fo_v && !fw_take);
+    end
+  end
 
   // Clear the 4 MB once after configuration: the S3's on-chip copy starts with zeros, too
   logic        clr_done = !CLEAR;
@@ -160,7 +178,7 @@ module vid_mem_port #(
     end
 
   assign wq_we = clr_we || wo_push || fw_take;
-  assign wq_wd = clr_busy ? {1'b0, clr_a, 32'hFFFF_FFFF, 256'd0} : wo_push ? {2'b00, wo_line, wo_be, wo_d} : {1'b1, fw_line, 32'hFFFF_FFFF, fw_d};
+  assign wq_wd = clr_busy ? {2'b00, clr_a, 32'hFFFF_FFFF, 256'd0} : wo_push ? {3'b000, wo_line, wo_be, wo_d} : {1'b1, fo_q[274:256], 32'hFFFF_FFFF, fo_q[255:0]};
   always_ff @(posedge clk) begin
     vm_room <= !clr_busy && (wq_cnt <= 5'd7);
     if (rst) begin
@@ -187,7 +205,7 @@ module vid_mem_port #(
     if (!rst && vm_go && wo_v && !wo_same && wq_full) $fatal(1, "vid_mem_port: write lost");
 `endif
   end
-  vid_afifo #(.W(307), .LD(4)) u_wq (.wclk(clk), .wrst(rst), .we(wq_we), .wd(wq_wd), .full(wq_full), .wcnt(wq_cnt),
+  vid_afifo #(.W(308), .LD(4)) u_wq (.wclk(clk), .wrst(rst), .we(wq_we), .wd(wq_wd), .full(wq_full), .wcnt(wq_cnt),
                                  .rclk(ui_clk), .rrst(ui_rst), .re(wq_re), .rd(wq_rd), .empty(wq_empty));
   assign vw_valid = !wq_empty;
   assign {vw_addr, vw_be, vw_data} = wq_rd;
@@ -199,7 +217,7 @@ module vid_mem_port #(
   logic [3:0]  wt_wp;
   always_ff @(posedge clk)
     if (rst) begin wt_wp <= 4'd0; wt_vid <= 16'd0; end
-    else if (wq_we) begin wt_line[wt_wp] <= wq_wd[304:288]; wt_vid[wt_wp] <= !wq_wd[306]; wt_wp <= wt_wp + 4'd1; end
+    else if (wq_we) begin wt_line[wt_wp] <= wq_wd[304:288]; wt_vid[wt_wp] <= !wq_wd[307]; wt_wp <= wt_wp + 4'd1; end
   // The line that is needed and the next prefetch line are checked. (A slot is in the FIFO when it is one of the last wq_cnt ones)
   logic [16:0] ck_vl, ck_pf;
   logic        dep_vl, dep_pf;
@@ -224,7 +242,7 @@ module vid_mem_port #(
     logic [7:0] idx;                      // display: line number, frame store: line number, vr: buffer slot
   } tag_t;
   logic         rq_we, rq_full, rq_re, rq_empty, ds_we, ds_re, ds_empty, ds_full;
-  logic [18:0]  rq_wd, rq_rd;
+  logic [19:0]  rq_wd, rq_rd;
   logic [4:0]   rq_cnt, ds_cnt, fly;
   logic [255:0] ds_rd;
   tag_t         tg_mem [0:15];
@@ -244,8 +262,8 @@ module vid_mem_port #(
   logic [8:0]  ov_nb;
   // 2b. Frame store
   logic        fr_act, fr_ep;
-  logic [17:0] fr_ln;
-  logic [6:0]  fr_k, fr_cnt;
+  logic [18:0] fr_ln;
+  logic [7:0]  fr_k, fr_cnt;
   // 2c. Video memory reads: 8 lines
   logic [7:0]  rb_v, rb_p, rb_x;          // valid, on the way, on the way but written meanwhile
   logic [16:0] rb_t [0:7];
@@ -286,13 +304,13 @@ module vid_mem_port #(
   assign rq_we = go_vr || go_cu || go_sc || go_ov || go_fr || go_pf;
   always_comb begin
     tg_wd = '{own: O_VR, ep: 1'b0, idx: {5'd0, rb_nx}};
-    rq_wd = {2'b00, go_vr ? vl : pf_ln};
-    if (go_cu)      begin tg_wd = '{own: O_CUR, ep: sc_ep, idx: 8'd0};         rq_wd = {2'b00, cu_ln}; end
-    else if (go_sc) begin tg_wd = '{own: O_SC,  ep: sc_ep, idx: sc_i};         rq_wd = {2'b00, sc_ln}; end
-    else if (go_ov) begin tg_wd = '{own: O_OV,  ep: ov_ep, idx: ov_i};         rq_wd = {2'b00, ov_ln}; end
-    else if (go_fr) begin tg_wd = '{own: O_FR,  ep: fr_ep, idx: {1'b0, fr_k}}; rq_wd = {1'b1, fr_ln}; end
+    rq_wd = {3'b000, go_vr ? vl : pf_ln};
+    if (go_cu)      begin tg_wd = '{own: O_CUR, ep: sc_ep, idx: 8'd0};         rq_wd = {3'b000, cu_ln}; end
+    else if (go_sc) begin tg_wd = '{own: O_SC,  ep: sc_ep, idx: sc_i};         rq_wd = {3'b000, sc_ln}; end
+    else if (go_ov) begin tg_wd = '{own: O_OV,  ep: ov_ep, idx: ov_i};         rq_wd = {3'b000, ov_ln}; end
+    else if (go_fr) begin tg_wd = '{own: O_FR,  ep: fr_ep, idx: fr_k};         rq_wd = {1'b1, fr_ln}; end
   end
-  vid_afifo #(.W(19), .LD(4)) u_rq (.wclk(clk), .wrst(rst), .we(rq_we), .wd(rq_wd), .full(rq_full), .wcnt(rq_cnt),
+  vid_afifo #(.W(20), .LD(4)) u_rq (.wclk(clk), .wrst(rst), .we(rq_we), .wd(rq_wd), .full(rq_full), .wcnt(rq_cnt),
                                 .rclk(ui_clk), .rrst(ui_rst), .re(rq_re), .rd(rq_rd), .empty(rq_empty));
   assign vq_valid = !rq_empty;
   assign vq_addr  = rq_rd;
@@ -329,7 +347,7 @@ module vid_mem_port #(
       {sc_act, sc_ep, cu_act, fr_act, fr_ep, ds_2nd, vr_done, vl_dir, sc_wr, sc_cur_wr, ov_wr, ov_act, ov_ep, ov_half, ov_bk} <= '0;
       ov_i <= 8'd0; ov_n <= 8'd0; ov_nb <= 9'd0;
       rb_v <= 8'd0; rb_p <= 8'd0; rb_x <= 8'd0; rb_nx <= 3'd0; pf_k <= 3'd0; fly <= 5'd0; tg_wp <= 4'd0; tg_rp <= 4'd0;
-      sc_i <= 8'd0; sc_n <= 8'd0; sc_nb <= 9'd0; sc_half <= 1'b0; sc_bk <= 1'b0; cu_half <= 1'b0; fr_k <= 7'd0; fr_cnt <= 7'd0; vl_last <= 17'd0;
+      sc_i <= 8'd0; sc_n <= 8'd0; sc_nb <= 9'd0; sc_half <= 1'b0; sc_bk <= 1'b0; cu_half <= 1'b0; fr_k <= 8'd0; fr_cnt <= 8'd0; vl_last <= 17'd0;
     end else begin
       fly <= fly + {4'd0, rq_we} - {4'd0, ds_re};
       if (rq_we) tg_wp <= tg_wp + 4'd1;
@@ -379,14 +397,14 @@ module vid_mem_port #(
       // frame store
       if (fr_go) begin
         fr_ep  <= !fr_ep;
-        fr_act <= (fr_n != 7'd0);
+        fr_act <= (fr_n != 8'd0);
         fr_ln  <= fr_line;
-        fr_k   <= 7'd0;
+        fr_k   <= 8'd0;
         fr_cnt <= fr_n;
       end else if (go_fr) begin
-        fr_k  <= fr_k + 7'd1;
-        fr_ln <= fr_ln + 18'd1;
-        if (7'(fr_k + 7'd1) == fr_cnt) fr_act <= 1'b0;
+        fr_k  <= fr_k + 8'd1;
+        fr_ln <= fr_ln + 19'd1;
+        if (8'(fr_k + 8'd1) == fr_cnt) fr_act <= 1'b0;
       end
 
       // video memory reads

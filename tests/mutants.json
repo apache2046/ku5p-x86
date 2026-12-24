@@ -799,5 +799,50 @@
     "i = px - hc_reg.x + 11'(hc_reg.dx);"
    ]
   ]
+ },
+ {
+  "name": "hdmi_dots_lost_under_writes",
+  "bug": "v6.4 to s28: the picture's dots waited behind the video memory's writes without a buffer: with writes to another line every clock groups of 16 dots were lost and older ones shown",
+  "fixed": "this commit",
+  "tests": [
+   "vid_scaler"
+  ],
+  "edits": [
+   [
+    "soc/vid_mem_port.sv",
+    "  assign fw_rdy = !fq_cnt[5];",
+    "  assign fw_rdy = (fq_cnt == 6'd0) && !fo_v;"
+   ]
+  ]
+ },
+ {
+  "name": "hdmi_picture_with_holes_shown",
+  "bug": "when dots are lost all the same (memory stopped), the picture must not be shown",
+  "fixed": "this commit",
+  "tests": [
+   "vid_scaler"
+  ],
+  "edits": [
+   [
+    "soc/pc_video_scaler_720p.sv",
+    "          bad_frame_q <= 1'b1;                                 // dots are lost",
+    "                                 // dots are lost"
+   ]
+  ]
+ },
+ {
+  "name": "hdmi_colours_cut_to_565",
+  "bug": "v6.4 to s28: the frame store kept 5 bits of red and blue: the 6 bits of the VGA palette and the 8 of true colour modes were cut",
+  "fixed": "this commit",
+  "tests": [
+   "vid_scaler"
+  ],
+  "edits": [
+   [
+    "soc/pc_video_scaler_720p.sv",
+    "= {8'd0, src_rgb};",
+    "= {8'd0, src_rgb & 24'hf8fcf8};"
+   ]
+  ]
  }
 ]

@@ -108,17 +108,23 @@ vid-port:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module vid_port_wrap -Mdir sim/obj_vid_port -o ../tb_vid_port \
 		soc/ku5p_ddr4_bridge.sv soc/vid_mem_port.sv sim/vid_port_wrap.sv sim/tb_vid_port.cpp > /dev/null
 	$(MAKE) vid-scaler-build
-	$(MAKE) -j 3 vid-port-1 vid-port-2 vid-port-3
+	$(MAKE) -j 5 vid-port-1 vid-port-2 vid-port-3 vid-port-4 vid-port-5
 vid-scaler-build:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module vid_scaler_wrap -Mdir sim/obj_scaler -o ../tb_scaler \
 		soc/ku5p_ddr4_bridge.sv soc/vid_mem_port.sv soc/pc_video_scaler_720p.sv sim/vid_scaler_wrap.sv sim/tb_scaler.cpp > /dev/null
-vid-scaler: vid-scaler-build vid-port-2
+# (the quick regression: the heaviest writes; the memory stops now and then)
+vid-scaler: vid-scaler-build
+	$(MAKE) -j 2 vid-port-4 vid-port-5
 vid-port-1:
 	sim/tb_vid_port 1 2000000
 vid-port-2:
 	sim/tb_scaler 0
 vid-port-3:
 	sim/tb_scaler 1
+vid-port-4:
+	sim/tb_scaler 2
+vid-port-5:
+	sim/tb_scaler 3
 
 # Displayed columns of every Win98 S3 driver mode
 s3-crtc:

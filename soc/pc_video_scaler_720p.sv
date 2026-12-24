@@ -1,10 +1,10 @@
 // ============================================================================
 // pc_video_scaler_720p.sv — S3 raster -> CEA-861 1280x720p60, frame store in DDR4
-// The capture side packs the raster (up to 1024x768, RGB565) into lines of 16 pixels and writes them to one of four picture buffers; the output
+// The capture side packs the raster (up to 1024x768, 8 bits a colour) into lines of 8 pixels and writes them to one of four picture buffers; the output
 // side always shows the newest complete picture, so nothing tears whatever the refresh rate of the source is. Interlaced modes: both fields go
 // into one buffer. Scaling: 3x3 up to 426x240, 2x2 up to 640x360, else 1:1 and centred; more than 720 rows: one row in 16 is left out.
 // More rows than columns: the S3's 320x200, 320x240 and 400x300 modes send every row twice but every dot once; the dots are doubled, too.
-// The output reads one source row ahead into a two-row buffer (one RAMB36).
+// The output reads one source row ahead into a two-row buffer (two RAMB36).
 // Coordinates (x, y) align directly with hdmi_link.sv audio data islands.
 // ============================================================================
 module pc_video_scaler_720p (
@@ -18,14 +18,14 @@ module pc_video_scaler_720p (
   input  logic         src_ilace = 1'b0,  // interlaced: this field has the rows 2n + src_field
   input  logic         src_field = 1'b0,
 
-  // Frame store (vid_mem_port, src_clk): lines of 16 pixels at {buffer, row, column / 16}
+  // Frame store (vid_mem_port, src_clk): lines of 8 pixels (32 bits each, the upper 8 unused) at {buffer, row, column / 8}
   output logic         fw_v,
-  output logic [17:0]  fw_line,
+  output logic [18:0]  fw_line,
   output logic [255:0] fw_d,
   input  logic         fw_rdy,
   output logic         fr_go,
-  output logic [17:0]  fr_line,
-  output logic [6:0]   fr_n,
+  output logic [18:0]  fr_line,
+  output logic [7:0]   fr_n,
   input  logic         fr_v,
   input  logic [6:0]   fr_i,
   input  logic [255:0] fr_d,
@@ -57,15 +57,17 @@ module pc_video_scaler_720p (
   logic [1:0]   w_buf_q, c_buf_q;         // written now / last complete picture
   logic [1:0]   r_buf_s;                  // shown now (from the output side)
   logic [255:0] pk_q;
-  wire  [15:0]  px   = {src_rgb[23:19], src_rgb[15:10], src_rgb[7:3]};
+`ifdef SIMULATION
+  int unsigned  lost_q = 0;
+`endif
   wire  [9:0]   row  = src_ilace ? {sy_q[8:0], src_field} : sy_q[9:0];
   logic [255:0] pk_c;
   always_comb begin
     pk_c = pk_q;
-    if (src_de) pk_c[{sx_q[3:0], 4'd0} +: 16] = px;
+    if (src_de) pk_c[{sx_q[2:0], 5'd0} +: 32] = {8'd0, src_rgb};
   end
   wire          in_pic = (sx_q < MAXW) && (sy_q < (src_ilace ? (MAXH >> 1) : MAXH));
-  wire          put    = src_ce && !(src_vs && !old_vs_q) && (src_de ? (in_pic && (sx_q[3:0] == 4'd15)) : (in_line_q && (sx_q[3:0] != 4'd0) && (sx_q < MAXW) && (sy_q < MAXH)));
+  wire          put    = src_ce && !(src_vs && !old_vs_q) && (src_de ? (in_pic && (sx_q[2:0] == 3'd7)) : (in_line_q && (sx_q[2:0] != 3'd0) && (sx_q < MAXW) && (sy_q < MAXH)));
   // The next buffer: not the one just completed, not the one before (the output may be about to take it), not the one shown
   logic [1:0]   n_buf;
   always_comb begin
@@ -73,7 +75,7 @@ module pc_video_scaler_720p (
     for (int i = 3; i >= 0; i--) if ((2'(i) != w_buf_q) && (2'(i) != c_buf_q) && (2'(i) != r_buf_s)) n_buf = 2'(i);
   end
   always_ff @(posedge src_clk) begin
-    if (put) begin fw_d <= pk_c; fw_line <= {w_buf_q, row, sx_q[9:4]}; end
+    if (put) begin fw_d <= pk_c; fw_line <= {w_buf_q, row, sx_q[9:3]}; end
     if (src_ce) pk_q <= pk_c;
     if (src_rst) begin
       sx_q <= 11'd0; sy_q <= 11'd0; line_w_q <= 11'd0;
@@ -89,6 +91,9 @@ module pc_video_scaler_720p (
     end else begin
       if (put) fw_v <= 1'b1;
       else if (fw_rdy) fw_v <= 1'b0;
+`ifdef SIMULATION
+      if (put && fw_v && !fw_rdy) begin lost_q <= lost_q + 1; end
+`endif
       if (src_ce) begin
         if (src_de && (src_rgb != 24'd0)) s3_seen_nz_q <= 1'b1;
         old_vs_q <= src_vs;
@@ -101,6 +106,10 @@ module pc_video_scaler_720p (
           sx_q <= 11'd0; sy_q <= 11'd0; line_w_q <= 11'd0;
           in_line_q   <= 1'b0;
           bad_frame_q <= 1'b0;
+        end else if (put && fw_v && !fw_rdy) begin
+          bad_frame_q <= 1'b1;                                 // dots are lost (the memory was too busy): this picture is not shown
+          if (src_de) sx_q <= sx_q + 11'd1;
+          else begin line_w_q <= sx_q; sx_q <= 11'd0; if (sy_q != 11'h7FF) sy_q <= sy_q + 11'd1; in_line_q <= 1'b0; end
         end else if (src_de) begin
           if (!in_pic) bad_frame_q <= 1'b1;
           if (sx_q != 11'h7FF) sx_q <= sx_q + 11'd1;
@@ -117,27 +126,27 @@ module pc_video_scaler_720p (
   end
 
   // ---- Rows for the output: requests from the pixel domain, data into the two-row buffer ----
-  logic [18:0] rq_q;                      // (pix_clk, stable while the toggle crosses) {words, bank, buffer, row}
+  logic [19:0] rq_q;                      // (pix_clk, stable while the toggle crosses) {words, bank, buffer, row}
   logic        rq_tog_q, rb_tog_q;
   (* ASYNC_REG = "TRUE" *) logic [2:0] rq_sync_q, rb_sync_q;
   logic        ls_bank_q;
   logic [1:0]  sub_q;
   logic [1:0]  r_buf_q;                   // (pix_clk) the buffer shown
-  (* ram_style = "block" *) logic [63:0] lb [0:511];
+  (* ram_style = "block" *) logic [47:0] lb [0:1023];     // two pixels a word
   assign fr_rdy = (sub_q == 2'd3);
   always_ff @(posedge src_clk) begin
-    if (fr_v) lb[{ls_bank_q, fr_i[5:0], sub_q}] <= fr_d[{sub_q, 6'd0} +: 64];
+    if (fr_v) lb[{ls_bank_q, fr_i, sub_q}] <= {fr_d[{sub_q, 6'd32} +: 24], fr_d[{sub_q, 6'd0} +: 24]};
     fr_go <= 1'b0;
     if (src_rst) begin
-      rq_sync_q <= 3'd0; rb_sync_q <= 3'd0; sub_q <= 2'd0; r_buf_s <= 2'd0; ls_bank_q <= 1'b0; fr_line <= 18'd0; fr_n <= 7'd0;
+      rq_sync_q <= 3'd0; rb_sync_q <= 3'd0; sub_q <= 2'd0; r_buf_s <= 2'd0; ls_bank_q <= 1'b0; fr_line <= 19'd0; fr_n <= 8'd0;
     end else begin
       rq_sync_q <= {rq_sync_q[1:0], rq_tog_q};
       rb_sync_q <= {rb_sync_q[1:0], rb_tog_q};
       if (rb_sync_q[2] != rb_sync_q[1]) r_buf_s <= r_buf_q;
       if (rq_sync_q[2] != rq_sync_q[1]) begin
         fr_go     <= 1'b1;
-        fr_line   <= {rq_q[11:0], 6'd0};
-        fr_n      <= {1'b0, rq_q[18:13]} + 7'd1;
+        fr_line   <= {rq_q[11:0], 7'd0};
+        fr_n      <= {1'b0, rq_q[19:13]} + 8'd1;
         ls_bank_q <= rq_q[12];
         sub_q     <= 2'd0;
       end else if (fr_go) sub_q <= 2'd0;
@@ -170,12 +179,12 @@ module pc_video_scaler_720p (
   logic [3:0]  sk_q;                      // rows since the last one left out
   logic        bk_q;
   logic        vis_q;
-  logic [63:0] lb_q;
-  logic [1:0]  sel_q;
+  logic [47:0] lb_q;
+  logic        sel_q;
   logic [31:0] crc_q;
 
   wire         in_x   = (x_q >= left_q) && (x_q < (left_q + disp_w_q));
-  wire         in_y   = ({1'b0, y_q} >= top_q) && ({1'b0, y_q} < (top_q + disp_h_q));
+  wire         in_y   = ({1'b0, y_q} >= top_q) && ({1'b0, y_q} < (top_q + disp_h_q)) && (y_q < 10'd720);     // (not below the picture, where a new geometry is taken in two steps)
   wire         in_box = in_x && in_y && have_q;
   // Rows after the current one: next, and the one after it (to be fetched when the next one becomes the current one)
   function automatic logic [13:0] row_next(input logic [9:0] r, input logic [3:0] k, input logic dec);   // {row, count}
@@ -183,8 +192,8 @@ module pc_video_scaler_720p (
   endfunction
   wire [13:0]  rn1 = row_next(rd_row_q, sk_q, dec_y_q);
   wire [13:0]  rn2 = row_next(rn1[13:4], rn1[3:0], dec_y_q);
-  wire [5:0]   words_c = 6'((next_w_q - 11'd1) >> 4);
-  logic [5:0]  words_q;
+  wire [6:0]   words_c = 7'((next_w_q - 11'd1) >> 3);
+  logic [6:0]  words_q;
 
   function automatic logic [31:0] crc16(input logic [31:0] c, input logic [15:0] d);
     logic [31:0] r;
@@ -192,11 +201,11 @@ module pc_video_scaler_720p (
     for (int i = 0; i < 16; i++) r = (r >> 1) ^ ((r[0] ^ d[i]) ? 32'hEDB88320 : 32'd0);
     return r;
   endfunction
-  wire [15:0] pix_c = lb_q[{sel_q, 4'd0} +: 16];
+  wire [23:0] pix_c = sel_q ? lb_q[47:24] : lb_q[23:0];
 
   always_ff @(posedge pix_clk) begin
-    lb_q  <= lb[{bk_q, rd_sx_q[9:2]}];
-    sel_q <= rd_sx_q[1:0];
+    lb_q  <= lb[{bk_q, rd_sx_q[9:1]}];
+    sel_q <= rd_sx_q[0];
     if (pix_rst) begin
       tog_sync_q   <= 2'd0;
       s3_nz_sync_q <= 2'd0;
@@ -224,8 +233,8 @@ module pc_video_scaler_720p (
       rd_row_q     <= 10'd0;
       sk_q         <= 4'd0;
       bk_q         <= 1'b0;
-      words_q      <= 6'd0;
-      rq_q         <= 19'd0;
+      words_q      <= 7'd0;
+      rq_q         <= 20'd0;
       rq_tog_q     <= 1'b0;
       rb_tog_q     <= 1'b0;
       r_buf_q      <= 2'd0;
@@ -284,7 +293,7 @@ module pc_video_scaler_720p (
       hdmi_hs <= (x_q >= 11'd1390) && (x_q < 11'd1430);
       hdmi_vs <= ((y_q == 10'd724) && (x_q >= 11'd1390)) || ((y_q >= 10'd725) && (y_q < 10'd729)) || ((y_q == 10'd729) && (x_q < 11'd1390));
       vis_q   <= in_box;
-      if (vis_q) crc_q <= crc16(crc_q, pix_c);
+      if (vis_q) crc_q <= crc16(crc_q, {pix_c[23:19], pix_c[15:10], pix_c[7:3]});
 
       // Advance horizontal source coordinate inside box
       if (in_box) begin
@@ -374,10 +383,7 @@ module pc_video_scaler_720p (
     end
   end
 
-  wire [23:0] s3_rgb_w = vis_q ?
-                         {pix_c[15:11], pix_c[15:13],
-                          pix_c[10:5],  pix_c[10:9],
-                          pix_c[4:0],   pix_c[4:2]} : 24'd0;
+  wire [23:0] s3_rgb_w = vis_q ? pix_c : 24'd0;
   assign hdmi_rgb = (!hdmi_de)        ? 24'd0 :
                     s3_nz_sync_q[1]   ? s3_rgb_w :
                                         splash_rgb_q;

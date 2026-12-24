@@ -52,12 +52,12 @@ module ku5p_ddr4_bridge (
   // ---- Video client (ui_clk; unused: leave open) ----
   output logic         v_rst,           // the client's FIFOs start again with the SoC
   input  logic         vw_valid = 1'b0, // writes: held until vw_ready (the command is in the controller)
-  input  logic [18:0]  vw_addr  = 19'd0,
+  input  logic [19:0]  vw_addr  = 20'd0,
   input  logic [255:0] vw_data  = 256'd0,
   input  logic [31:0]  vw_be    = 32'd0,
   output logic         vw_ready,
   input  logic         vq_valid = 1'b0, // reads
-  input  logic [18:0]  vq_addr  = 19'd0,
+  input  logic [19:0]  vq_addr  = 20'd0,
   output logic         vq_ready,
   output logic         vd_valid,        // their data, in order
   output logic [255:0] vd_data
@@ -371,7 +371,7 @@ module ku5p_ddr4_bridge (
             if (vq_valid && own_room && (turn_rd || rf_req_empty_ui || !rd_slot_avail)) begin
               wr_aborted_ui <= 1'b0;
               turn_rd       <= 1'b0;
-              ui_cur_addr_q <= {3'd0, vq_addr};
+              ui_cur_addr_q <= {2'd0, vq_addr};
               ui_state      <= UI_VR_CMD;
             end else if (!rf_req_empty_ui && rd_slot_avail) begin
               wr_aborted_ui <= 1'b0;
@@ -381,7 +381,7 @@ module ku5p_ddr4_bridge (
             end else if (vw_valid && (turn_wr || wf_empty_ui)) begin
               wr_aborted_ui  <= 1'b0;
               turn_wr        <= 1'b0;
-              ui_cur_addr_q  <= {3'd0, vw_addr};
+              ui_cur_addr_q  <= {2'd0, vw_addr};
               ui_cur_wdata_q <= vw_data;
               ui_cur_mask_q  <= ~vw_be;
               ui_state       <= UI_VW_WDF;
