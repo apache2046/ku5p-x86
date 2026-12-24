@@ -346,13 +346,13 @@
   "edits": [
    [
     "soc/vendor/s3/s3_accel.sv",
-    "if (!draw || op == 3'd1 && cmd[2] && sy == 0)",
-    "if (!draw || op == 3'd1 && cmd[3] && cmd[2] && sy == 0)"
+    "if (!draw || op_line && cmd[2] && sy == 0)",
+    "if (!draw || op_line && cmd[3] && cmd[2] && sy == 0)"
    ],
    [
     "soc/vendor/s3/s3_accel.sv",
-    "if (draw && !(op == 3'd1 && cmd[2] && sy == 0)) begin",
-    "if (draw && !(op == 3'd1 && cmd[3] && cmd[2] && sy == 0)) begin"
+    "if (draw && !(op_line && cmd[2] && sy == 0)) begin",
+    "if (draw && !(op_line && cmd[3] && cmd[2] && sy == 0)) begin"
    ]
   ]
  },
