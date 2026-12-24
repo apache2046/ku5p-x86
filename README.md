@@ -4,7 +4,7 @@
 这是 Gemini 的 `ku5p-x86`（v6.4）的优化版；原目录没有改动。
 
 - 板子：正点原子 ATK-KU5（Xilinx Kintex UltraScale+ `xcku5p-ffvb676-2-i`，2 GB DDR4），HDMI 输出 720p60。
-- 处理器：3 发射乱序 i686（P6 指令集加 MMX、80 位 x87），一级缓存 64 KB（指令）＋128 KB（数据），二级缓存 2 MB。
+- 处理器：3 发射乱序 i686（P6 指令集加 MMX、80 位 x87），一级缓存 64 KB（指令）＋128 KB（数据），二级缓存 1 MB。
 - 性能、修过的缺陷、已知限制：[docs/RESULTS.md](docs/RESULTS.md)。与 1997～2001 年真实处理器的比较：[docs/research/cpu2000.md](docs/research/cpu2000.md)。
 
 ## 使用
