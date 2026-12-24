@@ -179,6 +179,7 @@ module int_muldiv (
   logic [33:0] d_twice, d_thrice;
   logic [4:0]  d_steps;
   logic        div_big_q;                // dividend of more than 32 bits
+  logic        div_ovf_q;                // #DE: divisor 0 or a quotient that does not fit
 
   // Response register of the divider (Q, R, SHLD/SHRD CL)
   cdb_t fast_div_wb;
@@ -208,6 +209,11 @@ module int_muldiv (
       next_rem = trial_rem;
     end
   end
+
+  // The part of the dividend above the quotient's width is not smaller than the divisor: #DE. Looked at in D_NORM, from registers, and reported in D_DONE,
+  // two clocks later than it could be: it waited for the bypass, the 64-bit negation and this compare and led to the enables of the write-back register.
+  wire [31:0] div_hi_c  = (div_w == W8) ? {24'd0, d_quot[15:8]} : (div_w == W16) ? {16'd0, d_quot[31:16]} : d_rem;
+  wire        div_ovf_c = (d_divisor == 32'd0) || (div_hi_c >= d_divisor);
 
   assign div_busy  = (dstate != D_IDLE) || fast_div_wb.valid || rp_v_q;
   // Also busy in the cycle in which a DIV_PREP arrives: the next one is selected before prep_v_q shows, and its completion would
@@ -319,10 +325,10 @@ module int_muldiv (
           rp_w16_q    <= (req_width == W16);
           rp_hi_q     <= req_src1[31:16];
         end else if (req_op inside {UOP_DIV_Q, UOP_IDIV_Q}) begin
-          logic is_s, init_ovf;
+          logic is_s;
           logic num_neg, den_neg;
           logic [63:0] num_mag;
-          logic [31:0] den_mag, init_rem;
+          logic [31:0] den_mag;
           is_s = (req_op == UOP_IDIV_Q);
           if (req_width == W8) begin
             logic [15:0] n16;
@@ -333,7 +339,6 @@ module int_muldiv (
             den_neg  = is_s && d8[7];
             num_mag  = {48'd0, num_neg ? (-n16) : n16};
             den_mag  = {24'd0, den_neg ? (-d8) : d8};
-            init_rem = {24'd0, num_mag[15:8]};   // >= divisor: quotient overflow
           end else if (req_width == W16) begin
             logic [31:0] n32;
             logic [15:0] d16;
@@ -343,7 +348,6 @@ module int_muldiv (
             den_neg  = is_s && d16[15];
             num_mag  = {32'd0, num_neg ? (-n32) : n32};
             den_mag  = {16'd0, den_neg ? (-d16) : d16};
-            init_rem = {16'd0, num_mag[31:16]};
           end else begin
             logic [63:0] n64;
             n64      = {div_hi_latch, req_src1};
@@ -351,39 +355,29 @@ module int_muldiv (
             den_neg  = is_s && req_src2[31];
             num_mag  = num_neg ? (-n64) : n64;
             den_mag  = den_neg ? (-req_src2) : req_src2;
-            init_rem = num_mag[63:32];
           end
           d_rem    <= num_mag[63:32];
           d_quot   <= num_mag[31:0];
           d_steps  <= 5'd16;
-          init_ovf = (den_mag == 32'd0) || (init_rem >= den_mag);
-          if (init_ovf) begin
-            fast_div_wb           <= '0;
-            fast_div_wb.valid     <= 1'b1;
-            fast_div_wb.rob_idx   <= req_rob_idx;
-            fast_div_wb.exc_valid <= 1'b1;
-            fast_div_wb.exc_vec   <= EXC_DE;
-            dstate                <= D_IDLE;
-          end else begin
-            div_is_signed <= is_s;
-            div_neg_q     <= num_neg ^ den_neg;
-            div_neg_r     <= num_neg;
-            div_w         <= req_width;
-            div_rob_idx   <= req_rob_idx;
-            div_prd       <= req_prd;
-            div_prd_en    <= req_prd_en;
-            div_old_dst   <= req_src1;
-            d_divisor     <= den_mag;
-            d_twice       <= {1'b0, den_mag, 1'b0};
-            d_thrice      <= {1'b0, den_mag, 1'b0} + {2'b0, den_mag};
-            div_big_q     <= (num_mag[63:32] != 32'd0);
-            dstate        <= D_NORM;                       // skip the leading zero digits of the quotient
-          end
+          div_is_signed <= is_s;
+          div_neg_q     <= num_neg ^ den_neg;
+          div_neg_r     <= num_neg;
+          div_w         <= req_width;
+          div_rob_idx   <= req_rob_idx;
+          div_prd       <= req_prd;
+          div_prd_en    <= req_prd_en;
+          div_old_dst   <= req_src1;
+          d_divisor     <= den_mag;
+          d_twice       <= {1'b0, den_mag, 1'b0};
+          d_thrice      <= {1'b0, den_mag, 1'b0} + {2'b0, den_mag};
+          div_big_q     <= (num_mag[63:32] != 32'd0);
+          dstate        <= D_NORM;                       // skip the leading zero digits of the quotient
         end
       end
 
       case (dstate)
         D_NORM: begin
+          div_ovf_q <= div_ovf_c;                          // (then the dividend is not smaller than the divisor: never the short way below)
           if (flush && rob_fl(flush_rng, div_rob_idx)) begin
             dstate <= D_IDLE;
           end else if (!div_big_q && (d_quot < d_divisor)) begin
@@ -405,7 +399,7 @@ module int_muldiv (
             d_rem   <= sh64[63:32];
             d_quot  <= sh64[31:0];
             d_steps <= 5'd16 - {1'b0, s_pairs};
-            dstate  <= D_RUN;
+            dstate  <= div_ovf_c ? D_DONE : D_RUN;
           end
         end
         D_RUN: begin
@@ -436,7 +430,7 @@ module int_muldiv (
             fast_div_wb         <= '0;
             fast_div_wb.valid   <= 1'b1;
             fast_div_wb.rob_idx <= div_rob_idx;
-            if (signed_ovf) begin
+            if (signed_ovf || div_ovf_q) begin
               fast_div_wb.exc_valid <= 1'b1;
               fast_div_wb.exc_vec   <= EXC_DE;
             end else begin

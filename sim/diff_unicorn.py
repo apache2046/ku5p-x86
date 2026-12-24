@@ -8,15 +8,17 @@ from unicorn.x86_const import (
     UC_X86_REG_EIP, UC_X86_REG_EFLAGS
 )
 
-import os
+import atexit, os, tempfile
 SIM_DIR = os.path.dirname(os.path.abspath(__file__))
 TB = os.environ.get("TB_K62") or os.path.join(SIM_DIR, "tb_k62")
+TRACE = os.path.join(tempfile.gettempdir(), f"k62_diff_{os.getpid()}.tr")      # one for each run: other regressions may be at work
+atexit.register(lambda: os.path.exists(TRACE) and os.unlink(TRACE))
 REG_IDS = [UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EBX,
            UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_ESI, UC_X86_REG_EDI]
 NAMES = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"]
 
 def run_rtl_trace(bin_path, limit=300000, extras=None):
-    cmd = [TB, "--bin", bin_path, "--max-cycles", "5000000", "--trace", str(limit), "--trace-file", "/tmp/k62_diff.tr"]
+    cmd = [TB, "--bin", bin_path, "--max-cycles", "5000000", "--trace", str(limit), "--trace-file", TRACE]
     if extras:
         for addr, path in extras:
             cmd += ["--extra", f"{addr:x}:{path}"]
@@ -24,7 +26,7 @@ def run_rtl_trace(bin_path, limit=300000, extras=None):
     print("RTL:", " | ".join(r.stdout.strip().splitlines()))
     rows = []
     pat = re.compile(r"(\d+) pc=([0-9a-f]{8}) eax=([0-9a-f]{8}) ecx=([0-9a-f]{8}) edx=([0-9a-f]{8}) ebx=([0-9a-f]{8}) esp=([0-9a-f]{8}) ebp=([0-9a-f]{8}) esi=([0-9a-f]{8}) edi=([0-9a-f]{8})")
-    with open("/tmp/k62_diff.tr") as f:
+    with open(TRACE) as f:
         for line in f:
             m = pat.match(line)
             if m:

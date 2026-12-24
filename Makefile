@@ -149,6 +149,21 @@ link-5:
 	for t in ack wake late abort again reset look old disk; do sim/tb_link_rev $$t || exit 1; done
 	sim/tb_link_phy
 
+# The virtual keyboard and mouse at the keyboard controller, as programs see them at the ports 60h and 64h (tb_vhid: tests, seed=N); the second build has the times of the board
+VHID := verilator --cc --exe --build -j 3 -O3 --x-assign unique --x-initial unique -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module vhid_wrap \
+	soc/vendor/pc_chipset/common/simple_fifo.v soc/vendor/pc_chipset/ps2.v soc/ku5_vhid.sv sim/vhid_wrap.sv sim/tb_vhid.cpp
+vhid-build:
+	$(VHID) -Mdir sim/obj_vhid -o ../tb_vhid > /dev/null
+	$(VHID) -GCLK_HZ=164000000 -GGAP_US=300 -GREPORT_US=5000 -Mdir sim/obj_vhid_real -o ../tb_vhid_real > /dev/null
+vhid: vhid-build
+	$(MAKE) -j 3 vhid-1 vhid-2 vhid-3
+vhid-1:
+	sim/tb_vhid all
+vhid-2:
+	sim/tb_vhid_real bios dos
+vhid-3:
+	sim/tb_vhid_real win98 fast random
+
 # Displayed columns of every Win98 S3 driver mode
 s3-crtc:
 	verilator --cc --exe --build -j 4 -O3 -Wno-fatal -Wno-lint --timescale-override 1ns/1ps --top-module top \
@@ -204,4 +219,4 @@ bench-full: build
 
 clean:
 	rm -rf sim/obj_dir sim/obj_len_dec sim/obj_ddr4_br sim/obj_link sim/obj_hdmi sim/obj_ata sim/obj_rtc \
-		sim/tb_k62 sim/tb_len_dec sim/tb_ddr4_bridge sim/tb_link sim/tb_hdmi_av sim/tb_ata_ide sim/tb_pcf8563_rtc sim/__pycache__
+		sim/tb_k62 sim/tb_len_dec sim/tb_ddr4_bridge sim/tb_link sim/tb_hdmi_av sim/tb_ata_ide sim/tb_atapi sim/tb_pcf8563_rtc sim/__pycache__

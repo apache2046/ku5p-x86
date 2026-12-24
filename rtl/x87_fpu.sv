@@ -93,7 +93,10 @@ module x87_fpu (
 
   wire [1:0] pc0_mode = req0_fpcw_mode[1:0];
   wire [1:0] rc0_mode = req0_fpcw_mode[3:2];
-  wire [1:0] pc1_mode = req1_fpcw_mode[1:0];
+  // The precision control only counts for FADD, FSUB, FMUL, FDIV and FSQRT. Transcendental instructions, FPREM and FPREM1 (UOP_FP_MISC with cc[3]) and the
+  // multiplications and the division that belong to FYL2X, FYL2XP1 and FPTAN (the decoder sets cc[3]) deliver 64 bits. Both sides are registers and the
+  // result goes into the first register of the unit: nothing is added to the rounding at the end.
+  wire [1:0] pc1_mode = req1_fpcw_mode[1:0] | {2{req1_cc[3]}};
   wire [1:0] rc1_mode = req1_fpcw_mode[3:2];
 
   // Local 3:1 pblock_fpu EX->EX operand bypass (1 LUT6/bit directly from pure-FF add_wb/mul_wb!)

@@ -402,6 +402,9 @@ module ku5p_pc_top #(
   logic [27:0] blk_lba;
   logic [6:0]  blk_buf_waddr, blk_buf_raddr;
   logic [31:0] blk_buf_wdata, blk_buf_rdata;
+  logic         cd_on, cd_req, cd_busy, cd_ans, cd_irq;       // CD-ROM drive: commands to the host program, answers
+  logic [120:0] cd_c;
+  logic [59:0]  cd_a;
   logic         in_req, in_ack;
   logic [191:0] in_d;
   logic [31:0]  hid_state;
@@ -555,6 +558,7 @@ module ku5p_pc_top #(
     .blk_buf_rdata          (blk_buf_rdata),
     .blk_done               (blk_done),
     .blk_err                (blk_err),
+    .cd_on, .cd_req, .cd_c, .cd_busy, .cd_ans, .cd_a, .cd_irq,
     .in_req, .in_d, .in_ack, .hid_state, .cur_pos,
     .phys_ps2_kbclk_in      (ps2_in_raw[0]),
     .phys_ps2_kbdat_in      (ps2_in_raw[1]),
@@ -918,15 +922,16 @@ module ku5p_pc_top #(
   // 10b. The link to the host: disk (kept in the DDR4), keyboard and mouse, console, state (soc/net/ku5_link.sv, tools/ku5_server.py)
   // ==========================================================================
   // What the host can ask for, 28 bytes, the lowest first: 0 keyboard and mouse (ku5_vhid), 4 columns and 6 rows of the picture, 8 column and
-  // 10 row of the hardware cursor (signed), 12 cursor on, interlaced, processor halted, 13 POST code, 16 different pictures, 20 pictures, 24 clock
+  // 10 row of the hardware cursor (signed), 12 cursor on, interlaced, processor halted, 13 POST code, 14 CD-ROM drive: there, interrupt, a command waits
+  // for the host, its answer is here, 15 number of the last command, 16 different pictures, 20 pictures, 24 clock
   wire [223:0] pc_state = {
-    32'(SOC_CLK_RATE), 14'd0, vid_vs_total_q, vid_uniq_total_q, 16'd0, dbg_post_code, 5'd0, dbg_cpu_halted, vid_ilace, cur_pos[24],
+    32'(SOC_CLK_RATE), 14'd0, vid_vs_total_q, vid_uniq_total_q, cd_c[119:112], 4'd0, cd_ans, cd_req, cd_irq, cd_on, dbg_post_code, 5'd0, dbg_cpu_halted, vid_ilace, cur_pos[24],
     {4{cur_pos[11]}}, cur_pos[11:0], {4{cur_pos[23]}}, cur_pos[23:12], 6'd0, hdmi_scaler_info[52:43], 5'd0, hdmi_scaler_info[63:53], hid_state};
 
   ku5_link #(.FPGA_IP(FPGA_IP)) u_link (
     .soc_clk(clk_soc), .soc_rst, .disk_sectors,
     .blk_rd_req, .blk_wr_req, .blk_lba, .blk_buf_we, .blk_buf_waddr, .blk_buf_wdata, .blk_buf_raddr, .blk_buf_rdata, .blk_done,
-    .in_req, .in_d, .in_ack, .con_we(dbg_char_we), .con_data(dbg_char_data), .pc_state,
+    .cd_on, .cd_req, .cd_c, .cd_busy, .cd_ans, .cd_a, .in_req, .in_d, .in_ack, .con_we(dbg_char_we), .con_data(dbg_char_data), .pc_state,
     .ui_clk, .ui_rst, .mem_ready(calib_done), .k_valid, .k_wr, .k_addr, .k_data, .k_ready, .kd_valid, .kd_data,
     .gmii_clk, .gmii_rst, .gmii_rx_dv, .gmii_rx_valid, .gmii_rx_er, .gmii_rxd, .gmii_tx_step, .gmii_tx_en, .gmii_txd,
     .link(net_link_seen), .busy(net_disk_busy),

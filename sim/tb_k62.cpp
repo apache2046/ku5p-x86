@@ -17,6 +17,7 @@
 
 #include "Vx86_k62_top.h"
 #include "lfb_card.h"
+#include "rep_io_port.h"
 #include "verilated.h"
 
 struct ExtraFile {
@@ -98,13 +99,17 @@ static void zero_sys_inputs(Vx86_k62_top* dut) {
   dut->init_tr_flags   = 0;
 }
 
-static int run_pm_stdin() {
+// --pm-stdin: one instruction (step mode). --pm-run: free running until nothing retires for 400 clocks (or $PM_IDLE; HLT waits for an interrupt); eip is then the address of
+// the oldest instruction, which is the HLT. The same input and output lines.
+static int run_pm_stdin(bool to_halt) {
   constexpr size_t RAM_SZ = 64 * 1024 * 1024;
   std::vector<uint8_t> mem(RAM_SZ, 0);
   std::vector<uint8_t> shadow(RAM_SZ, 0);
   std::vector<uint32_t> dirty_addrs;
   dirty_addrs.reserve(4096);
 
+  const char* ie = std::getenv("PM_IDLE");
+  const uint32_t idle_max = ie ? std::atoi(ie) : 400;
   Vx86_k62_top* dut = nullptr;
   std::string line;
   while (std::getline(std::cin, line)) {
@@ -173,7 +178,7 @@ static int run_pm_stdin() {
     dut->ext_io_en     = 1;
     dut->ext_io_rdata  = 0xFFFFFFFFu;
     dut->ext_io_ack    = 1;
-    dut->dbg_step_mode = 1;
+    dut->dbg_step_mode = to_halt ? 0 : 1;
     dut->entry_pc      = entry_eip;
     dut->init_gpr_en   = 1;
     dut->init_eax      = gpr[0];
@@ -228,6 +233,7 @@ static int run_pm_stdin() {
     uint32_t fault_vec  = 0;
     uint32_t fault_err  = 0;
     bool     done_ok    = false;
+    uint32_t ret_last   = 0, ret_idle = 0;
 
     for (uint32_t cyc = 0; cyc < max_cyc; ++cyc) {
       dut->mem_ack = 0;
@@ -299,6 +305,12 @@ static int run_pm_stdin() {
         fault_err = dut->dbg_sys_fault_err;
       }
 
+      if (to_halt) {
+        ret_idle = (dut->cnt_retired_uops == ret_last && !mem_busy && dut->dbg_sq_empty) ? ret_idle + 1 : 0;
+        ret_last = dut->cnt_retired_uops;
+        if (ret_idle > idle_max) { done_ok = true; break; }
+        continue;
+      }
       if (dut->dbg_step_done && dut->dbg_sq_empty) {
         done_ok = true;
         break;
@@ -313,7 +325,7 @@ static int run_pm_stdin() {
     // RES <ok> <fault> <fvec> <ferr> <eip> <eflags> <eax..edi> <cr0> <cpl> <6x seg sel base lim flags> <tr sel base lim flags> <ldtr sel base lim flags> <chk_bytes...>
     std::printf("RES %d %d %x %x %x %x %x %x %x %x %x %x %x %x %x %x",
                 done_ok ? 1 : 0, saw_fault ? 1 : 0, fault_vec, fault_err,
-                dut->dbg_last_ret_next_pc, dut->arch_eflags,
+                to_halt ? dut->dbg_rob_head_pc : dut->dbg_last_ret_next_pc, dut->arch_eflags,
                 dut->arch_eax, dut->arch_ecx, dut->arch_edx, dut->arch_ebx,
                 dut->arch_esp, dut->arch_ebp, dut->arch_esi, dut->arch_edi,
                 dut->arch_cr0, dut->arch_cpl);
@@ -338,7 +350,8 @@ int main(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
 
   for (int i = 1; i < argc; ++i) {
-    if (std::string(argv[i]) == "--pm-stdin") return run_pm_stdin();
+    if (std::string(argv[i]) == "--pm-stdin") return run_pm_stdin(false);
+    if (std::string(argv[i]) == "--pm-run") return run_pm_stdin(true);
   }
 
   std::string bin_path;
@@ -354,10 +367,13 @@ int main(int argc, char** argv) {
   bool     sys_mode_en = false;
   bool     mmio_test_en = false;
   LfbCard  card;
+  RepIoPort  riop;
+  DmaMaster dma;
   bool     pipe_mem_en  = false;
   FILE*    st_log      = nullptr;
   uint32_t dump_addr   = 0;
   uint32_t dump_len    = 0;
+  uint32_t dump2_addr  = 0, dump2_len = 0;       // (a second piece: --dump-mem2)
   std::string trace_file;
   std::vector<ExtraFile> extras;
 
@@ -403,6 +419,8 @@ int main(int argc, char** argv) {
       card.init(std::stoull(argv[++i], nullptr, 10));
     } else if (a == "--card-noline") {            // ... without line reads: every read of the frame buffer is a device access
       card.line = false;
+    } else if (a == "--dma" && i + 1 < argc) {    // a DMA master at work (rep_io_port.h)
+      dma.mean = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 10));
     } else if (a == "--mmio-test") {
       mmio_test_en = true;
     } else if (a == "--pipe") {
@@ -415,6 +433,13 @@ int main(int argc, char** argv) {
       if (pos != std::string::npos) {
         dump_addr = static_cast<uint32_t>(std::stoul(s.substr(0, pos), nullptr, 16));
         dump_len  = static_cast<uint32_t>(std::stoul(s.substr(pos + 1), nullptr, 10));
+      }
+    } else if (a == "--dump-mem2" && i + 1 < argc) {
+      std::string s = argv[++i];
+      auto pos = s.find(':');
+      if (pos != std::string::npos) {
+        dump2_addr = static_cast<uint32_t>(std::stoul(s.substr(0, pos), nullptr, 16));
+        dump2_len  = static_cast<uint32_t>(std::stoul(s.substr(pos + 1), nullptr, 10));
       }
     } else if (a == "--extra" && i + 1 < argc) {
       std::string s = argv[++i];
@@ -603,6 +628,7 @@ int main(int argc, char** argv) {
         dut->ext_mmio_rdata = mmio_rdata_q;
       }
       if (card.on) card.drive(dut);
+      if (dma.mean) dma.drive(dut);
     }
     dut->clk = 0;
     dut->eval();
@@ -632,7 +658,11 @@ int main(int argc, char** argv) {
         if (card.on && card.io_mine(p)) {
           if (card.io_ok()) v = (p == 0x304) ? card.rd32(0x48) : card.io_rd(p); else dut->ext_io_ack = 0;
         }
+        if (RepIoPort::mine(p)) { v = riop.rd(p); dut->ext_io_ack = riop.ok(p); }
         dut->ext_io_rdata = v;
+        dut->eval();
+      } else if (dut->ext_io_wr && RepIoPort::mine(dut->ext_io_port) && !riop.ok(dut->ext_io_port)) {
+        dut->ext_io_ack = 0;
         dut->eval();
       } else if (dut->ext_io_wr && card.on && card.io_mine(dut->ext_io_port) && !card.io_ok()) {
         dut->ext_io_ack = 0;
@@ -662,13 +692,16 @@ int main(int argc, char** argv) {
     uint32_t st_c_hi      = dut->dbg_st_commit_hi_wdata;
     uint32_t st_c_hb      = dut->dbg_st_commit_hi_be;
 
-    bool io_ack_now = dut->ext_io_ack != 0;
+    bool io_ack_now = dut->ext_io_ack != 0, dma_ack_now = dut->dma_ack != 0;
+    uint32_t dma_rd_now = dut->dma_rdata;
     struct { bool pv, pw, pe, rq, mq, mw; uint32_t pa, pd, line, row, ma, md; uint8_t pbe, mbe; } cn = { dut->ext_lfb_v != 0, dut->ext_lfb_win != 0, dut->ext_lfb_eng != 0, dut->ext_lfb_rreq != 0, dut->ext_mmio_req != 0, dut->ext_mmio_wr != 0,
       dut->ext_lfb_addr, dut->ext_lfb_wdata, dut->ext_lfb_rline, dut->ext_lfb_rrow, dut->ext_mmio_addr, dut->ext_mmio_wdata, (uint8_t)dut->ext_lfb_be, (uint8_t)dut->ext_mmio_be };
 
     dut->clk = 1;
     dut->eval();
     total_cycles++;
+    if (sys_mode_en) riop.edge(io_rd_now, io_wr_now, io_port_now, io_width_now, io_wdata_now, io_ack_now);
+    if (dma.mean) dma.edge(dma_ack_now, dma_rd_now);
     if (card.on) {
       if (io_ack_now && card.io_mine(io_port_now)) {
         if (io_rd_now) card.io_rd(io_port_now);                // (the side effect of the read)
@@ -848,8 +881,8 @@ int main(int argc, char** argv) {
       }
     }
 
-    // Deadlock watchdog (no retired uops for 50,000 cycles)
-    if (dut->cnt_retired_uops != last_ret_cnt) {
+    // Deadlock watchdog (no retired uops for 50,000 cycles, and no answer from a port: a block of REP INS / OUTS is one uop for up to 4,096 of them)
+    if (dut->cnt_retired_uops != last_ret_cnt || io_ack_now) {
       last_ret_cnt = dut->cnt_retired_uops;
       last_ret_cyc = total_cycles;
     } else if (total_cycles - last_ret_cyc > 50000) {
@@ -879,6 +912,8 @@ int main(int argc, char** argv) {
               clean_halt ? "HALT" : (deadlock ? "DEADLOCK" : "TIMEOUT"),
               cyc, insns, uops, ipc, upc);
   if (card.on) card.report();
+  if (riop.n || riop.wn) std::printf("REPIO reads=%u writes=%u sum=%08x\n", riop.n, riop.wn, riop.sum);
+  if (dma.mean) std::printf("DMA n=%llu bad=%llu maxwait=%u\n", (unsigned long long)dma.cnt, (unsigned long long)dma.bad, dma.maxwait);
   std::printf("REGS eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x\n",
               dut->arch_eax, dut->arch_ecx, dut->arch_edx, dut->arch_ebx,
               dut->arch_esp, dut->arch_ebp, dut->arch_esi, dut->arch_edi);
@@ -888,10 +923,12 @@ int main(int argc, char** argv) {
                 dut->arch_gdtr_base, dut->arch_gdtr_lim,
                 dut->arch_idtr_base, dut->arch_idtr_lim);
   }
-  if (dump_len > 0) {
-    std::printf("MEM %08x:", dump_addr);
-    for (uint32_t i = 0; i < dump_len; ++i) {
-      uint32_t a = dump_addr + i;
+  for (int k = 0; k < 2; ++k) {
+    uint32_t da = k ? dump2_addr : dump_addr, dl = k ? dump2_len : dump_len;
+    if (dl == 0 || shadow.empty()) continue;
+    std::printf("MEM %08x:", da);
+    for (uint32_t i = 0; i < dl; ++i) {
+      uint32_t a = da + i;
       std::printf(" %02x", (a < shadow.size()) ? shadow[a] : 0);
     }
     std::printf("\n");

@@ -203,8 +203,16 @@ module ku5p_ddr4_bridge (
 
       // C14: Unconditional wf_data write into next free slot when !wf_full_soc
       // (cuts u_l2/state -> ram_req -> war_haz_soc -> 1,024 wf_data CE pins -> +3.0 ns!)
+      // The same for the addresses and for the pending request: a free place takes whatever is there, only the pointers and pend_v_q wait for the
+      // hazard compare. (The compare looks at places between the pointers only, the other clock's side reads behind them only.)
       if (!wf_full_soc) begin
         wf_data[wf_wptr_soc[1:0]] <= pend_v_q ? pend_wdata_q : ram_wdata;
+        wf_addr[wf_wptr_soc[1:0]] <= chk_addr;
+      end
+      if (!rf_req_full_soc) rf_req_addr[rf_req_wptr_soc[1:0]] <= chk_addr;
+      if (!pend_v_q) begin
+        pend_addr_q  <= ram_line_addr;
+        pend_wdata_q <= ram_wdata;
       end
 
       // 2. Accept new Read or Posted-Write command (supports 1-cycle pulse & held ram_req)
@@ -213,7 +221,6 @@ module ku5p_ddr4_bridge (
           if (can_push_wr) begin
             logic [2:0] nw;
             nw = wf_wptr_soc + 3'd1;
-            wf_addr[wf_wptr_soc[1:0]] <= pend_addr_q;
             wf_wptr_soc               <= nw;
             wf_wptr_gray_soc          <= bin2gray(nw);
             pend_v_q                  <= 1'b0;
@@ -224,7 +231,6 @@ module ku5p_ddr4_bridge (
           if (can_push_rd) begin
             logic [2:0] nrq;
             nrq = rf_req_wptr_soc + 3'd1;
-            rf_req_addr[rf_req_wptr_soc[1:0]] <= pend_addr_q;
             rf_req_wptr_soc                   <= nrq;
             rf_req_wptr_gray_soc              <= bin2gray(nrq);
             pend_v_q                          <= 1'b0;
@@ -237,7 +243,6 @@ module ku5p_ddr4_bridge (
           if (can_push_wr) begin
             logic [2:0] nw;
             nw = wf_wptr_soc + 3'd1;
-            wf_addr[wf_wptr_soc[1:0]] <= ram_line_addr;
             wf_wptr_soc               <= nw;
             wf_wptr_gray_soc          <= bin2gray(nw);
             ram_cmd_ack               <= 1'b1;
@@ -245,14 +250,11 @@ module ku5p_ddr4_bridge (
           end else begin
             pend_v_q     <= 1'b1;
             pend_wr_q    <= 1'b1;
-            pend_addr_q  <= ram_line_addr;
-            pend_wdata_q <= ram_wdata;
           end
         end else begin
           if (can_push_rd) begin
             logic [2:0] nrq;
             nrq = rf_req_wptr_soc + 3'd1;
-            rf_req_addr[rf_req_wptr_soc[1:0]] <= ram_line_addr;
             rf_req_wptr_soc                   <= nrq;
             rf_req_wptr_gray_soc              <= bin2gray(nrq);
             ram_cmd_ack                       <= 1'b1;
@@ -260,7 +262,6 @@ module ku5p_ddr4_bridge (
           end else begin
             pend_v_q    <= 1'b1;
             pend_wr_q   <= 1'b0;
-            pend_addr_q <= ram_line_addr;
           end
         end
       end

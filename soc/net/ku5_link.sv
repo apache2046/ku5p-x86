@@ -8,7 +8,8 @@
 // ============================================================================
 module ku5_link #(
   parameter logic [31:0] FPGA_IP = 32'h0A_0A_17_F6,
-  parameter int          RETRY   = 4_000_000
+  parameter int          RETRY   = 4_000_000,
+  parameter int          CD_AGAIN = 18
 ) (
   // ---- the PC (soc_clk) ----
   input  logic         soc_clk, soc_rst,
@@ -18,6 +19,8 @@ module ku5_link #(
   output logic [6:0]   blk_buf_raddr, input logic [31:0] blk_buf_rdata,
   output logic         blk_done,
   output logic         in_req,  output logic [191:0] in_d, input logic in_ack,        // an input packet, until in_ack (one clock)
+  output logic         cd_on,                                         // CD-ROM drive (pc_atapi_cd.sv): the host has one; command and answer
+  input  logic         cd_req,  input logic [120:0] cd_c, output logic cd_busy, cd_ans, output logic [59:0] cd_a,
   input  logic         con_we,  input  logic [7:0]   con_data,
   input  logic [223:0] pc_state,                                      // the last 28 bytes of the report
 
@@ -42,28 +45,31 @@ module ku5_link #(
   logic [4:0]   rx_ln; logic [3:0] tx_ln; logic [255:0] rx_q, tx_d;
   logic         nin_req, nin_ack, st_req, con_v, con_pop; logic [1:0] st_ack; logic [191:0] nin_d; logic [479:0] st_d; logic [7:0] con_c;
   logic [15:0]  n_crc, n_full;
-  ku5_net #(.FPGA_IP(FPGA_IP)) u_net (
+  logic         ncd_busy, ncd_ans, s_cd_on; logic [15:0] ncd_med, b_med;
+  ku5_net #(.FPGA_IP(FPGA_IP), .CD_AGAIN(CD_AGAIN)) u_net (
     .gmii_clk, .gmii_rst, .gmii_rx_dv, .gmii_rx_valid, .gmii_rx_er, .gmii_rxd, .gmii_tx_step, .gmii_tx_en, .gmii_txd,
     .ui_clk, .ui_rst, .rx_v, .rx_kind, .rx_rep, .rx_lba, .rx_seq, .rx_fl, .rx_pop, .rx_ln, .rx_q,
     .tx_full, .tx_push, .tx_kind, .tx_lba, .tx_seq, .tx_fl, .tx_we, .tx_ln, .tx_d,
-    .in_req(nin_req), .in_d(nin_d), .in_ack_a(nin_ack), .st_req, .st_ack_a(st_ack), .st_d, .con_v, .con_d(con_c), .con_pop,
+    .in_req(nin_req), .in_d(nin_d), .in_ack_a(nin_ack), .st_req, .st_ack_a(st_ack), .st_d,
+    .cd_req_a(cd_req), .cd_c, .cd_busy(ncd_busy), .cd_ans(ncd_ans), .cd_a, .cd_med(ncd_med), .con_v, .con_d(con_c), .con_pop,
     .link, .n_ok, .n_tx, .n_crc, .n_full);
 
   logic         b_req, b_wr, b_ack, rb_we, s_ready; logic [27:0] b_lba, s_sectors; logic [3:0] rb_a, wb_a; logic [255:0] rb_d, wb_q;
   logic [31:0]  disk_id, n_rd, n_wr, n_miss, n_piece, n_drop, n_wait, n_again; logic [15:0] q_tail, q_head;
   ku5_store #(.RETRY(RETRY)) u_store (
     .clk(ui_clk), .rst(ui_rst), .start(mem_ready),
-    .b_req_a(b_req), .b_wr, .b_lba, .b_ack, .rb_we, .rb_a, .rb_d, .wb_a, .wb_q,
+    .b_req_a(b_req), .b_wr, .b_lba, .b_med, .b_ack, .rb_we, .rb_a, .rb_d, .wb_a, .wb_q,
     .rx_v, .rx_kind, .rx_rep, .rx_lba, .rx_seq, .rx_fl, .rx_pop, .rx_ln, .rx_q,
     .tx_full, .tx_push, .tx_kind, .tx_lba, .tx_seq, .tx_fl, .tx_we, .tx_ln, .tx_d,
     .k_valid, .k_wr, .k_addr, .k_data, .k_ready, .kd_valid, .kd_data,
-    .ready(s_ready), .sectors(s_sectors), .disk_id, .q_tail, .q_head, .busy, .n_rd, .n_wr, .n_miss, .n_piece, .n_drop, .n_wait, .n_again);
+    .ready(s_ready), .cd_on(s_cd_on), .sectors(s_sectors), .disk_id, .q_tail, .q_head, .busy, .n_rd, .n_wr, .n_miss, .n_piece, .n_drop, .n_wait, .n_again);
   assign n_again8 = n_again[7:0];
   assign n_crc8   = n_crc[7:0];
   assign n_drop8  = n_drop[7:0];
 
   // --------------------------------------------------------------------------
-  // Sectors for the IDE controller: request with a level, 16 lines of 32 bytes in a buffer for each direction
+  // Sectors for the IDE controller: request with a level, 16 lines of 32 bytes in a buffer for each direction. A request the controller has given up
+  // (reset, the other device selected) is finished without an answer, also when it asks for the same sector again in the meantime.
   // --------------------------------------------------------------------------
   (* ram_style = "distributed" *) logic [255:0] rb [0:15];
   always_ff @(posedge ui_clk) if (rb_we) rb[rb_a] <= rb_d;
@@ -88,7 +94,7 @@ module ku5_link #(
       B_IDLE: begin
         bn <= '0;
         if (!back_s[2] && !blk_done && (blk_rd_req || blk_wr_req)) begin
-          b_lba <= blk_lba; b_wr <= !blk_rd_req; b_req <= blk_rd_req; bst <= blk_rd_req ? B_WAIT : B_FILL;
+          b_lba <= blk_lba; b_med <= ncd_med; b_wr <= !blk_rd_req; b_req <= blk_rd_req; bst <= blk_rd_req ? B_WAIT : B_FILL;
         end
       end
       B_FILL: begin bn <= bn + 8'd1; if (bn == 8'd127) begin b_req <= 1'b1; bst <= B_WAIT; end end
@@ -110,6 +116,15 @@ module ku5_link #(
   // the size of the disk (stands still for a long time)
   (* ASYNC_REG = "TRUE" *) logic [2:0] srdy_s;
   always_ff @(posedge soc_clk) begin srdy_s <= {srdy_s[1:0], s_ready}; if (srdy_s[2]) disk_sectors <= s_sectors; else disk_sectors <= 28'd4194304; end
+
+  // --------------------------------------------------------------------------
+  // CD-ROM drive: levels both ways, what they announce stands still
+  // --------------------------------------------------------------------------
+  (* ASYNC_REG = "TRUE" *) logic [2:0] cbusy_s, cans_s, con_s;
+  always_ff @(posedge soc_clk) begin cbusy_s <= {cbusy_s[1:0], ncd_busy}; cans_s <= {cans_s[1:0], ncd_ans}; con_s <= {con_s[1:0], s_cd_on}; end
+  assign cd_busy = cbusy_s[2];
+  assign cd_ans  = cans_s[2];
+  assign cd_on   = con_s[2];
 
   // --------------------------------------------------------------------------
   // Input packets
