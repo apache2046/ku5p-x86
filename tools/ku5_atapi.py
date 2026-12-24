@@ -17,6 +17,8 @@ What the host program (tools/ku5_server.py) has to do:
   cd = ku5_atapi.Port()                       an empty drive;  cd.insert('games.iso'), cd.insert('a folder'), cd.eject()  from any thread, at any time
   type 05 (disk)      sub = 1                 "there is a CD-ROM drive"; with 0 the PC finds nobody at the slave position
   type 21, and type 01 with bit 27 of lba     for p in cd.packet(payload): send(p)      (such a type 01 has no write number in flags: do not look at it)
+  what is sent of type 06 (p[4] == 6)         is counted by the FPGA with the pieces of the disk (n_sent) and takes the place of 64 KB of the disk in its memory
+                                              (own, there: this place is empty for the disk now)
   type 03 with bit 27 of lba                  never comes from a sane PC: confirm it, do not write it anywhere
 
 As a program:  ku5_atapi.py iso <folder> <file.iso>    makes an image;   ku5_atapi.py info <image>    shows what the PC would see
