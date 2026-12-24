@@ -20,9 +20,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-enum { SLOTS = 32, NX = 24, MAXF = 1920 * 1080 * 3 };
-typedef struct { _Atomic uint64_t seq, stop; uint32_t w, h, size, on; uint64_t bad, lost, usberr; uint32_t clk, act, fps1000, pad; double beat; struct { _Atomic uint64_t seq; double t; } s[SLOTS]; } Head;
-static const size_t DATA = 16384; static Head *H; static uint8_t *mem; static libusb_device_handle *dev; static volatile sig_atomic_t quit_; static uint8_t *cur; static size_t fill; static int fid = -1, broken; static double t0f;
+#include "hdmishm.h"
+enum { NX = 24 };
+static Head *H; static uint8_t *mem; static libusb_device_handle *dev; static volatile sig_atomic_t quit_; static uint8_t *cur; static size_t fill; static int fid = -1, broken; static double t0f;
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static uint8_t *slot(uint64_t n) { return mem + DATA + (n % SLOTS) * (size_t)MAXF; }
 static void onsig(int s) { (void)s; quit_ = 1; }
