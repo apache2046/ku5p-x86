@@ -10,6 +10,20 @@
 //   - Circular fb_q[0:3] never shifts 800 bytes on pop; small 4-entry cm[0:3] tracks FTB!
 //   - D2b register (`d3_u`/`d3_bpu`) completely decouples u_bpu & u_dec0 from uq[0:11]!
 // ============================================================================
+// One signal chosen by the final direction of the branch in F2 / D2, the last thing the predictor knows: a LUT5 behind it, not more. It is a module, and its instances have
+// dont_touch, because synthesis joins equal parts of expressions: the direction once for all, the choice behind it. (dont_touch on a net does not help against that, the net
+// only gets a LUT1 behind the common LUT.)
+module by_dir (
+  input  logic dir_known,                    // direction = dir_known ? dir_val : dir_cnt
+  input  logic dir_val,
+  input  logic dir_cnt,
+  input  logic if_tkn,
+  input  logic if_not,
+  output logic y
+);
+  assign y = dir_known ? (dir_val ? if_tkn : if_not) : (dir_cnt ? if_tkn : if_not);
+endmodule
+
 module fetch_decode #(
   parameter bit SYS_MODE_CONST = 1'b0,
   parameter bit SYS_MODE_VAL   = 1'b0
@@ -98,7 +112,11 @@ module fetch_decode #(
   input  logic                             bpu_d_pred_taken,
   input  logic [31:0]                      bpu_d_pred_target,
   input  logic [31:0]                      bpu_d_tgt_taken,   // the target if taken (early: without the direction)
-  input  logic                             bpu_d_override,
+  input  logic                             bpu_d_dir_known,   // direction = known ? val : cnt; cnt is the last signal of the predictor
+  input  logic                             bpu_d_dir_val,
+  input  logic                             bpu_d_dir_cnt,
+  input  logic                             bpu_d_ovr_tkn,     // the branch changes the way of the fetch if it is taken / not taken (early)
+  input  logic                             bpu_d_ovr_not,
   input  logic [x86_k62_pkg::BR_TAG_BITS-1:0] bpu_d_br_tag,
 
   // Uop Queue -> Rename/Dispatch (3 uops/cycle + pre-decoded static dispatch metadata!)
@@ -173,7 +191,7 @@ module fetch_decode #(
     end
   end
   logic [5:0]       ibuf_cnt;      // 0..32 valid contiguous bytes in ibuf[0..ibuf_cnt-1]
-  logic [31:0]      ibuf_pc;       // PC of ibuf_b[0]
+  (* extract_enable = "no" *) logic [31:0] ibuf_pc;   // PC of ibuf_b[0] (no enable: it would wait for the direction of the branch, see ibuf_pc_d_c)
   logic             ibuf_has_taken;// 1 -> last chunk in ibuf had pred_taken=1
   // 1-cycle D1 prefix peel accumulator for instructions with >=3 prefixes (0 LUTs on fast path!)
   typedef struct packed {
@@ -207,7 +225,7 @@ module fetch_decode #(
     fe_fpu_nm_q   <= fpu_trap_nm;
     fe_fpu_fw_q   <= fpu_trap_fwait;
   end
-  logic [31:0] f1_pc;
+  (* extract_enable = "no" *) logic [31:0] f1_pc;
   logic        f2_meta_valid;
   logic [31:0] f2_meta_pc;
   logic [4:0]  f2_meta_len;
@@ -301,7 +319,8 @@ module fetch_decode #(
   function automatic logic [UC_BITS-3:0] uc_hash(input logic [31:0] pc);
     return pc[UC_BITS-3:0] ^ pc[2*(UC_BITS-2)-1:UC_BITS-2];
   endfunction
-  logic [UC_BITS-3:0] f1_set_q, f1_set_early_c, f1_set_alt_c, uc_f1_next_set;
+  (* extract_enable = "no" *) logic [UC_BITS-3:0] f1_set_q;
+  logic [UC_BITS-3:0] f1_set_early_c, f1_set_alt_c, uc_f1_next_set;
   logic               f1_alt_go_c, f1_alt_bad_c, uc_f1_stale;
   uop_cache #(.UC_BITS(UC_BITS), .GEN_W(UC_GEN_W)) u_uc (
     .clk           (clk),
@@ -627,7 +646,12 @@ module fetch_decode #(
   assign bpu_d_f1_pred_taken  = uc_f2_valid ? uc_f2_pred_tkn       : (d2_end_pred && d2_end_at_end);
   assign bpu_d_f1_pred_target = uc_f2_valid ? uc_f2_pred_tgt       : d2_end_ptgt;
 
-  wire        uc_bpu_override = !redirect_valid && uc_f2_valid && uc_f2_has_br && bpu_d_override;
+  // The direction of the branch is the last thing the predictor knows. Whatever depends on it is made for both directions and chosen at the very end, by one LUT (by_dir).
+  // (bpu_d_ovr_* are 0 without a valid branch, so also with redirect_valid.)
+  wire        uc_ovr_tkn_c    = uc_f2_valid && bpu_d_ovr_tkn;
+  wire        uc_ovr_not_c    = uc_f2_valid && bpu_d_ovr_not;
+  logic       uc_bpu_override;
+  (* dont_touch = "true" *) by_dir u_dir_uc (.dir_known(bpu_d_dir_known), .dir_val(bpu_d_dir_val), .dir_cnt(bpu_d_dir_cnt), .if_tkn(uc_ovr_tkn_c), .if_not(uc_ovr_not_c), .y(uc_bpu_override));
   wire [31:0] uc_override_pc  = bpu_d_pred_taken ? bpu_d_pred_target : uc_f2_fall_pc;
 
   // 1-cycle registered UC prediction update from pure FFs (cuts u_bpu/u_scl1 -> u_uc LUTRAM!)
@@ -637,18 +661,10 @@ module fetch_decode #(
   assign uc_pred_upd_tgt = d3_bpu_tgt;
 
   logic        d2_redirect;
-
-  always_comb begin
-    if (uc_f2_valid) begin
-      d2_redirect = 1'b0;
-    end else if (d2_bpu_active && (d2_br.false_ftb_trunc || d2_false_ftb_nonbr)) begin
-      d2_redirect = 1'b1;
-    end else if (bpu_d_br_valid && bpu_d_override) begin
-      d2_redirect = 1'b1;
-    end else begin
-      d2_redirect = 1'b0;
-    end
-  end
+  wire         d2_false_redir_c = !uc_f2_valid && d2_bpu_active && (d2_br.false_ftb_trunc || d2_false_ftb_nonbr);
+  wire         d2_redir_tkn_c   = d2_false_redir_c || (!uc_f2_valid && bpu_d_ovr_tkn);
+  wire         d2_redir_not_c   = d2_false_redir_c || (!uc_f2_valid && bpu_d_ovr_not);
+  (* dont_touch = "true" *) by_dir u_dir_d2 (.dir_known(bpu_d_dir_known), .dir_val(bpu_d_dir_val), .dir_cnt(bpu_d_dir_cnt), .if_tkn(d2_redir_tkn_c), .if_not(d2_redir_not_c), .y(d2_redirect));
 
   // Effective BPU metadata for D2a -> D2b latch (ZERO path through u_dec0/u_dec1!)
   wire                   eff_bpu_tkn = d2_br.bpu_done ? d2_p0.pred_taken  : bpu_d_pred_taken;
@@ -1270,7 +1286,20 @@ module fetch_decode #(
   (* keep = "true" *) wire [3:0] d1_sh_r6 = d1_shift_amt;
   (* keep = "true" *) wire [3:0] d1_sh_r7 = d1_shift_amt;
   (* keep = "true" *) wire [3:0] d1_sh_cm = d1_shift_amt; // dedicated replica for cm_*/ibuf_* LUTs (cuts fo=688!)
-  wire        d1_hit_taken_end = ibuf_has_taken && d1_adv && ({1'b0, d1_consumed} == ibuf_cnt);
+  // The last byte of the buffer is taken out: each length that d1_consumed can be is compared beside its decoder, the choice between them is the same (it decides about ibuf_pc,
+  // which has no clock enable any more)
+  wire        s0_to_end        = ({2'b0, s0_len} == ibuf_cnt);
+  logic       s1_to_end;
+  always_comb begin
+    s1_to_end = s0_to_end;
+    for (int k = 1; k <= 4; k++) if (s0_len == 4'(k)) s1_to_end = s1_pair_ok[k] ? ({1'b0, s1_tot_a[k]} == ibuf_cnt) : (6'(k) == ibuf_cnt);
+  end
+  wire        d1_to_end        = d1_hammock ? ({1'b0, s1_tot_a[2]} == ibuf_cnt) :
+                                 (fe_cs_d_q && !d1_pfx_acc_q.active && !s0_p67 && !s0_ser && !s0_br) ? s1_to_end : s0_to_end;
+  wire        d1_hit_taken_end = ibuf_has_taken && d1_adv && d1_to_end;
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst && d1_v0 && (d1_to_end != ({1'b0, d1_consumed} == ibuf_cnt))) $fatal(1, "fetch: %0d bytes taken out of %0d, end %b", d1_consumed, ibuf_cnt, d1_to_end);
+`endif
   // Pure-FF fb_q -> ibuf pop + pre-added ibuf_base_cnt (cuts 5 LUT levels from ibuf_cnt/D!)
   wire        norm_pop1        = !ibuf_has_taken && ibuf_can_sp1 && (cm_cnt < 3'd4);
   wire        norm_pop2        = norm_pop1 && ibuf_can_sp2 && (splice2_base <= 6'd16) && (cm_cnt < 3'd3);
@@ -1383,11 +1412,10 @@ module fetch_decode #(
   // Decouple UC BRAM read enable from uc_bpu_override & redirect_valid (harmless unused read on override!)
   wire uc_f1_raw_req   = !rst && !redirect_valid && !uc_fill_busy &&
                          uc_mode_q && uc_f1_hit_eff && (uq_cnt <= 5'd6);
-  wire uc_f1_can_req   = uc_f1_raw_req && !uc_bpu_override;
   // A UC miss may start its L1I fetch while the last DEC line is still draining into the UC (saves 3-4 cycles per miss)
   // (stale: the arrays must be read again; the fetch waits one clock)
-  wire uc_f1_miss      = !rst && !redirect_valid && !uc_bpu_override &&
-                         uc_mode_q && !uc_f1_hit_eff && !uc_f1_stale;
+  wire uc_f1_raw_miss  = !rst && !redirect_valid && uc_mode_q && !uc_f1_hit_eff && !uc_f1_stale;
+  wire uc_f1_miss      = uc_f1_raw_miss && !uc_bpu_override;
   assign uc_f1_read_en = uc_f1_raw_req;
 
   // 1-cycle-ahead BRAM TAGE/SC lookup launch from PURE FFs (zero redirect_valid/uc_f1_hit mux!)
@@ -1484,36 +1512,51 @@ module fetch_decode #(
     end
   end
 
-  // Pre-compute non-BPU next f1_pc & ibuf_pc so late bpu_d_pred_target hits ONLY 1 final LUT5!
-  wire        d2_false_redir_c = !uc_f2_valid && d2_bpu_active &&
-                                 (d2_br.false_ftb_trunc || d2_false_ftb_nonbr);
-  wire        d2_bpu_redir_c   = !redirect_valid && !uc_f2_valid && !d2_false_redir_c &&
-                                 bpu_d_br_valid && bpu_d_override;
-  wire        f1_bpu_ovr_c     = !redirect_valid &&
-                                 (uc_bpu_override || (!d2_false_redir_c && !uc_f2_valid && bpu_d_br_valid && bpu_d_override));
+  // Pre-compute non-BPU next f1_pc & ibuf_pc; the final direction of the branch hits ONLY 1 final LUT6: x_d_c = direction ? (override if taken ? target : early) :
+  // (override if not taken ? next address : early). Six inputs, each a net of its own (keep), so nothing is left to rearrange, and the registers have neither enable nor
+  // reset (holding and the reset are in the early part). f1_pc and ibuf_pc have a copy of the direction each.
+  (* keep = "true" *) wire f1_ovr_tkn_c = !rst && !d2_false_redir_c && bpu_d_ovr_tkn;
+  (* keep = "true" *) wire f1_ovr_not_c = !rst && !d2_false_redir_c && bpu_d_ovr_not;
+  (* keep = "true" *) wire ib_ovr_tkn_c = !rst && !d2_false_redir_c && !uc_f2_valid && bpu_d_ovr_tkn;
+  (* keep = "true" *) wire ib_ovr_not_c = !rst && !d2_false_redir_c && !uc_f2_valid && bpu_d_ovr_not;
+  logic       dir_f1, dir_ib;
+  (* dont_touch = "true" *) by_dir u_dir_f1  (.dir_known(bpu_d_dir_known), .dir_val(bpu_d_dir_val), .dir_cnt(bpu_d_dir_cnt), .if_tkn(1'b1), .if_not(1'b0), .y(dir_f1));
+  (* dont_touch = "true" *) by_dir u_dir_ib  (.dir_known(bpu_d_dir_known), .dir_val(bpu_d_dir_val), .dir_cnt(bpu_d_dir_cnt), .if_tkn(1'b1), .if_not(1'b0), .y(dir_ib));
+  (* dont_touch = "true" *) by_dir u_dir_alt (.dir_known(bpu_d_dir_known), .dir_val(bpu_d_dir_val), .dir_cnt(bpu_d_dir_cnt), .if_tkn(f1_ovr_tkn_c), .if_not(f1_ovr_not_c), .y(f1_alt_go_c));
   wire [31:0] f1_bpu_fall_c    = uc_f2_valid ? uc_f2_fall_pc : d2_br_next_pc_w;
   wire [5:0]  ibuf_pc_adv_lo   = {1'b0, ibuf_pc[4:0]} + {2'b0, d1_shift_amt};
   wire [31:0] ibuf_pc_adv_c    = {ibuf_pc_adv_lo[5] ? ibuf_pc_hi_p1 : ibuf_pc[31:5], ibuf_pc_adv_lo[4:0]};
   wire        fb_push_c        = l1i_f2_valid && f2_meta_valid && l1i_f2_hit;
   wire        f2_byp_ibuf_c    = fb_push_c && (fb_cnt == 3'd0) && (ibuf_cnt == 6'd0);
 
-  logic [31:0] f1_pc_early_c, ibuf_pc_early_c;
-  wire  [31:0] f1_pc_ovr_c = bpu_d_pred_taken ? bpu_d_pred_target : f1_bpu_fall_c;
+  (* keep = "true" *) logic [31:0] f1_pc_early_c, ibuf_pc_early_c;
+  wire  [31:0] f1_pc_d_c   = dir_f1 ? (f1_ovr_tkn_c ? bpu_d_tgt_taken : f1_pc_early_c)   : (f1_ovr_not_c ? f1_bpu_fall_c   : f1_pc_early_c);
+  wire  [31:0] ibuf_pc_d_c = dir_ib ? (ib_ovr_tkn_c ? bpu_d_tgt_taken : ibuf_pc_early_c) : (ib_ovr_not_c ? d2_br_next_pc_w : ibuf_pc_early_c);
+  wire  [UC_BITS-3:0] f1_set_d_c = dir_f1 ? (f1_ovr_tkn_c ? uc_hash(bpu_d_tgt_taken) : f1_set_early_c) : (f1_ovr_not_c ? uc_hash(f1_bpu_fall_c) : f1_set_early_c);
   // Where the final prediction sends the fetch if it changes the way: past a conditional branch that was predicted as taken, else to the target.
   // (Wrong only for a taken branch whose target was wrong in F1, more than 4 MB away: read again.)
   wire         f1_alt_fall_c = bpu_d_is_cond && bpu_d_f1_pred_taken;
   assign       f1_set_alt_c  = f1_alt_fall_c ? uc_hash(f1_bpu_fall_c) : uc_hash(bpu_d_tgt_taken);
-  assign       f1_alt_go_c   = f1_bpu_ovr_c;
   assign       f1_alt_bad_c  = f1_alt_fall_c && bpu_d_pred_taken;
 `ifdef SIMULATION
-  always_ff @(posedge clk) if (!rst && f1_bpu_ovr_c && !f1_alt_bad_c && (f1_set_alt_c != uc_hash(f1_pc_ovr_c))) $fatal(1, "fetch: the set of the changed address %h was guessed wrong", f1_pc_ovr_c);
+  // The same with the direction first
+  wire         sim_ovr_c   = bpu_d_br_valid && (bpu_d_pred_taken ? bpu_d_ovr_tkn : bpu_d_ovr_not);
+  wire  [31:0] sim_ovr_pc  = bpu_d_pred_taken ? bpu_d_pred_target : f1_bpu_fall_c;
+  always_ff @(posedge clk) if (!rst) begin
+    if (sim_ovr_c && !d2_false_redir_c && !f1_alt_bad_c && (f1_set_alt_c != uc_hash(sim_ovr_pc))) $fatal(1, "fetch: the set of the changed address %h was guessed wrong", sim_ovr_pc);
+    if (f1_pc_d_c != ((sim_ovr_c && !d2_false_redir_c) ? sim_ovr_pc : f1_pc_early_c)) $fatal(1, "fetch: next address %h, not as with the direction first", f1_pc_d_c);
+    if (ibuf_pc_d_c != ((sim_ovr_c && !d2_false_redir_c && !uc_f2_valid) ? sim_ovr_pc : ibuf_pc_early_c)) $fatal(1, "fetch: next address %h of the decoder, not as with the direction first", ibuf_pc_d_c);
+    if ((uc_bpu_override || d2_redirect) != (sim_ovr_c || d2_false_redir_c)) $fatal(1, "fetch: a branch changes the way in one place and not in the other");
+  end
 `endif
+  wire         start_c     = rst || redirect_valid;
+  wire  [31:0] start_pc_c  = rst ? entry_pc : redirect_pc;
   always_comb begin
     f1_pc_early_c  = f1_pc;
     f1_set_early_c = f1_set_q;
-    if (redirect_valid) begin
-      f1_pc_early_c  = redirect_pc;
-      f1_set_early_c = uc_hash(redirect_pc);
+    if (start_c) begin
+      f1_pc_early_c  = start_pc_c;
+      f1_set_early_c = uc_hash(start_pc_c);
     end else if (d2_false_redir_c) begin
       f1_pc_early_c  = d2_nonbr_next_pc_w;
       f1_set_early_c = uc_hash(d2_nonbr_next_pc_w);
@@ -1536,8 +1579,8 @@ module fetch_decode #(
     end
 
     ibuf_pc_early_c = ibuf_pc;
-    if (redirect_valid) begin
-      ibuf_pc_early_c = redirect_pc;
+    if (start_c) begin
+      ibuf_pc_early_c = start_pc_c;
     end else if (d2_false_redir_c) begin
       ibuf_pc_early_c = d2_nonbr_next_pc_w;
     end else if (!uc_f2_valid && !uc_mode_q) begin
@@ -1573,9 +1616,10 @@ module fetch_decode #(
   // 5. Sequential Pipeline State Updates
   // --------------------------------------------------------------------------
   always_ff @(posedge clk) begin
+    f1_pc    <= f1_pc_d_c;
+    f1_set_q <= f1_set_d_c;
+    ibuf_pc  <= ibuf_pc_d_c;
     if (rst) begin
-      f1_pc                <= entry_pc;
-      f1_set_q             <= uc_hash(entry_pc);
       f2_meta_valid        <= 1'b0;
       f2_meta_pc           <= 32'd0;
       f2_meta_len          <= 5'd0;
@@ -1630,7 +1674,6 @@ module fetch_decode #(
       ibuf_no_uc_q         <= 1'b0;
       d2_no_uc_q           <= 1'b0;
       ibuf_cnt             <= 6'd0;
-      ibuf_pc              <= entry_pc;
       ibuf_has_taken       <= 1'b0;
       d1_pfx_acc_q         <= '{active: 1'b0, has_66: 1'b0, has_67: 1'b0, has_f3: 1'b0, has_f2: 1'b0, seg: 3'd7, orig_pc: 32'd0, hot: 1'b0};
       cm_head              <= 2'd0;
@@ -2104,12 +2147,13 @@ module fetch_decode #(
         cm_cnt               <= 3'd0;
       end else if (uc_mode_q) begin
         // UC_MODE: 3-wide BRAM uop_cache streaming (legacy pipeline is guaranteed empty!)
-        if (uc_f1_can_req) begin
+        // (There is no override in this branch. Asking for it again, with uc_f1_miss and f1_uc_miss_req, made the late direction a data input of these flags.)
+        if (uc_f1_raw_req) begin
           uc_f2_valid <= 1'b1;
-        end else if (uc_f1_miss) begin
+        end else if (uc_f1_raw_miss) begin
           uc_mode_q   <= 1'b0;
           uc_f2_valid <= 1'b0;
-          if (f1_uc_miss_req) begin
+          if (!l1i_miss_busy && if_tlb_ok) begin
             f2_meta_valid        <= 1'b1;
             f1_came_from_taken_q <= f1_use_ftb;
           end else begin
@@ -2216,7 +2260,7 @@ module fetch_decode #(
         end
       end
     end
-    // Dedicated flat 0-CE payload updates + 1-LUT5 f1_pc/ibuf_pc update (kills all bpu_d_override -> CE paths!)
+    // Dedicated flat 0-CE payload updates (f1_pc, f1_set_q and ibuf_pc: at the top)
     if (!rst) begin
       // v6.4: Compact single-port 16-entry REP trip-count predictor update (0-livelock on under-predict!)
       if (redirect_valid && redirect_rep_bypass) begin
@@ -2247,9 +2291,6 @@ module fetch_decode #(
           rp_conf[ti] <= 2'd1;
         end
       end
-      f1_pc               <= f1_bpu_ovr_c ? f1_pc_ovr_c : f1_pc_early_c;
-      f1_set_q            <= f1_bpu_ovr_c ? uc_hash(f1_pc_ovr_c) : f1_set_early_c;
-      ibuf_pc             <= d2_bpu_redir_c ? (bpu_d_pred_taken ? bpu_d_pred_target : d2_br_next_pc_w) : ibuf_pc_early_c;
       f2_meta_pc          <= eff_f1_pc;
       f2_meta_len         <= f1_chunk_len;
       f2_meta_pred_taken  <= f1_use_ftb;

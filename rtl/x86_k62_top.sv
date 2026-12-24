@@ -227,7 +227,8 @@ module x86_k62_top #(
   logic [31:0]        bpu_d_direct_target, bpu_d_next_pc;
   logic               bpu_d_f1_pred_taken;
   logic [31:0]        bpu_d_f1_pred_target;
-  logic               bpu_d_pred_taken, bpu_d_override;
+  logic               bpu_d_pred_taken;
+  logic               bpu_d_dir_known, bpu_d_dir_val, bpu_d_dir_cnt, bpu_d_ovr_tkn, bpu_d_ovr_not;
   logic [31:0]        bpu_d_pred_target, bpu_d_tgt_taken;
   logic [BR_TAG_BITS-1:0] bpu_d_br_tag;
 
@@ -786,7 +787,11 @@ module x86_k62_top #(
     .d_pred_taken(bpu_d_pred_taken),
     .d_pred_target(bpu_d_pred_target),
     .d_tgt_taken(bpu_d_tgt_taken),
-    .d_override(bpu_d_override),
+    .d_dir_known(bpu_d_dir_known),
+    .d_dir_val(bpu_d_dir_val),
+    .d_dir_cnt(bpu_d_dir_cnt),
+    .d_ovr_tkn(bpu_d_ovr_tkn),
+    .d_ovr_not(bpu_d_ovr_not),
     .d_br_tag(bpu_d_br_tag),
     .ex_br(ex_br)
   );
@@ -1205,7 +1210,11 @@ module x86_k62_top #(
     .bpu_d_pred_taken(bpu_d_pred_taken),
     .bpu_d_pred_target(bpu_d_pred_target),
     .bpu_d_tgt_taken(bpu_d_tgt_taken),
-    .bpu_d_override(bpu_d_override),
+    .bpu_d_dir_known(bpu_d_dir_known),
+    .bpu_d_dir_val(bpu_d_dir_val),
+    .bpu_d_dir_cnt(bpu_d_dir_cnt),
+    .bpu_d_ovr_tkn(bpu_d_ovr_tkn),
+    .bpu_d_ovr_not(bpu_d_ovr_not),
     .bpu_d_br_tag(bpu_d_br_tag),
     .uq_out(uq_uops),
     .uq_meta_out(uq_meta),
