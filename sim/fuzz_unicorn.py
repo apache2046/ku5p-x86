@@ -1221,6 +1221,103 @@ def gen_smc_hot(rng):
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Category 16: results of the FPU on their way through the store queue. The data of a floating point or MMX store comes from the FPU by itself, before or after the
+# address; loads of every size read it at every overlapping offset, also over 8 bytes, lines and pages, together with older and younger stores to the same bytes,
+# and mispredicted branches between the operation and its store
+# ---------------------------------------------------------------------------
+FPQ_VAL = ["1.0", "0.1", "-3.75", "123456789.0", "-0.0", "0.0", "1.0e-40", "-4.9e-324", "3.0e-310", "1.0e300", "-1.0e39", "65535.5", "32767.4", "-32768.5", "2147483647.5", "9.0e18",
+           "0.333333333333333333333", "1.99999999999999999989", "16777217.0", "9007199254740993.0", "__Infinity__", "__QNaN__", "-7.0", "4294967296.0"]
+
+
+def gen_fp_sq_fwd(rng, n_ops=110):
+    S = 0x20000; R = 0x21400
+    mmx = rng.random() < 0.35
+    lines = emit_header(rng, init_scratch=True)
+    lines += ["jmp .go", "align 16", ".val:"] + [f"    dt {v}\n    dw 0, 0, 0" for v in FPQ_VAL] + [".tab:", f"    dd 0x{S + 0x400:x}, 0x{S + 0x1000:x}", ".go:"]
+    # a pattern in the 64 bytes around both places, so that every byte that is not stored is known
+    lines += ["mov ecx, 24", f"mov edi, 0x{S + 0x3F0:x}", ".f1:", "lea eax, [ecx*8+ecx+0x51]", "imul eax, eax, 0x01030507", "mov [edi], eax", "mov [edi+0xC00-0x20], eax", "add edi, 4", "dec ecx", "jnz .f1"]
+    lines += ["fninit", "fld1", "fldz"] if not mmx else ["emms"]
+    cw = 0x37F
+    if not mmx and rng.random() < 0.5:
+        cw = rng.choice([0x37F, 0x27F, 0x07F, 0x77F, 0xB7F, 0xF7F, 0x67F, 0xE7F])
+        lines += [f"mov dword [0x{S + 0x700:x}], 0x{cw:x}", f"fldcw [0x{S + 0x700:x}]"]
+    if mmx: lines += [f"movq mm{i}, [.val+{16 * rng.randrange(24)}]" for i in range(8)]
+    late = rng.choice([0, 1, 1, 2, 3]); lab = [0]; res = [R]
+
+    def slow(reg):                                                                  # the address becomes known late
+        k = rng.random()
+        if k < 0.4: lines.append(f"imul {reg}, {reg}, 1")
+        elif k < 0.7: lines.extend([f"push {reg}", f"pop {reg}"])
+        else: lines.extend([f"imul {reg}, {reg}, 1", f"add {reg}, 0", f"imul {reg}, {reg}, 1"])
+
+    def keep(reg="eax"): lines.extend([f"xor ebx, {reg}", "rol ebx, 5"])
+
+    def store(sz_kind, m):
+        if sz_kind in ("mov8", "mov16", "mov32"):
+            lines.append({"mov8": f"mov byte {m}, {rng.choice(['al', 'dl', 'cl', 'ah'])}", "mov16": f"mov word {m}, {rng.choice(['ax', 'dx', 'cx'])}", "mov32": f"mov dword {m}, {rng.choice(['eax', 'edx', 'ecx', '0x%08x' % rng.getrandbits(32)])}"}[sz_kind])
+        elif sz_kind == "movd": lines.append(f"movd {m}, mm{rng.randrange(8)}")
+        elif sz_kind == "movq": lines.append(f"movq {m}, mm{rng.randrange(8)}")
+        elif sz_kind == "fnsave":
+            lines.append(f"%ifdef SYSM\n    fnsave {m}\n    frstor {m}\n%endif")              # (these go through the system unit)
+            lines.extend(f"mov dword [esi+{4 * q}], 0x{rng.getrandbits(32):08x}" for q in range(7))      # (Unicorn has zeros in the reserved halves of the environment)
+        else:
+            v = rng.randrange(24)
+            if sz_kind == "fbstp": v = rng.choice([0, 2, 3, 11, 12, 13, 14, 18, 22, 23])     # (-0 has a sign on the x87, not in Unicorn)
+            lines.append(f"fld tword [.val+{16 * v}]")                              # st1 = 0, st2 = 1
+            for _ in range(rng.randrange(late + 1)): lines.append(rng.choice(["fadd st0, st1", "fmul st0, st2", "fsub st0, st1", "fchs", "fdiv st0, st2", "fxch st1\n    fxch st1"]))
+            lines.append({"m32": f"fstp dword {m}", "m32k": f"fst dword {m}\n    fstp st0", "m64": f"fstp qword {m}", "m64k": f"fst qword {m}\n    fstp st0", "m80": f"fstp tword {m}",
+                          "i16": f"fistp word {m}", "i32": f"fistp dword {m}", "i32k": f"fist dword {m}\n    fstp st0", "i64": f"fistp qword {m}", "fbstp": f"%ifdef SYSM\n    fbstp tword {m}\n%else\n    fstp tword {m}\n%endif"}[sz_kind])
+
+    def load(kind, m):
+        if kind in ("l8", "l16", "l32", "rmw"):
+            lines.append({"l8": f"{rng.choice(['movzx', 'movsx'])} eax, byte {m}", "l16": f"{rng.choice(['movzx', 'movsx'])} eax, word {m}", "l32": f"mov eax, {m}", "rmw": f"add dword {m}, 0x01020304\n    mov eax, {m}"}[kind]); keep()
+        elif kind in ("movd", "movq"):
+            r = rng.randrange(8); lines.append(f"{kind} mm{r}, {m}"); lines.append(f"movq [0x{res[0]:x}], mm{r}"); res[0] += 8
+        else:
+            lines.append({"f32": f"fld dword {m}", "f64": f"fld qword {m}", "f80": f"fld tword {m}", "i16": f"fild word {m}", "i32": f"fild dword {m}", "i64": f"fild qword {m}"}[kind])
+            lines.append(f"fstp tword [0x{res[0]:x}]")
+            if kind in ("f32", "f64"): lines.append(f"or byte [0x{res[0] + 7:x}], 0x40")               # (Unicorn leaves a signalling NaN as it is; the x87 makes it quiet)
+            res[0] += 12
+
+    ST = {"mov8": 1, "mov16": 2, "mov32": 4, "movd": 4, "movq": 8, "m32": 4, "m32k": 4, "m64": 8, "m64k": 8, "m80": 10, "i16": 2, "i32": 4, "i32k": 4, "i64": 8, "fbstp": 10, "fnsave": 108}
+    LD = {"l8": 1, "l16": 2, "l32": 4, "rmw": 4, "movd": 4, "movq": 8, "f32": 4, "f64": 8, "f80": 10, "i16": 2, "i32": 4, "i64": 8}
+    sk = ["movd", "movq", "movq", "movq", "mov8", "mov16", "mov32"] if mmx else ["m32", "m32k", "m64", "m64", "m64", "m64k", "m80", "m80", "i16", "i32", "i32k", "i64", "i64", "fbstp", "mov8", "mov16", "mov32"]
+    lk = ["l8", "l16", "l32", "rmw", "movd", "movq", "movq"] if mmx else ["l8", "l16", "l32", "rmw", "f32", "f64", "f64", "f80", "i16", "i32", "i64"]
+    for i in range(n_ops):
+        if res[0] > 0x21F80: break
+        pg = rng.random() < 0.35                                                    # two places: around a page boundary, or lines inside a page
+        kind = rng.choice(sk); sz = ST[kind]
+        if not mmx and rng.random() < 0.02: kind = "fnsave"; sz = 108
+        off = rng.randint(-sz - 1, 2) if pg and sz < 100 else -40 if pg else rng.choice([rng.randrange(32), rng.randrange(22, 33), 4 * rng.randrange(9), 8 * rng.randrange(5)])
+        lines.append(f"mov edi, [.tab+{4 * pg}]" if rng.random() < 0.3 else f"mov edi, 0x{S + (0x1000 if pg else 0x400):x}")
+        lines.append("mov esi, edi" if rng.random() < 0.5 else f"mov esi, 0x{S + (0x1000 if pg else 0x400):x}")
+        form = rng.random(); idx = ""
+        if form < 0.25: x = rng.randrange(4); lines.append(f"mov ebp, {x}"); idx = f"+ebp*{rng.choice([1, 2, 4, 8])}"; off -= x * int(idx[-1])
+        at = lambda b, o: f"[{b}{idx}{o:+d}]" if idx else f"[{b}{o:+d}]"
+        if rng.random() < 0.25: slow("edi")
+        if rng.random() < 0.35:                                                     # an older store below
+            o = off + rng.randint(-3, sz); store(rng.choice([k for k in sk if ST[k] <= 10]), at("edi", o))
+        if rng.random() < 0.2:                                                      # a branch that is often predicted wrong: the operations behind it die on their way
+            lab[0] += 1; lines += ["test ebx, %d" % (1 << rng.randrange(9)), f"{rng.choice(['jz', 'jnz'])} .b{lab[0]}"]
+            store(rng.choice([k for k in sk if ST[k] <= 10]), at("edi", off + rng.randint(-2, 2)))
+            lines += [f".b{lab[0]}:"]
+        if kind == "fnsave" and idx: idx = ""
+        if kind == "fnsave":
+            o = off; lines.append(f"lea esi, [edi{o:+d}]"); store(kind, "[esi]")
+            for _ in range(3): k = rng.choice(lk); load(k, f"[esi+{rng.randint(28, 108 - LD[k])}]")
+            continue
+        store(kind, at("edi", off))
+        if rng.random() < 0.25: store(rng.choice([k for k in sk if ST[k] <= 10]), at("edi", off + rng.randint(-3, sz)))      # a younger one on top
+        if rng.random() < 0.2: slow("esi")
+        for _ in range(rng.choice([1, 1, 2, 3])):
+            k = rng.choice(lk); load(k, at("esi", off + rng.randint(1 - LD[k], sz - 1) if rng.random() < 0.93 else off + rng.choice([-LD[k], sz])))
+    lines.append("fninit" if not mmx else "emms")
+    lines += ["mov ecx, 32", f"mov esi, 0x{S + 0x3E0:x}", ".s1:", "xor ebx, [esi]", "rol ebx, 7", "add ebx, [esi+0xC00]", "add esi, 4", "dec ecx", "jnz .s1"]
+    lines += emit_epilogue_hash(max(1, (res[0] - R) // 4), R)
+    return "\n".join(lines)
+
+
 CATEGORIES = {
     "int_alu":         (gen_int_alu,         45),
     "mul_div":         (gen_muldiv,          35),
@@ -1237,6 +1334,7 @@ CATEGORIES = {
     "tlb_ways":        (gen_tlb_ways,        60),
     "smc_storm":       (gen_smc_storm,       80),
     "smc_hot":         (gen_smc_hot,         60),
+    "fp_sq_fwd":       (gen_fp_sq_fwd,       200),
 }
 
 # ---------------------------------------------------------------------------
@@ -1413,6 +1511,7 @@ def sys_shim(seed, irq=True, tf=False):
     return head + SYS_SHIM + body + "\n    dd -1\n"
 
 def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True, sysmode=False, shell=None):
+    if sysmode: asm_text = "%define SYSM 1\n" + asm_text                # instructions of the system unit are there
     with tempfile.TemporaryDirectory() as td:
         asm_f = os.path.join(td, "t.asm")
         bin_f = os.path.join(td, "t.bin")
