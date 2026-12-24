@@ -721,8 +721,9 @@ wire [7:0] keyb_fifo_q_final = (keyb_fifo_empty)? keyb_fifo_q_last : keyb_fifo_q
 
 reg [7:0] keyb_fifo_q_last;
 always @(posedge clk) begin
-    if(rst_n == 1'b0)           keyb_fifo_q_last <= 8'd0;
-    else if(~(keyb_fifo_empty)) keyb_fifo_q_last <= keyb_fifo_q;
+    if(rst_n == 1'b0)                keyb_fifo_q_last <= 8'd0;
+    else if(status_mousebufferfull)  keyb_fifo_q_last <= mouse_fifo_q;   // (port 60h read again gives the same byte, one of the mouse, too)
+    else if(~(keyb_fifo_empty))      keyb_fifo_q_last <= keyb_fifo_q;
 end
 
 // Keyboard control signals
