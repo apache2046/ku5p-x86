@@ -103,9 +103,9 @@ class Fpga:
             s.work()
             if select.select([s.k], [], [], max(0, min(e - time.monotonic(), 0.004)))[0]:
                 for _ in range(256):
-                    try: d = s.k.recv(2048)
+                    try: d, a = s.k.recvfrom(2048)
                     except BlockingIOError: break
-                    if not s.away and R.random() >= s.loss: s.hear(d)
+                    if not s.away and R.random() >= s.loss: s.host = a[0], s.host[1]; s.hear(d)           # (the host is whoever sent the last packet; its port is always the same)
             if time.monotonic() >= e: return
 
     # ---- the PC ----
@@ -653,7 +653,7 @@ def asking():
     s = importlib.util.spec_from_file_location('ku5_look', os.path.dirname(os.path.abspath(SERVER)) + '/ku5_look.py'); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
     def run(mb, **k):
         """so many MB: virtual seconds, questions for a piece, most packets in the queue"""
-        w = World(**k); m.time = m.select = w; r = m.Reader(w.ctl, w.m, w); r.k.close(); r.k = w; n = int(mb * 2048); t = w.t
+        w = World(**k); m.time = m.select = w; r = m.Reader(w.ctl, w.m, w); r.k = w; n = int(mb * 2048); t = w.t
         for a in range(0, n, m.N):
             assert r.part(a, min(m.N, n - a), None), f'no answer: {k}'; j = min(m.N, n - a); assert w.m[4096:4096 + 512 * j] == b''.join(struct.pack('<II', 16 * (a + i), 0) * 64 for i in range(j)), f'wrong contents at {a}: {k}'
         assert not w.full, f'{w.full} packets lost in the full queue: {k}'; return w.t - t, w.asked / n, w.most
@@ -663,22 +663,24 @@ def asking():
     D = run(1, each=2e-3); assert D[1] < 1.2 and D[0] < 5, D
     E = run(0.5, way=1.0); assert E[1] < 3 and E[0] < 300, E                                # (the computer has no time for the server: 2 s for an answer)
     G = run(0.5, way=1.0, loss=0.02); assert G[1] < 3 and G[0] < 400, G
-    w = World(way=4e-3); m.time = m.select = w; r = m.Reader(w.ctl, w.m, w); r.k.close(); r.k = w                                                       # the same lines again and again, from memory that changes, and answers that come twice
+    w = World(way=4e-3); m.time = m.select = w; r = m.Reader(w.ctl, w.m, w); r.k = w                                                       # the same lines again and again, from memory that changes, and answers that come twice
     for w.v in range(1, 200): r.rto = 0.005; assert r.part(0, 3, None); v = [struct.unpack_from('<I', w.m, 4100 + 512 * i)[0] for i in range(3)]; assert v == [w.v] * 3, f'an old answer was taken: {v}, now it is {w.v}'; w.t += 6e-3
-    w = World(); w.dead = True; m.time = m.select = w; r = m.Reader(w.ctl, w.m, w); r.k.close(); r.k = w; assert not r.part(0, 100, None) and 5 < w.t < 9 and w.asked < 200, (w.t, w.asked)
+    w = World(); w.dead = True; m.time = m.select = w; r = m.Reader(w.ctl, w.m, w); r.k = w; assert not r.part(0, 100, None) and 5 < w.t < 9 and w.asked < 200, (w.t, w.asked)
     w.dead = False; t = w.t; assert r.part(0, 100, None) and w.t - t < 5, w.t - t           # (and here it is again)
     print(f'PASS questions of ku5_look.py: 128 MB in {A[0] * 8:.1f} s, at most {max(b[2] for b in [A] + B)} of 16 places in the queue; 5 % loss: {C[1]:.2f} questions for a piece, {4 / C[0]:.0f} MB/s; 2 ms for each answer: {D[1]:.2f}; 2 s for an answer: {E[1]:.2f}')
 
 
 def looks():
-    """GET /look, the memory of the FPGA for other programs: whole, with lost packets, from an FPGA that is slow for once, while the image is sent, wrong questions, no answer, a client that goes away; the program that does it
+    """GET /look, the memory of the FPGA for other programs: whole, with lost packets, from an FPGA that is slow for once, while the image is sent, wrong questions, no answer, a client that goes away; it asks from the address of the server; the program that does it
     ends with the server however that ends, and is started again; how long the PC waits for a sector meanwhile"""
-    program().prompt(); F = Fpga(P); a = T + '/u.img'; img, used = image(a, 24, 31); F.ram = R.randbytes(4 << 20); p = start(a, '--no-preload'); linked(F); url = lambda q: urllib.request.urlopen(f'http://127.0.0.1:{W}/look?{q}', timeout=120).read(); g = lambda q: meanwhile(F, url, q)
+    program().prompt(); F = Fpga(P); a = T + '/u.img'; img, used = image(a, 24, 31); F.ram = R.randbytes(4 << 20); url = lambda q: urllib.request.urlopen(f'http://127.0.0.1:{W}/look?{q}', timeout=120).read(); g = lambda q: meanwhile(F, url, q)
     def code(q):
         try: g(q); return 200
         except urllib.error.HTTPError as e: return e.code
     def helper(): r = subprocess.run(['pgrep', '-P', str(p.pid)], capture_output=True, text=True).stdout.split(); assert len(r) == 1, r; return int(r[0])
     def lives(h): return subprocess.run(['ps', '-o', 'stat=', '-p', str(h)], capture_output=True, text=True).stdout.strip()[:1] not in ('', 'Z')
+    me = address(); F.host = me, P; p = start(a, '--no-preload', '--bind', me); linked(F); assert g('line=64&n=30') == F.ram[2048:2048 + 30 * 512] and F.host[0] == me, 'the questions do not come from the address of the server'; stop(p)
+    F.reset(); F.host = '127.0.0.1', P; p = start(a, '--no-preload'); linked(F)
     t0 = time.monotonic(); assert g('line=0&n=8192') == F.ram, 'memory'; t0 = time.monotonic() - t0; n0 = F.n_look; F.loss = 0.05; F.n_look = 0; assert g('line=0x10000&n=2048') == F.ram[2 << 20:3 << 20], 'memory with loss'; F.loss = 0; n1 = F.n_look
     assert g('line=131056&n=1') == F.ram[-512:] and g('line=65408&n=20') == F.ram[65408 * 32:65408 * 32 + 20 * 512]                                # (the last one; across the end of a part)
     F.slow = 0.002; F.n_look = 0; assert g('line=0&n=256') == F.ram[:1 << 17] and F.n_look < 3 * 256, F.n_look; F.slow = 0

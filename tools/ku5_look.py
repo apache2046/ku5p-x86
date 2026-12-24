@@ -20,7 +20,7 @@ BURST, PAUSE = 8, 6e-5                                                          
 
 
 class Reader:
-    def __init__(s, ctl, m, new): s.ctl, s.m, s.new = ctl, m, new; s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.no = int.from_bytes(os.urandom(2), 'little') & 0x7FFF; s.win = float(MOST); s.rto = 0.005
+    def __init__(s, ctl, m, new): s.ctl, s.m, s.new = ctl, m, new; s.no = int.from_bytes(os.urandom(2), 'little') & 0x7FFF; s.win = float(MOST); s.rto = 0.005
 
     def part(s, a, n, to):
         """pieces a to a + n - 1 into the memory. False: no answer. A question is repeated after 5 ms, or later if answers take longer (after a fixed time an FPGA that is slow for once gets the same questions again and again,
@@ -61,9 +61,12 @@ class Reader:
                     if s.win < MOST: s.win = min(MOST, s.win + 1 / s.win)
         return True
 
-    def serve(s, c, a, n, to):
+    def serve(s, c, a, n, to, src):
         """the whole answer for the web client c"""
         e = a + n; first = True; m = memoryview(s.m); c.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack('ll', 120, 0))      # (not settimeout: that would change the socket for the server, too)
+        s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try: s.k.bind((src, 0))                                                            # (from the address of the server: the FPGA sends everything, the disk's packets too, to the sender of the last packet)
+        except OSError: s.k.close(); return 'none'                                         # (it is not there: the cable is out)
         try:
             while a < e:
                 k = min(e, (a | N - 1) + 1) - a
@@ -72,7 +75,7 @@ class Reader:
                 o = 4096 + 512 * (a % N); c.sendall(m[o:o + 512 * k]); a += k
             return 'done'
         except OSError: return 'cut'                                                       # (the client is gone, or does not read)
-        finally: c.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack('ll', 0, 0))
+        finally: s.k.close(); c.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack('ll', 0, 0))
 
 
 def main():
@@ -84,7 +87,7 @@ def main():
         d, f, _, _ = socket.recv_fds(ctl, 4096, 1)
         if not d: return
         q = json.loads(d); c = socket.socket(fileno=f[0])
-        try: x = r.serve(c, q['line'] >> 4, q['n'], tuple(q['to']))
+        try: x = r.serve(c, q['line'] >> 4, q['n'], tuple(q['to']), q['from'])
         except OSError: x = 'cut'
         c.close(); ctl.sendall(x.encode())
 
