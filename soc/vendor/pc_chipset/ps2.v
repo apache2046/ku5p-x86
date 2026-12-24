@@ -77,6 +77,7 @@ module ps2
 	input                   vm_on,
 	input                   vm_v,
 	input       [7:0]       vm_d,
+	input                   vm_a,
 	output                  vm_take,
 	output                  vm_cmd,
 	output      [7:0]       v_cmd_d,
@@ -85,9 +86,7 @@ module ps2
 
 // A byte of the wireless keyboard: buffer, translation, FIFO
 reg  [1:0]  vk_st;
-assign vk_take = vk_v && vk_on && vk_st == 2'd0 && keyb_state == PS2_IDLE && keyb_fifo_counter < 7'd60 && ~(disable_keyboard);
-assign vm_take = vm_v && vm_on && mouse_state == PS2_IDLE && mouse_fifo_counter < 7'd60 && ~(disable_mouse) && ~(ps2_mouse_reply_done);
-assign ob_empty = outputbuffer_idle && keyb_fifo_empty && mouse_fifo_empty && vk_st == 2'd0;
+assign ob_empty = outputbuffer_idle && keyb_fifo_empty && mouse_fifo_empty && vk_st == 2'd0 && ~(keyb_reply_valid) && ~(mouse_reply_valid);
 always @(posedge clk) begin
     if(rst_n == 1'b0)                             vk_st <= 2'd0;
     else if(vk_take)                              vk_st <= 2'd1;
@@ -106,6 +105,19 @@ assign vk_cmd  = v_cmd_new && ~(input_for_mouse) && vk_on;
 assign vm_cmd  = v_cmd_new && input_for_mouse && vm_on;
 assign v_cmd_d = inputbuffer;
 wire   v_dev   = input_for_mouse ? vm_on : vk_on;
+
+// Their bytes: one is taken when nothing is left for port 60h, and one at a time. The next byte behind a command is its answer (a BIOS waits for it with the interrupts off
+// and takes whatever comes). When both devices have a byte, an answer goes first, else they take turns; the other one is offered again after the next gap.
+reg         v_wait;                                                         // a command has gone to a device, its answer has not begun
+always @(posedge clk) v_wait <= rst_n && ((v_cmd_new && v_dev) || (v_wait && ~(vk_take) && ~(vm_take)));
+wire        v_ask    = ((v_cmd_new && v_dev) || v_wait) && ~((input_for_mouse)? disable_mouse : disable_keyboard);
+reg         v_turn;                                                         // the mouse has had the last one
+always @(posedge clk) v_turn <= rst_n && ((vk_take || vm_take)? vm_take : v_turn);
+wire        vk_open  = vk_v && vk_on && ~(disable_keyboard) && (vk_a || ~(v_ask));
+wire        vm_open  = vm_v && vm_on && ~(disable_mouse)    && (vm_a || ~(v_ask));
+wire        vk_first = (vk_a == vm_a)? v_turn : vk_a;
+assign vk_take = vk_open && ob_empty && keyb_state == PS2_IDLE  && ~(vm_open && ~(vk_first));
+assign vm_take = vm_open && ob_empty && mouse_state == PS2_IDLE && ~(vk_open && vk_first);
 
 // Decode read/write strobes with chip selects
 wire io_m_read    = io_read  & io_cs;    // I/O space read

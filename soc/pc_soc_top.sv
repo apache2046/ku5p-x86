@@ -1049,11 +1049,11 @@ module pc_soc_top #(
   // ==========================================================================
   // The virtual keyboard and mouse hand their bytes straight to the controller (ku5_vhid.sv). With phys_ps2_*_present the commands of the program go
   // to the pins instead (then the virtual device is silent); bytes from the pins are received either way.
-  logic       vk_v, vk_a, vk_take, vk_cmd, vm_v, vm_take, vm_cmd, ob_empty, vk_on_l, vm_on_l;
+  logic       vk_v, vk_a, vk_take, vk_cmd, vm_v, vm_a, vm_take, vm_cmd, ob_empty, vk_on_l, vm_on_l;
   logic [7:0] vk_d, vm_d, v_cmd_d, v_msid; logic [2:0] v_leds; logic [6:0] v_kqn;
   ku5_vhid #(.CLK_HZ(int'(CLOCK_RATE_HZ))) u_vhid (
     .clk, .rst(!ps2_rst_n), .in_req, .in_d, .in_ack, .ob_empty,
-    .vk_v, .vk_d, .vk_a, .vk_take, .vk_cmd, .vm_v, .vm_d, .vm_take, .vm_cmd, .v_cmd_d,
+    .vk_v, .vk_d, .vk_a, .vk_take, .vk_cmd, .vm_v, .vm_d, .vm_a, .vm_take, .vm_cmd, .v_cmd_d,
     .leds(v_leds), .kb_on(vk_on_l), .ms_on(vm_on_l), .ms_id(v_msid), .kq_n(v_kqn));
   assign hid_state = {1'b0, v_kqn, v_msid, 5'd0, v_leds, 4'd0, phys_ps2_mouse_present, phys_ps2_kbd_present, vm_on_l, vk_on_l};
 
@@ -1081,7 +1081,7 @@ module pc_soc_top #(
     .ps2_mouseclk_out  (phys_ps2_mouseclk_oe_n),
     .ps2_mousedat_out  (phys_ps2_mousedat_oe_n),
     .vk_on(!phys_ps2_kbd_present), .vk_v, .vk_d, .vk_a, .vk_take, .vk_cmd,
-    .vm_on(!phys_ps2_mouse_present), .vm_v, .vm_d, .vm_take, .vm_cmd,
+    .vm_on(!phys_ps2_mouse_present), .vm_v, .vm_d, .vm_a, .vm_take, .vm_cmd,
     .v_cmd_d, .ob_empty
   );
 

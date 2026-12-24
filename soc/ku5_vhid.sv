@@ -21,7 +21,7 @@ module ku5_vhid #(
   input  logic         ob_empty,                     // nothing waits for the program at port 60h
   output logic         vk_v, output logic [7:0] vk_d, output logic vk_a, input logic vk_take,       // a byte of the keyboard, until taken; it belongs to an answer
   input  logic         vk_cmd,                       // the program wrote a byte to the keyboard
-  output logic         vm_v, output logic [7:0] vm_d, input logic vm_take,
+  output logic         vm_v, output logic [7:0] vm_d, output logic vm_a, input logic vm_take,
   input  logic         vm_cmd,
   input  logic [7:0]   v_cmd_d,
   // ---- state ----
@@ -59,6 +59,7 @@ module ku5_vhid #(
       vk_v <= 1'b0; klast <= vk_d;
       if (ka_n != 0) begin ka_n <= ka_n - 2'd1; ka <= {8'd0, ka[23:8]}; end else kr <= kr + 7'd1;
     end
+    else if (!ob_empty) vk_v <= 1'b0;                  // the other device was first: again after the next gap
     // a command
     if (vk_cmd) begin
       kc <= 8'h00; ka_n <= 2'd1; ka <= 24'h0000FA; vk_v <= 1'b0;                       // (a byte that was not taken comes again after the answer)
@@ -139,7 +140,7 @@ module ku5_vhid #(
 
     if (mtime != 0 && us) mtime <= mtime - 13'd1;
     if (vm_cmd) begin
-      mc <= 8'h00; ma_n <= 3'd1; ma <= 32'h000000FA; vm_v <= 1'b0;     // (a report that was cut off is lost, as on a wire)
+      mc <= 8'h00; ma_n <= 3'd1; ma <= 32'h000000FA; vm_a <= 1'b1; vm_v <= 1'b0;     // (a report that was cut off is lost, as on a wire)
       if (mpar && mc == 8'hE8) mres <= v_cmd_d;
       else if (mpar) begin
         mrate <= v_cmd_d; mrate1 <= mrate; if (mrate1 == 8'd200 && mrate == 8'd100 && v_cmd_d == 8'd80) ms_id <= 8'd3;
@@ -160,14 +161,14 @@ module ku5_vhid #(
           default: ;
         endcase
     end else if (vm_v) begin
-      if (vm_take) begin vm_v <= 1'b0; ma_n <= ma_n - 3'd1; ma <= {8'd0, ma[31:8]}; end
+      if (vm_take) begin vm_v <= 1'b0; ma_n <= ma_n - 3'd1; ma <= {8'd0, ma[31:8]}; end else if (!ob_empty) vm_v <= 1'b0;
     end else if (ma_n != 0) begin
       if (ob_empty && mgap >= 10'(GAP_US)) begin vm_v <= 1'b1; vm_d <= ma[7:0]; end
     end else if (mfree && m_more) begin              // asked for: a report even without movement
       m_more <= 1'b0; ma <= cur_v ? report : {24'd0, 5'b00001, mb}; ma_n <= wheel ? 3'd4 : 3'd3; if (cur_v) take_part;
     end else if (mfree && cur_v && !ms_on && !mremote) cur_v <= 1'b0;                  // nobody listens
     else if (mfree && cur_v && ms_on && !mremote && mtime == 0) begin
-      ma <= report; ma_n <= wheel ? 3'd4 : 3'd3; mtime <= 13'(REPORT_US); take_part;
+      ma <= report; ma_n <= wheel ? 3'd4 : 3'd3; vm_a <= 1'b0; mtime <= 13'(REPORT_US); take_part;
     end
     if (!ob_empty || vm_v) mgap <= '0; else if (us && mgap != '1) mgap <= mgap + 10'd1;
     if (rst) begin
