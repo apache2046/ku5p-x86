@@ -24,7 +24,7 @@ class Fpga:
 
     def __init__(s, port):
         s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.k.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20); s.k.bind(('127.0.0.1', port + 1)); s.k.setblocking(False); s.host = ('127.0.0.1', port)
-        s.loss = 0.0; s.away = False; s.reset()                                            # away: the cable is out
+        s.loss = 0.0; s.away = s.still = False; s.reset()                                  # away: the cable is out; still: no reports of the state
 
     def reset(s):                                                                          # configured: everything is forgotten
         s.id = s.size = 0; s.clear(); s.piece = s.miss = s.waits = s.drop = s.short = s.n_rd = 0; s.in_no = 0; s.input = []; s.rd_no = 0; s.mouse_on = True
@@ -38,7 +38,7 @@ class Fpga:
 
     def state(s):
         d = struct.pack('<HHHHIIIIIHHI', 0, 0, s.tail & 0xFFFF, s.head & 0xFFFF, s.id, s.n_rd, s.head, s.miss, s.piece, s.drop & 0xFFFF, 0, 0)
-        s.tx(0x41, 2, s.in_no, 0, 0, d + struct.pack('<BBBBHHhhBBHIII', 1 | s.mouse_on << 1, 2, 0, 0, 800, 600, 10, 20, 1, 0, 0, 5, 6, 164383562))
+        if not s.still: s.tx(0x41, 2, s.in_no, 0, 0, d + struct.pack('<BBBBHHhhBBHIII', 1 | s.mouse_on << 1, 2, 0, 0, 800, 600, 10, 20, 1, 0, 0, 5, 6, 164383562))
 
     def place(s, b): return (b >> 12) % 7 * 4096 + (b & 4095)
 
@@ -220,7 +220,19 @@ def killed():
     print('PASS killed at any time: everything confirmed is in the file, the rest arrives later, same disk number')
 
 
-PARTS = [basic, killed]
+def again():
+    """the FPGA is configured again while the server runs on: its numbers start at 0, also those of the input packets"""
+    F = Fpga(P); a = T + '/n.img'; c = Pc(F, image(a, 8, 4)[0]); p = start(a, '--no-preload'); F.poll(0.3); v = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for i in range(6):                                                                     # (still: the first writes come before the first report of the state)
+        c.write(1 + i % 3); F.drain(); F.reset(); F.still = i > 2; c.write(1 + i // 2); F.drain(); F.still = False; c.saved(T + '/n.cow', f'round {i}: FPGA configured again after {1 + i % 3} writes')
+    for i in range(3): view(v, k='KeyA', d=1); view(v, k='KeyA', d=0); F.poll(0.1)
+    assert F.in_no >= 3; F.away = True; F.poll(0.1); view(v, k='KeyB', d=1); view(v, k='KeyB', d=0); F.poll(0.1); F.reset(); F.away = False; F.poll(0.6); F.input = []; view(v, k='KeyC', d=1); view(v, k='KeyC', d=0); F.poll(0.5)
+    k = b''.join(d[8:8 + d[6]] for d in F.input); assert k == bytes.fromhex('21 f0 21'), f'keys after the FPGA was configured again: {k.hex()}'
+    F.input = []; F.away = True; F.poll(0.05); view(v, k='KeyD', d=1); F.poll(0.1); F.in_no += 7; F.away = False; view(v, k='KeyD', d=0); F.poll(0.5); k = b''.join(d[8:8 + d[6]] for d in F.input); assert k == bytes.fromhex('23 f0 23'), f'keys after the numbers were out of step: {k.hex()}'
+    stop(p); F.k.close(); v.close(); print('PASS FPGA configured again after the first writes, during input: no write lost, keys go on')
+
+
+PARTS = [basic, killed, again]
 
 
 if __name__ == '__main__':

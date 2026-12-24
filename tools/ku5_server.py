@@ -28,6 +28,9 @@ def say(*a):
     print(*a, file=sys.stderr, flush=True)
 
 
+def c16(x): return (x & 0xFFFF ^ 0x8000) - 0x8000                                          # difference of two numbers of 16 bits
+
+
 def boot():
     """another one after every start of this computer: what programs had written just before may be lost then"""
     try: return open('/proc/sys/kernel/random/boot_id').read().strip()
@@ -144,8 +147,8 @@ class Link:
         s.k.bind((bind, port)); s.k.setblocking(False); s.wk, s.wk2 = socket.socketpair(); s.wk.setblocking(False); s.run = True; s.ver = 0; s.lock = threading.Lock()
         s.st = {}; s.st_n = 0; s.st_t = 0.0; s.st_ev = threading.Condition(); s.trace = open(trace, 'wb', buffering=1 << 16) if trace else None; s.t0 = time.monotonic()
         if s.trace: s.trace.write(struct.pack('<dBI', s.t0, 0, 0))
-        # writes: number of the next one, of the first one the FPGA still has
-        s.next = s.tail = None; s.ack = False; s.n_want = s.n_write = s.n_again = s.n_piece = 0
+        # writes: number of the next one, of the first one the FPGA still has; the last ones (number, sector, data)
+        s.next = s.tail = None; s.past = {}; s.ack = False; s.n_want = s.n_write = s.n_again = s.n_piece = 0
         # what the FPGA has been sent: a byte for each KB; pieces it has not yet counted
         s.there = bytearray(disk.size // 2 + 64); s.own = {}; s.back = None; s.n_sent = 0; s.n_seen = None; s.t_prog = 0.0; s.t_want = 0.0; s.preload = preload; s.jobs = None; s.done = False; s.t_link = None
         s.hot = array.array('I'); s.hot_new = []; s.hot_set = set()
@@ -194,19 +197,24 @@ class Link:
         s.pieces(lba, 2, 1, True); s.pieces(b << 3, 8, 1, False)                            # this KB again, however often it was sent; then the others of the 4 KB
         if s.ahead: s.pieces((b + 1) << 3, s.ahead, 1)
 
+    def again(s):
+        """the FPGA has started again, or has another disk now: its memory is empty, its numbers begin at 0"""
+        s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = s.n_seen = s.next = s.tail = None; s.done = False
+
     def packet(s, d, a):
         m, ty, sub, seq, lba, fl = HDR.unpack_from(d)
         if ty == WANT and sub == 0 or ty == WRITE and sub == 0: return s.v1(ty, seq, lba, d)
         if s.trace and ty in (WANT, WRITE): s.trace.write(struct.pack('<dBI', time.monotonic() - s.t0, 1 if ty == WANT else 2, lba))
         if ty in (WANT, WRITE):
             if fl >> 16 != s.disk.id & 0xFFFF: return                                      # still about another disk
-            t = fl & 0xFFFF; c = lambda x: (x & 0xFFFF ^ 0x8000) - 0x8000
-            if s.next is None or t != s.tail and (c(t - s.next) > 0 or c(t - s.tail) < 0): s.next = t      # a new run of this program, or of the FPGA
+            t = fl & 0xFFFF
+            if s.next is None or t != s.tail and (c16(t - s.next) > 0 or c16(t - s.tail) < 0): s.next = t      # a new run of this program, or of the FPGA
+            if ty == WRITE and c16(seq - s.next) < 0 and s.past.get(seq & 255) != (seq, lba, d[16:528]): s.next = t       # this number was another sector: a new run, whatever the numbers say. To confirm it would be to lose it
             s.tail = t
             if ty == WANT: s.wanted(lba, seq)
             else:
                 s.ack = True
-                if seq == s.next: s.disk.write(lba, d[16:528]); s.next = s.next + 1 & 0xFFFF; s.n_write += 1; s.claim(lba >> 7, 1)
+                if seq == s.next: s.disk.write(lba, d[16:528]); s.past[seq & 255] = seq, lba, d[16:528]; s.next = s.next + 1 & 0xFFFF; s.n_write += 1; s.claim(lba >> 7, 1)
                 else: s.n_again += 1
         elif ty == STATE: s.state(seq, d[16:80])
         elif ty == CONSOLE: sys.stdout.write(d[16:16 + sub].decode('latin1')); sys.stdout.flush()
@@ -229,15 +237,18 @@ class Link:
                  pics=p[11], frames=p[12], hz=p[13], seq=seq)
         o = s.st; now = time.monotonic()
         if s.ver != 2: s.ver = 2; say(f'[NET] linked with the FPGA (version 2, {n["hz"] / 1e6:.1f} MHz)')
-        if o and (n['piece'] < o['piece'] or n['id'] != o['id']) or not o and n['id'] == s.disk.id and n['piece'] == 0:
-            s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = None; s.done = False; s.n_seen = None        # (configured again, or another disk before: its memory is empty)
+        new = bool(o) and (any(n[k] < o[k] for k in ('piece', 'rd', 'wr', 'miss')) or c16(seq - o['seq']) < 0)               # configured again
+        if new or o and n['id'] != o['id']: s.again()
         if n['id'] == s.disk.id:
+            if s.next is None: s.next = s.tail = n['tail']
             if s.n_seen is None: s.n_sent = n['piece']; s.t_link = now
             if n['piece'] != s.n_seen: s.t_prog = now
             s.n_seen = n['piece']
         with s.lock:
-            if s.in_no is None or s.air and seq == s.air[0]: s.air = None if s.air and s.air[0] == seq else s.air; s.in_ev.notify_all()
-            s.in_no = seq
+            if new: s.air = None; s.keys.clear(); s.mouse.clear(); s.btn = 0               # (meant for the PC that was there before)
+            if s.air and seq == s.air[0]: s.air = None
+            elif s.air and seq != s.air[0] - 1 & 0xFFFF: s.air[0] = seq + 1 & 0xFFFF; s.air[2] = 0.0               # (it takes only the number after its last one)
+            s.in_no = seq; s.in_ev.notify_all()
         with s.st_ev: s.st = n; s.st_n += 1; s.st_t = now; s.st_ev.notify_all()
 
     # ---- filling its memory ----
