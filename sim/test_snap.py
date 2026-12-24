@@ -245,7 +245,7 @@ class Host:
     """snap.py - tools/ku5_server.py - model of the FPGA (sim/test_ku5_server.py), whose memory is that of a machine with SNAP.EXE: on(code) is called for every key it knows that has been released"""
     def __init__(s, vram):
         import test_ku5_server as S
-        s.S = S; s.F = S.Fpga(S.P); shutil.rmtree(S.T, ignore_errors=True); S.T = T; s.vram = vram; s.n = 0; s.keys = []; s.on = lambda k: None; open(T + '/disk.img', 'wb').write(bytes(4 * MB)); s.ram(b''); s.p = S.start(T + '/disk.img', '--no-preload'); S.linked(s.F)
+        s.S = S; s.F = S.Fpga(S.P); shutil.rmtree(S.T, ignore_errors=True); S.T = T; s.vram = vram; s.n = 0; s.keys = []; s.on = lambda k: None; open(T + '/disk.img', 'wb').write(bytes(4 * MB)); s.ram(b''); os.environ.setdefault('KU5_LOOKS', '256'); s.p = S.start(T + '/disk.img', '--no-preload'); S.linked(s.F)      # (the model has no queue that could overflow: fewer rounds on a busy computer)
     def ram(s, m): F = s.F; F.ram = bytearray(132 * MB); F.ram[:len(m)] = m; F.ram[128 * MB:] = s.vram
     def snap(s, *a):
         """runs snap.py; returns its exit code and what it says"""
