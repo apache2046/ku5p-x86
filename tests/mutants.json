@@ -686,6 +686,36 @@
   ]
  },
  {
+  "name": "fetch_direction_without_the_loop_predictor",
+  "bug": "planted: the direction that selects the next address is only that of the counters",
+  "fixed": "",
+  "tests": [
+   "branch_rollback_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "assign y = dir_known ? (dir_val ? if_tkn : if_not) : (dir_cnt ? if_tkn : if_not);",
+    "assign y = dir_cnt ? if_tkn : if_not;"
+   ]
+  ]
+ },
+ {
+  "name": "fetch_set_of_the_other_direction",
+  "bug": "planted: the set of the micro-op cache is not that of the address behind a branch that is finally not taken",
+  "fixed": "",
+  "tests": [
+   "branch_rollback_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "(f1_ovr_not_c ? uc_hash(f1_bpu_fall_c) : f1_set_early_c);",
+    "(f1_ovr_not_c ? uc_hash(bpu_d_tgt_taken) : f1_set_early_c);"
+   ]
+  ]
+ },
+ {
   "name": "return_stack_not_aligned",
   "bug": "the return stack stays one entry off after a return that bypassed it (RETF, a return used as a jump): every later return of the chain is predicted wrongly",
   "fixed": "6616d03 (v6.4 and all versions before s23)",

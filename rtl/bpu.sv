@@ -143,7 +143,13 @@ module bpu (
   output logic                               d_pred_taken,
   output logic [31:0]                        d_pred_target,
   output logic [31:0]                        d_tgt_taken,    // the target if it is taken (does not wait for the direction)
-  output logic                               d_override,
+  // The direction in two parts: d_pred_taken = d_dir_known ? d_dir_val : d_dir_cnt. d_dir_cnt (counters of the tables) comes last, so fetch makes everything for both
+  // directions and chooses with by_dir. The branch changes the way of the fetch: d_ovr_tkn if it is taken, d_ovr_not if it is not
+  output logic                               d_dir_known,
+  output logic                               d_dir_val,
+  output logic                               d_dir_cnt,
+  output logic                               d_ovr_tkn,
+  output logic                               d_ovr_not,
   output logic [x86_k62_pkg::BR_TAG_BITS-1:0] d_br_tag,
 
   // EX Branch Resolution & Training (from Port 0 ALU0 registered br_res_q)
@@ -759,7 +765,10 @@ module bpu (
   wire                 d_loop_use  = d_loop_hit && (d_l_conf >= 3'd3) && (d_l_past >= 10'd2);
   wire                 d_loop_pred = (d_l_spec == d_l_past) ? !d_l_dir : d_l_dir;
 
-  wire d_cond_taken = d_loop_use ? d_loop_pred : d_tage_sc_final;
+  wire d_uncond      = d_is_ret || d_is_ind || !d_is_cond;
+  assign d_dir_known = d_uncond || d_loop_use;
+  assign d_dir_val   = d_uncond || d_loop_pred;
+  assign d_dir_cnt   = d_tage_sc_final;
 
   // 4-Level Tagged BRAM ITTAGE lookup (pure BRAM OREGs -> 13-bit tag compare!)
   wire        d_i3_hit   = (d_i3_e_q[44:32] == d_i3_tag_q);
@@ -800,18 +809,10 @@ module bpu (
   wire        d_ind_match    = d_i3_hit ? d_i3_match : d_i2_hit ? d_i2_match : d_i1_hit ? d_i1_match : d_is_ret ? d_ras_match : d_i0_match;
   wire        d_tgt_match    = (d_is_ret || d_is_ind) ? d_ind_match : d_dir_match;
 
-  always_comb begin
-    d_pred_taken  = (d_is_ret || d_is_ind || !d_is_cond) ? 1'b1 : d_cond_taken;
-    d_pred_target = d_pred_taken ? d_tgt_if_taken : d_next_pc;
-
-    if (!d_br_valid) begin
-      d_override = 1'b0;
-    end else if (d_pred_taken) begin
-      d_override = !(d_f1_pred_taken && d_tgt_match);
-    end else begin
-      d_override = d_f1_pred_taken;
-    end
-  end
+  assign d_pred_taken  = d_dir_known ? d_dir_val : d_dir_cnt;
+  assign d_pred_target = d_pred_taken ? d_tgt_if_taken : d_next_pc;
+  assign d_ovr_tkn     = d_br_valid && !(d_f1_pred_taken && d_tgt_match);
+  assign d_ovr_not     = d_br_valid && d_f1_pred_taken;
 
   // --------------------------------------------------------------------------
   // 9. Port-B TAGE + SC + Loop Combinational Update Logic (tr_wr_phase / u_age_phase)
@@ -1116,7 +1117,7 @@ module bpu (
   end
 
   // Control FFs, BRAM-Tag Alignment, Training FIFO, Idle u-Aging & Circular Stack RAS
-  wire d_pbit = d_br_pc[2] ^ d_br_pc[4] ^ d_pred_target[2] ^ d_pred_target[4];
+  wire d_pbit = d_br_pc[2] ^ d_br_pc[4] ^ d_tgt_if_taken[2] ^ d_tgt_if_taken[4];   // (looked at only if the branch is taken)
 
   always_ff @(posedge clk) begin
     if (rst) begin
