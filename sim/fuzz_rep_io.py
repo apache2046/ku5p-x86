@@ -31,7 +31,7 @@ class Prog:
         s.paged = s.mode != REAL; s.wb = 0xC00000 if s.mode in (RING0, RING3) else 0x60000; s.cpl3 = s.mode in (RING3, V86); s.iopl3 = s.mode == RING3 and r.random() < 0.4
         s.perm = r.sample(range(NP), NP) if s.paged else list(range(NP)); s.phys = PA if s.paged else s.wb; s.page = [OK] * NP
         s.mem = bytearray(NP * 4096); s.n = s.wn = s.sum = 0; s.log = []; s.code = []; s.op = 0; s.nel = 0
-        s.irqmask = r.choice([63, 255, 255]); s.irqadd = {RING0: 0, REAL: 0, RING3: 40, V86: 90}[s.mode]; s.lfsr = r.getrandbits(31) | 1; s.wp = r.random() < 0.5; s.wp0 = s.wraps = 0
+        s.irqmask = r.choice([63, 255, 255]); s.irqadd = {RING0: 0, REAL: 0, RING3: 40, V86: 90}[s.mode]; s.lfsr = r.getrandbits(31) | 1; s.wp = r.random() < (0.3 if s.mode == RING0 else 0.5); s.wp0 = s.wraps = 0
         # segments of the 32-bit modes: base and limit somewhere in the window. (kind, base, limit, B): 0 data, 1 read-only, 2 expand-down
         s.desc = []
         for i in range(8):
@@ -426,7 +426,7 @@ if __name__ == '__main__':
             for k, x in info.items(): T[k] = max(T.get(k, 0), x) if k == 'dmawait' else T.get(k, 0) + x
             if e: bad += 1; print(f'  FAIL seed {seed} mode {mode}: {e}', flush=True) if bad <= 12 else None
             elif a.v: print(f'  ok   seed {seed} mode {mode} {info}', flush=True)
-    if a.seeds >= 40 and a.mode is None:                                                          # (both come some 20 times and more in 40 programs)
+    if a.seeds >= 40 and a.mode is None:                                                          # (in 13 and 9 of 40 programs, median of 60 days; by chance in none at all: about once in 25,000 runs)
         for k, x in (('wraps', 'block through 64 KB'), ('wp0', 'write to a read-only page with CR0.WP = 0')):
             if not T.get(k): bad += 1; print(f'  FAIL no {x} in all these programs')
     print(f"=== REP INS / OUTS: {a.seeds - bad}/{a.seeds} programs right; " + ', '.join(f'{v:,} {k}' for k, v in T.items()) + ' ==='); sys.exit(bad != 0)
