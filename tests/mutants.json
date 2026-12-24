@@ -844,5 +844,185 @@
     "= {8'd0, src_rgb & 24'hf8fcf8};"
    ]
   ]
+ },
+ {
+  "name": "link_sends_writes_never_made",
+  "bug": "link v2 before its first bitstream: when the host confirmed writes that were being sent again, a stale flag let the FPGA send numbers the guest never made (sector 0 overwritten, later writes lost)",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "st <= S_IDLE; can_send <= 1'b0; e_old <=",
+    "st <= S_IDLE; e_old <="
+   ]
+  ]
+ },
+ {
+  "name": "link_lost_wakeup",
+  "bug": "link v2 before its first bitstream: the patience for a wanted sector ended in the clock in which another piece was judged: nobody asked again, the PC hung",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "if (t_rd >= ($bits(t_rd))'(RETRY) && st != S_DO) begin",
+    "if (t_rd == ($bits(t_rd))'(RETRY)) begin"
+   ]
+  ]
+ },
+ {
+  "name": "link_stuck_at_100mbit",
+  "bug": "v6.4 and all versions up to s29: at 100 Mbit/s the gap after the first frame never ended",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_net.sv",
+    "wire step = gmii_tx_step || !gmii_tx_en;",
+    "wire step = gmii_tx_step;"
+   ]
+  ]
+ },
+ {
+  "name": "link_numbers_from_zero",
+  "bug": "link v2 before its first bitstream: after a new start of the FPGA its writes had the numbers of earlier ones: confirmed and dropped",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "q_head <= n_start; q_tail <= n_start; send_q <= n_start; old_q <= n_start;",
+    "q_head <= '0; q_tail <= '0; send_q <= '0; old_q <= '0;"
+   ]
+  ]
+ },
+ {
+  "name": "link_resend_forgotten",
+  "bug": "link v2 before its first bitstream: the signal to send again lasted one clock and was missed while a piece was stored",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "else if (t_wr != ($bits(t_wr))'(RETRY)) t_wr <= t_wr + 1'b1;",
+    "else if (!wr_late) t_wr <= t_wr + 1'b1;"
+   ]
+  ]
+ },
+ {
+  "name": "link_old_data_after_ata_reset",
+  "bug": "link v2 before its first bitstream: a write given up by an ATA reset was taken for the next write of the same sector",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_link.sv",
+    "gone <= (bst != B_IDLE) && !same;",
+    "gone <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "link_old_piece_taken",
+  "bug": "rule: a piece read before the place changed hands may be older than what the guest wrote",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "e_old <= !have || !id_ok || d_old[15];",
+    "e_old <= !have || !id_ok;"
+   ]
+  ]
+ },
+ {
+  "name": "link_place_taken_too_early",
+  "bug": "rule: sectors that are not yet with the host must not lose their place",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "if (dq_n[9] || (e_used && !e_same && !dq_none)) hopeful <= 1'b0;",
+    "if (dq_n[9]) hopeful <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "link_piece_over_written_sector",
+  "bug": "rule: a piece never replaces a sector that is here",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "ln <= (e_same && e_h0) ? 6'd16 : 6'd0; ln_end <= (e_same && e_h1) ? 5'd15 : 5'd31;",
+    "ln <= 6'd0; ln_end <= 5'd31;"
+   ]
+  ]
+ },
+ {
+  "name": "link_input_twice",
+  "bug": "link v2 before its first bitstream: an input packet that was repeated and came late was carried out twice",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_net.sv",
+    "if (r_seq != in_no + 16'd1) q_due <= 1'b1;",
+    "if (r_seq == in_no) q_due <= 1'b1;"
+   ]
+  ]
+ },
+ {
+  "name": "link_piece_of_another_disk",
+  "bug": "rule: pieces of the disk before must not be taken",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "id_ok <= (rx_fl[31:16] == disk_id[15:0]);",
+    "id_ok <= 1'b1;"
+   ]
+  ]
+ },
+ {
+  "name": "link_console_starved",
+  "bug": "link v2 before its first bitstream: while sectors were sent the console never got its turn, characters were lost",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_net.sv",
+    "(tq_v && !(con_due && tp == P_DISK)) ? P_DISK : P_CON",
+    "tq_v ? P_DISK : P_CON"
+   ]
+  ]
  }
 ]

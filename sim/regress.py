@@ -157,7 +157,7 @@ def mutants(py, only, jobs, seed):
         t0 = time.time(); D = tempfile.mkdtemp(prefix='mut_' + m['name'][:20] + '_')
         try:
             for d in ('rtl', 'sim', 'tests'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'out', '__pycache__', 'tb_*[!p]'), symlinks=True)
-            for d in ('soc/vendor', 'soc/firmware', 'soc/sim/win_post', 'soc/sim/s3_accel_cmp', 'soc/sim/s3_big', 'soc/sim/s3_crtc'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'tb_win_post', 'tb_s3_accel', 'tb_s3_big', 'tb_s3_crtc'))
+            for d in ('soc/vendor', 'soc/firmware', 'soc/net', 'soc/sim/win_post', 'soc/sim/s3_accel_cmp', 'soc/sim/s3_big', 'soc/sim/s3_crtc'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'tb_win_post', 'tb_s3_accel', 'tb_s3_big', 'tb_s3_crtc'))
             for f in glob.glob(ROOT + '/soc/*.sv'): shutil.copy(f, D + '/soc/')
             shutil.copy(ROOT + '/Makefile', D)
             for f in glob.glob(SIM + '/tb_*.cpp'): shutil.copy(f, D + '/sim/')
@@ -168,7 +168,7 @@ def mutants(py, only, jobs, seed):
             r = subprocess.CompletedProcess([], 0, '', '')
             if any(n.startswith('caches') for n in m['tests']): r = subprocess.run(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), cwd=D, capture_output=True, text=True)
             if any(n.startswith('muldiv') for n in m['tests']): r = subprocess.run(verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'), cwd=D, capture_output=True, text=True)
-            if not all(re.match('caches|muldiv|win_post|s3_model|vid_scaler|s3_cursor', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
+            if not all(re.match('caches|muldiv|win_post|s3_model|vid_scaler|s3_cursor|link', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
             if r.returncode: return m, None, 'build: ' + (r.stdout + r.stderr)[-400:], time.time() - t0
             found = []
             for n in m['tests']:

@@ -206,8 +206,9 @@ class Link:
         o = s.st; now = time.monotonic()
         if s.ver != 2: s.ver = 2; say(f'[NET] linked with the FPGA (version 2, {n["hz"] / 1e6:.1f} MHz)')
         if o and (n['piece'] < o['piece'] or n['id'] != o['id']) or not o and n['id'] == s.disk.id and n['piece'] == 0:
-            s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = None; s.done = False; s.n_seen = None        # (configured again, or another disk before: its memory is empty)
+            s.next = None; s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = None; s.done = False; s.n_seen = None        # (configured again, or another disk before: its memory is empty)
         if n['id'] == s.disk.id:
+            if s.next is None: s.next = s.tail = n['tail']                                  # (its numbers begin anywhere)
             if s.n_seen is None: s.n_sent = n['piece']; s.t_link = now
             if n['piece'] != s.n_seen: s.t_prog = now
             s.n_seen = n['piece']

@@ -87,7 +87,7 @@ static void host_frame(const V& f) {
   uint16_t il = f[16] << 8 | f[17], ul = f[38] << 8 | f[39]; if (il != ul + 20 || (size_t)il + 14 > f.size()) BAD("lengths %d %d %zu", il, ul, f.size());
   if (!h.up) return; if ((int)(rnd() % 1000) < loss) { c_lost++; return; }       // (lost on the way to the host)
   uint8_t type = f[46], sub = f[47]; uint16_t seq; uint32_t lba, fl; std::memcpy(&seq, &f[48], 2); std::memcpy(&lba, &f[50], 4); std::memcpy(&fl, &f[54], 4);
-  uint64_t dl = one_in(20) ? 60000000 + rnd() % 60000000 : 1000000 + rnd() % 8000000;                                                                    // 1 .. 9 us, sometimes 60 .. 120
+  uint64_t dl = one_in(20) ? 60000000 + rnd() % 60000000 : 1000000 + rnd() % 8000000;                                                                    // 1 .. 9 us, sometimes 60 .. 120 (behind it everything waits: the queue keeps its order)
   if (type == 1) {                                                              // sector wanted
     c_want++; if (sub != 2) BAD("version %d", sub); if (il != 44) BAD("request of %d bytes", il); if ((fl >> 16) != (h.id & 0xFFFF)) return; want_last = lba; if (!h.known || (int16_t)((uint16_t)fl - h.next) > 0) { h.next = fl; h.known = true; }
     if (one_in(12)) for (int i = rnd() % 4; i >= 0; i--) piece(rnd() % h.sectors, false, dl);                                                              // something else first
@@ -96,7 +96,7 @@ static void host_frame(const V& f) {
     if (ul != 24 + 512) BAD("write of %d bytes", ul); if ((fl >> 16) != (h.id & 0xFFFF)) return; c_write++;
     if (!h.known || (int16_t)((uint16_t)fl - h.next) > 0) { h.next = fl; h.known = true; }     // (a new host goes on from the first write the FPGA still has)
     if (seq == h.next) { Sec s; std::memcpy(s.data(), &f[58], 512); h.cow[lba] = s; h.next++; } else c_resent++;
-    if (!h.ack_at) h.ack_at = t + dl / 4;
+    if (!h.ack_at) h.ack_at = t + (one_in(8) ? 70000000 + rnd() % 200000000 : dl / 4);                                                                     // (RETRY is 100 us here)
   } else if (type == 0x20) { if (ul != 24 + sub) BAD("console length"); con_got.append((const char*)&f[58], sub); }
   else if (type == 0x41) {
     if (ul != 24 + 64) BAD("state of %d bytes", ul); c_state++; st_seq = seq; st_last.assign(f.begin() + 58, f.begin() + 122);
@@ -123,7 +123,7 @@ struct G { int st = 0; bool wr = false; uint32_t lba = 0; int n = 0; uint32_t bu
 static uint32_t pick() {
   static const uint32_t part = 7u << 19; uint32_t b = one_in(4) ? rnd() % 4000 : (rnd() % 6) * 0x1234u + rnd() % 200; if (one_in(3)) b += part * (rnd() % 3); if (one_in(6)) b += (1u << 19) * (rnd() % 7); return b % (h.sectors - 300);
 }
-static bool stop = false;
+static bool stop = false; static uint64_t up_since = 0;
 static void guest_after() {                                                     // after a clock of the PC
   if (d->blk_buf_we) g.buf[d->blk_buf_waddr & 127] = d->blk_buf_wdata;
   if (d->blk_done) {
@@ -137,6 +137,7 @@ static void guest_after() {                                                     
     }
     g.st = 2; g.gap = one_in(3) ? rnd() % 3000 : 1 + rnd() % 40; g.lba++; g.n--; d->blk_rd_req = 0; d->blk_wr_req = 0;
   }
+  if (!h.up) up_since = t; if (g.st == 1 && t - g.t0 > 6000000000ull && t - up_since > 6000000000ull) { BAD("the guest waits for %.0f us (%s sector %x)", (t - g.t0) / 1e6, g.wr ? "writing" : "reading", g.lba); g.t0 = t; }
   if (g.st == 2 && --g.gap <= 0) g.st = g.n > 0 ? 3 : 0;
   if (g.st == 0 && !stop) { g.lba = pick(); g.wr = one_in(3); g.n = one_in(3) ? 1 + rnd() % 64 : g.wr && one_in(40) ? 300 + rnd() % 400 : 1 + rnd() % 8; g.st = 3; }
   if (g.st == 3) { g.st = 1; g.t0 = t; if (g.wr) for (auto& x : g.buf) x = rnd(); d->blk_lba = g.lba; d->blk_rd_req = !g.wr; d->blk_wr_req = g.wr; }

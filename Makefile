@@ -130,8 +130,12 @@ vid-port-5:
 link-build:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module link_wrap -Mdir sim/obj_link -o ../tb_link \
 		soc/ku5p_ddr4_bridge.sv soc/net/ku5_net.sv soc/net/ku5_store.sv soc/net/ku5_link.sv sim/link_wrap.sv sim/tb_link.cpp > /dev/null
+	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module link_wrap -Mdir sim/obj_link_rev -o ../tb_link_rev \
+		soc/ku5p_ddr4_bridge.sv soc/net/ku5_net.sv soc/net/ku5_store.sv soc/net/ku5_link.sv sim/link_wrap.sv sim/tb_link_rev.cpp > /dev/null
+	verilator --cc --exe --build -j 4 -O2 --x-assign fast -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module link_phy_wrap -Mdir sim/obj_link_phy -o ../tb_link_phy \
+		soc/net/rgmii_phy_ku5p.sv soc/net/ku5_net.sv sim/link_phy_wrap.sv sim/tb_link_phy.cpp > /dev/null
 link: link-build
-	$(MAKE) -j 4 link-1 link-2 link-3 link-4
+	$(MAKE) -j 4 link-1 link-2 link-3 link-4 link-5
 link-1:
 	sim/tb_link 1 300 0 calm
 link-2:
@@ -140,6 +144,10 @@ link-3:
 	sim/tb_link 3 400 20
 link-4:
 	sim/tb_link 4 400 80
+# (single races, found by a review; the real PHY module at 1000 and 100 Mbit/s)
+link-5:
+	for t in ack wake late abort again reset look old; do sim/tb_link_rev $$t || exit 1; done
+	sim/tb_link_phy
 
 # Displayed columns of every Win98 S3 driver mode
 s3-crtc:
