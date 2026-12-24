@@ -11,6 +11,10 @@ Why:
     (Write Config Word 04h).
   - Windows 98 SE PCI.VXD calls INT 1Ah AX=B101h (PCI BIOS Install Check) and
     probes hardware ports 0xCF8/0xCFC directly.
+  - INT 15h C201h (reset the mouse) and C205h (initialize) of this BIOS closed the
+    mouse interface and reported success, but never sent the reset to the mouse:
+    after Windows 98 (wheel on, 4 bytes a packet) a DOS mouse driver for 3 bytes read
+    garbage. build_mouse_reset(); test: sim/test_mouse_soc.py.
 """
 import os
 import struct
@@ -26,6 +30,84 @@ DST_HEX = os.path.join(HERE, "boot0_pci.hex")
 BIOS32_OFF  = 0xD800
 BIOS32_PHYS = 0xF0000 + BIOS32_OFF   # 0x000FD800 (16-byte aligned in 0xD800..0xDFFF zero window)
 BIOS32_SIZE = 0x0800                 # 2048 bytes
+
+MOUSE_OFF   = 0xCB00                 # reset of the mouse, behind the PCI BIOS (free up to 0xCBFF)
+MOUSE_CALL  = 0x3CB1                 # INT 15h C201h and C205h: "call 0x493F" (close the mouse interface), both services end here
+MOUSE_CLOSE = 0x493F                 # command byte: bit 5 = 1 (interface closed), bit 1 = 0 (IRQ12 off)
+
+
+def build_mouse_reset():
+    """
+    INT 15h C201h / C205h: called at 0x3CB1 instead of 0x493F. Closes the interface as before and then really resets the mouse: D4h FFh, answer FAh AAh 00h.
+    Behind it the mouse is in stream mode with reporting off, 100 reports a second, 4 counts a millimetre, 3 bytes a packet. What the services return is set
+    by the caller and stays as it was: AH = 0, BL = AAh, BH = 00h, carry clear. The interface stays closed until C200h, as before.
+    One second at most for everything (a real mouse tests itself for half a second), so that a PC without a mouse does not hang. A key that was on its way
+    is thrown away: it would hold up the answer. Changes AX; the caller keeps nothing in registers.
+    """
+    asm = f"""
+org 0x{MOUSE_OFF:04x}
+bits 16
+    call 0x{MOUSE_CLOSE:04x}
+    push cx
+    push dx
+    xor cx, cx                      ; the time: 65536 changes of the refresh bit
+    call .ready
+    mov al, 0xD4                    ; the next byte is for the mouse
+    out 0x64, al
+    call .ready
+    mov al, 0xFF
+    out 0x60, al
+    mov dl, 3                       ; bytes of the answer
+.next:
+    in al, 0x64
+    test al, 1
+    jz .wait
+    mov ah, al
+    in al, 0x60
+    test ah, 0x20                   ; from the mouse?
+    jz .wait
+    dec dl
+    jnz .next
+.done:
+    pop dx
+    pop cx
+    ret
+.wait:
+    call .tick
+    jnz .next
+    jmp .done
+.ready:                             ; waits until the controller has taken the last byte
+    in al, 0x64
+    test al, 2
+    jz .free
+    call .tick
+    jnz .ready
+    pop ax                          ; the time is over: back to the BIOS
+    jmp .done
+.free:
+    ret
+.tick:                              ; counts the changes of the refresh bit (port 61h), 15 us each; ZF = 1: the time is over
+    in al, 0x61
+    and al, 0x10
+    cmp al, dh
+    mov dh, al
+    je .same
+    dec cx
+    ret
+.same:
+    or al, 1
+    ret
+"""
+    with tempfile.TemporaryDirectory() as td:
+        asm_p, bin_p = os.path.join(td, "mouse.asm"), os.path.join(td, "mouse.bin")
+        with open(asm_p, "w") as f:
+            f.write(asm)
+        r = subprocess.run(["nasm", "-f", "bin", asm_p, "-o", bin_p], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"nasm failed:\n{r.stderr}")
+        code = open(bin_p, "rb").read()
+    assert len(code) <= 0x100, f"mouse reset too big: {len(code)}"
+    return code
 
 
 def build_bios32_pnp():
@@ -701,7 +783,7 @@ def build_pci_int1a(orig_int1a_target):
     a.db(0xC3)                    # ret
 
     b1 = a.finalize()
-    assert len(b1) <= 0x3A0, f"PCI BIOS too big: {len(b1)}"
+    assert 0xC850 + len(b1) <= MOUSE_OFF, f"PCI BIOS too big: {len(b1)}"
     return b0, b1
 
 
@@ -729,6 +811,14 @@ def main():
     rom[0xC800:0xC800 + len(b0)] = b0
     rom[0xC850:0xC850 + len(b1)] = b1
     rom[BIOS32_OFF:BIOS32_OFF + len(b32)] = b32
+
+    # INT 15h C201h / C205h: a real reset of the mouse
+    mouse = build_mouse_reset()
+    assert rom[MOUSE_CALL] == 0xE8 and (MOUSE_CALL + 3 + struct.unpack_from("<H", rom, MOUSE_CALL + 1)[0]) & 0xFFFF == MOUSE_CLOSE, "INT 15h C201h/C205h: other code than expected"
+    assert rom[MOUSE_CLOSE:MOUSE_CLOSE + 3] == b"\x55\x89\xE5", "0x493F: other code than expected"
+    rom[MOUSE_CALL:MOUSE_CALL + 3] = b"\xE8" + struct.pack("<H", (MOUSE_OFF - (MOUSE_CALL + 3)) & 0xFFFF)
+    rom[MOUSE_OFF:MOUSE_OFF + len(mouse)] = mouse
+    print(f"Mouse reset @ 0x{MOUSE_OFF:04x}: {len(mouse)} bytes, called at 0x{MOUSE_CALL:04x}")
 
     # Fix 8-bit ROM checksum at 0xFFFF
     cur_sum = (sum(rom) - rom[0xFFFF]) & 0xFF
