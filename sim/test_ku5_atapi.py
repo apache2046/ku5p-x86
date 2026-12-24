@@ -92,6 +92,8 @@ def test_change(td):
     ask(d, cdb(0x1E, 0, 0, 0, 1)); ask(d, cdb(0x1B, 0, 0, 0, 2), (5, 0x53, 2)); assert ask(d, cdb(0x5A, 0, 0x2A, 0, 0, 0, 0, 1, 0))[8 + 6] & 2 and ask(d, tur) == b''; ask(d, cdb(0x1E))
     ask(d, cdb(0x1B, 0, 0, 0, 2)); assert d.disc is None and d.open; ask(d, tur, (2, 0x3A, 2)); assert ask(d, ev)[4:6] == bytes((3, 1)) and ask(d, cdb(0xBD, 0, 0, 0, 0, 0, 0, 0, 0, 8))[1] == 0x10
     assert ask(d, cdb(0x5A, 0, 1, 0, 0, 0, 0, 1, 0))[2] == 0x71; ask(d, cdb(0x1B, 0, 0, 0, 3)); assert d.disc is b; ask(d, tur, (2, 0x3A, 1)); ask(d, tur, (6, 0x28, 0)); assert ask(d, tur) == b''
+    k = []; f = d.on_eject; d.on_eject = lambda: (k.append(1), f()); ask(d, cdb(0x1B, 0, 0, 0, 2)); ask(d, cdb(0x1B, 0, 0, 0, 2)); assert k == [1] and d.tray is b, 'a second eject closes the image that lies in the tray'
+    d.on_eject = f; ask(d, cdb(0x1B, 0, 0, 0, 3)); ask(d, tur, (2, 0x3A, 1)); ask(d, tur, (6, 0x28, 0)); assert ask(d, read10(0, 1))[:8] == struct.pack('<II', 2, 0)
     ask(d, cdb(0x1B, 0, 0, 0, 0)); ask(d, cdb(0x1B, 0, 0, 0, 1)); assert ask(d, tur) == b''                                                          # stop, start
     ask(d, cdb(0x1E, 0, 0, 0, 1)); assert d.eject() is b and d.open; ask(d, tur, (2, 0x3A, 2)); ask(d, cdb(0x1B, 0, 0, 0, 3)); ask(d, tur, (2, 0x3A, 1)); d.reset(); assert not d.locked        # taken out by hand: nothing to load
     assert ask(d, cdb(0x4A, 1, 0, 0, 2, 0, 0, 0, 8)) == bytes((0, 2, 0x80, 0x10)); ask(d, cdb(0x4A, 0, 0, 0, 0x10, 0, 0, 0, 8), (5, 0x24, 0)); a.close(); b.close()

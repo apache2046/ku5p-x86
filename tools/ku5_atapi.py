@@ -171,6 +171,7 @@ class Drive:
             self.open = False
             if self.tray: self.on_load(self.tray)
         elif self.locked: return self.fail(LOCKED)
+        elif self.open: pass                                              # it is open (a second eject must not close the image that lies in the tray)
         else: d = self.disc or self.tray; self.on_eject(); self.tray = d
         return self.good()
 
