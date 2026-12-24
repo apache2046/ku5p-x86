@@ -844,5 +844,20 @@
     "= {8'd0, src_rgb & 24'hf8fcf8};"
    ]
   ]
+ },
+ {
+  "name": "pushfd_does_not_wait",
+  "bug": "(planted) PUSHFD behind an older CLI, STI or POPF does not wait for the head of the ROB: it stores the old IF",
+  "fixed": "never there",
+  "tests": [
+   "test_w40_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "                (!iq_alu2[i].is_div || alu2_head_q[i]) &&\n",
+    ""
+   ]
+  ]
  }
 ]
