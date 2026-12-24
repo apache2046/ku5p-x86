@@ -11,6 +11,7 @@
 //   tb_ckpt --ram sc.ram --regs sc.regs [--insns N] [--warm N] [--ddr-lat 25]
 //           [--irq0-us 1000] [--no-irq] [--mhz 160] [--br-trace f] [--quiet]
 //           [--vram sc.vram] [--dump-ram f]   (writes the memory when SNAP's code says "SNAP ready", and ends)
+// Without --vram the display memory comes from the file of that name beside the regs file, if there is one (tools/lab/board/snap.py writes it).
 //
 // regs file: "key hex [hex...]" lines written by sim/qemu_ckpt.py or sim/snap_ckpt.py. Besides the registers: lfb <address> <MB> (place of
 // the frame buffer; without it FC000000 and 1 MB, QEMU's Cirrus), vga <PCI device and vendor>, cmos <128 bytes>
@@ -280,6 +281,7 @@ int main(int argc, char** argv) {
   auto r1 = [&](const char* k, uint32_t d = 0) { auto it = R.find(k); return it == R.end() || it->second.empty() ? d : it->second[0]; };
   uint32_t lfb_at = 0xFC000000, lfb_sz = 1u << 20; if (R.count("lfb") && R["lfb"].size() > 1) { lfb_at = R["lfb"][0]; lfb_sz = R["lfb"][1] >= 4 ? 4u << 20 : 1u << 20; }
   s3 = (r1("vga") & 0xFFFF) == 0x5333;
+  if (vram_f.empty()) { std::string v = regs_f.substr(0, regs_f.rfind('.')) + ".vram"; if (std::ifstream(v).good()) vram_f = v; }
   if (!vram_f.empty()) { std::ifstream f(vram_f, std::ios::binary); f.read((char*)lfb.data(), 4 << 20); if (f.gcount() < 1024) { std::fprintf(stderr, "bad vram\n"); return 2; } }
 
   dut = new Vx86_k62_top;
