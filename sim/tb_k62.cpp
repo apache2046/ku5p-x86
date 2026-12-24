@@ -98,13 +98,17 @@ static void zero_sys_inputs(Vx86_k62_top* dut) {
   dut->init_tr_flags   = 0;
 }
 
-static int run_pm_stdin() {
+// --pm-stdin: one instruction (step mode). --pm-run: free running until nothing retires for 400 clocks (or $PM_IDLE; HLT waits for an interrupt); eip is then the address of
+// the oldest instruction, which is the HLT. The same input and output lines.
+static int run_pm_stdin(bool to_halt) {
   constexpr size_t RAM_SZ = 64 * 1024 * 1024;
   std::vector<uint8_t> mem(RAM_SZ, 0);
   std::vector<uint8_t> shadow(RAM_SZ, 0);
   std::vector<uint32_t> dirty_addrs;
   dirty_addrs.reserve(4096);
 
+  const char* ie = std::getenv("PM_IDLE");
+  const uint32_t idle_max = ie ? std::atoi(ie) : 400;
   Vx86_k62_top* dut = nullptr;
   std::string line;
   while (std::getline(std::cin, line)) {
@@ -173,7 +177,7 @@ static int run_pm_stdin() {
     dut->ext_io_en     = 1;
     dut->ext_io_rdata  = 0xFFFFFFFFu;
     dut->ext_io_ack    = 1;
-    dut->dbg_step_mode = 1;
+    dut->dbg_step_mode = to_halt ? 0 : 1;
     dut->entry_pc      = entry_eip;
     dut->init_gpr_en   = 1;
     dut->init_eax      = gpr[0];
@@ -228,6 +232,7 @@ static int run_pm_stdin() {
     uint32_t fault_vec  = 0;
     uint32_t fault_err  = 0;
     bool     done_ok    = false;
+    uint32_t ret_last   = 0, ret_idle = 0;
 
     for (uint32_t cyc = 0; cyc < max_cyc; ++cyc) {
       dut->mem_ack = 0;
@@ -299,6 +304,12 @@ static int run_pm_stdin() {
         fault_err = dut->dbg_sys_fault_err;
       }
 
+      if (to_halt) {
+        ret_idle = (dut->cnt_retired_uops == ret_last && !mem_busy && dut->dbg_sq_empty) ? ret_idle + 1 : 0;
+        ret_last = dut->cnt_retired_uops;
+        if (ret_idle > idle_max) { done_ok = true; break; }
+        continue;
+      }
       if (dut->dbg_step_done && dut->dbg_sq_empty) {
         done_ok = true;
         break;
@@ -313,7 +324,7 @@ static int run_pm_stdin() {
     // RES <ok> <fault> <fvec> <ferr> <eip> <eflags> <eax..edi> <cr0> <cpl> <6x seg sel base lim flags> <tr sel base lim flags> <ldtr sel base lim flags> <chk_bytes...>
     std::printf("RES %d %d %x %x %x %x %x %x %x %x %x %x %x %x %x %x",
                 done_ok ? 1 : 0, saw_fault ? 1 : 0, fault_vec, fault_err,
-                dut->dbg_last_ret_next_pc, dut->arch_eflags,
+                to_halt ? dut->dbg_rob_head_pc : dut->dbg_last_ret_next_pc, dut->arch_eflags,
                 dut->arch_eax, dut->arch_ecx, dut->arch_edx, dut->arch_ebx,
                 dut->arch_esp, dut->arch_ebp, dut->arch_esi, dut->arch_edi,
                 dut->arch_cr0, dut->arch_cpl);
@@ -338,7 +349,8 @@ int main(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
 
   for (int i = 1; i < argc; ++i) {
-    if (std::string(argv[i]) == "--pm-stdin") return run_pm_stdin();
+    if (std::string(argv[i]) == "--pm-stdin") return run_pm_stdin(false);
+    if (std::string(argv[i]) == "--pm-run") return run_pm_stdin(true);
   }
 
   std::string bin_path;
