@@ -93,6 +93,7 @@ module s3_trio64 #(
 
     // The raster
     output logic        il_on, il_field,
+    output logic [24:0] cur_pos,          // hardware cursor: on, column, row
     output logic        ce,
     output logic        hs,
     output logic        vs,
@@ -695,7 +696,7 @@ module s3_trio64 #(
         .vr_req(v_vr_req), .vr_row(v_vr_row), .vr_q(vr_q), .vr_done(vr_done), .vr_wait(v_wait),
         .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats),
         .sc_bank(sc_bank), .sc_start(sc_start), .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
-        .il_on(il_on), .il_field(il_field), .sp_fb(sp_sel ? sp_fb1 : sp_fb0), .sp_stride(sp_stride), .sp_fmt(sp_fmt), .sp_on(sp_on),
+        .il_on(il_on), .il_field(il_field), .cur_pos(cur_pos), .sp_fb(sp_sel ? sp_fb1 : sp_fb0), .sp_stride(sp_stride), .sp_fmt(sp_fmt), .sp_on(sp_on),
         .ov_ln_go(ov_ln_go), .ov_ln_first(ov_ln_first), .ov_ln_start(ov_ln_start), .ov_dot(ov_dot), .ov_de(ov_de), .ov_ln_y(ov_ln_y), .ov_x(ov_x),
         .ov_v(ov_v), .ov_rgb(ov_rgb), .ov_keyed(sp_mode == 3'd5), .ov_key(sp_key),
         .ce(ce), .hs(hs), .vs(vs), .blank(blank), .active(active), .rgb(rgb),

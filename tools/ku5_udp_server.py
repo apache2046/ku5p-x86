@@ -334,6 +334,7 @@ class Ku5UdpServer:
         self.last_peer = self.fpga_addr
         self.lock = threading.Lock()
         self.t_start = time.monotonic()
+        self.trace = None                            # --trace: every disk request, "<dBI": seconds, 1 read / 2 write, sector
         # Live RGB565 Framebuffer + 48 kHz Audio Snapshot State
         self.fb_lock = threading.Lock()
         self.fb_state_lock = threading.Lock()
@@ -570,6 +571,8 @@ class Ku5UdpServer:
                     linked_logged = True
                     print(f"[UDP] Linked with FPGA at {addr}! Streaming disk I/O...", file=sys.stderr)
 
+                if self.trace and ptype in (T_RD_REQ, T_WR_REQ):
+                    self.trace.write(struct.pack("<dBI", time.monotonic() - self.t_start, 1 if ptype == T_RD_REQ else 2, lba))
                 if ptype == T_RD_REQ:
                     blk4k = self.disk.read_8sectors(lba & ~7)
                     with self.lock:
@@ -870,6 +873,7 @@ def main():
     ap.add_argument("--hid-web", action="store_true", help="Zero-dependency browser Pointer-Lock KBD+Mouse bridge")
     ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab for --hid-web")
     ap.add_argument("--web-port", type=int, default=8651, help="HTTP port for --hid-web (default 8651)")
+    ap.add_argument("--trace", default=None, help="write every disk request to this file (time, read or write, sector)")
     ap.add_argument("--logo-off", action="store_true", help="In-memory COW patch C:\\MSDOS.SYS with Logo=0 & BootDelay=0")
     ap.add_argument("--win98-log", action="store_true", help="In-memory COW patch for Logged boot + live BOOTLOG.TXT print")
     ap.add_argument("--win98-safe", action="store_true", help="In-memory COW patch for Safe Mode (BootMenuDefault=3) + Logo=0")
@@ -885,6 +889,9 @@ def main():
     elif args.logo_off:
         disk.patch_win98_msdos(logged=False)
     srv = Ku5UdpServer(disk, args.bind, args.fpga_ip, args.port)
+    if args.trace:
+        srv.trace = open(args.trace, "wb", buffering=1 << 16)
+        srv.trace.write(struct.pack("<dBI", srv.t_start, 0, 0))     # (first record: the start on the machine's monotonic clock)
     import signal
     def _term(*_a):              # kill / kill -INT of a background server: leave through the finally block below
         raise KeyboardInterrupt
@@ -906,6 +913,8 @@ def main():
         srv.running = False
     finally:
         srv.close()
+        if srv.trace:
+            srv.trace.close()
         disk.save_cow()
         disk.close()
 

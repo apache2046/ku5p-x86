@@ -18,7 +18,6 @@ module ku5p_pc_top #(
   parameter int          SOC_AUD_DIV    = 61,            // 1500.0 / 61 = 24.5902 MHz (+0.058% vs 24.576)
   parameter int          SOC_CLK_RATE   = 160_000_000,
   parameter logic [31:0] FPGA_IP       = 32'h0A_0A_17_F6, // 10.10.23.246 (unused static IP in 192.0.2.1/22)
-  parameter logic [31:0] HOST_IP       = 32'h0A_0A_15_63, // 192.0.2.1  (default, auto-learned on INFO)
   parameter string       BIOS_256_HEX  = "../soc/firmware/boot0_pci_256.hex",
   parameter string       VBIOS_256_HEX = "../soc/firmware/64V1506_256.hex",
   parameter string       VBIOS_32_HEX  = "../soc/firmware/64V1506.hex"
@@ -188,12 +187,11 @@ module ku5p_pc_top #(
   // ==========================================================================
   // 3. Synchronized Domain Resets & Pushbuttons (key[0]=soft reset, key[1]=phys PS/2 mode)
   //    Plus live JTAG USER4 remote control (jtag_ctrl_q[0]=soft_rst, [1]=txc_inv,
-  //    [2]=ignore_key0, [3]=force_rd0)
+  //    [2]=ignore_key0)
   // ==========================================================================
   logic [15:0] jtag_ctrl_q = 16'd0;
   (* ASYNC_REG = "TRUE" *) logic [1:0] jtag_rst_sync  = 2'b00;
   (* ASYNC_REG = "TRUE" *) logic [1:0] jtag_igk0_sync = 2'b00;
-  (* ASYNC_REG = "TRUE" *) logic [1:0] jtag_frd0_sync = 2'b00;
   (* ASYNC_REG = "TRUE" *) logic [1:0] jtag_txci_sync = 2'b00;
 
   (* ASYNC_REG = "TRUE" *) logic [2:0] calib_sync = 3'b000;
@@ -218,7 +216,6 @@ module ku5p_pc_top #(
     net_link_sync  <= {net_link_sync[0], net_link_seen};
     jtag_rst_sync  <= {jtag_rst_sync[0],  jtag_ctrl_q[0]};
     jtag_igk0_sync <= {jtag_igk0_sync[0], jtag_ctrl_q[2]};
-    jtag_frd0_sync <= {jtag_frd0_sync[0], jtag_ctrl_q[3]};
     jtag_txci_sync <= {jtag_txci_sync[0], jtag_ctrl_q[1]};
 
     // On cold power-on / FPGA config, hold soc_rst until Gigabit UDP server link is seen
@@ -256,6 +253,9 @@ module ku5p_pc_top #(
   logic [26:5]  ram_addr;
   logic [255:0] ram_wdata, ram_rdata;
 
+  logic         k_valid, k_wr, k_ready, kd_valid;             // the disk store
+  logic [25:0]  k_addr;
+  logic [255:0] k_data, kd_data;
   logic         v_rst, vw_valid, vw_ready, vq_valid, vq_ready, vd_valid;
   logic [19:0]  vw_addr, vq_addr;
   logic [255:0] vw_data, vd_data;
@@ -297,7 +297,8 @@ module ku5p_pc_top #(
     .vq_addr             (vq_addr),
     .vq_ready            (vq_ready),
     .vd_valid            (vd_valid),
-    .vd_data             (vd_data)
+    .vd_data             (vd_data),
+    .k_valid, .k_wr, .k_addr, .k_data, .k_ready, .kd_valid, .kd_data
   );
 
   // Video side of the DDR4: the S3's 4 MB and the frame store of the HDMI output
@@ -331,7 +332,7 @@ module ku5p_pc_top #(
   );
 
   // ==========================================================================
-  // 5. YT8531 Gigabit RGMII PHY + Pure-RTL UDP Disk & HID Client
+  // 5. YT8531 Gigabit RGMII PHY (the link itself: section 10b)
   // ==========================================================================
   // YT8531 on ATK-KU5 is hardware-strapped to RGMII-ID 1000 Mbps; keep MDIO idle.
   assign eth_mdc  = 1'b0;
@@ -401,70 +402,19 @@ module ku5p_pc_top #(
   logic [27:0] blk_lba;
   logic [6:0]  blk_buf_waddr, blk_buf_raddr;
   logic [31:0] blk_buf_wdata, blk_buf_rdata;
-  logic        kbd_inj_we, kbd_inj_ready, mouse_inj_we, mouse_inj_ready;
-  logic [7:0]  kbd_inj_data, mouse_inj_data;
-  logic        dbg_char_we;
-  logic [7:0]  dbg_char_data;
-  logic [7:0]  udp_rx_ok_cnt, udp_tx_cnt, udp_retry_cnt, udp_crc_err_cnt, udp_bad_seq_cnt;
+  logic         in_req, in_ack;
+  logic [191:0] in_d;
+  logic [31:0]  hid_state;
+  logic [24:0]  cur_pos;
+  logic         dbg_char_we;
+  logic [7:0]   dbg_char_data;
+  logic [7:0]   udp_rx_ok_cnt, udp_tx_cnt, udp_retry_cnt, udp_crc_err_cnt, udp_bad_seq_cnt;
 
   logic               vid_ce, vid_hs, vid_vs, vid_de;
   logic [23:0]        vid_rgb;
   logic               vid_ilace, vid_field;
   logic               aud_sample_valid;
   logic signed [23:0] aud_sample_l, aud_sample_r;
-
-  udp_disk_hid_client #(
-    .FPGA_IP (FPGA_IP),
-    .HOST_IP (HOST_IP)
-  ) u_udp_client (
-    .soc_clk         (clk_soc),
-    .soc_rst         (soc_rst),
-    .disk_sectors    (disk_sectors),
-    .blk_rd_req      (blk_rd_req || jtag_frd0_sync[1]),
-    .blk_wr_req      (blk_wr_req),
-    .blk_lba         (jtag_frd0_sync[1] ? 28'd0 : blk_lba),
-    .blk_buf_we      (blk_buf_we),
-    .blk_buf_waddr   (blk_buf_waddr),
-    .blk_buf_wdata   (blk_buf_wdata),
-    .blk_buf_raddr   (blk_buf_raddr),
-    .blk_buf_rdata   (blk_buf_rdata),
-    .blk_done        (blk_done),
-    .blk_err         (blk_err),
-    .kbd_inj_we      (kbd_inj_we),
-    .kbd_inj_data    (kbd_inj_data),
-    .kbd_inj_ready   (kbd_inj_ready),
-    .mouse_inj_we    (mouse_inj_we),
-    .mouse_inj_data  (mouse_inj_data),
-    .mouse_inj_ready (mouse_inj_ready),
-    .dbg_char_we     (dbg_char_we),
-    .dbg_char_data   (dbg_char_data),
-    .vid_ce          (vid_ce),
-    .vid_de          (vid_de),
-    .vid_vs          (vid_vs),
-    .vid_rgb         (vid_rgb),
-    .vid_ilace       (vid_ilace),
-    .vid_field       (vid_field),
-    .aud_sample_valid(aud_sample_valid),
-    .aud_sample_l    (aud_sample_l),
-    .aud_sample_r    (aud_sample_r),
-    .gmii_clk        (gmii_clk),
-    .gmii_rst        (gmii_rst),
-    .gmii_rx_dv      (gmii_rx_dv),
-    .gmii_rx_valid   (gmii_rx_valid),
-    .gmii_rx_er      (gmii_rx_er),
-    .gmii_rxd        (gmii_rxd),
-    .gmii_tx_step    (gmii_tx_step),
-    .gmii_tx_en      (gmii_tx_en),
-    .gmii_txd        (gmii_txd),
-    .net_link_seen     (net_link_seen),
-    .net_disk_busy     (net_disk_busy),
-    .dbg_rx_ok_cnt     (udp_rx_ok_cnt),
-    .dbg_tx_cnt        (udp_tx_cnt),
-    .dbg_udp_retry_cnt (udp_retry_cnt),
-    .dbg_rx_crc_err_cnt(udp_crc_err_cnt),
-    .dbg_rx_bad_seq_cnt(udp_bad_seq_cnt)
-  );
-
   // ==========================================================================
   // 6. Physical J16 Open-Drain PS/2 IOBUFs (Wired-AND with Virtual UDP HID)
   // ==========================================================================
@@ -605,12 +555,7 @@ module ku5p_pc_top #(
     .blk_buf_rdata          (blk_buf_rdata),
     .blk_done               (blk_done),
     .blk_err                (blk_err),
-    .kbd_inj_we             (kbd_inj_we),
-    .kbd_inj_data           (kbd_inj_data),
-    .kbd_inj_ready          (kbd_inj_ready),
-    .mouse_inj_we           (mouse_inj_we),
-    .mouse_inj_data         (mouse_inj_data),
-    .mouse_inj_ready        (mouse_inj_ready),
+    .in_req, .in_d, .in_ack, .hid_state, .cur_pos,
     .phys_ps2_kbclk_in      (ps2_in_raw[0]),
     .phys_ps2_kbdat_in      (ps2_in_raw[1]),
     .phys_ps2_kbclk_oe_n    (ps2_oe_n[0]),
@@ -968,6 +913,25 @@ module ku5p_pc_top #(
       end
     end
   end
+
+  // ==========================================================================
+  // 10b. The link to the host: disk (kept in the DDR4), keyboard and mouse, console, state (soc/net/ku5_link.sv, tools/ku5_server.py)
+  // ==========================================================================
+  // What the host can ask for, 28 bytes, the lowest first: 0 keyboard and mouse (ku5_vhid), 4 columns and 6 rows of the picture, 8 column and
+  // 10 row of the hardware cursor (signed), 12 cursor on, interlaced, processor halted, 13 POST code, 16 different pictures, 20 pictures, 24 clock
+  wire [223:0] pc_state = {
+    32'(SOC_CLK_RATE), 14'd0, vid_vs_total_q, vid_uniq_total_q, 16'd0, dbg_post_code, 5'd0, dbg_cpu_halted, vid_ilace, cur_pos[24],
+    {4{cur_pos[11]}}, cur_pos[11:0], {4{cur_pos[23]}}, cur_pos[23:12], 6'd0, hdmi_scaler_info[52:43], 5'd0, hdmi_scaler_info[63:53], hid_state};
+
+  ku5_link #(.FPGA_IP(FPGA_IP)) u_link (
+    .soc_clk(clk_soc), .soc_rst, .disk_sectors,
+    .blk_rd_req, .blk_wr_req, .blk_lba, .blk_buf_we, .blk_buf_waddr, .blk_buf_wdata, .blk_buf_raddr, .blk_buf_rdata, .blk_done,
+    .in_req, .in_d, .in_ack, .con_we(dbg_char_we), .con_data(dbg_char_data), .pc_state,
+    .ui_clk, .ui_rst, .mem_ready(calib_done), .k_valid, .k_wr, .k_addr, .k_data, .k_ready, .kd_valid, .kd_data,
+    .gmii_clk, .gmii_rst, .gmii_rx_dv, .gmii_rx_valid, .gmii_rx_er, .gmii_rxd, .gmii_tx_step, .gmii_tx_en, .gmii_txd,
+    .link(net_link_seen), .busy(net_disk_busy),
+    .n_ok(udp_rx_ok_cnt), .n_tx(udp_tx_cnt), .n_again8(udp_retry_cnt), .n_crc8(udp_crc_err_cnt), .n_drop8(udp_bad_seq_cnt));
+  assign blk_err = 1'b0;
 
   // Bank 0: Live SoC/CPU/DDR4/ETH/Video (magic 0x55AA)
   wire [31:0] jtag_w0 = {

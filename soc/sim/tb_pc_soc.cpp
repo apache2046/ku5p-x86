@@ -443,10 +443,8 @@ int main(int argc, char **argv) {
     dut->blk_buf_raddr = 0;
     dut->blk_done = 0;
     dut->blk_err = 0;
-    dut->kbd_inj_we = 0;
-    dut->kbd_inj_data = 0;
-    dut->mouse_inj_we = 0;
-    dut->mouse_inj_data = 0;
+    dut->in_req = 0;
+    std::memset(&dut->in_d[0], 0, sizeof dut->in_d);
     dut->phys_ps2_kbclk_in = 1;
     dut->phys_ps2_kbdat_in = 1;
     dut->phys_ps2_mouseclk_in = 1;
@@ -464,7 +462,9 @@ int main(int argc, char **argv) {
     uint32_t ov_ln = 0;
     bool ov_bk = false;
 
+    bool in_done = false;                              // the input packet is taken in this clock
     auto step_clk = [&](uint64_t cyc) {
+        if (dut->in_req) { dut->eval(); if (dut->in_ack) in_done = true; }
         dut->clk = 1;
         if ((cyc & 3) == 0) dut->clk_audio = 1;
         dut->eval();
@@ -637,17 +637,16 @@ int main(int argc, char **argv) {
         }
 
         // 3. Scripted Keyboard & Mouse Injection
-        dut->kbd_inj_we = 0;
-        if (kbd_pos < kbd_events.size() && cyc >= kbd_events[kbd_pos].cycle && dut->kbd_inj_ready) {
-            dut->kbd_inj_we = 1;
-            dut->kbd_inj_data = kbd_events[kbd_pos].byte;
-            kbd_pos++;
-        }
-        dut->mouse_inj_we = 0;
-        if (mouse_pos < mouse_events.size() && cyc >= mouse_events[mouse_pos].cycle && dut->mouse_inj_ready) {
-            dut->mouse_inj_we = 1;
-            dut->mouse_inj_data = mouse_events[mouse_pos].byte;
-            mouse_pos++;
+        // (input packets of ku5_vhid: 0 dx, 2 dy, 4 wheel, 5 buttons and "valid", 6 number of key bytes, 8 key bytes; three bytes of the mouse script are one event)
+        if (in_done) { dut->in_req = 0; in_done = false; }
+        if (!dut->in_req) {
+            uint8_t p[24] = {0};
+            if (kbd_pos < kbd_events.size() && cyc >= kbd_events[kbd_pos].cycle) { p[6] = 1; p[8] = kbd_events[kbd_pos++].byte; dut->in_req = 1; }
+            else if (mouse_pos + 2 < mouse_events.size() && cyc >= mouse_events[mouse_pos + 2].cycle) {
+                uint8_t f = mouse_events[mouse_pos].byte; int16_t dx = int16_t(mouse_events[mouse_pos + 1].byte - ((f & 0x10) ? 256 : 0)), dy = int16_t(mouse_events[mouse_pos + 2].byte - ((f & 0x20) ? 256 : 0));
+                std::memcpy(p, &dx, 2); std::memcpy(p + 2, &dy, 2); p[5] = 0x80 | (f & 7); mouse_pos += 3; dut->in_req = 1;
+            }
+            if (dut->in_req) std::memcpy(&dut->in_d[0], p, 24);
         }
 
         // 4. Video side of the DDR4: writes, row reads (8 clocks), display line and cursor row after 60 clocks, a beat a clock

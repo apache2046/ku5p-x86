@@ -18,6 +18,8 @@
 //   - Strict Xilinx PG150 UI_WR_WDF -> UI_WR_CMD sequencing & safe mid-op soc_rst.
 //   - Second client: the video side (vid_mem_port) with lines above the 128 MiB of the guest. Reads of both take turns, writes
 //     follow when no read waits; the controller returns data in order, `own` remembers whose they are.
+//   - Third client: the disk store (ku5_store), whole lines anywhere in the 2 GB. It comes last, but not later than 64 clocks after its request,
+//     and goes on while the PC is in reset (sectors the guest has written are still on their way to the host then).
 // ============================================================================
 module ku5p_ddr4_bridge (
   // ---- SoC Clock Domain (pc_soc_top) ----
@@ -60,7 +62,16 @@ module ku5p_ddr4_bridge (
   input  logic [19:0]  vq_addr  = 20'd0,
   output logic         vq_ready,
   output logic         vd_valid,        // their data, in order
-  output logic [255:0] vd_data
+  output logic [255:0] vd_data,
+
+  // ---- Disk store (ui_clk; unused: leave open) ----
+  input  logic         k_valid = 1'b0,  // a line to write or to read: held until k_ready
+  input  logic         k_wr    = 1'b0,
+  input  logic [25:0]  k_addr  = 26'd0,
+  input  logic [255:0] k_data  = 256'd0,
+  output logic         k_ready,
+  output logic         kd_valid,        // data of its reads, in order
+  output logic [255:0] kd_data
 );
   function automatic logic [2:0] bin2gray(input logic [2:0] b);
     return b ^ (b >> 1);
@@ -258,33 +269,37 @@ module ku5p_ddr4_bridge (
 
   // ---- UI-Domain (250 MHz): Pipelined Read-Priority + Strict PG150 Write FSM ----
   (* ASYNC_REG = "TRUE" *) logic [1:0] soc_rst_ui_sync;
-  typedef enum logic [2:0] {
-    UI_IDLE   = 3'd0,
-    UI_WR_WDF = 3'd1,
-    UI_WR_CMD = 3'd2,
-    UI_RD_CMD = 3'd3,
-    UI_VW_WDF = 3'd5,
-    UI_VW_CMD = 3'd6,
-    UI_VR_CMD = 3'd7
+  typedef enum logic [3:0] {
+    UI_IDLE   = 4'd0,
+    UI_WR_WDF = 4'd1,
+    UI_WR_CMD = 4'd2,
+    UI_RD_CMD = 4'd3,
+    UI_VW_WDF = 4'd5,
+    UI_VW_CMD = 4'd6,
+    UI_VR_CMD = 4'd7,
+    UI_KW_WDF = 4'd8,
+    UI_KW_CMD = 4'd9,
+    UI_KR_CMD = 4'd10
   } ui_state_t;
 
   ui_state_t    ui_state;
   logic [2:0]   rd_inflight_ui; // Live non-aborted MIG reads awaiting app_rd_data_valid
   // Reads in the controller, oldest first: whose they are, and whether the SoC was reset since (their data is dropped then)
-  logic [31:0]  own_vid, own_dead;
+  logic [31:0]  own_vid, own_k, own_dead;
   logic [4:0]   own_wp, own_rp;
   wire  [4:0]   own_cnt  = own_wp - own_rp;
   wire          own_room = (own_cnt < 5'd28);
   logic         turn_rd, turn_wr;       // the video side is next when both wait
   logic [31:0]  ui_cur_mask_q;
   logic         wr_aborted_ui;
-  logic [21:0]  ui_cur_addr_q;
+  logic [25:0]  ui_cur_addr_q;           // line in the 2 GB
+  logic [5:0]   k_age_q;                 // how long the disk store has been waiting
   logic [255:0] ui_cur_wdata_q;
 
   // Never allow more than 4 total live reads (in-MIG + buffered in rf_resp) -> 0 overflow!
   wire [3:0] rd_total_out_ui = {1'b0, rd_inflight_ui} + {1'b0, rf_resp_cnt_ui};
   wire       rd_slot_avail   = (rd_total_out_ui < 4'd4) && own_room;
-  wire       ui_vid          = (ui_state == UI_VW_WDF) || (ui_state == UI_VW_CMD) || (ui_state == UI_VR_CMD);
+  wire       k_late          = &k_age_q;
 
   always_ff @(posedge ui_clk) begin
     if (ui_rst) begin
@@ -302,22 +317,26 @@ module ku5p_ddr4_bridge (
       rf_resp_wptr_ui      <= 3'd0;
       rf_resp_wptr_gray_ui <= 3'd0;
       rd_inflight_ui       <= 3'd0;
-      own_vid <= '0; own_dead <= '0; own_wp <= '0; own_rp <= '0; turn_rd <= 1'b0; turn_wr <= 1'b0; ui_cur_mask_q <= '0;
+      own_vid <= '0; own_k <= '0; own_dead <= '0; k_age_q <= '0; own_wp <= '0; own_rp <= '0; turn_rd <= 1'b0; turn_wr <= 1'b0; ui_cur_mask_q <= '0;
       wr_aborted_ui        <= 1'b0;
       ui_state             <= UI_IDLE;
-      ui_cur_addr_q        <= 22'd0;
+      ui_cur_addr_q        <= 26'd0;
       ui_cur_wdata_q       <= '0;
     end else begin
       logic [2:0] next_inflight;
-      logic       rd_cmd_fire, vr_cmd_fire, rd_ret_live;
+      logic       rd_cmd_fire, vr_cmd_fire, kr_cmd_fire, rd_ret_live;
 
       soc_rst_ui_sync <= {soc_rst_ui_sync[0], soc_rst};
 
       rd_cmd_fire  = (ui_state == UI_RD_CMD) && app_rdy;
       vr_cmd_fire  = (ui_state == UI_VR_CMD) && app_rdy;
-      rd_ret_live  = app_rd_data_valid && !own_vid[own_rp] && !own_dead[own_rp];
-      if (rd_cmd_fire || vr_cmd_fire) begin
+      kr_cmd_fire  = (ui_state == UI_KR_CMD) && app_rdy;
+      rd_ret_live  = app_rd_data_valid && !own_vid[own_rp] && !own_k[own_rp] && !own_dead[own_rp];
+      if (!k_valid || k_ready)  k_age_q <= '0;
+      else if (!k_late)         k_age_q <= k_age_q + 6'd1;
+      if (rd_cmd_fire || vr_cmd_fire || kr_cmd_fire) begin
         own_vid[own_wp]  <= vr_cmd_fire;
+        own_k[own_wp]    <= kr_cmd_fire;
         own_dead[own_wp] <= wr_aborted_ui || soc_rst_ui_sync[1];
         own_wp           <= own_wp + 5'd1;
       end
@@ -367,21 +386,27 @@ module ku5p_ddr4_bridge (
       // Command FSM: strict Read priority over Posted-Write, back-to-back reads!
       case (ui_state)
         UI_IDLE: begin
-          if (!soc_rst_ui_sync[1] && init_calib_complete) begin
+          if (init_calib_complete && k_valid && (k_wr || own_room) &&
+              (k_late || soc_rst_ui_sync[1] || !(vq_valid || vw_valid || !rf_req_empty_ui || !wf_empty_ui))) begin
+            ui_cur_addr_q  <= k_addr;
+            ui_cur_wdata_q <= k_data;
+            ui_cur_mask_q  <= 32'd0;
+            ui_state       <= k_wr ? UI_KW_WDF : UI_KR_CMD;
+          end else if (!soc_rst_ui_sync[1] && init_calib_complete) begin
             if (vq_valid && own_room && (turn_rd || rf_req_empty_ui || !rd_slot_avail)) begin
               wr_aborted_ui <= 1'b0;
               turn_rd       <= 1'b0;
-              ui_cur_addr_q <= {2'd0, vq_addr};
+              ui_cur_addr_q <= {6'b000100, vq_addr};
               ui_state      <= UI_VR_CMD;
             end else if (!rf_req_empty_ui && rd_slot_avail) begin
               wr_aborted_ui <= 1'b0;
               turn_rd       <= vq_valid;
-              ui_cur_addr_q <= rf_req_addr[rf_req_rptr_ui[1:0]];
+              ui_cur_addr_q <= {4'd0, rf_req_addr[rf_req_rptr_ui[1:0]]};
               ui_state      <= UI_RD_CMD;
             end else if (vw_valid && (turn_wr || wf_empty_ui)) begin
               wr_aborted_ui  <= 1'b0;
               turn_wr        <= 1'b0;
-              ui_cur_addr_q  <= {2'd0, vw_addr};
+              ui_cur_addr_q  <= {6'b000100, vw_addr};
               ui_cur_wdata_q <= vw_data;
               ui_cur_mask_q  <= ~vw_be;
               ui_state       <= UI_VW_WDF;
@@ -389,7 +414,7 @@ module ku5p_ddr4_bridge (
               wr_aborted_ui  <= 1'b0;
               turn_wr        <= vw_valid;
               ui_cur_mask_q  <= 32'd0;
-              ui_cur_addr_q  <= wf_addr[wf_rptr_ui[1:0]];
+              ui_cur_addr_q  <= {4'd0, wf_addr[wf_rptr_ui[1:0]]};
               ui_cur_wdata_q <= wf_data[wf_rptr_ui[1:0]];
               ui_state       <= UI_WR_WDF;
             end
@@ -430,19 +455,24 @@ module ku5p_ddr4_bridge (
         UI_VW_WDF: if (app_wdf_rdy) ui_state <= UI_VW_CMD;
         UI_VW_CMD: if (app_rdy) begin wr_aborted_ui <= 1'b0; ui_state <= UI_IDLE; end
         UI_VR_CMD: if (app_rdy) begin wr_aborted_ui <= 1'b0; ui_state <= UI_IDLE; end
+        UI_KW_WDF: if (app_wdf_rdy) ui_state <= UI_KW_CMD;
+        UI_KW_CMD: if (app_rdy) begin wr_aborted_ui <= 1'b0; ui_state <= UI_IDLE; end
+        UI_KR_CMD: if (app_rdy) begin wr_aborted_ui <= 1'b0; ui_state <= UI_IDLE; end
 
         default: ui_state <= UI_IDLE;
       endcase
     end
   end
 
-  // 128 MiB window at DDR4 base 0x0000_0000 (app_addr[28:0] step = 8 per 32B BL8), the video side's 16 MiB right above it
-  assign app_addr     = {3'b000, ui_vid, ui_cur_addr_q, 3'b000};
-  assign app_cmd      = ((ui_state == UI_WR_CMD) || (ui_state == UI_VW_CMD)) ? 3'b000 : 3'b001;
-  assign app_en       = (ui_state == UI_WR_CMD) || (ui_state == UI_RD_CMD) || (ui_state == UI_VW_CMD) || (ui_state == UI_VR_CMD);
+  // the guest's 128 MiB at 0, the video side's 32 MiB (line numbers of 20 bits) right above them, the disk store from 240 MiB on
+  // (app_addr[28:0] counts 4 bytes: 8 for a line)
+  wire ui_is_wr = (ui_state == UI_WR_CMD) || (ui_state == UI_VW_CMD) || (ui_state == UI_KW_CMD);
+  assign app_addr     = {ui_cur_addr_q, 3'b000};
+  assign app_cmd      = ui_is_wr ? 3'b000 : 3'b001;
+  assign app_en       = ui_is_wr || (ui_state == UI_RD_CMD) || (ui_state == UI_VR_CMD) || (ui_state == UI_KR_CMD);
   assign app_wdf_data = ui_cur_wdata_q;
   assign app_wdf_mask = ui_cur_mask_q;
-  assign app_wdf_wren = (ui_state == UI_WR_WDF) || (ui_state == UI_VW_WDF);
+  assign app_wdf_wren = (ui_state == UI_WR_WDF) || (ui_state == UI_VW_WDF) || (ui_state == UI_KW_WDF);
   assign app_wdf_end  = app_wdf_wren;
 
   wire v_live = !wr_aborted_ui && !soc_rst_ui_sync[1];
@@ -451,4 +481,7 @@ module ku5p_ddr4_bridge (
   assign vq_ready = (ui_state == UI_VR_CMD) && app_rdy && v_live;
   assign vd_valid = app_rd_data_valid && own_vid[own_rp] && !own_dead[own_rp] && !v_rst;
   assign vd_data  = app_rd_data;
+  assign k_ready  = ((ui_state == UI_KW_CMD) || (ui_state == UI_KR_CMD)) && app_rdy;
+  assign kd_valid = app_rd_data_valid && own_k[own_rp];
+  assign kd_data  = app_rd_data;
 endmodule

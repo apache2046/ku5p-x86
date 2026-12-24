@@ -6,7 +6,7 @@ import os, labpath; labpath.cd('board')
 import subprocess, sys, time
 sys.path.insert(0, '.'); from hostip import hostip
 from netup import BOARD, IF, linked, way
-W = labpath.W; PROBE = W + '/tools/ku5_jtag_probe.py'; A = sys.argv[1:]; bit = A.pop(0); assert os.path.exists(bit), bit; img = None; put = []; fresh = False
+W = labpath.W; PROBE = W + '/tools/ku5_jtag_probe.py'; A = sys.argv[1:]; bit = A.pop(0); assert os.path.exists(bit), bit; img = None; put = []; fresh = False; more = []
 def run(*a): return subprocess.run(a, capture_output=True, text=True)
 class Tee:
     def __init__(s, *f): s.f = f
@@ -18,6 +18,7 @@ while A:
     if k == '--image': img = os.path.abspath(A.pop(0)); assert os.path.exists(img)
     elif k == '--put': put.append((A.pop(0), A.pop(0)))
     elif k == '--fresh': fresh = True
+    elif k == '--trace': more += ['--trace', os.path.abspath(A.pop(0))]
     else: sys.exit('? ' + k)
 if put or fresh:
     assert img, '--put and --fresh need --image'; n = time.strftime('img/n%d%H%M%S.img'); r = run('cp', '-c', img, n); assert r.returncode == 0, r.stderr; img = os.path.abspath(n); E = dict(os.environ, MTOOLS_SKIP_CHECK='1')
@@ -26,7 +27,7 @@ if put or fresh:
 def serve(img):
     L = [l.split(None, 1) for l in run('pgrep', '-fl', f'ku5_udp_server.py --disk {os.getcwd()}/img/').stdout.strip().split('\n') if l]
     for p, c in L: subprocess.run(['kill', p])
-    time.sleep(1.5); log = open('server_run.log', 'w'); subprocess.Popen(['/opt/homebrew/bin/python3', '-B', '-u', 'tools/ku5_udp_server.py', '--disk', img, '--cow', img[:-4] + '.cow', '--bind', hostip(), '--fpga-ip', '10.10.23.246', '--hid-web', '--no-browser', '--web-port', '8652', '--logo-off'], cwd=W, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    time.sleep(1.5); log = open('server_run.log', 'w'); subprocess.Popen(['/opt/homebrew/bin/python3', '-B', '-u', 'tools/ku5_udp_server.py', '--disk', img, '--cow', img[:-4] + '.cow', '--bind', hostip(), '--fpga-ip', '10.10.23.246', '--hid-web', '--no-browser', '--web-port', '8652', '--logo-off'] + more, cwd=W, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 if img: serve(img); time.sleep(2)
 for i in range(4):
     r = run('openFPGALoader', '-c', 'digilent_hs2', bit); print('configured' if 'done 1' in r.stdout + r.stderr else (r.stdout + r.stderr)[-300:]); t0 = time.time(); ok = False

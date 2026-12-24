@@ -30,7 +30,6 @@ rtl/x86_k62_top.sv
 soc/vendor/pc_chipset/common/dpram.v
 soc/vendor/pc_chipset/common/simple_fifo.v
 soc/vendor/pc_chipset/common/simple_ram.v
-soc/vendor/pc_chipset/common/ps2_device.v
 soc/vendor/pc_chipset/common/synchronizer.sv
 soc/vendor/pc_chipset/common/cdc_vector_handshake_continuous.sv
 soc/vendor/pc_chipset/pic.v
@@ -86,4 +85,5 @@ soc/pc_floppy.sv
 soc/pc_s3_pci_bridge.sv
 soc/pc_audio_mixer.sv
 soc/pc_video_scaler_720p.sv
+soc/ku5_vhid.sv
 soc/pc_soc_top.sv

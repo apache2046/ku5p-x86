@@ -1,0 +1,179 @@
+// ============================================================================
+// ku5_vhid.sv — a PS/2 keyboard and a PS/2 wheel mouse without wires: the bytes go straight into the keyboard controller (ps2.v, inputs vk_* / vm_*).
+//
+//   Input      in packets from the host (ku5_net.sv, type 12): up to 16 bytes of key codes (set 2) and one mouse event; taken as a whole when
+//              there is room, so nothing is lost or taken twice.
+//   Keyboard   keys wait in a queue of 64 bytes, behind the answers to commands. The next byte comes no sooner than GAP after the program has
+//              read the last one (a keyboard needs 0.7 ms for a byte): old programs read port 60h twice.
+//   Mouse      adds up what it cannot report yet, like a real one: reports of -255 .. 255 a coordinate, every REPORT at most. Each change of a
+//              button gets a report of its own, in order with the movement (8 of them can wait). Wheel after the knock of the IntelliMouse
+//              driver (sample rates 200, 100, 80): device number 3, 4 bytes a report.
+// ============================================================================
+module ku5_vhid #(
+  parameter int CLK_HZ    = 164_000_000,
+  parameter int GAP_US    = 300,
+  parameter int REPORT_US = 5000
+) (
+  input  logic         clk, rst,
+  // ---- from the host ----
+  input  logic         in_req, input logic [191:0] in_d, output logic in_ack,
+  // ---- to the keyboard controller ----
+  input  logic         ob_empty,                     // nothing waits for the program at port 60h
+  output logic         vk_v, output logic [7:0] vk_d, input logic vk_take,             // a byte of the keyboard, until taken
+  input  logic         vk_cmd,                       // the program wrote a byte to the keyboard
+  output logic         vm_v, output logic [7:0] vm_d, input logic vm_take,
+  input  logic         vm_cmd,
+  input  logic [7:0]   v_cmd_d,
+  // ---- state ----
+  output logic [2:0]   leds,                         // caps, num, scroll lock
+  output logic         kb_on, ms_on, output logic [7:0] ms_id,
+  output logic [6:0]   kq_n                          // key bytes that wait
+);
+  localparam int US = CLK_HZ / 1_000_000;
+  logic [$clog2(US)-1:0] us_c; logic us;
+  always_ff @(posedge clk) if (rst) begin us_c <= '0; us <= 1'b0; end else begin us <= (us_c == ($bits(us_c))'(US - 1)); us_c <= (us_c == ($bits(us_c))'(US - 1)) ? '0 : us_c + 1'b1; end
+
+  // the parts of an input packet
+  wire signed [15:0] i_x = in_d[15:0], i_y = in_d[31:16];  wire signed [7:0] i_z = in_d[39:32];
+  wire         [2:0] i_b = in_d[42:40]; wire i_m = in_d[47]; wire [4:0] i_n = in_d[52:48];
+
+  // --------------------------------------------------------------------------
+  // Keyboard
+  // --------------------------------------------------------------------------
+  (* ram_style = "distributed" *) logic [7:0] kq [0:63];
+  logic [6:0]   kw, kr;                              // written, read
+  logic [127:0] in_k; always_ff @(posedge clk) if (in_ack) in_k <= in_d[191:64];
+  logic [4:0]   fill;                                // bytes of the packet still to put in
+  logic [3:0]   fi;
+  logic [1:0]   ka_n; logic [23:0] ka;               // answer: up to 3 bytes, the first one lowest
+  logic [7:0]   kc;                                  // command that waits for its parameter
+  logic [7:0]   klast;
+  logic [9:0]   kgap;                                // microseconds since port 60h was read
+  assign kq_n = kw - kr;
+  wire          k_room = (kq_n <= 7'd48) && (fill == 0);
+
+  always_ff @(posedge clk) begin
+    // a command
+    if (vk_cmd) begin
+      kc <= 8'h00; ka_n <= 2'd1; ka <= 24'h0000FA; vk_v <= 1'b0;                       // (a byte that was not taken comes again after the answer)
+      if (kc == 8'hED) leds <= {v_cmd_d[2], v_cmd_d[1], v_cmd_d[0]};
+      else if (kc == 8'hF0) begin if (v_cmd_d == 8'h00) begin ka_n <= 2'd2; ka <= 24'h0002FA; end end
+      else if (kc != 8'hF3)
+        case (v_cmd_d)
+          8'hFF: begin ka_n <= 2'd2; ka <= 24'h00AAFA; leds <= 3'd0; kb_on <= 1'b1; kr <= kw; end
+          8'hF2: begin ka_n <= 2'd3; ka <= 24'h83ABFA; end
+          8'hEE: ka <= 24'h0000EE;
+          8'hFE: ka <= {16'd0, klast};
+          8'hED, 8'hF0, 8'hF3: kc <= v_cmd_d;
+          8'hF4: kb_on <= 1'b1;
+          8'hF5: kb_on <= 1'b0;
+          8'hF6: kb_on <= 1'b1;
+          default: ;
+        endcase
+    end
+    // the next byte: answers first; keys only while the keyboard is on
+    else if (vk_v) begin
+      if (vk_take) begin
+        vk_v <= 1'b0; klast <= vk_d;
+        if (ka_n != 0) begin ka_n <= ka_n - 2'd1; ka <= {8'd0, ka[23:8]}; end else kr <= kr + 7'd1;
+      end
+    end else if (ob_empty && kgap >= 10'(GAP_US)) begin
+      if (ka_n != 0)                    begin vk_v <= 1'b1; vk_d <= ka[7:0]; end
+      else if (kb_on && kq_n != 0 && !kc[7]) begin vk_v <= 1'b1; vk_d <= kq[kr[5:0]]; end
+    end
+    if (!ob_empty || vk_v) kgap <= '0; else if (us && kgap != '1) kgap <= kgap + 10'd1;
+    // keys of a packet, one byte a clock
+    if (in_ack) begin fill <= i_n; fi <= '0; end
+    else if (fill != 0) begin fill <= fill - 5'd1; fi <= fi + 4'd1; end
+    if (fill != 0) begin kq[kw[5:0]] <= in_k[8*fi +: 8]; kw <= kw + 7'd1; end
+    if (rst) begin kw <= '0; kr <= '0; fill <= '0; ka_n <= '0; kc <= '0; vk_v <= 1'b0; leds <= '0; kb_on <= 1'b1; kgap <= '0; klast <= '0; end
+  end
+
+  // --------------------------------------------------------------------------
+  // Mouse: "sum" takes the movement; when a button changes, the sum before the change goes to the queue
+  // --------------------------------------------------------------------------
+  typedef struct packed { logic [2:0] b; logic signed [15:0] x, y; logic signed [7:0] z; } ev_t;
+  function automatic logic signed [15:0] add16(input logic signed [15:0] a, b);
+    logic signed [16:0] s; s = a + b; return (s > 17'sd32767) ? 16'sd32767 : (s < -17'sd32768) ? -16'sd32768 : s[15:0];
+  endfunction
+  function automatic logic signed [7:0] add8(input logic signed [7:0] a, b);
+    logic signed [8:0] s; s = a + b; return (s > 9'sd127) ? 8'sd127 : (s < -9'sd128) ? -8'sd128 : s[7:0];
+  endfunction
+  function automatic logic signed [8:0] part(input logic signed [15:0] a); return (a > 16'sd255) ? 9'sd255 : (a < -16'sd255) ? -9'sd255 : a[8:0]; endfunction
+  function automatic logic signed [3:0] part_z(input logic signed [7:0] a); return (a > 8'sd7) ? 4'sd7 : (a < -8'sd7) ? -4'sd7 : a[3:0]; endfunction
+
+  ev_t          sum, cur, ev;  logic sum_v, cur_v;   // being added up; being reported
+  logic [2:0]   mb;                                  // buttons at the end of all that is known
+  (* ram_style = "distributed" *) ev_t mq [0:7]; logic [3:0] mw, mr;
+  wire          mq_full = (4'(mw - mr) == 4'd8), mq_some = (mw != mr);
+  wire          e_new = (i_b != mb), e_any = e_new || (i_x != 0) || (i_y != 0) || (i_z != 0);
+  assign ev = '{b: i_b, x: i_x, y: i_y, z: i_z};
+  wire          m_room = !i_m || !(sum_v && e_new && mq_full);
+  assign in_ack = in_req && !in_ack_q && k_room && m_room;
+  logic         in_ack_q; always_ff @(posedge clk) in_ack_q <= in_ack && !rst;
+
+  logic [2:0]   ma_n; logic [31:0] ma;               // answer or report, the first byte lowest
+  logic [7:0]   mc, mres, mrate, mrate1; logic mremote, mscale;
+  logic [9:0]   mgap; logic [12:0] mtime;
+  logic         m_more;
+  wire signed [8:0] px = part(cur.x), py = part(cur.y); wire signed [3:0] pz = part_z(cur.z);
+  wire  [31:0]  report = {{4{pz[3]}}, pz, py[7:0], px[7:0], 2'b00, py[8], px[8], 1'b1, cur.b};
+  wire          wheel = (ms_id == 8'd3);
+  wire          mfree = (ma_n == 0) && !vm_v && !mc[7];
+
+  always_ff @(posedge clk) begin
+    // movement of the host
+    if (in_ack && i_m && e_any) begin
+      mb <= i_b;
+      if (!sum_v)     begin sum <= ev; sum_v <= 1'b1; end
+      else if (e_new) begin mq[mw[2:0]] <= sum; mw <= mw + 4'd1; sum <= ev; end
+      else            begin sum.x <= add16(sum.x, i_x); sum.y <= add16(sum.y, i_y); sum.z <= add8(sum.z, i_z); end
+    end else if (!cur_v) begin                       // the oldest one is next (not in the clock in which it is added to)
+      if (mq_some)    begin cur <= mq[mr[2:0]]; mr <= mr + 4'd1; cur_v <= 1'b1; end
+      else if (sum_v) begin cur <= sum; sum_v <= 1'b0; cur_v <= 1'b1; end
+    end
+
+    if (mtime != 0 && us) mtime <= mtime - 13'd1;
+    if (vm_cmd) begin
+      mc <= 8'h00; ma_n <= 3'd1; ma <= 32'h000000FA; vm_v <= 1'b0;     // (a report that was cut off is lost, as on a wire)
+      if (mc == 8'hE8) mres <= v_cmd_d;
+      else if (mc == 8'hF3) begin
+        mrate <= v_cmd_d; mrate1 <= mrate; if (mrate1 == 8'd200 && mrate == 8'd100 && v_cmd_d == 8'd80) ms_id <= 8'd3;
+      end else
+        case (v_cmd_d)
+          8'hFF: begin ma_n <= 3'd3; ma <= 32'h0000AAFA; ms_on <= 1'b0; ms_id <= 8'd0; mres <= 8'd2; mrate <= 8'd100; mrate1 <= 8'd0; mremote <= 1'b0; mscale <= 1'b0; end
+          8'hF2: begin ma_n <= 3'd2; ma <= {16'd0, ms_id, 8'hFA}; end
+          8'hE9: begin ma_n <= 3'd4; ma <= {mrate, mres, 1'b0, mremote, ms_on, mscale, 1'b0, mb[0], mb[2], mb[1], 8'hFA}; end
+          8'hEB: begin ma_n <= 3'd1; m_more <= 1'b1; end             // one report now
+          8'hF4: begin ms_on <= 1'b1; cur_v <= 1'b0; sum_v <= 1'b0; mr <= mw; end
+          8'hF5: ms_on <= 1'b0;
+          8'hF6: begin ms_on <= 1'b0; mres <= 8'd2; mrate <= 8'd100; mremote <= 1'b0; mscale <= 1'b0; end
+          8'hF0: mremote <= 1'b1;
+          8'hEA: mremote <= 1'b0;
+          8'hE6: mscale <= 1'b0;
+          8'hE7: mscale <= 1'b1;
+          8'hE8, 8'hF3: mc <= v_cmd_d;
+          default: ;
+        endcase
+    end else if (vm_v) begin
+      if (vm_take) begin vm_v <= 1'b0; ma_n <= ma_n - 3'd1; ma <= {8'd0, ma[31:8]}; end
+    end else if (ma_n != 0) begin
+      if (ob_empty && mgap >= 10'(GAP_US)) begin vm_v <= 1'b1; vm_d <= ma[7:0]; end
+    end else if (mfree && m_more) begin              // asked for: a report even without movement
+      m_more <= 1'b0; ma <= cur_v ? report : {24'd0, 5'b00001, mb}; ma_n <= wheel ? 3'd4 : 3'd3; if (cur_v) take_part;
+    end else if (mfree && cur_v && !ms_on && !mremote) cur_v <= 1'b0;                  // nobody listens
+    else if (mfree && cur_v && ms_on && !mremote && mtime == 0) begin
+      ma <= report; ma_n <= wheel ? 3'd4 : 3'd3; mtime <= 13'(REPORT_US); take_part;
+    end
+    if (!ob_empty || vm_v) mgap <= '0; else if (us && mgap != '1) mgap <= mgap + 10'd1;
+    if (rst) begin
+      sum_v <= 1'b0; cur_v <= 1'b0; mb <= '0; mw <= '0; mr <= '0; ma_n <= '0; mc <= '0; vm_v <= 1'b0; ms_on <= 1'b0; ms_id <= '0; mres <= 8'd2; mrate <= 8'd100; mrate1 <= '0; mremote <= 1'b0; mscale <= 1'b0;
+      m_more <= 1'b0; mtime <= '0; mgap <= '0;
+    end
+  end
+  // what the report has told is done; the rest comes in the next one
+  task automatic take_part;
+    cur.x <= cur.x - 16'(px); cur.y <= cur.y - 16'(py); cur.z <= wheel ? cur.z - 8'(pz) : 8'sd0;
+    if (cur.x == 16'(px) && cur.y == 16'(py) && (!wheel || cur.z == 8'(pz))) cur_v <= 1'b0;
+  endtask
+endmodule

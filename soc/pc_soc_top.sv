@@ -45,15 +45,14 @@ module pc_soc_top #(
   input  logic        blk_done,
   input  logic        blk_err,
 
-  // Virtual HID Injection (PS/2 Set 2 keyboard bytes & 3-byte PS/2 mouse packets)
-  input  logic        kbd_inj_we,
-  input  logic [7:0]  kbd_inj_data,
-  output logic        kbd_inj_ready,
-  input  logic        mouse_inj_we,
-  input  logic [7:0]  mouse_inj_data,
-  output logic        mouse_inj_ready,
+  // Keys and mouse movement for the virtual PS/2 devices (ku5_vhid.sv): in_req stands with a packet until in_ack (one clock)
+  input  logic         in_req,
+  input  logic [191:0] in_d,
+  output logic         in_ack,
+  output logic [31:0]  hid_state,             // key bytes waiting, kind of mouse, LEDs, flags (keyboard on, mouse on, pins instead of the virtual ones)
+  output logic [24:0]  cur_pos,               // hardware cursor of the graphics chip: on, column, row (signed)
 
-  // Physical Open-Drain PS/2 Pins (tie inputs to 1'b1 in sim; wired-AND with virtual!)
+  // PS/2 pins, open drain (inputs 1 in the simulators)
   input  logic        phys_ps2_kbclk_in,
   input  logic        phys_ps2_kbdat_in,
   output logic        phys_ps2_kbclk_oe_n,   // 0 = pull low, 1 = Hi-Z
@@ -664,7 +663,7 @@ module pc_soc_top #(
     .vid_vs   (vid_vs),
     .vid_de   (vid_de),
     .vid_rgb  (vid_rgb),
-    .vid_ilace(vid_ilace), .vid_field(vid_field),
+    .vid_ilace(vid_ilace), .vid_field(vid_field), .cur_pos(cur_pos),
     .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
     .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
     .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats), .sc_bank(sc_bank),
@@ -1036,219 +1035,17 @@ module pc_soc_top #(
 
   // ==========================================================================
   // 7. IBM 8042 PS/2 Controller + Virtual Keyboard/Mouse Auto-Responder
-  //    + Open-Drain Wired-AND Dual-Mux with Physical ATK-KU5 J16 PS/2 Pins
+  //    + the pins of J16 for a real keyboard and mouse
   // ==========================================================================
-  // PS/2 serial clock (~12.5 kHz @ any CLOCK_RATE_HZ; half-period = CLOCK_RATE_HZ / 25000)
-  localparam logic [13:0] PS2_HALF_DIV = 14'((CLOCK_RATE_HZ / 28'd25000) - 28'd1);
-  logic [13:0] ps2_div_q;
-  logic        ps2_ser_clk_q;
-  always_ff @(posedge clk) begin
-    if (rst) begin
-      ps2_div_q     <= 14'd0;
-      ps2_ser_clk_q <= 1'b0;
-    end else if (ps2_div_q == PS2_HALF_DIV) begin
-      ps2_div_q     <= 14'd0;
-      ps2_ser_clk_q <= ~ps2_ser_clk_q;
-    end else begin
-      ps2_div_q <= ps2_div_q + 14'd1;
-    end
-  end
-
-  // Virtual Keyboard & Mouse Protocol Responder (handles BIOS & Win98 init!)
-  logic [8:0] kbd_host_cmd, mouse_host_cmd;
-  logic       kbd_host_cmd_rd, mouse_host_cmd_rd;
-  logic       kbd_dev_tx_empty, mouse_dev_tx_empty;
-  logic       kbd_dev_we, mouse_dev_we;
-  logic [7:0] kbd_dev_wdata, mouse_dev_wdata;
-
-  // Keyboard reply queue (up to 3 bytes: e.g. FA AB 83)
-  logic [1:0] kbd_rep_cnt_q;
-  logic [7:0] kbd_rep_b0_q, kbd_rep_b1_q, kbd_rep_b2_q;
-  logic       kbd_expect_param_q;
-
-  always_ff @(posedge clk) begin
-    kbd_host_cmd_rd <= 1'b0;
-    if (!ps2_rst_n) begin
-      kbd_rep_cnt_q      <= 2'd0;
-      kbd_rep_b0_q       <= 8'd0;
-      kbd_rep_b1_q       <= 8'd0;
-      kbd_rep_b2_q       <= 8'd0;
-      kbd_expect_param_q <= 1'b0;
-    end else if (kbd_host_cmd[8] && !kbd_host_cmd_rd && !phys_ps2_kbd_present) begin
-      kbd_host_cmd_rd <= 1'b1;
-      if (kbd_expect_param_q) begin
-        kbd_expect_param_q <= 1'b0;
-        kbd_rep_b0_q       <= 8'hFA;
-        kbd_rep_cnt_q      <= 2'd1;
-      end else begin
-        case (kbd_host_cmd[7:0])
-          8'hFF: begin // Reset -> ACK + BAT OK
-            kbd_rep_b0_q  <= 8'hFA; kbd_rep_b1_q <= 8'hAA;
-            kbd_rep_cnt_q <= 2'd2;
-          end
-          8'hF2: begin // Identify -> ACK + MF2 AT Keyboard (AB 83)
-            kbd_rep_b0_q  <= 8'hFA; kbd_rep_b1_q <= 8'hAB; kbd_rep_b2_q <= 8'h83;
-            kbd_rep_cnt_q <= 2'd3;
-          end
-          8'hEE: begin // Echo -> EE
-            kbd_rep_b0_q  <= 8'hEE;
-            kbd_rep_cnt_q <= 2'd1;
-          end
-          8'hED, 8'hF0, 8'hF3: begin // Param commands (LEDs, Scancode Set, Typematic)
-            kbd_expect_param_q <= 1'b1;
-            kbd_rep_b0_q       <= 8'hFA;
-            kbd_rep_cnt_q      <= 2'd1;
-          end
-          default: begin // F4 Enable, F5 Disable, F6 Defaults, etc. -> ACK
-            kbd_rep_b0_q  <= 8'hFA;
-            kbd_rep_cnt_q <= 2'd1;
-          end
-        endcase
-      end
-    end else if (kbd_rep_cnt_q != 2'd0 && !kbd_host_cmd[8]) begin
-      // Push 1 reply byte per cycle into z86_ps2_device FIFO
-      kbd_rep_b0_q  <= kbd_rep_b1_q;
-      kbd_rep_b1_q  <= kbd_rep_b2_q;
-      kbd_rep_cnt_q <= kbd_rep_cnt_q - 2'd1;
-    end
-  end
-
-  assign kbd_dev_we    = (kbd_rep_cnt_q != 2'd0 && !kbd_host_cmd[8]) ? 1'b1 :
-                         (!phys_ps2_kbd_present && kbd_inj_we);
-  assign kbd_dev_wdata = (kbd_rep_cnt_q != 2'd0 && !kbd_host_cmd[8]) ? kbd_rep_b0_q : kbd_inj_data;
-  assign kbd_inj_ready = !phys_ps2_kbd_present && (kbd_rep_cnt_q == 2'd0) && !kbd_host_cmd[8];
-
-  // Mouse reply queue (up to 4 bytes: e.g. FA 20 02 64 for Status 0xE9)
-  logic [2:0] mse_rep_cnt_q;
-  logic [7:0] mse_rep_b0_q, mse_rep_b1_q, mse_rep_b2_q, mse_rep_b3_q;
-  logic       mse_expect_param_q;
-  logic [7:0] mse_last_cmd_q, mse_res_q, mse_rate_q;
-  logic       mse_enabled_q;
-
-  always_ff @(posedge clk) begin
-    mouse_host_cmd_rd <= 1'b0;
-    if (!ps2_rst_n) begin
-      mse_rep_cnt_q      <= 3'd0;
-      mse_rep_b0_q       <= 8'd0;
-      mse_rep_b1_q       <= 8'd0;
-      mse_rep_b2_q       <= 8'd0;
-      mse_rep_b3_q       <= 8'd0;
-      mse_expect_param_q <= 1'b0;
-      mse_last_cmd_q     <= 8'd0;
-      mse_res_q          <= 8'h02;
-      mse_rate_q         <= 8'd100;
-      mse_enabled_q      <= 1'b0;
-    end else if (mouse_host_cmd[8] && !mouse_host_cmd_rd && !phys_ps2_mouse_present) begin
-      mouse_host_cmd_rd <= 1'b1;
-      if (mse_expect_param_q) begin
-        mse_expect_param_q <= 1'b0;
-        if (mse_last_cmd_q == 8'hE8) mse_res_q  <= mouse_host_cmd[7:0];
-        if (mse_last_cmd_q == 8'hF3) mse_rate_q <= mouse_host_cmd[7:0];
-        mse_rep_b0_q       <= 8'hFA;
-        mse_rep_cnt_q      <= 3'd1;
-      end else begin
-        mse_last_cmd_q <= mouse_host_cmd[7:0];
-        case (mouse_host_cmd[7:0])
-          8'hFF: begin // Reset -> ACK + BAT AA + Mouse ID 00
-            mse_enabled_q <= 1'b0;
-            mse_res_q     <= 8'h02;
-            mse_rate_q    <= 8'd100;
-            mse_rep_b0_q  <= 8'hFA; mse_rep_b1_q <= 8'hAA; mse_rep_b2_q <= 8'h00;
-            mse_rep_cnt_q <= 3'd3;
-          end
-          8'hF2: begin // Get Device ID -> ACK + 00 (standard 3-byte PS/2 mouse)
-            mse_rep_b0_q  <= 8'hFA; mse_rep_b1_q <= 8'h00;
-            mse_rep_cnt_q <= 3'd2;
-          end
-          8'hE9: begin // Status Request -> ACK + status + res + rate
-            mse_rep_b0_q  <= 8'hFA;
-            mse_rep_b1_q  <= {2'b00, mse_enabled_q, 5'b00000};
-            mse_rep_b2_q  <= mse_res_q;
-            mse_rep_b3_q  <= mse_rate_q;
-            mse_rep_cnt_q <= 3'd4;
-          end
-          8'hEB: begin // Read Data -> ACK + zero movement packet
-            mse_rep_b0_q  <= 8'hFA; mse_rep_b1_q <= 8'h08;
-            mse_rep_b2_q  <= 8'h00; mse_rep_b3_q <= 8'h00;
-            mse_rep_cnt_q <= 3'd4;
-          end
-          8'hF4: begin // Enable Data Reporting
-            mse_enabled_q <= 1'b1;
-            mse_rep_b0_q  <= 8'hFA;
-            mse_rep_cnt_q <= 3'd1;
-          end
-          8'hF5: begin // Disable Data Reporting
-            mse_enabled_q <= 1'b0;
-            mse_rep_b0_q  <= 8'hFA;
-            mse_rep_cnt_q <= 3'd1;
-          end
-          8'hE8, 8'hF3: begin // Set Resolution / Set Sample Rate (takes 1 param byte)
-            mse_expect_param_q <= 1'b1;
-            mse_rep_b0_q       <= 8'hFA;
-            mse_rep_cnt_q      <= 3'd1;
-          end
-          default: begin
-            mse_rep_b0_q  <= 8'hFA;
-            mse_rep_cnt_q <= 3'd1;
-          end
-        endcase
-      end
-    end else if (mse_rep_cnt_q != 3'd0 && !mouse_host_cmd[8]) begin
-      mse_rep_b0_q  <= mse_rep_b1_q;
-      mse_rep_b1_q  <= mse_rep_b2_q;
-      mse_rep_b2_q  <= mse_rep_b3_q;
-      mse_rep_cnt_q <= mse_rep_cnt_q - 3'd1;
-    end
-  end
-
-  assign mouse_dev_we    = (mse_rep_cnt_q != 3'd0 && !mouse_host_cmd[8]) ? 1'b1 :
-                           (!phys_ps2_mouse_present && mouse_inj_we);
-  assign mouse_dev_wdata = (mse_rep_cnt_q != 3'd0 && !mouse_host_cmd[8]) ? mse_rep_b0_q : mouse_inj_data;
-  assign mouse_inj_ready = !phys_ps2_mouse_present && (mse_rep_cnt_q == 3'd0) && !mouse_host_cmd[8];
-
-  logic virt_kbclk_out, virt_kbdat_out, virt_mouseclk_out, virt_mousedat_out;
-  logic ps2_kbclk_host, ps2_kbdat_host, ps2_mouseclk_host, ps2_mousedat_host;
-
-  z86_ps2_device #(.PS2_FIFO_BITS(6)) u_ps2_kbd_dev (
-    .clk_sys     (clk),
-    .reset       (!ps2_rst_n),
-    .wdata       (kbd_dev_wdata),
-    .we          (kbd_dev_we),
-    .ps2_clk     (ps2_ser_clk_q),
-    .ps2_clk_out (virt_kbclk_out),
-    .ps2_dat_out (virt_kbdat_out),
-    .tx_empty    (kbd_dev_tx_empty),
-    .ps2_clk_in  (ps2_kbclk_host),
-    .ps2_dat_in  (ps2_kbdat_host),
-    .rdata       (kbd_host_cmd),
-    .rd          (kbd_host_cmd_rd)
-  );
-
-  z86_ps2_device #(.PS2_FIFO_BITS(6)) u_ps2_mouse_dev (
-    .clk_sys     (clk),
-    .reset       (!ps2_rst_n),
-    .wdata       (mouse_dev_wdata),
-    .we          (mouse_dev_we),
-    .ps2_clk     (ps2_ser_clk_q),
-    .ps2_clk_out (virt_mouseclk_out),
-    .ps2_dat_out (virt_mousedat_out),
-    .tx_empty    (mouse_dev_tx_empty),
-    .ps2_clk_in  (ps2_mouseclk_host),
-    .ps2_dat_in  (ps2_mousedat_host),
-    .rdata       (mouse_host_cmd),
-    .rd          (mouse_host_cmd_rd)
-  );
-
-  // Open-drain wired-AND between virtual HID device & physical J16 PS/2 pins
-  wire ps2_kbclk_bus    = (phys_ps2_kbd_present   ? 1'b1 : virt_kbclk_out)    & phys_ps2_kbclk_in;
-  wire ps2_kbdat_bus    = (phys_ps2_kbd_present   ? 1'b1 : virt_kbdat_out)    & phys_ps2_kbdat_in;
-  wire ps2_mouseclk_bus = (phys_ps2_mouse_present ? 1'b1 : virt_mouseclk_out) & phys_ps2_mouseclk_in;
-  wire ps2_mousedat_bus = (phys_ps2_mouse_present ? 1'b1 : virt_mousedat_out) & phys_ps2_mousedat_in;
-
-  assign phys_ps2_kbclk_oe_n    = ps2_kbclk_host;
-  assign phys_ps2_kbdat_oe_n    = ps2_kbdat_host;
-  assign phys_ps2_mouseclk_oe_n = ps2_mouseclk_host;
-  assign phys_ps2_mousedat_oe_n = ps2_mousedat_host;
+  // The virtual keyboard and mouse hand their bytes straight to the controller (ku5_vhid.sv). With phys_ps2_*_present the commands of the program go
+  // to the pins instead (then the virtual device is silent); bytes from the pins are received either way.
+  logic       vk_v, vk_take, vk_cmd, vm_v, vm_take, vm_cmd, ob_empty, vk_on_l, vm_on_l;
+  logic [7:0] vk_d, vm_d, v_cmd_d, v_msid; logic [2:0] v_leds; logic [6:0] v_kqn;
+  ku5_vhid #(.CLK_HZ(int'(CLOCK_RATE_HZ))) u_vhid (
+    .clk, .rst(!ps2_rst_n), .in_req, .in_d, .in_ack, .ob_empty,
+    .vk_v, .vk_d, .vk_take, .vk_cmd, .vm_v, .vm_d, .vm_take, .vm_cmd, .v_cmd_d,
+    .leds(v_leds), .kb_on(vk_on_l), .ms_on(vm_on_l), .ms_id(v_msid), .kq_n(v_kqn));
+  assign hid_state = {1'b0, v_kqn, v_msid, 5'd0, v_leds, 4'd0, phys_ps2_mouse_present, phys_ps2_kbd_present, vm_on_l, vk_on_l};
 
   ps2 u_ps2 (
     .clk               (clk),
@@ -1265,14 +1062,17 @@ module pc_soc_top #(
     .output_a20_enable (),
     .output_reset_n    (ps2_output_reset_n),
     .a20_enable        (ps2_a20_enable),
-    .ps2_kbclk         (ps2_kbclk_bus),
-    .ps2_kbdat         (ps2_kbdat_bus),
-    .ps2_kbclk_out     (ps2_kbclk_host),
-    .ps2_kbdat_out     (ps2_kbdat_host),
-    .ps2_mouseclk      (ps2_mouseclk_bus),
-    .ps2_mousedat      (ps2_mousedat_bus),
-    .ps2_mouseclk_out  (ps2_mouseclk_host),
-    .ps2_mousedat_out  (ps2_mousedat_host)
+    .ps2_kbclk         (phys_ps2_kbclk_in),
+    .ps2_kbdat         (phys_ps2_kbdat_in),
+    .ps2_kbclk_out     (phys_ps2_kbclk_oe_n),
+    .ps2_kbdat_out     (phys_ps2_kbdat_oe_n),
+    .ps2_mouseclk      (phys_ps2_mouseclk_in),
+    .ps2_mousedat      (phys_ps2_mousedat_in),
+    .ps2_mouseclk_out  (phys_ps2_mouseclk_oe_n),
+    .ps2_mousedat_out  (phys_ps2_mousedat_oe_n),
+    .vk_on(!phys_ps2_kbd_present), .vk_v, .vk_d, .vk_take, .vk_cmd,
+    .vm_on(!phys_ps2_mouse_present), .vm_v, .vm_d, .vm_take, .vm_cmd,
+    .v_cmd_d, .ob_empty
   );
 
   // ==========================================================================

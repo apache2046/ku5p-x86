@@ -64,8 +64,42 @@ module ps2
 	input                   ps2_mouseclk,      // Mouse clock input
 	input                   ps2_mousedat,      // Mouse data input
 	output                  ps2_mouseclk_out,  // Mouse clock output (open-drain)
-	output                  ps2_mousedat_out   // Mouse data output (open-drain)
+	output                  ps2_mousedat_out,  // Mouse data output (open-drain)
+
+	// Devices without wires (ku5_vhid.sv): while vk_on / vm_on is set, commands of the program go to them and not to the pins;
+	// their bytes come in here (vk_v until vk_take). Bytes from the pins are still received.
+	input                   vk_on,
+	input                   vk_v,
+	input       [7:0]       vk_d,
+	output                  vk_take,
+	output                  vk_cmd,         // the program has written v_cmd_d to the keyboard
+	input                   vm_on,
+	input                   vm_v,
+	input       [7:0]       vm_d,
+	output                  vm_take,
+	output                  vm_cmd,
+	output      [7:0]       v_cmd_d,
+	output                  ob_empty        // no byte waits for the program
 );
+
+// A byte of the wireless keyboard: buffer, translation, FIFO
+reg  [1:0]  vk_st;
+assign vk_take = vk_v && vk_on && vk_st == 2'd0 && keyb_state == PS2_IDLE && keyb_fifo_counter < 7'd60 && ~(disable_keyboard);
+assign vm_take = vm_v && vm_on && mouse_state == PS2_IDLE && mouse_fifo_counter < 7'd60 && ~(disable_mouse) && ~(ps2_mouse_reply_done);
+assign ob_empty = outputbuffer_idle && keyb_fifo_empty && mouse_fifo_empty && vk_st == 2'd0;
+always @(posedge clk) begin
+    if(rst_n == 1'b0)                             vk_st <= 2'd0;
+    else if(vk_take)                              vk_st <= 2'd1;
+    else if(vk_st == 2'd1)                        vk_st <= 2'd2;
+    else if(vk_st == 2'd2 && ~(ps2_kb_reply_done)) vk_st <= 2'd0;
+end
+// A command for them: taken at once
+reg         v_cmd_new;
+always @(posedge clk) v_cmd_new <= rst_n && (write_to_keyb || write_to_mouse);
+assign vk_cmd  = v_cmd_new && ~(input_for_mouse) && vk_on;
+assign vm_cmd  = v_cmd_new && input_for_mouse && vm_on;
+assign v_cmd_d = inputbuffer;
+wire   v_dev   = input_for_mouse ? vm_on : vk_on;
 
 // Decode read/write strobes with chip selects
 wire io_m_read    = io_read  & io_cs;    // I/O space read
@@ -405,7 +439,7 @@ reg input_write_done;
 always @(posedge clk) begin
     if(rst_n == 1'b0)                                   input_write_done <= 1'b0;
     else if(write_to_keyb || write_to_mouse)            input_write_done <= 1'b0;
-    else if(ps2_kb_write_done || ps2_mouse_write_done)  input_write_done <= 1'b1;
+    else if(ps2_kb_write_done || ps2_mouse_write_done || (v_cmd_new && v_dev))  input_write_done <= 1'b1;
 end
 
 // Track destination of pending write
@@ -552,6 +586,7 @@ end
 reg [7:0] keyb_recv_buffer;
 always @(posedge clk) begin
     if(rst_n == 1'b0)                               keyb_recv_buffer <= 8'd0;
+    else if(vk_take)                                keyb_recv_buffer <= vk_d;
     else if(keyb_recv && keyb_bit_counter < 4'd8)   keyb_recv_buffer <= { keyb_kbdat, keyb_recv_buffer[7:1] };  // Shift in LSB first
 end
 
@@ -566,14 +601,14 @@ always @(posedge clk) begin
     if(rst_n == 1'b0)                      keyb_recv_result <= 1'b0;
     else if(keyb_state == PS2_RECV_BITS)   keyb_recv_result <= keyb_recv_ok;
 end
-wire keyb_recv_final = keyb_state == PS2_RECV_WAIT_FOR_IDLE && keyb_kbclk == 1'b1 && keyb_kbdat == 1'b1 && keyb_recv_result;
+wire keyb_recv_final = vk_st == 2'd2 || (keyb_state == PS2_RECV_WAIT_FOR_IDLE && keyb_kbclk == 1'b1 && keyb_kbdat == 1'b1 && keyb_recv_result);
 
 // Scan code translation tracking (for multi-byte sequences)
 reg keyb_translate_escape;
 always @(posedge clk) begin
     if(rst_n == 1'b0)                                       keyb_translate_escape <= 1'b0;
     else if(keyb_timeout_reset)                             keyb_translate_escape <= 1'b0;
-    else if(keyb_recv_ok && keyb_translate_escape == 1'b0)  keyb_translate_escape <= translate && keyb_recv_buffer == 8'hF0;  // Break code prefix
+    else if((keyb_recv_ok || vk_st == 2'd1) && keyb_translate_escape == 1'b0)  keyb_translate_escape <= translate && keyb_recv_buffer == 8'hF0;  // Break code prefix
     else if(keyb_recv_final && keyb_recv_buffer != 8'hF0)   keyb_translate_escape <= 1'b0;
 end
 
@@ -648,13 +683,13 @@ always @(posedge clk) begin
     // Buffer full - wait before processing
     else if(keyb_state == PS2_IDLE && (keyb_fifo_counter >= 7'd60 || disable_keyboard))                                                                     keyb_state <= PS2_WAIT_START;
     else if(keyb_state == PS2_WAIT_START)                                                                                                                   keyb_state <= PS2_WAIT;
-    else if(keyb_state == PS2_WAIT && keyb_timer == 13'd1 && status_inputbufferfull && ~(input_write_done) && ~(input_for_mouse) && ~(disable_keyboard))    keyb_state <= PS2_SEND_INHIBIT;
+    else if(keyb_state == PS2_WAIT && keyb_timer == 13'd1 && status_inputbufferfull && ~(input_write_done) && ~(input_for_mouse) && ~(vk_on) && ~(disable_keyboard))    keyb_state <= PS2_SEND_INHIBIT;
     else if(keyb_state == PS2_WAIT && keyb_timer == 13'd1 && (keyb_fifo_counter >= 7'd60 || disable_keyboard))                                              keyb_state <= PS2_WAIT_START;
     else if(keyb_state == PS2_WAIT && keyb_timer == 13'd1)                                                                                                  keyb_state <= PS2_WAIT_FINISH;
     else if(keyb_state == PS2_WAIT_FINISH)                                                                                                                  keyb_state <= PS2_IDLE;
 
     // Send sequence
-    else if(keyb_state == PS2_IDLE && status_inputbufferfull && ~(input_write_done) && ~(input_for_mouse))  keyb_state <= PS2_SEND_INHIBIT;
+    else if(keyb_state == PS2_IDLE && status_inputbufferfull && ~(input_write_done) && ~(input_for_mouse) && ~(vk_on))  keyb_state <= PS2_SEND_INHIBIT;
     else if(keyb_state == PS2_SEND_INHIBIT)                                                                 keyb_state <= PS2_SEND_INHIBIT_WAIT;
     else if(keyb_state == PS2_SEND_INHIBIT_WAIT && keyb_timer == 13'd8)                                     keyb_state <= PS2_SEND_DATA_LOW;
     else if(keyb_state == PS2_SEND_DATA_LOW)                                                                keyb_state <= PS2_SEND_INHIBIT_WAIT;
@@ -866,13 +901,13 @@ always @(posedge clk) begin
     // Buffer full - wait before processing
     else if(mouse_state == PS2_IDLE && (mouse_fifo_counter >= 7'd60 || disable_mouse))                                                                  mouse_state <= PS2_WAIT_START;
     else if(mouse_state == PS2_WAIT_START)                                                                                                              mouse_state <= PS2_WAIT;
-    else if(mouse_state == PS2_WAIT && mouse_timer == 13'd1 && status_inputbufferfull && ~(input_write_done) && input_for_mouse && ~(disable_mouse))    mouse_state <= PS2_SEND_INHIBIT;
+    else if(mouse_state == PS2_WAIT && mouse_timer == 13'd1 && status_inputbufferfull && ~(input_write_done) && input_for_mouse && ~(vm_on) && ~(disable_mouse))    mouse_state <= PS2_SEND_INHIBIT;
     else if(mouse_state == PS2_WAIT && mouse_timer == 13'd1 && (mouse_fifo_counter >= 7'd60 || disable_mouse))                                          mouse_state <= PS2_WAIT_START;
     else if(mouse_state == PS2_WAIT && mouse_timer == 13'd1)                                                                                            mouse_state <= PS2_WAIT_FINISH;
     else if(mouse_state == PS2_WAIT_FINISH)                                                                                                             mouse_state <= PS2_IDLE;
 
     // Send sequence
-    else if(mouse_state == PS2_IDLE && status_inputbufferfull && ~(input_write_done) && input_for_mouse)    mouse_state <= PS2_SEND_INHIBIT;
+    else if(mouse_state == PS2_IDLE && status_inputbufferfull && ~(input_write_done) && input_for_mouse && ~(vm_on))    mouse_state <= PS2_SEND_INHIBIT;
     else if(mouse_state == PS2_SEND_INHIBIT)                                                                mouse_state <= PS2_SEND_INHIBIT_WAIT;
     else if(mouse_state == PS2_SEND_INHIBIT_WAIT && mouse_timer == 13'd8)                                   mouse_state <= PS2_SEND_DATA_LOW;
     else if(mouse_state == PS2_SEND_DATA_LOW)                                                               mouse_state <= PS2_SEND_INHIBIT_WAIT;
@@ -915,8 +950,8 @@ mouse_fifo(
 
     .sclr       (cmd_self_test),                                                //Clear on self-test
 
-    .wrreq      (ps2_mouse_reply_done || mouse_recv_final),                     //Write when data ready
-    .data       ((ps2_mouse_reply_done)? mouse_reply : mouse_recv_buffer),      //Select data source
+    .wrreq      (ps2_mouse_reply_done || mouse_recv_final || vm_take),          //Write when data ready
+    .data       ((ps2_mouse_reply_done)? mouse_reply : (vm_take)? vm_d : mouse_recv_buffer),      //Select data source
     .full       (mouse_fifo_full),
     .usedw      (mouse_fifo_usedw),
 

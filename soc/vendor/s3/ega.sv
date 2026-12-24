@@ -164,6 +164,7 @@ module ega #(
 
     // The raster
     output logic        il_on, il_field,  // interlaced, and this field shows the rows 2n + il_field
+    output logic [24:0] cur_pos,          // hardware cursor as it is set: on, column and row (12 bits, signed) of the corner of its 64 x 64 dots
     // S3: the streams processor's primary stream (CR67 bits 3-2 = 3): the buffer shown, the bytes a line, the format
     input  wire  [21:0] sp_fb,
     input  wire  [11:0] sp_stride,
@@ -1256,6 +1257,7 @@ module ega #(
                            dx: s3_cr[6'h1e][5:0], dy: s3_cr[6'h1f][5:0],
                            a: {s3_cr[6'h1c][3:0], s3_cr[6'h1d]}};
     hc_t        hc_q;                   // this frame's
+    always_ff @(posedge clk) cur_pos <= {hc_reg.on, 12'(hc_reg.x) - 12'(hc_reg.dx), 12'(hc_reg.y) - 12'(hc_reg.dy)};
     wire hc_t   hc_nx = vc == vt ? hc_reg : hc_q;       // the next line's
     logic [1:0]  hc_pend;               // the rows still to read
     logic [21:4] hc_line_a;             // the line's 16 bytes

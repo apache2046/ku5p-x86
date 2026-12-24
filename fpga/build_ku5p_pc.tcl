@@ -76,7 +76,9 @@ if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
 
   # Gigabit Ethernet RGMII PHY + Pure-RTL UDP Disk/HID Client + PCF8563 RTC + DDR4 Bridge + ATK-KU5 Top
   read_verilog -sv "${repo}/soc/net/rgmii_phy_ku5p.sv"
-  read_verilog -sv "${repo}/soc/net/udp_disk_hid_client.sv"
+  read_verilog -sv "${repo}/soc/net/ku5_net.sv"
+  read_verilog -sv "${repo}/soc/net/ku5_store.sv"
+  read_verilog -sv "${repo}/soc/net/ku5_link.sv"
   read_verilog -sv "${repo}/soc/pcf8563_rtc_bridge.sv"
   read_verilog -sv "${repo}/soc/ku5p_ddr4_bridge.sv"
   read_verilog -sv "${repo}/soc/vid_mem_port.sv"

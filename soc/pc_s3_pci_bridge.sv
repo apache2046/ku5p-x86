@@ -59,6 +59,7 @@ module pc_s3_pci_bridge #(
   output logic        vid_de,
   output logic [23:0] vid_rgb,
   output logic        vid_ilace, vid_field,
+  output logic [24:0] cur_pos,     // hardware cursor: on, column, row (signed)
 
   // Video memory past the first megabyte and the display lines (S3_MB = 4: vid_mem_port; S3_MB = 1: leave open)
   output logic        vm_go,
@@ -566,6 +567,7 @@ module pc_s3_pci_bridge #(
 
     .il_on     (vid_ilace),
     .il_field  (vid_field),
+    .cur_pos   (cur_pos),
 
     .ce        (vid_ce),
     .hs        (vid_hs),
