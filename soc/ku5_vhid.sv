@@ -7,12 +7,15 @@
 //              read the last one (a keyboard needs 0.7 ms for a byte): old programs read port 60h twice.
 //   Mouse      adds up what it cannot report yet, like a real one: reports of -255 .. 255 a coordinate, every REPORT at most. Each change of a
 //              button gets a report of its own, at the place where it was (8 of them can wait; a way too long for one report: in the last one).
+//              A packet waits for room, but not longer than WAIT without a report: a mouse that may not report must not stop the keys. Then
+//              movement and buttons are added up like in the counters of a real mouse until it reports again.
 //              Wheel after the knock of the IntelliMouse driver (sample rates 200, 100, 80): device number 3, 4 bytes a report.
 // ============================================================================
 module ku5_vhid #(
   parameter int CLK_HZ    = 164_000_000,
   parameter int GAP_US    = 300,
-  parameter int REPORT_US = 5000
+  parameter int REPORT_US = 5000,
+  parameter int WAIT_US   = 200000
 ) (
   input  logic         clk, rst,
   // ---- from the host ----
@@ -51,7 +54,7 @@ module ku5_vhid #(
   logic [9:0]   kgap;                                // microseconds since port 60h was read
   assign kq_n = kw - kr;
   wire          kpar = kc[7] && !v_cmd_d[7];         // the parameter; a command in its place is done as a command, the old one is given up
-  wire          k_room = (kq_n <= 7'd48) && (fill == 0);
+  wire          k_room = (kq_n <= 7'd48 || i_n == 0) && (fill == 0);
 
   always_ff @(posedge clk) begin
     // a byte is taken: done with it (also when a command comes in the same clock)
@@ -99,6 +102,8 @@ module ku5_vhid #(
   typedef struct packed { logic [2:0] b; logic signed [15:0] x, y; logic signed [7:0] z; } ev_t;     // a way and the buttons at its end
   function automatic logic signed [16:0] add17(input logic signed [15:0] a, b); return {a[15], a} + {b[15], b}; endfunction
   function automatic logic signed [8:0]  add9(input logic signed [7:0] a, b);   return {a[7], a} + {b[7], b}; endfunction
+  function automatic logic signed [15:0] sat16(input logic signed [16:0] a); return (a[16] != a[15]) ? {a[16], {15{!a[16]}}} : a[15:0]; endfunction
+  function automatic logic signed [7:0]  sat8(input logic signed [8:0] a);   return (a[8] != a[7]) ? {a[8], {7{!a[8]}}} : a[7:0]; endfunction
   function automatic logic signed [8:0] part(input logic signed [15:0] a); return (a > 16'sd255) ? 9'sd255 : (a < -16'sd255) ? -9'sd255 : a[8:0]; endfunction
   function automatic logic signed [3:0] part_z(input logic signed [7:0] a); return (a > 8'sd7) ? 4'sd7 : (a < -8'sd7) ? -4'sd7 : a[3:0]; endfunction
 
@@ -111,7 +116,8 @@ module ku5_vhid #(
   wire signed [16:0] sx = add17(sum.x, ev.x), sy = add17(sum.y, ev.y);  wire signed [8:0] sz = add9(sum.z, ev.z);
   wire          e_big = (sx[16] != sx[15]) || (sy[16] != sy[15]) || (sz[8] != sz[7]);      // too much for one sum
   wire          e_own = sum_v && (sum_c || e_big);   // needs a sum of its own
-  wire          m_room = !i_m || !e_any || !e_own || !mq_full;
+  logic [17:0]  wt; logic stuck;                     // a packet waits for room since ... us; too long, until the next report nothing waits
+  wire          m_room = !i_m || !e_any || !e_own || !mq_full || stuck;
   assign in_ack = in_req && !in_ack_q && k_room && m_room;
   logic         in_ack_q; always_ff @(posedge clk) in_ack_q <= in_ack && !rst;
 
@@ -130,13 +136,15 @@ module ku5_vhid #(
     // movement of the host
     if (in_ack && i_m && e_any) begin
       mb <= i_b; sum_v <= 1'b1; sum_c <= e_new;
-      if (!sum_v)     sum <= ev;
-      else if (e_own) begin mq[mw[2:0]] <= sum; mw <= mw + 4'd1; sum <= ev; end
-      else            sum <= '{b: i_b, x: sx[15:0], y: sy[15:0], z: sz[7:0]};
+      if (!sum_v)                 sum <= ev;
+      else if (e_own && !mq_full) begin mq[mw[2:0]] <= sum; mw <= mw + 4'd1; sum <= ev; end
+      else                        begin sum <= '{b: i_b, x: sat16(sx), y: sat16(sy), z: sat8(sz)}; sum_c <= sum_c || e_new; end
     end else if (!cur_v) begin                       // the oldest one is next (not in the clock in which it is added to)
       if (mq_some)    begin cur <= mq[mr[2:0]]; mr <= mr + 4'd1; cur_v <= 1'b1; end
       else if (sum_v) begin cur <= sum; sum_v <= 1'b0; cur_v <= 1'b1; end
     end
+
+    if (!in_req || m_room) wt <= '0; else if (us) begin wt <= wt + 18'd1; if (wt == 18'(WAIT_US)) stuck <= 1'b1; end
 
     if (mtime != 0 && us) mtime <= mtime - 13'd1;
     if (vm_cmd) begin
@@ -173,12 +181,12 @@ module ku5_vhid #(
     if (!ob_empty || vm_v) mgap <= '0; else if (us && mgap != '1) mgap <= mgap + 10'd1;
     if (rst) begin
       sum_v <= 1'b0; cur_v <= 1'b0; mb <= '0; mw <= '0; mr <= '0; ma_n <= '0; mc <= '0; vm_v <= 1'b0; ms_on <= 1'b0; ms_id <= '0; mres <= 8'd2; mrate <= 8'd100; mrate1 <= '0; mremote <= 1'b0; mscale <= 1'b0;
-      m_more <= 1'b0; rb <= '0; mtime <= '0; mgap <= '0;
+      m_more <= 1'b0; rb <= '0; wt <= '0; stuck <= 1'b0; mtime <= '0; mgap <= '0;
     end
   end
   // what the report has told is done; the rest comes in the next one
   task automatic take_part;
-    cur.x <= cur.x - 16'(px); cur.y <= cur.y - 16'(py); cur.z <= wheel ? cur.z - 8'(pz) : 8'sd0;
+    wt <= '0; stuck <= 1'b0; cur.x <= cur.x - 16'(px); cur.y <= cur.y - 16'(py); cur.z <= wheel ? cur.z - 8'(pz) : 8'sd0;
     if (r_last) begin cur_v <= 1'b0; rb <= cur.b; end
   endtask
 endmodule
