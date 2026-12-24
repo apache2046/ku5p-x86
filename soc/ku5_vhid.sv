@@ -97,12 +97,8 @@ module ku5_vhid #(
   // Mouse: "sum" takes the movement until a button changes. The change ends it: what comes later begins a new sum, the old one goes to the queue
   // --------------------------------------------------------------------------
   typedef struct packed { logic [2:0] b; logic signed [15:0] x, y; logic signed [7:0] z; } ev_t;     // a way and the buttons at its end
-  function automatic logic signed [15:0] add16(input logic signed [15:0] a, b);
-    logic signed [16:0] s; s = a + b; return (s > 17'sd32767) ? 16'sd32767 : (s < -17'sd32768) ? -16'sd32768 : s[15:0];
-  endfunction
-  function automatic logic signed [7:0] add8(input logic signed [7:0] a, b);
-    logic signed [8:0] s; s = a + b; return (s > 9'sd127) ? 8'sd127 : (s < -9'sd128) ? -8'sd128 : s[7:0];
-  endfunction
+  function automatic logic signed [16:0] add17(input logic signed [15:0] a, b); return {a[15], a} + {b[15], b}; endfunction
+  function automatic logic signed [8:0]  add9(input logic signed [7:0] a, b);   return {a[7], a} + {b[7], b}; endfunction
   function automatic logic signed [8:0] part(input logic signed [15:0] a); return (a > 16'sd255) ? 9'sd255 : (a < -16'sd255) ? -9'sd255 : a[8:0]; endfunction
   function automatic logic signed [3:0] part_z(input logic signed [7:0] a); return (a > 8'sd7) ? 4'sd7 : (a < -8'sd7) ? -4'sd7 : a[3:0]; endfunction
 
@@ -112,7 +108,9 @@ module ku5_vhid #(
   wire          mq_full = (4'(mw - mr) == 4'd8), mq_some = (mw != mr);
   wire          e_new = (i_b != mb), e_any = e_new || (i_x != 0) || (i_y != 0) || (i_z != 0);
   assign ev = '{b: i_b, x: i_x, y: i_y, z: i_z};
-  wire          e_own = sum_v && sum_c;              // needs a sum of its own
+  wire signed [16:0] sx = add17(sum.x, ev.x), sy = add17(sum.y, ev.y);  wire signed [8:0] sz = add9(sum.z, ev.z);
+  wire          e_big = (sx[16] != sx[15]) || (sy[16] != sy[15]) || (sz[8] != sz[7]);      // too much for one sum
+  wire          e_own = sum_v && (sum_c || e_big);   // needs a sum of its own
   wire          m_room = !i_m || !e_any || !e_own || !mq_full;
   assign in_ack = in_req && !in_ack_q && k_room && m_room;
   logic         in_ack_q; always_ff @(posedge clk) in_ack_q <= in_ack && !rst;
@@ -134,7 +132,7 @@ module ku5_vhid #(
       mb <= i_b; sum_v <= 1'b1; sum_c <= e_new;
       if (!sum_v)     sum <= ev;
       else if (e_own) begin mq[mw[2:0]] <= sum; mw <= mw + 4'd1; sum <= ev; end
-      else            sum <= '{b: i_b, x: add16(sum.x, i_x), y: add16(sum.y, i_y), z: add8(sum.z, i_z)};
+      else            sum <= '{b: i_b, x: sx[15:0], y: sy[15:0], z: sz[7:0]};
     end else if (!cur_v) begin                       // the oldest one is next (not in the clock in which it is added to)
       if (mq_some)    begin cur <= mq[mr[2:0]]; mr <= mr + 4'd1; cur_v <= 1'b1; end
       else if (sum_v) begin cur <= sum; sum_v <= 1'b0; cur_v <= 1'b1; end
