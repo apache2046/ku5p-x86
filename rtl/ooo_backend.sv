@@ -385,6 +385,8 @@ module ooo_backend #(
   input  x86_k62_pkg::fp_cdb_t             fp_wb0,
   input  x86_k62_pkg::fp_cdb_t             fp_wb1,
   input  x86_k62_pkg::fp_cdb_t             fp_int1,
+  input  logic                             fp1_raw_v,
+  input  logic [31:0]                      fp1_raw32,
 
   // Simple Port I/O (ROB head, sys_mode == 0 fast path)
   output logic                             io_rd,
@@ -1170,13 +1172,17 @@ module ooo_backend #(
   fpi_t                fpo_q;
   logic                fp0_int_stall_q, fp1_int_stall_q;
   wire  fpi_t          fpi_in      = '{rob_idx: fp_int1.rob_idx, prd: fp_int1.prd, data: fp_int1.idata};
-  wire                 fpi_arr     = fp_int1.valid;
+  logic                movd_fast_q;
+  wire                 fpi_arr     = fp_int1.valid && !movd_fast_q;
   wire                 fpi_ok      = !(do_flush && rob_fl(flush_rng, fp_int1.rob_idx));
   wire                 fpo_go      = fpo_v_q && (aux_cnt == 4'd0) && !muldiv_wb.valid && !(fp_wb0.valid && fp_wb0.prd_en) && !sys_wb_any && !do_flush;
   wire                 fpo_free    = !fpo_v_q || fpo_go;
   wire                 fpi_pop     = fpo_free && (fpi_cnt != 4'd0);
   wire                 fpi_push    = fpi_arr && !(fpo_free && (fpi_cnt == 4'd0));
   wire                 aux_idle    = (aux_cnt == 4'd0) && (fpi_cnt == 4'd0) && !fpo_v_q;
+  // MOVD r32, mm: the number is an operand of the first stage of pipe 1, so it goes straight into the output register if that is free and nothing older is on its
+  // way: one clock less. The FPU delivers it a clock later like every other result; then nobody looks at it
+  wire                 movd_fast   = fp1_raw_v && fpo_free && (fpi_cnt == 4'd0) && !fpi_arr;
   aux_wb_t wb_aux_q;
   always_comb begin
     aux_pl_t p;
@@ -4050,7 +4056,7 @@ module ooo_backend #(
       fpu1_stall_q     <= 1'b0;
       fp0_int_stall_q  <= 1'b0;
       fp1_int_stall_q  <= 1'b0;
-      fpi_val <= 8'd0; fpi_head <= 3'd0; fpi_tail <= 3'd0; fpi_cnt <= 4'd0; fpo_v_q <= 1'b0;
+      fpi_val <= 8'd0; fpi_head <= 3'd0; fpi_tail <= 3'd0; fpi_cnt <= 4'd0; fpo_v_q <= 1'b0; movd_fast_q <= 1'b0;
 
       cnt_cycles        <= 32'd0;
       cnt_retired_insns <= 32'd0;
@@ -4868,11 +4874,15 @@ module ooo_backend #(
       // FP pipe 1 -> integer results: FIFO and output register
       begin
         if (fpo_free) begin
-          fpo_v_q <= fpi_pop ? (fpi_val[fpi_head] && !(do_flush && rob_fl(flush_rng, fpi_rob[fpi_head]))) : (fpi_arr && fpi_ok);
-          fpo_q   <= fpi_pop ? fpi_t'(fpi_mem[fpi_head]) : fpi_in;
+          fpo_v_q <= fpi_pop ? (fpi_val[fpi_head] && !(do_flush && rob_fl(flush_rng, fpi_rob[fpi_head]))) : (movd_fast || (fpi_arr && fpi_ok));
+          fpo_q   <= fpi_pop ? fpi_t'(fpi_mem[fpi_head]) : movd_fast ? '{rob_idx: exf1_q.u.rob_idx, prd: exf1_q.u.prd, data: fp1_raw32} : fpi_in;
         end else if (do_flush && rob_fl(flush_rng, fpo_q.rob_idx)) begin
           fpo_v_q <= 1'b0;
         end
+        movd_fast_q <= movd_fast;
+`ifdef SIMULATION
+        if (movd_fast_q && (!fp_int1.valid || (fpo_q != fpi_in))) $fatal(1, "MOVD: %h went ahead, the FPU delivers %b %h", fpo_q, fp_int1.valid, fpi_in);
+`endif
         for (int i = 0; i < 8; i++) if (do_flush && rob_fl(flush_rng, fpi_rob[i])) fpi_val[i] <= 1'b0;
         if (fpi_push) begin
           fpi_val[fpi_tail] <= fpi_ok;
