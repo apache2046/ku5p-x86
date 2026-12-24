@@ -114,7 +114,7 @@ wire        v_ask    = ((v_cmd_new && v_dev) || v_wait) && ~((input_for_mouse)? 
 reg         v_turn;                                                         // the mouse has had the last one
 always @(posedge clk) v_turn <= rst_n && ((vk_take || vm_take)? vm_take : v_turn);
 wire        vk_open  = vk_v && vk_on && ~(disable_keyboard) && (vk_a || ~(v_ask));
-wire        vm_open  = vm_v && vm_on && ~(disable_mouse)    && (vm_a || ~(v_ask));
+wire        vm_open  = vm_v && vm_on && ~(disable_mouse)    && (vm_a || ~(v_ask || disable_mouse_visible));     // (D4 opens a closed interface for the answer only)
 wire        vk_first = (vk_a == vm_a)? v_turn : vk_a;
 assign vk_take = vk_open && ob_empty && keyb_state == PS2_IDLE  && ~(vm_open && ~(vk_first));
 assign vm_take = vm_open && ob_empty && mouse_state == PS2_IDLE && ~(vk_open && vk_first);
