@@ -96,7 +96,9 @@ module tdp_bram_bpu_sl #(
   end
 endmodule
 
-module bpu (
+module bpu #(
+  parameter bit ITB_TWO   = 1'b1              // a wrongly predicted indirect jump or call takes entries in two longer tables of targets, not in one of them
+) (
   input  logic                               clk,
   input  logic                               rst,
   input  logic                               bpu_flush,
@@ -1007,7 +1009,7 @@ module bpu (
 
   always_comb begin
     logic [1:0] ip;
-    logic       c1_u0, c2_u0, c3_u0;
+    logic       c1_u0, c2_u0, c3_u0, two;
     we_itb0   = 1'b0; we_itb1   = 1'b0; we_itb2   = 1'b0; we_itb3   = 1'b0;
     itb1_u_we = 1'b0; itb2_u_we = 1'b0; itb3_u_we = 1'b0;
     itb1_u_wd = 1'b0; itb2_u_wd = 1'b0; itb3_u_wd = 1'b0;
@@ -1015,6 +1017,7 @@ module bpu (
     c1_u0     = (ip < 2'd1) && !ex_i1_u;
     c2_u0     = (ip < 2'd2) && !ex_i2_u;
     c3_u0     = (ip < 2'd3) && !ex_i3_u;
+    two       = ITB_TWO && !ex_br_q.is_ret;       // (returns: one as before, because ex_itb_kill removes one)
 
     if (ex_train_itb) begin
       if (!ex_br_q.mispredict) begin
@@ -1037,14 +1040,14 @@ module bpu (
           2'd2: begin itb2_u_we = 1'b1; itb2_u_wd = 1'b0; if (!ex_i2_u) we_itb2 = 1'b1; end
           default: begin itb3_u_we = 1'b1; itb3_u_wd = 1'b0; if (!ex_i3_u) we_itb3 = 1'b1; end
         endcase
-        // Allocate in at most ONE longer table with u==0; if all busy, age longer tables!
+        // Take an entry in the first longer table with u==0 (two: in the first two of them); if all busy, age longer tables!
+        // (With one entry two contexts that meet in a table replace each other for ever: neither is right there once, so u stays 0 and the next table is never asked.
+        // The dispatch jumps of m88ksim and perl were wrong up to 3.5 and 2.2 times per 1000 instructions for that reason. Probe: u_ind_ctx)
         if (ip < 2'd3) begin
-          if (c1_u0) begin
-            we_itb1 = 1'b1; itb1_u_we = 1'b1; itb1_u_wd = 1'b0;
-          end else if (c2_u0) begin
-            we_itb2 = 1'b1; itb2_u_we = 1'b1; itb2_u_wd = 1'b0;
-          end else if (c3_u0) begin
-            we_itb3 = 1'b1; itb3_u_we = 1'b1; itb3_u_wd = 1'b0;
+          if (c1_u0 || c2_u0 || c3_u0) begin
+            if (c1_u0)                                                 begin we_itb1 = 1'b1; itb1_u_we = 1'b1; itb1_u_wd = 1'b0; end
+            if (c2_u0 && (two || !c1_u0))                              begin we_itb2 = 1'b1; itb2_u_we = 1'b1; itb2_u_wd = 1'b0; end
+            if (c3_u0 && !(two ? (c1_u0 && c2_u0) : (c1_u0 || c2_u0))) begin we_itb3 = 1'b1; itb3_u_we = 1'b1; itb3_u_wd = 1'b0; end
           end else begin
             if (ip < 2'd1) begin itb1_u_we = 1'b1; itb1_u_wd = 1'b0; end
             if (ip < 2'd2) begin itb2_u_we = 1'b1; itb2_u_wd = 1'b0; end

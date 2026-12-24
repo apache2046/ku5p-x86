@@ -956,6 +956,21 @@
   ]
  },
  {
+  "name": "target_tables_one_entry",
+  "bug": "a wrongly predicted indirect jump took an entry in one table of targets only: two contexts with one index there replaced each other for ever (interpreters: every dispatch jump of such a pair wrong)",
+  "fixed": "the commit that adds the probe u_ind_ctx (all versions before had it)",
+  "tests": [
+   "probes"
+  ],
+  "edits": [
+   [
+    "rtl/bpu.sv",
+    "  parameter bit ITB_TWO   = 1'b1 ",
+    "  parameter bit ITB_TWO   = 1'b0 "
+   ]
+  ]
+ },
+ {
   "name": "predictor_index_without_the_carry",
   "bug": "planted: the address sums for the predictor of a branch in the next 128 bytes are those of the line",
   "fixed": "",
