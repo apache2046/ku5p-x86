@@ -1,5 +1,5 @@
 """sheet.py <out.png> <png>...: contact sheet, 3 per row"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import sys
 from PIL import Image
 P = sys.argv[2:]; n = len(P); w, h = 530, 398; im = Image.new('RGB', (3 * w, h * ((n + 2) // 3)))

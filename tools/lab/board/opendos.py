@@ -1,5 +1,5 @@
 """opendos.py: open a DOS box by Start / Run and check on the picture that it is there (window or full screen)"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import time
 from bd import B
 from PIL import Image

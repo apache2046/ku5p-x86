@@ -1,9 +1,9 @@
 """curhd.py [seconds] [again]: the hardware cursor on the HDMI output: the mouse moves in circles over the empty part of the desktop; EVERY HDMI picture must be the background plus one whole cursor at one place.
 A picture whose upper part shows the cursor at one place and the lower part at another one is counted apart (position changed while the cursor was being displayed)"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import math, subprocess, sys, time, numpy as np
 from PIL import Image
-O = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/.build/lab/hdmi/cur.rgb'; U = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/.build/bin/uvcrgb'; T = float(next((x for x in sys.argv[1:] if x.replace('.', '').isdigit()), 12))
+O = (labpath.W + '/.build/lab/hdmi/cur.rgb'); U = (labpath.W + '/.build/bin/uvcrgb'); T = float(next((x for x in sys.argv[1:] if x.replace('.', '').isdigit()), 12))
 if 'again' not in sys.argv:
     from bd import B
     b = B(); print(b.snap('q5.png')); b.move(560, 200); time.sleep(0.5); p = subprocess.Popen([U, 'rec', O, str(T + 1), '400', '66', '632', '560']); time.sleep(0.8); t0 = time.time(); n = 0

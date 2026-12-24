@@ -1,9 +1,9 @@
 """fliphd.py [hold ms] [again]: FLIPCHK (all DirectDraw modes, page flips) with the capture card as the witness: EVERY HDMI picture is recorded (60 a second), identified by the numbers drawn into it and compared pixel by pixel.
 A picture must be one of the two drawn pictures (whole), black (mode switch), or - for one frame at a flip - upper part one, lower part the other. A DOS box is open; the scaler: 3x up to 426x240, 2x up to 640x360, 1:1 up to 720 rows, 768 rows: one in 16 left out"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import re, subprocess, sys, time, numpy as np
 from collections import Counter
-hold = next((int(x) for x in sys.argv[1:] if x.isdigit()), 200); O = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/.build/lab/hdmi/flip.rgb'; U = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/.build/bin/uvcrgb'
+hold = next((int(x) for x in sys.argv[1:] if x.isdigit()), 200); O = (labpath.W + '/.build/lab/hdmi/flip.rgb'); U = (labpath.W + '/.build/bin/uvcrgb')
 if 'again' not in sys.argv:
     from bd import B
     b = B(); b.click(400, 250); p = subprocess.Popen([U, 'rec', O, str(20 + 28 * (hold * 4 / 1000 + 1.6))]); time.sleep(1); b.type(f'd:\\flipchk {hold} d:\\flip.txt\n', 0.02); p.wait(); time.sleep(2); subprocess.run([sys.executable, '-B', 'gfile.py', 'FLIP.TXT', '--to', 'resapps'])

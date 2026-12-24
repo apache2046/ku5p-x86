@@ -1,5 +1,5 @@
 """look.py <n> <interval s>: a few pictures of the running program on one sheet"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time
 from bd import B
 b = B(); P = []

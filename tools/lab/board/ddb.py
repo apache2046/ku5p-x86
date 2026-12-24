@@ -1,5 +1,5 @@
 """ddb.py <n>: the same on the board"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time
 from bd import B
 b = B(); P = []

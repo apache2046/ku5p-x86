@@ -1,5 +1,5 @@
 """step4.py <bit> <tag> [x16,fight,mass,prof]: start Windows with the image that holds StarCraft, check that it is there, then scall.py"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time
 PY = '../venv/bin/python'; bit, tag = sys.argv[1:3]; t0 = time.time(); IMG = 'img/m031339.img'
 def run(*a, to=2400): r = subprocess.run([PY, '-B', *a], capture_output=True, text=True, timeout=to); o = (r.stdout + r.stderr).strip(); print(f'[{time.time() - t0:.0f} s] {a[0]}:', o[-5000:], flush=True); return r.returncode

@@ -1,5 +1,5 @@
 """dgcmp.py <tag> [reference tag]: results of dosgames.py side by side (realtics: smaller is better; fps: larger is better)"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import re, sys
 def rd(t):
     x = open(f'res64/{t}_dg.txt', errors='replace').read(); D = {}; g = ''

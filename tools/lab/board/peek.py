@@ -1,5 +1,5 @@
 """peek.py <file on D:> ...: copy files from the running guest's D: (through my server, only the needed blocks) to resapps/ and show their end"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import sys; sys.path.insert(0, '.')
 from gfile import Guest
 G = Guest()

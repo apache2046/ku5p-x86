@@ -2,11 +2,11 @@
 With the direct cable the link goes down when the FPGA is configured: wait until it is back with 1000 Mbit/s (configure again otherwise), then reset only the PC.
 --image: my server serves another image (with a new overlay); --put: files are copied into the image first (a new clone is made of it);
 --fresh: a new clone without earlier changes even without --put"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time
 sys.path.insert(0, '.'); from hostip import hostip
 from netup import BOARD, IF, linked, way
-W = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude'; PROBE = W + '/tools/ku5_jtag_probe.py'; A = sys.argv[1:]; bit = A.pop(0); assert os.path.exists(bit), bit; img = None; put = []; fresh = False
+W = labpath.W; PROBE = W + '/tools/ku5_jtag_probe.py'; A = sys.argv[1:]; bit = A.pop(0); assert os.path.exists(bit), bit; img = None; put = []; fresh = False
 def run(*a): return subprocess.run(a, capture_output=True, text=True)
 class Tee:
     def __init__(s, *f): s.f = f

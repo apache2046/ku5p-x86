@@ -1,6 +1,6 @@
 """scrollspd.py <tag>: how fast the map scrolls in the 2D games whose frame rate is set by their timer: Outpost 2 (GDI) and Caesar III. From the left border the mouse stays at the right edge for a fixed time; the way of
 the frame in the small map is measured in its pixels. Five times each. Result res64/<tag>_scroll.txt, pictures frames/sp_<tag>_*.png"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import sys, time
 import numpy as np
 from PIL import Image

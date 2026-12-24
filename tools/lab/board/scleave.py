@@ -1,5 +1,5 @@
 """scleave.py: leave StarCraft from wherever it is, to the desktop (the main menu is known by its green words; Escape or X there means Exit)"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import sys, time
 import sc
 b = sc.b

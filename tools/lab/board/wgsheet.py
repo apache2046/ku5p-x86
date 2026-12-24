@@ -1,5 +1,5 @@
 """wgsheet.py <tag a> <tag b> [n]: picture n (default 2) of every Windows game of two versions side by side -> wg_cmp.png"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import glob, sys
 from PIL import Image, ImageDraw
 T = sys.argv[1:3]; n = int(sys.argv[3]) if len(sys.argv) > 3 else 2; G = ['tribes', 'heroes3', 'caesar3', 'thosp', 'outpost2', 'uplink', 'nfs1', 'mtm']; W, H = 480, 360; o = Image.new('RGB', (W * 4, H * 4)); d = ImageDraw.Draw(o); i = 0

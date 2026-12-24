@@ -1,5 +1,5 @@
 """dosgames.py <tag>: the DOS games of D:\\ERAG\\RUNG.BAT (Doom, Heretic, Hexen, Strife, Quake); results res64/<tag>_dg.txt, host times of the display modes in res64/<tag>_dg_times.txt"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time
 import numpy as np
 from PIL import Image

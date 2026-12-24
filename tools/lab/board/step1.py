@@ -1,5 +1,5 @@
 """step1.py <bit> <tag> [tests]: start Windows with this bitstream on a fresh copy of the image, picture of the desktop, pixel checks of the drawing engine (firstcheck.py)"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import glob, subprocess, sys, time
 PY = '../venv/bin/python'; bit, tag = sys.argv[1:3]; t0 = time.time(); V = [x for x in glob.glob('../*/VGAWR.COM') + glob.glob('../*/VGAWR.EXE') + glob.glob('../*/vgawr.com')]
 def run(*a, to=900): r = subprocess.run([PY, '-B', *a], capture_output=True, text=True, timeout=to); o = (r.stdout + r.stderr).strip(); print(f'[{time.time() - t0:.0f} s] {a[0]}:', o[-3500:], flush=True); return r.returncode

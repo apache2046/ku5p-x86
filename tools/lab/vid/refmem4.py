@@ -1,6 +1,7 @@
 """refmem4.py: only the first part of Strife's demo (reference picture 995) in QEMU with other memory sizes / disk cache sizes / command line options: value at (186..190,113)"""
+import labpath
 import os, subprocess, sys, time, numpy as np
-S = '/tmp/ku5'; sys.path.insert(0, S + '/qemu'); from qctl import Q
+S = labpath.LAB; sys.path.insert(0, S + '/qemu'); from qctl import Q
 R = []
 for n, mb, sd, opt in (('sq9', '9', '512', ''), ('sq10', '10', '256', ''), ('sq64', '64', '16384', ''), ('sq20x', '20', '2048', ' -skill 4'), ('sq32m', '32', '4096', ' -nomusic'), ('sq14', '14', '4096', '')):
     sock = f'/tmp/q_{n}.sock'

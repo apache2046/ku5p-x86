@@ -1,8 +1,9 @@
 """pcdiff.py <dir/ckpt> <binA> <binB> <pc hex> [insns]: retired-PC traces of two builds of the same checkpoint: first divergence, and every x87/system instruction executed up to the first visits of <pc>"""
+import labpath
 import array, collections, struct, subprocess, sys
 import capstone as cs
 import concurrent.futures as cf
-C = '/tmp/ku5/ck'; c, A, B, pc = sys.argv[1:5]; pc = int(pc, 16); N = sys.argv[5] if len(sys.argv) > 5 else '1500000'
+C = (labpath.LAB + '/ck'); c, A, B, pc = sys.argv[1:5]; pc = int(pc, 16); N = sys.argv[5] if len(sys.argv) > 5 else '1500000'
 m = open(f'{C}/{c}.ram', 'rb').read(); R = {x.split()[0]: [int(v, 16) for v in x.split()[1:]] for x in open(f'{C}/{c}.regs') if x[0] != '#'}
 rd = lambda p: struct.unpack_from('<I', m, p)[0] if p + 4 <= len(m) else 0
 def v2p(v):

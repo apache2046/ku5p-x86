@@ -1,10 +1,10 @@
 """cpugames.py <tag>: the Windows games that are limited by the processor, measured so that versions can be compared:
 Half-Life Uplink: timedemo ku1 four times, the game's own result from its console log (-condebug); Tribes: the same view, three windows of 10 s. Pictures frames/cg_<tag>_*.png, result res64/<tag>_cg.txt"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import re, subprocess, sys, time
 import dosbox, gfile
 from bd import B
-tag = sys.argv[1]; b = B(); n = 0; PROBE = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools/ku5_jtag_probe.py'; OUT = open(f'res64/{tag}_cg.txt', 'w', buffering=1); late0 = open('server_run.log').read().count('[LATE]')
+tag = sys.argv[1]; b = B(); n = 0; PROBE = (labpath.W + '/tools/ku5_jtag_probe.py'); OUT = open(f'res64/{tag}_cg.txt', 'w', buffering=1); late0 = open('server_run.log').read().count('[LATE]')
 def say(*a): s = ' '.join(map(str, a)); print(s, flush=True); OUT.write(s + '\n')
 def shot(w):
     global n

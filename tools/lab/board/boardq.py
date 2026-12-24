@@ -1,6 +1,7 @@
 """boardq.py <fullboard arguments>...: queue for the board: waits until neither after.py nor fullboard.py runs and it has the lock, then starts fullboard.py (the board can do one thing at a time)"""
+import labpath
 import fcntl, os, subprocess, sys, time
-os.chdir('/tmp/ku5/board/')
+labpath.cd('board')
 def busy():
     r = subprocess.run(['ps', '-Ao', 'pid,command'], capture_output=True, text=True).stdout.split('\n')
     return [l for l in r if 'ython' in l.split('-c source')[0] and ('fullboard.py /' in l or 'board/after.py /' in l) and '/bin/zsh' not in l]

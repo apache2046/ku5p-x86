@@ -1,5 +1,5 @@
 """wgaudio.py <tag> [game,...]: sound of the Windows games: level of the samples that go to HDMI at the title and in the game (idle: a constant). Uses the steps of wingames.py"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import json, re, subprocess, sys, time, urllib.request
 import numpy as np
 from PIL import Image

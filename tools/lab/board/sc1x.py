@@ -1,7 +1,8 @@
 """sc1x.py <index> <tag> <progress> <mapx> <mapy> <seconds> [speed-down presses]: fast-forward a replay, go to 1x at a fixed game time with the camera on the fight, sample FPS"""
+import labpath
 import sys,time,subprocess,re,json
 import sc
-W='/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude'; idx,tag,p0,mx,my,secs=int(sys.argv[1]),sys.argv[2],float(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]),int(sys.argv[6]); dn=int(sys.argv[7]) if len(sys.argv)>7 else 4
+W=labpath.W; idx,tag,p0,mx,my,secs=int(sys.argv[1]),sys.argv[2],float(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]),int(sys.argv[6]); dn=int(sys.argv[7]) if len(sys.argv)>7 else 4
 b=sc.b
 def click(x,y):
     b.mouse(0,0,reset_corner=True); dx,dy=round(x/2),round(y/2)

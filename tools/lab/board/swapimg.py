@@ -1,8 +1,8 @@
 """swapimg.py <image> <bitstream> [nodown]: shut Windows down, let my disk server serve another image (with its own overlay), program the board, wait for the desktop"""
-import sys; sys.path.insert(0, '/tmp/ku5/board/'); from hostip import hostip
-import os; os.chdir('/tmp/ku5/board/')
+import sys; sys.path.insert(0, (labpath.LAB + '/board/')); from hostip import hostip
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time
-PY = '../venv/bin/python'; W = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude'; B = os.getcwd(); img, bit = os.path.abspath(sys.argv[1]), sys.argv[2]; assert os.path.exists(img) and os.path.exists(bit)
+PY = '../venv/bin/python'; W = labpath.W; B = os.getcwd(); img, bit = os.path.abspath(sys.argv[1]), sys.argv[2]; assert os.path.exists(img) and os.path.exists(bit)
 if 'nodown' not in sys.argv:
     o = subprocess.run([PY, '-B', 'down.py'], capture_output=True, text=True).stdout; print(o.strip())
     if 'safe to turn off' not in o: sys.exit('Windows is not down: nothing changed')

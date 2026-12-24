@@ -1,8 +1,8 @@
 """ovlhd.py [hold ms] [again]: DDPROBE (YUY2 overlays of DirectDraw, unscaled and stretched, in every mode that allows one) with every HDMI picture recorded; a sheet of the pictures that stood still"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time, numpy as np
 from PIL import Image, ImageDraw
-O = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/.build/lab/hdmi/ovl.rgb'; U = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/.build/bin/uvcrgb'; hold = next((x for x in sys.argv[1:] if x.isdigit()), '250')
+O = (labpath.W + '/.build/lab/hdmi/ovl.rgb'); U = (labpath.W + '/.build/bin/uvcrgb'); hold = next((x for x in sys.argv[1:] if x.isdigit()), '250')
 if 'again' not in sys.argv:
     from bd import B
     b = B(); b.click(400, 250); p = subprocess.Popen([U, 'rec', O, '58']); time.sleep(0.6); b.type(f'd:\\ddprobe {hold} d:\\probe.txt\n', 0.02); p.wait(); time.sleep(3); print(b.snap('q5.png')); subprocess.run([sys.executable, '-B', 'gfile.py', 'PROBE.TXT', '--to', 'resapps'], capture_output=True)

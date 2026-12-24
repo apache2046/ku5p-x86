@@ -1,6 +1,7 @@
 """refmem3.py: Strife's demo in QEMU with three other memory sizes: which pixels change against the reference? (the same places as on the board = Strife reads behind the end of a sprite)"""
+import labpath
 import os, subprocess, sys, time
-S = '/tmp/ku5'; sys.path.insert(0, S + '/qemu'); from qctl import Q
+S = labpath.LAB; sys.path.insert(0, S + '/qemu'); from qctl import Q
 R = []
 for n, mb in (('sm12', '12'), ('sm16', '16'), ('sm24', '24')):
     sock = f'/tmp/q_{n}.sock'

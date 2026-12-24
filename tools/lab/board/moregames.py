@@ -1,9 +1,9 @@
 """moregames.py <bit> <tag> [game,...]: the other games, each from a fresh start of Windows: Shadow Warrior and Destruction Derby (need the single-step trap), Duke Nukem 3D, GTA, WarCraft II demo, ZSNES (MMX).
 Pictures frames/mg_<tag>_<game>_<n>.png and one sheet mg_<tag>.png, frame rate and IPC by JTAG, instructions retired at the end (is the machine alive?): res64/<tag>_mg.txt"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import re, subprocess, sys, time
 from PIL import Image, ImageDraw
-PY = '../venv/bin/python'; PROBE = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools/ku5_jtag_probe.py'; bit, tag = sys.argv[1:3]
+PY = '../venv/bin/python'; PROBE = (labpath.W + '/tools/ku5_jtag_probe.py'); bit, tag = sys.argv[1:3]
 G = {
  'swsw':     ('swsw', 'sw640', [14, 'Escape', 1, 'Escape', 25, 'snap', 8, 'snap'], ['hold:ArrowUp:3', 'hold:ArrowLeft:2'], ['snap', 20, 'snap']),
  'ddemo':    ('ddemo', 'demo', [16, 'snap', 'Enter', 12, 'snap'], [], ['snap', 25, 'snap', 25, 'snap', 25, 'snap']),

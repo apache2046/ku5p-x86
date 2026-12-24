@@ -1,6 +1,7 @@
 """scq.py — the board's StarCraft control (sc.py) driving a QEMU guest instead: scq.py <guest> replay <idx> <out.png> [start]"""
+import labpath
 import sys,time,os
-sys.path.insert(0,'/tmp/ku5/qemu'); from qctl import Q
+sys.path.insert(0,(labpath.LAB + '/qemu')); from qctl import Q
 import numpy as np, io, contextlib
 from PIL import Image
 import sc

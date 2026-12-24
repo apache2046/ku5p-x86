@@ -1,7 +1,8 @@
 """oldrun.py <image name without ending> <file on D:>...: files of a finished run: image plus overlay (.cow), read without a server. As a module: Old(name).read(path)"""
+import labpath
 import importlib.util, os, struct, sys
-B = '/tmp/ku5/board/'; sys.path.insert(0, B)
-_s = importlib.util.spec_from_file_location('u', '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools/ku5_udp_server.py'); u = importlib.util.module_from_spec(_s); _s.loader.exec_module(u)
+B = (labpath.LAB + '/board/'); sys.path.insert(0, B)
+_s = importlib.util.spec_from_file_location('u', (labpath.W + '/tools/ku5_udp_server.py')); u = importlib.util.module_from_spec(_s); _s.loader.exec_module(u)
 import gfile
 class Old(gfile.Guest):
     def __init__(g, name, part=314572800):

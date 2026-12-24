@@ -1,5 +1,5 @@
 """diskspeed.py <file on the guest>: DOS prompt copies the file to NUL; my server's log gives the rate"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import re, sys, time
 from bd import B
 b = B(); n0 = os.path.getsize('server_run.log'); b.key('Enter', delay=0.3); t = time.time(); b.type(f'copy /b {sys.argv[1]} nul\n', 0.02); L = []

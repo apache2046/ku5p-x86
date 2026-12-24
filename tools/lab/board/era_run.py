@@ -1,5 +1,5 @@
 """era_run.py <tag> [max_s]: run D:\\ERA\\RUNALL.BAT in a DOS box on the board, wait for the end, photograph the result table"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import sys,time,numpy as np
 from PIL import Image
 import run

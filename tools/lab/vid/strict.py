@@ -6,9 +6,10 @@
   edge        only pixels at which Doom reads behind the end of a sprite: the value depends on the memory (the same pixels change in QEMU with another memory size: vid/refmem.py)
   mode        the first or the last picture (switch of the display mode)
 Everything else is printed and must be looked at. Last line: ALL EXPLAINED or NOT EXPLAINED: n"""
+import labpath
 import os, struct, sys, numpy as np
 from collections import Counter
-V = '/tmp/ku5/vid/'; WAD = {'doom': 'doom1.wad', 'heretic': 'HERETIC1.WAD', 'hexen': 'HEXEN.WAD', 'strife': 'STRIFE0.WAD'}; EDGE = {'doom': {(172, 100), (29, 166), (30, 166), (31, 166), (200, 115)}}
+V = (labpath.LAB + '/vid/'); WAD = {'doom': 'doom1.wad', 'heretic': 'HERETIC1.WAD', 'hexen': 'HEXEN.WAD', 'strife': 'STRIFE0.WAD'}; EDGE = {'doom': {(172, 100), (29, 166), (30, 166), (31, 166), (200, 115)}}
 g = sys.argv[1]; B = np.load(sys.argv[2], mmap_mode='r'); R = [np.load(f, mmap_mode='r') for f in sys.argv[3:]]; h, w = R[0].shape[1:]; W = {'doom': 10, 'strife': 10}.get(g, 16); f = lambda a: np.ascontiguousarray(a[:, ::2] if a.shape[1] == 2 * w else a)
 d = open(V + 'wad/' + WAD[g], 'rb').read(); n, o = struct.unpack_from('<II', d, 4); P = []
 for i in range(n):

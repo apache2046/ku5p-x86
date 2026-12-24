@@ -1,8 +1,9 @@
 """mass.py <tag> [windows] [--nav | --restart]: 200v200 battle, FPS/PMU in 5 s windows from the first battle frame.
    --nav: from the episode screen;  --restart: from inside the running battle (F10, End Mission, Restart);  default: map already selected"""
+import labpath
 import sys,time,subprocess,re,json
 import sc
-b=sc.b; W='/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude'; tag=sys.argv[1]; n=int(sys.argv[2]) if len(sys.argv)>2 and sys.argv[2].isdigit() else 8
+b=sc.b; W=labpath.W; tag=sys.argv[1]; n=int(sys.argv[2]) if len(sys.argv)>2 and sys.argv[2].isdigit() else 8
 def mean(f='mass_wait.png'): a=sc.im(f); return a.mean(), a
 def yl(a): r=a[250:480,0:130]; return ((r[...,1]>150)&(r[...,2]<90)).mean()      # green/yellow unit dots on the minimap
 if '--restart' in sys.argv: b.key('F10',delay=1.2); b.key('KeyE',delay=1.2); b.key('KeyR',delay=1.2); b.key('KeyR',delay=0.3)

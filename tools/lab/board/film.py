@@ -1,5 +1,5 @@
 """film.py <key> <seconds> [interval]: hold a key and take pictures meanwhile: how many are different, sheet of them in sheet.png"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, threading, time
 from bd import B
 from PIL import Image, ImageChops

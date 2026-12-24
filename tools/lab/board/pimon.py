@@ -1,7 +1,8 @@
 """pimon.py <n> <seconds>: run RUNPI <n> on the board; every few seconds MIPS / IPC (JTAG) and the disk requests of my server"""
+import labpath
 import re, subprocess, sys, time
 import run, sc
-b = sc.b; P = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools/ku5_jtag_probe.py'; print(b.stat())
+b = sc.b; P = (labpath.W + '/tools/ku5_jtag_probe.py'); print(b.stat())
 run.start('command', b); time.sleep(2.5); b.type('d:\n', 0.03); b.type('cd \\erag\\superpi\n', 0.03); b.type('del result.txt\n', 0.03); time.sleep(0.5); b.type(f'runpi {sys.argv[1]}\n', 0.03); t0 = time.time(); s0 = b.stat()
 while time.time() - t0 < float(sys.argv[2]):
     o = subprocess.run(['python3', '-B', P, '--fps', '4'], capture_output=True, text=True).stdout; s = b.stat(); m = re.search(r'avg_mips=([\d.]+)', o); i = re.search(r'IPC=([\d.]+)\s+L1D_miss=([\d.]+)%\s+L2_DDR4=([\d.]+)%', o); f = re.search(r'([\d.]+)/1kI', o)

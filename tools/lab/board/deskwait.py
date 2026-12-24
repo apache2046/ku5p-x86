@@ -1,5 +1,5 @@
 """deskwait.py [max_s]: wait until the board shows the 800x600 desktop (teal), then 5 s more"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import sys, time
 import numpy as np
 from PIL import Image

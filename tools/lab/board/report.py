@@ -1,6 +1,6 @@
 """report.py <reference tag> <tag>...: all board results of some versions side by side, read from the raw result files (nothing typed in by hand): markdown table, change against the reference in percent speed
 (times and realtics: old / new - 1; rates: new / old - 1)"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import collections, glob, json, math, re, sys
 REF = dict(compress='5CE35639', gcc='77B923E2', li='3847CF7F', ijpeg='33E64AEC', perl='6992F365', go='49107033', vortexdb='DFA1CF5F', m88ksim='D1D7F1AB', swim='4D0005F6', mgrid='69DEAA87', applu='91828B60',
            turb3dft='607791C7 or 6AB9B486', hydro2d='6729CD98', tomcatv='DFD71B4E'); WRONG = []       # (from QEMU; turb3dft has a second right answer: 80-bit intermediate results)

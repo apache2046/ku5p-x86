@@ -1,5 +1,5 @@
 """gkey.py <action>...: actions in a running program: Key+Key | seconds | =text (\\n = Enter) | @x,y (click) | @@x,y (double click) | !x,y (move only) | snap:<name>"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import sys, time
 from bd import B
 b = B()

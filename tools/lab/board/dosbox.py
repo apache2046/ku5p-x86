@@ -1,9 +1,10 @@
 """dosbox.py: start programs on the board with a check on the picture (keys sent to a desktop that is not ready are lost), and marks that tell a new result file from an old one
 open_box(b): a DOS box with the prompt D:\\>; start_prog(b, cmd): Start / Run, until the desktop is gone; mark(b, dir) / marked(dir, token): KUMARK.TXT written by this run"""
+import labpath
 import os, time
 import numpy as np
 from PIL import Image
-HERE = '/tmp/ku5/board/'
+HERE = (labpath.LAB + '/board/')
 def pic(b, f='dosbox_w.png'):
     b.snap(HERE + f); return np.asarray(Image.open(HERE + f).convert('RGB')).astype(int)
 def desktop(a): return a.shape[:2] == (600, 800) and (np.abs(a - np.array([0, 128, 128])).max(axis=2) < 6).mean() > 0.35

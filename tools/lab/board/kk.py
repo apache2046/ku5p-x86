@@ -1,5 +1,5 @@
 """kk.py <png> <key+key> ...: press key combinations (a number = pause in seconds), then photograph the screen"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import sys, time
 from bd import B
 b = B()

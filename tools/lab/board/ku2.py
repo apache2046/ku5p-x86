@@ -1,1 +1,2 @@
-S = '/tmp/ku5'; PY = S + '/venv/bin/python'
+import labpath
+S = labpath.LAB; PY = S + '/venv/bin/python'

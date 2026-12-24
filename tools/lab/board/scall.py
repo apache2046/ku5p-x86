@@ -1,6 +1,6 @@
 """scall.py <tag> [x16,fight,mass,prof]: all StarCraft measurements exactly as for v6.4, starting from the desktop: replays BOTA and LONG at x16, the BOTA fight at 1x (60 s), the 200 v 200 battle
 three times (8 windows of 5 s); pictures of every step; a profile (addresses) in the fight"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time
 import run, sc
 b = sc.b; tag = sys.argv[1]; what = sys.argv[2].split(',') if len(sys.argv) > 2 else ['x16', 'fight', 'mass']; PY = [sys.executable, '-B']

@@ -1,5 +1,5 @@
 """ovlnum.py: every screenshot of ovl60.py that shows an overlay: position, size and colours against the formula (RGB565 as grabbed)"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import collections, glob, re
 import multiprocessing as mp
 import numpy as np

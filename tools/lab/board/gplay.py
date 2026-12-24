@@ -1,14 +1,14 @@
 """gplay.py <name> <fps seconds> <shots> <action>...: like gkey.py (start command as '=cd \\dir\\nprog\\n'), then measure unique frames and photograph; sheet gsheet.png: board above, reference below"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import glob, subprocess, sys, time
 from PIL import Image
-n, fs, sh = sys.argv[1], sys.argv[2], int(sys.argv[3]); PY = '/tmp/ku5/venv/bin/python'
+n, fs, sh = sys.argv[1], sys.argv[2], int(sys.argv[3]); PY = (labpath.LAB + '/venv/bin/python')
 A = sys.argv[4:]; D = A[A.index('--') + 1:] if '--' in A else []; A = A[:A.index('--')] if '--' in A else A
 if A: subprocess.run([PY, '-B', 'gkey.py', *A], check=True)
 from bd import B
 b = B(); O = '../apps/_shots'
 if float(fs) > 0:
-    p = subprocess.Popen(['python3', '-B', '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools/ku5_jtag_probe.py', '--fps', fs], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    p = subprocess.Popen(['python3', '-B', (labpath.W + '/tools/ku5_jtag_probe.py'), '--fps', fs], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     if D: subprocess.run([PY, '-B', 'gkey.py', *D], check=True)
     o = p.communicate()[0]; print('\n'.join(l[:230] for l in o.split('\n') if 'SUMMARY' in l or 'PMU' in l or 'FLUSH' in l))
 P = []

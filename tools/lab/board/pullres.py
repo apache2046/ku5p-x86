@@ -1,7 +1,7 @@
 """pullres.py: read the board's disk through my server and compare the results of the applications with the QEMU references (checksums)"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import glob, re, subprocess, sys
-env = dict(os.environ, P='8650', MTOOLS_SKIP_CHECK='1'); A = '/tmp/ku5/apps'; O = 'resapps'; os.makedirs(O, exist_ok=True)
+env = dict(os.environ, P='8650', MTOOLS_SKIP_CHECK='1'); A = (labpath.LAB + '/apps'); O = 'resapps'; os.makedirs(O, exist_ok=True)
 print(subprocess.run([sys.executable, '-B', 'pull.py', 'img/peek.img'], env=env, capture_output=True, text=True).stdout.strip()[-80:])
 F = {'winamp': ['WINAMP/RESULT.TXT'], 'mpeg2dec': ['MPEG2DEC/RESULT.TXT'], 'xvid': ['XVID/RESULT.TXT', 'XVID/XB0.TXT'], 'vdub': ['VDUB/RESULT.TXT'], 'lame': ['LAME/RESULT.TXT'], 'crafty': ['CRAFTY/RESULT.TXT'], 'prime95': ['PRIME95/RESULT.TXT', 'PRIME95/SELFTEST.TXT', 'PRIME95/LL.TXT'], 'mplayer': ['MPLAYER/MD5.LOG', 'MPLAYER/BENCH.LOG'], 'dosbench': ['DOSBENCH/MMXSPEED/MMXRES.TXT']}
 for n, fs in F.items():

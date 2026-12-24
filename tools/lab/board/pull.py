@@ -1,8 +1,8 @@
 """pull.py <out.img>: read the whole disk (image + overlay) from my running UDP server and store it as a flat image"""
-import sys; sys.path.insert(0, '/tmp/ku5/board/'); from hostip import hostip
+import sys; sys.path.insert(0, (labpath.LAB + '/board/')); from hostip import hostip
 import sys,socket,struct,select,time,importlib.util,os
-sp=importlib.util.spec_from_file_location('u','/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools/ku5_udp_server.py'); u=importlib.util.module_from_spec(sp); sp.loader.exec_module(u)
-base='/tmp/ku5/board/img/board.img'; N=os.path.getsize(base)//4096; out=open(sys.argv[1],'wb'); out.truncate(N*4096)
+sp=importlib.util.spec_from_file_location('u',(labpath.W + '/tools/ku5_udp_server.py')); u=importlib.util.module_from_spec(sp); sp.loader.exec_module(u)
+base=(labpath.LAB + '/board/img/board.img'); N=os.path.getsize(base)//4096; out=open(sys.argv[1],'wb'); out.truncate(N*4096)
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4<<20); s.bind((hostip(),0)); port=[int(x) for x in os.environ.get('P','0').split()][0] or None
 dst=(hostip(),port or u.PORT if hasattr(u,'PORT') else port); W=24; pend={}; nxt=0; done=0; t0=time.time(); got={}
 def req(b): s.sendto(struct.pack(u.HDR_FMT,u.MAGIC,u.T_RD_REQ,0,b&0xffff,b*8,0),dst); pend[b]=time.time()

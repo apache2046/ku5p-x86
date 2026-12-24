@@ -1,6 +1,6 @@
 """apps2.py <tag>: runs D:\\APPS.BAT (Winamp, MPlayer, mpeg2dec, LAME, Xvid, Crafty, Prime95, MMX speed test, VirtualDub), waits for its log, reads the result files from the guest's disk and compares every checksum
 with the reference from QEMU (apps/<name>/ref/mmx_*). Result: res64/<tag>_apps.txt"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import glob, re, sys, time
 import dosbox, gfile
 from bd import B

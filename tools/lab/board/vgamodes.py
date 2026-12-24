@@ -1,8 +1,8 @@
 """vgamodes.py: the VGA BIOS modes on the HDMI output: VGAM.COM in a full-screen DOS box, every different picture recorded; for each mode the window the picture has on HDMI and a sheet"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time, numpy as np
 from PIL import Image, ImageDraw
-O = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/.build/lab/hdmi/vgam.rgb'; U = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/.build/bin/uvcrgb'
+O = (labpath.W + '/.build/lab/hdmi/vgam.rgb'); U = (labpath.W + '/.build/bin/uvcrgb')
 if 'again' not in sys.argv:
     from bd import B
     b = B(); s = b.snap('q5.png'); print(s)

@@ -1,5 +1,5 @@
 """flipwhy.py: the screenshots of flip60.py that differ from their picture: is every pixel that of picture 0, picture 1 or not drawn yet (black / previous mode)?"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import glob, re, sys
 import multiprocessing as mp
 import numpy as np

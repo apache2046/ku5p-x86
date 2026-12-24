@@ -1,7 +1,7 @@
 """slow.py <seconds>: histogram of program counters and code segment bases, interrupts per second, photographs before and after"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import collections, sys, time
-sys.path.insert(0, '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools'); import ku5_jtag_probe as k
+sys.path.insert(0, (labpath.W + '/tools')); import ku5_jtag_probe as k
 from bd import B
 b = B(); T = float(sys.argv[1]); b.snap('slow0.png'); t0 = time.time(); j = k.FtdiJtag(); C = collections.Counter(); X = collections.Counter(); n = 0
 try:

@@ -1,6 +1,7 @@
 """refs5.py: when the Doom recording is done: finer reference recordings of Hexen, Heretic and Strife one after another"""
+import labpath
 import os, subprocess, time
-S = '/tmp/ku5'
+S = labpath.LAB
 while not os.path.exists(S + '/vid/ref/doom2.npy'): time.sleep(15)
 time.sleep(5)
 for n, mx, c in (('hexen2', '2400', ['cd \\era\\hexen', 'hexen -timedemo demo1 -nosound < key.txt > t1.txt']), ('heretic2', '2400', ['cd \\era\\heretic', 'heretic -timedemo demo1 -nosound > t1.txt']), ('strife2', '3600', ['cd \\era\\strife', 'strife -timedemo demo1 -nosound > t1.txt'])):

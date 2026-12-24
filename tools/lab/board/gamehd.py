@@ -1,6 +1,6 @@
 """gamehd.py <name> <seconds to wait> <seconds to record> <x y w h or 0> <command...>: a game through GRUN (ended after the time), all different HDMI pictures recorded (.build/lab/hdmi/g_<name>.rgb); prints pictures a second
 (each second), short-lived pictures (glitch.py) and makes a sheet of 24 pictures. Keys after 'keys=' are pressed one by one while waiting (KeyA,Enter,...)"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time, numpy as np
 from collections import Counter
 from PIL import Image
@@ -9,7 +9,7 @@ from bd import B
 A = [x for x in sys.argv[1:] if not x.startswith('keys=')]; K = [x[5:].split(',') for x in sys.argv[1:] if x.startswith('keys=')]; name, w0, sec = A[0], float(A[1]), float(A[2]); i = 3; rect = []
 if A[3] == '0': i = 4
 else: rect = A[3:7]; i = 7
-cmd = ' '.join(A[i:]); b = B(); W = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/'; O = f'{W}.build/lab/hdmi/g_{name}.rgb'
+cmd = ' '.join(A[i:]); b = B(); W = (labpath.W + '/'); O = f'{W}.build/lab/hdmi/g_{name}.rgb'
 if cmd != 'again':
     if b.snap('q5.png') == ('720', '400'): b.key('Escape', delay=3)
     run.start(f'd:\\grun {int(w0 + sec + 6)} {cmd}', b); t0 = time.time(); Q = K[0] if K else []; time.sleep(min(6, w0))

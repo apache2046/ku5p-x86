@@ -1,6 +1,6 @@
 """firstcheck.py <tag>: the first checks of a new bitstream: GDICHK (random GDI operations against a DIB, pixel by pixel) in several modes, VGAWR (clocks per
 write through the window at A0000h). Results: res64/<tag>_gdi*.txt, res64/<tag>_vgawr.txt"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time
 from bd import B
 tag = sys.argv[1]; b = B(); PY = '../venv/bin/python'

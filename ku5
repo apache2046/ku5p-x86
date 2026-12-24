@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""ku5 - 一条命令使用板子
+
+  ./ku5 start [--bit 位流或版本号] [--image 镜像]   启动磁盘/键鼠服务，烧写位流，启动 Windows 98，打开画面窗口
+  ./ku5 stop                                        正常关闭 Windows，停止服务
+  ./ku5 view                                        只打开画面窗口（⌘K 键鼠控制板子，⌃⌥ 释放）
+  ./ku5 shot 文件.png                               存一张 HDMI 画面（无损 RGB）
+  ./ku5 status                                      服务、采集驱动、板子的状态
+  ./ku5 capture                                     采集驱动怎么启动（需要在自己的终端里输入密码）
+
+默认位流是 release/current；默认镜像是 .build/lab/board/img/win98.img（第一次从 lab.img 克隆），
+对它的修改保存在旁边的 win98.cow 里，下次启动还在。"""
+import os, subprocess, sys
+W = os.path.dirname(os.path.realpath(__file__)); sys.path.insert(0, W + '/tools/lab')
+from labpath import LAB, PY
+B = LAB + '/board'; IMG = B + '/img/win98.img'; UVC = W + '/.build/bin/uvcrgb'; APP = W + '/.build/KU5View.app'; PORT = 8652
+
+
+def run(*a, **k): return subprocess.run(a, capture_output=True, text=True, **k)
+
+
+def capture_on():
+    r = run(UVC, 'state') if os.path.exists(UVC) else None
+    return bool(r) and r.returncode == 0 and r.stdout.startswith('streaming')
+
+
+def capture_help():
+    print('采集驱动没有运行。请在另一个终端里执行（一直开着，Ctrl+C 结束）：\n  sudo ' + UVC + ' serve')
+
+
+def server(): return [l for l in run('pgrep', '-fl', f'ku5_udp_server.py.*--web-port {PORT}').stdout.strip().split('\n') if l]
+
+
+def view():
+    if not os.path.exists(APP): print(run(sys.executable, '-B', W + '/tools/hdmicap/mkview.py').stdout.strip())
+    subprocess.run(['open', APP])
+    if not capture_on(): capture_help()
+
+
+def start(a):
+    bit = W + '/release/current/ku5p_x86_pc_soc.bit'; img = IMG
+    while a:
+        k = a.pop(0)
+        if k == '--bit':
+            v = a.pop(0); c = [v, f'{W}/release/{v}/ku5p_x86_pc_soc.bit', f'{W}/.build/{v}/fpga/out_pc_soc/ku5p_x86_pc_soc.bit']; bit = next((x for x in c if os.path.isfile(x)), None)
+            if not bit: sys.exit('找不到位流 ' + v)
+        elif k == '--image': img = os.path.abspath(a.pop(0))
+        else: sys.exit('不认识的参数 ' + k)
+    if img == IMG and not os.path.exists(img):
+        src = B + '/img/lab.img'
+        if not os.path.exists(src): sys.exit('没有磁盘镜像：' + src)
+        subprocess.run(['cp', '-c', src, img], check=True)
+    print('位流', os.path.relpath(os.path.realpath(bit), W), '\n镜像', img)
+    r = subprocess.run([PY, '-B', 'start.py', bit, '--image', img], cwd=B)
+    if r.returncode: sys.exit('没有启动成功。网线和网口：' + run(PY, '-B', 'netup.py', 'check', cwd=B).stdout.strip()[-300:])
+    view()
+
+
+def stop():
+    if not server(): print('服务没有在运行'); return
+    o = run(PY, '-B', 'down.py', 'noexit', cwd=B).stdout.strip(); print(o)
+    if 'safe to turn off' not in o: sys.exit('Windows 没有关机（可能有程序开着，或者正在全屏游戏里）。请先退出程序再试；服务保持运行。')
+    for l in server(): subprocess.run(['kill', l.split()[0]])
+    print('Windows 已关闭，服务已停止')
+
+
+def status():
+    s = server(); print('磁盘/键鼠服务：', '运行中，镜像 ' + s[0].split('--disk ')[1].split(' --')[0] if s else '没有运行'); print('采集驱动：', run(UVC, 'state').stdout.strip() if capture_on() else '没有运行')
+    print('画面窗口：', '开着' if run('pgrep', '-f', 'KU5View.app/Contents/MacOS/ku5view').stdout else '没有打开'); o = run('python3', '-B', W + '/tools/ku5_jtag_probe.py', '--fps', '2').stdout; print('板子：', next((l.strip('= ') for l in o.split('\n') if 'SUMMARY' in l), '没有应答'))
+
+
+a = sys.argv[1:]; c = a.pop(0) if a else ''
+if c == 'start': start(a)
+elif c == 'stop': stop()
+elif c == 'view': view()
+elif c == 'status': status()
+elif c == 'capture': print(run(UVC, 'state').stdout.strip()) if capture_on() else capture_help()
+elif c == 'shot' and a: print(run(PY, '-B', W + '/tools/hdmicap/rgbpng.py', os.path.abspath(a[0])).stderr.strip() or '已保存 ' + os.path.abspath(a[0])) if capture_on() else capture_help()
+else: print(__doc__)

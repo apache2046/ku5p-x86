@@ -1,5 +1,5 @@
 """demover.py <tag> [doom,heretic,hexen,strife]: pictures of the DOS games on the board against the complete reference sequences (QEMU); a DOS box is open"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import os, subprocess, sys, time
 import sc
 from ku2 import S, PY

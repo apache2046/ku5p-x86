@@ -1,5 +1,5 @@
 """ovlsheet.py: the different pictures of the last overlay run, by size; one sheet; summary of the log for the streams modes"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import glob, re, subprocess, sys
 import numpy as np
 from PIL import Image

@@ -4,6 +4,7 @@ it is entered as the "router" of this service: being outside of the service's ra
 through a gateway, which is no use here.) The service stays last in the order, so the way to everything else does not change: this is checked, and undone otherwise.
 Whether packets arrive is read from the board (JTAG): Python programs get an empty neighbour table from arp (privacy setting of macOS), in the shell it works.
 check: compares the range with every interface, every network service (also those that are not plugged in) and every route"""
+import labpath
 import ipaddress as ip, re, subprocess, sys, time
 SVC, IF, HOST, MASK, BOARD = 'USB 10/100/1000 LAN', 'en13', '192.168.246.1', '255.255.255.252', '10.10.23.246'
 def run(*a): r = subprocess.run(a, capture_output=True, text=True); return (r.stdout + r.stderr).strip()
@@ -24,7 +25,7 @@ def used():
             d, _, n = p[0].partition('/'); o = d.split('.'); n = int(n) if n else 8 * len(o); U.append((ip.ip_network('.'.join(o + ['0'] * (4 - len(o))) + f'/{n}', strict=False), f'route {p[0]} on {p[3]}'))
     return U
 def linked():
-    m = re.search(r'speed=(\w+) link=(\d).*?udp_rx=(\d+)', run('python3', '-B', '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools/ku5_jtag_probe.py', '--xray')); return bool(m) and m[1] == '1000M' and m[2] == '1' and int(m[3]) > 0
+    m = re.search(r'speed=(\w+) link=(\d).*?udp_rx=(\d+)', run('python3', '-B', (labpath.W + '/tools/ku5_jtag_probe.py'), '--xray')); return bool(m) and m[1] == '1000M' and m[2] == '1' and int(m[3]) > 0
 if __name__ == '__main__':
     U = used(); bad = [(str(n), w) for n, w in U if n.overlaps(NET)]
     print('range for the cable:', NET, '| in use elsewhere:', ', '.join(sorted({str(n) for n, w in U if n.prefixlen < 32}))); print('overlaps:', bad or 'none')

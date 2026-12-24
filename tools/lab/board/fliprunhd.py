@@ -1,8 +1,8 @@
 """fliprunhd.py [ms] [again]: FLIPRUN on the board, every HDMI picture: is it of one colour? The number of the picture is in the colour (red + 31 * green), so skipped or repeated pictures are seen, too"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time, numpy as np
 from collections import Counter
-W = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/'; O = W + '.build/lab/hdmi/fliprun.rgb'; ms = next((int(x) for x in sys.argv[1:] if x.isdigit()), 1500)
+W = (labpath.W + '/'); O = W + '.build/lab/hdmi/fliprun.rgb'; ms = next((int(x) for x in sys.argv[1:] if x.isdigit()), 1500)
 if 'again' not in sys.argv:
     import run
     from bd import B

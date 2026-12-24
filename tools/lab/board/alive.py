@@ -1,6 +1,7 @@
 """alive.py [n]: is the CPU of the board going on? retired instructions, clocks, flushes and program counters over n seconds (JTAG)"""
+import labpath
 import collections, sys, time
-sys.path.insert(0, '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools'); import ku5_jtag_probe as k
+sys.path.insert(0, (labpath.W + '/tools')); import ku5_jtag_probe as k
 j = k.FtdiJtag()
 try:
     for q in range(int(sys.argv[1]) if len(sys.argv) > 1 else 3):

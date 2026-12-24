@@ -1,5 +1,5 @@
 """gtamodes.py: GTA (running, 800x600x32 chosen): frame rate in the display modes of its F11 menu"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time
 from bd import B
 b = B()

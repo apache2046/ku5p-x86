@@ -1,5 +1,5 @@
 """pcxall.py <tag>: copy the Quake screenshots (QSHOT) from the board's disk and compare every pixel with those of QEMU"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys
 tag = sys.argv[1]; env = dict(os.environ, P='8650', MTOOLS_SKIP_CHECK='1'); PY = '../venv/bin/python'
 print(subprocess.run([PY, '-B', 'pull.py', 'img/peek.img'], env=env, capture_output=True, text=True).stdout.strip()[-80:])

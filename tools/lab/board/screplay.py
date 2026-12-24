@@ -1,7 +1,8 @@
 """screplay.py <index> <tag> [mapx mapy at_fraction]... : play one replay at x16 on the board, log progress bar vs wall time and PMU samples"""
+import labpath
 import sys,time,subprocess,threading,re,json,numpy as np
 import sc; from PIL import Image
-W='/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude'
+W=labpath.W
 idx,tag=int(sys.argv[1]),sys.argv[2]; views=[(float(sys.argv[i+2]),int(sys.argv[i]),int(sys.argv[i+1])) for i in range(3,len(sys.argv)-2,3)]
 b=sc.b; pm=[]; stop=False
 def pmu():

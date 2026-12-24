@@ -1,5 +1,5 @@
 """ovl60.py [hold ms]: DDPROBE.EXE (overlays) from the open DOS prompt; screenshots all the time (frames/ovl60), log resapps/PROBE.TXT"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import glob, subprocess, sys, time
 import numpy as np
 from PIL import Image

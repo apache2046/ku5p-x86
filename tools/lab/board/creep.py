@@ -1,5 +1,5 @@
 """creep.py: StarCraft is left completely, started again, and LONG is the first replay: is the end picture that of round 0 of the soak test (creep tiles) and are the scores those of the later rounds?"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time, numpy as np
 from PIL import Image
 import run, sc

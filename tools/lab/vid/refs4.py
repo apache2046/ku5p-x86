@@ -1,6 +1,7 @@
 """refs4.py <name> <slice ms> <max s> <command> ...: a fresh DOS guest (QEMU, disk writes discarded), type the commands, record every distinct frame"""
+import labpath
 import subprocess, sys, time, os
-S = '/tmp/ku5'; sys.path.insert(0, S + '/qemu')
+S = labpath.LAB; sys.path.insert(0, S + '/qemu')
 from qctl import Q
 n, sl, mx = sys.argv[1:4]
 try: Q('/tmp/q_slow.sock').q('quit')

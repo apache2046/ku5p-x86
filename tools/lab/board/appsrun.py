@@ -1,5 +1,5 @@
 """appsrun.py: open a DOS box and start all applications that write checksums, one after another"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import time, run
 from bd import B
 b = B(); run.start('command', b); time.sleep(3)

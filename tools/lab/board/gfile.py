@@ -1,8 +1,9 @@
 """gfile.py <file on D:>... [--to dir] [--ls dir]: files of the running guest's D: through my UDP server (image plus what the guest has written), reading only the blocks that are needed.
 As a module: Guest().read('ERAG/ALLRES.TXT') -> bytes, .ls('ERAG')"""
+import labpath
 import importlib.util, os, select, socket, struct, sys, time
-sys.path.insert(0, '/tmp/ku5/board/'); from hostip import hostip
-_s = importlib.util.spec_from_file_location('u', '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools/ku5_udp_server.py'); u = importlib.util.module_from_spec(_s); _s.loader.exec_module(u)
+sys.path.insert(0, (labpath.LAB + '/board/')); from hostip import hostip
+_s = importlib.util.spec_from_file_location('u', (labpath.W + '/tools/ku5_udp_server.py')); u = importlib.util.module_from_spec(_s); _s.loader.exec_module(u)
 class Guest:
     def __init__(g, port=8650, part=314572800):
         g.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); g.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20); g.s.bind((hostip(), 0)); g.dst = (hostip(), port); g.c = {}; g.p = part; g.nreq = 0

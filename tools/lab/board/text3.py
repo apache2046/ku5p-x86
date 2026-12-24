@@ -1,5 +1,5 @@
 """text3.py: 3D Text started three times: which colours does it choose?"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time
 import numpy as np
 from PIL import Image

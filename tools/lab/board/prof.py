@@ -1,7 +1,8 @@
 """prof.py <seconds> <out.npy> [n blocks]: statistical profile of the running machine: samples by JTAG (last retired linear address, CPL, halted), as fast as the cable allows;
 prints the share of the modules and of the hottest 64-byte blocks. Compare with a disassembly of a checkpoint (t/ckdis.py)"""
+import labpath
 import collections, sys, time
-sys.path.insert(0, '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools/')
+sys.path.insert(0, (labpath.W + '/tools/'))
 import numpy as np, ku5_jtag_probe as k
 T = float(sys.argv[1]); out = sys.argv[2]; nb = int(sys.argv[3]) if len(sys.argv) > 3 else 40; j = k.FtdiJtag(); L = []; t0 = time.time()
 try:

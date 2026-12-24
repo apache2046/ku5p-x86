@@ -1,10 +1,10 @@
 """soak.py <tag> <minutes> [numbers of the replays in the list, default 0,7]: long test: the replays BOTA and LONG at x16 again and again, from the desktop. A replay is computed again by the game itself: one wrong result of the processor and the units go other ways. So
 the picture at its end is compared with that of the first round (upper part, without the panel), and the time with the median. Stops with an X-ray when a replay does not end. Log res64/<tag>_soak.txt"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import json, statistics, subprocess, sys, time
 import numpy as np
 from PIL import Image
-tag, mins = sys.argv[1], float(sys.argv[2]); IX = tuple(map(int, sys.argv[3].split(','))) if len(sys.argv) > 3 else (0, 7); PY = [sys.executable, '-B']; OUT = open(f'res64/{tag}_soak.txt', 'a', buffering=1); P = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools/ku5_jtag_probe.py'
+tag, mins = sys.argv[1], float(sys.argv[2]); IX = tuple(map(int, sys.argv[3].split(','))) if len(sys.argv) > 3 else (0, 7); PY = [sys.executable, '-B']; OUT = open(f'res64/{tag}_soak.txt', 'a', buffering=1); P = (labpath.W + '/tools/ku5_jtag_probe.py')
 def say(*a): s = time.strftime('%H:%M:%S ') + ' '.join(map(str, a)); print(s, flush=True); OUT.write(s + '\n')
 r = subprocess.run(PY + ['scall.py', tag + 'soak', 'none'], capture_output=True, text=True); say(r.stdout.strip().replace('\n', ' | ')[-200:])
 import sc

@@ -1,6 +1,7 @@
 """refmem5.py: the first part of Strife's demo in QEMU slowed down (-icount: some tics are not drawn, so the graphics are loaded in another order): value at (186..190,113) of reference picture 995"""
+import labpath
 import os, subprocess, sys, time, numpy as np
-S = '/tmp/ku5'; sys.path.insert(0, S + '/qemu'); from qctl import Q
+S = labpath.LAB; sys.path.insert(0, S + '/qemu'); from qctl import Q
 R = []
 for n, mb, sd, ic in (('si1', '12', '512', '4'), ('si2', '16', '1024', '4'), ('si3', '24', '4096', '4'), ('si4', '16', '512', '5'), ('si5', '32', '2048', '5'), ('si6', '20', '1024', '3')):
     sock = f'/tmp/q_{n}.sock'

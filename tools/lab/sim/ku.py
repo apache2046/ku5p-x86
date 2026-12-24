@@ -1,8 +1,9 @@
 """ku.py: helper library; every step of the work is a small script that imports this and is started with one plain command"""
+import labpath
 import os, sys, time, subprocess, re, glob
-S = '/tmp/ku5'
-W = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude'
-O = '/Volumes/ext_data/github/XCKU5P/ku5p-x86'
+S = labpath.LAB
+W = labpath.W
+O = os.path.dirname(W) + '/ku5p-x86'                   # the original, only read
 PY = S + '/venv/bin/python'
 SH = S + '/board/sh.png'
 DOFF = 314572800                                       # start of partition D: in the Win98 images

@@ -1,4 +1,5 @@
 """linkwatch.py <seconds>: state of the USB network port, of the start script and of the server, once a second when it changes"""
+import labpath
 import subprocess, sys, time
 last = None; t0 = time.time()
 while time.time() - t0 < float(sys.argv[1]):
@@ -6,4 +7,4 @@ while time.time() - t0 < float(sys.argv[1]):
     p = subprocess.run(['pgrep', '-fl', 'openFPGALoader|start.py|deskwait'], capture_output=True, text=True).stdout; k = (st, 'openFPGALoader' in p, 'deskwait' in p, 'start.py' in p)
     if k != last: print(f'{time.time() - t0:5.1f}', 'link', *st, '| loader', k[1], 'waiting for the desktop', k[2], 'start.py', k[3], flush=True)
     last = k; time.sleep(1)
-print(open('/tmp/ku5/board/server_run.log').read().strip().split('\n')[-1][:150])
+print(open((labpath.LAB + '/board/server_run.log')).read().strip().split('\n')[-1][:150])

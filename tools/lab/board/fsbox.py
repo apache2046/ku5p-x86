@@ -1,13 +1,13 @@
 """fsbox.py <tag> [rounds]: DOS boxes on the full screen: open two boxes, switch each to the full screen, switch between them, back to windows; the text of the full screens is compared with the VGA font
 (any glyph that is not in the font counts as damaged). Pictures frames/fs_<tag>_<n>.png"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import sys, time
 import numpy as np
 from PIL import Image
 import run
 from bd import B
 tag = sys.argv[1]; N = int(sys.argv[2]) if len(sys.argv) > 2 else 2; b = B(); k = 0
-ROM = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude'; FONT = None
+ROM = labpath.W; FONT = None
 def look(what):
     """share of the 2000 cells whose glyph occurs in the reference set, number of cells with an unusual attribute"""
     global k, FONT

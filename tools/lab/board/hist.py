@@ -1,7 +1,7 @@
 """hist.py <seconds> [bin bits]: histogram of the retired program counters (samples without a retirement left out)"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import collections, sys, time
-sys.path.insert(0, '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools'); import ku5_jtag_probe as k
+sys.path.insert(0, (labpath.W + '/tools')); import ku5_jtag_probe as k
 T = float(sys.argv[1]); S = int(sys.argv[2]) if len(sys.argv) > 2 else 8; t0 = time.time(); j = k.FtdiJtag(); C = collections.Counter(); n = 0
 try:
     while time.time() - t0 < T:

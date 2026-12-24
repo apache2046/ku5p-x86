@@ -1,5 +1,5 @@
 """uplk.py <tag>: the Half-Life Uplink demo with its console, started from a window of DOS; a picture every 6 s (frames/ul_<tag>_<n>.png), then Alt+Tab, cls, dir in the DOS box"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import subprocess, sys, time
 import run
 from bd import B

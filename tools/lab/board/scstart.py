@@ -1,5 +1,5 @@
 """scstart.py: start StarCraft from the desktop and go to the list of saved games and replays (import and call go(), or run it)"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import time
 import numpy as np
 from PIL import Image

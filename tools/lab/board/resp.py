@@ -1,5 +1,5 @@
 """resp.py [n]: time from Ctrl+Esc until the start menu is on the screen, and from Escape until it is gone"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import io, sys, time, urllib.request, numpy as np
 from PIL import Image
 from bd import B

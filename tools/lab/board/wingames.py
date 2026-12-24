@@ -1,11 +1,11 @@
 """wingames.py <tag> [game,...]: the Windows games one after the other with the same actions every time; frame rate and counters by JTAG, a picture of every step
 (res64/<tag>_wg.json, frames/wg_<tag>_<game>_<n>.png). Starts from the desktop; a DOS box is opened and used for all"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import json, re, subprocess, sys, time
 import numpy as np
 from PIL import Image
 from bd import B
-PY = '../venv/bin/python'; PROBE = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools/ku5_jtag_probe.py'; tag = sys.argv[1]; b = B(); os.makedirs('frames', exist_ok=True)
+PY = '../venv/bin/python'; PROBE = (labpath.W + '/tools/ku5_jtag_probe.py'); tag = sys.argv[1]; b = B(); os.makedirs('frames', exist_ok=True)
 # directory, program, seconds before the first key, steps to the busy scene, seconds measured, actions meanwhile. GRUN.EXE ends the program afterwards
 G = {
  'tribes':   ('tribes', 'tribes.exe -host raindance', 50, [], 10, []),

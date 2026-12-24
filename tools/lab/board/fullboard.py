@@ -2,7 +2,7 @@
 the number of late answers of the disk server: figures of a part with late answers do not count). Pictures of every step must be looked at before the figures are used.
 parts (default: all): check = desktop, GDI pixel checks, VGA window speed | kern = Windows kernels (Quake, Quake II, 7-Zip, nbench, Super PI) | dos = DOS games | sc = StarCraft replays and battles
 ra = Red Alert battle | diablo = Diablo timedemo | era = SPEC95-like programs | win = Windows games"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import glob, subprocess, sys, time
 PY = '../venv/bin/python'; bit, tag = sys.argv[1:3]; want = sys.argv[3].split(',') if len(sys.argv) > 3 else ['check', 'win', 'cpu', 'sc', 'kern', 'dos', 'ra', 'era', 'diablo']; T0 = time.time()
 LOG = open(f'res64/{tag}_full.txt', 'a', buffering=1); V = glob.glob('../vid/VGAWR.COM')

@@ -1,5 +1,5 @@
 """step3.py <bit> <tag> [game,...]: start Windows with the image that holds the Windows games, check that every game's directory and GRUN.EXE are there, then wingames.py"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import re, subprocess, sys, time
 PY = '../venv/bin/python'; bit, tag = sys.argv[1:3]; t0 = time.time(); IMG = 'img/n23181726.img'
 def run(*a, to=2400): r = subprocess.run([PY, '-B', *a], capture_output=True, text=True, timeout=to); o = (r.stdout + r.stderr).strip(); print(f'[{time.time() - t0:.0f} s] {a[0]}:', o[-4000:], flush=True); return r.returncode

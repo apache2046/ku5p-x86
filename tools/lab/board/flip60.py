@@ -1,5 +1,5 @@
 """flip60.py [hold ms]: FLIPCHK.EXE (in D:\\) from an open DOS prompt; screenshots as fast as possible; every one is identified by the numbers drawn into it and compared pixel by pixel"""
-import os; os.chdir('/tmp/ku5/board/')
+import os, labpath; labpath.cd('board')
 import glob, re, subprocess, sys, time
 import numpy as np
 from PIL import Image

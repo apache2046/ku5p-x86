@@ -1,7 +1,8 @@
 """pipc.py <n> <seconds>: RUNPI <n>; every 5 s: flushes by kind and the most frequent PCs (JTAG)"""
+import labpath
 import collections, re, subprocess, sys, time
 import run, sc
-sys.path.insert(0, '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools'); import ku5_jtag_probe as k
+sys.path.insert(0, (labpath.W + '/tools')); import ku5_jtag_probe as k
 b = sc.b; run.start('command', b); time.sleep(2.5); b.type('d:\n', 0.03); b.type('cd \\erag\\superpi\n', 0.03); b.type(f'runpi {sys.argv[1]}\n', 0.03); t0 = time.time()
 j = k.FtdiJtag(); D = collections.Counter()
 try:
