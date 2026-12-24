@@ -1,16 +1,16 @@
-"""soak.py <tag> <minutes>: long test: the replays BOTA and LONG at x16 again and again, from the desktop. A replay is computed again by the game itself: one wrong result of the processor and the units go other ways. So
+"""soak.py <tag> <minutes> [numbers of the replays in the list, default 0,7]: long test: the replays BOTA and LONG at x16 again and again, from the desktop. A replay is computed again by the game itself: one wrong result of the processor and the units go other ways. So
 the picture at its end is compared with that of the first round (upper part, without the panel), and the time with the median. Stops with an X-ray when a replay does not end. Log res64/<tag>_soak.txt"""
 import os; os.chdir('/tmp/ku5/board/')
 import json, statistics, subprocess, sys, time
 import numpy as np
 from PIL import Image
-tag, mins = sys.argv[1], float(sys.argv[2]); PY = [sys.executable, '-B']; OUT = open(f'res64/{tag}_soak.txt', 'a', buffering=1); P = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools/ku5_jtag_probe.py'
+tag, mins = sys.argv[1], float(sys.argv[2]); IX = tuple(map(int, sys.argv[3].split(','))) if len(sys.argv) > 3 else (0, 7); PY = [sys.executable, '-B']; OUT = open(f'res64/{tag}_soak.txt', 'a', buffering=1); P = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/tools/ku5_jtag_probe.py'
 def say(*a): s = time.strftime('%H:%M:%S ') + ' '.join(map(str, a)); print(s, flush=True); OUT.write(s + '\n')
 r = subprocess.run(PY + ['scall.py', tag + 'soak', 'none'], capture_output=True, text=True); say(r.stdout.strip().replace('\n', ' | ')[-200:])
 import sc
-b = sc.b; t0 = time.time(); T = {0: [], 7: []}; REF = {}; n = bad = 0
+b = sc.b; t0 = time.time(); T = {i: [] for i in IX}; REF = {}; n = bad = 0
 while time.time() - t0 < mins * 60:
-    for i in (0, 7):
+    for i in IX:
         t = f'{tag}_soak'; f = f'res_{t}_{i}.json'
         if os.path.exists(f): os.remove(f)
         try: r = subprocess.run(PY + ['screplay.py', str(i), t], capture_output=True, text=True, timeout=1000)
@@ -22,4 +22,4 @@ while time.time() - t0 < mins * 60:
         if w: b.snap(f'soak_{tag}_{i}_odd{n}.png')
         say(f'round {n} replay {i}: {end:.1f} s, progress {100 * m:.0f}%, picture at the end {100 * same:.1f}% as in round 0' + ('   <-- LOOK' if w else '')); time.sleep(2)
     n += 1
-say(f'{n} rounds, {time.time() - t0:.0f} s, {bad} to look at; medians {statistics.median(T[0]):.1f} / {statistics.median(T[7]):.1f} s'); sys.exit(bad > 0)
+say(f'{n} rounds, {time.time() - t0:.0f} s, {bad} to look at; medians {' / '.join('%.1f' % statistics.median(v) for v in T.values())} s'); sys.exit(bad > 0)

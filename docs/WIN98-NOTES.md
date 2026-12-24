@@ -717,7 +717,11 @@ Quake II 640×480 演示（s13f）`[板]`：707 张不同画面对 QEMU 的 912 
 ### 6.2 HDMI 采集卡 `[板]`（UGREEN 95348 = MS2130S，USB 2b89:5348；工具在 `tools/hdmicap/`）
 - `hdmicap`（AVFoundation，YUV 4:2:2 原始帧，60.00 帧/秒 0 丢帧）：`raw`/`stat`/`rec`；头约 1 秒是空帧，要跳过。颜色是 **BT.709、全范围**；对测试图平均误差 1.25，单像素黑白格亮度逐点正确，彩色边缘因 4:2:2 最大差 240。
 - `capreg hdmi`：直接读芯片测到的 TMDS 时钟、时序、HDMI/DVI。**只会读**；必须用报告 1，原厂固件把其他报告当成写闪存。寄存器资料：github.com/libre213x/libre213x（GPL-2.0，另有可做逐位无损 RGB24 的固件，没有刷）。
-- `uvcrgb`：自己写的用户态 RGB24 驱动（macOS 不列出这个格式），`sudo uvcrgb serve` 接管设备，其余命令不用 root。
+- **`uvcrgb`：自己写的用户态 RGB24 驱动，720p60 逐位无损**（macOS 不列出这个格式）。`sudo uvcrgb serve` 接管设备（用户在单独终端开着），其余命令 `raw`/`stat`/`rec`/`state`/`stop` 不用 root。
+  测试图 1,201 帧连续，每帧 921,600 像素全部相等，帧号无缺口（`checkall.py`）。原厂固件在 720p 下就是无损的，**不需要刷固件**（libre213x 文档说的原厂色偏/锐化是 1080p 的测量，这里没有出现）。
+- 显存对 HDMI 输出（`fbcmp.py`，Win98 桌面 800×600×16，s26）：480,000 像素全部相同，3 次。
+- 帧率互校（StarCraft 主菜单 10 秒）：HDMI 实采 35.18，硬件计数器 35.24。行加倍的模式以采集卡为准。
+- 原始镜像要合并覆盖层才有 S3 驱动：`t/mergecow.py win98_i686_bench.img win98_i686_bench.cow base_s3.img`；只用 `.img` 会停在 640×480 16 色。
 - “视频格式不支持”这句话**没有信号时也会显示**，不能说明输出不合规。先看 `capreg hdmi` 的时钟是否为 0。
 - 第一次接上时完全没有时钟：TMDS 引脚（bank 65）驱动低也读回高（`probe/pad_probe.sv`，LED 脚作对照），重新插拔 HDMI 线后恢复，原因没有确定（接触）。SYSMON 测 bank 电压的写法无效：已知 1.2 V 的 bank 也读 0.14 V，不要用它下结论。
 - 板子 HDMI 口：LVDS 经 0.1 µF 耦合，插座侧每线 49.9 Ω 上拉到 3.3 V（R18～R25）。读对端 EDID：`rv64_game_hd720_ku5p/ddc/read.py`。
