@@ -217,7 +217,14 @@ module mmu_tlb (
   logic [2:0]           stlb_rplru_q;
   logic [3:0]           stlb_epoch_q;
   logic                 stlb_has_global_q; // 1 -> at least one G=1 entry in S-TLB since last scrub
-  logic                 stlb_has_4m_q;     // 1 -> S-TLB holds 4 KiB splinters of a 4 MiB page (INVLPG = full flush)
+  // One bit for every 4 MiB of the linear space: its translations came from a 4 MiB page and lie in the S-TLB as 4 KiB splinters, in up to 1024 sets. INVLPG of an
+  // address there drops everything (one clock later); elsewhere only the set of the address. A bit that stays set while nothing of its 4 MiB is in the TLB does no harm,
+  // so flushes leave the bits alone. (One flag for the whole TLB, cleared by the scrub, made every INVLPG a full flush, and with global pages one scrub started the next.)
+  (* ram_style = "distributed" *) logic lp_mem [0:1023];
+  logic                 lp_w_q;            // the bit of the walk's address (w_vaddr_q)
+  logic                 lp_set_q;          // the walk found the first 4 MiB page there: set it
+  logic                 inv_lp_q;          // the INVLPG of the clock before hit such an address: full flush, clear it
+  logic [9:0]           inv_lpa_q;
   logic                 stlb_scrub_q;
   logic [STLB_BITS-1:0] stlb_scrub_cnt_q;
   logic [3:0]           stlb_hit_vec_q;
@@ -233,6 +240,7 @@ module mmu_tlb (
       stlb_w3[i]   = '0;
       stlb_plru[i] = 3'd0;
     end
+    for (int i = 0; i < 1024; i++) lp_mem[i] = 1'b0;
   end
 `endif
 
@@ -608,8 +616,12 @@ module mmu_tlb (
     end
   end
 
-  // INVLPG of a page that may be backed by 4M splinters -> drop everything (incl. G=1)
-  wire fl_g = flush_global || (invlpg_en && stlb_has_4m_q);
+  // INVLPG of a page that may be backed by 4M splinters -> drop everything (incl. G=1). The pipeline is empty: nothing looks up between the two clocks
+  // (the L1 TLBs are flushed in the first one, and a lookup that starts in the second is cancelled by the flush). The walker stands still in the clock of an INVLPG:
+  // lp_set_q and inv_lp_q are never 1 together, one write port is enough.
+  wire       fl_g   = flush_global || inv_lp_q;
+  wire       lp_rd  = lp_mem[invlpg_en ? invlpg_vaddr[31:22] : w_vaddr_q[31:22]];
+  always_ff @(posedge clk) if (lp_set_q || inv_lp_q) lp_mem[inv_lp_q ? inv_lpa_q : w_vaddr_q[31:22]] <= !inv_lp_q;
 
   // Free-running L1 TLB install payload: S-TLB hit entry or walked/cross page-0 registers
   wire ins_from_p0 = (pw_q == PW_COMMIT) || (pw_q == PW_DW_INS_P1);
@@ -659,7 +671,10 @@ module mmu_tlb (
       cross_rr_q       <= 1'b0;
       stlb_epoch_q      <= 4'd1;
       stlb_has_global_q <= 1'b0;
-      stlb_has_4m_q     <= 1'b0;
+      lp_w_q            <= 1'b0;
+      lp_set_q          <= 1'b0;
+      inv_lp_q          <= 1'b0;
+      inv_lpa_q         <= 10'd0;
 `ifdef SIMULATION
       stlb_scrub_q      <= 1'b0;
 `else
@@ -708,6 +723,11 @@ module mmu_tlb (
       ins_dw_q <= 1'b0;
       fl4m_q  <= 1'b0;
 
+      lp_set_q  <= 1'b0;
+      inv_lp_q  <= invlpg_en && lp_rd;
+      inv_lpa_q <= invlpg_vaddr[31:22];
+      if (!invlpg_en) lp_w_q <= lp_rd;      // (valid from the second clock of a walk on)
+
       // Background 2048-cycle S-TLB scrub (only on reset, G-flush w/ globals, or 15th CR3 wrap!)
       if (stlb_scrub_q) begin
         if (stlb_scrub_cnt_q == {STLB_BITS{1'b1}}) begin
@@ -715,7 +735,6 @@ module mmu_tlb (
           stlb_scrub_cnt_q  <= '0;
           stlb_epoch_q      <= 4'd1;
           stlb_has_global_q <= 1'b0;
-          stlb_has_4m_q     <= 1'b0;
         end else begin
           stlb_scrub_cnt_q <= stlb_scrub_cnt_q + {{(STLB_BITS-1){1'b0}}, 1'b1};
         end
@@ -745,7 +764,6 @@ module mmu_tlb (
           stlb_has_global_q <= 1'b0;
         end else if (!stlb_scrub_q) begin
           stlb_epoch_q <= stlb_epoch_q + 4'd1;
-          if (!stlb_has_global_q) stlb_has_4m_q <= 1'b0; // every splinter just went stale
         end
       end else if (invlpg_en) begin
         if_chk_v_q     <= 1'b0;
@@ -991,9 +1009,9 @@ module mmu_tlb (
                 end else begin
                   p0_is4m_q        <= 1'b1;
                   // Older 4 KiB translations of this 4 MiB range may still be cached (only one of them was INVLPGed):
-                  // retire them all once, before the first superpage splinter is installed (W18)
-                  if (!stlb_has_4m_q) begin
-                    stlb_has_4m_q    <= 1'b1;
+                  // retire them all once, before the first superpage splinter of the range is installed (W18)
+                  if (!lp_w_q) begin
+                    lp_set_q         <= 1'b1;
                     fl4m_q           <= 1'b1;
                     cross_q[0].valid <= 1'b0;
                     cross_q[1].valid <= 1'b0;
@@ -1328,8 +1346,6 @@ module mmu_tlb (
             end else begin
               if (p0_g_q && !(cli_q == CLI_SYS && w_no_alloc_q))
                 stlb_has_global_q <= 1'b1;
-              if (p0_is4m_q && !(cli_q == CLI_SYS && w_no_alloc_q))
-                stlb_has_4m_q <= 1'b1;
               if (cli_q == CLI_IF) begin
                 ins_i_q <= 1'b1;
               end else begin
