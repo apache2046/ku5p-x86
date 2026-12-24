@@ -293,7 +293,23 @@ def torn():
     print('PASS zeros and half a record at the end of the .cow file, a short packet, a changed image')
 
 
-PARTS = [basic, killed, again, two, rivals, full, stopped, torn]
+def ends():
+    """the last sector of an image with an odd number of sectors, sectors behind the end of the disk (the controller does not look): they have to be answered, the PC hangs otherwise"""
+    F = Fpga(P); a = T + '/e.img'; img, _ = image(a, 4, 10); n = 4 * 2048 + 1; img += R.randbytes(512); open(a, 'wb').write(img); p = start(a, '--no-preload'); F.poll(0.3); assert F.size == n
+    for l in (n - 1, n - 2, n, n + 1, n + 7, n + 200, 0xFFFFFFF, 5): d = F.read(l, 1.0); assert d == img[512 * l:512 * l + 512].ljust(512, b'\0'), f'sector {l} of {n}'
+    d = R.randbytes(512); F.write(n - 1, d); F.write(n + 5, d); F.drain(); F.mem = {}; F.own = {}; assert F.read(n - 1) == d; stop(p); assert changed(T + '/e.cow') == {n - 1: d}, 'a sector behind the end is in the file'; F.k.close()
+    print('PASS last sector of an odd number, sectors behind the end of the disk')
+
+
+def runs():
+    """files whose clusters begin at an odd sector: all of them is sent in advance; also a disk without a partition table"""
+    for i, first in enumerate((62, 63)):
+        F = Fpga(P); a = T + f'/r{i}.img'; img, used = image(a, 8, 11, first); p = start(a); F.poll(0.2); filled(F); miss = [l for l in used if l not in F.mem]; assert not miss, f'partition at {first}: {len(miss)} of {len(used)} sectors in use were not sent: {miss[:5]}'; stop(p); F.k.close()
+    F = Fpga(P); a = T + '/r.img'; img = bytearray(R.randbytes(4 << 20)); img[446:510] = bytes(64); img[510:512] = b'\x55\xaa'; open(a, 'wb').write(img); p = start(a); F.poll(0.2); filled(F); assert len(F.mem) == 8192, f'no partitions: {len(F.mem)} of 8192 sectors sent'; stop(p); F.k.close()
+    print('PASS image in advance: clusters at odd sectors, no partition table')
+
+
+PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs]
 
 
 if __name__ == '__main__':

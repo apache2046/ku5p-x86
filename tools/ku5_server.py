@@ -158,9 +158,10 @@ class Disk:
     def files(s):
         """ranges (first sector, number) of everything the file systems use, boot partition first; the whole disk if it is not FAT"""
         m = s.read(0, 1); P = [(m[446 + 16 * i], *struct.unpack_from('<BxxxII', m, 450 + 16 * i)) for i in range(4)] if m[510:] == b'\x55\xaa' else []
+        some = False
         for a, k, p, n in sorted(P, key=lambda x: x[0] != 0x80):
             if k == 0 or n == 0 or p >= s.size: continue
-            n = min(n, s.size - p)                                                         # (a table may hold rubbish)
+            some = True; n = min(n, s.size - p)                                                         # (a table may hold rubbish)
             if k in (5, 15): yield p, n; continue                                          # (extended partitions: simply everything)
             b = s.read(p, 1); bps, spc, rs, nf, re, _, _, f16 = struct.unpack_from('<HBHBHHBH', b, 11); f = f16 or struct.unpack_from('<I', b, 36)[0]
             if bps != 512 or spc == 0 or nf not in (1, 2) or not 0 < f < 65536 or b[510:] != b'\x55\xaa': yield p, n; continue
@@ -170,7 +171,7 @@ class Disk:
                 u = c < last and t[c] & mask
                 if u and a is None: a = c
                 elif not u and a is not None: yield data + (a - 2) * spc, (c - a) * spc; a = None
-        if not P: yield 0, s.size
+        if not some: yield 0, s.size
 
     def quick_boot(s):
         """C:\\MSDOS.SYS in the changed sectors only: no logo, no waiting"""
@@ -209,7 +210,7 @@ class Link:
         if o == b: return True
         if o is not None:
             if not rep: return False
-            s.there[o * 64:o * 64 + 64] = bytes(64)
+            if o * 64 < len(s.there): s.there[o * 64:o * 64 + 64] = bytes(64)
         s.own[p] = b; return True
 
     # ---- sending ----
@@ -223,18 +224,19 @@ class Link:
     def tag(s): return s.disk.id << 16 & 0xFFFF0000 | (s.next or 0)
 
     def pieces(s, lba, n, rep, force=False):
-        """sends the KBs of n sectors from lba on that the FPGA has not got; False if the network queue is full"""
-        lba &= ~1; n = min(n + 1 & ~1, s.disk.size - lba); d = None; fl = s.tag(); ok = False
-        for i in range(0, n, 2):
+        """sends the KBs of n sectors from lba on that the FPGA has not got; False if the network queue is full. force: what the PC waits for is sent in any case, zeros behind the end of the disk"""
+        e = lba + n + 1 & ~1; lba &= ~1; e = e if force else min(e, s.disk.size + 1 & ~1); d = None; fl = s.tag(); ok = False
+        for i in range(0, e - lba, 2):
             p = lba + i >> 1
             if i == 0 or p & 63 == 0: ok = s.claim(p >> 6, rep)
-            if not ok or s.there[p] and not force: continue
-            if d is None: d = memoryview(s.disk.read(lba, n))
+            if not ok or not force and s.there[p]: continue
+            if d is None: d = memoryview(s.disk.read(lba, e - lba))
             try: s.k.sendto(HDR.pack(MAGIC, PIECE, rep, 0, lba + i, fl) + d[512 * i:512 * i + 1024], s.peer)
             except OSError as e:
                 if e.errno in NOROUTE: return None
                 return False
-            s.there[p] = 1; s.n_sent += 1; s.n_piece += 1
+            s.n_sent += 1; s.n_piece += 1
+            if p < len(s.there): s.there[p] = 1
         return True
 
     # ---- what comes from the FPGA ----
