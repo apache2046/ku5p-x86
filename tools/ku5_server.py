@@ -402,16 +402,16 @@ class Link:
 
     # ---- filling its memory ----
     def fill(s):
-        """one step: up to 16 KB; the time until the next one"""
+        """one step: 8 KB; the time until the next one"""
         now = time.monotonic()
         if s.n_seen is None or s.done or not s.preload: return 0.05
         if now - s.st_t > 0.1: return 0.02                                                 # nobody answers: the cable is out, or the FPGA is being configured
-        full = s.n_sent - s.n_seen >= (48 if now - s.t_want < 0.03 else 160)
+        full = s.n_sent - s.n_seen >= (48 if now - s.t_want < 0.03 else 96)                         # (96 KB are 0.8 ms on the line, which is always busy then: 0.3 ms there and back)
         if len(s.fly) >= s.most or not s.based or full and now - s.t_prog > 0.004: return s.settle_up(now)                   # (every 2000 pieces, more often after a loss; and at the beginning)
         if full: s.count(now, 0.002); return 0.0005
         if s.jobs is None: s.jobs = s.todo()
         t = s.n_piece; e = now + 0.0003
-        while s.n_piece - t < 16 and time.monotonic() < e:
+        while s.n_piece - t < 8 and time.monotonic() < e:
             j, s.back = s.back or (s.redo.popleft() if s.redo else next(s.jobs, None)), None
             if j is None:
                 if s.fly: return s.settle_up(now)
@@ -428,7 +428,7 @@ class Link:
         for b in s.hot:
             if 8 * b < s.disk.size: yield 8 * b, 8
         for p, n in s.disk.files():
-            for i in range(0, n or 1, 32): yield p + i, min(32, n - i)
+            for i in range(0, n or 1, 16): yield p + i, min(16, n - i)
 
     # ---- input ----
     def put_keys(s, b, wait=False):
