@@ -748,8 +748,9 @@ int main(int argc, char **argv) {
             last_pc = dut->dbg_cpu_pc;
             last_ret_cyc = cyc;
             stall_dumped = false;
-        } else if (!stall_dumped && cyc > 1000 && (cyc - last_ret_cyc) >= 500000 &&
-                   !(dut->dbg_cpu_halted && ((dut->dbg_eflags >> 9) & 1))) {        // (HLT with interrupts on: an idle system waits up to 10 ms for its clock)
+        } else if (dut->dbg_cpu_halted && ((dut->dbg_eflags >> 9) & 1)) {
+            last_ret_cyc = cyc;                                                     // (HLT with interrupts on: an idle system waits up to 10 ms for its clock)
+        } else if (!stall_dumped && cyc > 1000 && (cyc - last_ret_cyc) == 500000) {
             stall_dumped = true;
             uint32_t lin_pc = dut->dbg_cs_base + last_pc;
             std::fprintf(stderr,
