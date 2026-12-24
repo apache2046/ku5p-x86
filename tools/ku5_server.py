@@ -50,6 +50,12 @@ def patient(f, what, t=20):
         time.sleep(0.05)
 
 
+def sync(f):
+    """what is in the file is on the disk itself, not only in the memory of this computer or of the drive"""
+    try: fcntl.fcntl(f, fcntl.F_FULLFSYNC)
+    except (AttributeError, OSError): os.fsync(f)
+
+
 def alone(path):
     """the file, open to append, for this program only: two servers in one file would lose each other's sectors"""
     f = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
@@ -126,12 +132,19 @@ class Disk:
 
     def close(s):
         if s.log is None or not s.flush(): return
-        t = s.cow + '.tmp'
-        with open(t, 'wb') as f:                                                           # every sector once
-            for b, (d, m) in sorted(s.over.items()):
-                for k in range(8):
-                    if m >> k & 1: f.write((8 * b + k).to_bytes(4, 'little') + d[512 * k:512 * k + 512])
-        s.note(s.sign(t)); os.replace(t, s.cow); os.close(s.log); s.log = None; say(f'[DISK] {s.n} changed sectors in {s.cow}')
+        t = s.cow + '.tmp'; n = os.fstat(s.log).st_size // 516
+        try:
+            if n - s.n > s.n // 8:                                                         # every sector once. Not for a few: that would be a gigabyte copied at every end
+                with open(t, 'wb') as f:
+                    for b, (d, m) in sorted(s.over.items()):
+                        for k in range(8):
+                            if m >> k & 1: f.write((8 * b + k).to_bytes(4, 'little') + d[512 * k:512 * k + 512])
+                    f.flush(); sync(f.fileno())
+                s.note(s.sign(t)); os.replace(t, s.cow)
+            else: sync(s.log); s.note(s.sign(s.cow))
+        except OSError as e:                                                               # (no room for a second file: the first one is as good)
+            say(f'[DISK] {t}: {e.strerror}'); os.path.exists(t) and os.unlink(t); s.note(s.sign(s.cow))
+        os.close(s.log); s.log = None; say(f'[DISK] {s.n} changed sectors in {s.cow}')
 
     def files(s):
         """ranges (first sector, number) of everything the file systems use, boot partition first; the whole disk if it is not FAT"""

@@ -254,7 +254,20 @@ def rivals():
     stop(p); c.saved(T + '/v.cow', 'at the end'); F.k.close(); print('PASS a second server for the same FPGA does not start')
 
 
-PARTS = [basic, killed, again, two, rivals]
+def full():
+    """no room for the changed sectors (here: a limit for the size of files): the server goes on answering, confirms nothing it could not save, and nothing is lost"""
+    import resource
+    F = Fpga(P); a = T + '/f.img'; c = Pc(F, image(a, 8, 7)[0], 1000, 1500); room = lambda n: dict(preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (516 * n + 200,) * 2))
+    for end, sig in ((500, signal.SIGKILL), (1000, signal.SIGTERM)):
+        p = start(a, '--no-preload', **room(end - 400)); n = 0
+        try: c.write(end - F.head); F.drain(1.5)
+        except AssertionError: n = len(F.q)
+        assert p.poll() is None, 'the server has ended'; assert n >= 400, f'{n} writes wait: at least {400 - n} were confirmed without being in the file'; c.check(50); stop(p, sig); p = start(a, '--no-preload'); F.drain(); stop(p, signal.SIGKILL); c.saved(T + '/f.cow', 'after there was room again')
+    p = start(a, '--no-preload', **room(len(c.new) // 2)); i0 = F.id; F.poll(0.3); stop(p); assert not os.path.exists(T + '/f.cow.tmp') and 'f.cow.tmp: File too large' in open(T + '/log').read(); p = start(a, '--no-preload'); F.poll(0.3); assert F.id == i0; c.check(50); stop(p); c.saved(T + '/f.cow', 'no room at the end, where every sector is written once'); F.k.close()
+    print('PASS no room on the disk: reads go on, writes wait and arrive later')
+
+
+PARTS = [basic, killed, again, two, rivals, full]
 
 
 if __name__ == '__main__':
