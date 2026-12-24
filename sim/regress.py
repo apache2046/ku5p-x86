@@ -24,7 +24,7 @@ MULDIV = ['rtl/x86_k62_pkg.sv', 'rtl/int_muldiv.sv', 'sim/ut/muldiv_wrap.sv', 's
 
 def python():
     """an interpreter with unicorn"""
-    for p in (sys.executable, ROOT + '/sim/.venv/bin/python', ROOT + '/.venv/bin/python', '/tmp/kudbg/venv/bin/python3', 'python3'):
+    for p in (sys.executable, ROOT + '/sim/.venv/bin/python', ROOT + '/.venv/bin/python', ROOT + '/.build/lab/venv/bin/python', '/tmp/kudbg/venv/bin/python3', 'python3'):
         try:
             if subprocess.run([p, '-c', 'import unicorn'], capture_output=True).returncode == 0: return p
         except OSError: pass
@@ -81,6 +81,8 @@ def tasks(tier, py, tb, seed, jobs):
     for f in ('ut0_vivado_synth_safety_lint', 'ut1_len_dec', 'ut2_ddr4_bridge', 'ut2b_l2_ddr4_pipe', 'ut3_udp_client', 'ut4_hdmi_av', 'ut5_udp_server', 'ut5b_pcf8563_rtc', 'ut5c_ata_ide'): T.append(('module', f, me + ['func', 'run_ut_suite', f], ''))
     T.append(('module', 'win_post', ['make', '-C', ROOT, 'win-post'], 'posted writes into the window at A0000h in every mode: order, banks, planes'))
     T.append(('module', 's3_model', ['make', '-C', ROOT, 's3-model'], 'drawing engine against a software model: line ends, bases, colours'))
+    T.append(('module', 'vid_scaler', ['make', '-C', ROOT, 'vid-scaler'], 'HDMI scaler: every kind of source mode, no torn picture, sync positions'))
+    T.append(('module', 's3_cursor', ['make', '-C', ROOT, 's3-cursor'], 'hardware cursor in one piece when it is moved while it is displayed'))
     for m in ('test_win98_std', 'test_sys_m12', 'test_paging_m13'):
         for f in functions(m): T.append(('directed', f if m == 'test_win98_std' else m.split('_')[1] + f[4:], me + ['func', m, f], ''))
     for f in ('unit_tests', 'func_conformance', 'test_mode16_seg', 'test_x87_trans', 'test_protected_mode', 'diff_unicorn'): T.append(('directed', f, [py, '-B', f'{SIM}/{f}.py'], ''))
@@ -154,7 +156,7 @@ def mutants(py, only, jobs, seed):
         t0 = time.time(); D = tempfile.mkdtemp(prefix='mut_' + m['name'][:20] + '_')
         try:
             for d in ('rtl', 'sim', 'tests'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'out', '__pycache__', 'tb_*[!p]'), symlinks=True)
-            for d in ('soc/vendor', 'soc/firmware', 'soc/sim/win_post', 'soc/sim/s3_accel_cmp'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'tb_win_post', 'tb_s3_accel'))
+            for d in ('soc/vendor', 'soc/firmware', 'soc/sim/win_post', 'soc/sim/s3_accel_cmp', 'soc/sim/s3_big', 'soc/sim/s3_crtc'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'tb_win_post', 'tb_s3_accel', 'tb_s3_big', 'tb_s3_crtc'))
             for f in glob.glob(ROOT + '/soc/*.sv'): shutil.copy(f, D + '/soc/')
             shutil.copy(ROOT + '/Makefile', D)
             for f in glob.glob(SIM + '/tb_*.cpp'): shutil.copy(f, D + '/sim/')
@@ -165,7 +167,7 @@ def mutants(py, only, jobs, seed):
             r = subprocess.CompletedProcess([], 0, '', '')
             if any(n.startswith('caches') for n in m['tests']): r = subprocess.run(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), cwd=D, capture_output=True, text=True)
             if any(n.startswith('muldiv') for n in m['tests']): r = subprocess.run(verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'), cwd=D, capture_output=True, text=True)
-            if not all(re.match('caches|muldiv|win_post|s3_model', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
+            if not all(re.match('caches|muldiv|win_post|s3_model|vid_scaler|s3_cursor', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
             if r.returncode: return m, None, 'build: ' + (r.stdout + r.stderr)[-400:], time.time() - t0
             found = []
             for n in m['tests']:

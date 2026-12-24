@@ -95,18 +95,22 @@ static void ovset(const Mode& m, uint32_t base) { // a random window, stretched 
     uint32_t l = O.fb; O.row.resize(h); for (int y = 0; y < h; y++) { O.row[y] = l; va += 2 * v1; if (va >= 0) { va += 2 * (v2 - v1); l += O.stride; } } }
 static int raster(const char* fn, int first, int step) {
     auto M = modes(fn); int bad = 0; static std::vector<uint8_t> pic(1 << 20);
-    for (size_t i = first; i < M.size(); i += step) for (int pass = 0; pass < (streams(M[i]) ? 8 : 2); pass++) { // 0, 1: light and heavy traffic; 2: a page flip; 3 on: overlays
-        const Mode& m = M[i]; R.seed(1000 * pass + i); heavy = pass & 1; bool flip = pass == 2, ov = pass > 2, tc = m.b == 32; if (flip && m.w * m.h * m.b / 8 > 0x80000) continue;
+    for (size_t i = first; i < M.size(); i += step) for (int pass = 0; pass < (streams(M[i]) ? 8 : M[i].b == 32 ? 3 : 2); pass++) { // 0, 1: light and heavy traffic; 2: a page flip (true colour: the cursor is moved while it is displayed); 3 on: overlays
+        const Mode& m = M[i]; R.seed(1000 * pass + i); heavy = pass & 1; bool tc = m.b == 32, flip = pass == 2 && !tc, mv = pass == 2 && tc, ov = pass > 2; if (flip && m.w * m.h * m.b / 8 > 0x80000) continue;
         reset(); int mb = m.k >= 1000 ? 0 : (int(i) + 2 * pass + 1) & 3; program(m, mb); auto t0 = cyc;
         for (uint32_t r = 0; r < 131072; r++) { uint64_t v = uint64_t(R()) << 32 | R(); std::memcpy(&pic[8 * r], &v, 8); posted(true, true, r, r + (mb << 17), 255, v); }
         uint32_t obase = ((mb + 1) & 3) << 20; if (ov) { for (uint32_t r = 0; r < 131072; r++) posted(false, true, 0, r + (obase >> 3), 255, uint64_t(R()) << 32 | R()); if (pass > 5) { out(0x3d4, 0x45); out(0x3d5, 0); } ovset(m, obase); }
         int lnn = 0; int vs = 0; bool pv = false, pa = false; long eq = 0, diff = 0, act = 0, over = 0; long first_bad = -1; long tgo = 0, tlast = 0, worst = 0, least = 1 << 30; bool want = false; long limit = cyc + 14000000; int x = 0, y = 0, scan = (reg(m, 9) & 31) + 1, pt = pitch(m); long tv[5] = { 0 }; char msg[200] = "";
         int cx = (reg(m, 0x46) & 7) << 8 | reg(m, 0x47), cy = (reg(m, 0x48) & 7) << 8 | reg(m, 0x49); uint32_t ca = ((reg(m, 0x4c) & 3) << 8 | reg(m, 0x4d)) << 10; bool con = (reg(m, 0x45) & 1) && !(ov && pass > 5); uint32_t start = 0, ehold = 0;
+        std::deque<std::pair<int, int>> ioq; int iogap = 0, ncx = 0, ncy = 0; bool moved = false; // (a moved cursor counts from the next frame on: it is never in two pieces)
+        if (mv) { con = true; cx = 60; cy = 40; for (auto& r : { std::pair<int, int>(0x45, 1), { 0x46, 0 }, { 0x47, cx }, { 0x48, 0 }, { 0x49, cy } }) { out(0x3d4, r.first); out(0x3d5, r.second); } }
         while (vs < 4 && long(cyc) < limit) { // from the second vertical sync on every clock must be equal; meanwhile other writes elsewhere
             if (!d->wcq1 && R() % (heavy ? 3 : 200) == 0 && m.k < 1000) { d->wcq1 = 1; d->wcr1 = (((mb + 2) & 3) << 17) | (R() & 0x1ffff); d->wcb = R(); d->wcd = uint64_t(R()) << 32 | R(); }
             if (!d->lr_go && !lnn && R() % (heavy ? 4 : 150) == 0 && m.k < 1000) { d->lr_go = 1; d->lr_row = R() & 0x7ffff; lnn = 4; nline++; }
-            bool q = d->wcq1; tick(); if (q && a1) d->wcq1 = 0; if (lra) d->lr_go = 0; if (lrv) lnn--;
-            bool v = ras0 >> 26 & 1, ce = ras0 >> 28, a = ras0 >> 24 & 1; if (v && !pv) { tv[vs] = cyc; vs++; y = 0; if (flip && vs == 2) { sreg(0x81cc, 1); out(0x3d4, 0x69, 1); out(0x3d5, 2, 1); } if (flip && vs == 3) start = 0x80000; } pv = v;
+            if (mv && vs == 2 && !moved && y == cy + 9 && x == 5) { moved = true; ncx = cx + 23; ncy = cy + 14; for (auto& r : { std::pair<int, int>(0x3d4, 0x47), { 0x3d5, ncx }, { 0x3d4, 0x49 }, { 0x3d5, ncy } }) ioq.push_back(r); }
+            if (iogap) iogap--; else if (!ioq.empty()) { d->io_a = ioq.front().first; d->io_wdata = ioq.front().second; d->iow0 = d->iow1 = 1; ioq.pop_front(); iogap = 3; }
+            bool q = d->wcq1; tick(); d->iow0 = d->iow1 = 0; if (q && a1) d->wcq1 = 0; if (lra) d->lr_go = 0; if (lrv) lnn--;
+            bool v = ras0 >> 26 & 1, ce = ras0 >> 28, a = ras0 >> 24 & 1; if (v && !pv) { tv[vs] = cyc; vs++; y = 0; if (moved && vs == 3) cx = ncx, cy = ncy; if (flip && vs == 2) { sreg(0x81cc, 1); out(0x3d4, 0x69, 1); out(0x3d5, 2, 1); } if (flip && vs == 3) start = 0x80000; } pv = v;
             if (scgo) { tgo = cyc; want = beats != 0; } if (scwr) tlast = cyc; if (scst && want && vs >= 2) { worst = std::max(worst, tlast - tgo); least = std::min(least, long(cyc) - tlast); want = false; }
             uint32_t e = !ce && a && (tc || O.on) ? (ras0 & 0x1f000000) | ehold : ras0; if (ce && a) { // this dot: what has to be there
                 int il = d->il1 ? 2 : 1, line = il == 2 ? 2 * y + d->fl1 : y / scan, sl = il == 2 ? line : y; uint32_t base = ras0 & 0xffffff; int hc = 0; if (con) { int j = x - cx, l = sl - cy; if (j >= 0 && j < 64 && l >= 0 && l < 64) { uint8_t* p = &pic[ca + 16 * l + 4 * (j >> 4)]; int aw = p[0] << 8 | p[1], xw = p[2] << 8 | p[3], b = 15 - (j & 15); hc = !(aw >> b & 1) ? (xw >> b & 1 ? 2 : 1) : xw >> b & 1 ? 3 : 0; } }
@@ -116,7 +120,7 @@ static int raster(const char* fn, int first, int step) {
                 act += vs >= 2; ehold = e & 0xffffff; }
             if (vs >= 2) { uint32_t mask = a ? 0x1fffffff : 0x1f000000; if ((e ^ ras1) & mask) { if (diff < 12 && getenv("DBG")) std::printf("dot %d line %d got %06x want %06x\n", x, y, ras1 & 0xffffff, e & 0xffffff); if (!diff++) first_bad = cyc, std::snprintf(msg, sizeof msg, "; first at dot %d of line %d (clock %ld): %08x expected %08x", x, y, first_bad - long(t0), ras1, e); } else eq++; }
             if (ce) { if (a) x++; else if (pa) { x = 0; y++; } pa = a; } }
-        bool ok = diff == 0 && act > 100000 && vs == 4 && (!ov || over > 0 || O.mode == 5); bad += !ok; const char* what = flip ? ", page flip" : tc ? ", true colour" : heavy ? ", heavy traffic" : "";
+        bool ok = diff == 0 && act > 100000 && vs == 4 && (!mv || (moved && ioq.empty())) && (!ov || over > 0 || O.mode == 5); bad += !ok; const char* what = flip ? ", page flip" : mv ? ", cursor moved" : tc ? ", true colour" : heavy ? ", heavy traffic" : "";
         std::printf("mode %4d %4dx%-4dx%-2d at %d MB%s: %ld clocks equal, %ld differ, %ld dots, %.1f Hz%s", m.k, m.w, m.h, m.b, mb, what, eq, diff, act, 160e6 / (tv[3] - tv[2]), ok ? "" : "  <== WRONG"); if (worst) std::printf("; display line %ld clocks after its request, %ld before it is needed", worst, least);
         if (ov) std::printf("; overlay format %d %dx%d to %dx%d at %d,%d%s%s key %08x, %ld dots of it", O.fmt, O.W0, O.H0, O.w, O.h, O.x0, O.y0, O.lin ? " filtered" : "", O.mode == 5 ? " keyed" : "", O.key, over); std::printf("%s\n", msg); std::fflush(stdout); O = Ov(); }
     return bad != 0; }

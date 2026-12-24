@@ -18,7 +18,9 @@ struct Mode { const char* name; int w, h, ht, vt; double mhz; bool ilace; int pi
 static const Mode M[] = {
   {"320x200 @70", 320, 200, 400, 449 / 2, 12.5875 / 2, false, 9, 960, 600, 3, 3}, {"640x480 @60", 640, 480, 800, 525, 25.175, false, 8, 640, 480, 1, 1}, {"720x400 @70", 720, 400, 900, 449, 28.322, false, 8, 720, 400, 1, 1},
   {"800x600 @60", 800, 600, 1056, 628, 40.0, false, 7, 800, 600, 1, 1}, {"640x350 @70", 640, 350, 800, 449, 25.175, false, 7, 1280, 700, 2, 2}, {"1024x768 @60", 1024, 768, 1344, 806, 65.0, false, 7, 1024, 720, 1, 1},
-  {"1024x768 @75", 1024, 768, 1312, 800, 78.75, false, 8, 1024, 720, 1, 1}, {"1024x768 interlaced", 1024, 768, 1264, 408, 44.9, true, 10, 1024, 720, 1, 1}, {"643x481 @60 (odd size)", 643, 481, 800, 525, 25.175, false, 6, 643, 481, 1, 1}};
+  {"1024x768 @75", 1024, 768, 1312, 800, 78.75, false, 8, 1024, 720, 1, 1}, {"1024x768 interlaced", 1024, 768, 1264, 408, 44.9, true, 10, 1024, 720, 1, 1}, {"643x481 @60 (odd size)", 643, 481, 800, 525, 25.175, false, 6, 643, 481, 1, 1},
+  {"320x400 @70 (S3 320x200)", 320, 400, 400, 449, 12.5875, false, 7, 640, 400, 2, 1}, {"320x480 @60 (S3 320x240)", 320, 480, 400, 525, 12.5875, false, 6, 640, 480, 2, 1},
+  {"400x600 @60 (S3 400x300)", 400, 600, 528, 628, 20.0, false, 6, 800, 600, 2, 1}, {"512x384 @70", 512, 384, 640, 420, 18.8, false, 6, 512, 384, 1, 1}};
 static uint16_t px(uint32_t k, int x, int y) { uint32_t h = (k * 0x9E3779B1u) ^ (uint32_t)(x * 0x85EBCA77u) ^ (uint32_t)(y * 0xC2B2AE3Du); h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; return (uint16_t)(h | 1); }
 struct Pic { uint32_t k; int m; uint64_t t; };
 static std::deque<Pic> done; static int errors = 0, frames_ok = 0, frames_old = 0; static uint32_t pic_no = 1;
@@ -31,6 +33,8 @@ static uint32_t expect(const Pic& p, int x, int y) {
   int c = (x - l) / m.sx, r = (y - t) / m.sy; if (m.h > 720) r += r / 15; uint16_t v = px(m.ilace ? 7 : p.k, c, r);
   uint32_t R = v >> 11, G = v >> 5 & 63, B = v & 31; return (R << 3 | R >> 2) << 16 | (G << 2 | G >> 4) << 8 | (B << 3 | B >> 2);
 }
+// 720p60 sync: HS 40 dots from dot 1390 on, VS five lines, changing with the leading edge of HS
+static void sync_check() { static int bad = 0; int x = d->hdmi_x, y = d->hdmi_y, p = y * 1650 + x; bool hs = x >= 1390 && x < 1430, vs = p >= 724 * 1650 + 1390 && p < 729 * 1650 + 1390; if ((d->hdmi_hs != hs || d->hdmi_vs != vs) && !bad++) BAD("sync at %d,%d: HS %d VS %d", x, y, d->hdmi_hs, d->hdmi_vs); }
 static uint32_t last_crc = 0; static bool have_crc = false; static int crc_ok = 0;
 static void frame_end(int skip) {
   if (skip > 0) return;
@@ -77,6 +81,7 @@ int main(int argc, char** argv) {
         else if (prev_de_frame && d->hdmi_y == 720) { prev_de_frame = false; if (!done.empty()) frame_end(skip); skip--; crc_seen = 0; }
         else if (d->hdmi_y == 723 && have_crc && !crc_seen) { crc_seen = 1; have_crc = false; if (d->frame_crc != last_crc) BAD("CRC %08x expected %08x", d->frame_crc, last_crc); else crc_ok++; }
       }
+      if (up && !d->pix_rst && soc > 2000) sync_check();
       d->pix_clk = up; d->eval();
     }
   }

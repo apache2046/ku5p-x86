@@ -749,5 +749,55 @@
     "  logic [19:0]        pf1_q;\n  logic pf2_v_q; logic [LQ_BITS-1:0] pf2_i_q; logic [19:0] pf2_q;\n"
    ]
   ]
+ },
+ {
+  "name": "s3_low_modes_half_as_wide",
+  "bug": "v6.4 to s27: the S3's 320x200, 320x240 and 400x300 modes (rows doubled, dots not) were shown on HDMI half as wide as they should be",
+  "fixed": "this commit",
+  "tests": [
+   "vid_scaler"
+  ],
+  "edits": [
+   [
+    "soc/pc_video_scaler_720p.sv",
+    "end else if ((next_h_q > next_w_q) && (next_w_q <= 11'd640)) begin",
+    "end else if (1'b0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "hdmi_vsync_not_with_hsync",
+  "bug": "v6.4 to s27: VS of the HDMI output changed at dot 0 of a line, not with the leading edge of HS (CEA-861)",
+  "fixed": "this commit",
+  "tests": [
+   "vid_scaler"
+  ],
+  "edits": [
+   [
+    "soc/pc_video_scaler_720p.sv",
+    "hdmi_vs <= ((y_q == 10'd724) && (x_q >= 11'd1390)) || ((y_q >= 10'd725) && (y_q < 10'd729)) || ((y_q == 10'd729) && (x_q < 11'd1390));",
+    "hdmi_vs <= (y_q >= 10'd725)  && (y_q < 10'd730);"
+   ]
+  ]
+ },
+ {
+  "name": "s3_cursor_torn",
+  "bug": "v6.4 to s27: the position of the hardware cursor took effect at once: a cursor that was moved while it was displayed was shown in two pieces (4 % of the pictures of a moving mouse)",
+  "fixed": "this commit",
+  "tests": [
+   "s3_cursor"
+  ],
+  "edits": [
+   [
+    "soc/vendor/s3/ega.sv",
+    "wire hc_t   hc_nx = vc == vt ? hc_reg : hc_q;",
+    "wire hc_t   hc_nx = hc_reg;"
+   ],
+   [
+    "soc/vendor/s3/ega.sv",
+    "i = px - hc_q.x + 11'(hc_q.dx);",
+    "i = px - hc_reg.x + 11'(hc_reg.dx);"
+   ]
+  ]
  }
 ]

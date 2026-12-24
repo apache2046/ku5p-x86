@@ -921,7 +921,8 @@ module ku5p_pc_top #(
             vid_hash_q      <= 32'h811C_9DC5;
             if (uniq_hit) vid_uniq_total_q <= vid_uniq_total_q + 32'd1;
           end else if (vid_de) begin
-            vid_hash_q <= {vid_hash_q[30:0], vid_hash_q[31]} ^ ({8'd0, vid_rgb} + 32'h9E37_79B9);
+            // (an addition: with XOR two equal rows of a multiple of 32 dots cancel out, so 320x200 pictures with doubled rows were never different)
+            vid_hash_q <= {vid_hash_q[30:0], vid_hash_q[31]} + {vid_rgb, 8'hB9};
             if (vid_rgb != 24'd0) s3_seen_nz_soc_q <= 1'b1;
           end
         end

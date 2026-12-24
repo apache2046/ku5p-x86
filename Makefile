@@ -77,14 +77,19 @@ win-post:
 
 # The S3 with 4 MB (memory port, DDR4 bridge) against the 1 MB version (every clock of the raster) and an ideal drawing engine
 s3-big:
+	$(MAKE) s3-big-build
+	$(MAKE) -j9 s3-big-modes-0 s3-big-modes-1 s3-big-modes-2 s3-big-modes-3 s3-big-dd-0 s3-big-dd-1 s3-big-dd-2 s3-big-dd-3 s3-big-engine
+s3-big-build:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module top -Mdir soc/sim/s3_big/obj_dir -o ../tb_s3_big \
 		soc/sim/s3_big/top.sv soc/vendor/s3/ega.sv soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_overlay.sv soc/vendor/s3/s3_trio64.sv \
 		soc/vid_mem_port.sv soc/ku5p_ddr4_bridge.sv soc/sim/s3_big/tb.cpp > /dev/null
-	$(MAKE) -j3 s3-big-modes s3-big-dd s3-big-engine
-s3-big-modes:
-	soc/sim/s3_big/tb_s3_big raster soc/sim/s3_crtc/modes.txt 0 1
-s3-big-dd:
-	soc/sim/s3_big/tb_s3_big raster soc/sim/s3_crtc/modes_dd.txt 0 1
+s3-big-modes-%:
+	soc/sim/s3_big/tb_s3_big raster soc/sim/s3_crtc/modes.txt $* 4
+s3-big-dd-%:
+	soc/sim/s3_big/tb_s3_big raster soc/sim/s3_crtc/modes_dd.txt $* 4
+# (one true colour mode: the picture and a cursor that is moved while it is displayed)
+s3-cursor: s3-big-build
+	soc/sim/s3_big/tb_s3_big raster soc/sim/s3_crtc/modes_dd.txt 2 1000
 s3-big-engine:
 	soc/sim/s3_big/tb_s3_big engine soc/sim/s3_crtc/modes.txt 1 3000
 
@@ -102,10 +107,17 @@ vesa-modes:
 vid-port:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module vid_port_wrap -Mdir sim/obj_vid_port -o ../tb_vid_port \
 		soc/ku5p_ddr4_bridge.sv soc/vid_mem_port.sv sim/vid_port_wrap.sv sim/tb_vid_port.cpp > /dev/null
-	sim/tb_vid_port 1 2000000
+	$(MAKE) vid-scaler-build
+	$(MAKE) -j 3 vid-port-1 vid-port-2 vid-port-3
+vid-scaler-build:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module vid_scaler_wrap -Mdir sim/obj_scaler -o ../tb_scaler \
 		soc/ku5p_ddr4_bridge.sv soc/vid_mem_port.sv soc/pc_video_scaler_720p.sv sim/vid_scaler_wrap.sv sim/tb_scaler.cpp > /dev/null
+vid-scaler: vid-scaler-build vid-port-2
+vid-port-1:
+	sim/tb_vid_port 1 2000000
+vid-port-2:
 	sim/tb_scaler 0
+vid-port-3:
 	sim/tb_scaler 1
 
 # Displayed columns of every Win98 S3 driver mode

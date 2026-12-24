@@ -3,6 +3,7 @@
 // The capture side packs the raster (up to 1024x768, RGB565) into lines of 16 pixels and writes them to one of four picture buffers; the output
 // side always shows the newest complete picture, so nothing tears whatever the refresh rate of the source is. Interlaced modes: both fields go
 // into one buffer. Scaling: 3x3 up to 426x240, 2x2 up to 640x360, else 1:1 and centred; more than 720 rows: one row in 16 is left out.
+// More rows than columns: the S3's 320x200, 320x240 and 400x300 modes send every row twice but every dot once; the dots are doubled, too.
 // The output reads one source row ahead into a two-row buffer (one RAMB36).
 // Coordinates (x, y) align directly with hdmi_link.sv audio data islands.
 // ============================================================================
@@ -146,7 +147,7 @@ module pc_video_scaler_720p (
 
   // ---- Destination 1280x720p60 Output Domain (pix_clk = 74.25 MHz) ----
   // CEA-861 720p60: H total 1650 (active 0..1279, HS 1390..1429),
-  //                 V total 750  (active 0..719,  VS 725..729)
+  //                 V total 750  (active 0..719,  VS five lines, from the HS after line 724 on: it changes with the leading edge of HS)
   (* ASYNC_REG = "TRUE" *) logic [1:0] tog_sync_q;
   (* ASYNC_REG = "TRUE" *) logic [1:0] s3_nz_sync_q;
   (* ASYNC_REG = "TRUE" *) logic [4:0] diag_s0_q, diag_s1_q;
@@ -281,7 +282,7 @@ module pc_video_scaler_720p (
       hdmi_y  <= y_q;
       hdmi_de <= (x_q < 11'd1280) && (y_q < 10'd720);
       hdmi_hs <= (x_q >= 11'd1390) && (x_q < 11'd1430);
-      hdmi_vs <= (y_q >= 10'd725)  && (y_q < 10'd730);
+      hdmi_vs <= ((y_q == 10'd724) && (x_q >= 11'd1390)) || ((y_q >= 10'd725) && (y_q < 10'd729)) || ((y_q == 10'd729) && (x_q < 11'd1390));
       vis_q   <= in_box;
       if (vis_q) crc_q <= crc16(crc_q, pix_c);
 
@@ -318,6 +319,10 @@ module pc_video_scaler_720p (
               scale_x_q <= 2'd2; scale_y_q <= 2'd2;
               disp_w_q  <= {next_w_q[9:0], 1'b0};
               disp_h_q  <= {next_h_q[9:0], 1'b0};
+            end else if ((next_h_q > next_w_q) && (next_w_q <= 11'd640)) begin
+              scale_x_q <= 2'd2; scale_y_q <= 2'd1;
+              disp_w_q  <= {next_w_q[9:0], 1'b0};
+              disp_h_q  <= (next_h_q > 11'd720) ? (next_h_q - {4'd0, next_h_q[10:4]}) : next_h_q;
             end else begin
               scale_x_q <= 2'd1; scale_y_q <= 2'd1;
               disp_w_q  <= next_w_q;

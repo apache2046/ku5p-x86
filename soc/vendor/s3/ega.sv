@@ -1242,9 +1242,21 @@ module ega #(
     // CR4E and line CR4F. The next line's 16 bytes are read in the
     // horizontal blank (the RAM's two rows, in blanked characters' fetches),
     // shown from the next line's display enable.
-    wire        hc_on = S3 && s3_cr[6'h15][0];
-    wire [10:0] hc_x = {s3_cr[6'h16][2:0], s3_cr[6'h17]};
-    wire [10:0] hc_y = {s3_cr[6'h18][2:0], s3_cr[6'h19]};
+    // The registers are taken once a frame, at the end of the last line: a
+    // cursor that is moved while it is on the screen stays in one piece.
+    typedef struct packed {
+        logic        on;
+        logic [10:0] x, y;
+        logic [5:0]  dx, dy;
+        logic [21:10] a;
+    } hc_t;
+    wire hc_t   hc_reg = '{on: S3 && s3_cr[6'h15][0],
+                           x: {s3_cr[6'h16][2:0], s3_cr[6'h17]},
+                           y: {s3_cr[6'h18][2:0], s3_cr[6'h19]},
+                           dx: s3_cr[6'h1e][5:0], dy: s3_cr[6'h1f][5:0],
+                           a: {s3_cr[6'h1c][3:0], s3_cr[6'h1d]}};
+    hc_t        hc_q;                   // this frame's
+    wire hc_t   hc_nx = vc == vt ? hc_reg : hc_q;       // the next line's
     logic [1:0]  hc_pend;               // the rows still to read
     logic [21:4] hc_line_a;             // the line's 16 bytes
     logic [127:0] hc_buf;               // the next line's
@@ -1314,20 +1326,22 @@ module ega #(
             endcase
         // S3: at a line's horizontal blank, the next line's cursor (its
         // rows read in states 6-7)
-        if (rst)
+        if (rst) begin
             hc_pend <= 0;
-        else if (hblank_rise) begin
+            hc_q <= '0;
+        end else if (hblank_rise) begin
             logic [10:0] nl, j;
+            hc_q <= hc_nx;
             nl = vc == vt ? 11'd0 : vc + 1'b1;
             // (interlaced: the frame's line, the field's two apart; the
             // field changes with line 0)
             if (ilace)
                 nl = {nl[9:0], vc == vt ? !field : field};
-            j = nl - hc_y + 11'(s3_cr[6'h1f][5:0]);
-            hc_buf_vis <= hc_on && nl >= hc_y && j < 11'd64;
+            j = nl - hc_nx.y + 11'(hc_nx.dy);
+            hc_buf_vis <= hc_nx.on && nl >= hc_nx.y && j < 11'd64;
             ov_ln_y <= nl;
             ov_ln_first <= vc == vt;
-            hc_line_a <= {s3_cr[6'h1c][3:0], s3_cr[6'h1d], 6'd0} + 18'(j[5:0]);
+            hc_line_a <= {hc_nx.a, 6'd0} + 18'(j[5:0]);
             hc_pend <= S3 && !BIG ? 2'd2 : 2'd0;
         end else if (fst == 4'd7 && !cclk)
             hc_pend <= hc_pend - 1'b1;
@@ -1553,7 +1567,7 @@ module ega #(
         logic [10:0] i;
         logic  [1:0] g;
         logic [15:0] aw, xw;
-        i = px - hc_x + 11'(s3_cr[6'h1e][5:0]);
+        i = px - hc_q.x + 11'(hc_q.dx);
         g = i[5:4];
         aw = {hc_cur[8 * (4 * g) +: 8], hc_cur[8 * (4 * g + 1) +: 8]};
         xw = {hc_cur[8 * (4 * g + 2) +: 8], hc_cur[8 * (4 * g + 3) +: 8]};
