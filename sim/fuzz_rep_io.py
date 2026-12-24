@@ -118,6 +118,8 @@ class Prog:
         c += [f"mov dword [{V}v_eip], .r{i}"]
         if tf and s.mode != V86: c += ["popfd"]
         c += [f".r{i}: {pre}{name}", f".n{i}:", f"mov dword [{V}v_eip], 0", "cld", f"cmp ecx, 0x{e_cx & M32:x}", "jne near bad", f"cmp {q}, 0x{e_ptr & M32:x}", "jne near bad"]
+        if pm and ins and n and not left:                                                  # the last element, at once and by its address
+            last = base + m16(o - step); c += [f"cmp {({1: 'byte', 2: 'word', 4: 'dword'}[w])} [ss:0x{last:x}], 0x{v & (1 << 8 * w) - 1:x}", "jne near bad"]
         if pm and sreg is not None: c += [f"mov ax, {'0x23' if s.cpl3 else '0x10'}", "mov ds, ax", "mov es, ax"]
         if r.random() < 0.15: c += [f"mov eax, [{V}v_ptr]", "imul eax, eax, 77", f"mov [{V}v_junk], eax"]
         s.page_reset(attr, c)

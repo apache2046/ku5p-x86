@@ -156,6 +156,8 @@ module ucode_seq (
       // ------------------------------------------------------------------
       // REP 6C..6F by blocks: the system unit moves the elements up to the end of the page (at most rCX) and answers with their number. What it
       // does not do itself (faults, an element across two pages, video memory) comes back with rio_blk = 0 and takes the loops further down.
+      // The elements of REP INS do not go through the store queue and there is no flush behind the block: a load further down that ran before it would keep old
+      // data. None can: the exit is never predicted (mk_jcx_exit), and its count comes from the block, so nothing behind the instruction is fetched earlier.
       // ------------------------------------------------------------------
       if (st == 3'd0) begin
         uc_u[0]         = mk_jcx_exit();

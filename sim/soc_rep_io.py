@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """tests/dos/repio.asm in the SoC simulator, in place of the BIOS (no POST, a few seconds): clocks for each element of REP INS / REP OUTS at the data port of
-the disk controller, and the data.   soc_rep_io.py [--check] [--ram-lat N] [simulator ...]"""
+the disk controller, in real mode and as the disk driver of Windows 98 does it (ring 0, paging), and the data, also with interrupts and a page fault.
+   soc_rep_io.py [--check] [--ram-lat N] [simulator ...]"""
 import os, re, shutil, struct, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LIM = {'IN AX, MOV, one at a time': 20, 'REP INSW': 2.6, 'REP INSD': 2.8, 'REP INSD to a word address': 20, 'REP OUTSW': 3.2, 'REP OUTSD': 4.0}      # one at a time: 16, 18, 18, 18, 12, 12
+LIM = {'IN AX, MOV, one at a time': 20, 'REP INSW': 2.6, 'REP INSD': 2.8, 'REP INSD to a word address': 20, 'REP OUTSW': 3.2, 'REP OUTSD': 4.0,
+       'ring 0, paging: REP INSD': 2.8, 'ring 0, paging: REP INSW': 2.6, 'ring 0, paging: REP OUTSD FS:': 4.0, 'ring 0, paging: REP OUTSW': 3.2}      # one at a time: 16, 18, 18, 18, 12, 12
 
 
 def run(tb, lat):
@@ -18,7 +20,7 @@ def run(tb, lat):
 
 if __name__ == '__main__':
     A = sys.argv[1:]; lat = int(A.pop(A.index('--ram-lat') + 1)) if '--ram-lat' in A else 25; T = [a for a in A if not a.startswith('--')] or [ROOT + '/soc/sim/tb_pc_soc']; R = [run(t, lat) for t in T]
-    for k in LIM: print(f'  {k:28}', '  '.join(f'{r[0].get(k, 0):7.2f}' for r in R))
-    print('  data', ' ' * 23, '  '.join('  right' if r[1] else '  WRONG' for r in R))
+    for k in LIM: print(f'  {k:30}', '  '.join(f'{r[0].get(k, 0):7.2f}' for r in R))
+    print('  data', ' ' * 25, '  '.join('  right' if r[1] else '  WRONG' for r in R))
     if '--check' in A:
         q, ok, o = R[0]; bad = [f'{k}: {q.get(k)}' for k, v in LIM.items() if not 0 < q.get(k, 0) <= v] + ([] if ok else ['the data', o[-600:]]); print('FAIL: ' + '; '.join(bad) if bad else 'as fast as it should be'); sys.exit(bool(bad))

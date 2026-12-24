@@ -7431,7 +7431,7 @@ def test_w40_rep_io_blocks():
     """
     [W40] REP INS / REP OUTS move a block of elements at a time (sys_unit, S_RIO_*): data, registers, number of accesses and clocks for each element (3 for
     reading, 4 for writing; one at a time it was 18 and 12). DI goes through 64 KB, a word address for doublewords, backwards, video memory as source and
-    destination, also by way of the masked address bit 20 (these go back to single elements), and code that is overwritten: a routine that was just called, the next instruction. A DMA master beside
+    destination, also by way of the masked address bit 20 (these go back to single elements), loads right behind it from a fixed address, stores right in front of it, and code that is overwritten: a routine that was just called, the next one. A DMA master beside
     it must not wait for the end of a block (2,000 clocks and more).
     The port is in rep_io_port.h: read number n gives (n + 1) * 9E3779B1h.
     """
@@ -7604,6 +7604,47 @@ start:
     out 0xF2, al
     CHECK 0x4017, 900, 32, 0xE0000200, 4
 
+    mov ebp, 100                    ; loads behind it that do not depend on it must not be older than it
+    mov ebx, 1000
+.o: SERIES ebx
+    mov edi, 0x130000
+    mov ecx, 16
+    rep insd
+    mov eax, [0x130000 + 60]
+    mov ecx, [0x130000]
+    lea esi, [ebx+16]
+    imul esi, esi, 0x9E3779B1
+    SAME 0x4018, eax, esi
+    lea esi, [ebx+1]
+    imul esi, esi, 0x9E3779B1
+    SAME 0x4019, ecx, esi
+    add ebx, 16
+    dec ebp
+    jnz .o
+
+    mov ebp, 100                    ; stores right in front of REP OUTS
+    mov ebx, 5000
+.s: mov edx, 0x168
+    xor eax, eax
+    out dx, eax
+    mov edi, 0x131000
+    mov ecx, 16
+.t: lea eax, [ebx+1]
+    imul eax, eax, 0x9E3779B1
+    mov [edi], eax
+    add edi, 4
+    inc ebx
+    dec ecx
+    jnz .t
+    mov edx, 0x160
+    mov esi, 0x131000
+    mov ecx, 16
+    rep outsd
+    sub ebx, 16
+    CHECKSUM 0x401A, ebx, 16, 0
+    dec ebp
+    jnz .s
+
     mov ebp, 40                     ; changed code
 .c: mov eax, ebp
     shl eax, 8
@@ -7677,7 +7718,7 @@ def test_w41_rep_io_interrupts():
     """
     [W41] Interrupts at every distance from 1 to MAXD clocks during REP INS / OUTS, aligned (blocks) and not (one element at a time, after the system unit has sent
     the instruction back): in each interrupt ECX, EDI / ESI and the access counter of the port agree. MAXD is short: an instruction that has been sent back must
-    do its element before the next interrupt, otherwise it makes no progress.
+    do its element before the next interrupt, otherwise it makes no progress. An interrupt that waits for STI comes behind the first element.
     """
     asm = PM32_PROLOG + r"""
 MAXD equ 100
@@ -7718,7 +7759,31 @@ start:
     RUN insw, edi, 0x120001, 150, 0x164
     RUN outsd, esi, 0x110000, 3000, 0x168
     RUN outsw, esi, 0x120001, 150, 0x168
+    cli                             ; an interrupt is waiting, STI right in front: it comes behind the first element, not behind the block
+    mov al, 1
+    out 0xF3, al
+    mov al, 0x20
+    out 0xF0, al
+    mov ecx, 200
+.w: dec ecx
+    jnz .w
+    mov dword [0x2C028], 0
+    mov edx, 0x164
+    in  eax, dx
+    mov [0x2C014], eax
+    mov dword [0x2C018], 1000
+    mov dword [0x2C01C], 0x130000
+    mov dword [0x2C020], 0x164
+    mov dword [0x2C024], .st
+    mov edx, 0x160
+    mov ecx, 1000
+    mov edi, 0x130000
+    sti
+.st: rep insd
     cli
+    mov eax, [0x2C028]
+    cmp eax, 999
+    jne near fail_41
     mov ebx, 0                      ; the first 3000 words, the 150 doublewords behind them
     mov esi, 0x100000
 .a: lea eax, [ebx+1]
@@ -7751,7 +7816,11 @@ isr41:
     cmp eax, [0x2C024]
     jne .k
     inc dword [0x2C010]
-    mov ebx, [0x2C018]
+    cmp dword [0x2C028], 0          ; ECX in the first one
+    jne .f
+    mov ebx, [esp+24]
+    mov [0x2C028], ebx
+.f: mov ebx, [0x2C018]
     sub ebx, [esp+24]               ; elements by ECX
     mov edx, [0x2C020]
     in  eax, dx

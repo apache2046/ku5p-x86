@@ -17,9 +17,9 @@ python3 sim/regress.py quick --only 'w3[0-9]|caches'     # 只跑名字匹配的
 | 组 | 内容 | 能抓什么 |
 | :--- | :--- | :--- |
 | module | `sim/ut/caches.cpp`：L1I＋L1D＋L2 按顶层方式连接，随机装载/存储/取指/DMA 对参考内存；`sim/ut/eq.py`：改动过的模块（整数 ALU、微指令译码器、x87 展开、余数修正）与最后一次验证过的版本逐拍对拍；`run_ut_suite.py` 的外设模块 | 丢存储、旧指令残留、死等；面积/时序改写时悄悄改变功能 |
-| directed | `test_win98_std.py` W1～W39、`test_sys_m12.py`、`test_paging_m13.py`、`func_conformance.py`、`diff_unicorn.py` 等 | 每个修过的缺陷都有一个会在旧模型上失败的定向测试 |
+| directed | `test_win98_std.py` W1～W41、`test_sys_m12.py`、`test_paging_m13.py`、`func_conformance.py`、`diff_unicorn.py` 等 | 每个修过的缺陷都有一个会在旧模型上失败的定向测试 |
 | corpus | `tests/corpus/*.asm`（同名 `.shell` 是外层的分页/中断代码） | 随机测试中真正失败过的程序，原样保存；时序窗口很窄，所以外壳也要一起存 |
-| random | `fuzz_unicorn.py` 14 类 ×（平坦 / 分页＋中断 / 全程单步）、`fuzz_lfb.py` 显存读缓冲、`fuzz_tags.py` 标记字 | 新问题。种子每天变化：**同样的种子跑再多遍也不会发现新问题** |
+| random | `fuzz_unicorn.py` 14 类 ×（平坦 / 分页＋中断 / 全程单步）、`fuzz_lfb.py` 显存读缓冲、`fuzz_tags.py` 标记字、`fuzz_rep_io.py` 端口串指令（REP INS/OUTS）对模型 | 新问题。种子每天变化：**同样的种子跑再多遍也不会发现新问题** |
 | speed | `run_perf_suite.py` 探针，对比 `tests/baselines/r*.json` 最新一份，慢 2% 以上报错 | 不小心变慢 |
 
 **新增缺陷的处理规则**（修完不算完，下面都做了才算）：
