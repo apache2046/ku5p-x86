@@ -369,7 +369,39 @@ def numbers():
     F.k.close(); print('PASS server started again after 20000 writes, numbers of the writes over 65535')
 
 
-PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers]
+def late():
+    """how long the PC waits for a sector while the image is sent: with a table of 24 MB (FAT32, mostly empty) in it, with web requests. Time stamps of the kernel, so that this program's own slowness does not count"""
+    import array
+    a = T + '/l.img'; n = 3 << 21; fs = 47000; t = array.array('I', bytes(fs * 512)); m = bytearray(512); b = bytearray(512); F = Fpga(P); F.k.setsockopt(socket.SOL_SOCKET, 0x0400 if sys.platform == 'darwin' else 29, 1)
+    for i in range(len(t)): t[i] = 0x0FFFFFFF * (i < len(t) // 20 or i % 200000 == 0)
+    struct.pack_into('<BBBBBBBBII', m, 446, 0x80, 0, 0, 0, 12, 0, 0, 0, 63, n - 63); struct.pack_into('<HBHBHHBHHHII', b, 11, 512, 1, 32, 2, 0, 0, 0xF8, 0, 63, 255, 63, n - 63); struct.pack_into('<I', b, 36, fs); m[510:] = b[510:] = b'\x55\xaa'
+    with open(a, 'wb') as f: f.truncate(n * 512); f.write(m); f.seek(63 * 512); f.write(b); f.seek(95 * 512); f.write(t.tobytes())
+    p = start(a); F.poll(0.3); W = []; stop_ = []
+    def load():
+        while not stop_:
+            try: web('/disk?lba=1000000&n=16384'); web('/stat'); time.sleep(0.02)
+            except OSError: pass
+    h = threading.Thread(target=load, daemon=True); h.start(); want = None; again = 0; got = set()
+    while len(W) < 500:
+        if want is None:
+            F.poll(R.random() * 0.006); want = R.randrange(n // 2, n) & ~127
+            if want in got: want = None; continue
+            t0 = time.time(); F.rd_no += 1; F.miss += 1; F.tx(1, 2, F.rd_no, want, F.fl()); t1 = time.time(); again = t1 + 0.016
+        elif time.time() > again: F.tx(1, 2, F.rd_no, want, F.fl()); again += 0.016
+        select.select([F.k], [], [], 0.0003)
+        for _ in range(64):
+            try: d, x, _, _ = F.k.recvmsg(2048, 64)
+            except BlockingIOError: break
+            if d[4] == 6: got.add(int.from_bytes(d[8:12], 'little') & ~127)
+            if d[4] == 6 and int.from_bytes(d[8:12], 'little') == want:
+                s, u = struct.unpack('<qi', x[0][2][:12]); want = None
+                if t1 - t0 < 0.0001: W.append((s + u * 1e-6 - t0) * 1e3)                                      # (else this program was kept from running in between)
+            F.hear(d)
+    stop_.append(1); h.join(6); stop(p); F.k.close(); W.sort(); m = len(W); assert W[m // 2] < 1 and W[m * 9 // 10] < 5, f'median {W[m // 2]:.2f}, 90 % {W[m * 9 // 10]:.2f} ms'
+    print(f'PASS answer for a wanted sector while the image is sent: median {W[m // 2]:.2f} ms, 99 % {W[m * 99 // 100]:.2f} ms, worst {W[-1]:.2f} ms ({F.piece >> 10} MB beside it)')
+
+
+PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late]
 
 
 if __name__ == '__main__':

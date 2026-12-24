@@ -57,6 +57,16 @@ def sync(f):
     except (AttributeError, OSError): os.fsync(f)
 
 
+def prompt():
+    """macOS: this thread runs as soon as it has something to do, as the threads for sound do. The class for interactive threads is not enough: on a busy computer it sinks below all others when the thread works
+    for long, as it does while the image is sent (answers 50 ms late). It must not work without a pause: the system takes the right away then"""
+    try:
+        import ctypes
+        c = ctypes.CDLL(None); t = (ctypes.c_uint32 * 2)(); c.mach_timebase_info(t); c.mach_thread_self.restype = ctypes.c_uint32
+        c.thread_policy_set(c.mach_thread_self(), 2, (ctypes.c_uint32 * 4)(*(int(ms * 1e6 * t[1] / t[0]) for ms in (5, 2, 5)), 1), 4)        # THREAD_TIME_CONSTRAINT_POLICY: every 5 ms, work of 2 ms, done after 5 ms
+    except (OSError, AttributeError): pass
+
+
 def alone(path):
     """the file, open to append, for this program only: two servers in one file would lose each other's sectors"""
     f = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
@@ -71,7 +81,7 @@ def alone(path):
 
 class Disk:
     def __init__(s, path, cow=None, wait=20, keep=False):
-        s.path, s.cow = os.path.abspath(path), cow; s.fd = os.open(path, os.O_RDONLY); s.size = os.fstat(s.fd).st_size // 512; s.over = {}; s.n = 0; s.id = 0; s.log = None    # over: 4 KB block -> [data, mask of the changed sectors]
+        s.path, s.cow = os.path.abspath(path), cow; s.fd = os.open(path, os.O_RDONLY); s.size = os.fstat(s.fd).st_size // 512; s.over = {}; s.n = 0; s.id = 0; s.log = None    # over: 4 KB block -> data and one byte more, a bit for each changed sector (no lists: the garbage collection would look at each of them, 10 ms for a gigabyte)
         s.new = bytearray(); s.t_bad = -1e9                                                # records that are not yet in the file
         if cow:
             s.log = patient(lambda: alone(cow), cow, wait); s.id = s.number(keep); d = open(cow, 'rb').read(); n = len(d) // 516; bad = 0
@@ -107,9 +117,9 @@ class Disk:
 
     def put(s, lba, d):
         o = s.over.get(lba >> 3)
-        if o is None: o = s.over[lba >> 3] = [bytearray(os.pread(s.fd, 4096, lba // 8 * 4096).ljust(4096, b'\0')), 0]
-        k = lba & 7; o[0][512 * k:512 * k + 512] = d
-        if not o[1] >> k & 1: o[1] |= 1 << k; s.n += 1
+        if o is None: o = s.over[lba >> 3] = bytearray(os.pread(s.fd, 4096, lba // 8 * 4096).ljust(4097, b'\0'))
+        k = lba & 7; o[512 * k:512 * k + 512] = d
+        if not o[4096] >> k & 1: o[4096] |= 1 << k; s.n += 1
 
     def write(s, lba, d):
         if lba >= s.size: return
@@ -123,7 +133,7 @@ class Disk:
             c = [b for b in range(a, e) if b in s.over]
             if c:
                 d = bytearray(d)
-                for b in c: d[(b - a) * 4096:(b - a + 1) * 4096] = s.over[b][0]
+                for b in c: d[(b - a) * 4096:(b - a + 1) * 4096] = memoryview(s.over[b])[:4096]
         o = (lba - a * 8) * 512; return bytes(d) if o == 0 and n * 512 == len(d) else bytes(d[o:o + n * 512])
 
     def flush(s):
@@ -139,9 +149,9 @@ class Disk:
         """a new file with every sector once takes the place of the old one"""
         t = s.cow + '.tmp'; os.path.exists(t) and os.unlink(t); f = alone(t); q = bytearray()
         try:
-            for b, (d, m) in sorted(s.over.items()):
+            for b, d in sorted(s.over.items()):
                 for k in range(8):
-                    if m >> k & 1: q += (8 * b + k).to_bytes(4, 'little') + d[512 * k:512 * k + 512]
+                    if d[4096] >> k & 1: q += (8 * b + k).to_bytes(4, 'little') + d[512 * k:512 * k + 512]
                 while len(q) > 1 << 20: del q[:os.write(f, q)]
             while q: del q[:os.write(f, q)]
             sync(f); s.note(s.sign(t)); os.replace(t, s.cow); os.close(s.log); s.log = f
@@ -156,7 +166,7 @@ class Disk:
         s.note(s.sign(s.cow)); os.close(s.log); s.log = None; say(f'[DISK] {s.n} changed sectors in {s.cow}')
 
     def files(s):
-        """ranges (first sector, number) of everything the file systems use, boot partition first; the whole disk if it is not FAT"""
+        """ranges (first sector, number) of everything the file systems use, boot partition first; the whole disk if it is not FAT. (0, 0): nothing yet, so that somebody who has other things to do can do them"""
         m = s.read(0, 1); P = [(m[446 + 16 * i], *struct.unpack_from('<BxxxII', m, 450 + 16 * i)) for i in range(4)] if m[510:] == b'\x55\xaa' else []
         some = False
         for a, k, p, n in sorted(P, key=lambda x: x[0] != 0x80):
@@ -166,11 +176,18 @@ class Disk:
             b = s.read(p, 1); bps, spc, rs, nf, re, _, _, f16 = struct.unpack_from('<HBHBHHBH', b, 11); f = f16 or struct.unpack_from('<I', b, 36)[0]
             if bps != 512 or spc == 0 or nf not in (1, 2) or not 0 < f < 65536 or b[510:] != b'\x55\xaa': yield p, n; continue
             data = p + rs + nf * f + (re * 32 + 511) // 512; yield p, data - p             # boot sector, tables, root directory
-            t = array.array('H' if f16 else 'I', s.read(p + rs, f)); mask = 0xFFFF if f16 else 0x0FFFFFFF; last = min(len(t), (p + n - data) // spc + 2); a = None
-            for c in range(2, last + 1):
-                u = c < last and t[c] & mask
-                if u and a is None: a = c
-                elif not u and a is not None: yield data + (a - 2) * spc, (c - a) * spc; a = None
+            w = 2 if f16 else 4; mask = 0xFFFF if f16 else 0x0FFFFFFF; last = min(f * 512 // w, (p + n - data) // spc + 2); a = None
+            for q in range(0, f, 32):                                                      # (16 KB of the table at a time: up to 32 MB in one go were 50 ms and more)
+                b = s.read(p + rs + q, min(32, f - q)); k = q * 512 // w
+                if k >= last: break
+                if a is None and b.count(0) == len(b): yield 0, 0; continue
+                for c, u in enumerate(array.array('H' if f16 else 'I', b), k):
+                    if c < 2 or c >= last: continue
+                    if u & mask:
+                        if a is None: a = c
+                    elif a is not None: yield data + (a - 2) * spc, (c - a) * spc; a = None
+                yield 0, 0
+            if a is not None: yield data + (a - 2) * spc, (last - a) * spc
         if not some: yield 0, s.size
 
     def quick_boot(s):
@@ -337,7 +354,7 @@ class Link:
         if now - s.st_t > 0.1: return 0.02                                                 # nobody answers: the cable is out, or the FPGA is being configured
         if s.n_sent - s.n_seen >= (48 if now - s.t_want < 0.03 else 160) or len(s.fly) > s.most: s.count(now, 0.002); return 0.0005           # (now and then it waits until all have been counted, more often after a loss)
         if s.jobs is None: s.jobs = s.todo()
-        t = s.n_piece; e = now + 0.001
+        t = s.n_piece; e = now + 0.0003
         while s.n_piece - t < 16 and time.monotonic() < e:
             j, s.back = s.back or (s.redo.popleft() if s.redo else next(s.jobs, None)), None
             if j is None:
@@ -355,7 +372,7 @@ class Link:
         for b in s.hot:
             if 8 * b < s.disk.size: yield 8 * b, 8
         for p, n in s.disk.files():
-            for i in range(0, n, 32): yield p + i, min(32, n - i)
+            for i in range(0, n or 1, 32): yield p + i, min(32, n - i)
 
     # ---- input ----
     def put_keys(s, b, wait=False):
@@ -409,15 +426,14 @@ class Link:
 
     # ---- the loop ----
     def loop(s):
-        try:                                                                               # an answer that comes late is waiting time of the PC
-            import ctypes
-            ctypes.CDLL(None).pthread_set_qos_class_self_np(0x21, 0)
-        except (OSError, AttributeError): pass
-        t_info = t_stat = 0.0; last = None; seen = time.monotonic(); wait = 0.01
+        sys.setswitchinterval(0.0002); prompt(); t_info = t_stat = 0.0; last = None; seen = rest = time.monotonic(); wait = 0.01                    # (an answer that comes late is waiting time of the PC. Another thread that computes gives way after 0.2 ms, not 5)
         while s.run:
+            t = time.monotonic()
             try: r, _, _ = select.select([s.k, s.wk], [], [], wait)
             except (OSError, ValueError): break
             now = time.monotonic()
+            if now - t > 2e-5: rest = now
+            elif now - rest > 0.01: time.sleep(0.0001); rest = now                         # (see prompt)
             if now - seen > 0.5 + wait: say(f'[LATE] {time.strftime("%H:%M:%S")} this program did not run for {now - seen:.2f} s')
             seen = now
             if s.wk in r:
@@ -524,10 +540,10 @@ class Pc:
             a, c = max(-40, min(40, dx)), max(-40, min(40, dy)); s.l.put_mouse(a, -c, b=b, own=True); dx -= a; dy -= c; time.sleep(0.012)
 
     def screen(s):
-        """(width, height, RGB) of the PC's picture, from the HDMI capture (uvcrgb serve has to run); the scaler's enlargement is undone"""
+        """(width, height, RGB) of the PC's picture, from the HDMI capture (uvcrgb serve has to run); the scaler's enlargement is undone. (close_fds=False: posix_spawn instead of fork, which stops all threads for 25 ms when there is a gigabyte of changed sectors)"""
         t = s.l.ask() if s.l.ver == 2 else {}; w, h = t.get('w') or 0, t.get('h') or 0; f = tempfile.NamedTemporaryFile(prefix='ku5', delete=False); f.close()
         try:
-            subprocess.run([HERE + '/.build/bin/uvcrgb', 'raw', f.name], check=True, capture_output=True, timeout=5); d = open(f.name, 'rb').read()
+            subprocess.run([HERE + '/.build/bin/uvcrgb', 'raw', f.name], check=True, capture_output=True, timeout=5, close_fds=False); d = open(f.name, 'rb').read()
         finally: os.unlink(f.name)
         if len(d) != 1280 * 720 * 3: raise RuntimeError(f'picture of {len(d)} bytes')
         if not w or not h: w, h = s.v1_mode()
@@ -544,7 +560,7 @@ class Pc:
 
     def v1_mode(s):
         """size of the picture from an old bitstream: over JTAG; while somebody else uses that, the size known last"""
-        r = subprocess.run([sys.executable, '-B', HERE + '/tools/ku5_jtag_probe.py', '--mode'], capture_output=True, text=True, timeout=10).stdout.split()[-2:]
+        r = subprocess.run([sys.executable, '-B', HERE + '/tools/ku5_jtag_probe.py', '--mode'], capture_output=True, text=True, timeout=10, close_fds=False).stdout.split()[-2:]
         if len(r) == 2 and r[0].isdigit() and int(r[0]): s.old = int(r[0]), int(r[1])
         return s.old
 
