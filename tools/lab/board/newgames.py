@@ -1,6 +1,6 @@
 """newgames.py <tag> [game,...]: the games of games_a.img and games_b.img that have a batch file D:\\NAME.BAT, one after the other from the desktop, with the same actions every time (the older games: wingames.py, moregames.py).
 The way to the busy scene goes by what is on the screen, not only by time: 'see:<picture>:<seconds>' waits until the screen looks like the reference picture from QEMU (LAB/games_ref/<game>/<picture>.png), at most so long;
-if it never does, the game is left and the result says at which picture it stopped ('try:' goes on all the same). Frame rate and counters by JTAG, and the game's own number where it has one (log file read from the disk of the running PC).
+if it never does, the game is left and the result says at which picture it stopped ('try:' goes on all the same). A fourth part x0,y0,x1,y1 compares only this part of the screen. Frame rate and counters by JTAG, and the game's own number where it has one (log file read from the disk of the running PC).
 Results: res64/<tag>_ng.json, frames/ng_<tag>_<game>_<n>.png, and the sheet ng_<tag>.png: the reference on the left, the board on the right. SLOW=n: pauses of 3 s and more, and the longest waits, n times as long"""
 import os, labpath; labpath.cd('board')
 import json, re, subprocess, sys, time
@@ -25,10 +25,10 @@ def aoe2():
 G = {
  'mdk':    ('mdk95', 200, ['see:menu:60', 1, 'ArrowDown', 'Enter', 2.5, 'ArrowUp', 'ArrowUp', 'ArrowUp', 'see:options:10', 'Enter', 32], 'performance', 6, [], ['Escape', 2, 'Escape', 2, 'ArrowDown', 'Enter', 3], None),       # the number is in the picture: This Machine
  'bgdemo': ('bgdemo', 420, [14, 'Escape', 'see:loading:40', 45], None, 60, [], ['Escape', 4, 'Escape', 4, 'Escape', 8], None),                                 # plays by itself: always the same scenes; one Escape only, the second one skips them
- 'd2demo': ('d2demo', 300, ['see:title:60', '@400,207', 'see:heroes:20', '@656,187', 1, '@416,555', 14, 'Enter', '=fps\n', 1.5], 'camp', 14, ['@560,120', 3, '@560,150', 3, '@120,300', 3, '@120,120', 3], ['Escape', 1.5, '@320,200', 8, '@400,551', 4], None),
- 'aoe2':   ('aoe2', 300, ['see:menu:60', '@370,105', 'see:single:10', '@606,453', 'see:saved:10', '@198,568', 'see:town:40', 3], 'town', 26, [10, '!1022,300', 3, '!2,300', 3, '!512,2', 3, '!512,766', 3, '!512,300', 2], ['F10', 1.5, '@520,260', 2, 'Enter', 5, 'Enter', 4, '@79,569', 3, 'Escape', 5], aoe2),
+ 'd2demo': ('d2demo', 300, ['see:title:60', '@400,207', 'see:heroes:20', '@656,187', 1, '@416,555', 14, 'Enter', '=fps\n', 1.5], 'camp', 14, ['@560,120', 3, '@560,150', 3, '@120,300', 3, '@120,120', 3], ['Escape', 1.5, '@320,200', 'try:title:30', 1, '@400,551', 4, 'click', 4], None),
+ 'aoe2':   ('aoe2', 300, ['see:menu:60', '@370,105', 'see:single:10:440,90,760,480', '@606,453', 'see:saved:10', '@198,568', 'see:town:40', 3], 'town', 26, [10, '!1022,300', 3, '!2,300', 3, '!512,2', 3, '!512,766', 3, '!512,300', 2], ['F10', 1.5, '@520,260', 2, 'Enter', 5, 'Enter', 4, '@79,569', 4, 'click', 5, 'Escape', 5], aoe2),
  'aoe1':   ('aoe1', 260, ['see:menu:60', '@400,247', 'see:single:10', '@400,423', 'see:saved:10', '@149,569', 'see:battle:40', 1], 'battle', 14, [6, '!798,240', 2, '!2,240', 2, '!400,240', 2], ['F10', 1.5, '@400,128', 2, 'Enter', 4, '@400,569', 3, '@700,568', 3, '@787,12', 3] + ['click', 3] * 3, None),
- 'tsdemo': ('tsdemo', 260, ['see:menu:60', '@320,256', 'see:load:20', '@385,370', 'see:city:60', 3], 'city', 12, ['!320,478', 2, '!320,1', 2, '!638,240', 2, '!1,240', 2, '!320,240', 1], ['Escape', 1.5, '@320,296', 1.5, '@204,260', 5, '@320,392', 5], None),
+ 'tsdemo': ('tsdemo', 260, ['see:menu:60', '@320,256', 'see:load:20', '@385,370', 'see:city:60:480,0,640,480', 3], 'city', 12, ['!320,478', 2, '!320,1', 2, '!638,240', 2, '!1,240', 2, '!320,240', 1], ['Escape', 1.5, '@320,296', 1.5, '@204,260', 5, '@320,392', 5], None),
  'worms2': ('worms2', 300, ['see:title:60', 2, '@320,240', 'try:game:110', 1], 'game', 10, [], ['Escape', 2, '@169,184', 2, 'click', 9, 'Escape', 5], None),                    # hot seat: after a minute it is the other player's turn and the view moves on
  'tr2':    ('tr2', 150, [9, '@464,459', 'see:lara:60', 2], 'lara', 12, ['hold:ArrowUp:3', 'hold:ArrowLeft:1.5', 'hold:ArrowUp:3', 'hold:ArrowRight:1.5'], ['AltLeft+F4', 4, '@400,478', 4], None),
  'tr2b':   ('tr2b', 150, [9, '@464,459', 'see:venice:60', 2], 'venice', 12, ['hold:ArrowUp:3', 'hold:ArrowLeft:1.5', 'hold:ArrowUp:3', 'hold:ArrowRight:1.5'], ['AltLeft+F4', 4, '@400,478', 4], None),
@@ -39,10 +39,10 @@ G = {
 what = sys.argv[2].split(',') if len(sys.argv) > 2 else list(G); R = {}; P = []
 
 
-def grey(f): im = Image.open(f).convert('L'); a = np.asarray(im.resize((80, 60), Image.BOX)).astype(float).ravel(); return im.size, (a - a.mean()) / (a.std() + 1e-9)
-def like(f, game, name):
+def grey(f, box=None): im = Image.open(f).convert('L'); a = np.asarray((im.crop(box) if box else im).resize((80, 60), Image.BOX)).astype(float).ravel(); return im.size, (a - a.mean()) / (a.std() + 1e-9)
+def like(f, game, name, box=None):
     """1 = the same picture, 0 = nothing in common; -1 = another size. Grey, reduced to 80x60: moving figures and the bits of the colours do not count"""
-    (s, a), (z, r) = grey(f), grey(f'{REF}/{game}/{name}.png'); return round(float((a * r).mean()), 3) if s == z else -1
+    (s, a), (z, r) = grey(f, box), grey(f'{REF}/{game}/{name}.png', box); return round(float((a * r).mean()), 3) if s == z else -1
 class Stop(Exception): pass
 
 
@@ -52,9 +52,11 @@ def go(game, A):
         if isinstance(a, (int, float)): time.sleep(a * SL if a >= 3 else a)
         elif a == 'click': b.mouse(0, 0, click=True)                 # where the pointer is
         elif a[:4] in ('see:', 'try:'):
-            _, name, most = a.split(':'); most = float(most) * SL; t = tc = time.time(); c = best = -1
+            _, name, most, *box = a.split(':'); box = tuple(map(int, box[0].split(','))) if box else None; most = float(most) * SL; t = tc = time.time(); c = best = -1
             while c <= 0.9 and time.time() - t < most:
-                time.sleep(0.4); ok = b.snap('ng.png'); c = like('ng.png', game, name) if ok else -1; best = max(best, c)
+                time.sleep(0.4); ok = b.snap('ng.png'); c = like('ng.png', game, name, box) if ok else -1
+                if c > 0.9 and seen and seen != name and like('ng.png', game, seen, box) > c: c = 0.9          # two similar menus: it is still the one before
+                best = max(best, c)
                 if c <= 0.9 and ok and last and seen and time.time() - tc > max(4, most / 5) and like('ng.png', game, seen) > 0.9: b.click(*last); tc = time.time()          # still the picture before the click: a menu that has just come up may not take one
             if c <= 0.9 and a[0] == 't': continue
             if c <= 0.9: raise Stop(f'never saw {name} in {most:.0f} s (likeness at most {best})')

@@ -82,7 +82,7 @@ class B:
             p = s.where() if 0 < x < 1100 else None
             if not p or abs(p[0] - x) <= 24 and abs(p[1] - y) <= 24: break
             s.mouse(round(x) - p[0], round(y) - p[1]); time.sleep(0.2)
-    def click(s, x, y, double=False, btn=1): s.move(x, y); time.sleep(0.15); s.mouse(0, 0, click=not double, double_click=double, click_btn=btn)
+    def click(s, x, y, double=False, btn=1): s.move(x, y); time.sleep(0.6); s.mouse(0, 0, click=not double, double_click=double, click_btn=btn)
     def snap(s, f):
         f = os.path.abspath(f); s.q('screendump', filename=f, format='png'); d = open(f, 'rb').read(33); return str(int.from_bytes(d[16:20], 'big')), str(int.from_bytes(d[20:24], 'big'))
     def pic(s): f = f'{V}/{s.name}.tmp{s.no}.ppm'; s.q('screendump', filename=f); d = open(f, 'rb').read(); h = d.split(b'\n', 3); w, n = map(int, h[1].split()); return w, n, h[3]

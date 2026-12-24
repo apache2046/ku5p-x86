@@ -77,7 +77,7 @@ class Dump:
     """--dump: instructions retired; here the program counter of the guest, so that 'alive' in moregames.py means something"""
     returncode = 0; n = 0
     def communicate(s, *a, **k):
-        r = conn().q('human-monitor-command', **{'command-line': 'info registers'}); Dump.n += 1; h = int(hashlib.md5(r.encode()).hexdigest()[:8], 16); return f'ret_insns={h}\n', ''
+        sleep0(0.7); r = conn().q('human-monitor-command', **{'command-line': 'info registers'}); Dump.n += 1; h = int(hashlib.md5(r.encode()).hexdigest()[:8], 16); return f'ret_insns={h}\n', ''
 
 
 def fresh():
