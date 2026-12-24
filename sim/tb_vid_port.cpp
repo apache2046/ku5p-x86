@@ -21,15 +21,19 @@ typedef Vvid_port_wrap D;
 static D* d;
 static uint64_t now_soc = 0, now_ui = 0, t_soc = 3125, t_ui = 2000;   // 160 and 250 MHz
 static const uint32_t MEM = 1u << 28;                                 // 256 MB of the controller: guest 0 - 128 MB, video right above
-static std::vector<uint8_t> dram(MEM), guest(1 << 22), vram(4 << 20), fstore(16 << 20);   // (guest traffic in 4 MB)
+static std::vector<uint8_t> dram(MEM), guest(1 << 22), vram(4 << 20), fstore(16 << 20), store(4 << 20);   // (guest traffic in 4 MB)
+static const uint32_t KA = 0x0A000000;                                 // the disk store: 4 MB from 160 MB on; it goes on while the PC is in reset
 static int errors = 0;
 #define BAD(...) do { std::printf("ERROR @%llu: ", (unsigned long long)now_soc); std::printf(__VA_ARGS__); std::printf("\n"); if (++errors > 20) std::exit(1); } while (0)
 
 // ---- memory controller: commands in order, data of a write before or with its command, read data in order ----
 struct Rd { uint8_t b[32]; uint64_t at; };
 static std::deque<Rd> rq; static bool wd_v = false; static uint8_t wd_b[32]; static uint32_t wd_m; static int stall = 3; static uint64_t n_rd = 0, n_wr = 0;
+struct Store { bool req = false, wr = false; uint32_t a = 0; uint8_t w[32]; std::deque<std::pair<uint32_t, std::vector<uint8_t>>> rd; uint64_t t0 = 0, worst = 0, n = 0; int p = 3; } ks;
 static void ui_sample() {
   now_ui++;
+  if (d->kd_valid) { if (ks.rd.empty()) BAD("store data without a request"); else { if (std::memcmp(&d->kd_data[0], ks.rd.front().second.data(), 32)) BAD("store read %x", ks.rd.front().first); ks.rd.pop_front(); } }
+  if (d->k_valid && d->k_ready) { if (ks.wr) std::memcpy(&store[ks.a], ks.w, 32); else ks.rd.push_back({ks.a, std::vector<uint8_t>(&store[ks.a], &store[ks.a] + 32)}); ks.req = false; ks.n++; if (now_ui - ks.t0 > ks.worst) ks.worst = now_ui - ks.t0; }
   bool en = d->app_en && d->app_rdy, wd = d->app_wdf_wren && d->app_wdf_rdy;
   if (wd) { if (wd_v) BAD("second write data without a command"); wd_v = true; wd_m = d->app_wdf_mask; std::memcpy(wd_b, &d->app_wdf_data[0], 32); }
   if (en) {
@@ -42,6 +46,8 @@ static void ui_drive() {
   d->app_rd_data_valid = 0;
   if (!rq.empty() && now_ui >= rq.front().at) { d->app_rd_data_valid = 1; std::memcpy(&d->app_rd_data[0], rq.front().b, 32); rq.pop_front(); }
   d->app_rdy = stall == 0 || !one_in(stall); d->app_wdf_rdy = stall == 0 || !one_in(stall);
+  if (d->init_calib_complete && !ks.req && ks.rd.size() < 8 && one_in(ks.p)) { if (one_in(500)) ks.p = one_in(3) ? 1 : 1 + rnd() % 40; ks.req = true; ks.wr = rnd() % 5 != 0; ks.a = (rnd() % (store.size() / 32)) * 32; if (one_in(2)) ks.a &= 0xFFF; for (auto& x : ks.w) x = rnd(); ks.t0 = now_ui; }
+  d->k_valid = ks.req; d->k_wr = ks.wr; d->k_addr = (KA + ks.a) >> 5; std::memcpy(&d->k_data[0], ks.w, 32); if (ks.req && now_ui - ks.t0 > 20000) { BAD("store request stuck"); std::exit(1); }
 }
 
 // ---- clients (all outputs of the design are sampled before the clock edge, inputs change after it) ----
@@ -155,6 +161,8 @@ int main(int argc, char** argv) {
   e.st = 0; for (int i = 0; i < 3000; i++) { quiesce(); if (g.req) { d->ram_req = 1; } nx_s += t_soc; }
   quiesce(); d->soc_clk = 0; d->eval(); run(3000, true);
   uint64_t dv = 0, df = 0; for (uint32_t i = 0; i < vram.size(); i++) dv += vram[i] != dram[(1u << 27) + i]; for (uint32_t i = 0; i < fstore.size(); i++) df += fstore[i] != dram[(1u << 27) + (16u << 20) + i];
+  ks.p = 1 << 30; uint64_t dk = 0; for (uint32_t i = 0; i < store.size(); i++) dk += store[i] != dram[KA + i]; if (dk > (ks.req && ks.wr ? 32 : 0)) BAD("%llu bytes of the disk store differ", (unsigned long long)dk); if (ks.n < N / 100) BAD("only %llu accesses of the store", (unsigned long long)ks.n);
+  std::printf("disk store: %llu accesses, the longest wait %llu clocks\n", (unsigned long long)ks.n, (unsigned long long)ks.worst);
   if (dv) BAD("%llu bytes of the video memory differ", (unsigned long long)dv); if (df) BAD("%llu bytes of the frame store differ", (unsigned long long)df);
   std::printf("%s seed %llu: %llu clocks, %d resets, controller %llu reads %llu writes | guest reads %llu | video rows read %llu, avg %.1f clocks | display lines %llu, avg %.0f clocks | overlay lines %llu, avg %.0f clocks | frame store rows %llu, avg %.0f clocks\n", errors ? "FAIL" : "PASS",
               (unsigned long long)seed, (unsigned long long)N, resets, (unsigned long long)n_rd, (unsigned long long)n_wr, (unsigned long long)c_g, (unsigned long long)c_vr, c_vr ? (double)c_vrt / c_vr : 0, (unsigned long long)c_sc, c_sc ? (double)c_sct / c_sc : 0, (unsigned long long)c_ov, c_ov ? (double)c_ovt / c_ov : 0, (unsigned long long)c_fr, c_fr ? (double)c_frt / c_fr : 0);
