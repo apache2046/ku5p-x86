@@ -4,15 +4,16 @@ ku5_server.py: the host side of the FPGA PC - its disk, keyboard, mouse and cons
 Python 3 only, no other packages.   python3 tools/ku5_server.py --disk win98.img [--cow win98.cow] [--bind 192.168.246.1]
 
 Disk      The image file is only read. Sectors the PC writes go into the .cow file (records <sector><512 bytes>, the last one counts) before they are
-          confirmed, so nothing is lost when this program is killed: started again it goes on with the same disk number, and what was not confirmed comes. The FPGA keeps 1.75 GB of sectors in its memory; this program decides what is there: the sector the PC waits
-          for first, then what follows it (--ahead), then everything that was wanted in earlier runs (the .hot file), then all files of the image, boot
+          confirmed, so nothing is lost when this program is killed: started again it goes on with the same number of the disk (.cow.id), and what
+          was not confirmed comes. The FPGA keeps 1.75 GB of sectors in its memory; this program decides what is there: the sector the PC waits for
+          first, then what follows it (--ahead), then everything that was wanted in earlier runs (the .hot file), then all files of the image, boot
           partition first. After that the PC never waits for the network. Written sectors are confirmed in the background.
 Input     Key bytes and mouse movement in numbered packets, sent again until the FPGA has taken them: nothing is lost, nothing comes twice.
-Control   HTTP on 127.0.0.1:8652 (page with keyboard and mouse, /type /hotkey /mouse /move /click /hid /stat /state /screenshot.png), and single JSON
-          datagrams on UDP 127.0.0.1:8653 for the window KU5View.
+Control   HTTP on 127.0.0.1:8652 (page with keyboard and mouse, /type /hotkey /mouse /move /click /hid /stat /state /disk /screenshot.png), for
+          programs and pages of this computer only; single JSON datagrams on UDP 127.0.0.1:8653 for the window KU5View.
 FPGA      protocol version 2 (soc/net/ku5_net.sv); bitstreams with version 1 (up to s29) are served, too, without the store and the numbered input.
 """
-import argparse, array, collections, errno, fcntl, functools, http.server, json, os, queue, select, socket, struct, subprocess, sys, tempfile, threading, time, traceback, urllib.parse, zlib
+import argparse, array, collections, errno, fcntl, functools, http.server, json, os, queue, re, select, socket, struct, subprocess, sys, tempfile, threading, time, traceback, urllib.parse, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ku5_keys import KEYS, CHARS, make, brk
 
@@ -672,12 +673,17 @@ def view_port(pc, k):
 
 PAGE = """<!doctype html><meta charset=utf-8><title>KU5P-X86</title><style>body{background:#0f172a;color:#e2e8f0;font:15px system-ui;text-align:center}#p{width:1280px;max-width:98vw;outline:2px solid #38bdf8}</style>
 <p id=s>点画面开始控制，Esc 松开鼠标<p><img id=p src=/screenshot.png><script>
-const P=document.getElementById('p'),post=(u,o)=>fetch(u,{method:'POST',body:JSON.stringify(o)});let b=0;
+const P=document.getElementById('p'),Q=[];let b=0,busy=0,held=0;
+/* one after the other: several requests at once overtake each other, and a key would go up before it goes down. Movement that waits is added up */
+async function go(){if(busy)return;busy=1;while(Q.length){try{await fetch('/hid',{method:'POST',body:JSON.stringify(Q.shift())})}catch(x){}}busy=0}
+const put=e=>{const l=Q[Q.length-1];if(l&&l.t=='m'&&e.t=='m'&&l.b==e.b&&!l.dz&&!e.dz){l.dx+=e.dx;l.dy+=e.dy}else Q.push(e);if(e.d||e.b)held=1;go()},m=(x,y,z)=>put({t:'m',dx:x,dy:y,dz:z,b:b});
 P.onclick=()=>P.requestPointerLock();const on=()=>document.pointerLockElement===P;
-document.onmousemove=e=>{if(on())post('/hid',{t:'m',dx:e.movementX,dy:-e.movementY,b:b})};
-const B=e=>[1,4,2][e.button]||0;document.onmousedown=e=>{if(on()){b|=B(e);post('/hid',{t:'m',dx:0,dy:0,b:b})}};document.onmouseup=e=>{if(on()){b&=~B(e);post('/hid',{t:'m',dx:0,dy:0,b:b})}};
-document.onwheel=e=>{if(on())post('/hid',{t:'m',dx:0,dy:0,dz:-Math.sign(e.deltaY),b:b})};
-for(const t of['keydown','keyup'])document.addEventListener(t,e=>{if(on()){e.preventDefault();post('/hid',{t:'k',c:e.code,d:t=='keydown'?1:0})}});
+/* what is held goes up when the pointer is given back (keyup and mouseup go elsewhere then), when the window is left and when the page is closed */
+const up=()=>{b=0;if(held){held=0;put({t:'r'})}};document.onpointerlockchange=()=>{if(!on())up()};window.onblur=up;window.onpagehide=()=>{if(held)navigator.sendBeacon('/hid','{"t":"r"}')};
+document.onmousemove=e=>{if(on())m(e.movementX,-e.movementY,0)};
+const B=e=>[1,4,2][e.button]||0;document.onmousedown=e=>{if(on()){b|=B(e);m(0,0,0)}};document.onmouseup=e=>{if(on()){b&=~B(e);m(0,0,0)}};
+document.onwheel=e=>{if(on())m(0,0,-Math.sign(e.deltaY))};
+for(const t of['keydown','keyup'])document.addEventListener(t,e=>{if(on()){e.preventDefault();put({t:'k',c:e.code,d:t=='keydown'?1:0})}});
 setInterval(()=>{P.src='/screenshot.png?'+Date.now()},1000);</script>"""
 
 
@@ -692,10 +698,23 @@ def web(pc, port, wait=20):
             for k, v in h.items(): s.send_header(k.replace('_', '-'), str(v))
             s.end_headers(); s.wfile.write(d)
 
+        def refuse(s, code, why): s.close_connection = True; s.out({'error': why}, code=code)            # (closed, so that what follows is not taken for the next request)
+
+        def strange(s):
+            """a page of another site in the user's browser may send a request without being asked for permission (it only cannot read the answer), or give its own name to this address and read everything. It says so
+            in Origin, or in Host; programs send no Origin"""
+            h, o = s.headers.get('Host', ''), s.headers.get('Origin')
+            if re.sub(r':\d+$', '', h) in ('', '127.0.0.1', 'localhost') and o in (None, 'http://' + h): return False
+            s.refuse(403, 'only for programs and pages of this computer'); return True
+
         def do_GET(s):
+            if s.strange(): return
             p = urllib.parse.urlsplit(s.path).path; l = pc.l
             if p == '/': s.out(PAGE.encode(), 'text/html; charset=utf-8')
-            elif p == '/disk': q = urllib.parse.parse_qs(urllib.parse.urlsplit(s.path).query); s.out(l.disk.read(int(q['lba'][0]), min(16384, int(q['n'][0]))), 'application/octet-stream')
+            elif p == '/disk':
+                try: q = urllib.parse.parse_qs(urllib.parse.urlsplit(s.path).query); a, n = int(q['lba'][0]), int(q['n'][0])
+                except (LookupError, ValueError): a = -1
+                s.out(l.disk.read(a, min(16384, n)), 'application/octet-stream') if 0 <= a < 1 << 32 and n >= 0 else s.out({'error': 'lba, n'}, code=400)
             elif p == '/stat': t = l.st; s.out(dict(ver=l.ver, rd=t.get('rd', l.n_want * 8), wr=t.get('wr', l.n_write), dirty=l.disk.n))
             elif p == '/state': s.out(dict(l.ask() if l.ver == 2 else {}, ver=l.ver, want=l.n_want, sent=l.n_piece, writes=l.n_write, twice=l.n_again, filled=l.done, x=pc.p))
             elif p == '/screenshot.png':
@@ -704,7 +723,10 @@ def web(pc, port, wait=20):
             else: s.out({'error': 'unknown'}, code=404)
 
         def do_POST(s):
-            p = urllib.parse.urlsplit(s.path).path; r = s.rfile.read(int(s.headers.get('Content-Length', 0)))
+            if s.strange(): return
+            p = urllib.parse.urlsplit(s.path).path; n = s.headers.get('Content-Length', '0')
+            if not n.isdigit() or int(n) > 1 << 20: return s.refuse(400, 'Content-Length')
+            r = s.rfile.read(int(n))
             try: s.act(p, json.loads(r) if r else {})
             except (LookupError, ValueError, TypeError, AttributeError, OverflowError) as x: s.out({'error': f'{type(x).__name__}: {x}'}, code=400)
 
@@ -721,6 +743,7 @@ def web(pc, port, wait=20):
             elif p == '/hid':
                 if e.get('t') == 'k': pc.key(e.get('c', ''), int(bool(e.get('d'))))
                 elif e.get('t') == 'm': pc.l.put_mouse(int(e.get('dx', 0)), int(e.get('dy', 0)), -int(e.get('dz', 0)), int(e.get('b', 0)))
+                elif e.get('t') == 'r': pc.release()
             else: return s.out({'error': 'unknown'}, code=404)
             s.out({'ok': True})
     http.server.ThreadingHTTPServer.daemon_threads = True; h = patient(lambda: http.server.ThreadingHTTPServer(('127.0.0.1', port), H), f'port {port}', wait); threading.Thread(target=h.serve_forever, args=(0.1,), daemon=True).start(); return h

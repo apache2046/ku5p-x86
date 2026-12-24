@@ -453,7 +453,53 @@ def sticks():
     h.join(5); threading.excepthook = x; F.k.close(); u.close(); print('PASS no key and no button sticks: program ended, wrong requests, end of the server; two texts at once')
 
 
-PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside, sticks]
+def raw(m):
+    """a request as it is, and everything that comes back until the server closes the connection or says nothing for half a second"""
+    k = socket.create_connection(('127.0.0.1', W), 2); k.settimeout(0.5); k.sendall(m); r = b''
+    try:
+        while True:
+            d = k.recv(65536); r += d
+            if not d: break
+    except OSError: pass
+    k.close(); return r
+
+
+def strangers():
+    """a page of another site in the user's browser can neither type into the PC nor read its disk; programs and the page of the server itself can; wrong requests get an answer"""
+    F = Fpga(P); a = T + '/x.img'; img, _ = image(a, 8, 17); p = start(a, '--no-preload'); F.poll(0.4); evil = 'http://evil.example'
+    def code(path, o=None, **h):
+        try: meanwhile(F, web, path, o, **{k.replace('_', '-'): v for k, v in h.items()}); return 200
+        except urllib.error.HTTPError as e: return e.code
+    t = {'text': 'a', 'delay': 0.001}; F.input = []
+    for h in (dict(Origin=evil), dict(Origin='null'), dict(Origin=f'http://127.0.0.1:{W + 1}'), dict(Host=f'evil.example:{W}'), dict(Host=f'evil.example:{W}', Origin=f'http://evil.example:{W}')): c = code('/type', t, **h); assert c == 403, f'{h}: {c}'
+    for path in ('/disk?lba=0&n=1', '/', '/state', '/screenshot.png'): c = code(path, Host=f'evil.example:{W}'); assert c == 403, f'{path} for another name of this computer: {c}'
+    b = b'POST /type HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 12\r\n\r\n{"text":"b"}'; r = meanwhile(F, raw, f'POST /type HTTP/1.1\r\nHost: 127.0.0.1:{W}\r\nOrigin: {evil}\r\nContent-Length: {len(b)}\r\n\r\n'.encode() + b); assert r.count(b'HTTP/1.1') == 1, 'a request inside of the refused one was carried out'
+    F.poll(0.3); assert not F.input, f'another site has typed: {typed(keys(F))}'
+    for h in ({}, dict(Origin=f'http://127.0.0.1:{W}'), dict(Host=f'localhost:{W}', Origin=f'http://localhost:{W}')): c = code('/type', t, **h); assert c == 200, f'{h}: {c}'
+    r = meanwhile(F, raw, b'POST /type HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{"text":"c"}'); assert r[9:12] == b'200', r; F.poll(0.3); assert typed(keys(F)) == ('aaac', set())          # (the last one as the older KU5View sends it)
+    assert meanwhile(F, web, '/disk?lba=100&n=20') == img[51200:61440]
+    for path, o in (('/move', {}), ('/move', {'x': 'a', 'y': 1}), ('/type', [1]), ('/type', {'text': 'a', 'delay': 'b'}), ('/hid', {'t': 'm', 'dx': 'q'}), ('/disk', None), ('/disk?lba=-8&n=1', None), ('/disk?lba=x&n=1', None), ('/mouse', {'dx': 1e999})): c = code(path, o); assert c == 400 or path == '/mouse', f'{path} {o}: {c}'
+    for m in (b'POST /type HTTP/1.1\r\nContent-Length: x\r\n\r\n', b'POST /type HTTP/1.1\r\nContent-Length: -1\r\n\r\n', b'POST /type HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n'): r = meanwhile(F, raw, m); assert r[9:12] == b'400', (m, r[:40])
+    stop(p); F.k.close(); print('PASS requests of other sites are refused, programs and the own page are served, wrong requests answered')
+
+
+def page():
+    """the script of the web page, in node with stand-ins for the browser's parts: one request after the other also when the answers come late, movement added up, everything released when the pointer is given back"""
+    node = shutil.which('node')
+    if not node: print('(no node: the script of the page is not tested)'); return
+    m = program(); s = m.PAGE[m.PAGE.index('<script>') + 8:m.PAGE.index('</script>')]; js = '''
+const L = [], W = []; let now = 0, most = 0; const el = {requestPointerLock() { document.pointerLockElement = el; document.onpointerlockchange?.() }}, H = {};
+globalThis.document = {getElementById: () => el, pointerLockElement: null, addEventListener: (t, f) => H[t] = f}; globalThis.window = {}; Object.defineProperty(globalThis, 'navigator', {value: {sendBeacon: (u, b) => L.push('beacon ' + b)}});
+globalThis.setInterval = () => 0; globalThis.fetch = (u, o) => { now++; most = Math.max(most, now); const e = JSON.parse(o.body); return new Promise(r => setTimeout(() => { now--; L.push(e); r() }, W.length % 2 ? 1 : 6, W.push(0))) };
+SCRIPT
+const key = (t, c) => H[t]({code: c, preventDefault() {}}), wait = ms => new Promise(r => setTimeout(r, ms));
+(async () => { key('keydown', 'KeyX'); el.onclick(); key('keydown', 'KeyA'); key('keyup', 'KeyA'); for (let i = 0; i < 9; i++) document.onmousemove({movementX: 3, movementY: 2}); document.onwheel({deltaY: -120}); document.onmousedown({button: 2}); key('keydown', 'KeyW'); await wait(80);
+document.pointerLockElement = null; document.onpointerlockchange?.(); key('keyup', 'KeyW'); document.onmouseup({button: 2}); await wait(30); window.onpagehide?.(); el.onclick(); key('keydown', 'KeyS'); await wait(20); window.onpagehide?.(); console.log(JSON.stringify({L, most})) })()'''.replace('SCRIPT', s)
+    r = subprocess.run([node, '-'], input=js, capture_output=True, text=True, timeout=20); assert r.returncode == 0, r.stderr; r = json.loads(r.stdout); k = lambda c, d: {'t': 'k', 'c': c, 'd': d}; mv = lambda x, y, z, b: {'t': 'm', 'dx': x, 'dy': y, 'dz': z, 'b': b}
+    want = [k('KeyA', 1), k('KeyA', 0), mv(27, -18, 0, 0), mv(0, 0, 1, 0), mv(0, 0, 0, 2), k('KeyW', 1), {'t': 'r'}, k('KeyS', 1), 'beacon {"t":"r"}']; assert r['L'] == want and r['most'] == 1, r; print('PASS script of the web page: in order, one request at a time, released with the pointer')
+
+
+PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside, sticks, strangers, page]
 
 
 if __name__ == '__main__':
