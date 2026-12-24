@@ -911,8 +911,8 @@
   ]
  },
  {
-  "name": "fetch_direction_without_the_loop_predictor",
-  "bug": "planted: the direction that selects the next address is only that of the counters",
+  "name": "fetch_direction_only_of_the_counters",
+  "bug": "planted: the direction that selects the next address is only that of the counters, also for jumps, calls and returns",
   "fixed": "",
   "tests": [
    "branch_rollback_plain_.*"
