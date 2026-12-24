@@ -5,7 +5,7 @@ TSS): the expected result is written down from the manual, or is that of the sam
 
   python3 sim/test_isa_sys.py [--only REGEX] [--full] [--open] [--tb sim/tb_k62]
 
-  lock      #UD for LOCK in front of everything that cannot be locked          length   more than 15 bytes: #GP
+  lock      every opcode with LOCK: #UD if it cannot be locked                 length   more than 15 bytes: #GP
   tasks     IRET with NT, task gates, JMP to a TSS                             gates    16 / 32-bit gates, parameters, 16-bit TSS, RETF / IRET to outer rings and V86
   strings   REP strings that reach the segment limit halfway (both directions) stack    every stack instruction at the end of the stack: #SS, nothing changed
   flags     POPF for every CPL and IOPL                                        priv     privileged instructions in ring 3 and V86, V86-only #UD, IOPL
@@ -15,15 +15,12 @@ TSS): the expected result is written down from the manual, or is that of the sam
 
 OPEN: known defects, printed but not counted as errors (--open: counted). Take an entry out when the RTL is repaired.
 """
-import argparse, os, re, struct, subprocess, sys, tempfile
+import argparse, os, random, re, struct, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); SYS = 0x2000000; D = 0x30000
 GPR, SEG = ['eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi'], ['es', 'cs', 'ss', 'ds', 'fs', 'gs']
-OPEN = {'lock .*': 'LOCK never raises #UD (no decoding of F0h: rtl/fetch_decode.sv, rtl/x86_len_dec.sv only skip it)',
-        'length 1[67].*': 'no limit of 15 bytes for an instruction',
-        'tasks .*': 'no hardware task switches: IRET ignores NT, task gates and JMP / CALL to a TSS raise #GP (rtl/sys_unit.sv S_VEC_IDT_CHK, S_FAR_DESC_CHK, SYS_IRET)',
-        'debug INT1': 'F1h (INT1, ICEBP) does nothing instead of vector 1 (rtl/x86_uop_dec.sv, next to 8\'hCC)',
-        'debug .*breakpoint.*': 'breakpoints in DR0..DR3 never fire', 'stack enter 0x20,0': 'ENTER does not check the final ESP', 'x87 MMX, EM=1': '#NM instead of #UD'}
+OPEN = {'tasks .*': 'no hardware task switches: IRET ignores NT, task gates and JMP / CALL to a TSS raise #GP (rtl/sys_unit.sv S_VEC_IDT_CHK, S_FAR_DESC_CHK, SYS_IRET)',
+        'debug .*breakpoint.*': 'breakpoints in DR0..DR3 never fire'}
 
 
 class Tb:
@@ -76,13 +73,40 @@ class Suite:
         if k and not s.a.open: s.opened.setdefault(k, []).append(name); return
         s.bad += 1; print(f'  WRONG {name}: {"; ".join(e)[:300]}')
 
+    def many(s, group, L, **kw):
+        """one program with all instructions of L = [(name, bytes, vector or None, offset of the instruction in the bytes)], run twice, 0..4 bytes of another instruction in front of
+        each: the handler of a fault notes its address and goes on behind it; EBX -> memory"""
+        A, H, d, F = 0x100000, SYS + 0x3000, lambda v: struct.pack('<I', v & 0xFFFFFFFF), (b'', b'\x40', b'\x8B\xC1', b'\x8B\x43\x04', b'\x8B\x44\x23\x08'); c = b'\xC7\x05' + d(A - 4) + d(2); W = []
+        for i, (n, b, v, o) in enumerate(L):
+            x = 0x10000 + len(c) + 20 + len(F[i % 5]); W.append(2 if v is None else 2 * (x + o + (v << 24)) & 0xFFFFFFFF)
+            c += b'\xBC' + d(0x80000) + b'\xBB' + d(D) + b'\xB9' + d(i) + b'\xBA' + d(x + len(b) + 7) + F[i % 5] + b + b'\x83\x05' + d(A + 4 * i) + b'\x01'
+        c += b'\xFF\x0D' + d(A - 4); c += b'\x0F\x85' + d(10 - len(c) - 6); assert len(c) < 0x20000; h = {v: H + 0x40 * v for v in (6, 7, 13)}
+        o = s.t.run(c, maxc=3000000, **kw, chk=[A + i for i in range(4 * len(L))], idt={v: a & 0xFFFF | 0x10 << 16 | 0x8E << 40 | a >> 16 << 48 for v, a in h.items()},
+                    mem={a: (b'\x83\xC4\x04' if v == 13 else b'') + b'\x8B\x04\x24\x05' + d(v << 24) + b'\x01\x04\x8D' + d(A) + b'\x89\x14\x24\xCF' for v, a in h.items()})
+        if not o['ok'] or o['eip'] != 0x10000 + len(c): s.n += 1; s.report(f'{group} program', [f'does not get to its end: eip {o["eip"]:x}, vector {o["vec"]}'])
+        for (n, b, v, _), w, g in zip(L, W, struct.unpack(f'<{len(L)}I', o['mem'])): s.n += 1; s.report(f'{group} {n} {b.hex()}', [] if g == w else [f'noted {g:x} want {w:x} (vector {v})'])
+
     # ---- groups
     def lock(s):
-        for c in ('lock add [0x30000], eax', 'lock bts [0x30000], eax', 'lock cmpxchg8b [0x30000]', 'lock xchg [0x30000], eax', 'lock not byte [0x30000]', 'lock xadd [0x30000], al', 'lock inc dword [0x30000]', 'lock sbb byte [0x30000], 3', 'lock btc dword [0x30000], 3'): s.check('locked ' + c[5:], s.t.run(asm(c)))
-        for c in ('add eax, ebx', 'mov [0x30000], eax', 'add eax, [0x30000]', 'cmp [0x30000], eax', 'nop', 'bt [0x30000], eax', 'db 0x0F, 0xC7, 0xC8', 'xchg eax, ebx', 'fld1', 'push eax', 'movsd', 'test [0x30000], eax'): s.check('lock ' + c, s.t.run(asm('db 0xF0\n' + c)), vec=6)
+        mrm = lambda o: o & 7 < 4 if o < 0x40 else o in {0x62, 0x63, 0x69, 0x6B, *range(0x80, 0x90), 0xC0, 0xC1, *range(0xC4, 0xC8), *range(0xD0, 0xD4), *range(0xD8, 0xE0), 0xF6, 0xF7, 0xFE, 0xFF} if o < 256 else o & 0xF0 not in (0xF80, 0xF30) and o not in range(0xFC8, 0xFD0); L = []
+        grp = {*range(0x80, 0x84), 0x8F, 0xC0, 0xC1, 0xC6, 0xC7, *range(0xD0, 0xD4), *range(0xD8, 0xE0), 0xF6, 0xF7, 0xFE, 0xFF, 0xF00, 0xF01, 0xF18, 0xF71, 0xF72, 0xF73, 0xFBA, 0xFC7}; imm = {0x80: 1, 0x81: 4, 0x82: 1, 0x83: 1, 0xFBA: 1}
+        ok = lambda o, g: o < 0x38 and o & 6 == 0 or o in (0x86, 0x87, 0xFAB, 0xFB3, 0xFBB, 0xFB0, 0xFB1, 0xFC0, 0xFC1) or o in range(0x80, 0x84) and g < 7 or o in (0xF6, 0xF7) and g in (2, 3) or o in (0xFE, 0xFF) and g < 2 or o == 0xFBA and g > 4 or o == 0xFC7 and g == 1
+        for o in [*range(256), *range(0xF00, 0x1000)]:
+            if o in (0x0F, 0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3): continue
+            for g in range(8) if mrm(o) and (o in grp or s.a.full) else (o % 8,):
+                for m in (3, 0xC1) if mrm(o) else (3,): L.append(('every opcode', b'\xF0' + (b'\x0F' if o > 255 else b'') + bytes([o & 255, m | g << 3]) + b'\x05' * imm.get(o, 0), None if ok(o, g) and m == 3 else 6, 0))
+        for p in ('66F0', 'F066', '26F0', 'F03E66', '66F03E', '663EF0', 'F0F0', 'F0663E66', '663EF066', '663E66F0', 'F02E663E66', '662E663EF0', '67F0', 'F067', 'F3F0', 'F0F2'): L += [('prefixes', bytes.fromhex(p + c), v, 0) for c, v in (('0103', None), ('8B03', 6), ('F71B', None), ('90', 6), ('A5', 6), ('AB', 6), ('60', 6), ('C3', 6))]
+        L += [('behind a jump over it', b'\x39\xC9' + bytes([j, len(c)]) + c, v, 4) for c in (b'\xF0\x89\xC8', b'\xF0\x40', b'\xF0\xB0\x05') for j, v in ((0x75, 6), (0x74, None))]; s.many('lock', L)
 
     def length(s):
-        for k in (13, 14, 15, 16): s.check(f'length {k + 1}: {k} prefixes and INC EAX', s.t.run(b'\x2E' * k + b'\x40'), **(dict(vec=13) if k > 14 else dict(eax=1)))
+        r = random.Random(15); L = []; S = b'\x26\x36\x3E\x64\x65\xF2\xF3'                                                    # (body, whether LOCK is allowed, whether 66h / 67h leave its length)
+        B = [(bytes.fromhex(b), k, w) for b, k, w in (('40', 0, 1), ('8B03', 0, 1), ('0FAF03', 0, 1), ('0103', 1, 1), ('A905050505', 0, 0), ('810305050505', 1, 0), ('0FBAAC230500000005', 1, 0), ('81830500000005050505', 1, 0), ('8184230500000005050505', 1, 0), ('90', 0, 1), ('E800000000', 0, 0), ('60', 0, 1), ('AC', 0, 1))]
+        for n in [*range(1, 21)] * 3 + [30, 31, 47, 64, 100]:
+            for b, k, w in B:
+                if n < len(b): continue
+                p = bytes(r.choice(S + b'\x66' * w + b'\xF0' * k * (n < 60)) for _ in range(n - len(b))); L.append((f'{n}', p + b, None if n < 16 else 13, 0))
+                if n - len(b) > 1 and not k: i = r.randrange(n - len(b)); L.append((f'{n} with LOCK', p[:i] + b'\xF0' + p[i + 1:] + b, 6 if n < 16 else 13, 0))
+        s.many('length', L)
 
     def tasks(s):
         d = lambda base, lim, tp: lim | (base & 0xFFFFFF) << 16 | (tp | 0x80) << 40 | (base >> 24) << 56; T = SYS + 0x3400; g = {7: d(T, 0x67, 9)}; F4 = b'\xF4'
@@ -110,8 +134,11 @@ class Suite:
 
     def stack(s):
         R = dict(ebp=0x1800, eax=7, ebx=1, ecx=2, edx=3, esi=4, edi=5)                                                                              # expand-down: valid from 1000h; then a stack that ends at FFFh
-        for c, e in (('push eax', 0x1002), ('pushad', 0x101C), ('pushfd', 0x1003), ('call $+5', 0x1001), ('enter 0,0', 0x1001), ('enter 0x20,0', 0x1010), ('enter 4,3', 0x100C), ('push dword [0x30000]', 0x1002), ('o16 push ax', 0x1001), ('o16 pusha', 0x100E), ('push ds', 0x1002), ('enter 16,1', 0x1004)):
+        for c, e in (('push eax', 0x1002), ('pushad', 0x101C), ('pushfd', 0x1003), ('call $+5', 0x1001), ('enter 0,0', 0x1001), ('enter 0x20,0', 0x1010), ('enter 0x20,1', 0x1018), ('enter 0x20,2', 0x101C), ('enter 0x20,5', 0x1028), ('enter 0x11,0', 0x1014), ('o16 enter 0x20,0', 0x1010), ('o16 enter 0x20,1', 0x1010), ('o16 enter 0x20,3', 0x1018), ('enter 4,3', 0x100C), ('push dword [0x30000]', 0x1002), ('o16 push ax', 0x1001), ('o16 pusha', 0x100E), ('push ds', 0x1002), ('enter 16,1', 0x1004)):
             s.check('stack ' + c, s.t.run(asm(c), cpl=3, segs=dict(ss=(0x3B, 0x40000, 0xFFF, 0x7FA0)), regs=dict(R, esp=e)), vec=12, f2=e, f5=0x10000, **R)
+        for c, e, b in (('enter 0x10,0', 0x1014, 0x1010), ('enter 0x10,1', 0x1018, 0x1014), ('enter 0x10,3', 0x1020, 0x101C), ('o16 enter 0x10,0', 0x1012, 0x1010), ('o16 enter 0x10,2', 0x1016, 0x1014)):      # down to the last bytes that are allowed
+            s.check('stack ' + c + ' to the end', s.t.run(asm(c), cpl=3, segs=dict(ss=(0x3B, 0x40000, 0xFFF, 0x7FA0)), regs=dict(R, esp=e)), vec=13, f2=0x1000, ebp=b, f5=0x10000 + len(asm(c)))
+        for n in (0, 1, 2, 7): s.check(f'stack enter 0x20,{n} past offset 0 of a 16-bit stack', s.t.run(asm(f'enter 0x20,{n}'), segs=dict(ss=(0x3B, 0x40000, 0xFFFF, 0x3920)), regs=dict(R, esp=0x7890010)), esp=0x7890000 | (0x10 - 0x24 - 4 * n) & 0xFFFF, ebp=0xC)
         R['ebp'] = 0x800
         for c, e in (('pop eax', 0xFFD), ('popad', 0xFE4), ('popfd', 0xFFE), ('ret', 0xFFD), ('o16 popa', 0xFF2), ('pop dword [0x30000]', 0xFFE), ('pop ds', 0xFFD), ('iretd', 0xFF6), ('ret 8', 0xFFD)):
             s.check('stack ' + c, s.t.run(asm(c), cpl=3, segs=dict(ss=(0x3B, 0x40000, 0xFFF, 0x3FA0)), regs=dict(R, esp=e)), vec=12, f2=e, f5=0x10000, **R)
@@ -137,10 +164,20 @@ class Suite:
         s.check('priv LMSW keeps PE', s.t.run(asm('xor eax, eax\nlmsw ax')), cr0=0x11); s.check('priv SMSW writes 16 bits', s.t.run(asm('smsw [0x30000]\nmov eax, [0x30000]'), mem={0x30000: 0xAAAAAAAA}), eax=0xAAAA0011)
 
     def debug(s):
-        s.check('debug INT1', s.t.run(b'\xF1'), vec=1); s.check('debug execution breakpoint', s.t.run(asm('mov eax, b1\nmov dr0, eax\nmov eax, 0x403\nmov dr7, eax\nmov eax, 5\nb1: nop\nmov eax, 9')), vec=1, eax=5)
+        gate = lambda off, tp=0x8E: off & 0xFFFF | 0x10 << 16 | tp << 40 | off >> 16 << 48; H = asm('inc dword [0x30000]\nmov edx, dr6\niretd', org=0x10800); h = SYS + 0x801; r = s.t.run      # F1h: vector 1 like a trap of the
+        s.check('debug INT1, ring 0', r(b'\xF1'), eip=h, esp=0x80000 - 12); s.check('debug INT1, ring 3, gate for ring 0', r(b'\xF1', cpl=3), eip=h, cpl=0, f5=0x10001, f4=0x23)     # hardware: next address, no DPL, no IOPL
+        s.check('debug INT1, two prefixes', r(b'\x66\x2E\xF1', cpl=3), eip=h, f5=0x10003); s.check('debug INT1, four prefixes', r(b'\x66\x2E\x66\x3E\xF1', cpl=3), eip=h, f5=0x10005)
+        s.check('debug CD 01, ring 3, gate for ring 0', r(b'\xCD\x01', cpl=3), vec=13, err=0x0A, f5=0x10000); s.check('debug INT3, ring 3, gate for ring 0', r(b'\xCC', cpl=3), vec=13, err=0x1A, f5=0x10000)
+        s.check('debug INT1, gate not present', r(b'\xF1', cpl=3, idt={1: gate(0x10800, 0x0E)}), vec=11, err=0x0B, f5=0x10000); s.check('debug INT3, gate not present', r(b'\xCC', cpl=3, idt={3: gate(0x10800, 0x6E)}), vec=11, err=0x1A, f5=0x10000)
+        V = {x: (0x3000, 0x30000, 0xFFFF, 0x3F20) for x in SEG}; V.update(ss=(0x7000, 0x70000, 0xFFFF, 0x3F20), cs=(0x1000, 0x10000, 0xFFFF, 0xBF20)); s.check('debug INT1, V86, IOPL 0', r(b'\xF1', eip=0, segs=V, fl=0x20002, regs=dict(esp=0x8000), mem={0x10000: b'\xF1\xF4'}), eip=h, f9=1, f8=0x1000)
+        s.check('debug INT1 while single steps are on', r(asm('pushfd\nor dword [esp], 0x100\npopfd\ndb 0xF1\nnop'), idt={1: gate(0x10800)}, mem={0x10800: asm('mov eax, [esp]\nmov edx, dr6', org=0x10800) + b'\xF4'}), eax=0x1000A, edx=0xFFFF0FF0)
+        for off in range(17):                                                                                                                            # (three times: decoded, then perhaps from the micro-op cache; behind and in front of an instruction that could share its clock)
+            o = r(asm(f'times {off} nop\nmov ecx, 3\nx: inc eax\ndb 0xF1\nadd ebx, 2\ndb 0xF1\ndec ecx\njnz x'), idt={1: gate(0x10800)}, mem={0x10800: H, 0x30000: 0}, chk=[0x30000]); o['n'] = o['mem'][0]; s.check(f'debug INT1 in a loop at +{off}', o, n=6, eax=3, ebx=6, edx=0xFFFF0FF0)
+        s.check('debug execution breakpoint', s.t.run(asm('mov eax, b1\nmov dr0, eax\nmov eax, 0x403\nmov dr7, eax\nmov eax, 5\nb1: nop\nmov eax, 9')), vec=1, eax=5)
         s.check('debug data breakpoint', s.t.run(asm('mov eax, 0x30000\nmov dr1, eax\nmov eax, 0xD0040C\nmov dr7, eax\nmov eax, 5\nmov [0x30000], eax\nmov eax, 9')), vec=1, eax=5)
 
     def x87(s):
+        for ts in (0, 8): s.many(f'x87 EM=1 TS={ts >> 3}', [('MMX', bytes([0x0F, o, m, 5]), 6, 0) for o in (*range(0x60, 0x80), *range(0xD0, 0x100)) for m in (3, 0xC1)] + [('x87', bytes([o, m]), 7, 0) for o in range(0xD8, 0xE0) for m in (3, 0xC1)], cr0=0x15 | ts)
         for n, c, cr0, v in (('x87, EM=1', 'fld1', 0x15, 7), ('x87, TS=1', 'fld1', 0x19, 7), ('MMX, EM=1', 'movd mm0, eax', 0x15, 6), ('MMX, TS=1', 'movd mm0, eax', 0x19, 7), ('FWAIT, TS=1 MP=0', 'fwait', 0x19, None), ('FWAIT, TS=1 MP=1', 'fwait', 0x1B, 7), ('EMMS, TS=1', 'emms', 0x19, 7), ('FNINIT, TS=1', 'fninit', 0x19, 7)): s.check('x87 ' + n, s.t.run(asm(c), cr0=cr0), vec=v)
         third = {(3, 0): 'abaaaaaaaaaaaaaafd3f', (2, 0): '00a8aaaaaaaaaaaafd3f', (0, 0): '0000000000abaaaafd3f', (3, 3): 'aaaaaaaaaaaaaaaafd3f', (2, 2): '00b0aaaaaaaaaaaafd3f', (0, 3): '0000000000aaaaaafd3f'}; div = '\nfld1\npush dword 3\nfidiv dword [esp]\nfstp tword [0x30100]'
         for (pc, rc), w in third.items():
@@ -169,7 +206,13 @@ class Suite:
             for i in range(0x110): m[PT + 0x1000 + 4 * i] = 0x2000 + i << 12 | 7
             return m
         H = asm(f'''push eax\npush ds\nmov ax, 0x18\nmov ds, ax\nmov dword [0x{PT + 0xC0:x}], 0x30007\nmov dword [0x{PT + 0xC4:x}], 0x31007\nmov eax, cr3\nmov cr3, eax\ninc dword [0x{SYS + 0x3F00:x}]\npop ds\npop eax\nadd esp, 4\niretd''', org=SYS + 0x3000); gate = (SYS + 0x3000 >> 16) << 48 | 0x8E00 << 32 | 0x10 << 16 | SYS + 0x3000 & 0xFFFF
-        data = bytes((i * 73 + 41) & 0xFF for i in range(128))
+        data = bytes((i * 73 + 41) & 0xFF for i in range(128)); E = range(D + 0xFE0, D + 0x1060)
+        for w, o in ((4, ''), (2, 'o16 ')):                                                                                   # ENTER writes to page 31h, its new top of the stack begins in page 30h
+            for lvl in (0, 1, 2, 6):
+                for t, p in ((D + 0xFF0, {0x30: 5}), (D + 0xFF0, {0x30: 6}), (D + 0xFFF, {0x30: 6, 0x31: 6})):
+                    c = asm(f'{o}enter 0x30,{lvl}\nmov edx, esp\nmov esp, 0x80000'); r = dict(esp=t + 0x30 + w * (lvl + 1), ebp=D + 0x1050)
+                    x, y = (s.t.run(c, cpl=3, cr0=0x80010011, cr3=PD, fl=0x3002, mem=pages(q) | {SYS + 0x3000: H, SYS + 0x3F00: 0, E[0]: data}, regs=r, idt={14: gate}, chk=[*E, SYS + 0x3F00]) for q in ({}, p))
+                    s.n += 1; s.report(f'restart {o}enter 0x30,{lvl} to {t:x}, pages {p}', [f'{k} {y[k]:x} want {v:x}' for k, v in dict(edx=t, ebp=x['ebp'], vec=13).items() if y[k] != v] + ['memory'] * (x['mem'][:-1] != y['mem'][:-1]) + ['no page fault'] * (not y['mem'][-1]))
         for w, k, g in W:
             O += [(f'{o} {w} [X], {v}', k) for o in ('add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor') for v in (g, '0x35')] + [(f'{o} {w} [X]', k) for o in ('inc', 'dec', 'neg', 'not')] + [(f'{o} {w} [X], {v}', k) for o in ('rol', 'ror', 'rcl', 'rcr', 'shl', 'shr', 'sar') for v in ('1', '5', 'cl')] + [(f'{o} {w} [X], {g}', k) for o in ('xchg', 'xadd', 'cmpxchg', 'mov')]
             if k > 1: O += [(f'{o} {w} [X], {g}, {v}', k) for o in ('shld', 'shrd') for v in ('5', 'cl')] + [(f'{o} {w} [X], {v}', k) for o in ('bts', 'btr', 'btc') for v in ('3', g.replace('d', 'c', 1) if k == 2 else 'ecx')] + [(f'pop {w} [X]', k), (f'push {w} [X]', k)]
