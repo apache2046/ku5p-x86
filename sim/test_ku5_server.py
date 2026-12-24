@@ -499,7 +499,66 @@ document.pointerLockElement = null; document.onpointerlockchange?.(); key('keyup
     want = [k('KeyA', 1), k('KeyA', 0), mv(27, -18, 0, 0), mv(0, 0, 1, 0), mv(0, 0, 0, 2), k('KeyW', 1), {'t': 'r'}, k('KeyS', 1), 'beacon {"t":"r"}']; assert r['L'] == want and r['most'] == 1, r; print('PASS script of the web page: in order, one request at a time, released with the pointer')
 
 
-PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside, sticks, strangers, page]
+class Old(Fpga):
+    """an FPGA with the old link (soc/net/udp_disk_hid_client.sv, bitstreams up to s29): 4 KB at a time, one sector at a time, key and mouse bytes into queues of 32 + 64 bytes that nobody guards; a byte needs 0.9 ms"""
+    def reset(s): s.mem = {}; s.size = 0; s.seq = 0; s.want = None; s.part = {}; s.ok = False; s.b = {0x10: b'', 0x11: b''}; s.n = {0x10: 0.0, 0x11: 0.0}; s.t = {0x10: 0.0, 0x11: 0.0}; s.full = 0; s.ids = set()
+
+    def work(s): pass
+
+    def hear(s, d):
+        m, ty, sub, seq, lba, fl = H.unpack_from(d); d = d[16:]; s.ids.add(ty)
+        if ty == 5: s.size = lba
+        elif ty == 2 and (seq, lba) == s.want and len(d) == 1024: s.part[sub] = d
+        elif ty == 4 and (seq, lba) == s.want: s.ok = True
+        elif ty in s.b: now = time.monotonic(); s.n[ty] = max(0.0, s.n[ty] - (now - s.t[ty]) / 0.0009) + sub; s.t[ty] = now; s.b[ty] += d[:sub]; s.full += s.n[ty] > 63
+
+    def read(s, lba):
+        s.seq += 1; s.want = (s.seq & 0xFFFF, lba); s.part = {}; e = time.monotonic() + 3; again = 0
+        while len(s.part) < 4:
+            now = time.monotonic(); assert now < e, f'sector {lba} never came'
+            if now >= again: again = now + 0.025; s.tx(1, 0, s.seq, lba, 0)
+            s.poll(0.0005)
+        return b''.join(s.part[i] for i in range(4))[512 * (lba & 7):][:512]
+
+    def write(s, lba, d):
+        s.seq += 1; s.want = (s.seq & 0xFFFF, lba); s.ok = False; e = time.monotonic() + 3; again = 0
+        while not s.ok:
+            now = time.monotonic(); assert now < e, f'sector {lba}: the write was never confirmed'
+            if now >= again: again = now + 0.025; s.tx(3, 0, s.seq, lba, 0, d)
+            s.poll(0.0005)
+
+
+def older():
+    """bitstreams with version 1 of the link: disk, kill -9, places for the pointer as the window sends them, without overrunning the queues of the FPGA"""
+    F = Old(P); a = T + '/1.img'; img, _ = image(a, 8, 19); c = Pc(F, img); p = start(a); F.poll(0.3); F.loss = 0.03; c.check(60); c.write(150); c.check(60); F.loss = 0; stop(p, signal.SIGKILL); c.saved(T + '/1.cow', 'kill -9 with the old link'); p = start(a); F.poll(0.3); c.check(40); v = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    assert json.loads(meanwhile(F, web, '/stat'))['ver'] == 1; F.b[0x11] = b''; F.full = 0; meanwhile(F, web, '/click', {'x': 700, 'y': 500}); view(v, x=100, y=100, b=0); view(v, k='KeyA', d=1); view(v, k='KeyA', d=0); F.poll(0.8); meanwhile(F, web, '/type', {'text': 'The quick brown fox', 'delay': 0.001}); F.poll(1.0)
+    q = [F.b[0x11][i:i + 3] for i in range(0, len(F.b[0x11]), 3)]; x, y = 400, 300; down = []
+    for b in q:
+        x = max(0, min(799, x + b[1] - (b[0] << 4 & 256))); y = max(0, min(599, y - b[2] + (b[0] << 3 & 256)))
+        if b[0] & 7 and not (down and down[-1][2]): down.append((x, y, 1))
+        elif not b[0] & 7 and down: down[-1] = down[-1][:2] + (0,)
+    assert not F.full, f'the queues for key and mouse bytes were overrun {F.full} times'; assert down == [(700, 500, 0)] and (x, y) == (100, 100), (down, x, y); assert typed(F.b[0x10]) == ('aThe quick brown fox', set()), typed(F.b[0x10]); assert not F.ids - {2, 4, 5, 0x40, 0x10, 0x11}, F.ids
+    stop(p); F.k.close(); v.close(); print(f'PASS old link (version 1): disk, killed server, {len(q)} mouse reports and {len(F.b[0x10])} key bytes without overrunning its queues')
+
+
+def pointer():
+    """places and movement: the pointer is brought to the corner again when it is not known where it is; the wheel; sums"""
+    F = Fpga(P); a = T + '/w.img'; image(a, 8, 18); p = start(a, '--no-preload'); F.poll(0.4); v = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); ev = lambda: [struct.unpack('<hhbB', d[:6]) for d in F.input if d[5] & 0x80]
+    def at():                                                                              # where the pointer of a PC is that begins in the middle of 800 x 600
+        x, y = at.p
+        for dx, dy, _, _ in ev(): x, y = max(0, min(799, x + dx)), max(0, min(599, y - dy))
+        return x, y
+    at.p = 400, 300; F.input = []; meanwhile(F, web, '/move', {'x': 100, 'y': 200}); F.poll(0.1); assert at() == (100, 200), at(); n = len(ev()); meanwhile(F, web, '/move', {'x': 110, 'y': 190}); F.poll(0.1); assert at() == (110, 190) and len(ev()) == n + 1
+    for path, o in (('/hid', {'t': 'm', 'dx': 50, 'dy': 20}), ('/mouse', {'dx': 30, 'dy': -10})): meanwhile(F, web, path, o); meanwhile(F, web, '/move', {'x': 300, 'y': 310}); F.poll(0.1); assert at() == (300, 310), f'after {path} the pointer goes to {at()}, not to (300, 310)'
+    F.input = []; at.p = 5, 5; F.mouse_on = False; F.poll(0.6); F.mouse_on = True; F.poll(0.6); at.p = 400, 300; meanwhile(F, web, '/move', {'x': 20, 'y': 30}); F.poll(0.1); assert at() == (20, 30), f'after a restart of Windows the pointer goes to {at()}, not to (20, 30)'
+    F.input = []; view(v, dx=0, dy=0, dz=1, b=0); F.poll(0.1); meanwhile(F, web, '/hid', {'t': 'm', 'dz': 1, 'b': 0}); F.poll(0.1); assert [e[2] for e in ev()] == [-1, -1], f'wheel away from the user: {ev()} (-1: the IntelliMouse says so for up)'
+    F.input = []; X = 0
+    for i in range(300): d = R.randrange(-9000, 9000); X += d; view(v, dx=d, dy=-d, b=0)
+    F.poll(1); assert (sum(e[0] for e in ev()), sum(e[1] for e in ev())) == (X, -X); F.input = []; view(v, x=5, y=6, b=1); view(v, x=7, y=6, b=0); F.poll(0.6); b = [e[3] & 7 for e in ev()]; assert b[-1] == 0 and 1 in b
+    stop(p); F.k.close(); v.close(); print('PASS places, movement and wheel of the mouse')
+
+
+PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside, sticks, strangers, page, pointer, older]
 
 
 if __name__ == '__main__':
