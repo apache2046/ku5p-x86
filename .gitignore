@@ -76,3 +76,5 @@ sim/obj_link_phy/
 sim/tb_vhid
 sim/obj_link/
 sim/obj_vhid/
+sim/tb_vhid_real
+sim/obj_vhid_real/
