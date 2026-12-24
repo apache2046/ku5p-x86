@@ -1260,8 +1260,8 @@
   "edits": [
    [
     "soc/net/ku5_store.sv",
-    "if (dq_n[9] || (e_used && !e_same && !dq_none)) hopeful <= 1'b0;",
-    "if (dq_n[9]) hopeful <= 1'b0;"
+    "if (dq_n[QB] || (e_used && !e_same && !dq_none)) hopeful <= 1'b0;",
+    "if (dq_n[QB]) hopeful <= 1'b0;"
    ]
   ]
  },
