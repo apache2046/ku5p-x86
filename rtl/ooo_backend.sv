@@ -196,6 +196,9 @@ module ooo_backend #(
   input  logic                             ld_s1_cancel,
   input  x86_k62_pkg::cdb_t                ld_int_wb,
   input  x86_k62_pkg::fp_cdb_t             ld_fp_wb,
+  input  logic                             ld_fpw_v,      // early wake-up of a floating point load; ld_fpw_ok in the next clock: it is on ld_fp_wb
+  input  logic [x86_k62_pkg::FPRF_BITS-1:0] ld_fpw_fprd,
+  input  logic                             ld_fpw_ok,
   input  logic                             sq_empty,
 
   // MulDiv Execution Unit Interface (Port 1)
@@ -797,6 +800,8 @@ module ooo_backend #(
     ren_uop_t u;
     logic     rdy_fa;
     logic     rdy_fb;
+    logic     spec_fa; // woken in the last clock by a load that had not delivered yet: only right with ld_fpw_ok
+    logic     spec_fb;
     logic     rdy_cc;
     logic     rdy_int;
     logic     spec_int;
@@ -1375,6 +1380,16 @@ module ooo_backend #(
   wire ld_fp_ok  = ld_fp_wb.valid && !(do_flush && rob_fl(flush_rng, ld_fp_wb.rob_idx));
   wire fp0_wb_ok = fp_wb0.valid   && !(do_flush && rob_fl(flush_rng, fp_wb0.rob_idx));
   wire fp1_wb_ok = fp_wb1.valid   && !(do_flush && rob_fl(flush_rng, fp_wb1.rob_idx));
+
+`ifdef SIMULATION
+  // Early wake-up: a confirmed operand must be on the bus of the loads in this clock
+  always_ff @(posedge clk) if (!rst && !do_flush && ld_fpw_ok) for (int i = 0; i < IQ_FP_SZ; i++) begin
+    if (iq_fp0[i].valid && ((iq_fp0[i].spec_fa && !(ld_fp_wb.valid && (ld_fp_wb.fprd == iq_fp0[i].u.fprs1))) || (iq_fp0[i].spec_fb && !(ld_fp_wb.valid && (ld_fp_wb.fprd == iq_fp0[i].u.fprs2)))))
+      $fatal(1, "IQ_FP0 entry %0d: early wake-up without a number", i);
+    if (iq_fp1[i].valid && ((iq_fp1[i].spec_fa && !(ld_fp_wb.valid && (ld_fp_wb.fprd == iq_fp1[i].u.fprs1))) || (iq_fp1[i].spec_fb && !(ld_fp_wb.valid && (ld_fp_wb.fprd == iq_fp1[i].u.fprs2)))))
+      $fatal(1, "IQ_FP1 entry %0d: early wake-up without a number", i);
+  end
+`endif
 
   // IS/RR-stage RF read with WB-stage forwarding (Cluster A: ALUs/FP0, Cluster B: LD/ST)
   function automatic logic [31:0] rr_int_a(input logic [PRF_BITS-1:0] p);
@@ -2299,11 +2314,17 @@ module ooo_backend #(
                     (!iq_fp1[i].is_ds || !fp_ds_flight_q);
     end
   end
-  // No place for another integer result: looked at behind the choice (the chosen operation waits then, and with it the younger ones of its pipe: rare). Before it,
-  // the two flip-flops were the start of the longest ways through payload, register file and bypass.
-  assign self0_v = pk_f0_v && pipe_issue_en && !fpu0_stall_q && !(iq_fp0[pk_f0_i].u.prd_en && fp0_int_stall_q);
+  // No place for another integer result, or an operand of a load that did not come in time: looked at behind the choice (the chosen operation waits then, and with
+  // it the younger ones of its pipe: rare). Before it, these flip-flops were the start of the longest ways through payload, register file and bypass.
+  logic [IQ_FP_SZ-1:0] fp0_hold, fp1_hold;
+  always_comb
+    for (int i = 0; i < IQ_FP_SZ; i++) begin
+      fp0_hold[i] = (iq_fp0[i].u.prd_en && fp0_int_stall_q) || ((iq_fp0[i].spec_fa || iq_fp0[i].spec_fb) && !ld_fpw_ok);
+      fp1_hold[i] = (iq_fp1[i].u.prd_en && fp1_int_stall_q) || ((iq_fp1[i].spec_fa || iq_fp1[i].spec_fb) && !ld_fpw_ok);
+    end
+  assign self0_v = pk_f0_v && pipe_issue_en && !fpu0_stall_q && !fp0_hold[pk_f0_i];
   assign self0_i = pk_f0_i;
-  assign self1_v = pk_f1_v && pipe_issue_en && !fpu1_stall_q && !(iq_fp1[pk_f1_i].u.prd_en && fp1_int_stall_q);
+  assign self1_v = pk_f1_v && pipe_issue_en && !fpu1_stall_q && !fp1_hold[pk_f1_i];
   assign self1_i = pk_f1_i;
 
   // Payload of the issue queues: read only when an entry issues, so it is kept in distributed RAM instead of flip-flops (whose write and read muxes
@@ -5237,8 +5258,24 @@ module ooo_backend #(
           if (do_flush && rob_fl(flush_rng, iq_fp0[i].u.rob_idx))
             iq_fp0[i].valid <= 1'b0;
           else begin
-            if (!iq_fp0[i].rdy_fa && (fp_is_ready(iq_fp0[i].u.fprs1) || (iq_fp0[i].nw && late_fa[iq_fp0[i].ln])))      iq_fp0[i].rdy_fa <= 1'b1;
-            if (!iq_fp0[i].rdy_fb && (fp_is_ready(iq_fp0[i].u.fprs2) || (iq_fp0[i].nw && late_fb[iq_fp0[i].ln])))      iq_fp0[i].rdy_fb <= 1'b1;
+            iq_fp0[i].spec_fa <= 1'b0;
+            if (iq_fp0[i].spec_fa) begin
+              if (!ld_fpw_ok) iq_fp0[i].rdy_fa <= 1'b0;
+            end else if (!iq_fp0[i].rdy_fa) begin
+              if (fp_is_ready(iq_fp0[i].u.fprs1) || (iq_fp0[i].nw && late_fa[iq_fp0[i].ln])) iq_fp0[i].rdy_fa <= 1'b1;
+              else if (ld_fpw_v && (ld_fpw_fprd == iq_fp0[i].u.fprs1)) begin
+                iq_fp0[i].rdy_fa <= 1'b1; iq_fp0[i].spec_fa <= 1'b1;
+              end
+            end
+            iq_fp0[i].spec_fb <= 1'b0;
+            if (iq_fp0[i].spec_fb) begin
+              if (!ld_fpw_ok) iq_fp0[i].rdy_fb <= 1'b0;
+            end else if (!iq_fp0[i].rdy_fb) begin
+              if (fp_is_ready(iq_fp0[i].u.fprs2) || (iq_fp0[i].nw && late_fb[iq_fp0[i].ln])) iq_fp0[i].rdy_fb <= 1'b1;
+              else if (ld_fpw_v && (ld_fpw_fprd == iq_fp0[i].u.fprs2)) begin
+                iq_fp0[i].rdy_fb <= 1'b1; iq_fp0[i].spec_fb <= 1'b1;
+              end
+            end
             if (!iq_fp0[i].rdy_cc && (fpcc_is_ready(iq_fp0[i].u.fpcc_src) || (iq_fp0[i].nw && late_cc[iq_fp0[i].ln]))) iq_fp0[i].rdy_cc <= 1'b1;
             if (iq_fp0[i].spec_int) begin
               iq_fp0[i].spec_int <= 1'b0;
@@ -5263,8 +5300,24 @@ module ooo_backend #(
           if (do_flush && rob_fl(flush_rng, iq_fp1[i].u.rob_idx))
             iq_fp1[i].valid <= 1'b0;
           else begin
-            if (!iq_fp1[i].rdy_fa && (fp_is_ready(iq_fp1[i].u.fprs1) || (iq_fp1[i].nw && late_fa[iq_fp1[i].ln]))) iq_fp1[i].rdy_fa <= 1'b1;
-            if (!iq_fp1[i].rdy_fb && (fp_is_ready(iq_fp1[i].u.fprs2) || (iq_fp1[i].nw && late_fb[iq_fp1[i].ln]))) iq_fp1[i].rdy_fb <= 1'b1;
+            iq_fp1[i].spec_fa <= 1'b0;
+            if (iq_fp1[i].spec_fa) begin
+              if (!ld_fpw_ok) iq_fp1[i].rdy_fa <= 1'b0;
+            end else if (!iq_fp1[i].rdy_fa) begin
+              if (fp_is_ready(iq_fp1[i].u.fprs1) || (iq_fp1[i].nw && late_fa[iq_fp1[i].ln])) iq_fp1[i].rdy_fa <= 1'b1;
+              else if (ld_fpw_v && (ld_fpw_fprd == iq_fp1[i].u.fprs1)) begin
+                iq_fp1[i].rdy_fa <= 1'b1; iq_fp1[i].spec_fa <= 1'b1;
+              end
+            end
+            iq_fp1[i].spec_fb <= 1'b0;
+            if (iq_fp1[i].spec_fb) begin
+              if (!ld_fpw_ok) iq_fp1[i].rdy_fb <= 1'b0;
+            end else if (!iq_fp1[i].rdy_fb) begin
+              if (fp_is_ready(iq_fp1[i].u.fprs2) || (iq_fp1[i].nw && late_fb[iq_fp1[i].ln])) iq_fp1[i].rdy_fb <= 1'b1;
+              else if (ld_fpw_v && (ld_fpw_fprd == iq_fp1[i].u.fprs2)) begin
+                iq_fp1[i].rdy_fb <= 1'b1; iq_fp1[i].spec_fb <= 1'b1;
+              end
+            end
             if (!iq_fp1[i].rdy_cw && fpcw_wakes(iq_fp1[i].u.pfpcw_src)) iq_fp1[i].rdy_cw <= 1'b1;
           end
         end
@@ -5803,6 +5856,8 @@ module ooo_backend #(
               iq_fp0[s].nw      <= 1'b1;
               iq_fp0[s].rdy_fa   <= disp_rfa_ok[sel];
               iq_fp0[s].rdy_fb   <= disp_rfb_ok[sel];
+              iq_fp0[s].spec_fa  <= 1'b0;
+              iq_fp0[s].spec_fb  <= 1'b0;
               iq_fp0[s].rdy_cc   <= disp_rcc_ok[sel];
               iq_fp0[s].rdy_int  <= disp_r1_ok[sel] || disp_s1_spec[sel];
               iq_fp0[s].spec_int <= disp_s1_spec[sel];
@@ -5824,6 +5879,8 @@ module ooo_backend #(
               iq_fp1[s].nw      <= 1'b1;
               iq_fp1[s].rdy_fa   <= disp_rfa_ok[sel];
               iq_fp1[s].rdy_fb   <= disp_rfb_ok[sel];
+              iq_fp1[s].spec_fa  <= 1'b0;
+              iq_fp1[s].spec_fb  <= 1'b0;
               iq_fp1[s].rdy_cc   <= 1'b1;
               iq_fp1[s].rdy_int  <= 1'b1;
               iq_fp1[s].spec_int <= 1'b0;

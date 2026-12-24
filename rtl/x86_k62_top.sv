@@ -333,6 +333,8 @@ module x86_k62_top #(
   logic [PRF_BITS-1:0] ld_wake_prd, ld_s1_prd;
   cdb_t               ld_int_wb;
   fp_cdb_t            ld_fp_wb;
+  logic               ld_fpw_v, ld_fpw_ok;
+  logic [FPRF_BITS-1:0] ld_fpw_fprd;
   logic               sq_empty;
 
   // LSU <-> L1D & sys_unit Coherent L1D Bridge
@@ -1337,6 +1339,7 @@ module x86_k62_top #(
     .ld_s1_cancel(ld_s1_cancel),
     .ld_int_wb(ld_int_wb),
     .ld_fp_wb(ld_fp_wb),
+    .ld_fpw_v(ld_fpw_v), .ld_fpw_fprd(ld_fpw_fprd), .ld_fpw_ok(ld_fpw_ok),
     .sq_empty(sq_empty),
     .muldiv_req_valid(muldiv_req_valid),
     .muldiv_req_op(muldiv_req_op),
@@ -1660,6 +1663,7 @@ module x86_k62_top #(
     .ld_s1_cancel(ld_s1_cancel),
     .ld_int_wb(ld_int_wb),
     .ld_fp_wb(ld_fp_wb),
+    .ld_fpw_v(ld_fpw_v), .ld_fpw_fprd(ld_fpw_fprd), .ld_fpw_ok(ld_fpw_ok),
     .sq_empty(sq_empty),
     .mmio_busy(lsu_mmio_busy),
     .cnt_sq_forwards(cnt_sq_forwards)

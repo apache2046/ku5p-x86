@@ -158,6 +158,11 @@ module lsu (
   output logic                             ld_s1_cancel,
   output x86_k62_pkg::cdb_t                ld_int_wb,
   output x86_k62_pkg::fp_cdb_t             ld_fp_wb,
+  // Early wake-up for the users of a floating point load: sent in stage S1, before it is known whether the load hits; ld_fpw_ok one clock later: the
+  // number is on ld_fp_wb now. Both sides are flip-flops.
+  output logic                             ld_fpw_v,
+  output logic [x86_k62_pkg::FPRF_BITS-1:0] ld_fpw_fprd,
+  output logic                             ld_fpw_ok,
 
   // Counters & Status
   output logic                             sq_empty,
@@ -513,6 +518,7 @@ module lsu (
   logic                 s1_int_last_q; // pre-latched (beat==max_beat)&&!is_fp&&prd_en (kills s1_max_beat->IQ!)
   logic                 s1_aligned0_q; // pre-latched (addr[1:0]==0)&&(is_q64||beat==0) -> bypasses 96->64 shift in u_expand!
   logic [FPRF_BITS-1:0] s1_fprd;
+  logic                 s1_fpw_q;      // last part of a floating point load whose number may take the fast path of x87_expand
 
   // S2 registered integer load writeback (pure FF -> breaks u_l1d/u_lsu -> u_be!)
   cdb_t               s2_ld_wb_q;
@@ -862,10 +868,14 @@ module lsu (
     .in_fprd     (s1_fprd),
     .busy        (exp_busy),
     .out_valid   (exp_out_valid),
+    .out_fast    (ld_fpw_ok),
     .out_ext80   (exp_out_ext80),
     .out_rob     (exp_out_rob),
     .out_fprd    (exp_out_fprd)
   );
+
+  assign ld_fpw_v    = s1_valid && s1_fpw_q;
+  assign ld_fpw_fprd = s1_fprd;
 
   always_comb begin
     ld_fp_wb         = '0;
@@ -1153,6 +1163,7 @@ module lsu (
       s1_last_older_q <= 1'b0;
       s1_int_last_q   <= 1'b0;
       s1_aligned0_q   <= 1'b0;
+      s1_fpw_q        <= 1'b0;
       s2_ld_wb_q      <= '0;
       mb_active       <= 1'b0;
       mb_word_addr_q  <= 32'd0;
@@ -1472,6 +1483,8 @@ module lsu (
       s1_int_last_q   <= (s0_beat == s0_max_beat) && !lq[s0_lq_idx].is_fp && lq[s0_lq_idx].prd_en;
       s1_aligned0_q   <= (lq[s0_lq_idx].addr[1:0] == 2'd0) && (s0_is_q64 || (s0_beat == 2'd0));
       s1_fprd         <= lq[s0_lq_idx].fprd;
+      s1_fpw_q        <= (s0_beat == s0_max_beat) && lq[s0_lq_idx].is_fp && (lq[s0_lq_idx].addr[1:0] == 2'd0) && (s0_is_q64 || (s0_beat == 2'd0)) &&
+                         (lq[s0_lq_idx].cc[2:0] inside {3'd0, 3'd1, 3'd5, 3'd6});
       for (int s = 0; s < SQ_SIZE; s++) begin
         s1_sq_hit_q[s] <= s0_raw_hit[s];
         s1_sq_dlo_q[s] <= s0_raw_dlo[s];
@@ -1507,6 +1520,7 @@ module lsu (
             s1_prd                 <= lq[mmio_ld_lq_q].prd;
             s1_prd_en              <= lq[mmio_ld_lq_q].prd_en;
             s1_int_last_q          <= 1'b0; // MMIO wakes cleanly via registered S2 WB
+            s1_fpw_q               <= 1'b0;
             s1_aligned0_q          <= (lq[mmio_ld_lq_q].addr[1:0] == 2'd0) && (mmio_ld_beat_q == 2'd0);
             s1_fprd                <= lq[mmio_ld_lq_q].fprd;
           end else begin
