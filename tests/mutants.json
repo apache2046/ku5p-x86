@@ -1039,5 +1039,35 @@
     "d2_p0.modrm));"
    ]
   ]
+ },
+ {
+  "name": "enter_no_check_at_the_end",
+  "bug": "v6.4 to s28: ENTER did not look whether the new top of the stack is writable",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/ucode_seq.sv",
+    "uc_u[1]             = mk_probe_ss(REG_ESP, 32'd0);",
+    "uc_u[1]             = mk_u(UOP_NOP, FU_ALU);"
+   ]
+  ]
+ },
+ {
+  "name": "enter_nested_checks_elsewhere",
+  "bug": "ENTER with two or more levels: the check comes first, its address is computed from the number of levels",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/ucode_seq.sv",
+    "op32 ? {25'h1FFFFFF, ~enter_nest, 2'b00}",
+    "op32 ? {25'h1FFFFFF, 5'h1F, 2'b00}"
+   ]
+  ]
  }
 ]

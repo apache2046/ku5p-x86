@@ -92,6 +92,15 @@ module ucode_seq (
     return x;
   endfunction
 
+  // [SS:base + disp] must be writable; nothing is written (cc = 15)
+  function automatic dec_uop_t mk_probe_ss(input logic [3:0] base_r, input logic [31:0] disp_i);
+    dec_uop_t x;
+    x     = mk_st_ss(REG_NONE, disp_i);
+    x.rs1 = base_r;
+    x.cc  = 4'd15;
+    return x;
+  endfunction
+
   function automatic dec_uop_t mk_ld_ss(input logic [3:0] dst_r, input logic [3:0] base_r, input logic [31:0] disp_i);
     dec_uop_t x;
     x          = mk_u(UOP_LD, FU_LD);
@@ -269,10 +278,22 @@ module ucode_seq (
 
         // ------------------------------------------------------------------
         // C8: ENTER alloc16, nest8 (nest = imm[20:16], alloc = imm[15:0])
+        // At the end the new top of the stack must be writable, else #SS / #PF and nothing has happened.
         // ------------------------------------------------------------------
         8'hC8: begin
-          if (enter_nest == 5'd0) begin
-            // Fast 1-beat ENTER imm16, 0
+          if ((st == 3'd3) && (enter_nest <= 5'd1)) begin
+            // The last beat of ENTER imm16, 0 and ENTER imm16, 1: rSP -= alloc
+            uc_u[0]             = mk_u(UOP_SUB, FU_ALU);
+            uc_u[0].width       = sp_w; uc_u[0].rs1 = REG_ESP; uc_u[0].rd = REG_ESP;
+            uc_u[0].use_imm     = 1'b1; uc_u[0].imm = enter_alloc;
+            uc_u[1]             = mk_probe_ss(REG_ESP, 32'd0);
+            uc_u[1].is_last_uop = 1'b1;
+            uc_n                = 3'd2;
+            uc_next_st          = 3'd0;
+            uc_next_cnt         = 5'd0;
+            uc_done             = 1'b1;
+          end else if (enter_nest == 5'd0) begin
+            // ENTER imm16, 0: push EBP/BP, EBP/BP = rSP
             uc_u[0]         = mk_u(UOP_SUB, FU_ALU);
             uc_u[0].width   = sp_w; uc_u[0].rs1 = REG_ESP; uc_u[0].rd = REG_ESP;
             uc_u[0].use_imm = 1'b1; uc_u[0].imm = op_sz;
@@ -289,21 +310,20 @@ module ucode_seq (
               uc_u[2].width = W32; uc_u[2].rs2 = REG_ESP; uc_u[2].rd = REG_EBP;
             end
 
-            uc_u[3]             = mk_u(UOP_SUB, FU_ALU);
-            uc_u[3].width       = sp_w; uc_u[3].rs1 = REG_ESP; uc_u[3].rd = REG_ESP;
-            uc_u[3].use_imm     = 1'b1; uc_u[3].imm = enter_alloc;
-            uc_u[3].is_last_uop = 1'b1;
-
-            uc_n       = 3'd4;
-            uc_next_st = 3'd0;
-            uc_done    = 1'b1;
+            uc_n       = 3'd3;
+            uc_next_st = 3'd3;
+            uc_done    = 1'b0;
           end else if (enter_nest >= 5'd2) begin
             // Route ENTER nest>=2 through sys_unit so a cross-page push cannot deadlock a younger display load via sq_xpage!
-            uc_u[0]             = mk_u(UOP_SYS_OP, FU_SYS);
-            uc_u[0].width       = op32 ? W32 : W16;
-            uc_u[0].imm         = {enter_alloc[15:0], 2'b00, op32, 2'b00, enter_nest[4:0], SYS_ENTER};
-            uc_u[0].is_last_uop = 1'b1;
-            uc_n                = 3'd1;
+            // The check comes first here: the new top is rSP - alloc - (nest + 1) * operand size, and -(nest + 1) = ~nest.
+            uc_u[0]             = mk_u(UOP_SUB, FU_ALU);
+            uc_u[0].rs1         = REG_ESP; uc_u[0].rd = REG_T0; uc_u[0].use_imm = 1'b1; uc_u[0].imm = enter_alloc;
+            uc_u[1]             = mk_probe_ss(REG_T0, op32 ? {25'h1FFFFFF, ~enter_nest, 2'b00} : {26'h3FFFFFF, ~enter_nest, 1'b0});
+            uc_u[2]             = mk_u(UOP_SYS_OP, FU_SYS);
+            uc_u[2].width       = op32 ? W32 : W16;
+            uc_u[2].imm         = {enter_alloc[15:0], 2'b00, op32, 2'b00, enter_nest[4:0], SYS_ENTER};
+            uc_u[2].is_last_uop = 1'b1;
+            uc_n                = 3'd3;
             uc_next_st          = 3'd0;
             uc_next_cnt         = 5'd0;
             uc_done             = 1'b1;
@@ -331,7 +351,7 @@ module ucode_seq (
                 uc_done     = 1'b0;
               end
               default: begin
-                // Push FrameTemp (T1); EBP/BP = FrameTemp; rSP -= alloc
+                // Push FrameTemp (T1); EBP/BP = FrameTemp
                 uc_u[0]         = mk_u(UOP_SUB, FU_ALU);
                 uc_u[0].width   = sp_w; uc_u[0].rs1 = REG_ESP; uc_u[0].rd = REG_ESP;
                 uc_u[0].use_imm = 1'b1; uc_u[0].imm = op_sz;
@@ -345,15 +365,10 @@ module ucode_seq (
                   uc_u[2].width = W32; uc_u[2].rs2 = REG_T1; uc_u[2].rd = REG_EBP;
                 end
 
-                uc_u[3]             = mk_u(UOP_SUB, FU_ALU);
-                uc_u[3].width       = sp_w; uc_u[3].rs1 = REG_ESP; uc_u[3].rd = REG_ESP;
-                uc_u[3].use_imm     = 1'b1; uc_u[3].imm = enter_alloc;
-                uc_u[3].is_last_uop = 1'b1;
-
-                uc_n        = 3'd4;
-                uc_next_st  = 3'd0;
+                uc_n        = 3'd3;
+                uc_next_st  = 3'd3;
                 uc_next_cnt = 5'd0;
-                uc_done     = 1'b1;
+                uc_done     = 1'b0;
               end
             endcase
           end
