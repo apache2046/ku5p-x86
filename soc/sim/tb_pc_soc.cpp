@@ -240,6 +240,12 @@ struct ScheduledKey {
     uint8_t byte;
 };
 
+// When a line with this text comes out of the debug port: write the RAM (not what is still in the caches) into the file, then press keys
+struct AtLine {
+    std::string line, file;
+    std::vector<uint8_t> keys;
+};
+
 int main(int argc, char **argv) {
     std::string stop_on;
     bool        stop = false;
@@ -261,6 +267,7 @@ int main(int argc, char **argv) {
     uint64_t report_every = 5'000'000;
     std::vector<ScheduledKey> kbd_events;
     std::vector<ScheduledKey> mouse_events;
+    std::vector<AtLine> at_lines;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -277,6 +284,13 @@ int main(int argc, char **argv) {
         else if (a == "--trace-pci") trace_pci = true;
         else if (a == "--no-post") trace_post = false;
         else if (a == "--stop-on" && i + 1 < argc) stop_on = argv[++i];   // end after this line on the debug port
+        else if (a == "--at" && i + 3 < argc) {                            // <text of a line> <file for the RAM, or -> <PS/2 set 2 bytes in hex, or ->
+            AtLine e{argv[i + 1], argv[i + 2], {}};
+            std::string k = argv[i + 3];
+            for (size_t j = 0; k != "-" && j + 1 < k.size(); j += 2) e.keys.push_back(uint8_t(std::strtoul(k.substr(j, 2).c_str(), nullptr, 16)));
+            at_lines.push_back(e);
+            i += 3;
+        }
         else if (a == "--fast-win98") fast_win98 = true;
         else if (a == "--no-pipe") pipe_ram = false;
         else if (a == "--key" && i + 1 < argc) {
@@ -796,6 +810,16 @@ int main(int argc, char **argv) {
                 std::fprintf(stdout, "[CON] %s\n", console_line.c_str());
                 std::fflush(stdout);
                 if (!stop_on.empty() && console_line == stop_on) stop = true;
+                for (auto &e : at_lines) {
+                    if (console_line.find(e.line) == std::string::npos) continue;
+                    if (e.file != "-") {
+                        FILE *f = std::fopen(e.file.c_str(), "wb");
+                        if (!f || std::fwrite(ram.data(), 1, RAM_BYTES, f) != RAM_BYTES) { std::perror(e.file.c_str()); return 1; }
+                        std::fclose(f);
+                        std::fprintf(stderr, "[RAM] written to %s @ cyc %llu\n", e.file.c_str(), (unsigned long long)cyc);
+                    }
+                    for (size_t j = 0; j < e.keys.size(); j++) kbd_events.push_back({cyc + 20000 * (j + 1), e.keys[j]});
+                }
                 console_line.clear();
             } else if (ch != '\r') {
                 console_line.push_back(ch);
