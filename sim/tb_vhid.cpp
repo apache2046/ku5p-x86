@@ -541,10 +541,14 @@ static void b_int74() {
   drv.dx += drv.b[1] - (f & 0x10 ? 256 : 0); drv.dy += drv.b[2] - (f & 0x20 ? 256 : 0); if (drv.size == 4) drv.dz += (int8_t)drv.b[3]; if (f & ~drv.btn & 7) drv.clicks++; drv.btn = f & 7;
 }
 static void b_int09() { out8(0x64, 0xAD); ticks(20); in8(0x60); in_isr--; IF = true; cpu(span(100, 400)); IF = false; in_isr++; out8(0x64, 0xAE); }
+static void b_reset() {                                                        // CB00h, our own part of the BIOS (soc/firmware/patch_bios_pci.py): D4 FF, then the three bytes of the answer; a key that was on its way is thrown away
+  static const uint8_t R[] = {0xFA, 0xAA, 0x00}; b_free("reset of the mouse"); outb(0x64, 0xD4); b_free("reset of the mouse"); outb(0x60, 0xFF);
+  for (int i = 0; i < 3;) { uint8_t s = 0; b_wait("answer to the reset of the mouse", [&] { return (s = inb(0x64)) & 1; }); uint8_t v = inb(0x60); if (!(s & 0x20)) continue; if (v != R[i]) bad("the BIOS resets the mouse: byte %d of the answer is %02x", i, v); i++; } b_mark();
+}
 static uint8_t b_int15(int ax, int bh) {                                       // int 15h, AH = C2h; returns BH (or the answer)
   uint8_t r = 0; b_call([&] { switch (ax & 0xFF) {
     case 0: b_inhibit(); if (bh) { b_ask(0xF4); b_enable(); } break;
-    case 1: case 5: if ((ax & 0xFF) == 5) { drv.size = bh; drv.at = 0; } b_inhibit(); r = 0xAA; break;
+    case 1: case 5: if ((ax & 0xFF) == 5) { drv.size = bh; drv.at = 0; } b_inhibit(); b_reset(); r = 0xAA; break;
     case 2: { static const uint8_t R[] = {10, 20, 40, 60, 80, 100, 200}; b_ask(0xF3); b_ask(R[bh]); break; }
     case 3: { uint8_t o = b_inhibit(); b_free("command byte"); outb(0x64, 0x60); outb(0x60, o); break; }
     case 4: b_inhibit(); b_ask(0xF2); r = b_getmouse(); break;
@@ -578,7 +582,7 @@ static void t_dos() {                                                          /
   for (int w = 0; w < 2; w++) for (int again = 0; again < 2; again++) {
     start("dos"); b_post(); std::memset(&drv, 0, sizeof drv); hp = {true, 30 * GAP, 3, 0, 0, 0, 0}; if (again) { hp.moves = 2; hp.btn = 7; }           // (the mouse moves while the driver starts)
     if (b_int15(0xC205, 3) != 0xAA) bad("int 15h C205"); b_int15(0xC203, 3); b_int15(0xC206, 1);
-    if (w) { b_int15(0xC202, 6); b_int15(0xC202, 5); b_int15(0xC202, 4); if (b_int15(0xC204, 0) != 3) bad("the driver does not find the wheel"); b_int15(0xC205, 4); } else if (b_int15(0xC204, 0) != 0) bad("kind of mouse");
+    if (w) { b_int15(0xC205, 4); b_int15(0xC202, 6); b_int15(0xC202, 5); b_int15(0xC202, 4); if (b_int15(0xC204, 0) != 3) bad("the driver does not find the wheel"); } else if (b_int15(0xC204, 0) != 0) bad("kind of mouse");
     b_int15(0xC202, 5); hp.moves = hp.btn = 0; if (d->in_req) until([] { return !d->in_req; }, LONG()); b_int15(0xC200, 1); int64_t s[3]; std::memcpy(s, M.P, sizeof s); drv.btn = M.B; drv.at = 0; drv.dx = drv.dy = drv.dz = 0; drv.clicks = 0; if (again) { x_isr1 = nullptr; pf.isr1 = 2; }
     hp = {true, 5 * GAP, 4, 1, 0, 5, 3}; cpu(few(50, 8) * REP); hp.on = false; settle("movement"); const int N = few(20, 5); mouse_event(0, 0, 0, 0); settle("no button"); uint32_t c0 = drv.clicks; for (int i = 0; i < N; i++) { mouse_event(9, 9, 0, 1); mouse_event(0, 0, 0, 0); } settle("clicks");
     if (drv.dx != M.P[0] - s[0] || drv.dy != M.P[1] - s[1] || (w && drv.dz != M.P[2] - s[2]) || drv.clicks != c0 + N) bad("the driver has %d %d %d and %u clicks, the host has sent %lld %lld %lld and %d", drv.dx, drv.dy, drv.dz, drv.clicks - c0, (long long)(M.P[0] - s[0]), (long long)(M.P[1] - s[1]), (long long)(M.P[2] - s[2]), N);
@@ -609,6 +613,10 @@ static void t_win98() {
       bool on = hp.on; hp.on = false; if (d->in_req) until([] { return !d->in_req; }, LONG()); b_int15(0xC200, 1); int64_t s[3]; std::memcpy(s, M.P, sizeof s); vm = {}; x_isr1 = w_isr1; x_isr12 = w_isr12; w_step = w_leds = 0; hp.on = on; cpu(few(12, 5) * REP); hp.on = false; settle("VMOUSE"); alive("VMOUSE");
       if (vm.at || vm.dx != M.P[0] - s[0] || vm.dy != M.P[1] - s[1] || vm.dz != M.P[2] - s[2]) bad("VMOUSE has %d %d %d and %d bytes, the host has sent %lld %lld %lld", vm.dx, vm.dy, vm.dz, vm.at, (long long)(M.P[0] - s[0]), (long long)(M.P[1] - s[1]), (long long)(M.P[2] - s[2])); hp.on = true;
     }
+    // Windows ends ("restart in MS-DOS mode"): VMOUSE calls C201, C207 and C200; the DOS driver from before has the mouse again and knows packets of 3 bytes only
+    hp.on = false; settle("the end of Windows"); x_isr1 = b_int09; x_isr12 = b_int74; std::memset(&drv, 0, sizeof drv); drv.size = 3; b_int15(0xC201, 0); if (b_int15(0xC204, 0) != 0) bad("the mouse still has its wheel in DOS"); b_int15(0xC200, 1);
+    int64_t s[3]; std::memcpy(s, M.P, sizeof s); drv.btn = M.B; uint8_t b = M.B; for (int i = 0; i < 5; i++) { mouse_event(10, -3 * i, 1, b); if (i & 1) settle("DOS again"); } mouse_event(0, 0, 0, b ^ 1); mouse_event(0, 0, 0, b); settle("DOS again");
+    if (drv.at || drv.dx != 50 || drv.dy != -30 || drv.dx != M.P[0] - s[0] || drv.dy != M.P[1] - s[1] || drv.clicks != 1) bad("back in DOS the driver has %d %d, %u clicks and %d bytes, the host has sent 50 -30 and a click", drv.dx, drv.dy, drv.clicks, drv.at);
   }
   for (int v = 0; v < 2; v++) {
     start("win98"); hp = {true, 40 * GAP, 3, v ? 2 : 0, v ? 9 : 0, 0, 0}; b_post(); cpu(3 * REP); { Cli c; until([] { return all_read(); }, LONG()); }       // Windows starts from DOS; the user already moves the mouse and types
