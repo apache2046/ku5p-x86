@@ -1050,8 +1050,8 @@
   "edits": [
    [
     "soc/net/ku5_store.sv",
-    "e_old <= !have || !id_ok || d_old[15];",
-    "e_old <= !have || !id_ok;"
+    "(!id_ok || d_old[15])",
+    "!id_ok"
    ]
   ]
  },
@@ -1578,6 +1578,171 @@
     "soc/vendor/pc_chipset/ps2.v",
     "~(v_ask || disable_mouse_visible)",
     "~(v_ask)"
+   ]
+  ]
+ },
+ {
+  "name": "cd_data_of_the_disc_before",
+  "bug": "rule: after a change of the disc no sector of the old one",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "(!c_lba[27] || row.med == c_med)",
+    "1'b1"
+   ]
+  ]
+ },
+ {
+  "name": "cd_answer_to_another_command",
+  "bug": "rule: an answer that comes late belongs to the command with its number",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_net.sv",
+    "&& r_seq[7:0] == cd_c[119:112] ",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "cd_command_not_repeated",
+  "bug": "rule: a command is sent until it is answered",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_net.sv",
+    "if (!cd_req_s[2] || (&cd_t)) cd_due",
+    "if (!cd_req_s[2]) cd_due"
+   ]
+  ]
+ },
+ {
+  "name": "cd_block_ends_inside_a_doubleword",
+  "bug": "CD-ROM drive before its first bitstream: with a byte count limit like 1022 a 32-bit access at the end of a block lost two bytes of the next one",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "(lim[0] || lim[1] && lim[11:2] != 10'd0)",
+    "lim[0]"
+   ]
+  ]
+ },
+ {
+  "name": "cd_small_answer_in_two_blocks",
+  "bug": "CD-ROM drive before its first bitstream: 18 bytes of sense data with a limit of 18 came as 16 and 2",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "!rest[27] && rest[26:0] != 27'd0 && ",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "cd_irq_before_drq",
+  "bug": "rule: the interrupt rises with DRQ or with the end of the command, not before",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "      A_GO:   begin irq <= 1'b1; st <= blk ? A_DATA : A_IDLE; end\n",
+    "      A_GO:   if (!irq) irq <= 1'b1; else st <= blk ? A_DATA : A_IDLE;\n"
+   ]
+  ]
+ },
+ {
+  "name": "cd_irq14_of_an_earlier_command",
+  "bug": "rule: a request that waits in the interrupt controller is forgotten with a new command to the drive, whose line falls one clock later than that of the disk",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_ata_ide.sv",
+    "cd_pkt || (cd_sel && acc_q && acc_wr_q && (acc_alt_q ? acc_data_q[2] : acc_reg_q == 3'd7)) || (cd_on",
+    "(cd_on"
+   ]
+  ]
+ },
+ {
+  "name": "cd_irq14_twice_after_a_look_at_the_disk",
+  "bug": "CD-ROM drive before its first bitstream: the disk was selected while the request of the drive was up, then the drive again: two interrupts for one block",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_ata_ide.sv",
+    " || (cd_on && irq && slave_sel != cd_sel);",
+    ";"
+   ]
+  ]
+ },
+ {
+  "name": "cd_irq14_lost_after_a_look_at_the_disk",
+  "bug": "rule: a request whose status was read already does not come again, so it must stay when the other device is selected",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_ata_ide.sv",
+    "(cd_on && irq && slave_sel != cd_sel)",
+    "(cd_on && slave_sel != cd_sel)"
+   ]
+  ]
+ },
+ {
+  "name": "cd_reset_not_reported",
+  "bug": "rule: the host program hears of a reset of the drive (lock of the tray)",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "fresh <= rs; rs <= 1'b0; cd_req",
+    "fresh <= 1'b0; rs <= 1'b0; cd_req"
+   ]
+  ]
+ },
+ {
+  "name": "cd_data_written_to_the_disk",
+  "bug": "rule: when a write to the disk is given up in the middle of a sector, the data the PC sends to the CD-ROM drive afterwards must not fill it up",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_ata_ide.sv",
+    "if (st_q == IDE_WR_DATA && !cd_sel) begin",
+    "if (st_q == IDE_WR_DATA) begin"
    ]
   ]
  }

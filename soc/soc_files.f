@@ -80,6 +80,7 @@ soc/vendor/s3/s3_overlay.sv
 soc/vendor/s3/s3_trio64.sv
 
 // ku5p-x86 Standalone PC SoC modules
+soc/pc_atapi_cd.sv
 soc/pc_ata_ide.sv
 soc/pc_floppy.sv
 soc/pc_piix_ide.sv

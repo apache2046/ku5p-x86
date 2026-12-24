@@ -14,6 +14,9 @@
 //   Place      taken by other 64 KB: only when the queue is empty (so the host has everything); pieces the host read before that time are refused
 //              afterwards (they carry the number of writes the host had when it read them).
 //   Disk       another number from the host: everything is forgotten. All packets carry the lower half of the number.
+//   CD-ROM     sectors with bit 27 set. They are known by their number and by the number of the medium, which is in the row, too: after a change of the
+//              medium the PC asks with the new one, the old sectors do not match any more and nothing has to be cleared. Nobody writes them, so their
+//              places are free for others at any time. Requests and pieces have the number of the medium in the place of the number of writes.
 // ============================================================================
 module ku5_store #(
   parameter int RETRY  = 4_000_000,    // 16 ms at 250 MHz
@@ -22,7 +25,7 @@ module ku5_store #(
   input  logic         clk, rst, start,              // start: the memory is ready
 
   // ---- the IDE controller's sectors: levels from soc_clk (req until ack, ack until !req), the data in two buffers of 16 lines ----
-  input  logic         b_req_a, b_wr, input logic [27:0] b_lba,
+  input  logic         b_req_a, b_wr, input logic [27:0] b_lba, input logic [15:0] b_med,         // (number of the medium, for bit 27 of b_lba)
   output logic         b_ack,
   output logic         rb_we, output logic [3:0] rb_a, output logic [255:0] rb_d,
   output logic [3:0]   wb_a,  input  logic [255:0] wb_q,
@@ -46,6 +49,7 @@ module ku5_store #(
 
   // ---- state ----
   output logic         ready,                        // a disk is there
+  output logic         cd_on,                        // the host has a CD-ROM drive, too
   output logic [27:0]  sectors, output logic [31:0] disk_id,
   output logic [15:0]  q_tail, q_head,               // writes the host has, writes the guest has made
   output logic         busy,                         // the PC waits for the host
@@ -63,12 +67,12 @@ module ku5_store #(
   endfunction
   localparam int PLACES = 7 * 4096;
   function automatic logic [25:0] table_line(input logic [14:0] s); return {3'b000, 4'b1111, 4'b0000, s}; endfunction
-  typedef struct packed { logic used; logic [20:0] no; logic [127:0] here; } row_t;
+  typedef struct packed { logic [15:0] med; logic used; logic [20:0] no; logic [127:0] here; } row_t;
 
   typedef enum logic [4:0] { S_START, S_CLEAR, S_IDLE, S_RX, S_PLACE, S_ROW, S_ROWW, S_CMP, S_DO, S_WR, S_PIECE, S_ROWS, S_RD, S_DQ, S_DQ2, S_END } st_t;
   typedef enum logic [1:0] { J_IDE, J_PIECE, J_SEND, J_LOOK } job_t;
   st_t  st; job_t job;
-  logic [27:0] c_lba;  logic [14:0] c_s;             // the sector at work and its place
+  logic [27:0] c_lba;  logic [14:0] c_s; logic [15:0] c_med;                       // the sector at work, its place, its medium
   row_t        row;    logic [14:0] row_s; logic row_ok, row_chg;
   logic        e_same, e_used, e_h0, e_h1, e_old;
   logic [14:0] clr;
@@ -169,7 +173,7 @@ module ku5_store #(
       end
 
       S_RX: begin                                    // a packet of the host
-        st <= S_IDLE; can_send <= 1'b0; e_old <= !have || !id_ok || d_old[15];
+        st <= S_IDLE; can_send <= 1'b0; e_old <= !have || (!rx_lba[27] && (!id_ok || d_old[15]));
         case (rx_kind)
           2'd0: begin job <= J_PIECE; c_lba <= {rx_lba[27:1], 1'b0}; n_piece <= n_piece + 32'd1; st <= S_PLACE; end
           2'd1: begin                                // the host has all writes before number rx_seq
@@ -181,7 +185,7 @@ module ku5_store #(
             end
           end
           2'd2: begin
-            rx_pop <= 1'b1; sectors <= rx_lba;
+            rx_pop <= 1'b1; sectors <= rx_lba; cd_on <= rx_rep;
             if (!have || !id_same) begin
               have <= 1'b1; disk_id <= rx_fl; q_head <= n_start; q_tail <= n_start; send_q <= n_start; old_q <= n_start; asked <= 1'b0; st <= S_CLEAR;
             end
@@ -191,13 +195,13 @@ module ku5_store #(
       end
 
       // ---- is the sector here? ----
-      S_PLACE: begin c_s <= {mod7(c_lba[27:19]), c_lba[18:7]}; st <= (job == J_SEND) ? S_RD : S_ROW; end
+      S_PLACE: begin c_s <= {mod7(c_lba[27:19]), c_lba[18:7]}; c_med <= (job == J_IDE) ? b_med : rx_fl[15:0]; st <= (job == J_SEND) ? S_RD : S_ROW; end
       S_ROW:
         if (row_ok && row_s == c_s) st <= S_CMP;
         else if (kq_ok) begin c_v <= 1'b1; c_wr <= 1'b0; c_a <= table_line(c_s); row_ok <= 1'b0; st <= S_ROWW; end
-      S_ROWW: if (kd_valid) begin row <= kd_data[149:0]; row_s <= c_s; row_ok <= 1'b1; st <= S_CMP; end
+      S_ROWW: if (kd_valid) begin row <= kd_data[165:0]; row_s <= c_s; row_ok <= 1'b1; st <= S_CMP; end
       S_CMP: begin
-        e_used <= row.used; e_same <= row.used && (row.no == c_lba[27:7]); e_h0 <= row.here[c_lba[6:0]]; e_h1 <= row.here[{c_lba[6:1], 1'b1}]; st <= S_DO;
+        e_used <= row.used && !row.no[20]; e_same <= row.used && (row.no == c_lba[27:7]) && (!c_lba[27] || row.med == c_med); e_h0 <= row.here[c_lba[6:0]]; e_h1 <= row.here[{c_lba[6:1], 1'b1}]; st <= S_DO;
       end
 
       S_DO: begin
@@ -207,20 +211,20 @@ module ku5_store #(
           else if (asked) hopeful <= 1'b0;
           else if (e_used && !e_same && !dq_none) hopeful <= 1'b0;   // the place is needed: when the host has all writes
           else if (!tx_full && !tx_push) begin
-            tx_push <= 1'b1; tx_kind <= 2'd0; tx_lba <= c_lba; tx_seq <= rd_no; tx_fl <= {disk_id[15:0], q_tail}; rd_no <= rd_no + 16'd1;
+            tx_push <= 1'b1; tx_kind <= 2'd0; tx_lba <= c_lba; tx_seq <= rd_no; tx_fl <= {disk_id[15:0], c_lba[27] ? c_med : q_tail}; rd_no <= rd_no + 16'd1;
             asked <= 1'b1; hopeful <= 1'b0; n_miss <= n_miss + 32'd1;
           end
         end else if (job == J_IDE) begin
           if (dq_n[9] || (e_used && !e_same && !dq_none)) hopeful <= 1'b0;
           else begin
-            if (!e_same) begin row <= '{used: 1'b1, no: c_lba[27:7], here: '0}; row_chg <= 1'b1; if (e_used) old_q <= q_head; end
+            if (!e_same) begin row <= '{med: c_med, used: 1'b1, no: c_lba[27:7], here: '0}; row_chg <= 1'b1; if (e_used) old_q <= q_head; end
             st <= S_WR;
           end
         end else begin                               // a piece
           if (e_old || (e_used && !e_same && (!rx_rep || !dq_none))) begin rx_pop <= 1'b1; n_drop <= n_drop + 32'd1; end
           else if (e_same && e_h0 && e_h1) rx_pop <= 1'b1;
           else begin
-            if (!e_same) begin row <= '{used: 1'b1, no: c_lba[27:7], here: '0}; if (e_used) old_q <= q_head; end
+            if (!e_same) begin row <= '{med: c_med, used: 1'b1, no: c_lba[27:7], here: '0}; if (e_used) old_q <= q_head; end
             ln <= (e_same && e_h0) ? 6'd16 : 6'd0; ln_end <= (e_same && e_h1) ? 5'd15 : 5'd31; st <= S_PIECE;
           end
         end
@@ -246,7 +250,7 @@ module ku5_store #(
         end
       end
 
-      S_ROWS: if (kq_ok) begin c_v <= 1'b1; c_wr <= 1'b1; c_a <= table_line(row_s); c_d <= {106'd0, row}; st <= S_END; end       // (after the data)
+      S_ROWS: if (kq_ok) begin c_v <= 1'b1; c_wr <= 1'b1; c_a <= table_line(row_s); c_d <= {90'd0, row}; st <= S_END; end       // (after the data)
 
       // ---- 16 lines from the memory: to the controller, or into a packet ----
       S_RD: begin
@@ -272,7 +276,7 @@ module ku5_store #(
 
     if (rst) begin
       st <= S_START; job <= J_IDE; clr <= '0; row_ok <= 1'b0; have <= 1'b0; hopeful <= 1'b1; asked <= 1'b0; b_ack <= 1'b0; c_v <= 1'b0; pv <= '0;
-      q_head <= '0; q_tail <= '0; send_q <= '0; old_q <= '0; rd_no <= '0; t_rd <= '0; t_wr <= '0; t_us <= '0; sectors <= '0; disk_id <= '0; can_send <= 1'b0; wr_late <= 1'b0;
+      q_head <= '0; q_tail <= '0; send_q <= '0; old_q <= '0; rd_no <= '0; t_rd <= '0; t_wr <= '0; t_us <= '0; sectors <= '0; disk_id <= '0; cd_on <= 1'b0; can_send <= 1'b0; wr_late <= 1'b0;
       n_rd <= '0; n_wr <= '0; n_miss <= '0; n_piece <= '0; n_drop <= '0; n_wait <= '0; n_again <= '0;
     end
   end

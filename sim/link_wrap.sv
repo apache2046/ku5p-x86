@@ -5,6 +5,7 @@ module link_wrap #(parameter int RETRY = 25000) (
   input  logic blk_rd_req, blk_wr_req, input logic [27:0] blk_lba, output logic blk_buf_we, output logic [6:0] blk_buf_waddr, output logic [31:0] blk_buf_wdata,
   output logic [6:0] blk_buf_raddr, input logic [31:0] blk_buf_rdata, output logic blk_done,
   output logic in_req, output logic [191:0] in_d, input logic in_ack,
+  output logic cd_on, input logic cd_req, input logic [120:0] cd_c, output logic cd_busy, cd_ans, output logic [59:0] cd_a,
   input  logic con_we, input logic [7:0] con_data, input logic [223:0] pc_state,
   input  logic gmii_rx_dv, gmii_rx_valid, gmii_rx_er, input logic [7:0] gmii_rxd, input logic gmii_tx_step, output logic gmii_tx_en, output logic [7:0] gmii_txd,
   output logic link, busy,
