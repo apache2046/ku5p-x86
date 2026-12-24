@@ -20,7 +20,7 @@ BURST, PAUSE = 8, 6e-5                                                          
 
 
 class Reader:
-    def __init__(s, ctl, m, new): s.ctl, s.m, s.new = ctl, m, new; s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.no = int.from_bytes(os.urandom(2), 'little') & 0x7FFF; s.win = float(max(BURST, min(16, MOST))); s.rto = 0.005
+    def __init__(s, ctl, m, new): s.ctl, s.m, s.new = ctl, m, new; s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.no = int.from_bytes(os.urandom(2), 'little') & 0x7FFF; s.win = float(MOST); s.rto = 0.005
 
     def part(s, a, n, to):
         """pieces a to a + n - 1 into the memory. False: no answer. A question is repeated after 5 ms, or later if answers take longer (after a fixed time an FPGA that is slow for once gets the same questions again and again,
@@ -46,7 +46,7 @@ class Reader:
             if s.ctl in r: sys.exit()                                                      # (the server has ended)
             now = time.monotonic()
             if not r and air and now - next(iter(air.values())) > s.rto:                   # (they stand in the order in which they were sent. Only when nothing is there to be read: this program may have been kept from running)
-                late = [i for i, t in air.items() if now - t > s.rto]; again += late; s.win = max(BURST, s.win / 2); s.rto = min(4.0, 1.5 * s.rto); vain += 1
+                late = [i for i, t in air.items() if now - t > s.rto]; again += late; s.win = MOST / 2; s.rto = min(4.0, 1.5 * s.rto); vain += 1
                 for i in late: del air[i]; twice[i] = 1
                 if vain >= 16: return False
             while r:

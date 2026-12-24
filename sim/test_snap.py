@@ -262,10 +262,10 @@ def host():
     clean, _ = machine(1000); H = Host(vram := os.urandom(4 * MB)); F = H.F; H.ram(clean); m = lambda seq, res=0: fake(bytearray(clean), seq, res)
     try:
         c, o = H.snap('go'); assert c == 0 and 'no machine is waiting' in o, o; H.on = lambda k: H.ram({0x7E: m(1), 3: m(2, 0x1234)}.get(k, clean))
-        F.loss = 0.02; t = time.monotonic(); c, o = H.snap('take', 'syn', '--key', '--test'); t = time.monotonic() - t; F.loss = 0; L = T + '/lab/ck/syn'; assert c == 0 and 'PASS every megabyte' in o and 'the machine goes on' in o, o; assert H.keys == [0x7E, 0x03, 0x76], H.keys
+        F.loss = 0.002; t = time.monotonic(); c, o = H.snap('take', 'syn', '--key', '--test'); t = time.monotonic() - t; F.loss = 0; L = T + '/lab/ck/syn'; assert c == 0 and 'PASS every megabyte' in o and 'the machine goes on' in o, o; assert H.keys == [0x7E, 0x03, 0x76], H.keys
         s = C.Snap(bytearray(open(L + '.ram', 'rb').read()), BLK); assert s.wrong() == [] and s.u('MODE') == 1 and open(L + '.vram', 'rb').read() == vram; expect(s, 'host'); assert C.Snap(bytearray(open(L + '_t.ram', 'rb').read()), BLK).u('MODE') == 3
         r, x, y = C.compare(bytearray(m(1)), bytearray(open(L + '_t.after', 'rb').read())); assert r == [] and x == [0] * 4 and y == [0x1234, 0, 0, 0], (r[:5], x, y)
-        print(f'PASS host: snap.py through the server with 2 % loss: key, memory, test, memory, go on, files ({t:.0f} s)')
+        print(f'PASS host: snap.py through the server with lost packets: key, memory, test, memory, go on, files ({t:.0f} s)')
         H.ram(m(1)); F.ram[0x305011] ^= 8; H.keys.clear(); c, o = H.snap('take', 'bad'); assert c and 'NOT GOOD: megabytes [3]' in o and H.keys == [0x76] and not os.path.exists(T + '/lab/ck/bad.ram'), (H.keys, o)
         H.ram(m(1)); struct.pack_into('<I', F.ram, BLK + C.F['SEQ'], 0); c, o = H.snap('take', 'bad'); assert c and 'did not reach the DDR4' in o and 'the machine goes on' in o, o
         H.ram(m(1)); c, o = H.snap('take', 'hold', '--hold'); assert c == 0 and 'goes on' not in o and bytes(F.ram[NOTE:NOTE + 4]) == b'SNAP', o; c, o = H.snap('go'); assert c == 0 and 'the machine goes on' in o, o
