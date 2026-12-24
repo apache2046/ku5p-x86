@@ -1151,7 +1151,7 @@
   "bug": "REP INS / OUTS at an odd address made no progress when interrupts came at a short distance (found by the random programs, never in a bitstream)",
   "fixed": "",
   "tests": [
-   "test_w41_.*"
+   "test_w44_.*"
   ],
   "edits": [
    [
@@ -1193,9 +1193,10 @@
  },
  {
   "name": "rep_io_beyond_64k",
-  "bug": "planted: a block with 16-bit addresses goes on behind 64 KB instead of at 0",
+  "bug": "planted: a block with 16-bit addresses in a segment larger than 64 KB goes on behind 64 KB instead of at 0",
   "fixed": "",
   "tests": [
+   "test_w43_.*",
    "rep_io"
   ],
   "edits": [
@@ -1211,7 +1212,7 @@
   "bug": "planted: a DMA request waits for the end of the block",
   "fixed": "",
   "tests": [
-   "test_w40_.*"
+   "test_w40_rep_io_blocks"
   ],
   "edits": [
    [
@@ -1226,7 +1227,7 @@
   "bug": "planted: a block goes to video memory with 8 bytes at a time",
   "fixed": "",
   "tests": [
-   "test_w40_.*"
+   "test_w40_rep_io_blocks"
   ],
   "edits": [
    [
@@ -1743,6 +1744,21 @@
     "soc/pc_ata_ide.sv",
     "if (st_q == IDE_WR_DATA && !cd_sel) begin",
     "if (st_q == IDE_WR_DATA) begin"
+   ]
+  ]
+ },
+ {
+  "name": "cd_data_port_waits_too_late",
+  "bug": "planted: at the end of a sector in the middle of a block the data port waits one clock too late: only a processor that asks for the next element at once (REP INS by blocks) reads old data",
+  "fixed": "",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "  assign hold   = (st == A_MORE);",
+    "  logic more_q; always_ff @(posedge clk) more_q <= (st == A_MORE);\n  assign hold   = (st == A_MORE) && more_q;"
    ]
   ]
  },
