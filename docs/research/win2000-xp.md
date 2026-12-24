@@ -35,7 +35,7 @@ ReactOS 用本项目的 BIOS 在 QEMU 里能启动到桌面。下文改动过的
 | # | 差距 | 后果 | 改法 | 工作量 |
 |---|---|---|---|---|
 | 1 | （**已做**：B，54b67a3）IDE 不在 PCI 上，也没有 PnP BIOS 节点 | 很可能装不了、启动不了（0x7B） | A：PnP BIOS 加一个 `*PNP0600` 节点，只改固件；B：加 PIIX3 的 IDE 功能 8086:7010。见 1.1 | A＝S，B＝M |
-| 2 | 没有光驱；镜像 2 GB | 不能从光盘启动；XP 空间太紧 | 把用户自己的 `i386` 目录放进镜像，用 `winnt32`/`winnt` 安装；XP 用 4 GB 以上的镜像 | S |
+| 2 | 没有光驱（**已做**：c284ce7，主通道从盘的 ATAPI 光驱）；镜像 2 GB | 不能从光盘启动；XP 空间太紧 | 把用户自己的 `i386` 目录放进镜像，用 `winnt32`/`winnt` 安装；XP 用 4 GB 以上的镜像 | S |
 | 3 | 4 MB 页＋全局页时 TLB 失效（**已做**，见 1.2 末尾）；每次写 CR0 清空全部 TLB 和分支预测（没动） | 只是慢；结果正确 | CR0：只在 PG/WP/PE 改变时才清空 | S |
 | 4 | 串口 COM1 是桩：没有接收、没有 IRQ4、没有环回 | 用不了微软内核调试器 | 完整 16550 | M |
 | 5 | 没有任务门 | #DF 本该是蓝屏，现在是无声停机 | 中断经任务门的切换；只做 #DF 需要的部分就够 | M |
@@ -96,7 +96,7 @@ ReactOS 用本项目的 BIOS 在 QEMU 里能启动到桌面。下文改动过的
 | A20 | 好 | `[码]` `sim/test_sys_m12.py:542`；`[仿]` INT 15h 2403h 正常 | — | 已有 T7 |
 | 实模式和保护模式来回切换 | 好 | `[码]` `sim/test_sys_m12.py:134`；Win98 天天在用 | — | 已有 |
 | 没有 ACPI、MPS 表时选“标准 PC” | 好 | `[码]` ROM 里没有 RSD PTR、_MP_、$PIR、_SM_；`[文]` ACPI 不可用时 2000 及以后装“Standard PC” HAL[R5] | — | 安装时按 F5 可手选，F7 关掉 ACPI |
-| 光驱 | 缺，不需要 | `[码]` 只认主通道（`soc/pc_soc_top.sv:569`），A1h 报错（`soc/pc_ata_ide.sv:562`）；`[文]` `winnt32` 可在 Win98 里运行，`winnt` 可在 DOS 里运行[R6] | S | 用镜像副本 |
+| 光驱 | 有了（c284ce7，24 日还没有） | `[码]` 24 日的状态：只认主通道（`soc/pc_soc_top.sv:569`），A1h 报错（`soc/pc_ata_ide.sv:562`）；`[文]` `winnt32` 可在 Win98 里运行，`winnt` 可在 DOS 里运行[R6] | S | 用镜像副本 |
 | 硬盘容量 | 2000 好，XP 紧 | `[文]` 2000 专业版：2 GB 盘、650 MB 空闲；Server 版：850 MB＋每 MB 内存 2 MB，即约 1.1 GB[R7]；`[摘]` XP：1.5 GB。RTL 是 28 位扇区号（`soc/pc_soc_top.sv:36`），2 GB 只是镜像大小 | S | 换大镜像；新网络链路没有核实 |
 | 内存 128 MB | 好 | `[文]` 2000 最低 32 MB；XP 最低 64 MB，建议 128 MB[R7]。容量写死在 `soc/pc_soc_top.sv:502` | — | — |
 | 软驱（F6 装驱动） | 缺，不需要 | `[码]` CMOS 10h＝0（`soc/pc_soc_top.sv:239`），控制器是无盘的桩 | — | — |
@@ -311,7 +311,7 @@ ReactOS 用本项目的 BIOS 在 QEMU 里能启动到桌面。下文改动过的
 
 ### 9.1 做完的
 
-- 第 1 项的 B：54b67a3（PIIX3 的 IDE 功能）。
+- 第 1 项的 B：54b67a3（PIIX3 的 IDE 功能）。第 2 项的光驱：c284ce7（ATAPI，主通道从盘）；从光盘安装 ReactOS 还没有试过。
 - 第 3 项的 TLB 部分：见 1.2 末尾。没有综合过，时序要看下一次布线。
 - 第 3 节的程序：`sim/test_nt5.py`。对应的四个已知缺陷在 `tests/mutants.json`（`large_page_*`）。
 - ReactOS 0.4.16 的硬盘镜像，见下。
@@ -319,7 +319,8 @@ ReactOS 用本项目的 BIOS 在 QEMU 里能启动到桌面。下文改动过的
 ### 9.2 ReactOS 镜像
 
 `.build/lab/board/img/reactos.img`：2 GB 稀疏文件，一个 FAT32 分区，HAL 是“Standard PC Uniprocessor”，管理员没有口令，自动登录。
-启动菜单等 2 秒，默认项把信息送到 COM1，用普通 VGA（`/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200 /SOS /BASEVIDEO`）；另有 800×600 的一项（VBE）和不带信息的一项。
+启动菜单等 2 秒，默认项把信息送到 COM1，用普通 VGA（`/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200 /SOS /BASEVIDEO`）；另有 800×600 的一项和不带信息的一项。
+板上用默认项：800×600 要 VBE 2.0 的线性窗口，我们的 S3 BIOS 是 1.2，驱动只会得到 A0000h 的 64 KB `[源]`（`vga_new/vbemodes.c`）。
 
 在 QEMU 里安装：`pc-i440fx-9.0`，关掉 ACPI 和 HPET，128 MB，没有网络，CPUID 与本核相同（58Ch，家族 **5**）。脚本在 `.build/lab/t/nt/`，不在 git 里。
 
@@ -335,6 +336,7 @@ ReactOS 用本项目的 BIOS 在 QEMU 里能启动到桌面。下文改动过的
 需要带 54b67a3 的位流。Windows 要先关机。
 
 ```
+python3 -B tools/lab/setup.py                 # 只要一次：给新脚本建链接
 cd .build/lab/board
 python3 -B start.py <位流> --image img/reactos.img --fresh --no-desktop
 python3 -B rosstage.py server_run.log --wait 180

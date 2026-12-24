@@ -5,7 +5,7 @@ import re, sys, time
 # name, message (regular expression), on the screen meanwhile, what works when it is there / where to look when it does not come
 STAGES = [
     ('loader', r'hwpci\.c:71\) err: No valid routing table', 'BIOS texts, "ReactOS Boot Manager" for 2 s', 'INT 13h, FreeLdr in protected mode; the message is right: our BIOS has no $PIR'),
-    ('kernel', r'kdinit\.c:95\) ReactOS 0\.4\.16', 'progress bar of the loader', 'some 12 MB read by the BIOS, paging on, kernel at 80000000h'),
+    ('kernel', r'kdinit\.c:95\) ReactOS 0\.4\.16', 'progress bar of the loader', 'some 16 MB read by the BIOS, paging on, kernel at 80000000h'),
     ('processor', r'Supported CPU features: KF_RDTSC KF_CR4 KF_CMOV KF_GLOBAL_PAGE KF_LARGE_PAGE KF_CMPXCHG8B KF_MMX KF_WORKING_PTE\s*$', '', 'CPUID; other features: another processor version'),
     ('memory', r'mminit\.c:187\)', '', 'page tables and pools of the kernel'),
     ('PCI', r'\[8086:7010\]', 'blue picture, names of the boot drivers', 'all of 8086:1237, 8086:7000, 8086:7010 "I/O ports at c000", 5333:8811 (QEMU: 1013:00b8)'),
@@ -19,7 +19,7 @@ STAGES = [
     ('video BIOS', r'falling back to V86 mode', '', 'INT 10h of the card in virtual 8086 mode'),
     ('session manager', r'Session 0 is ready to go', '', 'the first processes in ring 3, INT 2Eh, page file'),
     ('win32k', r'win32k\.sys at ', '', 'graphics and windows in the kernel'),
-    ('graphics mode', r'VGADDISuccessfully associated surface|framebuf\.dll at ', '640x480 with 16 colours, grey, then the logon window', 'vgaddi.dll (plain VGA); entry "messages on COM1": framebuf.dll, 800x600 through VBE'),
+    ('graphics mode', r'VGADDISuccessfully associated surface|framebuf\.dll at ', '640x480 with 16 colours, grey, then the logon window', 'vgaddi.dll (plain VGA); framebuf.dll with the entry "messages on COM1" (800x600, needs VBE 2.0: for QEMU, our S3 has 1.2)'),
     ('logged on', r'We are logged on', 'wallpaper', 'services, registry, profile'),
     ('desktop', r'umpnpmgr/install\.c:\d+\) Installing', 'desktop with icons and task bar (.build/lab/ros/ref/5_desktop_vga.png)', 'Explorer; "new hardware" windows for the S3 and the bridges may come: Cancel'),
 ]
@@ -28,7 +28,8 @@ HINT = {'0x0000007b': 'boot disk not found: PCI function 0:1.1, its I/O ports, I
 
 
 def scan(f):
-    L = open(f, errors='replace').read().replace('\r', '').split('\n'); a = max((i for i, l in enumerate(L) if re.search(STAGES[0][1], l)), default=0)      # (only the last start in the log)
+    t = open(f, errors='replace').read().replace('\r', ''); t = re.sub(r'(?m)(?<=^\[CON\] .{120})\n\[CON\] ', '', t)                                       # (tb_pc_soc breaks long lines)
+    L = t.split('\n'); a = max((i for i, l in enumerate(L) if re.search(STAGES[0][1], l)), default=0)      # (only the last start in the log)
     seen = {}; bad = None
     for i in range(a, len(L)):
         for n, r, *_ in STAGES:
