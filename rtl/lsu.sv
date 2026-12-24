@@ -1572,6 +1572,12 @@ module lsu (
       if (flush && mb_active && rob_fl(flush_rng, lq[mb_lq_idx].rob_idx)) begin
         mb_active <= 1'b0;
       end
+      // An older store turned out to cross a page after the first part was read: the load has to wait until that store has left, but not here. The store may be
+      // waiting for an older load, which needs the way through S0 (it stood still then until the next interrupt). The load begins again, as from the start.
+      if (mb_active && !s1_valid && !lq[mb_lq_idx].is_mmio && !lq[mb_lq_idx].xpage_zero) begin
+        mb_active            <= 1'b0;
+        lq[mb_lq_idx].issued <= 1'b0;
+      end
 
       // 3. Latch S0 -> S1 Load Stage + 0-CE S0 Pre-Matched SQ Hit/Offset Masks!
       //    Unconditional payload capture removes s0_issue/flush_mask/sq_drain_fin from 204+ FFs!

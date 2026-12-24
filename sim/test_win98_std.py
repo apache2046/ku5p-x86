@@ -15,6 +15,7 @@ Tests standard Intel IA-32 & Windows 98 / Win32 / KRNL386 / VMM32 architectural 
        from 32-bit PM, verifying 16-bit SP wrap preserving ESP[31:16].
 """
 import os
+import random
 import re
 import struct
 import subprocess
@@ -7508,7 +7509,7 @@ start:
     xor eax, eax
     out dx, eax
     cld
-    mov ax, 0x3000                  ; real mode: 16 words from 3000:FFF0
+    mov ax, 0x3001                  ; real mode: 16 words from 3001:FFF0, the 64 KB end inside a page
     mov es, ax
     mov edi, 0x5678FFF0
     mov ecx, 0x00010010
@@ -7519,8 +7520,8 @@ start:
     ENTER_PM32
     SAME 0x4001, dword [0x0E00], 0x56780010
     SAME 0x4002, dword [0x0E04], 0x00010000
-    CHECK 0x4003, 0, 8, 0x3FFF0, 2
-    CHECK 0x4004, 8, 8, 0x30000, 2
+    CHECK 0x4003, 0, 8, 0x40000, 2
+    CHECK 0x4004, 8, 8, 0x30010, 2
 
     SERIES 100                      ; a page of doublewords
     CLOCKS
@@ -7982,13 +7983,318 @@ idtr:
     print(f"  PASS  [W42] {n} device reads of one and two doublewords, each made once")
 
 
+def test_w43_rep_io_through_64k():
+    """
+    [W43] REP INS / REP OUTS with 16-bit addresses through offset FFFFh: the next element is at offset 0 again. The segments begin inside a page, so that the 64 KB
+    end in the middle of one, where a block could go on (at a page boundary every block ends), and two of them are larger than 64 KB (with a limit of FFFFh the
+    limit check alone keeps the block from it). INSW, INSD, OUTSW, OUTSD, up and down, aligned in the memory (blocks) and not (one element at a time). Checked: the
+    memory at both ends and 64 bytes around, the sum of the port, the number of accesses, EDI / ESI and ECX with their upper halves.
+    """
+    val = lambda i: (i + 1) * 0x9E3779B1 & 0xFFFFFFFF
+    base = {0x18: 0x130010, 0x20: 0x150010, 0x28: 0x170011}; lim = {0x18: 0xFFFF, 0x20: 0xFFFFF, 0x28: 0xFFFFF}; r = random.Random(43); pat = r.randbytes(256); first = 0; code, data, K, N = [], [], 5, 12
+    cases = [(op, w, down, sel) for op, w in (("insw", 2), ("insd", 4), ("outsw", 2), ("outsd", 4)) for down in (0, 1) for sel in base]
+    for k, (op, w, down, sel) in enumerate(cases):
+        ins = op[0] == "i"; b = base[sel]; off = [((K - 1 - j) if down else (j - K)) * w & 0xFFFF for j in range(N)]; end = off[-1] + (-w if down else w) & 0xFFFF; x = "edi" if ins else "esi"; c = 0x4300 + 0x10 * k
+        mem = {**{b + 0x10000 - 64 + i: 0x5A if ins else pat[i] for i in range(128)}, **{b - 64 + i: 0x5A if ins else pat[128 + i] for i in range(128)}}; total = 0
+        for j, o in enumerate(off):
+            if ins:
+                for i in range(w): mem[b + o + i] = val(first + j) >> 8 * i & 255
+            else: total = (total << 5 | total >> 27) & 0xFFFFFFFF ^ sum(mem[b + o + i] << 8 * i for i in range(w)) + w & 0xFFFFFFFF
+        areas = (b + 0x10000 - 64, b - 64); s = "es" if ins else "ds"
+        if ins: code += [f"    mov eax, 0x5A5A5A5A\n    mov edi, 0x{a:x}\n    mov ecx, 32\n    rep stosd" for a in areas] + [f"    mov edx, 0x164\n    mov eax, {first}"]
+        else: code += [f"    mov esi, pattern + {128 * i}\n    mov edi, 0x{a:x}\n    mov ecx, 32\n    rep movsd" for i, a in enumerate(areas)] + ["    mov edx, 0x168\n    xor eax, eax"]
+        code.append(f"""    out dx, eax
+    mov ax, 0x{sel:x}
+    mov {s}, ax
+    mov edx, 0x160
+    mov {x}, 0x{0x12340000 | off[0]:x}
+    mov ecx, 0x{0x56780000 | N:x}
+    {"std" if down else "cld"}
+    a16 rep {op}
+    cld
+    mov ax, 0x10
+    mov {s}, ax
+    mov edx, 0x{c + 1:x}
+    cmp {x}, 0x{0x12340000 | end:x}
+    jne near fail_43
+    inc edx
+    cmp ecx, 0x56780000
+    jne near fail_43""")
+        if ins:
+            data.append(f"image{k}: db " + ", ".join(str(mem[a + i]) for a in areas for i in range(128)))
+            code += [f"    mov esi, image{k} + {128 * i}\n    mov edi, 0x{a:x}\n    mov ecx, 32\n    repe cmpsd\n    mov edx, 0x{c + 3 + i:x}\n    jne near fail_43" for i, a in enumerate(areas)]
+            code.append(f"    mov edx, 0x164\n    in  eax, dx\n    cmp eax, {first + N}\n    mov edx, 0x{c + 5:x}\n    jne near fail_43"); first += N
+        else: code += [f"    mov edx, 0x{p:x}\n    in  eax, dx\n    cmp eax, 0x{v:x}\n    mov edx, 0x{c + 3 + i:x}\n    jne near fail_43" for i, (p, v) in enumerate(((0x16C, total), (0x168, N)))]
+    desc = "\n".join(f"    dq 0x{lim[q] & 0xFFFF | (b & 0xFFFFFF) << 16 | 0x92 << 40 | (lim[q] >> 16) << 48 | (b >> 24) << 56:016x}           ; 0x{q:x} base {b:x}h, limit {lim[q]:x}h" for q, b in base.items())
+    asm = PM32_PROLOG + "start:\n    ENTER_PM32\n    cld\n" + "\n".join(code) + """
+    xor edx, edx
+    mov eax, 0xCAFE0043
+    EXIT_OK
+fail_43:
+    mov eax, 0xBAD00043
+    EXIT_OK
+align 4
+pattern: db """ + ", ".join(str(x) for x in pat) + "\n" + "\n".join(data) + """
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+""" + desc + """
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w43_rep_io_through_64k", asm, max_cycles=200000)
+    k = (regs["EDX"] - 0x4300) >> 4
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0043, f"W43 failed: {cases[k] if 0 <= k < len(cases) else '?'} (instruction, bytes, down, segment), step {regs['EDX'] & 15}: {regs}"
+    print(f"  PASS  [W43] REP INS / OUTS with 16-bit addresses through 64 KB in the middle of a page: {len(cases)} cases")
+
+
+def test_w44_rep_io_progress():
+    """
+    [W44] An interrupt must not keep REP INS / OUTS from going on. For an aligned instruction (a block) and one whose elements are not aligned (it is sent back by the
+    system unit and does one element at a time) the shortest distance between interrupts is looked for at which each of them finds one element more than the one
+    before. It is the same for both: once the instruction has begun, no interrupt comes before its element. If the way back could be interrupted (rio_1x_q in
+    ooo_backend), the second one would need some 25 clocks more, and make no progress at all with interrupts at a shorter distance. (W41 does not see this: one long
+    distance now and then is enough to go on.)
+    """
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    SET_IDT 0x20, isr44
+    cld
+    sti
+%macro SHORTEST 3                   ; routine, address, elements: EBP = first of three good distances in a row
+    mov dword [0x2C000], %1.rep
+    mov ebp, 10
+    mov dword [0x2C018], 0
+%%d: mov eax, ebp
+    mov ebx, %3
+    mov edi, %2
+    mov esi, %2
+    call %1
+    cmp dword [0x2C010], 0
+    jne %%bad
+    cmp dword [0x2C014], 5
+    jne %%bad
+    inc dword [0x2C018]
+    cmp dword [0x2C018], 3
+    jne %%next
+    sub ebp, 2
+    jmp %%end
+%%bad: mov dword [0x2C018], 0
+%%next: inc ebp
+    cmp ebp, 250
+    jb  %%d
+%%end:
+%endmacro
+    SHORTEST ins44, 0x100000, 256
+    push ebp
+    SHORTEST ins44, 0x100002, 24
+    push ebp
+    SHORTEST outs44, 0x100000, 256
+    push ebp
+    SHORTEST outs44, 0x100002, 24
+    cli
+    mov edx, ebp
+    pop ecx
+    pop ebx
+    pop esi
+    mov eax, 0xCAFE0044
+    EXIT_OK
+%macro ROUTINE 2                    ; EAX distance, EBX elements, EDI = ESI address: 5 interrupts at this distance; [2C010h] of them found no element more
+%1: mov [0x2C004], eax
+    mov dword [0x2C008], 5
+    mov dword [0x2C00C], -1
+    mov dword [0x2C010], 0
+    mov dword [0x2C014], 0
+    mov al, 100                     ; the first one comes when the string instruction is at work
+    out 0xF3, al
+    mov al, 0x20
+    out 0xF0, al
+    mov edx, 0x160
+    mov ecx, ebx
+.rep: rep %2
+    mov dword [0x2C008], 0
+    mov eax, 150
+.w: dec eax
+    jnz .w
+    ret
+%endmacro
+    ROUTINE ins44, insd
+    ROUTINE outs44, outsd
+isr44:
+    push eax
+    cmp dword [0x2C008], 0
+    je  .e
+    mov eax, [esp+4]
+    cmp eax, [0x2C000]
+    mov eax, 100
+    jne .a
+    inc dword [0x2C014]
+    cmp ecx, [0x2C00C]
+    jne .n
+    inc dword [0x2C010]
+.n: mov [0x2C00C], ecx
+    dec dword [0x2C008]
+    jz  .e
+    mov eax, [0x2C004]
+.a: out 0xF3, al
+    mov al, 0x20
+    out 0xF0, al
+.e: pop eax
+    iretd
+
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF           ; 0x08 32-bit flat code
+    dq 0x00CF92000000FFFF           ; 0x10 32-bit flat data
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w44_rep_io_progress", asm, max_cycles=2500000)
+    a, b, c, d = regs["ESI"], regs["EBX"], regs["ECX"], regs["EDX"]
+    assert regs["EAX"] == 0xCAFE0044 and max(a, c) < 200, f"W44 failed: {regs}"
+    assert b <= a + 8 and d <= c + 8, f"W44: shortest distance between interrupts at which every one finds a new element: REP INSD aligned {a}, not aligned {b}; REP OUTSD {c}, {d} clocks"
+    print(f"  PASS  [W44] REP INS / OUTS go on with interrupts every {a} clocks (handler included), sent back or not: INSD {a} and {b}, OUTSD {c} and {d}")
+
+
+# ============================================================================
+# [W43] A load in several parts that has begun, and an older store whose address comes then and crosses a page: the load has to wait until the store has left. It kept
+# the way into the L1D while it waited; the store waited for an older load whose address came last, and that load found the way blocked. Nothing moved until the next
+# interrupt (up to int32; found by fuzz_isa.py --mode pf --cat fp_sq_fwd). No interrupts here, and the address of the store comes one clock later in each step.
+# ============================================================================
+def test_w43_parts_give_way():
+    LOADS = {"mov": ("mov ecx, [esi+6]", "add ebx, ecx"), "fild": ("fild qword [esi+10]", "fistp qword [0x100800]\n    add ebx, [0x100804]"), "movq": ("movq mm0, [esi+13]", "movd ecx, mm0\n    emms\n    add ebx, ecx"),
+             "page": ("mov ecx, [esi+0xBFE]", "add ebx, ecx")}
+    body = ""
+    for name, (ld, use) in LOADS.items():
+        for step in range(16):
+            body += f"""
+    mov edi, 0x100FFD
+    mov edx, 0x100400
+{"    imul edx, edx, 1" + chr(10) + ("    imul edx, edx, 1" + chr(10)) * 9}{("    add edi, 0" + chr(10)) * step}    add ebx, [edx]
+    mov [edi], ebp
+    {ld}
+    {use}
+    rol ebx, 3
+"""
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    mov edi, 0x30000
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    mov dword [0x30000], 0x00031007
+    mov edi, 0x31000
+    mov eax, 7
+    mov ecx, 1024
+.pt:
+    stosd
+    add eax, 0x1000
+    loop .pt
+    mov dword [0x31000 + 0x100*4], 0x00060007
+    mov dword [0x31000 + 0x101*4], 0x00080007
+    mov eax, 0x30000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+    fninit
+    mov edi, 0x100400
+    mov ecx, 1024
+.fill:
+    imul eax, ecx, 0x01234567
+    stosd
+    loop .fill
+    mov esi, 0x100400
+    xor ebx, ebx
+    mov ebp, 3
+.again:
+""" + body + r"""
+    dec ebp
+    jnz near .again
+    mov eax, 0xCAFE0043
+    EXIT_OK
+align 8
+gdt:
+    dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w43_parts_give_way", asm)
+    # the same without any overlap in time: every step is finished before the next instruction starts
+    ser = asm.replace("    add ebx, [edx]\n", "    pusha\n    cpuid\n    popa\n    add ebx, [edx]\n    pusha\n    cpuid\n    popa\n").replace("    mov [edi], ebp\n", "    mov [edi], ebp\n    pusha\n    cpuid\n    popa\n")
+    ref, _, _ = run_asm("w43_reference", ser, max_cycles=900000)
+    assert regs["EAX"] == 0xCAFE0043 and regs["EBX"] == ref["EBX"], f"W43 failed: {regs} want {ref}"
+    print(f"  PASS  [W43] {3 * 16 * len(LOADS)} loads in several parts beside a store that crosses a page and an older load whose address comes last")
+
+
+# ============================================================================
+# [W45] FBSTP and FNSAVE in front of younger x87 results: the system unit reads the registers through the operand register of FP pipe 0, whose bypasses compared
+# with the operation that was selected there: a younger FLD or FDIV that delivered in that clock got into the memory image. The distance goes through all clocks.
+# ============================================================================
+def test_w45_fbstp_fnsave_before_younger_results():
+    YOUNG = {"fld": ["fld qword [X]", "fadd st0, st0"], "fdiv": ["fld qword [X]", "fdiv qword [Y]", "fadd st0, st0"], "fsqrt": ["fld qword [X]", "fsqrt", "fadd st0, st0"]}
+    ND, D, n = 48, 0x30000, 0
+    c80 = lambda v: struct.pack("<QH", 1 << 63 | (struct.unpack("<Q", struct.pack("<d", v))[0] & (1 << 52) - 1) << 11, (struct.unpack("<Q", struct.pack("<d", v))[0] >> 52) - 1023 + 16383)
+    for op, sz in (("fbstp", 16), ("fnsave", 128)):
+        for y, L in YOUNG.items():
+            o = []
+            for d in range(ND):
+                o += ["fninit"] + (["fld qword [X]", "fld qword [Y]"] if op == "fnsave" else []) + ["fld qword [V]", "xor eax, eax", "cpuid", "mov eax, 1"] + ["add eax, 1"] * d
+                o += ["fbstp tword [edi]" if op == "fbstp" else "fnsave [edi]"] + L + ["fninit", f"add edi, {sz}"]
+            asm = PM32_PROLOG + f"""
+start:
+    ENTER_PM32
+    mov edi, 0x{D:x}
+    """ + "\n    ".join(o) + """
+    mov eax, 0xCAFE0045
+    EXIT_OK
+align 8
+gdt:
+    dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+align 8
+X: dq 7.0
+Y: dq 3.0
+V: dq 1234.0
+"""
+            regs, _, out = run_asm(f"w45_{op}_{y}", asm, max_cycles=400000, extra_args=["--dump-mem", f"{D:x}:{sz * ND}"])
+            m = bytes.fromhex(re.search(r"MEM\s+\w+:\s*([0-9a-f ]*)", out)[1]); assert regs["EAX"] == 0xCAFE0045 and len(m) == sz * ND
+            want = bytes([0x34, 0x12] + [0] * 8) if op == "fbstp" else c80(1234.0) + c80(3.0) + c80(7.0)
+            at = 0 if op == "fbstp" else 28
+            bad = [d for d in range(ND) if m[sz * d + at:sz * d + at + len(want)] != want]; n += ND
+            assert not bad, f"W45: {op.upper()} in front of {y.upper()}: {len(bad)} of {ND} memory images are wrong, distances {bad[:6]}"
+    print(f"  PASS  [W45] {n} x FBSTP / FNSAVE with younger x87 results on their way: right memory images")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W42) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W45) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -8032,7 +8338,11 @@ def main():
     test_w41_rep_io_interrupts()
     test_w40_pushf_behind_flag_writers()
     test_w42_wide_device_read_once()
-    print("=== ALL 42/42 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w43_rep_io_through_64k()
+    test_w44_rep_io_progress()
+    test_w43_parts_give_way()
+    test_w45_fbstp_fnsave_before_younger_results()
+    print("=== ALL 46/46 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

@@ -14,9 +14,12 @@ CD-ROM    With --cd the PC has a CD-ROM drive (what its commands mean: ku5_atapi
           drives only when it starts. The image is read by a thread of its own: the disk does not wait for a slow one.
 Control   HTTP on 127.0.0.1:8652 (page with keyboard and mouse, /type /hotkey /mouse /move /click /hid /stat /state /cd /disk /screenshot.png), for
           programs and pages of this computer only; single JSON datagrams on UDP 127.0.0.1:8653 for the window KU5View.
+Memory    GET /look?line=<number of a 32-byte line of the DDR4, a multiple of 16>&n=<1...>: n times 512 bytes. Line 0 is the PC's address 0 (128 MB), line 0x400000 the
+          video memory. Lines the processor has changed may still be in its caches (tools/lab/board/snap.py stops the PC for a correct picture). This is done
+          by a program of its own (ku5_look.py), the disk does not wait for it.
 FPGA      protocol version 2 (soc/net/ku5_net.sv); bitstreams with version 1 (up to s29) are served, too, without the store and the numbered input.
 """
-import argparse, array, collections, errno, fcntl, functools, http.server, json, os, queue, re, select, socket, struct, subprocess, sys, tempfile, threading, time, traceback, urllib.parse, zlib
+import argparse, array, collections, errno, fcntl, functools, http.server, json, mmap, os, queue, re, select, socket, struct, subprocess, sys, tempfile, threading, time, traceback, urllib.parse, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ku5_keys import KEYS, CHARS, make, brk
 import ku5_atapi
@@ -316,6 +319,51 @@ class Cdrom(ku5_atapi.Port):
         if not s.t.is_alive(): super().close()                                             # (to close a file that is being read would mean to wait for it)
 
 
+class Look:
+    """GET /look: the memory of the FPGA. The work - which questions are on their way, what got lost, the answer for the web client - is done by ku5_look.py, a program of its own, started when it is wanted for the first time.
+    The packets come to this port, though: all the loop does with one is to put its 512 bytes into memory that both programs have, and to say after a round which ones came"""
+    N = 512                                                                                # (as in ku5_look.py)
+
+    def __init__(s, link): s.l = link; s.lk = threading.Lock(); s.p = s.ctl = s.k = s.m = None; s.new = bytearray(); s.busy = False
+
+    # ---- in the loop ----
+    def put(s, d):
+        m = s.m
+        if m is not None and d[6:8] == m[:2] and len(d) == 528: i = 4096 + 512 * (int.from_bytes(d[8:12], 'little') >> 4 & s.N - 1); m[i:i + 512] = d[16:]; s.new += d[6:12]
+
+    def tell(s):
+        try: s.k.send(s.new)
+        except OSError: pass                                                               # (it has not read for long: it will ask again)
+        s.new.clear()
+
+    # ---- from a web thread ----
+    def start(s):
+        s.stop(); s.ctl, a = socket.socketpair(); s.k, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM); s.k.setblocking(False); b.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 17)
+        with a, b, tempfile.TemporaryFile() as f:
+            f.truncate(4096 + 512 * s.N); s.p = subprocess.Popen([sys.executable, '-B', os.path.dirname(os.path.abspath(__file__)) + '/ku5_look.py'], stdin=a, stdout=subprocess.DEVNULL, close_fds=False)             # (close_fds: see Pc.screen)
+            a.close(); socket.send_fds(s.ctl, [b'memory'], [f.fileno(), b.fileno()])
+            if s.ctl.recv(16) != b'ready': raise OSError('ku5_look.py does not start')
+            s.m = mmap.mmap(f.fileno(), 0)
+
+    def serve(s, conn, line, n):
+        """writes the answer to this web client. "done", or "none": no answer from the FPGA, "cut": the client has got only a part, or nothing"""
+        with s.lk:
+            try:
+                if not s.p or s.p.poll() is not None: s.start()
+                s.busy = True; socket.send_fds(s.ctl, [json.dumps({'line': line, 'n': n, 'to': s.l.peer, 'from': s.l.k.getsockname()[0]}).encode()], [conn.fileno()]); return s.ctl.recv(16).decode() or 'cut'
+            except OSError as e: say('[LOOK]', e); return 'cut'
+            finally: s.busy = False
+
+    def stop(s):
+        p, s.p, s.m = s.p, None, None                                                      # (the loop may be in the middle of put: the memory goes when nobody has it any more)
+        if not p: return
+        try: s.ctl.shutdown(socket.SHUT_RDWR)                                              # (a web thread may be waiting for its answer)
+        except OSError: pass
+        s.ctl.close(); s.k.close()
+        try: p.wait(1)
+        except subprocess.TimeoutExpired: p.kill(); p.wait()
+
+
 class Link:
     AHEAD = 64                                                                             # KB sent behind a sector that was wanted
 
@@ -336,7 +384,7 @@ class Link:
         except FileNotFoundError: pass
         except OSError as e: say(f'[DISK] {hot}: {e.strerror}')
         # input: key bytes, mouse events [dx, dy, dz, buttons, may be added to]; the packet on its way (number, data, time)
-        s.keys = bytearray(); s.mouse = collections.deque(); s.air = None; s.in_no = None; s.btn = 0; s.in_ev = threading.Condition(s.lock); s.looks = {}
+        s.keys = bytearray(); s.mouse = collections.deque(); s.air = None; s.in_no = None; s.btn = 0; s.in_ev = threading.Condition(s.lock); s.look = Look(s)
         s.cd = None                                                                        # the CD-ROM drive, if the PC has one
         s.n_view = 0; s.t_v1 = 0.0                                                         # changes when the pointer of the PC may be somewhere else: another picture size, the mouse driver begins or ends, a new start
 
@@ -465,7 +513,6 @@ class Link:
         elif ty == STATE: s.state(seq, d[16:80])
         elif ty == CONSOLE: aside(show, d[16:16 + sub].decode('latin1'))
         elif ty == LOOKED and seq == s.mark: s.marked = True; s.t_mark = 0.0
-        elif ty == LOOKED: s.looks[lba] = d[16:528]
 
     def record(s, ty, lba):
         try: s.trace.write(struct.pack('<dBI', time.monotonic() - s.t0, 1 if ty == WANT else 2, lba))
@@ -622,9 +669,12 @@ class Link:
                     except OSError as e:
                         if e.errno not in NOROUTE + (errno.ECONNREFUSED,): say('[NET]', e)
                         break
-                    if a == s.peer and len(d) >= 16 and d[:4] == b'KU5P': s.packet(d, a)    # (anybody else in the network could write to the disk)
+                    if a == s.peer and len(d) >= 16 and d[:4] == b'KU5P':                  # (anybody else in the network could write to the disk)
+                        if d[4] == LOOKED and d[7] < 128: s.look.put(d)                    # (the answers to settle_up have larger numbers)
+                        else: s.packet(d, a)
+                if s.look.new: s.look.tell()
             if s.ack and s.disk.flush(): s.ack = s.send(WRITTEN, 0, s.next, 0, s.tag()) is False
-            s.pump(now); wait = s.deliver() if s.cd and s.cd.out else s.urgent() if s.soon else s.fill()
+            s.pump(now); wait = s.deliver() if s.cd and s.cd.out else s.urgent() if s.soon else 0.002 if s.look.busy else s.fill()             # (the FPGA's queue for packets is short)
             if now - t_info >= 0.25: t_info = now; s.send(INFO, int(s.cd is not None), 0, s.disk.size, s.disk.id); s.send(ASK, 0, 0, 0, 0)
             if s.air: wait = min(wait, 0.004)
             if s.ver == 1 and (s.keys or s.mouse): wait = min(wait, max(0.0005, s.t_v1 - now))
@@ -836,6 +886,15 @@ def web(pc, port, wait=20):
             elif p == '/stat': t = l.st; s.out(dict(ver=l.ver, rd=t.get('rd', l.n_want * 8), wr=t.get('wr', l.n_write), dirty=l.disk.n))
             elif p == '/state': s.out(dict(l.ask() if l.ver == 2 else {}, ver=l.ver, want=l.n_want, sent=l.n_piece, writes=l.n_write, twice=l.n_again, filled=l.done, x=pc.p, **({'cd': l.cd.state()} if l.cd else {})))
             elif p == '/cd': s.out(l.cd.state() if l.cd else dict(drive=False))
+            elif p == '/look':
+                try: q = urllib.parse.parse_qs(urllib.parse.urlsplit(s.path).query); a, n = int(q['line'][0], 0), int(q['n'][0], 0)
+                except (LookupError, ValueError): a = -1
+                if a < 0 or a % 16 or n < 1 or a + 16 * n > 1 << 26: s.out({'error': 'line (a multiple of 16), n'}, code=400)
+                elif l.ver != 2: s.out({'error': 'no FPGA with the new link'}, code=503)
+                else:
+                    r = l.look.serve(s.connection, a, n)
+                    if r == 'none': s.out({'error': 'no answer from the FPGA'}, code=504)
+                    elif r != 'done': s.close_connection = True
             elif p == '/screenshot.png':
                 try: w, h, d = pc.screen(); s.out(png(w, h, d), 'image/png', X_FB_Width=w, X_FB_Height=h)
                 except Exception as e: s.out({'error': f'{type(e).__name__}: {e}'}, code=503)
@@ -910,7 +969,7 @@ def main():
     except KeyboardInterrupt: pass
     finally:
         for i in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(i, signal.SIG_IGN)
-        for f in (w.shutdown, w.server_close, k.close, pc.end, lambda: l.drained(0.3), l.settle, lambda: l.close(t), d.close, lambda: l.cd and l.cd.close()):      # (the ports first: the next server may be waiting for them; the file in any case)
+        for f in (w.shutdown, w.server_close, k.close, pc.end, lambda: l.drained(0.3), l.settle, lambda: l.close(t), d.close, l.look.stop, lambda: l.cd and l.cd.close()):      # (the ports first: the next server may be waiting for them; the file in any case)
             try: f()
             except Exception: say(traceback.format_exc())
         if not aside.stop() or l.cd and l.cd.t.is_alive(): os._exit(0)                                                   # (a stopped terminal: the end of Python would wait for it)

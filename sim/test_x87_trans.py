@@ -286,6 +286,56 @@ def test_exp_log():
     print(f"[PASS] F2XM1/FYL2X/FYL2XP1 ({len(e_vals)+len(l_cases)+len(lp_cases)} pts, max_ulp53: f2xm1={max_e} fyl2x={max_l} fyl2xp1={max_lp})")
 
 
+def test_pair():
+    """sine and cosine of one operand share one run of the unit: other operations and other operands between them must not disturb the second result"""
+    dq = lambda v: f"dd 0x{d2u64(v) & 0xFFFFFFFF:08x}, 0x{d2u64(v) >> 32:08x}"
+    worst = 0
+    for x, y, z in ((0.8, 0.3, 2.0), (-2.5, 1.7, 1e-3), (1e5, -0.9, -0.8), (0.01, 5.0, 0.0101)):
+        asm = f"""
+        bits 32
+        org 0x10010
+        fld qword [vx]
+        fsin
+        fstp st0
+        fld qword [vy]
+        fld qword [vz]
+        fpatan              ; overwrites the registers of the pair
+        fstp st0
+        fld qword [vx]
+        fcos
+        fstp qword [r0]
+        fld qword [vz]
+        fcos                ; the registers hold the pair of x
+        fstp qword [r1]
+        fld qword [vx]
+        fsincos             ; the second half comes from the first run
+        fstp qword [r2]
+        fstp qword [r3]
+        mov eax, [r0]
+        mov ecx, [r0+4]
+        mov edx, [r1]
+        mov ebx, [r1+4]
+        mov esi, [r2]
+        mov edi, [r2+4]
+        mov ebp, [r3]
+        mov esp, [r3+4]
+        hlt
+        align 8
+        vx: {dq(x)}
+        vy: {dq(y)}
+        vz: {dq(z)}
+        r0: dd 0, 0
+        r1: dd 0, 0
+        r2: dd 0, 0
+        r3: dd 0, 0
+        """
+        r = run_rtl_bin(asm); g = [r[0] | r[1] << 32, r[2] | r[3] << 32, r[6] | r[7] << 32, r[5] | r[4] << 32]
+        for v, f, w, n in zip(g, (math.cos, math.cos, math.cos, math.sin), (x, z, x, x), ('fcos behind fsin and fpatan', 'fcos behind fcos of another operand', 'fsincos: cos', 'fsincos: sin')):
+            u = ulp53(u64_2d(v), f(w)); worst = max(worst, u)
+            assert u <= 1, f"{n}({w}): got={u64_2d(v)!r} exp={f(w)!r} ulp53={u}"
+    print(f"[PASS] FSIN/FCOS pairs with other operations between them (max_ulp53={worst})")
+
+
 def test_ins_outs():
     # Verify single INSB/OUTSB and REP INSB/OUTSB against built-in PIT port 0x40/0x43!
     asm = """
@@ -347,5 +397,6 @@ if __name__ == "__main__":
     test_fpatan()
     test_exp_log()
     test_fprem1_ieee()
+    test_pair()
     test_ins_outs()
     print("=== ALL M1.1c x87 TRANSCENDENTAL & I/O STRING TESTS PASSED ===")

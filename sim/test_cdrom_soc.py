@@ -5,7 +5,8 @@ test_cdrom_soc.py — the CD-ROM drive in the simulated PC, with the host progra
   driver   the same program with IRQ14, the way Windows 98's own driver works (ESDI_506.PDR): the status port is read back to back with interrupts off,
            then the interrupt is waited for. IDENTIFY PACKET DEVICE; packets with REP OUTSW; READ(10) with 2048 bytes a block and one interrupt for every block
            and one for the end; TEST UNIT READY while the disc is changed; the disk selected in between while a request is pending; requests that polled
-           commands of the disk have left in the interrupt controller
+           commands of the disk have left in the interrupt controller. The blocks are read with REP INSW and REP INSD in turn: the processor then asks for the next
+           element right after the last one, also over the end of a sector in the middle of a block (measured with the words of IDENTIFY: fewer than 4 clocks each)
 About four minutes.
 """
 import os, random, re, struct, subprocess, sys, tempfile
@@ -134,8 +135,17 @@ again:
     in al, dx
     xor di, di
     mov cx, 256
+    cli                         ; (settle enables interrupts again)
+    rdtsc
+    mov [t0], eax
     mov dx, 0x1F0
     rep insw
+    rdtsc
+    sub eax, [t0]
+    cmp eax, [slowest]
+    jbe .fast
+    mov [slowest], eax
+.fast:
     call settle
     pop si
     cmp word [es:0], 0x85C0
@@ -144,6 +154,9 @@ again:
 .idx:
     TEXT 'IDENTIFY: interrupts, stale ones'
     call counts
+    TEXT 'IDENTIFY: clocks for 256 words'
+    mov ebx, [slowest]
+    call hex
 
     mov si, tries               ; READ(10): 1, 2, 3 ... blocks from block 20 on
     mov word [n], 1
@@ -327,7 +340,14 @@ packet:                         ; si: 12 bytes, bx: byte count limit; data to 10
     shr cx, 1
     mov dx, 0x1F0
     cli
+    test byte [blocks], 1       ; words and doublewords in turn
+    jnz .dw
     rep insw
+    jmp .got
+.dw:
+    shr cx, 1
+    rep insd
+.got:
     inc word [blocks]
     jmp .next
 .end:
@@ -492,6 +512,8 @@ dap:    db 16, 0
         dw 0, 0, 0x1000
         dd 0, 0
 sum:    dd 0
+t0:     dd 0
+slowest: dd 0
 cnt:    dw 0
 stale:  dw 0
 others: dw 0
@@ -532,6 +554,9 @@ def test_cdrom_soc():
                            cwd=ROOT, capture_output=True, text=True)
     con = [x[6:].rstrip() for x in r.stdout.splitlines() if x.startswith('[CON] ')]; print('\n'.join('  ' + x for x in con if x)); print(*[x for x in r.stderr.splitlines() if '[DONE]' in x or '[STALL]' in x], sep='\n')
     if not any(re.fullmatch(r'IDE0 +slave: CD-ROM KU5P-X86 CD-ROM DRIVE', x.strip()) for x in con): print('!!! the BIOS does not list the CD-ROM drive'); print(r.stderr[-3000:]); sys.exit(1)
+    k = con.index('IDENTIFY: clocks for 256 words') if 'IDENTIFY: clocks for 256 words' in con else -1; clocks = int(con[k + 1], 16) if k >= 0 else 0       # (one at a time they would need 18 each)
+    if not 256 <= clocks <= 4 * 256: print(f'!!! REP INSW: {clocks} clocks for the 256 words of IDENTIFY, wanted: 256 to {4 * 256}'); sys.exit(1)
+    del con[k:k + 2]
     h = lambda x: f'{x:08X}'; all_ = 0
     for n in range(1, TRIES + 1): all_ = total(D[1], n, all_)
     reads = sum(n + 1 for n in range(1, TRIES + 1))
@@ -543,7 +568,7 @@ def test_cdrom_soc():
     at = con.index(N[0]) if N[0] in con else len(con)
     if con[at:at + len(want)] != want:
         print('!!! line by line, wanted and got:'); [print(f'  {"  " if a == b else "->"} {a:50s} {b}') for a, b in zip(want, con[at:] + [''] * len(want))]; print(r.stderr[-1500:]); sys.exit(1)
-    print('+++ PASSED test_cdrom_soc: BIOS and INT 13h, a driver with IRQ14, discs changed while the PC runs')
+    print(f'+++ PASSED test_cdrom_soc: BIOS and INT 13h, a driver with IRQ14, discs changed while the PC runs; REP INSW from the drive: {clocks / 256:.2f} clocks a word')
 
 
 if __name__ == '__main__': test_cdrom_soc()

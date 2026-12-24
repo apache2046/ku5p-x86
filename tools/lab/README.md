@@ -83,6 +83,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `q2match.py` | q2match.py <tag> [seconds]: Quake II timedemo at 640x480 on the board: every captured picture against the complete reference sequence from QEMU (vid/ref/q2demo640.npy); a DOS window is open |
 | `report.py` | report.py <reference tag> <tag>...: all board results of some versions side by side, read from the raw result files (nothing typed in by hand): markdown table, change against the reference in percent speed (times and realtics: old |
 | `resp.py` | resp.py [n]: time from Ctrl+Esc until the start menu is on the screen, and from Escape until it is gone |
+| `rosstage.py` | rosstage.py [LOG [--wait SECONDS]]: how far has ReactOS come? Its messages on COM1 (server_run.log, tb_pc_soc, QEMU) against the stages of a good start; without LOG: the list |
 | `run.py` |  |
 | `rung.py` | rung.py <tag> <dir on D:> <batch> <result file> [max_s] [still_s]: run a batch file of D: in a DOS box, wait until the 800x600 screen has not changed for still_s seconds, fetch the result file (res64/<tag>_<batch>.txt) |
 | `savers.py` | savers.py <name>...: OpenGL screen savers from the DOS prompt in D:\SAVERS: 14 s each, frame rate over 7 s, two pictures each -> sheet.png |
@@ -99,7 +100,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `scstart.py` | scstart.py: start StarCraft from the desktop and go to the list of saved games and replays (import and call go(), or run it) |
 | `sheet.py` | sheet.py <out.png> <png>...: contact sheet, 3 per row |
 | `slow.py` | slow.py <seconds>: histogram of program counters and code segment bases, interrupts per second, photographs before and after |
-| `snap.py` | snap.py <png>: photograph the board's screen |
+| `snap.py` | snap.py take <name> [--key] [--wait seconds] [--test] [--hold]: a snapshot of the running machine for the RTL simulator (SNAP.EXE has to be resident); snap.py go: a waiting machine goes on; snap.py <png>: photograph the board's screen |
 | `soak.py` | soak.py <tag> <minutes>: long test: the replays BOTA and LONG at x16 again and again, from the desktop. A replay is computed again by the game itself: one wrong result of the processor and the units go other ways. So the picture a |
 | `srvrestart.py` | srvrestart.py: restart my disk server with the same image and overlay (the guest keeps retrying meanwhile) |
 | `start.py` | start.py <bitstream> [--image <img>] [--put <src> <dst on D:>]...: configure the board and boot Windows (it must be shut down, or its disk state is given up). With the direct cable the link goes down when the FPGA is configured: w |
@@ -129,6 +130,7 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `ku.py` | ku.py: helper library; every step of the work is a small script that imports this and is started with one plain command |
 | `build.py` | build.py <tag> <vm> [threads] [KEY=VALUE...] [prog=SYNTH_AREA] [nosnap]: start a board build (snapshot of the work tree) in the background; log S/t/build_<tag>.log and W/.build/<tag>/vivado_build_ku5p_pc.log. Keys go into the envi |
 | `bld2.py` | bld2.py <tree> <name>: both simulators of a tree at the same time: ck/<name> and reg/tb_k62_<name> |
+| `snapqemu.py` | snapqemu.py [--image <disk>] [--tb <tb_ckpt>] [--new]: SNAP.EXE in Windows 98 under QEMU (Windows, DOS and DPMI programs), and from there into the RTL simulator: same instruction, same 128 MB after a test |
 | `stopb.py` | stopb.py <tag>: stop my board build <tag> (its container is recognised by the working directory .build/<tag>/fpga) |
 | `ckb.py` | ckb.py <source tree> <name> [verilator args]: build the checkpoint simulator ck/<name>/tb_ckpt from a source tree |
 | `ckmany.py` | ckmany.py <name>=<tree>[,macro...] ...: checkpoint simulators of several trees with the probes (-DPERF_PROBE), side by side |
@@ -207,6 +209,8 @@ Adjust them before use elsewhere. Started as `python -B <script> …`; findings 
 | `grun.c` | GRUN <seconds> <program and arguments>: start a program; when the time is over end it and everything it has started, and restore the display mode. So a series of games always starts from a clean desktop. (Win98: Toolhelp32 from KE |
 | `modechk.c` | modechk.c - shows an exactly known picture in every DirectDraw display mode and logs the CRTC registers (own code) |
 | `modegdi.c` | modegdi.c - like modechk, but through ChangeDisplaySettings/GDI (the way SDL 1.2's windib driver sets modes): two-colour pattern, CRTC log |
+| `snap.c` | SNAP [/t=<seconds>] [/n=<number>] [/any] ...: resident; stops the machine at an instruction of the running program, puts everything into the DDR4 and waits while the host reads it (board/snap.py) |
+| `spin.c` | SPIN <seconds>: known values in all registers and x87, checked all the time: does a snapshot change anything? dspin.asm: the same in V86 mode, dpspin.asm: in 32-bit protected mode (DPMI) |
 | `APPS.BAT` |  |
 | `RUNN.BAT` |  |
 | `RUNS.BAT` |  |

@@ -6,7 +6,7 @@
 //   - Live Bochs 0xE9/0x402 + COM1 0x3F8 console output & POST 0x80 trace
 //   - Native S3 Trio64V+ raster frame capture -> PPM snapshots
 //   - 48 kHz 16-bit stereo WAV audio recorder (SB16 + OPL3 + PC Speaker)
-//   - Scripted PS/2 Set-2 keyboard & mouse injection
+//   - Scripted PS/2 Set-2 keyboard & mouse injection; --mouse-on text:x,y,wheel,buttons moves the mouse after this line on the debug port
 //   - CD-ROM drive (--cd image): its commands go to tools/ku5_atapi.py; --cd-on text:image puts in another disc after this line on the debug port
 // ============================================================================
 #include <array>
@@ -242,6 +242,12 @@ struct ScheduledKey {
     uint8_t byte;
 };
 
+// When a line with this text comes out of the debug port: write the RAM (not what is still in the caches) into the file, then press keys
+struct AtLine {
+    std::string line, file;
+    std::vector<uint8_t> keys;
+};
+
 int main(int argc, char **argv) {
     std::string stop_on;
     bool        stop = false;
@@ -265,6 +271,10 @@ int main(int argc, char **argv) {
     std::vector<ScheduledKey> mouse_events;
     CdHost cd;
     std::vector<std::pair<std::string, std::string>> cd_events;
+    struct MouseMove { std::string line; int x, y, wheel, buttons; };
+    std::vector<MouseMove> mouse_on;
+    std::deque<MouseMove> mouse_moves;                 // to be sent
+    std::vector<AtLine> at_lines;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -281,6 +291,13 @@ int main(int argc, char **argv) {
         else if (a == "--trace-pci") trace_pci = true;
         else if (a == "--no-post") trace_post = false;
         else if (a == "--stop-on" && i + 1 < argc) stop_on = argv[++i];   // end after this line on the debug port
+        else if (a == "--at" && i + 3 < argc) {                            // <text of a line> <file for the RAM, or -> <PS/2 set 2 bytes in hex, or ->
+            AtLine e{argv[i + 1], argv[i + 2], {}};
+            std::string k = argv[i + 3];
+            for (size_t j = 0; k != "-" && j + 1 < k.size(); j += 2) e.keys.push_back(uint8_t(std::strtoul(k.substr(j, 2).c_str(), nullptr, 16)));
+            at_lines.push_back(e);
+            i += 3;
+        }
         else if (a == "--fast-win98") fast_win98 = true;
         else if (a == "--no-pipe") pipe_ram = false;
         else if (a == "--cd" && i + 1 < argc) {        // (this program is soc/sim/tb_pc_soc)
@@ -288,6 +305,10 @@ int main(int argc, char **argv) {
             if (!cd.start({"python3", "-B", root + "/tools/ku5_atapi.py", "pipe", argv[++i]})) return 1;
         } else if (a == "--cd-on" && i + 1 < argc) {
             std::string spec = argv[++i]; auto sep = spec.find(':'); cd_events.push_back({spec.substr(0, sep), spec.substr(sep + 1)});
+        } else if (a == "--mouse-on" && i + 1 < argc) {
+            std::string spec = argv[++i]; auto sep = spec.find(':'); MouseMove m{spec.substr(0, sep), 0, 0, 0, 0};
+            if (sep != std::string::npos) std::sscanf(spec.c_str() + sep + 1, "%d,%d,%d,%d", &m.x, &m.y, &m.wheel, &m.buttons);
+            mouse_on.push_back(m);
         }
         else if (a == "--key" && i + 1 < argc) {
             // Format: cycle:hexbyte (PS/2 Set 2 byte)
@@ -674,6 +695,9 @@ int main(int argc, char **argv) {
             else if (mouse_pos + 2 < mouse_events.size() && cyc >= mouse_events[mouse_pos + 2].cycle) {
                 uint8_t f = mouse_events[mouse_pos].byte; int16_t dx = int16_t(mouse_events[mouse_pos + 1].byte - ((f & 0x10) ? 256 : 0)), dy = int16_t(mouse_events[mouse_pos + 2].byte - ((f & 0x20) ? 256 : 0));
                 std::memcpy(p, &dx, 2); std::memcpy(p + 2, &dy, 2); p[5] = 0x80 | (f & 7); mouse_pos += 3; dut->in_req = 1;
+            } else if (!mouse_moves.empty()) {
+                MouseMove m = mouse_moves.front(); mouse_moves.pop_front(); int16_t dx = int16_t(m.x), dy = int16_t(m.y);
+                std::memcpy(p, &dx, 2); std::memcpy(p + 2, &dy, 2); p[4] = uint8_t(m.wheel); p[5] = 0x80 | (m.buttons & 7); dut->in_req = 1;
             }
             if (dut->in_req) std::memcpy(&dut->in_d[0], p, 24);
         }
@@ -748,6 +772,8 @@ int main(int argc, char **argv) {
             last_pc = dut->dbg_cpu_pc;
             last_ret_cyc = cyc;
             stall_dumped = false;
+        } else if (dut->dbg_cpu_halted && ((dut->dbg_eflags >> 9) & 1)) {
+            last_ret_cyc = cyc;                                                     // (HLT with interrupts on: an idle system waits up to 10 ms for its clock)
         } else if (!stall_dumped && cyc > 1000 && (cyc - last_ret_cyc) == 500000) {
             stall_dumped = true;
             uint32_t lin_pc = dut->dbg_cs_base + last_pc;
@@ -826,6 +852,17 @@ int main(int argc, char **argv) {
                 std::fflush(stdout);
                 if (!stop_on.empty() && console_line == stop_on) stop = true;
                 for (auto &e : cd_events) if (console_line == e.first) cd.insert(e.second);
+                for (auto &m : mouse_on) if (console_line == m.line) mouse_moves.push_back(m);
+                for (auto &e : at_lines) {
+                    if (console_line.find(e.line) == std::string::npos) continue;
+                    if (e.file != "-") {
+                        FILE *f = std::fopen(e.file.c_str(), "wb");
+                        if (!f || std::fwrite(ram.data(), 1, RAM_BYTES, f) != RAM_BYTES) { std::perror(e.file.c_str()); return 1; }
+                        std::fclose(f);
+                        std::fprintf(stderr, "[RAM] written to %s @ cyc %llu\n", e.file.c_str(), (unsigned long long)cyc);
+                    }
+                    for (size_t j = 0; j < e.keys.size(); j++) kbd_events.push_back({cyc + 20000 * (j + 1), e.keys[j]});
+                }
                 console_line.clear();
             } else if (ch != '\r') {
                 console_line.push_back(ch);

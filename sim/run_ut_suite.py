@@ -11,6 +11,7 @@ during RTL, chipset, HDMI, Gigabit UDP, DDR4 CDC, and Vivado bring-up:
   [UT4] pc_hdmi_av.sv + pc_video_scaler_720p.sv 720p60 + 48 kHz Audio CDC 5/5 UT
   [UT5] tools/ku5_server.py: disk, input, restarts
   [UT5d] CD-ROM drive: tools/ku5_atapi.py alone; pc_atapi_cd.sv at the link to the host, with a host model and with tools/ku5_atapi.py
+  [UT5e] Snapshots: tools/lab/board/snap.py through the server, sim/snap_ckpt.py (the parts with the RTL: sim/test_snap.py --tb, --soc)
   [UT6] Core x86_k62_top Tier-F0 Unit Tests (5/5, if tb_k62 built or --with-cpu)
 """
 import argparse
@@ -246,6 +247,14 @@ def ut5d_atapi():
                 label="[UT5d] tb_atapi with tools/ku5_atapi.py")
 
 
+def ut5e_snapshot():
+    if not shutil.which("i686-w64-mingw32-gcc") or not shutil.which("nasm"):
+        print("\n>>> [UT5e] Skipped snapshots (no i686-w64-mingw32-gcc or nasm)")
+        return
+    print("\n>>> [UT5e] Snapshots of the running machine: host tool, converter")
+    run_cmd([sys.executable, "-B", os.path.join(SIM, "test_snap.py")], must_contain="test_snap: PASS", label="[UT5e] test_snap")
+
+
 def unicorn_py():
     if importlib.util.find_spec("unicorn") is not None:
         return [sys.executable]
@@ -284,6 +293,7 @@ def main():
     ut5b_pcf8563_rtc()
     ut5c_ata_ide()
     ut5d_atapi()
+    ut5e_snapshot()
     ut6_cpu_f0(require_build=args.with_cpu)
     print(f"\n=== ALL FAST MODULE UNIT TESTS PASSED ({time.time() - t0:.1f}s) ===")
 

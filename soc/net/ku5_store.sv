@@ -20,6 +20,7 @@
 // ============================================================================
 module ku5_store #(
   parameter int RETRY  = 4_000_000,    // 16 ms at 250 MHz
+  parameter int QB     = 14,           // 2^QB written sectors can wait for the host (at most 14: the numbers have 16 bits, see old_q)
   parameter int WINDOW = 64
 ) (
   input  logic         clk, rst, start,              // start: the memory is ready
@@ -87,14 +88,15 @@ module ku5_store #(
   logic [1:0]  pv; logic [4:0] pl0, pl1;             // lines of the packet on their way out of its memory
 
   // --------------------------------------------------------------------------
-  // Queue of sectors to send: numbers count the writes, [8:0] is the place in the memory
+  // Queue of sectors to send: numbers count the writes, the lower QB bits are the place in the memory. 8 MB: what Windows writes in the background while the
+  // host is away for a while. (When it is full the disk is busy; a BIOS or driver gives up after some seconds.)
   // --------------------------------------------------------------------------
-  (* ram_style = "block" *) logic [27:0] dq [0:511];
+  (* ram_style = "block" *) logic [27:0] dq [0:(1 << QB) - 1];
   logic [27:0] dq_q; logic [15:0] send_q;
   logic        dq_we, can_send;
   always_ff @(posedge clk) begin
-    if (dq_we) dq[q_head[8:0]] <= c_lba;
-    dq_q <= dq[send_q[8:0]];
+    if (dq_we) dq[q_head[QB-1:0]] <= c_lba;
+    dq_q <= dq[send_q[QB-1:0]];
   end
   logic [15:0] dq_n, dq_air; logic dq_none;          // writes the host does not have yet; on the way; none: a clock behind the numbers (which change at the end of a job)
   always_ff @(posedge clk) begin dq_n <= q_head - q_tail; dq_air <= send_q - q_tail; dq_none <= (q_head == q_tail); end
@@ -215,7 +217,7 @@ module ku5_store #(
             asked <= 1'b1; hopeful <= 1'b0; n_miss <= n_miss + 32'd1;
           end
         end else if (job == J_IDE) begin
-          if (dq_n[9] || (e_used && !e_same && !dq_none)) hopeful <= 1'b0;
+          if (dq_n[QB] || (e_used && !e_same && !dq_none)) hopeful <= 1'b0;
           else begin
             if (!e_same) begin row <= '{med: c_med, used: 1'b1, no: c_lba[27:7], here: '0}; row_chg <= 1'b1; if (e_used) old_q <= q_head; end
             st <= S_WR;

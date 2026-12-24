@@ -86,7 +86,7 @@ def tasks(tier, py, tb, seed, jobs):
     T.append(('module', 's3_cursor', ['make', '-C', ROOT, 's3-cursor'], 'hardware cursor in one piece when it is moved while it is displayed'))
     T.append(('module', 'link', ['make', '-C', ROOT, 'link'], 'network, disk store, input packets: a host that loses, repeats, damages and overtakes packets, is restarted, brings another disk'))
     T.append(('module', 'vhid', ['make', '-C', ROOT, 'vhid'], 'virtual keyboard and mouse: every byte, answer, movement and click as a BIOS, a DOS driver and Windows 98 read them; nothing hangs'))
-    for m in ('test_win98_std', 'test_sys_m12', 'test_paging_m13'):
+    for m in ('test_win98_std', 'test_sys_m12', 'test_paging_m13', 'test_nt5'):
         for f in functions(m): T.append(('directed', f if m == 'test_win98_std' else m.split('_')[1] + f[4:], me + ['func', m, f], ''))
     for f in ('unit_tests', 'func_conformance', 'test_mode16_seg', 'test_x87_trans', 'test_protected_mode', 'diff_unicorn'): T.append(('directed', f, [py, '-B', f'{SIM}/{f}.py'], ''))
     for f in sorted(glob.glob(CORPUS + '/*.asm')): T.append(('corpus', os.path.basename(f)[:-4], me + ['corpus', f], ''))
@@ -114,7 +114,7 @@ def tasks(tier, py, tb, seed, jobs):
 
 def soc_tasks(py):
     me = [py, '-B', ME, '--one']
-    T = [('soc', os.path.basename(f)[:-3], me + ['soc', f], '') for f in ('sim/test_soc_m2.py', 'sim/test_pc_chipset_std.py', 'sim/test_ide_win98.py', 'sim/test_cdrom_soc.py', 'sim/test_vesa_modes.py')]
+    T = [('soc', os.path.basename(f)[:-3], me + ['soc', f], '') for f in ('sim/test_soc_m2.py', 'sim/test_pc_chipset_std.py', 'sim/test_ide_win98.py', 'sim/test_cdrom_soc.py', 'sim/test_mouse_soc.py', 'sim/test_vesa_modes.py')]
     T += [('soc', n, ['make', '-C', ROOT, n], '') for n in ('s3-crtc', 's3-model', 's3-big', 'vid-port', 's3-accel-cmp', 'trans-cmp')]
     T.append(('soc', 'vgawr', [py, '-B', SIM + '/soc_vgawr.py', '--check'], 'clocks for each write into the window at A0000h'))
     T.append(('soc', 'rep_io_soc', [py, '-B', SIM + '/soc_rep_io.py', '--check'], 'clocks for each element of REP INS / OUTS at the port of the disk controller'))

@@ -1,6 +1,7 @@
 # Windows 2000 / Windows XP（32 位）还差什么
 
-2026-12-24。只读分析：没有改 RTL、工具和笔记，没有上板，没有跑 Vivado。没有运行过任何微软或 ReactOS 的代码。
+2026-12-24 的只读分析，没有上板，没有跑 Vivado，没有运行过微软的代码。**2026-12-25 的进展在第 9 节**：第 1 项的 B 和第 3 项的 TLB 已经做完，
+ReactOS 用本项目的 BIOS 在 QEMU 里能启动到桌面。下文改动过的地方标“已做”，其余仍是 24 日的状态。
 自己写的几个短程序在 `sim/tb_k62`、一个小模块仿真和 QEMU 里跑过（第 3 节）。RTL 行号对应提交 5fa0585。
 
 **证据标记**
@@ -33,9 +34,9 @@
 
 | # | 差距 | 后果 | 改法 | 工作量 |
 |---|---|---|---|---|
-| 1 | IDE 不在 PCI 上，也没有 PnP BIOS 节点 | 很可能装不了、启动不了（0x7B） | A：PnP BIOS 加一个 `*PNP0600` 节点，只改固件；B：加 PIIX3 的 IDE 功能 8086:7010。见 1.1 | A＝S，B＝M |
-| 2 | 没有光驱；镜像 2 GB | 不能从光盘启动；XP 空间太紧 | 把用户自己的 `i386` 目录放进镜像，用 `winnt32`/`winnt` 安装；XP 用 4 GB 以上的镜像 | S |
-| 3 | 4 MB 页＋全局页时 TLB 失效；每次写 CR0 清空全部 TLB 和分支预测 | 只是慢；结果正确 | 最便宜：CPUID 不报 PSE（一位常数）。见 1.2 | S |
+| 1 | （**已做**：B，54b67a3）IDE 不在 PCI 上，也没有 PnP BIOS 节点 | 很可能装不了、启动不了（0x7B） | A：PnP BIOS 加一个 `*PNP0600` 节点，只改固件；B：加 PIIX3 的 IDE 功能 8086:7010。见 1.1 | A＝S，B＝M |
+| 2 | 没有光驱（**已做**：c284ce7，主通道从盘的 ATAPI 光驱）；镜像 2 GB | 不能从光盘启动；XP 空间太紧 | 把用户自己的 `i386` 目录放进镜像，用 `winnt32`/`winnt` 安装；XP 用 4 GB 以上的镜像 | S |
+| 3 | 4 MB 页＋全局页时 TLB 失效（**已做**，见 1.2 末尾）；每次写 CR0 清空全部 TLB 和分支预测（没动） | 只是慢；结果正确 | CR0：只在 PG/WP/PE 改变时才清空 | S |
 | 4 | 串口 COM1 是桩：没有接收、没有 IRQ4、没有环回 | 用不了微软内核调试器 | 完整 16550 | M |
 | 5 | 没有任务门 | #DF 本该是蓝屏，现在是无声停机 | 中断经任务门的切换；只做 #DF 需要的部分就够 | M |
 | 6 | x87 异常标志恒 0，没有 #MF | 打开浮点异常的程序行为不对；启动不受影响 | 标志和 FSW/指针，再加退休时的 #MF | M～L |
@@ -74,6 +75,11 @@
   3. 擦除如果是 4 MB 页自己引起的，擦完保持标志为 1；再给每项加一位“来自 4 MB 页”，INVLPG 只清这些。
 - 另外，MOV CR0 不管改了哪一位都清空所有 TLB、微指令缓存和分支预测（`rtl/sys_unit.sv:1164`），实测每次约 580 拍，CLTS 只要约 20 拍。
   ReactOS 在线程切换和 #NM 里都写 CR0（`thrdini.c:490`、`traphdlr.c:722`）`[源]`。只在 PG/WP/PE 改变时才清空即可（S）。
+- **已做（分支 agent/nt，`rtl/mmu_tlb.sv`；没有综合过）**：上面的行号是修改前的。整个 TLB 共用的一个标志换成每 4 MB 线性地址一位（1024×1 的分布式 RAM）：
+  - INVLPG 只在自己那 4 MB 来自大页时才清空全部，晚一拍（流水线此时是空的）；别处只清一组。
+  - 一段 4 MB 第一次查到大页时，才把以前的 4 KB 项作废一次；擦除不再清标志，所以不会一次接一次。多留的 1 没有坏处，清空时不用管它。
+  - 匹配通路上没有加逻辑；清空条件少了一个输入。数字见第 3 节的“→”。
+  - 所以不必去掉 PSE。真去掉的话 Win98 没有任何损失：它的 CR4 一直是 0。
 
 ---
 
@@ -90,7 +96,7 @@
 | A20 | 好 | `[码]` `sim/test_sys_m12.py:542`；`[仿]` INT 15h 2403h 正常 | — | 已有 T7 |
 | 实模式和保护模式来回切换 | 好 | `[码]` `sim/test_sys_m12.py:134`；Win98 天天在用 | — | 已有 |
 | 没有 ACPI、MPS 表时选“标准 PC” | 好 | `[码]` ROM 里没有 RSD PTR、_MP_、$PIR、_SM_；`[文]` ACPI 不可用时 2000 及以后装“Standard PC” HAL[R5] | — | 安装时按 F5 可手选，F7 关掉 ACPI |
-| 光驱 | 缺，不需要 | `[码]` 只认主通道（`soc/pc_soc_top.sv:569`），A1h 报错（`soc/pc_ata_ide.sv:562`）；`[文]` `winnt32` 可在 Win98 里运行，`winnt` 可在 DOS 里运行[R6] | S | 用镜像副本 |
+| 光驱 | 有了（c284ce7，24 日还没有） | `[码]` 24 日的状态：只认主通道（`soc/pc_soc_top.sv:569`），A1h 报错（`soc/pc_ata_ide.sv:562`）；`[文]` `winnt32` 可在 Win98 里运行，`winnt` 可在 DOS 里运行[R6] | S | 用镜像副本 |
 | 硬盘容量 | 2000 好，XP 紧 | `[文]` 2000 专业版：2 GB 盘、650 MB 空闲；Server 版：850 MB＋每 MB 内存 2 MB，即约 1.1 GB[R7]；`[摘]` XP：1.5 GB。RTL 是 28 位扇区号（`soc/pc_soc_top.sv:36`），2 GB 只是镜像大小 | S | 换大镜像；新网络链路没有核实 |
 | 内存 128 MB | 好 | `[文]` 2000 最低 32 MB；XP 最低 64 MB，建议 128 MB[R7]。容量写死在 `soc/pc_soc_top.sv:502` | — | — |
 | 软驱（F6 装驱动） | 缺，不需要 | `[码]` CMOS 10h＝0（`soc/pc_soc_top.sv:239`），控制器是无盘的桩 | — | — |
@@ -172,7 +178,7 @@
 
 ## 3. 本次短仿真的数据
 
-脚本在 `.build/lab/nt_probe/`（不在 git 里）。`nt_probe.py` 的前四项和 `hal_rtc` 值得并入回归；我没有改测试文件。
+脚本在 `.build/lab/nt_probe/`（不在 git 里）。**已做**：除 `df_task_gate` 外都在快速回归里（`sim/test_nt5.py`，任务名 `nt5_*`），另加随机的 4 KB/4 MB 页表与模型对照，以及有大页时的拍数上限。
 
 **功能**（`nt_probe.py`，`tb_k62`）
 
@@ -189,22 +195,23 @@
 | 配置 | INVLPG | MOV CR0 | MOV CR3 | CLTS |
 |---|---|---|---|---|
 | 只有 4 KB 页 | 141 | 602 | 602 | 37 |
-| 有 4 MB 页 | 594 | 611 | 611 | 37 |
+| 有 4 MB 页 | 594 → **141** | 611 | 611 | 37 |
 | 只有 4 KB 页，PGE | 141 | 597 | **324** | 37 |
-| 有 4 MB 页，PGE | 581 | 591 | 597 | 37 |
+| 有 4 MB 页，PGE | 581 → **141** | 591 | 597 → **256** | 37 |
 
-即：有 4 MB 页时 INVLPG 贵 4～5 倍，全局页在切换 CR3 时的好处也没了。
+“→”后面是修好以后的数。以前：有 4 MB 页时 INVLPG 贵 4～5 倍，全局页在切换 CR3 时的好处也没了。
 
 **不做任何 TLB 操作时，每次访问的拍数**（`steady_probe.py`；每轮把所有页各读一次，表中是第 31～60 轮的平均）
 
 | 4 KB 页数＋4 MB 页内的位置数 | PGE 关 | PGE 开 |
 |---|---|---|
 | 200＋0、0＋200、300＋100 | 6.0 | 6.0 |
-| 150＋50 | 5.3 | **30.5** |
-| 190＋10 | 6.0 | **31.1** |
+| 150＋50 | 5.3 | 30.5 → **5.3** |
+| 190＋10 | 6.0 | 31.1 → **6.0** |
 | 30＋5（一级 TLB 装得下） | 1.3 | 1.2 |
 
-是否掉进“一直在擦”取决于访问次序，六种组合里有两种出现，60 轮内没有恢复。在模仿 Win2000 的混合（60＋60＋80 页，`w2k_mix.py`）里没有自己出现。
+是否掉进“一直在擦”取决于访问次序，六种组合里有两种出现，60 轮内没有恢复。在模仿 Win2000 的混合（60＋60＋80 页，`w2k_mix.py`）里没有自己出现；
+那里每轮一次 INVLPG 时从 30.6 降到 6.3 拍，每轮换一次 CR3 时从 30.7 降到 18.2 拍。
 
 **BIOS**：QEMU 11.1.4（`-M pc-i440fx-9.0,acpi=off -m 128`）＋本项目 ROM＋自写引导扇区。这只检查 ROM，不检查 RTL。
 
@@ -230,12 +237,12 @@
 
 **ReactOS 是合适的第一个测试**，但通过了不等于 Windows 能行。
 
-- 0.4.16，2026-08-29 发布，GPL；一张盘同时是安装盘和 Live 盘[R11]。已下载到 `.build/lab/dl_nt/ros0416/`，SHA-256 与 GitHub 公布的一致。**没有运行过。**
+- 0.4.16，2026-08-29 发布，GPL；一张盘同时是安装盘和 Live 盘[R11]。已下载到 `.build/lab/dl_nt/ros0416/`，SHA-256 与 GitHub 公布的一致。12-25 在 QEMU 里装好并启动过（第 9 节）。
 - 自带脚本说明镜像可“作为光盘或硬盘启动”（`loader/remaster.sh:201-202`），首扇区有 MBR。
 - 按 `pentium` 编译（`sdk/cmake/config.cmake:22`）。静态扫描：内核、HAL、加载器里没有 CMOV 和 SSE；FXSAVE、SYSEXIT 由特征位决定用不用。
 - 安装需要系统分区 450 MB 空闲（`txtsetup.sif:44`）；`[摘]` 内存最低 64 MB，建议 256 MB。
 - **能测到**：标准 PC 的 HAL、8 Hz 校准、V86 调 BIOS、F00F 补丁、WP、切到 PSE、任务门的设置、非 PCI 的 IDE（`legide.sys`）、键盘鼠标。
-- **测不到**：带 G 位的页表项（会打开 CR4.PGE，但页表项不设 G，`mm/ARM3/i386/init.c:252`）；微软的 `atapi.sys`、S3、SB16 驱动。它的 `legide.sys` 找得到硬盘，**不能**说明 Windows 找得到。
+- **测不到**：全局页（报告了 `KF_GLOBAL_PAGE`，但在 QEMU 里到桌面时 CR4＝18h，PGE 没有打开；页表项也不设 G，`mm/ARM3/i386/init.c:252`）；微软的 `atapi.sys`、S3、SB16 驱动。它的 `legide.sys` 找得到硬盘，**不能**说明 Windows 找得到。
 - 仍是 alpha 质量，出错先与同一镜像在 QEMU 里的结果比。
 
 其他：
@@ -297,3 +304,50 @@
 - 其余 `[摘]`：
   0x5D 与 CMPXCHG8B <https://geoffchappell.com/studies/windows/km/cpu/cx8.htm>；任务门 <https://www.geoffchappell.com/studies/windows/km/ntoskrnl/structs/ktss.htm>；VME 与 `DisableVme` <https://geoffchappell.com/studies/windows/km/ntoskrnl/structs/kprcb/featurebits.htm>、<https://www.os2museum.com/wp/?p=3777>；CR0 的值 <https://www.reactos.org/wiki/Kdbg>；
   S3：<https://forums.tomshardware.com/threads/trio64-xp-driver-for-windows-7.1603573>、<https://www.dosdays.co.uk/topics/Manufacturers/s3_downloads.php>、<https://www.vogons.org/viewtopic.php?t=78498>；SB16：<https://www.vogons.org/viewtopic.php?p=593820>；XP 模式：<https://learn.microsoft.com/en-us/archive/blogs/jimoneil/7-on-7-windows-xp-mode>
+
+---
+
+## 9. 进展（2026-12-25，分支 agent/nt）
+
+### 9.1 做完的
+
+- 第 1 项的 B：54b67a3（PIIX3 的 IDE 功能）。第 2 项的光驱：c284ce7（ATAPI，主通道从盘）；从光盘安装 ReactOS 还没有试过。
+- 第 3 项的 TLB 部分：见 1.2 末尾。没有综合过，时序要看下一次布线。
+- 第 3 节的程序：`sim/test_nt5.py`。对应的四个已知缺陷在 `tests/mutants.json`（`large_page_*`）。
+- ReactOS 0.4.16 的硬盘镜像，见下。
+
+### 9.2 ReactOS 镜像
+
+`.build/lab/board/img/reactos.img`：2 GB 稀疏文件，一个 FAT32 分区，HAL 是“Standard PC Uniprocessor”，管理员没有口令，自动登录。
+启动菜单等 2 秒，默认项把信息送到 COM1，用普通 VGA（`/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200 /SOS /BASEVIDEO`）；另有 800×600 的一项和不带信息的一项。
+板上用默认项：800×600 要 VBE 2.0 的线性窗口，我们的 S3 BIOS 是 1.2，驱动只会得到 A0000h 的 64 KB `[源]`（`vga_new/vbemodes.c`）。
+
+在 QEMU 里安装：`pc-i440fx-9.0`，关掉 ACPI 和 HPET，128 MB，没有网络，CPUID 与本核相同（58Ch，家族 **5**）。脚本在 `.build/lab/t/nt/`，不在 git 里。
+
+`[仿]` 用本项目的 BIOS（`boot0_pci.rom`）在 QEMU 里能到桌面，键盘可用，能正常关机；换一块安装时没见过的显卡也一样。遇到两个问题：
+
+1. **键盘和鼠标没有反应**（装好后的下一次启动起，与 BIOS 无关）。这是 ReactOS 的问题 `[源]`：没有 ACPI 时，它先枚举 `Root\*PNP030b` 和 `*PNP0F03`（`pnpinit.c:452`），
+   后写它们的资源（`:455`），而那个键是易失的。镜像里已把两份资源写进 SYSTEM 注册表文件（`LogConf\BootConfig`：IRQ1、60h、64h；IRQ12）。
+2. **0x7B**。QEMU 的 PCI 寄存器复位后是空的，而本项目的 BIOS 不分配它们。于是 BAR4＝0，与 DMA 控制器的端口冲突，磁盘驱动不启动。
+   先写入本芯片组的复位值（功能 0:1.1：BAR4＝C001h、40h＝80008000h、命令＝5）就正常。**板上靠的就是这些复位值，改 `pc_piix_ide.sv` 时要保留。**
+
+### 9.3 上板
+
+需要带 54b67a3 的位流。Windows 要先关机。
+
+```
+python3 -B tools/lab/setup.py                 # 只要一次：给新脚本建链接
+cd .build/lab/board
+python3 -B start.py <位流> --image img/reactos.img --fresh --no-desktop
+python3 -B rosstage.py server_run.log --wait 180
+```
+
+- `--no-desktop` 是新加的：否则 `start.py` 等不到 Windows 的桌面，60 秒后会重新烧写。**这几条命令没有在板上试过。**
+- `rosstage.py` 不带参数时列出 18 个阶段、每个阶段的信息和它说明什么；QEMU 里从加载器到桌面约 36 秒。
+- COM1 只能发送，对 ReactOS 够用：它的环回检测通不过，但接着检测 scratch 寄存器，能通过（`ns16550.c` 的 `ComPortTest2`）`[源]`。微软的内核只做环回检测，见 2.7。
+- 参考图在 `.build/lab/ros/ref/`。普通 VGA 的桌面上，任务栏右端的黑白竖条在 QEMU 里也有，不是我们的错。
+- 关机：Win+R，`shutdown /s /t 0`，等到“It is now safe to turn off your computer”。
+
+### 9.4 整机仿真
+
+（还没有结果）
