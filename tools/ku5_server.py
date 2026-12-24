@@ -409,7 +409,7 @@ class Link:
 
     def wanted(s, lba, seq):
         now = time.monotonic()
-        if lba == s.l_want and now - s.t_want < 0.004: return                              # (asked again while this program was kept from running: the answer is on its way)
+        if lba == s.l_want and now - s.t_want < 0.0003: return                             # (the same question several times, from the time while this program was kept from running. Not longer: the CD may have taken the place of this sector since the answer)
         s.n_want += 1; s.t_want = now; s.l_want = lba; b = lba >> 3; p = b << 2; q = min(len(s.there), p + 4 + (s.ahead >> 1))
         if b not in s.hot_set: s.hot_set.add(b); s.hot_new.append(b)
         if p < q and s.there[lba >> 1]: s.there[p:q] = bytes(q - p)                        # it was sent, but has not come, or was refused: what follows it may be missing, too

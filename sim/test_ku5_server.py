@@ -136,8 +136,8 @@ class Fpga:
         while s.q: s.poll(0.0005); assert time.monotonic() < e, f'{len(s.q)} writes not confirmed'
 
 
-def start(img, *a, wait=True, logo=False, **k):
-    p = subprocess.Popen([sys.executable, '-B', SERVER, '--disk', img, '--bind', '127.0.0.1', '--port', str(P), '--fpga-ip', '127.0.0.1', '--fpga-port', str(P + 1), '--web-port', str(W), '--view-port', str(V), *([] if logo else ['--logo']), *a],
+def start(img, *a, wait=True, logo=False, program=None, **k):
+    p = subprocess.Popen([sys.executable, '-B', program or SERVER, '--disk', img, '--bind', '127.0.0.1', '--port', str(P), '--fpga-ip', '127.0.0.1', '--fpga-port', str(P + 1), '--web-port', str(W), '--view-port', str(V), *([] if logo else ['--logo']), *a],
                          **{**dict(stdout=subprocess.DEVNULL, stderr=open(T + '/log', 'a')), **k}); L.append(p); e = time.monotonic() + 15
     while wait and p.poll() is None and time.monotonic() < e:
         try: web('/stat'); break
@@ -362,6 +362,21 @@ def discs():
     print(f'PASS disc changed {n["changes"]} times during {n["read"]} commands, 10 % lost, the disk at work: {F.cd_waits} waits, {W_[len(W_) // 2] * 1e3:.1f} ms a block')
 
 
+def answer(F, lba):
+    """the PC wants a sector of its disk: ms until it is here by the time stamps of the kernel, so that this program's own slowness does not count; None if it was kept from running while it asked"""
+    F.k.setsockopt(socket.SOL_SOCKET, 0x0400 if sys.platform == 'darwin' else 29, 1); F.rd_no += 1; F.miss += 1; t0 = time.time(); F.tx(1, 2, F.rd_no, lba, F.fl()); t1 = time.time(); again = t1 + 0.016; ms = None
+    while ms is None:
+        now = time.time(); assert now < t1 + 5, f'sector {lba} never came'
+        if now > again: F.tx(1, 2, F.rd_no, lba, F.fl()); again += 0.016
+        select.select([F.k], [], [], 0.0003)
+        for _ in range(256):
+            try: d, x, _, _ = F.k.recvmsg(2048, 64)
+            except BlockingIOError: break
+            F.hear(d)
+            if ms is None and d[4] == 6 and int.from_bytes(d[8:12], 'little') == lba & ~1: s, u = struct.unpack('<qi', x[0][2][:12]); ms = (s + u * 1e-6 - t0) * 1e3
+    return ms if t1 - t0 < 0.0001 else None
+
+
 def server(m, a, **k):
     """the server in this program: disk, link with its loop, CD-ROM drive"""
     d = m.Disk(a, os.path.splitext(a)[0] + '.cow'); l = m.Link(d, '127.0.0.1', '127.0.0.1', P, fpga_port=P + 1, **k); l.cd = m.Cdrom(l); m.say = lambda *x: open(T + '/log', 'a').write(' '.join(map(str, x)) + '\n'); t = threading.Thread(target=l.loop, daemon=True); t.start(); return l, t
@@ -390,13 +405,20 @@ def displaced():
 
 def slow():
     """an image on a disk that sleeps: the disk of the PC and web requests are served meanwhile, the command is carried out once although it is repeated all the time; an image that makes trouble; the end while it is being read"""
-    m = program(); F = Fpga(P); a = T + '/sl.img'; img, _ = image(a, 8, 24); l, t = server(m, a, preload=False); w = m.web(m.Pc(l), W); x = l.cd.insert(disc('s.iso', 900, 4)); assert not F.poll(0.4) and ready(F) == []; real = x.read; N = []; wait = [1.3]; T_ = []; S_ = []
+    F = Fpga(P); a = T + '/sl.img'; img, _ = image(a, 8, 24); w = T + '/slow.py'; T_ = []; A = disc('s.iso', 900, 4)
+    open(w, 'w').write(f'import sys, time; sys.path.insert(0, {os.path.dirname(SERVER)!r}); import ku5_atapi as a, ku5_server as s; r = a.Disc.read\ndef read(*x): time.sleep(0.8); return r(*x)\na.Disc.read = read; s.main()\n')
+    def work():
+        x = answer(F, R.randrange(16000)); F.mem.clear(); F.own.clear()
+        if x is not None: T_.append(x)
+    p = start(a, '--no-preload', '--cd', A, program=w); F.poll(1.2); ready(F); F.cds.clear(); assert F.cd(*READ(100, 8), work=work)[1] == blocks(4, 100, 8); stop(p); T_.sort(); n = len(T_)
+    assert n > 50 and T_[n // 2] < 1 and T_[n * 99 // 100] < 4 and T_[-1] < 40, f'the disk beside a slow CD: {n} sectors, median {T_[n // 2]:.2f}, 99 % {T_[n * 99 // 100]:.2f}, worst {T_[-1]:.2f} ms'
+    F.reset(); m = program(); N = []; wait = [1.3]; K = []; S_ = []; l, t = server(m, a, preload=False); w = m.web(m.Pc(l), W); x = l.cd.insert(A); assert not F.poll(0.4) and ready(F) == []; real = x.read
     def read(b, n): N.append(b); time.sleep(wait[0]); return real(b, n)
     def work():
-        s = R.randrange(16000); t0 = time.monotonic(); assert F.read(s) == img[512 * s:512 * s + 512]; T_.append(time.monotonic() - t0); F.mem.clear(); F.own.clear()
+        s = R.randrange(16000); assert F.read(s) == img[512 * s:512 * s + 512]; K.append(s); F.mem.clear(); F.own.clear()
     def look(): time.sleep(0.4); t0 = time.monotonic(); s = json.loads(web('/state')); S_.append((time.monotonic() - t0, s['cd']['disc']))
-    x.read = read; h = threading.Thread(target=look, daemon=True); h.start(); F.deaf = 1; q, d = F.cd(*READ(100, 8), work=work); assert q[0] == 0 and d == blocks(4, 100, 8); F.poll(0.1); T_.sort()
-    assert N == [100], f'read {len(N)} times: {N}'; assert len(T_) > 100 and T_[len(T_) // 2] < 0.01 and T_[-1] < 0.2, f'the disk beside a slow CD: {len(T_)} sectors, median {T_[len(T_) // 2] * 1e3:.1f}, worst {T_[-1] * 1e3:.1f} ms'; assert S_ and S_[0][0] < 0.5 and S_[0][1] == x.path, S_
+    x.read = read; h = threading.Thread(target=look, daemon=True); h.start(); F.deaf = 1; q, d = F.cd(*READ(100, 8), work=work); assert q[0] == 0 and d == blocks(4, 100, 8); F.poll(0.1)
+    assert N == [100], f'read {len(N)} times: {N}'; assert len(K) > 20, f'{len(K)} sectors of the disk in 1.3 s'; assert S_ and S_[0][0] < 0.5 and S_[0][1] == x.path, S_
     # an answer gets lost, then the cable is out for more than a second: still the same command, "no disc" is not left out
     y = l.cd.insert(disc('s2.iso', 900, 4)); F.deaf = 1; G = []
     def out():
@@ -407,7 +429,7 @@ def slow():
     def broken(b, n): raise ValueError('nobody expects this')
     x.read = broken; assert F.cd(*READ(300, 8))[0] == (2, 4, 0x44, 0); x.read = real; assert ready(F) == [] and F.cd(*READ(300, 8))[1] == blocks(4, 300, 8); x.read = broken; F.own.clear(); F.cds.clear(); assert F.read(CD + 4 * 700) == bytes(512); x.read = real
     x.read = read; wait[0] = 6; F.tx(0x21, 2, F.cd_no + 1, 0, 0, bytes(READ(500, 1)).ljust(12, b'\0') + struct.pack('<HH', 0xFFFE, F.med)); F.poll(0.1); t0 = time.monotonic(); l.close(t); l.disk.close(); l.cd.close(); w.shutdown(); w.server_close(); assert time.monotonic() - t0 < 4, 'the end waits for the image'; F.k.close()
-    print(f'PASS slow image: {len(T_)} sectors of the disk in the meantime, median {T_[len(T_) // 2] * 1e3:.1f} ms, worst {T_[-1] * 1e3:.1f} ms; the command carried out once')
+    print(f'PASS slow image: {n} sectors of the disk in the meantime, median {T_[n // 2]:.2f} ms, 99 % {T_[n * 99 // 100]:.2f} ms, worst {T_[-1]:.2f} ms; each command carried out once, any error answered')
 
 
 def two():
@@ -544,9 +566,9 @@ def numbers():
 
 
 def late():
-    """how long the PC waits for a sector while the image is sent: with a table of 24 MB (FAT32, nearly empty) in it, with web requests. Time stamps of the kernel, so that this program's own slowness does not count"""
+    """how long the PC waits for a sector while the image is sent: with a table of 24 MB (FAT32, nearly empty) in it, with web requests"""
     import array
-    a = T + '/l.img'; n = 9 << 20; half = 6 << 20; fs = 47000; t = array.array('I', bytes(fs * 512)); m = bytearray(512); b = bytearray(512); F = Fpga(P); F.k.setsockopt(socket.SOL_SOCKET, 0x0400 if sys.platform == 'darwin' else 29, 1)
+    a = T + '/l.img'; n = 9 << 20; half = 6 << 20; fs = 47000; t = array.array('I', bytes(fs * 512)); m = bytearray(512); b = bytearray(512); F = Fpga(P)
     for i in range(len(t) // 200): t[i] = 0x0FFFFFFF
     struct.pack_into('<BBBBBBBBII', m, 446, 0x80, 0, 0, 0, 12, 0, 0, 0, 63, half - 63); struct.pack_into('<BBBBBBBBII', m, 462, 0, 0, 0, 0, 0x83, 0, 0, 0, half, n - half); struct.pack_into('<HBHBHHBHHHII', b, 11, 512, 1, 32, 2, 0, 0, 0xF8, 0, 63, 255, 63, half - 63); struct.pack_into('<I', b, 36, fs); m[510:] = b[510:] = b'\x55\xaa'
     with open(a, 'wb') as f: f.truncate(n * 512); f.write(m); f.seek(63 * 512); f.write(b); f.seek(95 * 512); f.write(t.tobytes())
@@ -556,23 +578,18 @@ def late():
         while not stop_:
             try: web('/disk?lba=1000000&n=16384'); web('/stat'); time.sleep(0.02)
             except OSError: pass
-    h = threading.Thread(target=load, daemon=True); h.start(); want = None; again = 0; got = set(); e = time.monotonic() + 60
+    h = threading.Thread(target=load, daemon=True); h.start(); e = time.monotonic() + 60
     while len(W) < 500:
         assert time.monotonic() < e and p.poll() is None, f'{len(W)} answers in 60 s'
-        if want is None:
-            F.poll(R.random() * 0.006); want = R.randrange(half, n) & ~127
-            if want in got: want = None; continue
-            t0 = time.time(); F.rd_no += 1; F.miss += 1; F.tx(1, 2, F.rd_no, want, F.fl()); t1 = time.time(); again = t1 + 0.016
-        elif time.time() > again: F.tx(1, 2, F.rd_no, want, F.fl()); again += 0.016
-        select.select([F.k], [], [], 0.0003)
-        for _ in range(64):
-            try: d, x, _, _ = F.k.recvmsg(2048, 64)
-            except BlockingIOError: break
-            if d[4] == 6: got.add(int.from_bytes(d[8:12], 'little') & ~127)
-            if d[4] == 6 and int.from_bytes(d[8:12], 'little') == want:
-                s, u = struct.unpack('<qi', x[0][2][:12]); want = None
-                if t1 - t0 < 0.0001: W.append((s + u * 1e-6 - t0) * 1e3)                                      # (else this program was kept from running in between)
-            F.hear(d)
+        F.poll(R.random() * 0.006); want = R.randrange(half, n) & ~127
+        if want in F.mem: continue
+        x = answer(F, want)
+        if x is not None: W.append(x)
+    B = []
+    for _ in range(40):                                                                    # the place of the sector is taken by something else, and it is wanted again
+        want = R.randrange(half, n) & ~127; answer(F, want); F.poll(0.001); F.mem.clear(); F.own.clear(); x = answer(F, want)
+        if x is not None: B.append(x)
+    B.sort(); assert B[len(B) // 2] < 4, f'the same sector wanted again at once: {B[len(B) // 2]:.1f} ms'
     stop_.append(1); h.join(6); stop(p); F.k.close(); W.sort(); m = len(W); assert W[m // 2] < 1 and W[m * 99 // 100] < 4 and W[-1] < 40, f'median {W[m // 2]:.2f}, 99 % {W[m * 99 // 100]:.2f}, worst {W[-1]:.2f} ms'
     print(f'PASS answer for a wanted sector while the image is sent: median {W[m // 2]:.2f} ms, 99 % {W[m * 99 // 100]:.2f} ms, worst {W[-1]:.2f} ms ({F.piece >> 10} MB beside it)')
 
