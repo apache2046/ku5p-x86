@@ -280,7 +280,7 @@ package x86_k62_pkg;
     UOP_JMP_IND    = 7'd39,  // indirect jump / RET (target = src1)
     // Memory (LSU)
     UOP_LD         = 7'd40,  // integer load (8/16/32, zext/sext via subop)
-    UOP_ST         = 7'd41,  // integer store (8/16/32)
+    UOP_ST         = 7'd41,  // store. cc = 8: the data comes from the FPU (the PACK in front of it), up to 64 bits; cc = 15: only a probe of the address
     UOP_LD_FP      = 7'd42,  // load fp32/fp64/int32/int16/int64/fp80 -> ext80 in FP PRF
     UOP_SAHF       = 7'd43,  // load SF/ZF/AF/PF/CF from AH
     UOP_LAHF       = 7'd44,  // store SF/ZF/0/AF/0/PF/1/CF into AH
@@ -295,7 +295,7 @@ package x86_k62_pkg;
     UOP_FP_DIV     = 7'd52,  // a / b
     UOP_FP_SQRT    = 7'd53,  // sqrt(a)
     UOP_FP_CMP     = 7'd54,  // FCOM/FCOMP/FUCOM/FUCOMPP/FTST -> writes FPCC
-    UOP_FP_PACK    = 7'd55,  // convert ext80 -> fp32/fp64/int16/32/64/fp80 into int T0/T1
+    UOP_FP_PACK    = 7'd55,  // convert ext80 -> fp32/fp64/int16/32/64/fp80: data of the next store, or into an integer register (MOVD r32, mm)
     UOP_FP_FNSTSW  = 7'd56,  // read FP status word (TOP + FPCC + exc) -> int AX
     UOP_FP_FLDCW   = 7'd57,  // load 16-bit FPCW from int src1
     UOP_FP_FNSTCW  = 7'd58,  // store 16-bit FPCW into int dst
@@ -406,7 +406,7 @@ package x86_k62_pkg;
   typedef struct packed {
     logic [3:0] qtype;    // 4'd8 = generic ALU; else 0=BR,1=MUL,2=LD,3=FP0,4=NOP/SYS,5=ST,6=FPCW,7=FP1
     logic       has_rd;
-    logic       is_prd2;
+    logic       is_fpst;   // PACK whose result goes into the entry of the next store in the store queue: that entry must be free
     logic       is_cwp;    // allocates a control register: FLDCW or a segment load
     logic       is_ckpt;
     logic       is_seg;    // segment load: last uop of its dispatch group
@@ -417,7 +417,7 @@ package x86_k62_pkg;
     logic is_nop_l, is_fp_p1;
     m          = '0;
     m.has_rd   = (u.rd != REG_NONE);
-    m.is_prd2  = (u.op == UOP_FP_PACK) && (u.cc inside {4'd1, 4'd2, 4'd5});
+    m.is_fpst  = (u.op == UOP_FP_PACK) && (u.rd == REG_NONE);
     m.is_cwp   = (u.op == UOP_FP_FLDCW) || (u.op == UOP_SEGLD);
     m.is_ckpt  = u.is_branch || (u.op inside {UOP_CLD, UOP_STD});
     m.is_seg   = (u.op == UOP_SEGLD);
@@ -453,8 +453,6 @@ package x86_k62_pkg;
     logic                prs2_en;
     logic [PRF_BITS-1:0] prd;
     logic                prd_en;
-    logic [PRF_BITS-1:0] prd2;        // secondary int dst (T1) for 64-bit UOP_FP_PACK
-    logic                prd2_en;
     logic                rs1_hi8;
     logic                rs2_hi8;
     logic                rd_hi8;
@@ -543,14 +541,10 @@ package x86_k62_pkg;
     logic [FPCC_BITS-1:0] fpcc_dst;
     logic                 fp_writes_cc;
     logic [3:0]           fpcc;
-    // Optional integer writeback (FNSTSW / FP_PACK_LO / FP_PACK_HI)
+    // Optional integer writeback (FNSTSW, FCOMI, MOVD r32, mm)
     logic [PRF_BITS-1:0]  prd;
     logic                 prd_en;
     logic [31:0]          idata;
-    // Secondary integer writeback for 64-bit FP_PACK (writes T1 high dword)
-    logic [PRF_BITS-1:0]  prd2;
-    logic                 prd2_en;
-    logic [31:0]          idata2;
   } fp_cdb_t;
 
   // Branch resolution packet from Port 0 -> Frontend + Backend

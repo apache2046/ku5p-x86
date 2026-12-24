@@ -245,6 +245,15 @@ module x86_uop_dec #(
     return x;
   endfunction
 
+  // Store of a result of the FPU, up to 64 bits: the UOP_FP_PACK in front of it (without an integer register, no other store between them) delivers the data
+  function automatic dec_uop_t mk_st_fp(input width_t w, input logic use_ea_reg, input logic [31:0] off);
+    dec_uop_t x;
+    x    = mk_st(REG_NONE, 1'b0, w, use_ea_reg, REG_T2, off);
+    x.cc = 4'd8;
+    if (!use_ea_reg) x.imm = ea_disp + off;
+    return x;
+  endfunction
+
   // Build LEA into temp reg (cc[0]=1 -> 16-bit addr16 zero-extended EA wrap!)
   function automatic dec_uop_t mk_lea(input logic [3:0] dst);
     dec_uop_t x;
@@ -1062,20 +1071,15 @@ module x86_uop_dec #(
               u[0].fp_src2_en   = 1'b1; u[0].fp_src2_st = reg_f;
               u[0].fp_dst_en    = 1'b1; u[0].fp_dst_st  = rm; u[0].fp_pop = 2'd3;
               u_cnt             = 3'd1;
-            end else begin // MOVD r/m32, mm / MOVQ m64, mm: raw significand -> integer register(s) -> store(s)
+            end else begin // MOVD r/m32, mm / MOVQ m64, mm: raw significand -> integer register or store
               n = 3'd0;
               if (is_mem && need_lea) begin pre_v = 1'b1; pre_u = mk_lea(REG_T2); end
               u[n]              = mk_uop(UOP_FP_PACK, FU_FP);
-              u[n].cc           = op[0] ? 4'd5 : 4'd13; // low 64 bits -> T0 + T1 / low 32 bits -> rd (cc[3] = no second destination)
+              u[n].cc           = op[0] ? 4'd5 : 4'd13; // low 64 bits / low 32 bits
               u[n].fp_src1_en   = 1'b1; u[n].fp_src1_st = reg_f; u[n].fp_pop = 2'd3;
-              u[n].rd           = is_mem ? REG_T0 : {1'b0, rm}; n++;
+              u[n].rd           = is_mem ? REG_NONE : {1'b0, rm}; n++;
               if (is_mem) begin
-                u[n]            = mk_st(REG_T0, 1'b0, W32, need_lea, REG_T2, 32'd0); n++;
-                if (op[0]) begin
-                  u[n]          = mk_st(REG_T1, 1'b0, W32, need_lea, REG_T2, 32'd4);
-                  if (!need_lea) u[n].imm = ea_disp + 32'd4;
-                  n++;
-                end
+                u[n]            = mk_st_fp(op[0] ? W64 : W32, need_lea, 32'd0); n++;
               end
               u_cnt             = n;
             end
@@ -2178,9 +2182,8 @@ module x86_uop_dec #(
                   u[n].cc         = 4'd0; // fp32
                   u[n].fp_src1_en = 1'b1; u[n].fp_src1_st = 3'd0;
                   u[n].fp_pop     = reg_f[0] ? 2'd1 : 2'd0;
-                  u[n].rd         = REG_T0;
                   n++;
-                  u[n]            = mk_st(REG_T0, 1'b0, W32, (!SIMPLE_ONLY && need_lea), REG_T2, 32'd0);
+                  u[n]            = mk_st_fp(W32, !SIMPLE_ONLY && need_lea, 32'd0);
                   n++;
                   u_cnt           = n;
                 end
@@ -2426,35 +2429,29 @@ module x86_uop_dec #(
               n = 3'd0;
               if (!SIMPLE_ONLY && need_lea) begin pre_v = 1'b1; pre_u = mk_lea(REG_T2); end
               u[n] = mk_uop(UOP_FP_PACK, FU_FP); u[n].cc = 4'd3;
-              u[n].fp_src1_en = 1; u[n].fp_src1_st = 0; u[n].fp_pop = reg_f[0] ? 2'd1 : 2'd0; u[n].rd = REG_T0; n++;
-              u[n] = mk_st(REG_T0, 1'b0, W32, (!SIMPLE_ONLY && need_lea), REG_T2, 32'd0); n++;
+              u[n].fp_src1_en = 1; u[n].fp_src1_st = 0; u[n].fp_pop = reg_f[0] ? 2'd1 : 2'd0; n++;
+              u[n] = mk_st_fp(W32, !SIMPLE_ONLY && need_lea, 32'd0); n++;
               u_cnt = n;
-            end else if (!SIMPLE_ONLY && is_mem && reg_f == 3'd5) begin // FLD m80fp (3 LDs + 3 chained FP_MISC!)
-              u[0]            = mk_ld(REG_T0, W32, 1'b0, 1'b0, REG_NONE, 32'd0);
-              u[1]            = mk_ld(REG_T1, W32, 1'b0, 1'b0, REG_NONE, 32'd0); u[1].imm = ea_disp + 32'd4;
-              u[2]            = mk_ld(REG_T3, W16, 1'b0, 1'b0, REG_NONE, 32'd0); u[2].imm = ea_disp + 32'd8;
-              u[3]            = mk_uop(UOP_FP_MISC, FU_FP); u[3].cc = 4'd5; u[3].rs1 = REG_T0;
-              u[3].fp_dst_en  = 1'b1; u[3].fp_dst_tmp = 1'b1;
-              u[4]            = mk_uop(UOP_FP_MISC, FU_FP); u[4].cc = 4'd6; u[4].rs1 = REG_T1;
-              u[4].fp_src1_en = 1'b1; u[4].fp_src1_tmp = 1'b1; u[4].fp_dst_en = 1'b1; u[4].fp_dst_tmp = 1'b1;
-              u[5]            = mk_uop(UOP_FP_MISC, FU_FP); u[5].cc = 4'd7; u[5].rs1 = REG_T3;
-              u[5].fp_src1_en = 1'b1; u[5].fp_src1_tmp = 1'b1; u[5].fp_push = 1'b1;
-              u[5].fp_dst_en  = 1'b1; u[5].fp_dst_st = 3'd0;
-              u_cnt           = 3'd6;
+            end else if (!SIMPLE_ONLY && is_mem && reg_f == 3'd5) begin // FLD m80fp: significand (raw 64 bits) -> FP_T, sign and exponent -> T3, put together
+              u[0]            = mk_ld(REG_NONE, W32, 1'b0, 1'b0, REG_NONE, 32'd0);
+              u[0].op         = UOP_LD_FP; u[0].cc = 4'd5;
+              u[0].fp_dst_en  = 1'b1; u[0].fp_dst_tmp = 1'b1;
+              u[1]            = mk_ld(REG_T3, W16, 1'b0, 1'b0, REG_NONE, 32'd0); u[1].imm = ea_disp + 32'd8;
+              u[2]            = mk_uop(UOP_FP_MISC, FU_FP); u[2].cc = 4'd7; u[2].rs1 = REG_T3;
+              u[2].fp_src1_en = 1'b1; u[2].fp_src1_tmp = 1'b1; u[2].fp_push = 1'b1;
+              u[2].fp_dst_en  = 1'b1; u[2].fp_dst_st = 3'd0;
+              u_cnt           = 3'd3;
             end else if (!SIMPLE_ONLY && is_mem && reg_f == 3'd7) begin // FSTP m80fp
               n = 3'd0;
               if (need_lea) begin pre_v = 1'b1; pre_u = mk_lea(REG_T2); end
               u[n]            = mk_uop(UOP_FP_PACK, FU_FP);
-              u[n].cc         = 4'd5; // fp80_lo64 -> T0 (lo32) + T1 (hi32 via is_prd2)
-              u[n].fp_src1_en = 1'b1; u[n].fp_src1_st = 3'd0; u[n].rd = REG_T0; n++;
+              u[n].cc         = 4'd5; // significand
+              u[n].fp_src1_en = 1'b1; u[n].fp_src1_st = 3'd0; n++;
+              u[n]            = mk_st_fp(W64, need_lea, 32'd0); n++;
               u[n]            = mk_uop(UOP_FP_PACK, FU_FP);
-              u[n].cc         = 4'd6; // fp80_hi16 -> T3 + pop ST(0)
-              u[n].fp_src1_en = 1'b1; u[n].fp_src1_st = 3'd0; u[n].fp_pop = 2'd1; u[n].rd = REG_T3; n++;
-              u[n]            = mk_st(REG_T0, 1'b0, W32, need_lea, REG_T2, 32'd0); n++;
-              u[n]            = mk_st(REG_T1, 1'b0, W32, need_lea, REG_T2, 32'd4);
-              if (!need_lea) u[n].imm = ea_disp + 32'd4; n++;
-              u[n]            = mk_st(REG_T3, 1'b0, W16, need_lea, REG_T2, 32'd8);
-              if (!need_lea) u[n].imm = ea_disp + 32'd8; n++;
+              u[n].cc         = 4'd6; // sign and exponent; pop ST(0)
+              u[n].fp_src1_en = 1'b1; u[n].fp_src1_st = 3'd0; u[n].fp_pop = 2'd1; n++;
+              u[n]            = mk_st_fp(W16, need_lea, 32'd8); n++;
               u_cnt           = n;
             end else if (!SIMPLE_ONLY && !is_mem && modrm == 8'hE2) begin // FNCLEX
               u[0]  = mk_sys(SYS_FNCLEX, 3'd0, 3'd0, 1'b0, 16'd0);
@@ -2511,19 +2508,15 @@ module x86_uop_dec #(
                   u[0].fp_dst_en = 1'b1; u[0].fp_dst_st = 3'd0;
                   u_cnt          = 3'd1;
                 end
-                3'd2, 3'd3: if (!SIMPLE_ONLY) begin // FST / FSTP m64fp (writes T0=lo, T1=hi!)
+                3'd2, 3'd3: if (!SIMPLE_ONLY) begin // FST / FSTP m64fp
                   n = 3'd0;
                   if (need_lea) begin pre_v = 1'b1; pre_u = mk_lea(REG_T2); end
                   u[n]            = mk_uop(UOP_FP_PACK, FU_FP);
-                  u[n].cc         = 4'd1; // fp64 -> writes T0 (rd) and T1 (implicit prd2)
+                  u[n].cc         = 4'd1; // fp64
                   u[n].fp_src1_en = 1'b1; u[n].fp_src1_st = 3'd0;
                   u[n].fp_pop     = reg_f[0] ? 2'd1 : 2'd0;
-                  u[n].rd         = REG_T0;
                   n++;
-                  u[n]            = mk_st(REG_T0, 1'b0, W32, need_lea, REG_T2, 32'd0); n++;
-                  u[n]            = mk_st(REG_T1, 1'b0, W32, need_lea, REG_T2, 32'd4);
-                  if (!need_lea) u[n].imm = ea_disp + 32'd4;
-                  n++;
+                  u[n]            = mk_st_fp(W64, need_lea, 32'd0); n++;
                   u_cnt           = n;
                 end
                 3'd4: if (!SIMPLE_ONLY) begin // FRSTOR m94/108byte
@@ -2606,8 +2599,8 @@ module x86_uop_dec #(
               n = 3'd0;
               if (!SIMPLE_ONLY && need_lea) begin pre_v = 1'b1; pre_u = mk_lea(REG_T2); end
               u[n] = mk_uop(UOP_FP_PACK, FU_FP); u[n].cc = 4'd4;
-              u[n].fp_src1_en = 1; u[n].fp_src1_st = 0; u[n].fp_pop = reg_f[0] ? 2'd1 : 2'd0; u[n].rd = REG_T0; n++;
-              u[n] = mk_st(REG_T0, 1'b0, W16, (!SIMPLE_ONLY && need_lea), REG_T2, 32'd0); n++;
+              u[n].fp_src1_en = 1; u[n].fp_src1_st = 0; u[n].fp_pop = reg_f[0] ? 2'd1 : 2'd0; n++;
+              u[n] = mk_st_fp(W16, !SIMPLE_ONLY && need_lea, 32'd0); n++;
               u_cnt = n;
             end else if (is_mem && reg_f == 3'd5) begin // FILD m64int
               u[0]           = mk_uop(UOP_LD_FP, FU_LD);
@@ -2623,15 +2616,11 @@ module x86_uop_dec #(
               n = 3'd0;
               if (need_lea) begin pre_v = 1'b1; pre_u = mk_lea(REG_T2); end
               u[n]            = mk_uop(UOP_FP_PACK, FU_FP);
-              u[n].cc         = 4'd2; // int64 -> writes T0 (lo) and T1 (hi)
+              u[n].cc         = 4'd2; // int64
               u[n].fp_src1_en = 1'b1; u[n].fp_src1_st = 3'd0;
               u[n].fp_pop     = 2'd1;
-              u[n].rd         = REG_T0;
               n++;
-              u[n]            = mk_st(REG_T0, 1'b0, W32, need_lea, REG_T2, 32'd0); n++;
-              u[n]            = mk_st(REG_T1, 1'b0, W32, need_lea, REG_T2, 32'd4);
-              if (!need_lea) u[n].imm = ea_disp + 32'd4;
-              n++;
+              u[n]            = mk_st_fp(W64, need_lea, 32'd0); n++;
               u_cnt           = n;
             end else if (!SIMPLE_ONLY && is_mem && (reg_f == 3'd4 || reg_f == 3'd6)) begin // FBLD / FBSTP m80bcd
               u[0]  = mk_lea(REG_T0);

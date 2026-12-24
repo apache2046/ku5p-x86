@@ -93,7 +93,7 @@ def tasks(tier, py, tb, seed, jobs):
     cats = re.findall(r'^    "(\w+)":\s+\(gen_\w+,\s+(\d+)\)', open(SIM + '/fuzz_unicorn.py').read(), re.M); k = 1.5 if full else 0.15
     for i, (c, n) in enumerate(cats):
         for j, mode in enumerate(('plain', 'sys', 'tf')):
-            if mode == 'tf' and not full and c in ('tlb_storm', 'mem_conflict', 'smc_hot'): continue        # minutes a program
+            if mode == 'tf' and not full and c in ('tlb_storm', 'mem_conflict', 'smc_hot', 'fp_sq_fwd'): continue        # minutes a program
             n1 = max(2, round(int(n) * k * (0.15 if mode == 'tf' else 1))); step = max(2, n1 // (8 if full else 1))
             for p, s in enumerate(range(0, n1, step)): T.append(('random', f'{c}_{mode}_{p}', me + ['fuzz', c, mode, str(seed * 100 + i * 7000 + j * 2000 + s), str(min(step, n1 - s))], ''))
     n = 1200 if full else 60

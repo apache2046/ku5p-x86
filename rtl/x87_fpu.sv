@@ -6,7 +6,7 @@
 //     - Pipelined ext80 FADD / FSUB:  4 cycles latency, 1 op/cycle throughput
 //   Pipe 1 (MUL / DIV / SQRT / PACK -> fp_wb1):
 //     - Pipelined DSP48E2 ext80 FMUL: 4 cycles latency, 1 op/cycle throughput
-//     - Pipelined ext80 Pack (fp32/fp64/int64/int32): 3 cycles latency
+//     - Pack: normal numbers and zero to fp32/fp64, raw bits: 1 cycle; integers, subnormal and special numbers: 3 cycles
 //     - 100% Bit-Exact BRAM-LUT + DSP48E2 Goldschmidt FDIV (11c) & FSQRT (15c)
 //       with exact signed remainder correction (0 ULP error vs IEEE/x87 ext80!)
 // ============================================================================
@@ -52,8 +52,8 @@ module x87_fpu (
   input  logic                             req1_fp_writes_cc,
   input  logic [x86_k62_pkg::PRF_BITS-1:0] req1_prd,
   input  logic                             req1_prd_en,
-  input  logic [x86_k62_pkg::PRF_BITS-1:0] req1_prd2,
-  input  logic                             req1_prd2_en,
+  input  logic [x86_k62_pkg::SQ_BITS-1:0]  req1_sq,        // PACK without an integer register: the store that gets the result
+  input  logic                             req1_pks,       // ... is here (also if it is just being flushed): pure FF
   input  logic [1:0]                       req1_width,     // MMX element size
   input  logic                             req1_fnx,
   input  logic                             req1_use_imm,   // MMX shift by imm8
@@ -87,7 +87,15 @@ module x87_fpu (
   output logic [x86_k62_pkg::FPRF_BITS-1:0]fp_s1_fprd1,
   output x86_k62_pkg::fp_cdb_t             fp_wb0,
   output x86_k62_pkg::fp_cdb_t             fp_wb1,
-  output x86_k62_pkg::fp_cdb_t             fp_int1         // integer results of pipe 1 (FST, FIST, MOVD, MOVQ stores)
+  output x86_k62_pkg::fp_cdb_t             fp_int1,        // integer results of pipe 1 (MOVD r32, mm)
+  // Data for the store queue (FST, FIST, MOVD, MOVQ to memory), straight from a register; fps_ev: this store will have it in the clock after the next one
+  output logic                             fps_v,
+  output logic [x86_k62_pkg::ROB_BITS-1:0] fps_rob,
+  output logic [x86_k62_pkg::SQ_BITS-1:0]  fps_idx,
+  output logic                             fps_w64,        // 64 bits; otherwise the lower 32
+  output logic [63:0]                      fps_data,
+  output logic                             fps_ev_v,
+  output logic [x86_k62_pkg::SQ_BITS-1:0]  fps_ev_idx
 );
   import x86_k62_pkg::*;
 
@@ -297,9 +305,7 @@ module x87_fpu (
           UOP_FP_MISC: begin
             case (req0_cc[1:0])
               2'd0: misc_wb.fpcc  <= eval_fxam(f0_fa);                           // cc=4: FXAM
-              2'd1: misc_wb.fdata <= {48'd0, req0_int_old};                      // cc=5: FP80_LD_LO -> FP_T
-              2'd2: misc_wb.fdata <= {16'd0, req0_int_old, f0_fa[31:0]};         // cc=6: FP80_LD_MID -> FP_T
-              default: misc_wb.fdata <= {req0_int_old[15:0], f0_fa[63:0]};       // cc=7: FP80_LD_HI -> ST(0)
+              default: misc_wb.fdata <= {req0_int_old[15:0], f0_fa[63:0]};       // cc=7: FLD m80: sign and exponent, significand
             endcase
           end
           default: ;
@@ -410,8 +416,8 @@ module x87_fpu (
   always_ff @(posedge clk) begin
     if (rst) begin
       a1.valid <= 1'b0; a2.valid <= 1'b0;
-      add_wb.valid <= 1'b0; add_wb.prd_en <= 1'b0; add_wb.prd2_en <= 1'b0; add_wb.fp_writes_cc <= 1'b0;
-      add_wb.fpcc <= '0; add_wb.fpcc_dst <= '0; add_wb.prd <= '0; add_wb.idata <= '0; add_wb.prd2 <= '0; add_wb.idata2 <= '0;
+      add_wb.valid <= 1'b0; add_wb.prd_en <= 1'b0; add_wb.fp_writes_cc <= 1'b0;
+      add_wb.fpcc <= '0; add_wb.fpcc_dst <= '0; add_wb.prd <= '0; add_wb.idata <= '0;
     end else begin
       // Stage 1: classify + compare + parallel Far align / Close exact sub
       a1.valid   <= is_add_req && !(flush && rob_fl(flush_rng, req0_rob_idx));
@@ -520,8 +526,8 @@ module x87_fpu (
   always_ff @(posedge clk) begin
     if (rst) begin
       m1.valid <= 1'b0; m2.valid <= 1'b0;
-      mul_wb.valid <= 1'b0; mul_wb.prd_en <= 1'b0; mul_wb.prd2_en <= 1'b0; mul_wb.fp_writes_cc <= 1'b0;
-      mul_wb.fpcc <= '0; mul_wb.fpcc_dst <= '0; mul_wb.prd <= '0; mul_wb.idata <= '0; mul_wb.prd2 <= '0; mul_wb.idata2 <= '0;
+      mul_wb.valid <= 1'b0; mul_wb.prd_en <= 1'b0; mul_wb.fp_writes_cc <= 1'b0;
+      mul_wb.fpcc <= '0; mul_wb.fpcc_dst <= '0; mul_wb.prd <= '0; mul_wb.idata <= '0;
     end else begin
       // Stage 1: 12 single-cycle DSP48E2 22x16 multiplies + special cases
       m1.valid   <= is_mul_req && !(flush && rob_fl(flush_rng, req1_rob_idx));
@@ -814,8 +820,8 @@ module x87_fpu (
   always_ff @(posedge clk) begin
     if (rst) begin
       ds_st       <= DS_IDLE;
-      ds_wb.valid <= 1'b0; ds_wb.prd_en <= 1'b0; ds_wb.prd2_en <= 1'b0; ds_wb.fp_writes_cc <= 1'b0;
-      ds_wb.fpcc <= '0; ds_wb.fpcc_dst <= '0; ds_wb.prd <= '0; ds_wb.idata <= '0; ds_wb.prd2 <= '0; ds_wb.idata2 <= '0;
+      ds_wb.valid <= 1'b0; ds_wb.prd_en <= 1'b0; ds_wb.fp_writes_cc <= 1'b0;
+      ds_wb.fpcc <= '0; ds_wb.fpcc_dst <= '0; ds_wb.prd <= '0; ds_wb.idata <= '0;
       rc_ptr       <= 2'd0;
       ds_rc_hit_q       <= 1'b0;
       ds_rc_pend_q      <= 1'b0;
@@ -1277,7 +1283,7 @@ module x87_fpu (
   end
 
   // ==========================================================================
-  // PIPE 1 — UNIT 5: 3-Cycle Pipelined ext80 Pack (fp32/fp64/int16/32/64/fp80)
+  // PIPE 1 — UNIT 5: ext80 Pack (fp32/fp64/int16/32/64/fp80): 1 or 3 clocks
   // fmt[2:0]: 0=fp32, 1=fp64, 2=int64, 3=int32, 4=int16, 5=fp80_lo64, 6=fp80_hi16
   // ==========================================================================
   wire is_pack_req = req1_valid && (req1_op == UOP_FP_PACK);
@@ -1288,14 +1294,48 @@ module x87_fpu (
   logic signed [16:0]   pk1_e_unb, pk1_e_biased;
   logic [6:0]           pk1_rsh_int, pk1_rsh_fp;
   logic [ROB_BITS-1:0]  pk1_rob, pk2_rob;
-  logic [PRF_BITS-1:0]  pk1_prd, pk1_prd2, pk2_prd, pk2_prd2;
-  logic                 pk1_prd_en, pk1_prd2_en, pk2_prd_en, pk2_prd2_en;
+  logic [PRF_BITS-1:0]  pk1_prd, pk2_prd;
+  logic                 pk1_prd_en, pk2_prd_en;
+  logic [SQ_BITS-1:0]   pk1_sq, pk2_sq;
+  logic                 pk1_w64, pk2_w64;
+  wire                  pk0_w64 = (req1_cc inside {4'd1, 4'd2, 4'd5});
 
   logic                 pk2_spec, pk2_sgn, pk2_subnorm;
   logic [63:0]          pk2_sval, pk2_mag;
   logic signed [16:0]   pk2_eb;
   logic                 pk2_odd, pk2_g, pk2_st;
-  fp_cdb_t              pack_wb;
+  // Output register: for an integer register (pko_int) or for the store queue
+  logic                 pko_v, pko_int, pko_w64;
+  logic [ROB_BITS-1:0]  pko_rob;
+  logic [PRF_BITS-1:0]  pko_prd;
+  logic [SQ_BITS-1:0]   pko_sq;
+  logic [63:0]          pko_data;
+
+  // One clock for what is stored most: fp32 and fp64 numbers that stay normal, zero, and raw bits. Sign, exponent and fraction side by side are one number that
+  // rounding up increments (a carry out of the fraction makes the next power of two, or infinity); fp32 stands in the upper half, above ones that pass the
+  // carry on. Everything else, and an operation that would come out together with one from the last stage below, takes the three stages.
+  logic        pf_ok;
+  logic [63:0] pf_res;
+  always_comb begin
+    logic        s, fd, fs, zero, g, st, inc;
+    logic [14:0] x;
+    logic [63:0] m, a, r;
+    s    = f1_fa[79]; x = f1_fa[78:64]; m = f1_fa[63:0];
+    fd   = (req1_cc[2:0] == 3'd1);
+    fs   = (req1_cc[2:0] == 3'd0);
+    zero = (x == 15'd0) && (m == 64'd0);
+    g    = fd ? m[10] : m[39];
+    st   = fd ? (|m[9:0]) : (|m[38:0]);
+    inc  = (fd || fs) && ((rc1_mode == 2'd0) ? (g && (st || (fd ? m[11] : m[40]))) :
+                          (rc1_mode == 2'd1) ? (s && (g || st)) : (rc1_mode == 2'd2) ? (!s && (g || st)) : 1'b0);
+    a    = fd ? {s, x[14], x[9:0], m[62:11]} : fs ? {s, x[14], x[6:0], m[62:40], 32'hFFFF_FFFF} : req1_cc[1] ? {48'd0, s, x} : m;
+    r    = a + {63'd0, inc};
+    if (zero && (fd || fs)) r[62:0] = 63'd0;
+    pf_res = {fs ? 32'd0 : r[63:32], fs ? {r[63:32]} : r[31:0]};
+    pf_ok  = fd ? (zero || ((x[13:10] == {4{!x[14]}}) && (x[9:0] != {10{x[14]}}))) :      // biased exponent 1..2046
+             fs ? (zero || ((x[13:7]  == {7{!x[14]}}) && (x[6:0] != {7{x[14]}}))) :       // ... 1..254
+             (req1_cc[2:0] inside {3'd5, 3'd6});
+  end
 
   // Stage 1 pre-compute exponent & shift amounts (uses local bypassed f1_fa!)
   wire signed [16:0] pk0_e_unb    = $signed({2'b0, f1_fa[78:64]}) - 17'sd16383;
@@ -1438,32 +1478,32 @@ module x87_fpu (
 
   always_ff @(posedge clk) begin
     if (rst) begin
-      pk1_valid <= 1'b0; pk2_valid <= 1'b0; pack_wb <= '0;
+      pk1_valid <= 1'b0; pk2_valid <= 1'b0; pko_v <= 1'b0;
     end else begin
-      pk1_valid    <= is_pack_req && !(flush && rob_fl(flush_rng, req1_rob_idx));
+      pk1_valid    <= is_pack_req && !(pf_ok && !pk2_valid) && !(flush && rob_fl(flush_rng, req1_rob_idx));
       pk1_fmt      <= req1_cc[2:0]; pk1_rc <= rc1_mode; pk1_val <= f1_fa;
       pk1_e_unb    <= pk0_e_unb;    pk1_e_biased <= pk0_e_biased;
       pk1_rsh_int  <= pk0_rsh_int;  pk1_rsh_fp   <= pk0_rsh_fp;
       pk1_rob      <= req1_rob_idx;
       pk1_prd     <= req1_prd;  pk1_prd_en  <= req1_prd_en;
-      pk1_prd2    <= req1_prd2; pk1_prd2_en <= req1_prd2_en;
+      pk1_sq      <= req1_sq;   pk1_w64     <= pk0_w64;
 
       pk2_valid   <= pk1_valid && !(flush && rob_fl(flush_rng, pk1_rob));
       pk2_fmt     <= pk1_fmt; pk2_rc <= pk1_rc; pk2_rob <= pk1_rob;
       pk2_prd     <= pk1_prd;  pk2_prd_en  <= pk1_prd_en;
-      pk2_prd2    <= pk1_prd2; pk2_prd2_en <= pk1_prd2_en;
+      pk2_sq      <= pk1_sq;   pk2_w64     <= pk1_w64;
       pk2_spec    <= p2_spec;  pk2_sgn     <= pk1_val[79];
       pk2_subnorm <= p2_subnorm; pk2_sval  <= p2_sval;
       pk2_mag     <= p2_mag;   pk2_eb      <= p2_eb;
       pk2_odd     <= p2_odd;   pk2_g       <= p2_g; pk2_st <= p2_st;
 
-      pack_wb <= '0;
-      if (pk2_valid && !(flush && rob_fl(flush_rng, pk2_rob))) begin
-        pack_wb.valid   <= 1'b1;
-        pack_wb.rob_idx <= pk2_rob;
-        pack_wb.prd     <= pk2_prd;  pack_wb.prd_en  <= pk2_prd_en;  pack_wb.idata  <= p3_res[31:0];
-        pack_wb.prd2    <= pk2_prd2; pack_wb.prd2_en <= pk2_prd2_en; pack_wb.idata2 <= p3_res[63:32];
-      end
+      pko_v    <= pk2_valid ? !(flush && rob_fl(flush_rng, pk2_rob)) : (is_pack_req && pf_ok && !(flush && rob_fl(flush_rng, req1_rob_idx)));
+      pko_int  <= pk2_valid ? pk2_prd_en : req1_prd_en;
+      pko_rob  <= pk2_valid ? pk2_rob : req1_rob_idx;
+      pko_prd  <= pk2_valid ? pk2_prd : req1_prd;
+      pko_sq   <= pk2_valid ? pk2_sq  : req1_sq;
+      pko_w64  <= pk2_valid ? pk2_w64 : pk0_w64;
+      pko_data <= pk2_valid ? p3_res  : pf_res;
     end
   end
 
@@ -1487,8 +1527,24 @@ module x87_fpu (
   assign wb0_stall = (wb0_cnt >= 3'd2);
   assign wb1_stall = (wb1_cnt >= 3'd2);
   assign fp0_int_pend = (misc_wb.valid && misc_wb.prd_en) || (wb0_cnt != 3'd0);
-  assign fp1_int_pend = {3'd0, pk1_valid} + {3'd0, pk2_valid} + {3'd0, pack_wb.valid};
-  assign fp_int1      = pack_wb;
+  assign fp1_int_pend = {3'd0, pk1_valid && pk1_prd_en} + {3'd0, pk2_valid && pk2_prd_en} + {3'd0, pko_v && pko_int};
+  always_comb begin
+    fp_int1         = '0;
+    fp_int1.valid   = pko_v && pko_int;
+    fp_int1.rob_idx = pko_rob;
+    fp_int1.prd     = pko_prd;
+    fp_int1.prd_en  = 1'b1;
+    fp_int1.idata   = pko_data[31:0];
+  end
+  assign fps_v        = pko_v && !pko_int;
+  assign fps_rob      = pko_rob;
+  assign fps_idx      = pko_sq;
+  assign fps_w64      = pko_w64;
+  assign fps_data     = pko_data;
+  // (the operation in the first stage is announced before it is known whether its number needs three stages; then it is announced again from the last one. One
+  // LUT behind flip-flops: on its way to the loads that wait, it has to be compared with their stores yet)
+  assign fps_ev_v     = pk2_valid ? !pk2_prd_en : req1_pks;
+  assign fps_ev_idx   = pk2_valid ? pk2_sq : req1_sq;
 
   // Pure-FF early wakeup & next-cycle EX->EX bypass tags (0 LUTs on FADD/FMUL!)
   wire wb0_next_empty = ((wb0_cnt == 3'd0) && !(add_wb.valid && misc_wb.valid)) ||

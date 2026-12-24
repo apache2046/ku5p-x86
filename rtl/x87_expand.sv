@@ -22,6 +22,7 @@ module x87_expand (
   input  logic [x86_k62_pkg::FPRF_BITS-1:0] in_fprd,
   output logic        busy,      // pure FF: 1 while slow path occupied
   output logic        out_valid,
+  output logic        out_fast,  // the number that came in the last clock is here already (fast path): pure FF
   output logic [79:0] out_ext80,
   output logic [x86_k62_pkg::ROB_BITS-1:0]  out_rob,
   output logic [x86_k62_pkg::FPRF_BITS-1:0] out_fprd
@@ -121,13 +122,14 @@ module x87_expand (
   end
 
   // Pure-FF output registers (ZERO synchronous reset on out_ext80_q -> kills /R path!)
-  logic                 out_v_q;
+  logic                 out_v_q, out_fast_q;
   logic [79:0]          out_ext80_q;
   logic [ROB_BITS-1:0]  out_rob_q;
   logic [FPRF_BITS-1:0] out_fprd_q;
 
   assign busy      = s0_v || s1_v;
   assign out_valid = out_v_q;
+  assign out_fast  = out_fast_q;
   assign out_ext80 = out_ext80_q;
   assign out_rob   = out_rob_q;
   assign out_fprd  = out_fprd_q;
@@ -137,6 +139,7 @@ module x87_expand (
       s0_v    <= 1'b0;
       s1_v    <= 1'b0;
       out_v_q <= 1'b0;
+      out_fast_q <= 1'b0;
     end else begin
       logic s0_alive, s1_alive;
       s0_alive = s0_v && !(flush && rob_fl(flush_rng, s0_rob));
@@ -144,6 +147,7 @@ module x87_expand (
 
       // Pure-FF s1_alive priority + 0-CE unconditional s0_*/s1_* capture!
       out_v_q       <= s1_alive || fast_go;
+      out_fast_q    <= fast_go && !s1_alive;
       out_ext80_q   <= s1_alive ? s1_res_c : fast_ext80;
       out_rob_q     <= s1_alive ? s1_rob   : in_rob;
       out_fprd_q    <= s1_alive ? s1_fprd  : in_fprd;

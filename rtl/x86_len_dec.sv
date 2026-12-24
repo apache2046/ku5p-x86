@@ -198,9 +198,9 @@ module x86_len_dec #(
         8'b1111_????:        is_multi_uop = (mod != 2'b11);
         8'h71, 8'h72, 8'h73: imm_len = 3'd1; // shift by imm8
         8'h77: begin end                     // EMMS
-        8'h7E, 8'h7F: begin                  // MOVD r/m32, mm / MOVQ mm/m64, mm (store: pack + 1..2 stores, + LEA for base+index)
+        8'h7E, 8'h7F: begin                  // MOVD r/m32, mm / MOVQ mm/m64, mm (store: pack + store, + LEA for base+index)
           is_multi_uop = (mod != 2'b11);
-          is_serial    = (mod != 2'b11);
+          is_serial    = (mod != 2'b11) && (rm == 3'd4) && (sib[5:3] != 3'd4);
         end
         default: begin // Undefined 0F xx -> #UD (slot 0 serial only!)
           is_multi_uop = 1'b1;
@@ -375,12 +375,12 @@ module x86_len_dec #(
             is_serial = 1'b1;
           end else if (mod != 2'b11) begin
             is_multi_uop = 1'b1;
-            // FST/FSTP m64, FLD/FSTP m80, FISTP m64, FLDCW, FNSTCW, FNSTSW m16, env/save, SIB stores take >2 uops
+            // FLD/FSTP m80, FLDCW, FNSTCW, FNSTSW m16, env/save, SIB stores take >2 uops
             if ((op == 8'hD9 && (reg_f >= 3'd4)) ||
                 (op == 8'hDB && (reg_f == 3'd5 || reg_f == 3'd7)) ||
-                (op == 8'hDD && (reg_f == 3'd2 || reg_f == 3'd3 || reg_f >= 3'd4)) ||
-                (op == 8'hDF && (reg_f == 3'd7 || reg_f == 3'd4 || reg_f == 3'd6)) ||
-                ((op == 8'hD9 || op == 8'hDB || op == 8'hDF) && (reg_f == 3'd2 || reg_f == 3'd3) && rm == 3'd4 && sib[5:3] != 3'd4))
+                (op == 8'hDD && reg_f >= 3'd4) ||
+                (op == 8'hDF && (reg_f == 3'd4 || reg_f == 3'd6)) ||
+                (op[0] && (reg_f == 3'd2 || reg_f == 3'd3 || (op == 8'hDF && reg_f == 3'd7)) && rm == 3'd4 && sib[5:3] != 3'd4))
               is_serial = 1'b1;
           end else begin
             // Register x87 ops are mostly 1 uop; FNINIT/FNCLEX, FXTRACT/transcendentals, and i686 FCMOVcc/FCOMI* (2 uops, Lane 0 only) are serial
