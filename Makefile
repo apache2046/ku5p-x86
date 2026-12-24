@@ -148,6 +148,7 @@ link-4:
 # (single races, found by a review; the real PHY module at 1000 and 100 Mbit/s)
 link-5:
 	for t in ack wake late abort again reset look old disk; do sim/tb_link_rev $$t || exit 1; done
+	sim/tb_link_rev full 512
 	sim/tb_link_phy
 
 # The virtual keyboard and mouse at the keyboard controller, as programs see them at the ports 60h and 64h (tb_vhid: tests, seed=N); the second build has the times of the board

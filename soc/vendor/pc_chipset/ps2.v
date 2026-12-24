@@ -449,7 +449,8 @@ reg status_inputbufferfull;
 always @(posedge clk) begin
     if(rst_n == 1'b0)                                       status_inputbufferfull <= 1'b0;
     else if(write_to_keyb || write_to_mouse)                status_inputbufferfull <= 1'b1;
-    else if(input_write_done && status_outputbufferfull)    status_inputbufferfull <= 1'b0;
+    else if(input_write_done && (status_outputbufferfull || (input_for_mouse? disable_mouse : disable_keyboard)))
+                                                            status_inputbufferfull <= 1'b0;  // (closed before the answer: none comes, and a program that waits for this bit would wait for ever)
 end
 
 // Track when write to device is complete

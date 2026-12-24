@@ -1,11 +1,11 @@
-"""colorshd.py [again]: COLORS on the board against what a monitor must get, bit by bit: every dot of every mode; how many are exact, and the error of each colour"""
-import os; os.chdir('/tmp/ku5/board/')
+"""colorshd.py [again] [hold=1200]: COLORS on the board against what a monitor must get, bit by bit: every dot of every mode; how many are exact, and the error of each colour"""
+import os, labpath; labpath.cd('board')
 import re, subprocess, sys, time, numpy as np
-W = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/'; O = W + '.build/lab/hdmi/colors.rgb'
+W = labpath.W + '/'; HOLD = next((int(a[5:]) for a in sys.argv if a.startswith('hold=')), 1200); O = W + '.build/lab/hdmi/colors.rgb'
 if 'again' not in sys.argv:
     import run
     from bd import B
-    b = B(); b.key('Escape', delay=2); p = subprocess.Popen([W + '.build/bin/uvcrgb', 'rec', O, '24']); run.start('d:\\colors 1200 d:\\colors.txt', b); p.wait(); time.sleep(1); print(b.snap('q5.png')); subprocess.run([sys.executable, '-B', 'gfile.py', 'COLORS.TXT', '--to', 'resapps'], capture_output=True)
+    b = B(); b.key('Escape', delay=2); p = subprocess.Popen([W + '.build/bin/uvcrgb', 'rec', O, str(14 + 8 * (HOLD + 100) // 1000)]); run.start(f'd:\\colors {HOLD} d:\\colors.txt', b); p.wait(); time.sleep(1); print(b.snap('q5.png')); subprocess.run([sys.executable, '-B', 'gfile.py', 'COLORS.TXT', '--to', 'resapps'], capture_output=True)
 M = [(int(a), int(b), int(c), int(g, 16)) for a, b, c, g in re.findall(r'^(\d+)x(\d+)x(\d+): green mask (\w+)', open('resapps/COLORS.TXT').read(), re.M)]; print(len(M), 'modes')
 def want(w, h, b, gm):
     y, x = np.mgrid[0:h, 0:w]
@@ -24,5 +24,6 @@ for w, h, b, gm in M:
     for i in S:
         q = np.asarray(a[i])[y:y + H, x:x + W_].astype(int); d = np.abs(q - e); s = float((d.max(2) == 0).mean()); m = d.max((0, 1)).tolist(); near = float((d.max(2) <= 8).mean())
         if best is None or near > best[0]: best = (near, s, m, i)
+    if best is None: print(f'{w}x{h}x{b}: no picture of this mode was recorded  <--'); bad += 1; continue
     ok = best[1] == 1.0; bad += not ok; print(f'{w}x{h}x{b}: {100 * best[1]:.2f} % of the dots exact, largest error red {best[2][0]}, green {best[2][1]}, blue {best[2][2]} (of 255), within 8: {100 * best[0]:.1f} %', '' if ok else '  <--')
 print('ALL EXACT' if not bad else f'{bad} modes not exact')

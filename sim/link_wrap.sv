@@ -1,5 +1,5 @@
 // link_wrap.sv — unit test top: ku5_link and ku5p_ddr4_bridge at one memory controller (tb_link.cpp)
-module link_wrap #(parameter int RETRY = 25000) (
+module link_wrap #(parameter int RETRY = 25000, parameter int QB = 9) (
   input  logic soc_clk, soc_rst, ui_clk, ui_rst, init_calib_complete, gmii_clk, gmii_rst,
   output logic [27:0] disk_sectors,
   input  logic blk_rd_req, blk_wr_req, input logic [27:0] blk_lba, output logic blk_buf_we, output logic [6:0] blk_buf_waddr, output logic [31:0] blk_buf_wdata,
@@ -22,7 +22,7 @@ module link_wrap #(parameter int RETRY = 25000) (
   logic k_valid, k_wr, k_ready, kd_valid; logic [25:0] k_addr; logic [255:0] k_data, kd_data;
   logic v_rst, vw_ready, vq_ready, vd_valid; logic [255:0] vd_data;
   logic [7:0] n_ok, n_tx, n_again8, n_crc8, n_drop8;
-  ku5_link #(.RETRY(RETRY)) u_link (.*, .mem_ready(init_calib_complete));
+  ku5_link #(.RETRY(RETRY), .QB(QB)) u_link (.*, .mem_ready(init_calib_complete));
   ku5p_ddr4_bridge u_br (.*, .ram_pipe_en(1'b1), .vw_valid(1'b0), .vw_addr(20'd0), .vw_data(256'd0), .vw_be(32'd0), .vq_valid(1'b0), .vq_addr(20'd0));
   assign q_tail = u_link.u_store.q_tail;
   assign q_head = u_link.u_store.q_head;

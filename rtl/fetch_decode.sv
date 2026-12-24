@@ -26,7 +26,9 @@ endmodule
 
 module fetch_decode #(
   parameter bit SYS_MODE_CONST = 1'b0,
-  parameter bit SYS_MODE_VAL   = 1'b0
+  parameter bit SYS_MODE_VAL   = 1'b0,
+  parameter bit UC_DIRECT      = 1'b1    // lines of the micro-op cache go from F2 into the micro-op queue without the D2b register: a clock less after every redirect
+                                         // (0: through D2b as before; the condition of the F1 request is the new one in both cases)
 ) (
   input  logic                             clk,
   input  logic                             rst,
@@ -1404,6 +1406,38 @@ module fetch_decode #(
   // Last chunk fetch_pc (for false_ftb_trunc clear) from circular cm_tail
   wire [31:0] last_cm_fpc = cm[cm_tail - 2'd1].fetch_pc;
 
+  // What enters the micro-op queue in this clock: a line of the micro-op cache (F2) or a group of the decoder (D2b). The two never meet: F1 takes no line while the
+  // decoder has something in D2b (uc_fill_busy).
+  // The late answers of the predictor pass one LUT on this way: the target is given to every micro-op of the line (only the branch at its end looks at it, if it is
+  // predicted as taken), and the direction, the last one of all, switches off pred_taken in uq_din.
+  wire        uq_from_f2 = UC_DIRECT && uc_f2_valid;
+  wire  [2:0] uq_push_n  = uq_from_f2 ? uc_f2_cnt : d3_stall ? 3'd0 : d3_n;
+  dec_uop_t   uq_push_u [0:3];
+  always_comb begin
+    for (int k = 0; k < 4; k++) begin
+      uq_push_u[k] = uq_from_f2 ? uc_f2_u[k] : d3_push_u[k];
+      if (uq_from_f2) begin
+        if (uc_f2_u[k].is_branch) uq_push_u[k].pred_br_tag = bpu_d_br_tag;
+        uq_push_u[k].pred_taken  = uc_f2_u[k].is_branch && uc_f2_u[k].is_last_uop && uc_f2_has_br;
+        uq_push_u[k].pred_target = bpu_d_tgt_taken;
+      end
+    end
+  end
+  logic       uq_dir;
+  (* dont_touch = "true" *) by_dir u_dir_uq (.dir_known(bpu_d_dir_known), .dir_val(bpu_d_dir_val), .dir_cnt(bpu_d_dir_cnt), .if_tkn(1'b1), .if_not(!uq_from_f2), .y(uq_dir));
+  function automatic dec_uop_t uq_din(input dec_uop_t u, input logic dir);
+    uq_din            = u;
+    uq_din.pred_taken = u.pred_taken && dir;
+  endfunction
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst && !redirect_valid) begin
+    if (uq_from_f2 && (d3_n != 3'd0)) $fatal(1, "fetch: a line of the micro-op cache while D2b is not empty");
+    if ({2'b0, uq_push_n} > uq_free) $fatal(1, "fetch: the micro-op queue overflows");
+    if (uc_f2_valid && d3_stall) $fatal(1, "fetch: a line of the micro-op cache is lost");
+    if (uq_from_f2 && uc_f2_has_br && ((uq_dir != bpu_d_pred_taken) || (uq_dir && (bpu_d_tgt_taken != bpu_d_pred_target)))) $fatal(1, "fetch: the micro-op queue gets another prediction than the fetch follows");
+  end
+`endif
+
   // Helper for cross-cycle macro-fusion in uop_cache line builder (16-bit fuse_imm!)
   function automatic logic is_fusable_alu(input dec_uop_t x);
     logic imm_ok;
@@ -1478,8 +1512,9 @@ module fetch_decode #(
   wire dec_want_uc    = !uc_mode_q && (f1_came_from_taken_q || dec_pipe_empty) && uc_f1_hit_eff;
 
   // Decouple UC BRAM read enable from uc_bpu_override & redirect_valid (harmless unused read on override!)
+  // Asked for with room for this line and for the one in F2, so nothing waits in front of the queue. (UC_DIRECT = 0: a line in D2b leaves it before the next one comes.)
   wire uc_f1_raw_req   = !rst && !redirect_valid && !uc_fill_busy &&
-                         uc_mode_q && uc_f1_hit_eff && (uq_cnt <= 5'd6);
+                         uc_mode_q && uc_f1_hit_eff && (uq_cnt <= (uc_f2_valid ? 5'(UQ_SIZE - 8) : 5'(UQ_SIZE - 4)));
   // A UC miss may start its L1I fetch while the last DEC line is still draining into the UC (saves 3-4 cycles per miss)
   // (stale: the arrays must be read again; the fetch waits one clock)
   wire uc_f1_raw_miss  = !rst && !redirect_valid && uc_mode_q && !uc_f1_hit_eff && !uc_f1_stale;
@@ -1865,7 +1900,7 @@ module fetch_decode #(
         logic [2:0] push_now;
         logic [3:0] next_uh;
         logic [1:0] n_hi, n_hi_p1, n_lo;
-        push_now = d3_stall ? 3'd0 : d3_n;
+        push_now = uq_push_n;
         next_uh  = uq_head + {2'b0, uq_pop_cnt};
         n_hi     = next_uh[3:2];
         n_hi_p1  = n_hi + 2'd1;
@@ -1885,9 +1920,10 @@ module fetch_decode #(
 
       // ---- 2. UC_F2 / D2a -> D2b Latch (`uc_f2_valid` and `d2_p0.valid` mutually exclusive!) ----
       if (uc_f2_valid) begin
-        for (int k = 0; k < 4; k++) d3_u[k] <= uc_f2_u[k];
-        d3_n        <= uc_f2_cnt;
-        d3_br_valid <= uc_f2_has_br;
+        // (UC_DIRECT: only the prediction, for the target that is kept in the line)
+        if (!UC_DIRECT) for (int k = 0; k < 4; k++) d3_u[k] <= uc_f2_u[k];
+        d3_n        <= UC_DIRECT ? 3'd0 : uc_f2_cnt;
+        d3_br_valid <= !UC_DIRECT && uc_f2_has_br;
         d3_bpu_tkn  <= bpu_d_pred_taken;
         d3_bpu_tgt  <= bpu_d_pred_target;
         d3_bpu_tag  <= bpu_d_br_tag;
@@ -2411,7 +2447,7 @@ module fetch_decode #(
 
   // Dedicated reset-free 4-bank 1R1W LUTRAM write block for Uop Queue (`uq_b0..b3`) + 4-bank `uq_meta_b0..b3`
   always_ff @(posedge clk) begin
-    if (!rst && !redirect_valid && !d3_stall && (d3_n != 3'd0)) begin
+    if (!rst && !redirect_valid && (uq_push_n != 3'd0)) begin
       logic [1:0] ut_hi, ut_hi_p1, ut_lo, l0, l1, l2, l3;
       logic [1:0] wa0, wa1, wa2;
       ut_hi    = uq_tail[3:2];
@@ -2424,21 +2460,21 @@ module fetch_decode #(
       wa0      = (2'd0 < ut_lo) ? ut_hi_p1 : ut_hi;
       wa1      = (2'd1 < ut_lo) ? ut_hi_p1 : ut_hi;
       wa2      = (2'd2 < ut_lo) ? ut_hi_p1 : ut_hi;
-      if ({1'b0, l0} < d3_n) begin
-        uq_b0[wa0]      <= d3_push_u[l0];
-        uq_meta_b0[wa0] <= calc_uq_meta(d3_push_u[l0]);
+      if ({1'b0, l0} < uq_push_n) begin
+        uq_b0[wa0]      <= uq_din(uq_push_u[l0], uq_dir);
+        uq_meta_b0[wa0] <= calc_uq_meta(uq_push_u[l0]);
       end
-      if ({1'b0, l1} < d3_n) begin
-        uq_b1[wa1]      <= d3_push_u[l1];
-        uq_meta_b1[wa1] <= calc_uq_meta(d3_push_u[l1]);
+      if ({1'b0, l1} < uq_push_n) begin
+        uq_b1[wa1]      <= uq_din(uq_push_u[l1], uq_dir);
+        uq_meta_b1[wa1] <= calc_uq_meta(uq_push_u[l1]);
       end
-      if ({1'b0, l2} < d3_n) begin
-        uq_b2[wa2]      <= d3_push_u[l2];
-        uq_meta_b2[wa2] <= calc_uq_meta(d3_push_u[l2]);
+      if ({1'b0, l2} < uq_push_n) begin
+        uq_b2[wa2]      <= uq_din(uq_push_u[l2], uq_dir);
+        uq_meta_b2[wa2] <= calc_uq_meta(uq_push_u[l2]);
       end
-      if ({1'b0, l3} < d3_n) begin
-        uq_b3[ut_hi]      <= d3_push_u[l3];
-        uq_meta_b3[ut_hi] <= calc_uq_meta(d3_push_u[l3]);
+      if ({1'b0, l3} < uq_push_n) begin
+        uq_b3[ut_hi]      <= uq_din(uq_push_u[l3], uq_dir);
+        uq_meta_b3[ut_hi] <= calc_uq_meta(uq_push_u[l3]);
       end
     end
   end

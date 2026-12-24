@@ -353,6 +353,64 @@ PROBES = [
     .end:
     """),
 
+    ("u_ind_ctx", 1320, "cyc/jump", """
+        ; Interpreter with one dispatch jump: the same 14 operations behind two different ones. For six jumps of each run the tables of targets see two contexts with
+        ; the same index and different tags in the first table (they took turns there and never got an entry in the second one)
+        mov edi, 40
+        xor ebx, ebx
+        mov esi, .prog
+    .disp:
+        movzx eax, byte [esi]
+        inc esi
+        jmp [.tab + eax*4]
+        align 32, nop
+    .h0:
+        add ebx, 1
+        jmp .disp
+        align 16, nop
+    .h1:
+        xor ebx, 2
+        jmp .disp
+        align 16, nop
+    .h2:
+        add ebx, 5
+        jmp .disp
+        align 16, nop
+    .h3:
+        xor ebx, 9
+        jmp .disp
+        align 16, nop
+    .h4:
+        add ebx, 17
+        jmp .disp
+        align 16, nop
+    .h5:
+        xor ebx, 33
+        jmp .disp
+        align 16, nop
+    .h6:
+        add ebx, 65
+        jmp .disp
+        align 16, nop
+    .h7:
+        xor ebx, 129
+        jmp .disp
+        align 16, nop
+    .h8:
+        dec edi
+        jz .end
+        mov esi, .prog
+        jmp .disp
+        align 16, nop
+    .tab:
+        dd .h0, .h1, .h2, .h3, .h4, .h5, .h6, .h7, .h8
+    .prog:
+        db 0, 4, 5, 7, 4, 6, 5, 3, 2, 6, 7, 1, 4, 0, 5, 2
+        db 1, 4, 5, 7, 4, 6, 5, 3, 2, 6, 7, 1, 4, 0, 5, 3, 8
+        align 16, nop
+    .end:
+    """),
+
     ("u_rep_movsd_48b", 200, "cyc/copy48", """
         ; Dhrystone-exact 12-dword (48B) REP MOVSD * 200 copies!
         cld

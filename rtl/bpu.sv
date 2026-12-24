@@ -96,7 +96,12 @@ module tdp_bram_bpu_sl #(
   end
 endmodule
 
-module bpu (
+module bpu #(
+  parameter bit LOOP_PRED = 1'b0,             // the loop predictor. 0: gone, because it was wrong more often than TAGE in programs with many branches; what it is good for
+                                              // (loops with a fixed count of more than about 100) costs one misprediction for each of these loops
+  parameter bit ALLOC_TWO = 1'b1,             // a misprediction takes entries in two longer tables, not in one of them
+  parameter bit ITB_TWO   = 1'b1              // a wrongly predicted indirect jump or call takes entries in two longer tables of targets, not in one of them
+) (
   input  logic                               clk,
   input  logic                               rst,
   input  logic                               bpu_flush,
@@ -646,10 +651,15 @@ module bpu (
     .clk(clk), .en_a(pre_en), .addr_a(pa_scb),  .dout_a(d_scb_q),
     .we_b(we_sc), .addr_b(pb_scb),  .din_b(wd_scb),  .dout_b(pb_scb_q)
   );
-  tdp_bram_bpu #(.DEPTH(LOOP_SZ),     .ADDR_BITS(LOOP_BITS), .DATA_W(36),     .INIT_VAL(36'd0)) u_loop_arch (
-    .clk(clk), .en_a(pre_en), .addr_a(pa_lidx), .dout_a(d_larch_q),
-    .we_b(we_lp), .addr_b(pb_lidx), .din_b(wd_lp), .dout_b(pb_larch_q)
-  );
+  if (LOOP_PRED) begin : g_loop
+    tdp_bram_bpu #(.DEPTH(LOOP_SZ),   .ADDR_BITS(LOOP_BITS), .DATA_W(36),     .INIT_VAL(36'd0)) u_loop_arch (
+      .clk(clk), .en_a(pre_en), .addr_a(pa_lidx), .dout_a(d_larch_q),
+      .we_b(we_lp), .addr_b(pb_lidx), .din_b(wd_lp), .dout_b(pb_larch_q)
+    );
+  end else begin : g_no_loop
+    assign d_larch_q  = '0;                   // never a hit: everything of the loop predictor disappears
+    assign pb_larch_q = '0;
+  end
 
   // 4-Level SDP BRAM ITTAGE (4 RAMB36E2 + 6 LUTRAMs for 1-bit usefulness!)
   (* ram_style = "distributed" *) logic itb1_u [0:511];
@@ -781,7 +791,7 @@ module bpu (
 
   wire d_uncond      = d_is_ret || d_is_ind || !d_is_cond;
   assign d_dir_known = d_uncond || d_loop_use;
-  assign d_dir_val   = d_uncond || d_loop_pred;
+  assign d_dir_val   = !LOOP_PRED || d_uncond || d_loop_pred;      // (looked at only if d_dir_known)
   assign d_dir_cnt   = d_tage_sc_final;
 
   // 4-Level Tagged BRAM ITTAGE lookup (pure BRAM OREGs -> 13-bit tag compare!)
@@ -851,6 +861,7 @@ module bpu (
   always_comb begin
     logic        tage_wrong, diff_alt, prov_ok;
     logic [2:0]  pv, c1, c2, alloc_t, new_ctr;
+    logic [6:1]  alloc_w;
     logic [5:0]  cand_u0;
     logic [6:0]  sc_train_lim;
     logic        lp_v, lp_dir;
@@ -890,7 +901,8 @@ module bpu (
         else if (c2 == 3'd0) c2 = 3'(k + 1);
       end
     end
-    alloc_t = ((alloc_lfsr[1:0] == 2'b00) && (c2 != 3'd0)) ? c2 : c1;
+    alloc_t = (!ALLOC_TWO && (alloc_lfsr[1:0] == 2'b00) && (c2 != 3'd0)) ? c2 : c1;
+    for (int k = 1; k <= 6; k++) alloc_w[k] = (alloc_t == 3'(k)) || (ALLOC_TWO && (c2 == 3'(k)));
 
     // Loop predictor BRAM RMW payload prep
     lp_v       = pb_larch_q[35];
@@ -923,24 +935,23 @@ module bpu (
         default: begin we_t6 = 1'b1; wd_t6 = {pb_e6_q[TAGE_W-1:5], sat3(pb_e6_q[4:2], tr_cur.taken), diff_alt ? sat2(pb_e6_q[1:0], prov_ok) : pb_e6_q[1:0]}; end
       endcase
 
-      // 2. On TAGE mispredict with pv < 6: allocate in one longer u==0 table, else gently decrement u!
+      // 2. On TAGE mispredict with pv < 6: take the first (ALLOC_TWO: the first two) of the longer tables with u==0, else gently decrement u!
       if (tage_wrong && (pv < 3'd6)) begin
-        case (alloc_t)
-          3'd1: begin we_t1 = 1'b1; wd_t1 = {pb_tag1, new_ctr, 2'd0}; end
-          3'd2: begin we_t2 = 1'b1; wd_t2 = {pb_tag2, new_ctr, 2'd0}; end
-          3'd3: begin we_t3 = 1'b1; wd_t3 = {pb_tag3, new_ctr, 2'd0}; end
-          3'd4: begin we_t4 = 1'b1; wd_t4 = {pb_tag4, new_ctr, 2'd0}; end
-          3'd5: begin we_t5 = 1'b1; wd_t5 = {pb_tag5, new_ctr, 2'd0}; end
-          3'd6: begin we_t6 = 1'b1; wd_t6 = {pb_tag6, new_ctr, 2'd0}; end
-          default: begin
-            if (pv < 3'd1) begin we_t1 = 1'b1; wd_t1 = {pb_e1_q[TAGE_W-1:2], sat2(pb_e1_q[1:0], 1'b0)}; end
-            if (pv < 3'd2) begin we_t2 = 1'b1; wd_t2 = {pb_e2_q[TAGE_W-1:2], sat2(pb_e2_q[1:0], 1'b0)}; end
-            if (pv < 3'd3) begin we_t3 = 1'b1; wd_t3 = {pb_e3_q[TAGE_W-1:2], sat2(pb_e3_q[1:0], 1'b0)}; end
-            if (pv < 3'd4) begin we_t4 = 1'b1; wd_t4 = {pb_e4_q[TAGE_W-1:2], sat2(pb_e4_q[1:0], 1'b0)}; end
-            if (pv < 3'd5) begin we_t5 = 1'b1; wd_t5 = {pb_e5_q[TAGE_W-1:2], sat2(pb_e5_q[1:0], 1'b0)}; end
-            if (pv < 3'd6) begin we_t6 = 1'b1; wd_t6 = {pb_e6_q[TAGE_W-1:2], sat2(pb_e6_q[1:0], 1'b0)}; end
-          end
-        endcase
+        if (alloc_t != 3'd0) begin
+          if (alloc_w[1]) begin we_t1 = 1'b1; wd_t1 = {pb_tag1, new_ctr, 2'd0}; end
+          if (alloc_w[2]) begin we_t2 = 1'b1; wd_t2 = {pb_tag2, new_ctr, 2'd0}; end
+          if (alloc_w[3]) begin we_t3 = 1'b1; wd_t3 = {pb_tag3, new_ctr, 2'd0}; end
+          if (alloc_w[4]) begin we_t4 = 1'b1; wd_t4 = {pb_tag4, new_ctr, 2'd0}; end
+          if (alloc_w[5]) begin we_t5 = 1'b1; wd_t5 = {pb_tag5, new_ctr, 2'd0}; end
+          if (alloc_w[6]) begin we_t6 = 1'b1; wd_t6 = {pb_tag6, new_ctr, 2'd0}; end
+        end else begin
+          if (pv < 3'd1) begin we_t1 = 1'b1; wd_t1 = {pb_e1_q[TAGE_W-1:2], sat2(pb_e1_q[1:0], 1'b0)}; end
+          if (pv < 3'd2) begin we_t2 = 1'b1; wd_t2 = {pb_e2_q[TAGE_W-1:2], sat2(pb_e2_q[1:0], 1'b0)}; end
+          if (pv < 3'd3) begin we_t3 = 1'b1; wd_t3 = {pb_e3_q[TAGE_W-1:2], sat2(pb_e3_q[1:0], 1'b0)}; end
+          if (pv < 3'd4) begin we_t4 = 1'b1; wd_t4 = {pb_e4_q[TAGE_W-1:2], sat2(pb_e4_q[1:0], 1'b0)}; end
+          if (pv < 3'd5) begin we_t5 = 1'b1; wd_t5 = {pb_e5_q[TAGE_W-1:2], sat2(pb_e5_q[1:0], 1'b0)}; end
+          if (pv < 3'd6) begin we_t6 = 1'b1; wd_t6 = {pb_e6_q[TAGE_W-1:2], sat2(pb_e6_q[1:0], 1'b0)}; end
+        end
       end
 
       // 3. Statistical Corrector perceptron-style weight update
@@ -1007,7 +1018,7 @@ module bpu (
 
   always_comb begin
     logic [1:0] ip;
-    logic       c1_u0, c2_u0, c3_u0;
+    logic       c1_u0, c2_u0, c3_u0, two;
     we_itb0   = 1'b0; we_itb1   = 1'b0; we_itb2   = 1'b0; we_itb3   = 1'b0;
     itb1_u_we = 1'b0; itb2_u_we = 1'b0; itb3_u_we = 1'b0;
     itb1_u_wd = 1'b0; itb2_u_wd = 1'b0; itb3_u_wd = 1'b0;
@@ -1015,6 +1026,7 @@ module bpu (
     c1_u0     = (ip < 2'd1) && !ex_i1_u;
     c2_u0     = (ip < 2'd2) && !ex_i2_u;
     c3_u0     = (ip < 2'd3) && !ex_i3_u;
+    two       = ITB_TWO && !ex_br_q.is_ret;       // (returns: one as before, because ex_itb_kill removes one)
 
     if (ex_train_itb) begin
       if (!ex_br_q.mispredict) begin
@@ -1037,14 +1049,14 @@ module bpu (
           2'd2: begin itb2_u_we = 1'b1; itb2_u_wd = 1'b0; if (!ex_i2_u) we_itb2 = 1'b1; end
           default: begin itb3_u_we = 1'b1; itb3_u_wd = 1'b0; if (!ex_i3_u) we_itb3 = 1'b1; end
         endcase
-        // Allocate in at most ONE longer table with u==0; if all busy, age longer tables!
+        // Take an entry in the first longer table with u==0 (two: in the first two of them); if all busy, age longer tables!
+        // (With one entry two contexts that meet in a table replace each other for ever: neither is right there once, so u stays 0 and the next table is never asked.
+        // The dispatch jumps of m88ksim and perl were wrong up to 3.5 and 2.2 times per 1000 instructions for that reason. Probe: u_ind_ctx)
         if (ip < 2'd3) begin
-          if (c1_u0) begin
-            we_itb1 = 1'b1; itb1_u_we = 1'b1; itb1_u_wd = 1'b0;
-          end else if (c2_u0) begin
-            we_itb2 = 1'b1; itb2_u_we = 1'b1; itb2_u_wd = 1'b0;
-          end else if (c3_u0) begin
-            we_itb3 = 1'b1; itb3_u_we = 1'b1; itb3_u_wd = 1'b0;
+          if (c1_u0 || c2_u0 || c3_u0) begin
+            if (c1_u0)                                                 begin we_itb1 = 1'b1; itb1_u_we = 1'b1; itb1_u_wd = 1'b0; end
+            if (c2_u0 && (two || !c1_u0))                              begin we_itb2 = 1'b1; itb2_u_we = 1'b1; itb2_u_wd = 1'b0; end
+            if (c3_u0 && !(two ? (c1_u0 && c2_u0) : (c1_u0 || c2_u0))) begin we_itb3 = 1'b1; itb3_u_we = 1'b1; itb3_u_wd = 1'b0; end
           end else begin
             if (ip < 2'd1) begin itb1_u_we = 1'b1; itb1_u_wd = 1'b0; end
             if (ip < 2'd2) begin itb2_u_we = 1'b1; itb2_u_wd = 1'b0; end
