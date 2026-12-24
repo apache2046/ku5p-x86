@@ -93,6 +93,8 @@ module fetch_decode #(
 
   output logic                             bpu_pre_en,
   output logic [31:0]                      bpu_pre_pc,
+  output x86_k62_pkg::bpu_x_t              bpu_pre_xa,       // bpu_x(bpu_pre_pc) = bpu_pre_xa | bpu_pre_xb, earlier than the address
+  output x86_k62_pkg::bpu_x_t              bpu_pre_xb,
   output logic                             bpu_d_br_valid,
   output logic                             bpu_d_snap_req,
   output logic                             bpu_d_uc_br,
@@ -248,6 +250,7 @@ module fetch_decode #(
   logic        uc_f1_xpage;
   logic        uc_f1_has_br, uc_f1_br_is_cond, uc_f1_br_is_call, uc_f1_br_is_ret, uc_f1_br_is_ind;
   logic [31:0] uc_f1_br_pc;
+  bpu_x_t      uc_f1_br_xa, uc_f1_br_xb;
   dec_uop_t    uc_f2_u [0:3];
   logic [2:0]  uc_f2_cnt;
   logic        uc_pred_upd_en, uc_pred_upd_tkn;
@@ -355,6 +358,9 @@ module fetch_decode #(
     .f1_br_is_ret  (uc_f1_br_is_ret),
     .f1_br_is_ind  (uc_f1_br_is_ind),
     .f1_br_pc      (uc_f1_br_pc),
+    .f1_br_sel     (uc_mode_q),
+    .f1_br_xa      (uc_f1_br_xa),
+    .f1_br_xb      (uc_f1_br_xb),
     .f1_dir        (uc_f1_dir),
     .f1_ras        (bpu_ras_top),
     .f2_u          (uc_f2_u),
@@ -1420,7 +1426,15 @@ module fetch_decode #(
 
   // 1-cycle-ahead BRAM TAGE/SC lookup launch from PURE FFs (zero redirect_valid/uc_f1_hit mux!)
   assign bpu_pre_en    = uc_mode_q || !d2_stall;
-  assign bpu_pre_pc    = uc_mode_q ? uc_f1_br_pc : (d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc);
+  wire [31:0] dec_pre_pc = d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc;
+  assign bpu_pre_pc    = uc_mode_q ? uc_f1_br_pc : dec_pre_pc;
+  // The same address for the indices of the tables, as XOR sums in two halves: the hit of the micro-op cache is late, the rest is ready
+  (* keep = "true" *) wire [$bits(bpu_x_t)-1:0] dec_pre_x = uc_mode_q ? '0 : bpu_x(dec_pre_pc);
+  assign bpu_pre_xa    = uc_f1_br_xa;
+  assign bpu_pre_xb    = uc_f1_br_xb | dec_pre_x;
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst && (!uc_mode_q || uc_f1_hit) && ((bpu_pre_xa | bpu_pre_xb) != bpu_x(bpu_pre_pc))) $fatal(1, "fetch: the predictor gets the sums of another address than %h", bpu_pre_pc);
+`endif
 
   wire f1_uc_miss_req  = uc_f1_miss && !l1i_miss_busy && if_tlb_ok;
   wire f1_dec_can_req  = !rst && !redirect_valid && !d2_redirect && !uc_bpu_override &&

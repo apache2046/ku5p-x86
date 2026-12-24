@@ -585,4 +585,23 @@ package x86_k62_pkg;
   localparam int unsigned LINE_BYTES = 32;
   localparam int unsigned LINE_BITS  = 256;
 
+  // The address of a branch is in the indices of the predictor tables (bpu.sv) only as these XOR sums: index(pc, histories) = sum ^ index(0, histories). The micro-op cache makes
+  // the sums for every way beside the comparison of the tags, so that the late hit only has to select them.
+  typedef struct packed {
+    logic [13:0] t;       // tagged tables of the direction (fold_idx1..6)
+    logic [10:0] g;       // corrector: global history
+    logic [8:0]  b;       // corrector: address; tables of the indirect branches 1..3
+    logic [5:0]  s;       // corrector: local history (upper bits)
+    logic [5:0]  l;       // local histories, loop predictor
+  } bpu_x_t;
+  function automatic bpu_x_t bpu_x(input logic [31:0] pc);
+    bpu_x_t x;
+    x.t = {pc[13:12] ^ pc[1:0], pc[11:0] ^ pc[23:12]};
+    x.g = pc[10:0] ^ pc[21:11];
+    x.b = pc[8:0] ^ pc[17:9];
+    x.s = pc[5:0] ^ pc[11:6] ^ pc[17:12];
+    x.l = pc[5:0] ^ pc[11:6];
+    return x;
+  endfunction
+
 endpackage

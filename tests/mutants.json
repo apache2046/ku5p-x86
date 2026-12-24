@@ -731,6 +731,36 @@
   ]
  },
  {
+  "name": "predictor_index_without_the_carry",
+  "bug": "planted: the address sums for the predictor of a branch in the next 128 bytes are those of the line",
+  "fixed": "",
+  "tests": [
+   "test_w25_.*|branch_rollback_.*"
+  ],
+  "edits": [
+   [
+    "rtl/uop_cache.sv",
+    "bpu_x({rm[w].br_cy ? f1_hi1 : f1_pc[31:7], rm[w].br_lo});",
+    "bpu_x({f1_pc[31:7], rm[w].br_lo});"
+   ]
+  ]
+ },
+ {
+  "name": "predictor_index_misses_port_b",
+  "bug": "planted: a hit through the second port of the tags does not select the address sums for the predictor",
+  "fixed": "",
+  "tests": [
+   "branch_rollback_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/uop_cache.sv",
+    "wire [WAYS-1:0] rhx = rh & {WAYS{f1_br_sel}};",
+    "wire [WAYS-1:0] rhx = rh & {WAYS{f1_br_sel && !alt_q}};"
+   ]
+  ]
+ },
+ {
   "name": "return_used_as_a_jump_not_learned",
   "bug": "a return whose address is not in the return stack (PUSH address, RET) is never learned by the tables for indirect jumps",
   "fixed": "6616d03 (v6.4 and all versions before s23)",

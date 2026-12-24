@@ -220,6 +220,7 @@ module x86_k62_top #(
   logic [3:0]         bpu_f1_pred_end_off;
   logic               bpu_pre_en;
   logic [31:0]        bpu_pre_pc;
+  bpu_x_t             bpu_pre_xa, bpu_pre_xb;
   logic               bpu_d_br_valid, bpu_d_uc_br, bpu_d_snap_req, bpu_d_ftb_ok, bpu_d_ftb_clear;
   logic [31:0]        bpu_d_br_pc, bpu_d_fetch_pc;
   logic [3:0]         bpu_d_br_end_off;
@@ -768,6 +769,8 @@ module x86_k62_top #(
     .f1_pred_end_off(bpu_f1_pred_end_off),
     .pre_en(bpu_pre_en),
     .pre_pc(bpu_pre_pc),
+    .pre_xa(bpu_pre_xa),
+    .pre_xb(bpu_pre_xb),
     .d_br_valid(bpu_d_br_valid),
     .d_snap_req(bpu_d_snap_req),
     .d_uc_br(bpu_d_uc_br),
@@ -1191,6 +1194,8 @@ module x86_k62_top #(
     .bpu_f1_pred_end_off(bpu_f1_pred_end_off),
     .bpu_pre_en(bpu_pre_en),
     .bpu_pre_pc(bpu_pre_pc),
+    .bpu_pre_xa(bpu_pre_xa),
+    .bpu_pre_xb(bpu_pre_xb),
     .bpu_d_br_valid(bpu_d_br_valid),
     .bpu_d_snap_req(bpu_d_snap_req),
     .bpu_d_uc_br(bpu_d_uc_br),
