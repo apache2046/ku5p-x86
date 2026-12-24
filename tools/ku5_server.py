@@ -36,7 +36,7 @@ class Aside:
 
     def do(s, f, a):
         try: f(*a)
-        except (OSError, ValueError): pass                                                 # (nobody reads any more, no room)
+        except Exception: pass                                                             # (nobody reads any more, no room)
 
     def work(s):
         for f, a in iter(s.q.get, None): s.do(f, a)
@@ -54,8 +54,10 @@ def show(t): sys.stdout.write(t); sys.stdout.flush()
 
 
 def store(path, d):
-    with open(path + '.tmp', 'wb') as f: f.write(d)
-    os.replace(path + '.tmp', path)
+    try:
+        with open(path + '.tmp', 'wb') as f: f.write(d)
+        os.replace(path + '.tmp', path)
+    except OSError as e: print(f'[DISK] {path}: {e.strerror}', file=sys.stderr, flush=True)
 
 
 def num(v, lo, hi):
@@ -257,7 +259,7 @@ class Link:
         # what the FPGA has been sent: a byte for each KB; pieces sent and pieces it has counted, those since the last moment when none was missing; what the PC waits for and what follows it; what has to be sent again
         s.there = bytearray(disk.size // 2 + 64); s.own = {}; s.back = None; s.n_sent = 0; s.n_seen = None; s.t_prog = 0.0; s.t_want = 0.0; s.l_want = -1; s.preload = preload; s.jobs = None; s.done = False; s.t_link = None
         s.fly = collections.deque(maxlen=8192); s.soon = collections.deque(); s.redo = collections.deque(); s.t_ask = 0.0; s.most = 2000
-        s.mark = 0; s.marked = s.based = False; s.n_mark = None; s.t_mark = 0.0; s.tries = 0
+        s.mark = 0x8000; s.marked = s.based = False; s.n_mark = None; s.t_mark = 0.0; s.tries = 0
         s.hot = array.array('I'); s.hot_new = []; s.hot_set = set()
         try: b = open(hot, 'rb').read(4 << 20) if hot else b''; s.hot.frombytes(b[:len(b) & ~3]); s.hot_set = set(s.hot)
         except FileNotFoundError: pass
@@ -309,7 +311,7 @@ class Link:
         s.n_want += 1; s.t_want = now; s.l_want = lba; b = lba >> 3; p = b << 2; q = min(len(s.there), p + 4 + (s.ahead >> 1))
         if b not in s.hot_set: s.hot_set.add(b); s.hot_new.append(b)
         if p < q and s.there[lba >> 1]: s.there[p:q] = bytes(q - p)                        # it was sent, but has not come, or was refused: what follows it may be missing, too
-        s.soon.clear(); s.soon += [(lba, 2, True), (b << 3, 8, False), ((b + 1) << 3, s.ahead, False)]         # this KB, however often it was sent; the others of the 4 KB; what comes next
+        s.soon.clear(); s.soon += [(lba, 1, True), (b << 3, 8, False), ((b + 1) << 3, s.ahead, False)]         # this KB, however often it was sent; the others of the 4 KB; what comes next
         while len(s.soon) > 1 and s.urgent() == 0: pass
 
     def urgent(s):
@@ -345,7 +347,7 @@ class Link:
         m, ty, sub, seq, lba, fl = HDR.unpack_from(d)
         if len(d) < {WRITE: 528, STATE: 80, LOOKED: 528}.get(ty, 16): return                # (cut off: a short record would shift all that follow in the file)
         if ty == WANT and sub == 0 or ty == WRITE and sub == 0: return s.v1(ty, seq, lba, d)
-        if s.trace and ty in (WANT, WRITE): s.trace.write(struct.pack('<dBI', time.monotonic() - s.t0, 1 if ty == WANT else 2, lba))
+        if s.trace and ty in (WANT, WRITE): s.record(ty, lba)
         if ty in (WANT, WRITE):
             if fl >> 16 != s.disk.id & 0xFFFF: return                                      # still about another disk
             t = fl & 0xFFFF
@@ -362,6 +364,10 @@ class Link:
         elif ty == LOOKED and seq == s.mark: s.marked = True; s.t_mark = 0.0
         elif ty == LOOKED: s.looks[lba] = d[16:528]
 
+    def record(s, ty, lba):
+        try: s.trace.write(struct.pack('<dBI', time.monotonic() - s.t0, 1 if ty == WANT else 2, lba))
+        except OSError as e: s.trace = None; say(f'[NET] the trace ends here: {e.strerror}')                   # (the PC does not wait for a list)
+
     def v1(s, ty, seq, lba, d):
         """bitstreams with the old client: one block of 4 KB, one sector at a time"""
         if s.ver != 1: s.ver = 1; say('[NET] the FPGA has the old link (version 1)')
@@ -371,7 +377,7 @@ class Link:
         else:
             s.disk.write(lba, d[16:528]); s.n_write += 1
             if s.disk.flush(): s.send(V1_ACK, 0, seq, lba, 0)
-        if s.trace: s.trace.write(struct.pack('<dBI', time.monotonic() - s.t0, 1 if ty == WANT else 2, lba))
+        if s.trace: s.record(ty, lba)
 
     def state(s, seq, d):
         v = struct.unpack('<HHHHIIIIIHHI', d[:36]); p = struct.unpack('<BBBBHHhhBBHIII', d[36:64])
@@ -539,7 +545,7 @@ class Link:
 
     def close(s, thread):
         s.run = False; s.wake(); thread.join(10); s.k.close(); s.save_hot()                # (the loop may be in the middle of a write, or waiting for the disk)
-        if s.trace: s.trace.close()
+        if s.trace: aside(s.trace.close)
 
 
 class Pc:
