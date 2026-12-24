@@ -53,6 +53,11 @@ module ku5_vhid #(
   wire          k_room = (kq_n <= 7'd48) && (fill == 0);
 
   always_ff @(posedge clk) begin
+    // a byte is taken: done with it (also when a command comes in the same clock)
+    if (vk_v && vk_take) begin
+      vk_v <= 1'b0; klast <= vk_d;
+      if (ka_n != 0) begin ka_n <= ka_n - 2'd1; ka <= {8'd0, ka[23:8]}; end else kr <= kr + 7'd1;
+    end
     // a command
     if (vk_cmd) begin
       kc <= 8'h00; ka_n <= 2'd1; ka <= 24'h0000FA; vk_v <= 1'b0;                       // (a byte that was not taken comes again after the answer)
@@ -63,7 +68,7 @@ module ku5_vhid #(
           8'hFF: begin ka_n <= 2'd2; ka <= 24'h00AAFA; leds <= 3'd0; kb_on <= 1'b1; kr <= kw; end
           8'hF2: begin ka_n <= 2'd3; ka <= 24'h83ABFA; end
           8'hEE: ka <= 24'h0000EE;
-          8'hFE: ka <= {16'd0, klast};
+          8'hFE: ka <= {16'd0, vk_take ? vk_d : klast};
           8'hED, 8'hF0, 8'hF3: kc <= v_cmd_d;
           8'hF4: kb_on <= 1'b1;
           8'hF5: kb_on <= 1'b0;
@@ -72,12 +77,7 @@ module ku5_vhid #(
         endcase
     end
     // the next byte: answers first; keys only while the keyboard is on
-    else if (vk_v) begin
-      if (vk_take) begin
-        vk_v <= 1'b0; klast <= vk_d;
-        if (ka_n != 0) begin ka_n <= ka_n - 2'd1; ka <= {8'd0, ka[23:8]}; end else kr <= kr + 7'd1;
-      end
-    end else if (ob_empty && kgap >= 10'(GAP_US)) begin
+    else if (!vk_v && ob_empty && kgap >= 10'(GAP_US)) begin
       if (ka_n != 0)                    begin vk_v <= 1'b1; vk_d <= ka[7:0]; end
       else if (kb_on && kq_n != 0 && !kc[7]) begin vk_v <= 1'b1; vk_d <= kq[kr[5:0]]; end
     end
