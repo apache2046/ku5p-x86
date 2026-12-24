@@ -10,8 +10,8 @@
 //   - A6 / A7  : CMPSB / CMPSW / CMPSD       (single & REPE/REPNE streaming loop)
 //   - AC / AD  : LODSB / LODSW / LODSD       (single & REP streaming loop)
 //   - AE / AF  : SCASB / SCASW / SCASD       (single & REPE/REPNE streaming loop)
-//   - 6C / 6D  : INSB  / INSW  / INSD        (single & REP streaming loop)
-//   - 6E / 6F  : OUTSB / OUTSW / OUTSD       (single & REP streaming loop)
+//   - 6C / 6D  : INSB  / INSW  / INSD        (single; REP by blocks in the system unit or as a streaming loop)
+//   - 6E / 6F  : OUTSB / OUTSW / OUTSD       (the same)
 // ============================================================================
 module ucode_seq (
   input  logic                  valid,
@@ -20,6 +20,7 @@ module ucode_seq (
   input  logic                  cs_d_mode,
   input  logic                  ss_b_mode,
   input  logic                  df_flag,
+  input  logic                  rio_blk,    // REP INS / OUTS by blocks: DF = 0, no single step, not sent back to do one element at a time
   input  logic                  pfx_66,
   input  logic                  pfx_67,
   input  logic                  pfx_rep,    // F3 (REP / REPE)
@@ -151,7 +152,41 @@ module ucode_seq (
     uc_next_cnt = 5'd0;
     uc_done     = 1'b1;
 
-    if (uc_active) begin
+    if (uc_active && has_rep && rio_blk && (op[7:2] == 6'h1B)) begin
+      // ------------------------------------------------------------------
+      // REP 6C..6F by blocks: the system unit moves the elements up to the end of the page (at most rCX) and answers with their number. What it
+      // does not do itself (faults, an element across two pages, video memory) comes back with rio_blk = 0 and takes the loops further down.
+      // The elements of REP INS do not go through the store queue and there is no flush behind the block: a load further down that ran before it would keep old
+      // data. None can: the exit is never predicted (mk_jcx_exit), and its count comes from the block, so nothing behind the instruction is fetched earlier.
+      // ------------------------------------------------------------------
+      if (st == 3'd0) begin
+        uc_u[0]         = mk_jcx_exit();
+
+        uc_u[1]         = mk_u(UOP_IN, FU_SYS);
+        uc_u[1].cc      = {1'b1, !op[1], str_w}; uc_u[1].rs1 = op[1] ? REG_ESI : REG_EDI; uc_u[1].rs2 = REG_EDX;
+        uc_u[1].rd      = REG_T0; uc_u[1].seg_id = op[1] ? sseg : SEG_ES; uc_u[1].addr16 = a16;
+        uc_u[1].next_pc = pc;                                  // (the way back leads here)
+
+        uc_n       = 3'd2;
+        uc_next_st = 3'd1;
+        uc_done    = 1'b0;
+      end else begin
+        uc_u[0]         = mk_u(UOP_SHL, FU_ALU);               // bytes
+        uc_u[0].rs1     = REG_T0; uc_u[0].rd = REG_T1; uc_u[0].use_imm = 1'b1; uc_u[0].imm = {30'd0, str_w};
+
+        uc_u[1]         = mk_u(UOP_ADD, FU_ALU);
+        uc_u[1].width   = addr_w; uc_u[1].rs1 = op[1] ? REG_ESI : REG_EDI; uc_u[1].rs2 = REG_T1; uc_u[1].rd = op[1] ? REG_ESI : REG_EDI;
+
+        uc_u[2]             = mk_u(UOP_SUB, FU_ALU);
+        uc_u[2].width       = addr_w; uc_u[2].rs1 = REG_ECX; uc_u[2].rs2 = REG_T0; uc_u[2].rd = REG_ECX;
+        uc_u[2].next_pc     = pc;
+        uc_u[2].is_last_uop = 1'b1;
+
+        uc_n       = 3'd3;
+        uc_next_st = 3'd0;
+        uc_done    = 1'b0;
+      end
+    end else if (uc_active) begin
       case (op)
         // ------------------------------------------------------------------
         // 60: PUSHA / PUSHAD — store EAX,ECX,EDX,EBX,orig_ESP,EBP,ESI,EDI; ESP -= 8*op_sz

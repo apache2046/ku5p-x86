@@ -229,7 +229,8 @@ package x86_k62_pkg;
     SYS_CMPXCHG8B  = 6'd58,  // 0F C7 /1 CMPXCHG8B m64 (required by Win98 VMM32/NTKERN when CPUID.CX8=1!)
     SYS_ENTER      = 6'd59,  // C8 ENTER alloc16, nest>=2 (runs in sys_unit -> zero sq_xpage deadlock!)
     SYS_FBLD       = 6'd60,  // FBLD m80bcd  (serial BCD -> binary conversion, about 100 cycles)
-    SYS_FBSTP      = 6'd61   // FBSTP m80bcd (serial binary -> BCD conversion, about 130 cycles)
+    SYS_FBSTP      = 6'd61,  // FBSTP m80bcd (serial binary -> BCD conversion, about 130 cycles)
+    SYS_REP_IO     = 6'd62   // REP INS / REP OUTS: the elements up to the end of the page (UOP_IN with cc = {1, INS, element width})
   } sys_subop_t;
 
   // Internal RISC86 Micro-Operation Opcodes (7-bit for clean system/x87/ALU2 expansion)
@@ -584,5 +585,24 @@ package x86_k62_pkg;
   // 256-bit (32-byte) cache line bus between L1I/L1D <-> L2 <-> Backing RAM
   localparam int unsigned LINE_BYTES = 32;
   localparam int unsigned LINE_BITS  = 256;
+
+  // The address of a branch is in the indices of the predictor tables (bpu.sv) only as these XOR sums: index(pc, histories) = sum ^ index(0, histories). The micro-op cache makes
+  // the sums for every way beside the comparison of the tags, so that the late hit only has to select them.
+  typedef struct packed {
+    logic [13:0] t;       // tagged tables of the direction (fold_idx1..6)
+    logic [10:0] g;       // corrector: global history
+    logic [8:0]  b;       // corrector: address; tables of the indirect branches 1..3
+    logic [5:0]  s;       // corrector: local history (upper bits)
+    logic [5:0]  l;       // local histories, loop predictor
+  } bpu_x_t;
+  function automatic bpu_x_t bpu_x(input logic [31:0] pc);
+    bpu_x_t x;
+    x.t = {pc[13:12] ^ pc[1:0], pc[11:0] ^ pc[23:12]};
+    x.g = pc[10:0] ^ pc[21:11];
+    x.b = pc[8:0] ^ pc[17:9];
+    x.s = pc[5:0] ^ pc[11:6] ^ pc[17:12];
+    x.l = pc[5:0] ^ pc[11:6];
+    return x;
+  endfunction
 
 endpackage
