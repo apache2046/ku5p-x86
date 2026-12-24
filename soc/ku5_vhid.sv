@@ -19,7 +19,7 @@ module ku5_vhid #(
   input  logic         in_req, input logic [191:0] in_d, output logic in_ack,
   // ---- to the keyboard controller ----
   input  logic         ob_empty,                     // nothing waits for the program at port 60h
-  output logic         vk_v, output logic [7:0] vk_d, input logic vk_take,             // a byte of the keyboard, until taken
+  output logic         vk_v, output logic [7:0] vk_d, output logic vk_a, input logic vk_take,       // a byte of the keyboard, until taken; it belongs to an answer
   input  logic         vk_cmd,                       // the program wrote a byte to the keyboard
   output logic         vm_v, output logic [7:0] vm_d, input logic vm_take,
   input  logic         vm_cmd,
@@ -84,6 +84,7 @@ module ku5_vhid #(
       else if (kb_on && kq_n != 0 && !kc[7]) begin vk_v <= 1'b1; vk_d <= kq[kr[5:0]]; end
     end
     if (!ob_empty || vk_v) kgap <= '0; else if (us && kgap != '1) kgap <= kgap + 10'd1;
+    if (!vk_v) vk_a <= (ka_n != 0);                    // the byte that is offered next belongs to an answer
     // keys of a packet, one byte a clock
     if (in_ack) begin fill <= i_n; fi <= '0; end
     else if (fill != 0) begin fill <= fill - 5'd1; fi <= fi + 4'd1; end

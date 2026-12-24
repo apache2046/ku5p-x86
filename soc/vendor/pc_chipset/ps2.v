@@ -71,6 +71,7 @@ module ps2
 	input                   vk_on,
 	input                   vk_v,
 	input       [7:0]       vk_d,
+	input                   vk_a,           // the byte belongs to the answer to a command
 	output                  vk_take,
 	output                  vk_cmd,         // the program has written v_cmd_d to the keyboard
 	input                   vm_on,
@@ -93,6 +94,11 @@ always @(posedge clk) begin
     else if(vk_st == 2'd1 && ~(cmd_self_test))    vk_st <= 2'd2;          // (the 55h of the self-test comes first)
     else if(vk_st == 2'd2 && ~(ps2_kb_reply_done)) vk_st <= 2'd0;
 end
+reg         vk_ans;
+always @(posedge clk) if(vk_take) vk_ans <= vk_a;
+wire        keyb_recv_ans = vk_st != 2'd0 && vk_ans;                        // an answer leaves the F0 of a key alone that still waits for its code
+reg         vk_new;                                                         // the keyboard was reset: an F0 from before is void (with the next byte: one may be on its way)
+always @(posedge clk) vk_new <= rst_n && ((vk_cmd && v_cmd_d == 8'hFF) || (vk_new && ~(vk_take)));
 // A command for them: taken at once
 reg         v_cmd_new;
 always @(posedge clk) v_cmd_new <= rst_n && (write_to_keyb || write_to_mouse);
@@ -608,8 +614,9 @@ reg keyb_translate_escape;
 always @(posedge clk) begin
     if(rst_n == 1'b0)                                       keyb_translate_escape <= 1'b0;
     else if(keyb_timeout_reset)                             keyb_translate_escape <= 1'b0;
+    else if(vk_new && vk_take)                              keyb_translate_escape <= 1'b0;
     else if((keyb_recv_ok || vk_st == 2'd1) && keyb_translate_escape == 1'b0)  keyb_translate_escape <= translate && keyb_recv_buffer == 8'hF0;  // Break code prefix
-    else if(keyb_recv_final && keyb_recv_buffer != 8'hF0)   keyb_translate_escape <= 1'b0;
+    else if(keyb_recv_final && keyb_recv_buffer != 8'hF0 && ~(keyb_recv_ans))  keyb_translate_escape <= 1'b0;
 end
 
 // Scan code translation table (Set 2 to Set 1)
@@ -743,7 +750,7 @@ keyb_fifo(
     .sclr       (cmd_self_test),                                                                                                //Clear on self-test
 
     .wrreq      (ps2_kb_reply_done || (keyb_recv_final && (~(translate) || keyb_recv_buffer != 8'hF0))),                        //Write when data ready
-    .data       ((ps2_kb_reply_done)? keyb_reply : (translate)? ({ keyb_translate_escape, 7'd0 } | trans) : keyb_recv_buffer),  //Data with translation
+    .data       ((ps2_kb_reply_done)? keyb_reply : (translate)? ({ keyb_translate_escape && ~(keyb_recv_ans), 7'd0 } | trans) : keyb_recv_buffer),  //Data with translation
     .full       (keyb_fifo_full),
     .usedw      (keyb_fifo_usedw),
 
