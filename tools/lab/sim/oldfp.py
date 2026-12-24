@@ -137,6 +137,7 @@ def one(tb, e):
 
 
 def geo(x):
+    x = [v for v in x if v]                          # (kernel 24 only compares)
     return math.exp(sum(math.log(v) for v in x) / len(x))
 
 

@@ -18,7 +18,7 @@ T = [
  ('m64   fld [m]; fstp [m]', A, 'fld qword [edi]\n    fstp qword [edi]'),
  ('m64   fld; fadd k; fstp', A, 'fld qword [edi]\n    fadd qword [edi+16]\n    fstp qword [edi]'),
  ('m64   fadd [m]; fst [m] (st0 kept)', A + '\n    fld qword [edi+16]', 'fld qword [edi]\n    fadd st0, st1\n    fstp qword [edi]'),
- ('m64   fst [m]; fadd [m] on st0', A + '\n    fld qword [edi+16]', 'fst qword [edi]\n    fadd qword [edi]'),
+ ('m64   fst [m]; fmul [m] on st0', A + '\n    fld1', 'fst qword [edi]\n    fmul qword [edi]'),
  ('m32   fld; fadd k; fstp', A, 'fld dword [edi+32]\n    fadd qword [edi+16]\n    fstp dword [edi+32]'),
  ('m80   fld; fadd k; fstp', A + '\n    fld qword [edi]\n    fstp tword [edi+64]', 'fld tword [edi+64]\n    fadd qword [edi+16]\n    fstp tword [edi+64]'),
  ('m64   fst st0 -> mov eax -> no chain', A + '\n    fld qword [edi]', 'fst qword [edi]\n    mov eax, [edi+4]'),
@@ -40,6 +40,8 @@ def copy(body, step, it=40): return f"""
     fninit
     mov edx, {it}
   .o:
+    mov esi, 0x20000
+    mov edi, 0x20C40
     xor ecx, ecx
   .lp:
 {body}
@@ -56,10 +58,14 @@ def copy(body, step, it=40): return f"""
 def x8(s, w=8): return ''.join('    ' + s.format(i=i, o=w * i) + '\n' for i in range(8))
 
 
+P = '    lea esi, [esi+64]\n    lea edi, [edi+64]\n'                 # (the loop puts them back)
 C = [
  ('copy  doubles: fld m64; fstp m64', x8('fld qword [esi+ecx+{o}]\n    fstp qword [edi+ecx+{o}]'), 8),
  ('copy  MOVQ: 8 loads, 8 paddb mm,m64, 8 stores', x8('movq mm{i}, [esi+ecx+{o}]') + x8('paddb mm{i}, [esi+ecx+{o}]') + x8('movq [edi+ecx+{o}], mm{i}'), 8),
  ('copy  MOVQ: 8 loads, 8 stores', x8('movq mm{i}, [esi+ecx+{o}]') + x8('movq [edi+ecx+{o}], mm{i}'), 8),
+ ('copy  doubles, pointers without an index', x8('fld qword [esi+{o}]\n    fstp qword [edi+{o}]') + P, 8),
+ ('copy  MOVQ 8 + 8 paddb + 8, no index', x8('movq mm{i}, [esi+{o}]') + x8('paddb mm{i}, [esi+{o}]') + x8('movq [edi+{o}], mm{i}') + P, 8),
+ ('copy  MOVQ 8 + 8, no index', x8('movq mm{i}, [esi+{o}]') + x8('movq [edi+{o}], mm{i}') + P, 8),
  ('copy  floats: fld m32; fstp m32', x8('fld dword [esi+ecx+{o}]\n    fstp dword [edi+ecx+{o}]', 4), 4),
  ('copy  dwords: mov r32,m; mov m,r32', x8('mov eax, [esi+ecx+{o}]\n    mov [edi+ecx+{o}], eax', 4), 4),
 ]
