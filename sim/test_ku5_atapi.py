@@ -223,7 +223,8 @@ def test_link(td):
     assert port.packet(b'') == port.packet(A.head(1, 2, 0, 77, 0)) == port.packet(A.head(0x41, 0, 0, 0, 0) + bytes(64)) == port.packet(b'X' * 40) == []
     m = port.med; port.insert(paths[1]); w = lambda lba, med: port.packet(A.head(1, 2, 0, A.CD | lba, med))
     assert w(8, m)[0][16:] == raw[0][4096:5120] and w(9, port.med)[0][16:] == raw[1][4096:5120] and w(1 << 26, m)[0][16:] == w(1 << 25, m)[0][16:] == bytes(1024)
-    port.insert(paths[2]); port.insert(paths[3]); assert w(8, m)[0][16:] == raw[3][4096:5120] and port.drive.disc.blocks == 870                       # (the number is unknown by now)
+    n = port.med; port.eject(); port.insert(paths[2]); port.insert(paths[3]); assert w(8, m)[0][16:] == raw[0][4096:5120] and port.drive.disc.blocks == 870 and len(port.all) == 3        # (the disc of the last answer, whatever came since)
+    assert w(8, n)[0][16:] == raw[3][4096:5120]                                                                                                          # (a number the PC was never told)
     class Broken: fileno = lambda s: 999999
     port.drive.news = 0; d = port.drive.disc; good = d.part; d.part = [(0, d.blocks, Broken(), 0, 2048, 0)]; m = port.med
     a = port.packet(A.head(0x21, 2, 6, 0, 0) + read10(300, 1) + struct.pack('<HH', 0, m)); assert len(a) == 1 and a[0][16:20] == bytes((2, 3, 0x11, 0)) and port.med == m

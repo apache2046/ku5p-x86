@@ -24,7 +24,7 @@ What the host program (tools/ku5_server.py) has to do:
 As a program:  ku5_atapi.py iso <folder> <file.iso>    makes an image;   ku5_atapi.py info <image>    shows what the PC would see
                ku5_atapi.py pipe [image]               speaks the packets on stdin/stdout, for the simulations (sim/cd_host.h)
 """
-import os, re, shutil, struct, subprocess, sys, tempfile, threading, time
+import os, re, shutil, struct, subprocess, sys, tempfile, threading
 
 BLOCK, RAW, DATA, AUDIO = 2048, 2352, 4, 0                                # bytes of a block, of a raw sector; control nibble of a track
 SYNC = b'\x00' + b'\xff' * 10 + b'\x00'
@@ -102,8 +102,8 @@ def make_iso(folder, out, name=None):
     """an ISO 9660 image with Joliet names of everything in the folder; returns its path"""
     name = re.sub(r'[^A-Za-z0-9_ -]', '_', name or os.path.basename(os.path.abspath(folder)))[:16] or 'CDROM'; junk = '{*/.DS_Store,*/._*,*/.fseventsd,*/.Trashes}'
     if not out.endswith('.iso'): out += '.iso'                             # (hdiutil would do the same)
-    r = subprocess.run(['hdiutil', 'makehybrid', '-quiet', '-ov', '-iso', '-joliet', '-iso-volume-name', re.sub(r'[^A-Z0-9_]', '_', name.upper()),
-                        '-joliet-volume-name', name, '-hide-iso', junk, '-hide-joliet', junk, '-o', out, folder], capture_output=True, text=True)
+    r = subprocess.run(['/usr/bin/hdiutil', 'makehybrid', '-quiet', '-ov', '-iso', '-joliet', '-iso-volume-name', re.sub(r'[^A-Z0-9_]', '_', name.upper()),
+                        '-joliet-volume-name', name, '-hide-iso', junk, '-hide-joliet', junk, '-o', out, folder], capture_output=True, text=True, close_fds=False)          # (so it is posix_spawn: fork stops all threads of a big program)
     if r.returncode or not os.path.exists(out): raise RuntimeError(f'hdiutil: {(r.stderr or r.stdout).strip()}')
     return out
 
@@ -264,11 +264,10 @@ class Port:
     def __init__(self, drive=None, ahead=128):
         self.drive = drive or Drive(); self.drive.on_eject, self.drive.on_load = self.eject, self.insert
         self.ahead, self.lock = ahead, threading.RLock()                  # pieces of 1 KB sent beyond a sequential read
-        self.med, self.discs = 0, {}                                      # number of the medium; {number: disc}: the disc in the drive, and the one before it
+        self.med, self.told, self.discs, self.all = 0, 0, {}, set()       # number of the medium, that of the last answer; {number: disc} for these two; all discs that are open
         self.sent, self.next = bytearray(), 0                             # pieces of the disc that were sent; where a sequential read goes on
         self.small, self.nsmall = {}, 0                                   # {(number, sector): 1 KB of an answer}; how many there were with this number
-        self.last, self.answer, self.seen = None, b'', 0.0                # the last command: a repeated one gets the same answer
-        self.clock = time.monotonic
+        self.last, self.answer = None, b''                                # the last command: a repeated one gets the same answer
         self.log = None                                                   # function for a line of text about every command
 
     # ---- from any thread
@@ -281,12 +280,16 @@ class Port:
     def eject(self):
         with self.lock: self.drive.eject(); self._number(self.med + 1)
 
+    def close(self):
+        """the end: files, images made of folders"""
+        for d in self.all: d.close()
+
     def _number(self, n):
-        """another number for what is in the drive now; the disc before it stays open: the PC may be in the middle of a command"""
-        d, old = self.drive.disc, self.discs.get(self.med); gone = set(self.discs.values()) - {d, old, self.drive.tray}
-        self.med = n & 0xFFFF; self.discs = {k: v for k, v in self.discs.items() if v is old and k != self.med}
-        if d: self.discs[self.med] = d
-        for x in gone: x.close()
+        """another number for what is in the drive now; the disc of the last answer stays open: the PC may be in the middle of that command, however often the disc has been changed since"""
+        d, old = self.drive.disc, self.discs.get(self.told); keep = {d, old, self.discs.get(self.med), self.drive.tray}
+        self.med = n & 0xFFFF; self.discs = {k: v for k, v in ((self.told, old), (self.med, d)) if v}
+        for x in self.all - keep: x.close()
+        self.all = keep - {None}
         self.sent, self.next, self.nsmall = bytearray(d.blocks * 2 if d else 0), 0, 0
 
     # ---- packets
@@ -300,11 +303,11 @@ class Port:
             if kind == T_WANTED and lba & CD: return self._wanted(lba & ~1, flags & 0xFFFF)
         return []
 
-    def _command(self, seq, reset, p, limit, last):
-        now = self.clock(); again = self.last == (seq, p) and now - self.seen < 1.0
+    def _command(self, *q):
+        seq, reset, p, limit, last = q; again = q == self.last            # (also after a long time: the disc may be slow, the cable may have been out)
         if self.last is None or 0 < (last - self.med & 0xFFFF) < 0x8000: self._number(last + 1)       # numbers up to this one were used by another host program
         elif last == 0 and not again: self._number(self.med + 1)          # a new FPGA configuration: its store is empty
-        self.last, self.seen = (seq, p), now
+        self.last = q
         if again: return [self.answer]                                    # (data that got lost are asked for)
         if reset: self.drive.reset()
         status, (key, asc, ascq), data, n = self.drive.handle(p); first, before, after = 0, [], []
@@ -317,7 +320,7 @@ class Port:
             what = f'sense {key:x}/{asc:02x}/{ascq:02x}' if status else f'{n} bytes' + (f' of block {data // BLOCK}' if isinstance(data, int) else ' from the PC' if n and data is None else '')
             self.log(f'CD {seq:3d}  {p.hex(" ")}  limit {limit:5d}  {what}')
         self.answer = head(T_ANSWER, 0, seq, first, 0) + struct.pack('<4BIHH', status, key, asc, ascq, n, self.med, 0)
-        return before + [self.answer] + after
+        self.told = self.med; return before + [self.answer] + after
 
     def _piece(self, lba, data, med): return head(T_PIECE, 1, 0, lba, med) + data
 
@@ -362,7 +365,7 @@ class Port:
 def pipe(image):
     """packets with their length (16 bits) before them on stdin and stdout; every input is answered with a number of packets (16 bits) and the packets.
     Kind F0: the hand at the drive, for tests: data = path of an image to put in, or nothing: eject"""
-    port = Port(); port.clock = lambda: 0.0; i, o = sys.stdin.buffer, sys.stdout.buffer          # (the time of a simulation is another one)
+    port = Port(); i, o = sys.stdin.buffer, sys.stdout.buffer
     if image: port.insert(image); port.drive.news = 0
     if os.environ.get('KU5_CD_LOG'): port.log = lambda t: print(t, file=sys.stderr, flush=True)
     while len(h := i.read(2)) == 2:
