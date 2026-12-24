@@ -1,20 +1,22 @@
+> 这是原版 v6.4 的说明（Gemini 的 `ku5p-x86`），原样保留；当前版本见 [../README.md](../README.md)。
+
 # ku5p-x86
 
 **面向 AMD/Xilinx Kintex UltraScale+ (XCKU5P) 的从零重写 3 发射乱序标准 i686 + 双发射真 80 位 x87 独立 PC SoC（已在实体 KU5P 开发板实板运行 Windows 98 SE 与六款经典游戏）**
 
 [![交互式主页](https://img.shields.io/badge/GitHub%20Pages-架构与性能交互主页-0ea5e9?style=flat-square)](https://apache2046.github.io/ku5p-x86/)
 [![实体板实测](https://img.shields.io/badge/ATK--KU5%20实体板-Win98%20SE%20%40%20160.00%20MHz%20(WNS%20%2B0.000ns)-10b981?style=flat-square)](#实体板独立-pc-socwindows-98-se--经典游戏实测)
-[![裸核 OOC 主频](https://img.shields.io/badge/Vivado%202025.2%20裸核-192.20%20MHz%20(XCKU5P)-0284c7?style=flat-square)](synth/reports/v5.6/route_timing.rpt)
-[![Verilator -Wall](https://img.shields.io/badge/Verilator%20-Wall-0%20告警-22c55e?style=flat-square)](Makefile)
-[![Win98 与 i686 回归](https://img.shields.io/badge/标准回归-UT0..7%20%2B%20W1..26%20%2B%209%2F9%20芯片组全过-a855f7?style=flat-square)](sim/run_ut_suite.py)
-[![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](LICENSE)
+[![裸核 OOC 主频](https://img.shields.io/badge/Vivado%202025.2%20裸核-192.20%20MHz%20(XCKU5P)-0284c7?style=flat-square)](../synth/reports/v5.6/route_timing.rpt)
+[![Verilator -Wall](https://img.shields.io/badge/Verilator%20-Wall-0%20告警-22c55e?style=flat-square)](../Makefile)
+[![Win98 与 i686 回归](https://img.shields.io/badge/标准回归-UT0..7%20%2B%20W1..26%20%2B%209%2F9%20芯片组全过-a855f7?style=flat-square)](../sim/run_ut_suite.py)
+[![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](../LICENSE)
 
-[English](README.md) | **简体中文** | [交互式技术主页 (GitHub Pages)](https://apache2046.github.io/ku5p-x86/)
+[English](README-v6.4.md) | **简体中文** | [交互式技术主页 (GitHub Pages)](https://apache2046.github.io/ku5p-x86/)
 
 ---
 
 > **诚实验证边界声明**
-> - **已在实体 ATK-KU5 (`xcku5p-ffvb676-2-i`) 开发板实板验证 — `v6.4`（`160.000 MHz` 工业慢角零违例闭合！）**：完整独立 PC SoC 在 Vivado 2025.2 **`-2I 100 °C / 0.825V` 工业最差慢角下零违例签收 `160.000 MHz` (`6.250 ns`)**（**`WNS = +0.000 ns`**、**`TNS = 0.000 ns`** 覆盖 `301,008` 条终点、**`WHS = +0.004 ns`**、**`THS = 0.000 ns`**、**`WPWS = 0.000 ns`**、`0` DRC，较 `v6.3` 慢角 Fmax `144.76 MHz` 跃升 **`+15.24 MHz`**；全部 `555` 条 DDR4 异步跨时钟端点裕量 `+1.367/+1.359 ns`、6 组格雷码 `set_bus_skew ≤ 0.886 ns` 全达标；整机仅占 **`162,304` LUT (`74.81%`，较 `v6.3` 猛砍 `-30,803` LUT / 较 `v6.0` 减 `-40,606` LUT！)**、`76,136` FF (`17.55%`)、`418` BRAM (`87.08%`)、`64/64` URAM、`71` DSP，报告归档于 [`synth/reports/v6.4_pc_soc/`](synth/reports/v6.4_pc_soc/)）。新增 **8,192 项（32 MiB 覆盖）4 路 BRAM L2 S-TLB + 双通道无冲刷推测性 `spec_ld`/`spec_st` D-TLB 回填**、**4 流有符号步长 L2 预取器 + 4 路并发 DDR4 流水读**、**零刷新 `PUSHFD/POPFD/MOV Sreg/RDTSC` + `PUSH imm` 融合 + 16 项防活锁 REP 行程预测器**、**S3 Trio64V+ 64-bit 流式纯色填充与桶形移位 VRAM→VRAM BitBLT**，以及 **`-30.8K` LUT 物理瘦身**（4-Bank `RAM32M16` LUTRAM Uop Queue + `AreaOptimized_high`）。约 **12–15 秒**冷启 **Windows 98 SE**（`800×600` 16-bit 高彩桌面 + 板载 PCF8563 实时时钟），实板通过 **`I686W98.EXE` (`24/24`)** 与 **`S3BENCH.EXE` (`10/10`)**（DDRAW ColorFill **`443.55–470.81 MB/s`** `+38.7%–+47.2%`、**DDRAW VRAM→VRAM Blt `204.53 MB/s` = `v6.3` 的 `3.67×`！**、DDRAW `Lock()` LFB 写 **`304.41 MB/s`** = **`6.61×` vs `v6.0`**、DIB **`157.86 MB/s`**、文字 **`216,967 ch/s`**、矢量 **`20,904 ln/s`**），**星际争霸** 336 实体大决战 (`MASS200`) 飙至 **`24.87 fps` 均值（单秒峰 `34 fps` / 持续 `IPC 1.044` / `166.97 MIPS`，较 `v6.3` 同频再涨 `+15.7%` FPS、较 `v6.0` 暴涨 `~10×`，`TLB_walk 0.8%`、`L2_DDR4 3.0%`、`UC_hit 57.2%`、`Flush 1.58%`）**，10 矿大后期 `LONG.REP` **`1×` 稳跑 `34.78 fps`（峰 `41 fps`）**、**`x16` IPC 跃升至 `0.851` / `136.23 MIPS`（`+9.0%` vs `v6.3`，`L2_DDR4 2.6%`，峰 `39 fps`，`HUM 365 万/秒`）**！
+> - **已在实体 ATK-KU5 (`xcku5p-ffvb676-2-i`) 开发板实板验证 — `v6.4`（`160.000 MHz` 工业慢角零违例闭合！）**：完整独立 PC SoC 在 Vivado 2025.2 **`-2I 100 °C / 0.825V` 工业最差慢角下零违例签收 `160.000 MHz` (`6.250 ns`)**（**`WNS = +0.000 ns`**、**`TNS = 0.000 ns`** 覆盖 `301,008` 条终点、**`WHS = +0.004 ns`**、**`THS = 0.000 ns`**、**`WPWS = 0.000 ns`**、`0` DRC，较 `v6.3` 慢角 Fmax `144.76 MHz` 跃升 **`+15.24 MHz`**；全部 `555` 条 DDR4 异步跨时钟端点裕量 `+1.367/+1.359 ns`、6 组格雷码 `set_bus_skew ≤ 0.886 ns` 全达标；整机仅占 **`162,304` LUT (`74.81%`，较 `v6.3` 猛砍 `-30,803` LUT / 较 `v6.0` 减 `-40,606` LUT！)**、`76,136` FF (`17.55%`)、`418` BRAM (`87.08%`)、`64/64` URAM、`71` DSP，报告归档于 [`synth/reports/v6.4_pc_soc/`](../synth/reports/v6.4_pc_soc/)）。新增 **8,192 项（32 MiB 覆盖）4 路 BRAM L2 S-TLB + 双通道无冲刷推测性 `spec_ld`/`spec_st` D-TLB 回填**、**4 流有符号步长 L2 预取器 + 4 路并发 DDR4 流水读**、**零刷新 `PUSHFD/POPFD/MOV Sreg/RDTSC` + `PUSH imm` 融合 + 16 项防活锁 REP 行程预测器**、**S3 Trio64V+ 64-bit 流式纯色填充与桶形移位 VRAM→VRAM BitBLT**，以及 **`-30.8K` LUT 物理瘦身**（4-Bank `RAM32M16` LUTRAM Uop Queue + `AreaOptimized_high`）。约 **12–15 秒**冷启 **Windows 98 SE**（`800×600` 16-bit 高彩桌面 + 板载 PCF8563 实时时钟），实板通过 **`I686W98.EXE` (`24/24`)** 与 **`S3BENCH.EXE` (`10/10`)**（DDRAW ColorFill **`443.55–470.81 MB/s`** `+38.7%–+47.2%`、**DDRAW VRAM→VRAM Blt `204.53 MB/s` = `v6.3` 的 `3.67×`！**、DDRAW `Lock()` LFB 写 **`304.41 MB/s`** = **`6.61×` vs `v6.0`**、DIB **`157.86 MB/s`**、文字 **`216,967 ch/s`**、矢量 **`20,904 ln/s`**），**星际争霸** 336 实体大决战 (`MASS200`) 飙至 **`24.87 fps` 均值（单秒峰 `34 fps` / 持续 `IPC 1.044` / `166.97 MIPS`，较 `v6.3` 同频再涨 `+15.7%` FPS、较 `v6.0` 暴涨 `~10×`，`TLB_walk 0.8%`、`L2_DDR4 3.0%`、`UC_hit 57.2%`、`Flush 1.58%`）**，10 矿大后期 `LONG.REP` **`1×` 稳跑 `34.78 fps`（峰 `41 fps`）**、**`x16` IPC 跃升至 `0.851` / `136.23 MIPS`（`+9.0%` vs `v6.3`，`L2_DDR4 2.6%`，峰 `39 fps`，`HUM 365 万/秒`）**！
 > - **仿真签收边界**：下文 `v5.6` 裸核 `192.20 MHz` OOC 跑分（`nbench` / `C-Ray` / `Dhrystone` / `CoreMark-Algo`）为 Verilator 5.054 周期数 × OOC 后布线主频之裸核指标；全部 `v6.4` Win98/i686/芯片组与异步存储回归套件（Verilator `-Wall` 0 告警、`UT0..UT7` 含 `[UT2b]` 与 **`W1..W26`** 26/26、`[W24] MLP 2.68×` / `6MiB_TLB=24,839c`、`[W26]` 含 ScanDisk `D5`、**`9/9`** PC 芯片组、**4 项 nbench INT Geomean IPC = `1.9264` (`3.71×` / 周期 `3.72×`)**、42/42 一致性、122 组 `6,100/6,100` 86Box 保护模式、151/151 `137,547` 指令 Unicorn Fuzz）100% 通过。
 
 ---
@@ -25,19 +27,19 @@
 
 | Win98 SE `800×600` 16-bit（`~12–15s` 冷启 / HDMI 720p60） | 原生 Win32 `-march=i686` (`24/24 PASS` + `CR4.PGE`) |
 | :---: | :---: |
-| ![Win98 800x600 16-bit 桌面](docs/assets/silicon/win98_800x600_16bit.png) | ![i686 实板验证](docs/assets/silicon/i686_fcomi_fcmov_pass.png) |
+| ![Win98 800x600 16-bit 桌面](assets/silicon/win98_800x600_16bit.png) | ![i686 实板验证](assets/silicon/i686_fcomi_fcmov_pass.png) |
 
 | 星际争霸：同屏 336 实体 `MASS200`（**`24.87 fps` / `IPC 1.044` / `167.0 MIPS`**） | 星际争霸：10 矿后期 `LONG.REP`（**`1×` 稳 `34.78 fps` / `x16` `IPC 0.851`**） |
 | :---: | :---: |
-| ![星际 336 单位决战](docs/assets/silicon/starcraft_mass336.png) | ![星际 10 矿后期实战](docs/assets/silicon/starcraft_long_late.png) |
+| ![星际 336 单位决战](assets/silicon/starcraft_mass336.png) | ![星际 10 矿后期实战](assets/silicon/starcraft_long_late.png) |
 
 | 1995 SciTech `PROFILE.EXE`（`RAM STOSD 104.41 MB/s` / `5,753 ln/s`） | Win98 `S3BENCH.EXE` **`10/10 PASS`**（ColorFill **`443.6–470.8 MB/s`** / **VRAM Blt `204.5 MB/s` `3.67×`**） |
 | :---: | :---: |
-| ![SciTech PROFILE 640x480 16bpp](docs/assets/silicon/scitech_profile_640x480_16bit.png) | ![S3BENCH DirectDraw 16-bit](docs/assets/silicon/s3bench_ddraw_16bit.png) |
+| ![SciTech PROFILE 640x480 16bpp](assets/silicon/scitech_profile_640x480_16bit.png) | ![S3BENCH DirectDraw 16-bit](assets/silicon/s3bench_ddraw_16bit.png) |
 
 ### 实体板 PC SoC 迭代对比（`v6.0` → `v6.1` → `v6.2` → `v6.3` → **`v6.4 @ 160.00 MHz`**，Vivado 2025.2）
 
-![ku5p-x86 实板性能与资源演进 v6.0-v6.4](docs/assets/silicon_evolution_v64.svg)
+![ku5p-x86 实板性能与资源演进 v6.0-v6.4](assets/silicon_evolution_v64.svg)
 
 | 评测维度 | `v6.0` (`122.92 MHz`) | `v6.1` (`138.28 MHz`) | `v6.2` (`147.50 MHz`) | `v6.3` (`160.00 MHz`) | **`v6.4` (`160.00 MHz`)** | 实测增益与架构说明 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -89,7 +91,7 @@
 
 **22 个独立编写的核心 SystemVerilog 模块**（`rtl/*.sv`，**32,594 行**）+ **71 个独立 PC SoC HDL 文件**（`soc/`，**21,853 行** —— 总计 **93 文件 / 54,447 行**）：
 
-![ku5p-x86 v6.4 整机 PC SoC 与核心微架构](docs/assets/soc_architecture_v64.svg)
+![ku5p-x86 v6.4 整机 PC SoC 与核心微架构](assets/soc_architecture_v64.svg)
 
 * **高带宽前端与精确 SMC**：1,024 项 4 宽 BRAM 微操作缓存（`15 RAMB36`，峰值 4 uop/拍、实板星际命中率 `57.2%`、平坦 32 位中断保留）+ **64 KiB 4 路 L1I**（`16+4 BRAM`）配 **3×`32,768×1` BRAM 精确驱逐代码页位图**（零假误杀）+ 4-Bank `RAM32M16` LUTRAM 微操作队列 + **宏融合（`CMP/TEST/ALU/INC/DEC + JCC`、`PUSH imm`）** + **16 项防活锁 REP 行程预测器**。
 * **6 表 BRAM TAGE-SC-L + `3×RAMB36` ITTAGE**：6 几何历史表（高达 64-bit GHR）+ 统计修正器 SC + 16 项 LHT + 256-FTB + 16-RAS + 剔除 RET 污染的 `3×RAMB36E2` ITTAGE + 非分支刷新架构态回滚 `bpu_arch_restore`（`MASS200` `ret=1.3%`、`ind=0.6%`）。
@@ -102,19 +104,19 @@
 
 ## XCKU5P 芯片物理规划与 Vivado 2025.2 时序收敛
 
-![XCKU5P 物理规划](docs/assets/ku5p_floorplan.svg)
+![XCKU5P 物理规划](assets/ku5p_floorplan.svg)
 
-![Vivado 时序收敛轨迹](docs/assets/timing_convergence.svg)
+![Vivado 时序收敛轨迹](assets/timing_convergence.svg)
 
-9 个顶层模块均匀铺满 XCKU5P 全部 16 个时钟区域（`X0Y0:X3Y3`），四大核心模块（`u_be` / `u_fe` / `u_lsu` / `u_l1d`）后布线时序误差收敛至 **`1 ps`** 以内（`192.20 MHz`），总构建耗时压缩至 **1 小时 01 分钟**。详见 [synth/build_ku5p.tcl](synth/build_ku5p.tcl) 与 [synth/reports/v5.6/](synth/reports/v5.6/)。
+9 个顶层模块均匀铺满 XCKU5P 全部 16 个时钟区域（`X0Y0:X3Y3`），四大核心模块（`u_be` / `u_fe` / `u_lsu` / `u_l1d`）后布线时序误差收敛至 **`1 ps`** 以内（`192.20 MHz`），总构建耗时压缩至 **1 小时 01 分钟**。详见 [synth/build_ku5p.tcl](../synth/build_ku5p.tcl) 与 [synth/reports/v5.6/](../synth/reports/v5.6/)。
 
 ---
 
 ## 性能对比与同频历史定位
 
-![性能跃迁与同频历史定位](docs/assets/benchmarks_comparison.svg)
+![性能跃迁与同频历史定位](assets/benchmarks_comparison.svg)
 
-完整 19 项基准测试明细（`v5.6 @ 192.20 MHz` vs `v4.9 @ 187.90 MHz`，`ddr_lat=25`，完整快照见 [tests/baselines/v5.6.json](tests/baselines/v5.6.json)）详见 [README.md](README.md) 与 [交互式网页](https://apache2046.github.io/ku5p-x86/)。
+完整 19 项基准测试明细（`v5.6 @ 192.20 MHz` vs `v4.9 @ 187.90 MHz`，`ddr_lat=25`，完整快照见 [tests/baselines/v5.6.json](../tests/baselines/v5.6.json)）详见 [README.md](README-v6.4.md) 与 [交互式网页](https://apache2046.github.io/ku5p-x86/)。
 
 ---
 
@@ -150,4 +152,4 @@ python3 tools/ku5_udp_server.py --disk win98.img --cow win98.cow --fpga-ip 10.10
 python3 tools/ku5_jtag_probe.py --set-rtc now && python3 tools/ku5_jtag_probe.py --fps 15
 ```
 
-更多测试集说明见 [tests/README.md](tests/README.md)。基于 MIT 协议开源（[LICENSE](LICENSE)）。
+更多测试集说明见 [tests/README.md](../tests/README.md)。基于 MIT 协议开源（[LICENSE](../LICENSE)）。
