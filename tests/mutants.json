@@ -802,7 +802,7 @@
  },
  {
   "name": "hdmi_dots_lost_under_writes",
-  "bug": "v6.4 to s28: the picture's dots waited behind the video memory's writes without a buffer: with writes to another line every clock groups of 16 dots were lost and older ones shown",
+  "bug": "s12 to s28 (frame store in the DDR4; v6.4 has it in block RAM): the picture's dots waited behind the video memory's writes without a buffer: with writes to another line every clock groups of 16 dots were lost and older ones shown",
   "fixed": "this commit",
   "tests": [
    "vid_scaler"
