@@ -376,13 +376,14 @@ def numbers():
 
 
 def late():
-    """how long the PC waits for a sector while the image is sent: with a table of 24 MB (FAT32, mostly empty) in it, with web requests. Time stamps of the kernel, so that this program's own slowness does not count"""
+    """how long the PC waits for a sector while the image is sent: with a table of 24 MB (FAT32, nearly empty) in it, with web requests. Time stamps of the kernel, so that this program's own slowness does not count"""
     import array
-    a = T + '/l.img'; n = 3 << 21; fs = 47000; t = array.array('I', bytes(fs * 512)); m = bytearray(512); b = bytearray(512); F = Fpga(P); F.k.setsockopt(socket.SOL_SOCKET, 0x0400 if sys.platform == 'darwin' else 29, 1)
-    for i in range(len(t)): t[i] = 0x0FFFFFFF * (i < len(t) // 20 or i % 200000 == 0)
-    struct.pack_into('<BBBBBBBBII', m, 446, 0x80, 0, 0, 0, 12, 0, 0, 0, 63, n - 63); struct.pack_into('<HBHBHHBHHHII', b, 11, 512, 1, 32, 2, 0, 0, 0xF8, 0, 63, 255, 63, n - 63); struct.pack_into('<I', b, 36, fs); m[510:] = b[510:] = b'\x55\xaa'
+    a = T + '/l.img'; n = 9 << 20; half = 6 << 20; fs = 47000; t = array.array('I', bytes(fs * 512)); m = bytearray(512); b = bytearray(512); F = Fpga(P); F.k.setsockopt(socket.SOL_SOCKET, 0x0400 if sys.platform == 'darwin' else 29, 1)
+    for i in range(len(t) // 200): t[i] = 0x0FFFFFFF
+    struct.pack_into('<BBBBBBBBII', m, 446, 0x80, 0, 0, 0, 12, 0, 0, 0, 63, half - 63); struct.pack_into('<BBBBBBBBII', m, 462, 0, 0, 0, 0, 0x83, 0, 0, 0, half, n - half); struct.pack_into('<HBHBHHBHHHII', b, 11, 512, 1, 32, 2, 0, 0, 0xF8, 0, 63, 255, 63, half - 63); struct.pack_into('<I', b, 36, fs); m[510:] = b[510:] = b'\x55\xaa'
     with open(a, 'wb') as f: f.truncate(n * 512); f.write(m); f.seek(63 * 512); f.write(b); f.seek(95 * 512); f.write(t.tobytes())
-    p = start(a); F.poll(0.3); W = []; stop_ = []
+    p = start(a); W = []; stop_ = []
+    while not F.id: F.poll(0.001)
     def load():
         while not stop_:
             try: web('/disk?lba=1000000&n=16384'); web('/stat'); time.sleep(0.02)
@@ -391,7 +392,7 @@ def late():
     while len(W) < 500:
         assert time.monotonic() < e and p.poll() is None, f'{len(W)} answers in 60 s'
         if want is None:
-            F.poll(R.random() * 0.006); want = R.randrange(n // 2, n) & ~127
+            F.poll(R.random() * 0.006); want = R.randrange(half, n) & ~127
             if want in got: want = None; continue
             t0 = time.time(); F.rd_no += 1; F.miss += 1; F.tx(1, 2, F.rd_no, want, F.fl()); t1 = time.time(); again = t1 + 0.016
         elif time.time() > again: F.tx(1, 2, F.rd_no, want, F.fl()); again += 0.016
@@ -404,7 +405,7 @@ def late():
                 s, u = struct.unpack('<qi', x[0][2][:12]); want = None
                 if t1 - t0 < 0.0001: W.append((s + u * 1e-6 - t0) * 1e3)                                      # (else this program was kept from running in between)
             F.hear(d)
-    stop_.append(1); h.join(6); stop(p); F.k.close(); W.sort(); m = len(W); assert W[m // 2] < 1 and W[m * 9 // 10] < 5, f'median {W[m // 2]:.2f}, 90 % {W[m * 9 // 10]:.2f} ms'
+    stop_.append(1); h.join(6); stop(p); F.k.close(); W.sort(); m = len(W); assert W[m // 2] < 1 and W[m * 99 // 100] < 4 and W[-1] < 40, f'median {W[m // 2]:.2f}, 99 % {W[m * 99 // 100]:.2f}, worst {W[-1]:.2f} ms'
     print(f'PASS answer for a wanted sector while the image is sent: median {W[m // 2]:.2f} ms, 99 % {W[m * 99 // 100]:.2f} ms, worst {W[-1]:.2f} ms ({F.piece >> 10} MB beside it)')
 
 
@@ -620,10 +621,23 @@ def chaos():
 PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside, sticks, strangers, page, pointer, owner, older, chaos]
 
 
+def together():
+    """all parts, four at a time, each in a process of its own (70 s one after the other); the one that measures times alone at the end"""
+    from concurrent.futures import ThreadPoolExecutor
+    run = lambda f: subprocess.run([sys.executable, '-B', os.path.abspath(__file__), f.__name__], capture_output=True, text=True); bad = 0
+    with ThreadPoolExecutor(4) as x: L = [(f, x.submit(run, f)) for f in PARTS if f is not late]; L = [(f, r.result()) for f, r in L]
+    for f, r in L + [(late, run(late))]:
+        o = r.stdout.strip().split('\n'); print('\n'.join(l for l in o if l != 'test_ku5_server: PASS'), flush=True); bad += r.returncode != 0
+        if r.returncode: print(f'FAILED: {f.__name__}\n' + r.stderr[-3000:], flush=True)
+    return bad
+
+
 if __name__ == '__main__':
+    if not sys.argv[1:]:
+        shutil.rmtree(T); bad = together(); print(f'test_ku5_server: {"PASS" if not bad else f"FAILED ({bad})"}'); sys.exit(bad != 0)
     try:
         for f in PARTS:
-            if not sys.argv[1:] or f.__name__ in sys.argv[1:]: R.seed(7); f()
+            if f.__name__ in sys.argv[1:]: R.seed(7); f()
         print('test_ku5_server: PASS')
     except BaseException:
         try: print(web('/state'))
