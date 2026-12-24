@@ -6,6 +6,9 @@
 //   tb_atapi [seed] [commands] [loss] <image> <image> <program> ...   the host is a program that speaks through pipes (tools/ku5_atapi.py pipe); real images
 //
 //   Sequences  detection and commands as in the Bochs BIOS, SeaBIOS, atapi.sys/uniata (NT, ReactOS) and libata/ide-cd (Linux)
+//   Windows    the way of ESDI_506.PDR (Windows 98): the status port is read back to back with interrupts off, whatever it says, then IRQ14 is waited for.
+//              The requests go through the real interrupt controllers (pic.v): one for every block and one for the end, none while the drive is busy,
+//              none of an earlier command, also when the disk is selected in between
 //   Random     commands with any length, limit, direction, result, 16 and 32 bits, with interrupts and without; between them the disk is read and written
 //              (its sectors take the places of the CD's in the store and the other way round); the medium changes: never a sector of the old one
 //   Resets     SRST, DEVICE RESET, reset of the PC, a command to the disk, another packet: in every state of the drive
@@ -83,7 +86,7 @@ static void disk_piece(uint32_t lba, bool rep, uint64_t dl) { lba &= ~1u; if (lb
 // ---------------------------------------------------------------------------- host: the CD-ROM drive
 // The model: command C0 says what the answer is: 1 bit 0 CHECK CONDITION, bit 1 data to the drive; 2-4 bytes; 5 sense key; 6-9 sector; 10-11 any number.
 static uint16_t med = 0x1234; static std::vector<uint16_t> med_ans = {0};      // (the FPGA has one of these: the answer to a command that was given up may have come)
-static static std::map<std::pair<uint16_t, uint32_t>, V> small_data; static uint32_t small_at = 0; static bool cd_ready = true; static int m_key = 0, m_asc = 0;
+static static std::map<std::pair<uint16_t, uint32_t>, V> small_data; static uint32_t small_at = 0; static bool cd_ready = true; static int m_key = 0, m_asc = 0, m_news = 0;
 static V last_cmd, last_ans; static uint64_t c_cmd = 0, c_again = 0, c_want = 0; static uint8_t cmd_no = 0; static bool rst_due = false;      // (the drive was reset, the host has not been told)
 static V cd_bytes(uint16_t m, uint32_t lba, uint32_t n) { V o; for (uint32_t i = 0; o.size() < n; i++) { Sec s = image_sector(0xCD000000u | m, lba + i); o.insert(o.end(), s.begin(), s.end()); } o.resize(n); return o; }
 static void cd_piece(uint16_t m, uint32_t lba, uint64_t dl) {
@@ -95,6 +98,7 @@ static V mini(const uint8_t* c) {                                               
   uint32_t lba = c[2] << 24 | c[3] << 16 | c[4] << 8 | c[5];
   if (c[0] == 0x03) { V s(18, 0); s[0] = 0x70; s[2] = m_key; s[7] = 10; s[12] = m_asc; m_key = m_asc = 0; return give(s, c[4]); }
   if (c[0] == 0x12) { V s(36, ' '); const uint8_t h[8] = {5, 0x80, 0, 0x21, 31, 0, 0, 0}; std::memcpy(&s[0], h, 8); std::memcpy(&s[8], "KU5P    CD-ROM DRIVE    1.0 ", 28); return give(s, c[4]); }
+  if (m_news) { m_news--; return m_news ? fail(2, 0x3A) : fail(6, 0x28); }
   if (!cd_ready) return fail(2, 0x3A);
   if (c[0] == 0x00) { V r(12, 0); r[0] = 0xC0; return r; }
   if (c[0] == 0x25) { const uint8_t s[8] = {0, 0, 0x7F, 0xFF, 0, 0, 8, 0}; return give(V(s, s + 8), 8); }
@@ -112,6 +116,7 @@ static void cd_command(uint8_t sub, uint16_t seq, const uint8_t* c) {
   V a(12, 0); a[0] = chk ? 2 : 0; a[1] = chk ? r[5] : 0; if (!chk) std::memcpy(&a[4], &n, 4); std::memcpy(&a[8], &med, 2); a[2] = 0x5A; a[10] = 0x77; med_ans.push_back(med); last_ans = payload(0x13, rnd(), seq, chk || out || !n ? rnd() % CD : lba, rnd(), a);
   std::vector<uint32_t> P; if (!chk && !out) for (uint32_t l = lba & ~1u; l < lba + (n + 511) / 512; l += 2) P.push_back(l); int how = rnd() % 5; if (how == 1) std::reverse(P.begin(), P.end()); size_t first = how == 2 ? 0 : std::min<size_t>(P.size(), 4);
   if (how != 3) for (size_t i = 0; i < first; i++) cd_piece(med, P[i], dl); send(last_ans, dl); if (how != 3) for (size_t i = first; i < P.size(); i++) cd_piece(med, P[i], dl);
+  if (how == 3 && !P.empty() && one_in(2)) cd_piece(med - 1, P[0], dl + 1000000 + rnd() % 4000000);        // (late, from the disc before: the PC asks for this sector now, but of the new one)
 }
 static void host_frame(const V& f) {
   if (f[13] != 0 || ipsum(&f[14]) || std::memcmp(&f[42], "KU5P", 4)) { bad("IP header"); return; }
@@ -173,7 +178,23 @@ static void outb(int p, int v) { io(true, p, 0, v); if ((p == ALT && v & 4) || (
 static uint8_t wait_for(int mask, int val, int port, double limit_us = 20000) { uint64_t e = t + (uint64_t)(limit_us * 1e6); uint8_t s; while (((s = inb(port)) & mask) != val) if (t > e) { bad("status %02x instead of %02x (mask %02x), state %d", s, val, mask, d->cd_st); finish(); } return s; }
 static void wait_irq(double limit_us = 40000) { uint64_t e = t + (uint64_t)(limit_us * 1e6); while (!d->irq) { tick(); if (boom) throw Boom(); if (t > e) { bad("no interrupt, state %d", d->cd_st); finish(); } } if (gaps) tick(rnd() % (gaps * 3)); }
 static void put_words(const uint8_t* p, int n, bool w32) { for (int i = 0; i < n;) if (w32 && n - i >= 4) { uint32_t v; std::memcpy(&v, p + i, 4); io(true, DATA, 2, v); i += 4; } else { io(true, DATA, 1, p[i] | p[i + 1] << 8); i += 2; } }
-static V get_bytes(int n, bool w32) { V o; while ((int)o.size() < n) { int w = w32 && n - (int)o.size() >= 4 ? 2 : 1; uint32_t v = io(false, DATA, w); for (int k = 0; k < (w == 2 ? 4 : 2); k++) o.push_back(v >> 8 * k); } o.resize(n); return o; }
+static bool one_only = false;                                                   // the request for this block has been taken: no other one may come
+static V get_bytes(int n, bool w32) { V o; while ((int)o.size() < n) { if (one_only && d->pic_int) { bad("a second IRQ14 for the same block"); one_only = false; } int w = w32 && n - (int)o.size() >= 4 ? 2 : 1; uint32_t v = io(false, DATA, w); for (int k = 0; k < (w == 2 ? 4 : 2); k++) o.push_back(v >> 8 * k); } o.resize(n); return o; }
+
+// ---------------------------------------------------------------------------- the interrupt controllers, and how Windows 98 uses them
+static uint64_t c_irq14 = 0;
+static void pic_out(bool slave, int a0, int v) { d->pic_wr = 1; d->pic_slave = slave; d->pic_a0 = a0; d->pic_d = v; tick(); d->pic_wr = 0; tick(); }
+static void pic_init() { for (int s = 0; s < 2; s++) { pic_out(s, 0, 0x11); pic_out(s, 1, s ? 0x70 : 8); pic_out(s, 1, s ? 2 : 4); pic_out(s, 1, 1); pic_out(s, 1, s ? 0xBF : 0xFB); } }
+static void eoi() { pic_out(true, 0, 0x20); pic_out(false, 0, 0x20); }
+static void quiet(int clocks, const char* what) { for (int i = 0; i < clocks; i++) { if (d->pic_int) { bad("IRQ14 %s", what); return; } tick(); } }
+static void irq14(const char* what) {                                           // interrupts are on now: the request has to come, or is there already
+  tick(8);                                                                       // (OUT, STI and one instruction more: until then a request that was dropped has gone through both controllers)
+  uint64_t e = t + 40000000000ull; while (!d->pic_int) { tick(); if (boom) throw Boom(); if (t > e) { bad("no IRQ14 (%s), state %d, line %d, interrupt controllers %08x", what, d->cd_st, d->irq, d->pic_st); finish(); } }
+  EXPECT(d->pic_vec == 0x76, "vector %02x", d->pic_vec); d->pic_ack = 1; tick(); d->pic_ack = 0; c_irq14++; tick(rnd() % 30); uint8_t s = inb(ALT); EXPECT(!(s & BSY), "IRQ14 (%s) while the drive is busy: %02x", what, s);
+  eoi();
+}
+static void back_to_back() { int g = gaps; gaps = 0; for (int n = one_in(4) ? 0 : one_in(3) ? rnd() % 400 : rnd() % 12; n > 0; n--) inb(STAT); gaps = g; }
+static void other_and_back() { if (!one_in(3)) return; tick(rnd() % 300); outb(DH, 0xA0); tick(8); EXPECT(!(d->cd_irq && d->pic_int), "a request of a device that is not selected"); for (int i = rnd() % 3; i >= 0; i--) { uint8_t s = inb(one_in(2) ? ALT : STAT); EXPECT((s & (BSY | DRDY | DRQ)) == DRDY, "the disk says %02x", s); } tick(rnd() % 300); outb(DH, 0xB0); }
 
 // ---------------------------------------------------------------------------- the disk
 static std::unordered_map<uint32_t, Sec> truth; static uint64_t c_rd = 0, c_wr = 0;
@@ -189,32 +210,36 @@ static void disk_io() {
 }
 
 // ---------------------------------------------------------------------------- the drive: a packet, everything is checked
-static uint64_t c_blocks = 0, c_bytes = 0; static uint16_t last_n = 0;
-static uint64_t c_peek = 0; static bool peeks = true;
-static void peek(int n) { if (!peeks || !one_in(n)) return; c_peek++; outb(DH, 0xA0); uint8_t s = inb(one_in(2) ? ALT : STAT); EXPECT((s & (BSY | DRDY | DRQ)) == DRDY, "the disk says %02x", s); outb(DH, 0xB0); irqs = d->irq; }     // a look at the other device in the middle of everything
+static uint64_t c_blocks = 0, c_bytes = 0;
+static uint64_t c_peek = 0;
+static void peek(int n) { if (!one_in(n)) return; c_peek++; outb(DH, 0xA0); uint8_t s = inb(one_in(2) ? ALT : STAT); EXPECT((s & (BSY | DRDY | DRQ)) == DRDY, "the disk says %02x", s); outb(DH, 0xB0); irqs = d->irq; }     // a look at the other device in the middle of everything
 struct Res { bool chk; int key; V data; int blocks; };
 static bool again = false;                                                      // PACKET although the drive waits for the bytes of the last one
 struct Cmd { uint8_t c[12]; int limit; bool ien, w32; bool out; int n; };        // n: bytes that have to come (-1: not known)
-static Res packet(const Cmd& q) {
+static Res packet(const Cmd& q, bool win = false) {                             // win: with IRQ14, as described above
   Res r{false, 0, {}, 0}; int lim = q.limit < 2 ? 2048 : std::min(q.limit, 2048), left = q.n;
-  outb(ALT, q.ien ? 8 : 10); outb(DH, 0xB0 | rnd() % 16 | (one_in(2) ? 0x40 : 0)); if (!again) wait_for(BSY | DRQ, 0, one_in(2) ? ALT : STAT); if (one_in(4)) inb(STAT);
+  outb(ALT, q.ien || win ? 8 : 10); outb(DH, 0xB0 | rnd() % 16 | (one_in(2) ? 0x40 : 0)); if (!again) wait_for(BSY | DRQ, 0, one_in(2) ? ALT : STAT); if (one_in(4)) inb(STAT);
   outb(ERR, 0); outb(SC, rnd()); outb(SN, rnd()); outb(CL, q.limit); outb(CH, q.limit >> 8); irqs = 0; outb(STAT, 0xA0);
   uint8_t s = wait_for(BSY, 0, one_in(2) ? ALT : STAT); EXPECT((s & (DRQ | CHK | DRDY)) == (DRQ | DRDY), "status %02x before the packet", s); EXPECT((inb(SC) & 7) == 1, "interrupt reason before the packet"); EXPECT(irqs == 0, "interrupt before the packet");
-  put_words(q.c, 12, q.w32);
+  if (win) { tick(8); quiet(one_in(2) ? 1 : 200, "of an earlier command, before the packet"); }
+  put_words(q.c, 12, q.w32 && !win);
   for (;;) {
-    peek(4); for (uint64_t e = t + 40000000000ull; q.ien ? !d->irq : inb(ALT) & BSY;) { tick(); if (boom) throw Boom(); peek(400); if (t > e) { bad("nothing happens, state %d", d->cd_st); finish(); } }
-    if (q.ien) { wait_irq(); EXPECT(irqs == 1, "%d interrupts", irqs); if (one_in(3)) { s = inb(ALT); EXPECT(!(s & BSY) && d->irq, "alternate status %02x, interrupt %d", s, d->irq); } s = inb(STAT); EXPECT(!(s & BSY), "BSY after the interrupt"); EXPECT(!d->irq, "the interrupt stays after the status was read"); irqs = 0; }
+    if (win) { back_to_back(); other_and_back(); if (one_in(4)) back_to_back(); irq14("block or end"); s = inb(STAT); EXPECT(!(s & BSY), "BSY after IRQ14"); }
+    else { peek(4); for (uint64_t e = t + 40000000000ull; q.ien ? !d->irq : inb(ALT) & BSY;) { tick(); if (boom) throw Boom(); peek(400); if (t > e) { bad("nothing happens, state %d", d->cd_st); finish(); } } }
+    if (win) {} else if (q.ien) { wait_irq(); EXPECT(irqs == 1, "%d interrupts", irqs); if (one_in(3)) { s = inb(ALT); EXPECT(!(s & BSY) && d->irq, "alternate status %02x, interrupt %d", s, d->irq); } s = inb(STAT); EXPECT(!(s & BSY), "BSY after the interrupt"); EXPECT(!d->irq, "the interrupt stays after the status was read"); irqs = 0; }
     else { s = wait_for(BSY, 0, STAT); EXPECT(!d->irq, "interrupt with nIEN"); }
     uint8_t ir = inb(SC) & 7; EXPECT(s & DRDY, "status %02x without DRDY", s);
     if (!(s & DRQ)) { EXPECT(ir == 3, "interrupt reason %d at the end", ir); r.chk = s & CHK; r.key = inb(ERR); EXPECT(r.chk || r.key == 0, "error register %02x without CHK", r.key); r.key >>= 4; break; }
     int n = inb(CL) | inb(CH) << 8; r.blocks++; c_blocks++; c_bytes += n; EXPECT(!(s & CHK), "CHK with data"); EXPECT(ir == (q.out ? 0 : 2), "interrupt reason %d with data", ir); EXPECT(n > 0 && n <= lim, "block of %d bytes, limit %d", n, lim);
     if (left > lim) lim = lim < 4 ? 2 : lim & ~3;                               // (more than one block: whole doublewords)
     if (q.n >= 0) { EXPECT(n == std::min(left, lim), "block of %d bytes, limit %d, left %d", n, lim, left); left -= n; }
-    peek(8);
+    if (!win) peek(8);
+    one_only = win;
     if (q.out) { V x(n + 1); for (auto& y : x) y = rnd(); put_words(x.data(), (n + 1) & ~1, q.w32); r.data.insert(r.data.end(), x.begin(), x.begin() + n); } else { V x = get_bytes(n, q.w32); r.data.insert(r.data.end(), x.begin(), x.end()); }
+    one_only = false;
     if (one_in(3)) { s = inb(ALT); EXPECT((s & BSY) || (s & DRQ ? left != 0 : 1), "status %02x after a block", s); }
   }
-  EXPECT(!rst_due || py.on(), "the host does not know of the reset"); if (q.n >= 0) EXPECT(left == 0, "%d bytes are missing", left); tick(20); EXPECT(irqs == 0 && !d->irq, "one interrupt more"); return r;
+  EXPECT(!rst_due || py.on(), "the host does not know of the reset"); if (q.n >= 0) EXPECT(left == 0, "%d bytes are missing", left); if (win) quiet(300, "after the end of the command"); else { tick(20); EXPECT(irqs == 0 && !d->irq, "one interrupt more"); } return r;
 }
 static Cmd c_test(int n, uint32_t lba, bool chk, bool out, int key) { Cmd q{}; q.c[0] = 0xC0; q.c[1] = chk | out << 1; q.c[2] = n >> 16; q.c[3] = n >> 8; q.c[4] = n; q.c[5] = key; for (int i = 0; i < 4; i++) q.c[6 + i] = lba >> (24 - 8 * i); q.c[10] = rnd(); q.c[11] = rnd(); q.n = chk ? 0 : n; q.out = out; return q; }
 static int any_limit() { static const int L[] = {0xFFFF, 0xFFFE, 0xFFF0, 0x8000, 0x0800, 0x0800, 0x0200, 0, 2, 12, 36, 510, 514, 1000, 1023, 2046, 2047, 2049, 0x0A00}; return one_in(4) ? 2 + rnd() % 3000 : L[rnd() % (sizeof L / sizeof *L)]; }
@@ -222,8 +247,14 @@ static void random_packet() {
   where = "packet"; if (one_in(12)) med++;                                      // another disc
   int k = rnd() % 10, n = k < 2 ? 0 : k < 5 ? 1 + rnd() % 100 : k < 9 ? (1 + rnd() % 4) * 2048 : one_in(3) ? 1 + rnd() % 70000 : 1 + rnd() % 9000; bool chk = one_in(6), out = one_in(8); if (out && n > 500) n = 1 + rnd() % 500;
   uint32_t lba = CD | (one_in(5) ? SMALL : 0) | (rnd() % 700 * (one_in(4) ? 1 : 4)); Cmd q = c_test(n, lba, chk, out, 1 + rnd() % 15); q.limit = any_limit(); if (n / (q.limit ? q.limit : 1) > 40) q.limit = 0x800; q.ien = one_in(2); q.w32 = one_in(3);
-  uint16_t m = med; Res r = packet(q); EXPECT(r.chk == chk && r.key == (chk ? q.c[5] : 0), "result %d, key %x instead of %d, %x", r.chk, r.key, chk, q.c[5]); med_ans = {m};
+  uint16_t m = med; Res r = packet(q, one_in(3)); EXPECT(r.chk == chk && r.key == (chk ? q.c[5] : 0), "result %d, key %x instead of %d, %x", r.chk, r.key, chk, q.c[5]); med_ans = {m};
   if (!chk && !out) { V e = cd_bytes(m, lba, n); EXPECT(r.data == e, "wrong data: %d bytes of sector %x, medium %04x, limit %d", n, lba, m, q.limit); }
+}
+
+// a command is given up while its packet is on the wire (0.7 us), the next one follows as fast as the bus allows: the host must never see a mixture
+static void given_up() {
+  where = "given up on the wire"; int g = gaps; gaps = 0; uint16_t m = med; Cmd q = c_test(2048, CD | rnd() % 800 * 4, false, false, 0); outb(ALT, 10); outb(DH, 0xB0); wait_for(BSY | DRQ, 0, STAT); outb(ERR, 0); outb(CL, 0); outb(CH, 8); outb(STAT, 0xA0); wait_for(BSY | DRQ, DRQ, STAT);
+  put_words(q.c, 12, true); tick(rnd() % 160); if (one_in(2)) outb(STAT, 8); else { outb(ALT, 14); outb(ALT, 10); outb(DH, 0xB0); } med_ans.push_back(m); random_packet(); gaps = g;
 }
 
 // ---------------------------------------------------------------------------- sequences of known programs
@@ -305,6 +336,28 @@ static void read_again() {
   rd(); tick(rnd() % 400); outb(ALT, 14); outb(ALT, 10); if (one_in(3)) lba ^= 1; rd(); EXPECT(!(wait_for(BSY | DRQ, DRQ, STAT) & CHK), "error"); V b = get_bytes(512, true); Sec e = disk_truth(lba); EXPECT(!std::memcmp(b.data(), e.data(), 512), "sector %x is wrong", lba); c_rd++; gaps = g;
 }
 
+static void disk_windows() {                                                     // a sector of the disk, with IRQ14
+  uint32_t lba = rnd() % 5000; outb(ALT, 8); outb(DH, 0xE0); wait_for(BSY | DRQ, 0, STAT); outb(SC, 1); outb(SN, lba); outb(CL, lba >> 8); outb(CH, 0); outb(STAT, 0x20); back_to_back(); irq14("sector of the disk"); uint8_t s = inb(STAT); EXPECT((s & (BSY | DRQ | CHK)) == DRQ, "disk: status %02x", s);
+  one_only = true; V b = get_bytes(512, true); one_only = false; Sec e = disk_truth(lba); EXPECT(!std::memcmp(b.data(), e.data(), 512), "sector %x is wrong", lba); c_rd++; quiet(100, "after the sector");
+}
+static void disk_polled() {                                                      // the same without the interrupt: its request stays in the interrupt controller
+  uint32_t lba = rnd() % 5000; outb(ALT, 8); outb(DH, 0xE0); wait_for(BSY | DRQ, 0, STAT); outb(SC, 1); outb(SN, lba); outb(CL, lba >> 8); outb(CH, 0); outb(STAT, 0x20); wait_for(BSY | DRQ, DRQ, STAT); tick(8); EXPECT(d->pic_int, "the request of a command that was polled is lost"); get_bytes(512, true); c_rd++;
+}
+static void seq_windows() {
+  where = "ESDI_506"; if (!cd_there) return; if (one_in(2)) disk_polled(); outb(ALT, 8); outb(DH, 0xB0); wait_for(BSY, 0, STAT); outb(CL, 0); outb(CH, 2); outb(STAT, 0xA1); back_to_back(); other_and_back(); irq14("IDENTIFY PACKET DEVICE"); uint8_t s = inb(STAT); EXPECT((s & (BSY | DRQ | CHK)) == DRQ, "status %02x", s);
+  one_only = true; V id = get_bytes(512, false); one_only = false; check_identify(id, "ESDI_506"); s = inb(STAT); EXPECT((s & (BSY | DRDY | DRQ | CHK)) == DRDY, "status %02x after IDENTIFY", s); quiet(300, "after IDENTIFY"); disk_windows(); if (py.on()) return;
+  Cmd u{}, r{}; u.ien = r.ien = true; auto sense = [&](int k, int a) { Cmd q{}; q.c[0] = 3; q.c[4] = 18; q.limit = 18; q.ien = true; q.n = 18; Res x = packet(q, true); EXPECT(!x.chk && x.blocks == 1 && x.data[2] == k && x.data[12] == a, "sense %x/%02x instead of %x/%02x", x.data[2], x.data[12], k, a); };
+  for (int i = 0; i < 2; i++) {                                                   // TEST UNIT READY while discs are changed
+    med++; m_news = 2; Res x = packet(u, true); EXPECT(x.chk && x.key == 2, "no disc first: key %d", x.key); if (one_in(2)) sense(2, 0x3A); if (one_in(3)) { med++; m_news = 2; x = packet(u, true); EXPECT(x.chk && x.key == 2, "changed again: key %d", x.key); }
+    if (one_in(2)) disk_windows(); x = packet(u, true); EXPECT(x.chk && x.key == 6, "then another one: key %d", x.key); if (one_in(2)) sense(6, 0x28); x = packet(u, true); EXPECT(!x.chk, "then ready");
+    for (int k = 0; k < 3; k++) {                                                // READ(10) with 2048 bytes a block
+      int n = 1 + rnd() % 5; uint32_t lba = rnd() % 300; r.c[0] = 0x28; r.c[4] = lba >> 8; r.c[5] = lba; r.c[8] = n; r.limit = one_in(3) ? 0xFFFE : 0x800; r.n = n * 2048; r.w32 = one_in(2); x = packet(r, true); EXPECT(!x.chk && x.blocks == n && x.data == cd_bytes(med, CD | lba * 4, n * 2048), "READ(10): %d blocks of %d, or wrong data", x.blocks, n);
+      if (one_in(2)) disk_windows(); if (one_in(3)) disk_polled();
+    }
+  }
+  med_ans = {med};
+}
+
 // ---------------------------------------------------------------------------- resets and other surprises in every state
 static uint64_t c_met[16][5];
 static void surprise() {
@@ -312,11 +365,11 @@ static void surprise() {
   int n = one_in(4) ? 0 : one_in(3) ? 1 + rnd() % 3000 : 2048 * (1 + rnd() % 3); Cmd q = c_test(n, CD | rnd() % 800 * 4, one_in(8), one_in(6), 5); q.limit = any_limit(); if (n / (q.limit ? q.limit : 1) > 40) q.limit = 0x800; q.ien = one_in(2); q.w32 = one_in(2); static const int W[10] = {1, 1, 2, 60, 1500, 1, 150, 1, 6000, 100};
   if (st == 9) { q = c_test(4096, CD | (3000 + rnd() % 800) * 4, false, false, 0); q.limit = 0x800; q.ien = false; }              // (the middle of a block that is not here yet)
   boom = false; boom_hard = kind == 2; bomb_state = st; bomb_wait = 1 + rnd() % W[st]; where = std::string("before ") + K[kind]; uint16_t m = med; bool hit = false;
-  try { packet(q); med_ans = {m}; } catch (Boom&) { hit = true; } bomb_state = -1; boom = false; if (!hit) return; int at = d->cd_st; c_met[at][kind]++; where = std::string(K[kind]) + " in state " + std::to_string(at); d->io_req = 0;
+  one_only = false; try { packet(q, one_in(3)); med_ans = {m}; } catch (Boom&) { hit = true; } one_only = false; d->pic_ack = d->pic_wr = 0; if (d->pic_st & 0x00FF00FF) eoi(); bomb_state = -1; boom = false; if (!hit) return; int at = d->cd_st; c_met[at][kind]++; where = std::string(K[kind]) + " in state " + std::to_string(at); d->io_req = 0;
   switch (kind) {
-    case 0: outb(ALT, 8 | 4 | (one_in(2) ? 2 : 0)); if (one_in(2)) us(1); if (one_in(2)) { outb(DH, 0xB0); EXPECT(inb(STAT) & BSY, "no BSY"); } outb(ALT, 8); EXPECT(!d->irq, "interrupt"); EXPECT((inb(STAT) & (BSY | DRDY | DRQ)) == DRDY, "the disk"); outb(DH, 0xB0); signature("SRST"); break;
-    case 1: outb(DH, 0xB0); outb(STAT, 0x08); wait_for(BSY, 0, STAT); EXPECT(!d->irq, "interrupt"); signature("DEVICE RESET"); break;
-    case 2: rst_due = true; d->soc_rst = 1; tick(3 + rnd() % 100); d->soc_rst = 0; tick(2 + rnd() % 200); for (int i = 0; !d->cd_on && i < 100; i++) tick(10); outb(ALT, 8); outb(DH, 0xB0); EXPECT(!d->irq, "interrupt"); signature("reset of the PC"); break;
+    case 0: outb(ALT, 8 | 4 | (one_in(2) ? 2 : 0)); if (one_in(2)) us(1); if (one_in(2)) { outb(DH, 0xB0); EXPECT(inb(STAT) & BSY, "no BSY"); } tick(8); EXPECT(!d->pic_int, "a request from before SRST"); outb(ALT, 8); EXPECT(!d->irq, "interrupt"); EXPECT((inb(STAT) & (BSY | DRDY | DRQ)) == DRDY, "the disk"); outb(DH, 0xB0); signature("SRST"); break;
+    case 1: outb(DH, 0xB0); outb(STAT, 0x08); wait_for(BSY, 0, STAT); tick(8); EXPECT(!d->irq && !d->pic_int, "interrupt"); signature("DEVICE RESET"); break;
+    case 2: rst_due = true; d->soc_rst = 1; tick(3 + rnd() % 100); d->soc_rst = 0; tick(2 + rnd() % 200); for (int i = 0; !d->cd_on && i < 100; i++) tick(10); pic_init(); outb(ALT, 8); outb(DH, 0xB0); EXPECT(!d->irq && !d->pic_int, "interrupt"); signature("reset of the PC"); break;
     case 3: for (int i = 1 + rnd() % 3; i > 0; i--) disk_io(); outb(DH, 0xB0); { uint8_t s = wait_for(BSY, 0, STAT, 100000); EXPECT(at != 8 || q.out || !(s & DRQ), "a block goes on without its buffer"); } outb(STAT, 0x08); wait_for(BSY, 0, STAT); signature("DEVICE RESET"); break;
     default: outb(ALT, 8 | 2); outb(DH, 0xB0); if (d->cd_st == 3 || d->cd_st == 8) { outb(CL, 0); outb(CH, 8); outb(STAT, 0xA0); wait_for(BSY | DRQ, DRQ, STAT); if (one_in(2)) { again = true; random_packet(); again = false; break; } }      // (taken in a DRQ phase)
              else wait_for(BSY, 0, STAT, 100000); outb(STAT, 0x08); wait_for(BSY, 0, STAT); break;
@@ -325,7 +378,7 @@ static void surprise() {
 
 // ---------------------------------------------------------------------------- the host is tools/ku5_atapi.py
 static std::vector<V> images; static int img = 0; static std::vector<std::string> paths;
-static Res scsi(std::initializer_list<int> c, int n, int limit = 0xFFFE) { Cmd q{}; int i = 0; for (int x : c) q.c[i++] = x; q.limit = limit; q.ien = one_in(2); q.w32 = one_in(2); q.n = n; return packet(q); }
+static Res scsi(std::initializer_list<int> c, int n, int limit = 0xFFFE) { Cmd q{}; int i = 0; for (int x : c) q.c[i++] = x; q.limit = limit; q.ien = one_in(2); q.w32 = one_in(2); q.n = n; return packet(q, one_in(3)); }
 static void sense(int k, int a, int q) { Res r = scsi({3, 0, 0, 0, 18}, 18); EXPECT(!r.chk && r.data[2] == k && r.data[12] == a && r.data[13] == q, "sense %x/%02x/%02x instead of %x/%02x/%02x", r.data[2], r.data[12], r.data[13], k, a, q); }
 static void change(int i) { py.insert(paths[i]); img = i; }
 static void news() { Res r = scsi({0}, 0, 0); EXPECT(r.chk && r.key == 2, "TEST UNIT READY: no disc first (key %d)", r.key); sense(2, 0x3A, 1); r = scsi({0}, 0, 0); EXPECT(r.chk && r.key == 6, "then a new one (key %d)", r.key); sense(6, 0x28, 0); EXPECT(!scsi({0}, 0, 0).chk, "then ready"); }
@@ -349,8 +402,8 @@ static void session(int commands) {
 static uint64_t seed = 1;
 static void finish() {
   if (d->n_diff) { std::printf("ERROR: the disk was different in %u clocks (%02x)\n", d->n_diff, d->diff); errors++; }
-  std::printf("seed %llu, loss %d/1000, %.1f ms: %llu commands (%llu repeated), %llu blocks of data, %.0f KB, %llu sectors asked for; disk: %llu sectors read, %llu written; %llu packets lost, %llu twice; %u pieces refused, %u requests given up and made again, %llu looks at the other device\n",
-    (unsigned long long)seed, loss, t / 1e9, (unsigned long long)c_cmd, (unsigned long long)c_again, (unsigned long long)c_blocks, c_bytes / 1024.0, (unsigned long long)c_want, (unsigned long long)c_rd, (unsigned long long)c_wr, (unsigned long long)c_lost, (unsigned long long)c_dup, d->n_drop, d->n_kept, (unsigned long long)c_peek);
+  std::printf("seed %llu, loss %d/1000, %.1f ms: %llu commands (%llu repeated), %llu blocks of data, %.0f KB, %llu sectors asked for; disk: %llu sectors read, %llu written; %llu packets lost, %llu twice; %u pieces refused, %u requests given up and made again, %llu looks at the other device, %llu times IRQ14\n",
+    (unsigned long long)seed, loss, t / 1e9, (unsigned long long)c_cmd, (unsigned long long)c_again, (unsigned long long)c_blocks, c_bytes / 1024.0, (unsigned long long)c_want, (unsigned long long)c_rd, (unsigned long long)c_wr, (unsigned long long)c_lost, (unsigned long long)c_dup, d->n_drop, d->n_kept, (unsigned long long)c_peek, (unsigned long long)c_irq14);
   std::printf(errors ? "tb_atapi: FAILED (%d)\n" : "tb_atapi: PASS\n", errors); std::fflush(stdout); std::_Exit(errors ? 1 : 0);
 }
 int main(int argc, char** argv) {
@@ -360,14 +413,14 @@ int main(int argc, char** argv) {
     std::vector<std::string> c(argv + 6, argv + argc); c.push_back(argv[4]); if (!py.start(c)) return 1;
   }
   if (getenv("KU5_TRACE")) trace = atoi(getenv("KU5_TRACE"));
-  d = new D; d->soc_rst = d->ui_rst = d->gmii_rst = 1; d->gmii_rx_valid = 1; d->gmii_tx_step = 1; d->app_rdy = d->app_wdf_rdy = 1; d->cmp_on = 1; d->eval(); us(1); d->ui_rst = 0; d->gmii_rst = 0; us(1); d->init_calib_complete = 1; us(1); d->soc_rst = 0;
+  d = new D; d->soc_rst = d->ui_rst = d->gmii_rst = 1; d->gmii_rx_valid = 1; d->gmii_tx_step = 1; d->app_rdy = d->app_wdf_rdy = 1; d->cmp_on = 1; d->eval(); us(1); d->ui_rst = 0; d->gmii_rst = 0; us(1); d->init_calib_complete = 1; us(1); d->soc_rst = 0; tick(4); pic_init();
   cd_there = false; where = "without a drive"; us(500); tick(40); seq_bochs(); seq_seabios(); seq_nt(); seq_linux(); for (int i = 0; i < 5; i++) disk_io(); EXPECT(!d->cd_on, "a drive that nobody has");
   outb(ALT, 8); outb(DH, 0xB0); for (int p : {ERR, SC, SN, CL, CH, STAT, ALT}) EXPECT(inb(p) == 0, "port %x: somebody is there", p); outb(STAT, 0xA0); outb(STAT, 0xA1); outb(STAT, 0x08); tick(100); EXPECT(inb(STAT) == 0 && !d->irq, "the empty position answers"); outb(DH, 0xA0);
   cd_there = true; info_at = t; for (int i = 0; i < 1000 && !d->cd_on; i++) us(2); EXPECT(d->cd_on, "the drive does not come"); tick(5); outb(DH, 0xB0); signature("a new drive");
-  if (py.on()) { seq_bochs(); seq_seabios(); seq_nt(); seq_linux(); outb(ALT, 8); outb(DH, 0xB0); outb(STAT, 0x08); session(commands); }
+  if (py.on()) { seq_bochs(); seq_seabios(); seq_nt(); seq_linux(); for (int i = 0; i < 5; i++) seq_windows(); outb(ALT, 8); outb(DH, 0xB0); outb(STAT, 0x08); session(commands); }
   else for (int i = 0; i < commands; i++) {
-    if (i % 40 == 3) seq_bochs(); if (i % 40 == 13) seq_seabios(); if (i % 40 == 23) seq_nt(); if (i % 40 == 33) seq_linux(); gaps = i % 7 == 0 ? 0 : i % 7 == 1 ? 100 : 20;
-    if (one_in(3)) disk_io(); if (one_in(8)) read_again(); if (one_in(3)) surprise(); else random_packet();
+    if (i % 40 == 3) seq_bochs(); if (i % 40 == 13) seq_seabios(); if (i % 40 == 23) seq_nt(); if (i % 40 == 33) seq_linux(); if (i % 20 == 8) seq_windows(); gaps = i % 7 == 0 ? 0 : i % 7 == 1 ? 100 : 20;
+    if (one_in(3)) disk_io(); if (one_in(8)) read_again(); if (one_in(10)) given_up(); if (one_in(3)) surprise(); else random_packet();
   }
   where = "end"; for (int i = 0; i < 4000 && d->q_tail != d->q_head; i++) us(5); EXPECT(d->q_tail == d->q_head, "writes that the host did not get"); for (auto& x : truth) if (disk_get(x.first) != x.second) { bad("sector %x at the host", x.first); break; }
   if (!py.on() && commands >= 1000) { static const char* S[] = {"RST", "IDLE", "FREE", "CDB", "HOST", "NEXT", "GET", "GO", "DATA", "MORE"}; for (int s = 2; s < 10; s++) { std::printf("  %-5s", S[s]); for (int k = 0; k < 5; k++) std::printf(" %5llu", (unsigned long long)c_met[s][k]); std::printf("\n"); } }

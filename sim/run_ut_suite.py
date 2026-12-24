@@ -223,7 +223,7 @@ def ut5d_atapi():
     print("\n>>> [UT5d] CD-ROM drive: host side alone, registers at the real link and disk store with a bad network, both together")
     run_cmd([sys.executable, "-B", "sim/test_ku5_atapi.py"], must_contain="ALL 4 CD-ROM HOST TESTS PASSED", label="[UT5d] test_ku5_atapi")
     exe = os.path.join(SIM, "tb_atapi")
-    rtl = ["soc/net/ku5_net.sv", "soc/net/ku5_store.sv", "soc/net/ku5_link.sv", "soc/ku5p_ddr4_bridge.sv", "soc/pc_atapi_cd.sv", "soc/pc_ata_ide.sv"]
+    rtl = ["soc/net/ku5_net.sv", "soc/net/ku5_store.sv", "soc/net/ku5_link.sv", "soc/ku5p_ddr4_bridge.sv", "soc/pc_atapi_cd.sv", "soc/pc_ata_ide.sv", "soc/vendor/pc_chipset/pic.v"]
     if needs_rebuild(exe, rtl + ["sim/atapi_wrap.sv", "sim/tb_atapi.cpp", "sim/cd_host.h"]):
         # the controller before the drive was added: the disk is compared with it
         r = subprocess.run(["git", "show", "54b67a3:soc/pc_ata_ide.sv"], cwd=ROOT, capture_output=True, text=True, check=True)

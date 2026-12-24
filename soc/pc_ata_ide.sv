@@ -250,7 +250,7 @@ module pc_ata_ide (
                          ( io_wr && (st_q == IDE_WR_WAIT)));
   // The drive: a register is there one clock later; its data port waits for the next sector in the middle of a block
   wire is_data        = !is_alt_ctrl && (reg_idx == 3'd0);
-  logic cd_seen, cd_hold, cd_din, cd_id, cd_pos0;
+  logic cd_seen, cd_hold, cd_din, cd_id, cd_pos0, cd_pkt;
   wire cd_first       = io_req && !io_ack && cd_sel && !is_data && !cd_seen;
   wire cpu_fire       = io_req && !io_ack && !(cd_sel ? (is_data ? cd_hold : !cd_seen) : ide_data_stall);
 
@@ -271,7 +271,7 @@ module pc_ata_ide (
   pc_atapi_cd u_cd (
     .clk, .rst, .on(cd_on), .srst(reg_dev_ctrl[2]), .sel(cd_sel),
     .av(acc_q), .awr(acc_wr_q), .aalt(acc_alt_q), .adw(acc_dw_q), .areg(acc_reg_q), .ad(acc_data_q), .feat(reg_features[1:0]),
-    .astat(cd_first && !io_wr && !is_alt_ctrl && (reg_idx == 3'd7)), .rreg(reg_idx), .rq(cd_reg), .irq(cd_irq),
+    .astat(cd_first && !io_wr && !is_alt_ctrl && (reg_idx == 3'd7)), .rreg(reg_idx), .rq(cd_reg), .irq(cd_irq), .pkt(cd_pkt),
     .din(cd_din), .id(cd_id), .hold(cd_hold), .pos0(cd_pos0), .pos_z(buf_byte_q[8:1] == 8'd0),
     .rd_req(cd_rd), .rd_sec(cd_sec), .rd_done(blk_done && cd_go),
     .cd_req, .cd_c, .cd_busy, .cd_ans, .cd_a
@@ -302,7 +302,10 @@ module pc_ata_ide (
     end
   end
 
-  always_ff @(posedge clk) irq_new <= rst || (cpu_fire && io_wr && (is_alt_ctrl ? io_wdata[2] : reg_idx == 3'd7));
+  // With the drive also: its commands, one clock later, when its interrupt has fallen, too (while the line is up the interrupt controller forgets nothing);
+  // a packet; and the other device is selected while the interrupt of this one is up: the line will rise again when it is selected again
+  always_ff @(posedge clk) irq_new <= rst || (cpu_fire && io_wr && (is_alt_ctrl ? io_wdata[2] : reg_idx == 3'd7)) ||
+                                      cd_pkt || (cd_sel && acc_q && acc_wr_q && (acc_alt_q ? acc_data_q[2] : acc_reg_q == 3'd7)) || (cd_on && irq && slave_sel != cd_sel);
 
   always_ff @(posedge clk) begin
     io_ack <= 1'b0;

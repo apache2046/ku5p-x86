@@ -23,7 +23,8 @@ module pc_atapi_cd (
   input  logic [1:0]   feat,                         // features register: overlapped, DMA
   input  logic         astat,                        // the status register is read in this clock: no interrupt any more
   input  logic [2:0]   rreg, output logic [7:0] rq,  // a register to be read, its value one clock later
-  output logic         irq,
+  output logic         irq,                          // rises with DRQ, or with the end of the command
+  output logic         pkt,                          // the last bytes of a packet are here
 
   // ---- data port and sector buffer ----
   output logic         din, id,                      // the PC reads data; they are the words of IDENTIFY
@@ -65,6 +66,7 @@ module pc_atapi_cd (
   assign rd_req = (st == A_GET) || (st == A_MORE);
   assign pos0   = rd_done || (st == A_GO && id);
   assign cd_c   = {fresh, no, raw, cdb};
+  assign pkt    = (st == A_CDB) && dat && awr && last;
 
   always_ff @(posedge clk) begin
     logic sig;                                       // the registers get the signature of a packet device
@@ -91,7 +93,7 @@ module pc_atapi_cd (
         cnt <= cnt - 12'(step);
         for (int i = 0; i < 6; i++)
           if (cnt[3:1] == 3'(6 - i)) cdb[16*i +: 16] <= ad[15:0]; else if (adw && cnt[3:1] == 3'(7 - i)) cdb[16*i +: 16] <= ad[31:16];
-        if (last) begin no <= no + 8'd1; fresh <= rs; rs <= 1'b0; cd_req <= 1'b1; st <= A_HOST; end
+        if (pkt) begin no <= no + 8'd1; fresh <= rs; rs <= 1'b0; cd_req <= 1'b1; st <= A_HOST; end
       end
       A_HOST: if (cd_ans) begin cd_req <= 1'b0; {chk, out, err[7:4], rd_sec, left} <= cd_a; st <= A_NEXT; end
 
