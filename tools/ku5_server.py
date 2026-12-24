@@ -120,12 +120,14 @@ class Disk:
         s.path, s.cow = os.path.abspath(path), cow; s.fd = os.open(path, os.O_RDONLY); s.size = os.fstat(s.fd).st_size // 512; s.over = {}; s.n = 0; s.id = 0; s.log = None    # over: 4 KB block -> data and one byte more, a bit for each changed sector (no lists: the garbage collection would look at each of them, 10 ms for a gigabyte)
         s.new = bytearray(); s.t_bad = -1e9                                                # records that are not yet in the file
         if cow:
+            if os.path.exists(cow) and os.path.samefile(path, cow): sys.exit(f'[DISK] {path} is the file for the changed sectors itself, not an image')
             s.log = patient(lambda: alone(cow), cow, wait); s.id = s.number(keep); d = open(cow, 'rb').read(); n = len(d) // 516; bad = 0
             for i in range(n):
                 if not s.id and d.startswith(NOTHING, 516 * i): bad += 1; continue         # (a power failure leaves zeros where data should be: that would be an empty partition table)
                 s.put(int.from_bytes(d[516 * i:516 * i + 4], 'little'), d[516 * i + 4:516 * i + 516])
             if len(d) % 516: os.ftruncate(s.log, n * 516)                                  # (killed in the middle of a record)
-            if bad: say(f'[DISK] {cow}: {bad} records are missing at the end. If the PC still runs, reset it'); s.rewrite()
+            if bad: say(f'[DISK] {cow}: {bad} records are missing at the end. If the PC still runs, reset it')
+            if bad or n - s.n > max(50000, s.n): s.rewrite()                               # (or most of it is out of date: servers that were killed never clean up)
         s.id = s.id or int.from_bytes(os.urandom(4), 'little') | 1
         if cow: s.note()
         say(f'[DISK] {path}: {s.size} sectors, {s.size / 2048:.0f} MB, {s.n} changed ones from earlier; number {s.id:08x}')
@@ -138,7 +140,8 @@ class Disk:
         """the same number again if the file has everything that was confirmed: what the FPGA has in its memory still counts, and the writes nobody has confirmed will come. Otherwise 0"""
         try:
             o = json.load(open(s.cow + '.id')); i = os.stat(s.cow); o = o if isinstance(o, dict) else dict(id=o[1], closed=o[0]); was, now = json.loads(o.get('image') or o['closed']), json.loads(s.sign())
-            if i.st_size and was[0] == now[0] and was[1] != now[1] and not keep: sys.exit(f'[DISK] {s.path} was changed after the sectors in {s.cow} had been written: together they are a damaged disk.\n       Delete {s.cow} to use the image as it is now, or give --keep-cow')
+            if i.st_size and (was[1] != now[1] if was[0] == now[0] else was[1][0] != now[1][0]) and not keep:                     # (a copy of both under another name is all right)
+                sys.exit(f'[DISK] The sectors in {s.cow} were written for {was[0]} as it was before. With {s.path} as it is now they are a damaged disk.\n       Delete {s.cow} to use the image as it is now, or give --keep-cow')
             if o.get('closed') == s.sign(s.cow): return o['id']
             if o.get('boot') and o['boot'] == boot() and o['image'] == s.sign() and o['file'] == i.st_ino and o['size'] <= i.st_size: return o['id']      # (killed: whatever was confirmed is there, as this computer has not stopped since)
         except (OSError, ValueError, TypeError, KeyError, IndexError): pass
@@ -235,7 +238,8 @@ class Disk:
             for a, c in (('AutoScan=1', 'AutoScan=0'), ('DoubleBuffer=1', 'DoubleBuffer=0'), ('BootMenu=1', 'BootMenu=0')): t = t.replace(a, c)
             k = t.find('\r\n;\r\n')
             if 'Logo=0' not in t and k >= 0: t = t[:k] + '\r\nLogo=0\r\nBootDelay=0\r\n' + t[k + 2:]
-            s.write(l, t[:512].ljust(512, 'x').encode('latin1'))
+            t = t[:512].ljust(512, 'x').encode('latin1')
+            if t != s.read(l, 1): s.write(l, t)
         except (StopIteration, struct.error, IndexError) as e: say('[DISK] MSDOS.SYS not found', e)
 
 
@@ -243,7 +247,7 @@ class Link:
     AHEAD = 64                                                                             # KB sent behind a sector that was wanted
 
     def __init__(s, disk, bind, fpga, port=PORT, ahead=AHEAD, preload=True, hot=None, trace=None, fpga_port=None, wait=20):
-        s.disk, s.peer, s.ahead, s.hot_f = disk, (fpga, fpga_port or port), ahead * 2, hot; s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.disk, s.peer, s.ahead, s.hot_f = disk, (socket.gethostbyname(fpga), fpga_port or port), ahead * 2, hot; s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         for o, v in ((socket.SO_RCVBUF, 4 << 20), (socket.SO_SNDBUF, 4 << 20)): s.k.setsockopt(socket.SOL_SOCKET, o, v)          # (with SO_REUSEADDR a server at 0.0.0.0 would start beside one at 192.168.246.1)
         patient(lambda: s.k.bind((bind, port)), f'{bind}:{port}', wait); s.k.setblocking(False); s.wk, s.wk2 = socket.socketpair(); s.wk.setblocking(False); s.run = True; s.ver = 0; s.lock = threading.Lock()
         s.st = {}; s.st_n = 0; s.st_t = 0.0; s.st_ev = threading.Condition(); s.trace = open(trace, 'wb', buffering=1 << 16) if trace else None; s.t0 = time.monotonic()
@@ -251,7 +255,7 @@ class Link:
         # writes: number of the next one, of the first one the FPGA still has; the last ones (number, sector, data)
         s.next = s.tail = None; s.past = {}; s.ack = False; s.n_want = s.n_write = s.n_again = s.n_piece = 0
         # what the FPGA has been sent: a byte for each KB; pieces sent and pieces it has counted, those since the last moment when none was missing; what the PC waits for and what follows it; what has to be sent again
-        s.there = bytearray(disk.size // 2 + 64); s.own = {}; s.back = None; s.n_sent = 0; s.n_seen = None; s.t_prog = 0.0; s.t_want = 0.0; s.preload = preload; s.jobs = None; s.done = False; s.t_link = None
+        s.there = bytearray(disk.size // 2 + 64); s.own = {}; s.back = None; s.n_sent = 0; s.n_seen = None; s.t_prog = 0.0; s.t_want = 0.0; s.l_want = -1; s.preload = preload; s.jobs = None; s.done = False; s.t_link = None
         s.fly = collections.deque(maxlen=8192); s.soon = collections.deque(); s.redo = collections.deque(); s.t_ask = 0.0; s.most = 2000
         s.mark = 0; s.marked = s.based = False; s.n_mark = None; s.t_mark = 0.0; s.tries = 0
         s.hot = array.array('I'); s.hot_new = []; s.hot_set = set()
@@ -300,7 +304,9 @@ class Link:
 
     # ---- what comes from the FPGA ----
     def wanted(s, lba, seq):
-        s.n_want += 1; s.t_want = time.monotonic(); b = lba >> 3; p = b << 2; q = min(len(s.there), p + 4 + (s.ahead >> 1))
+        now = time.monotonic()
+        if lba == s.l_want and now - s.t_want < 0.004: return                              # (asked again while this program was kept from running: the answer is on its way)
+        s.n_want += 1; s.t_want = now; s.l_want = lba; b = lba >> 3; p = b << 2; q = min(len(s.there), p + 4 + (s.ahead >> 1))
         if b not in s.hot_set: s.hot_set.add(b); s.hot_new.append(b)
         if p < q and s.there[lba >> 1]: s.there[p:q] = bytes(q - p)                        # it was sent, but has not come, or was refused: what follows it may be missing, too
         s.soon.clear(); s.soon += [(lba, 2, True), (b << 3, 8, False), ((b + 1) << 3, s.ahead, False)]         # this KB, however often it was sent; the others of the 4 KB; what comes next
@@ -333,7 +339,7 @@ class Link:
 
     def again(s):
         """the FPGA has started again, or has another disk now: its memory is empty, its numbers begin anywhere"""
-        s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = s.n_seen = s.n_mark = s.next = s.tail = None; s.done = s.based = False; s.fly.clear(); s.redo.clear(); s.soon.clear()
+        s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = s.n_seen = s.n_mark = s.next = s.tail = None; s.l_want = -1; s.done = s.based = False; s.fly.clear(); s.redo.clear(); s.soon.clear()
 
     def packet(s, d, a):
         m, ty, sub, seq, lba, fl = HDR.unpack_from(d)
@@ -507,11 +513,8 @@ class Link:
                     except OSError as e:
                         if e.errno not in NOROUTE + (errno.ECONNREFUSED,): say('[NET]', e)
                         break
-                    if len(d) >= 16 and d[:4] == b'KU5P':
-                        if a != s.peer and a[0] in (s.k.getsockname()[0], '127.0.0.1'): continue        # (not the FPGA)
-                        if a != s.peer: s.peer = a; say('[NET] the FPGA is', a[0])
-                        s.packet(d, a)
-            if s.ack and s.disk.flush(): s.ack = False; s.send(WRITTEN, 0, s.next, 0, s.tag())
+                    if a == s.peer and len(d) >= 16 and d[:4] == b'KU5P': s.packet(d, a)    # (anybody else in the network could write to the disk)
+            if s.ack and s.disk.flush(): s.ack = s.send(WRITTEN, 0, s.next, 0, s.tag()) is False
             s.pump(now); wait = s.urgent() if s.soon else s.fill()
             if now - t_info >= 0.25: t_info = now; s.send(INFO, 0, 0, s.disk.size, s.disk.id); s.send(ASK, 0, 0, 0, 0)
             if s.air: wait = min(wait, 0.004)
@@ -768,7 +771,7 @@ def main():
     aside.start(); t = threading.Thread(target=l.loop, daemon=True); t.start(); threading.Thread(target=view_port, args=(pc, k), daemon=True).start(); say(f'[NET] {o.bind}:{o.port} -> {o.fpga_ip}; http://127.0.0.1:{o.web_port}/')
     import signal
     def stop(*_): raise KeyboardInterrupt
-    for i in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(i, stop)
+    for i in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): i == signal.SIGHUP and signal.getsignal(i) == signal.SIG_IGN or signal.signal(i, stop)                  # (nohup stays nohup)
     try:
         while t.is_alive(): t.join(1)
     except KeyboardInterrupt: pass
