@@ -17,6 +17,8 @@ static inline uint32_t R(uint32_t n) { return R() % n; }
 static const uint32_t MEM = 8u << 20; static const uint64_t STALE = 300, HANG = 6000;
 struct Old { uint64_t until; uint8_t d[32]; };
 struct Line { uint32_t a; std::deque<Old> old; };
+// predecode bits that the L1I keeps with every byte: 1 prefix, 2 0Fh, 4 opcode with ModRM (one-byte map)
+static int pd_of(uint8_t x) { bool p = x == 0x66 || x == 0x67 || x == 0xF0 || x == 0xF2 || x == 0xF3 || x == 0x64 || x == 0x65 || (x & 0xE7) == 0x26; bool m = (x & 0xC4) == 0 || (x >> 4) == 8 || (x >> 3) == 0x1B || x == 0x62 || x == 0x63 || x == 0x69 || x == 0x6B || x == 0xC0 || x == 0xC1 || (x >= 0xC4 && x <= 0xC7) || (x >= 0xD0 && x <= 0xD3) || x == 0xF6 || x == 0xF7 || x >= 0xFE; return p | (x == 0x0F) << 1 | m << 2; }
 struct Store { bool v = false; uint32_t a = 0, lo = 0, hi = 0; uint8_t be = 0, hbe = 0; uint64_t since = 0; };
 int main(int argc, char** argv) {
   uint64_t N = argc > 1 ? std::strtoull(argv[1], 0, 0) : 2000000, seed = argc > 2 ? std::strtoull(argv[2], 0, 0) : 1; bool vb = argc > 3; rs ^= (seed + 1) * 0x9E3779B97F4A7C15ull; for (int i = 0; i < 8; i++) R();
@@ -115,7 +117,7 @@ int main(int argc, char** argv) {
     // ---- answers
     if (sack) { st.v = false; ++n_st; } if (back) dma.v = false; if (dma.v || hold) last_ld = t;
     if (el.v && d->ld_v) { if (d->ld_hit) { int n = (el.a & 31) == 28 ? 4 : 8; if (std::memcmp(&d->ld_data, el.d, n)) fail("load", el.a, (uint8_t*)&d->ld_data, el.d, n); ++n_ld; if (plv && el.a == pl) plv = false; } }
-    if (d->f2_v && d->f2_hit) { uint32_t fl = d->f2_addr & ~31u; const uint8_t* g = (uint8_t*)&d->f2_line[0]; last_if = t; ++n_if; fv = false; if (ff && fl == (fa & ~31u)) ff = false; if (ph == STRICT) last_ld = t;
+    if (d->f2_v && d->f2_hit) { uint32_t fl = d->f2_addr & ~31u; const uint8_t* g = (uint8_t*)&d->f2_line[0]; last_if = t; ++n_if; fv = false; for (int i = 0; i < 32; i++) { int p = 0; for (int k = 0; k < 3; k++) p |= int(d->f2_pd[k] >> i & 1) << k; if (p != pd_of(g[i])) { uint8_t w[2] = {g[i], uint8_t(pd_of(g[i]))}, h[2] = {g[i], uint8_t(p)}; fail("byte and its predecode bits", fl + i, h, w, 2); break; } } if (ff && fl == (fa & ~31u)) ff = false; if (ph == STRICT) last_ld = t;
       if (!std::memcmp(g, &G[fl], 32)) { ++n_cur; } else { bool o = false; if (ph != STRICT) if (Line* l = find(fl)) for (auto& v : l->old) if (v.until + STALE >= t && !std::memcmp(g, v.d, 32)) o = true; if (o) ++n_old; else fail(ph == STRICT ? "stale instruction line" : "instruction line", fl, g, &G[fl], 32); }
       if (ph == STRICT && chk < pool.size() && fl == pool[chk].a) ++chk; }
     // ---- memory model, registered side

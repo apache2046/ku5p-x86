@@ -1,12 +1,13 @@
 """start.py <bitstream> [--image <img>] [--put <src> <dst on D:>]...: configure the board and boot Windows (it must be shut down, or its disk state is given up).
 With the direct cable the link goes down when the FPGA is configured: wait until it is back with 1000 Mbit/s (configure again otherwise), then reset only the PC.
 --image: my server serves another image (with a new overlay); --put: files are copied into the image first (a new clone is made of it);
---fresh: a new clone without earlier changes even without --put"""
+--fresh: a new clone without earlier changes even without --put; --cd <image, folder or ->: a CD-ROM drive (bitstreams from s31 on);
+--no-desktop: another system than Windows 98: end after the reset (waiting for the teal desktop would configure the FPGA again after 60 s)"""
 import os, labpath; labpath.cd('board')
-import subprocess, sys, time
+import json, subprocess, sys, time
 sys.path.insert(0, '.'); from hostip import hostip
 from netup import BOARD, IF, linked, way
-W = labpath.W; PROBE = W + '/tools/ku5_jtag_probe.py'; A = sys.argv[1:]; bit = A.pop(0); assert os.path.exists(bit), bit; img = None; put = []; fresh = False; more = []
+W = labpath.W; PROBE = W + '/tools/ku5_jtag_probe.py'; A = sys.argv[1:]; bit = A.pop(0); assert os.path.exists(bit), bit; img = None; put = []; fresh = False; desk = True; more = []
 def run(*a): return subprocess.run(a, capture_output=True, text=True)
 class Tee:
     def __init__(s, *f): s.f = f
@@ -18,9 +19,11 @@ while A:
     if k == '--image': img = os.path.abspath(A.pop(0)); assert os.path.exists(img)
     elif k == '--put': put.append((A.pop(0), A.pop(0)))
     elif k == '--fresh': fresh = True
+    elif k == '--no-desktop': desk = False
     elif k == '--trace': more += ['--trace', os.path.abspath(A.pop(0))]
     elif k == '--no-preload': more += [k]
     elif k == '--ahead': more += [k, A.pop(0)]
+    elif k == '--cd': v = A.pop(0); more += [k, v if v == '-' else os.path.abspath(v)]
     else: sys.exit('? ' + k)
 if put or fresh:
     assert img, '--put and --fresh need --image'; n = time.strftime('img/n%d%H%M%S.img'); r = run('cp', '-c', img, n); assert r.returncode == 0, r.stderr; img = os.path.abspath(n); E = dict(os.environ, MTOOLS_SKIP_CHECK='1')
@@ -29,7 +32,7 @@ if put or fresh:
 def serve(img):
     L = [l.split(None, 1) for l in run('pgrep', '-fl', f'ku5_(udp_)?server.py --disk {os.getcwd()}/img/').stdout.strip().split('\n') if l]
     for p, c in L: subprocess.run(['kill', p])
-    time.sleep(1.5); log = open('server_run.log', 'w'); subprocess.Popen(['/opt/homebrew/bin/python3', '-B', '-u', 'tools/ku5_server.py', '--disk', img, '--cow', img[:-4] + '.cow', '--bind', hostip()] + more, cwd=W, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    time.sleep(1.5); log = open('server_run.log', 'w'); c = ['/opt/homebrew/bin/python3', '-B', '-u', 'tools/ku5_server.py', '--disk', img, '--cow', img[:-4] + '.cow', '--bind', hostip()] + more; json.dump(c, open('server_args.json', 'w')); subprocess.Popen(c, cwd=W, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 if img: serve(img); time.sleep(2)
 for i in range(4):
     r = run('openFPGALoader', '-c', 'digilent_hs2', bit); print('configured' if 'done 1' in r.stdout + r.stderr else (r.stdout + r.stderr)[-300:]); t0 = time.time(); ok = False
@@ -42,6 +45,8 @@ for i in range(4):
     print(f'link {"1000 Mbit/s" if ok else o.split("media:")[-1].split(chr(10))[0]} after {time.time() - t0:.0f} s')
     if not ok: continue
     time.sleep(1)
-    print(run('python3', '-B', PROBE, '--soft-reset').stdout.strip()[-80:]); run('python3', '-B', PROBE, '--set-rtc', 'now'); r = run('../venv/bin/python', '-B', 'deskwait.py', '60'); print(r.stdout.strip()[-200:])
+    print(run('python3', '-B', PROBE, '--soft-reset').stdout.strip()[-80:]); run('python3', '-B', PROBE, '--set-rtc', 'now')
+    if not desk: print('reset; its messages are in server_run.log'); break
+    r = run('../venv/bin/python', '-B', 'deskwait.py', '60'); print(r.stdout.strip()[-200:])
     if r.returncode == 0: break
 else: sys.exit('not booted')

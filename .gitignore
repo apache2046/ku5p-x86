@@ -9,6 +9,7 @@ sim/tb_udp_client
 sim/tb_hdmi_av
 sim/tb_hdmi_decode
 sim/tb_ata_ide
+sim/tb_atapi
 sim/tb_pcf8563_rtc
 sim/out/
 sim/tb_vid_port
@@ -76,3 +77,5 @@ sim/obj_link_phy/
 sim/tb_vhid
 sim/obj_link/
 sim/obj_vhid/
+sim/tb_vhid_real
+sim/obj_vhid_real/

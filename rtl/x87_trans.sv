@@ -321,9 +321,9 @@ module x87_trans (
     case (st_q)
       ST_PREP: begin
         case ({op_log2_q, op_prem_q})
-          2'b01: begin
-            addA_a_c   = {20'd0, mb_q};
-            addA_b_c   = {21'd0, ma_q[63:1]};
+          2'b01: begin                           // FPREM1 with b/2 < a < b: 2 * b - a, in units of half a bit of b
+            addA_a_c   = {19'd0, mb_q, 1'b0};
+            addA_b_c   = {20'd0, ma_q};
             addA_sub_c = 1'b1;
           end
           2'b10: begin
@@ -388,6 +388,24 @@ module x87_trans (
     endcase
   end
   wire [83:0] addA_res_c = addA_sub_c ? (addA_a_c - addA_b_c) : (addA_a_c + addA_b_c);
+
+  // The logarithm takes a step when X + (X >>> i) <= 2. That was read off the sum of adder A, 84 bits compared behind 84 bits added, and the adder's inputs
+  // for other states (op_q, horn_exp_q) stood before both: false paths to 168 clock enables. 2 - X - (X >>> i) >= 0 from the two registers alone is one row
+  // of LUTs (three numbers to two, one of them a constant) and one carry chain; only the sign is used.
+  localparam logic [84:0] BKM_K = {1'b0, Q80_TWO} + 85'd2;       // (-X = ~X + 1, twice)
+  logic [84:0] bkm_a_c, bkm_b_c, bkm_s_c, bkm_c_c, bkm_d_c;
+  always_comb begin
+    bkm_a_c = ~{cx_q[83], cx_q};
+    bkm_b_c = ~{sh_r_q[83], sh_r_q};
+    bkm_s_c = bkm_a_c ^ bkm_b_c ^ BKM_K;
+    bkm_c_c = {(bkm_a_c[83:0] & bkm_b_c[83:0]) | (BKM_K[83:0] & (bkm_a_c[83:0] | bkm_b_c[83:0])), 1'b0};
+    bkm_d_c = bkm_s_c + bkm_c_c;
+  end
+  wire        bkm_step_c = !bkm_d_c[84];
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst && (st_q == ST_CORDIC) && cd_ph_q && (cd_mode_q == 2'd3) && (bkm_step_c != ($signed(addA_res_c) <= $signed(Q80_TWO))))
+    $fatal(1, "x87_trans: step of the logarithm, X %h, shifted %h", cx_q, sh_r_q);
+`endif
 
   wire        addB_sub_c = !cd_t_c;
   wire [83:0] addB_res_c = addB_sub_c ? (84'(cy_q) - 84'(sh_r_q)) : (84'(cy_q) + 84'(sh_r_q));
@@ -652,7 +670,7 @@ module x87_trans (
                     if ((op_q == 3'd1) && (ed == -18'sd1) && (ma_q > mb_q)) begin
                       fin_sgn_q  <= ~fa_q[79];
                       fin_exp_q  <= eb_q;
-                      fin_mag_q  <= {15'd0, addA_res_c[63:0], 17'd0};
+                      fin_mag_q  <= {15'd0, addA_res_c[64:0], 16'd0};
                       fin_fpcc_q <= 4'b0010; // Q=1 -> C3=0, C2=0, C1=1, C0=0
                       st_q       <= ST_NORM;
                     end else begin
@@ -661,10 +679,11 @@ module x87_trans (
                   end else if (ed >= 18'sd64) begin
                     div_rem_q     <= {21'd0, ma_q};
                     div_den_q     <= {21'd0, mb_q};
-                    div_cnt_q     <= 7'd64;
+                    // the exponents come nearer by 32 to 63, so that the rest is a multiple of 32: this part of the quotient has no bits below 2^32, and the three lowest bits of the last part are those of the whole quotient
+                    div_cnt_q     <= {2'b01, ed[4:0]} + 7'd1;
                     rem_q3_q      <= 3'd0;
                     rem_partial_q <= 1'b1;
-                    rem_exp_q     <= ea_q - 18'sd63;
+                    rem_exp_q     <= ea_q - $signed({12'd0, 1'b1, ed[4:0]});
                     st_q          <= ST_FPREM_LOOP;
                   end else begin
                     div_rem_q     <= {21'd0, ma_q};
@@ -976,7 +995,7 @@ module x87_trans (
               if (div_rem_q[64:0] == 65'd0) begin
                 logic signed [17:0] ed_rem;
                 logic [2:0] q_sh;
-                ed_rem = (ea_q - eb_q) - 18'sd63;
+                ed_rem = 18'sd32;                      // (at least)
                 q_sh   = (ed_rem == 18'sd1) ? {rem_q3_q[1:0], 1'b0} :
                          (ed_rem == 18'sd2) ? {rem_q3_q[0], 2'b00}  : 3'd0;
                 res      <= {sa_q, 79'd0};
@@ -1088,7 +1107,7 @@ module x87_trans (
                   cx_q <= $signed(addA_res_c);
                 end
               end else begin                // BKM L-mode (FLOG2 / FLOG2P1)
-                if ($signed(addA_res_c) <= $signed(Q80_TWO)) begin
+                if (bkm_step_c) begin           // X + (X >>> i) <= 2
                   cx_q <= $signed(addA_res_c);
                   cz_q <= $signed(addC_res_c);
                 end

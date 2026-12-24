@@ -71,11 +71,13 @@ module ps2
 	input                   vk_on,
 	input                   vk_v,
 	input       [7:0]       vk_d,
+	input                   vk_a,           // the byte belongs to the answer to a command
 	output                  vk_take,
 	output                  vk_cmd,         // the program has written v_cmd_d to the keyboard
 	input                   vm_on,
 	input                   vm_v,
 	input       [7:0]       vm_d,
+	input                   vm_a,
 	output                  vm_take,
 	output                  vm_cmd,
 	output      [7:0]       v_cmd_d,
@@ -84,15 +86,18 @@ module ps2
 
 // A byte of the wireless keyboard: buffer, translation, FIFO
 reg  [1:0]  vk_st;
-assign vk_take = vk_v && vk_on && vk_st == 2'd0 && keyb_state == PS2_IDLE && keyb_fifo_counter < 7'd60 && ~(disable_keyboard);
-assign vm_take = vm_v && vm_on && mouse_state == PS2_IDLE && mouse_fifo_counter < 7'd60 && ~(disable_mouse) && ~(ps2_mouse_reply_done);
-assign ob_empty = outputbuffer_idle && keyb_fifo_empty && mouse_fifo_empty && vk_st == 2'd0;
+assign ob_empty = outputbuffer_idle && keyb_fifo_empty && mouse_fifo_empty && vk_st == 2'd0 && ~(keyb_reply_valid) && ~(mouse_reply_valid);
 always @(posedge clk) begin
     if(rst_n == 1'b0)                             vk_st <= 2'd0;
     else if(vk_take)                              vk_st <= 2'd1;
-    else if(vk_st == 2'd1)                        vk_st <= 2'd2;
+    else if(vk_st == 2'd1 && ~(cmd_self_test))    vk_st <= 2'd2;          // (the 55h of the self-test comes first)
     else if(vk_st == 2'd2 && ~(ps2_kb_reply_done)) vk_st <= 2'd0;
 end
+reg         vk_ans;
+always @(posedge clk) if(vk_take) vk_ans <= vk_a;
+wire        keyb_recv_ans = vk_st != 2'd0 && vk_ans;                        // an answer leaves the F0 of a key alone that still waits for its code
+reg         vk_new;                                                         // the keyboard was reset: an F0 from before is void (with the next byte: one may be on its way)
+always @(posedge clk) vk_new <= rst_n && ((vk_cmd && v_cmd_d == 8'hFF) || (vk_new && ~(vk_take)));
 // A command for them: taken at once
 reg         v_cmd_new;
 always @(posedge clk) v_cmd_new <= rst_n && (write_to_keyb || write_to_mouse);
@@ -100,6 +105,19 @@ assign vk_cmd  = v_cmd_new && ~(input_for_mouse) && vk_on;
 assign vm_cmd  = v_cmd_new && input_for_mouse && vm_on;
 assign v_cmd_d = inputbuffer;
 wire   v_dev   = input_for_mouse ? vm_on : vk_on;
+
+// Their bytes: one is taken when nothing is left for port 60h, and one at a time. The next byte behind a command is its answer (a BIOS waits for it with the interrupts off
+// and takes whatever comes). When both devices have a byte, an answer goes first, else they take turns; the other one is offered again after the next gap.
+reg         v_wait;                                                         // a command has gone to a device, its answer has not begun
+always @(posedge clk) v_wait <= rst_n && ((v_cmd_new && v_dev) || (v_wait && ~(vk_take) && ~(vm_take)));
+wire        v_ask    = ((v_cmd_new && v_dev) || v_wait) && ~((input_for_mouse)? disable_mouse : disable_keyboard);
+reg         v_turn;                                                         // the mouse has had the last one
+always @(posedge clk) v_turn <= rst_n && ((vk_take || vm_take)? vm_take : v_turn);
+wire        vk_open  = vk_v && vk_on && ~(disable_keyboard) && (vk_a || ~(v_ask));
+wire        vm_open  = vm_v && vm_on && ~(disable_mouse)    && (vm_a || ~(v_ask || disable_mouse_visible));     // (D4 opens a closed interface for the answer only)
+wire        vk_first = (vk_a == vm_a)? v_turn : vk_a;
+assign vk_take = vk_open && ob_empty && keyb_state == PS2_IDLE  && ~(vm_open && ~(vk_first));
+assign vm_take = vm_open && ob_empty && mouse_state == PS2_IDLE && ~(vk_open && vk_first);
 
 // Decode read/write strobes with chip selects
 wire io_m_read    = io_read  & io_cs;    // I/O space read
@@ -132,7 +150,7 @@ wire [7:0] io_readdata_next =
     (io_read_valid && io_address[2:0] == 3'd4)? {    // Status register (0x64)
         status_keyboardparityerror,  // Bit 7: Parity error
         status_timeout,              // Bit 6: Timeout error
-        ~(mouse_fifo_empty),         // Bit 5: Mouse output buffer full
+        status_mousebufferfull,      // Bit 5: the byte at port 60h is from the mouse (not: the mouse has one, too)
         1'b1,                        // Bit 4: Keyboard inhibit (always 1)
         status_lastcommand,          // Bit 3: Last write was command (1) or data (0)
         status_system,               // Bit 2: System flag
@@ -262,7 +280,7 @@ end
 // IRQ is asserted when keyboard data is available and interrupts are enabled
 // IRQ is cleared when data is read
 always @(posedge clk) begin
-    if(rst_n == 1'b0)                                                                                       irq_keyb <= 1'b0;
+    if(rst_n == 1'b0 || cmd_self_test)                                                                      irq_keyb <= 1'b0;
     else if(io_read_valid && io_address[2:0] == 3'd0 && status_outputbufferfull && ~(status_mousebufferfull))    irq_keyb <= 1'b0;
     else if(allow_irq_keyb && status_outputbufferfull && ~(status_mousebufferfull))                         irq_keyb <= 1'b1;
 end
@@ -271,7 +289,7 @@ end
 // IRQ is asserted when mouse data is available and interrupts are enabled
 // IRQ is cleared when data is read
 always @(posedge clk) begin
-    if(rst_n == 1'b0)                                                           irq_mouse <= 1'b0;
+    if(rst_n == 1'b0 || cmd_self_test)                                          irq_mouse <= 1'b0;
     else if(io_read_valid && io_address[2:0] == 3'd0 && status_mousebufferfull) irq_mouse <= 1'b0;
     else if(allow_irq_mouse && status_mousebufferfull)                          irq_mouse <= 1'b1;
 end
@@ -282,7 +300,7 @@ wire outputbuffer_idle = ~(status_mousebufferfull) && ~(status_outputbufferfull)
 // Mouse buffer full flag (mouse data takes priority over keyboard)
 reg status_mousebufferfull;
 always @(posedge clk) begin
-    if(rst_n == 1'b0)                                   status_mousebufferfull <= 1'b0;
+    if(rst_n == 1'b0 || cmd_self_test)                  status_mousebufferfull <= 1'b0;  // (the self-test empties the FIFOs: the byte that was offered is gone, too)
     else if(io_read_valid && io_address[2:0] == 3'd0)   status_mousebufferfull <= 1'b0;  // Clear on read
     else if(outputbuffer_idle && ~(mouse_fifo_empty))   status_mousebufferfull <= 1'b1;  // Set when mouse data available
 end
@@ -290,7 +308,7 @@ end
 // Output buffer full flag (either keyboard or mouse data available)
 reg status_outputbufferfull;
 always @(posedge clk) begin
-    if(rst_n == 1'b0)                                                           status_outputbufferfull <= 1'b0;
+    if(rst_n == 1'b0 || cmd_self_test)                                          status_outputbufferfull <= 1'b0;
     else if(io_read_valid && io_address[2:0] == 3'd0)                           status_outputbufferfull <= 1'b0;  // Clear on read
     else if(outputbuffer_idle && (~(mouse_fifo_empty) || ~(keyb_fifo_empty)))   status_outputbufferfull <= 1'b1;  // Set when any data available
 end
@@ -608,8 +626,9 @@ reg keyb_translate_escape;
 always @(posedge clk) begin
     if(rst_n == 1'b0)                                       keyb_translate_escape <= 1'b0;
     else if(keyb_timeout_reset)                             keyb_translate_escape <= 1'b0;
+    else if(vk_new && vk_take)                              keyb_translate_escape <= 1'b0;
     else if((keyb_recv_ok || vk_st == 2'd1) && keyb_translate_escape == 1'b0)  keyb_translate_escape <= translate && keyb_recv_buffer == 8'hF0;  // Break code prefix
-    else if(keyb_recv_final && keyb_recv_buffer != 8'hF0)   keyb_translate_escape <= 1'b0;
+    else if(keyb_recv_final && keyb_recv_buffer != 8'hF0 && ~(keyb_recv_ans))  keyb_translate_escape <= 1'b0;
 end
 
 // Scan code translation table (Set 2 to Set 1)
@@ -721,8 +740,9 @@ wire [7:0] keyb_fifo_q_final = (keyb_fifo_empty)? keyb_fifo_q_last : keyb_fifo_q
 
 reg [7:0] keyb_fifo_q_last;
 always @(posedge clk) begin
-    if(rst_n == 1'b0)           keyb_fifo_q_last <= 8'd0;
-    else if(~(keyb_fifo_empty)) keyb_fifo_q_last <= keyb_fifo_q;
+    if(rst_n == 1'b0)                keyb_fifo_q_last <= 8'd0;
+    else if(status_mousebufferfull)  keyb_fifo_q_last <= mouse_fifo_q;   // (port 60h read again gives the same byte, one of the mouse, too)
+    else if(~(keyb_fifo_empty))      keyb_fifo_q_last <= keyb_fifo_q;
 end
 
 // Keyboard control signals
@@ -742,7 +762,7 @@ keyb_fifo(
     .sclr       (cmd_self_test),                                                                                                //Clear on self-test
 
     .wrreq      (ps2_kb_reply_done || (keyb_recv_final && (~(translate) || keyb_recv_buffer != 8'hF0))),                        //Write when data ready
-    .data       ((ps2_kb_reply_done)? keyb_reply : (translate)? ({ keyb_translate_escape, 7'd0 } | trans) : keyb_recv_buffer),  //Data with translation
+    .data       ((ps2_kb_reply_done)? keyb_reply : (translate)? ({ keyb_translate_escape && ~(keyb_recv_ans), 7'd0 } | trans) : keyb_recv_buffer),  //Data with translation
     .full       (keyb_fifo_full),
     .usedw      (keyb_fifo_usedw),
 

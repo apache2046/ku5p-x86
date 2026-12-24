@@ -739,6 +739,17 @@ module l1d_cache (
       dp_fwd_idx_q <= dp_wi;
       dp_fwd_val_q <= dp_wd;
 
+      // The store and the prefetch that may be probed are taken along in every clock while S1 has none (and none waits there to be replayed); only the valid
+      // bits wait for the state machine. (Not pf_s1_str_q: it is read again when the prefetched line has come.)
+      if (!st_s1_v_q && !st_rep_q) begin
+        st_s1_addr_q     <= st_addr;
+        st_s1_wdata_q    <= st_wdata;
+        st_s1_be_q       <= st_be;
+        st_s1_hi_wdata_q <= st_hi_wdata;
+        st_s1_hi_be_q    <= st_hi_be;
+      end
+      if (!pf_s1_v_q) pf_s1_addr_q <= l1pf_pend_addr_q;
+
       if (wb_inflight_q && l2_ack) begin
         wb_inflight_q <= 1'b0;
         wb_v_q        <= 1'b0;
@@ -996,14 +1007,8 @@ module l1d_cache (
             end else if (st_s0_probe) begin
               st_s1_v_q           <= 1'b1;
               st_s1_hum_pf_sent_q <= 1'b0;
-              st_s1_addr_q        <= st_addr;
-              st_s1_wdata_q       <= st_wdata;
-              st_s1_be_q          <= st_be;
-              st_s1_hi_wdata_q    <= st_hi_wdata;
-              st_s1_hi_be_q       <= st_hi_be;
             end else if (pf_probe_s0) begin
               pf_s1_v_q    <= 1'b1;
-              pf_s1_addr_q <= l1pf_pend_addr_q;
               pf_s1_str_q  <= l1pf_pend_str_q;
             end
             if (sgb_probe_s0) sgb_s1_v_q <= 1'b1;
@@ -1066,11 +1071,6 @@ module l1d_cache (
           end else if (st_s0_hum_probe) begin
             st_s1_v_q           <= 1'b1;
             st_s1_hum_pf_sent_q <= 1'b0;
-            st_s1_addr_q        <= st_addr;
-            st_s1_wdata_q       <= st_wdata;
-            st_s1_be_q          <= st_be;
-            st_s1_hi_wdata_q    <= st_hi_wdata;
-            st_s1_hi_be_q       <= st_hi_be;
           end
 
           if (ld_s1_valid) begin
@@ -1096,7 +1096,6 @@ module l1d_cache (
             if (rf_fast && sgb_probe_s0) sgb_s1_v_q <= 1'b1;
             if (rf_fast && pf_probe_s0) begin
               pf_s1_v_q    <= 1'b1;
-              pf_s1_addr_q <= l1pf_pend_addr_q;
               pf_s1_str_q  <= l1pf_pend_str_q;
             end
             if ((state == DC_PF_REQ) && l2_pf_miss) begin
@@ -1150,7 +1149,6 @@ module l1d_cache (
           end else if (pf_probe_s0) begin
             // Free u_mst0..3 probe on DC_REFILL_WR -> next cycle DC_IDLE launches L2-hit prefetch with 0 bubbles!
             pf_s1_v_q    <= 1'b1;
-            pf_s1_addr_q <= l1pf_pend_addr_q;
             pf_s1_str_q  <= l1pf_pend_str_q;
           end
           state <= DC_IDLE;
@@ -1246,6 +1244,7 @@ module l1d_cache (
   always_ff @(posedge clk) if (!rst) begin
     if (in_hum_st && l2_ack && !miss_is_sgb_q && !rf_slot) $fatal(1, "l1d_cache: an answer of the L2 that was not announced");
     if (in_hum_st && l2_ack && st_s1_v_q && (st_s1_addr_q[14:5] == miss_addr_q[14:5])) $fatal(1, "l1d_cache: a store of the set of the miss is in S1");
+    if ((st_s0_probe || st_s0_hum_probe) && st_rep_q) $fatal(1, "l1d_cache: a store is probed while another one waits to be replayed");
     if (rf_slot && st_eff_hit) $fatal(1, "l1d_cache: a store writes in the slot of the refill");
   end
 `endif

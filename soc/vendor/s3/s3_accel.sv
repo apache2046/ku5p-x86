@@ -215,6 +215,16 @@ module s3_accel (
     logic        px_wr;                 // (debug: a pixel written)
 
     wire  [2:0] op = cmd[15:13];
+    // The operation decoded, in registers: for the states behind E_START (the command does not change while they run). E_START is the clock right after the
+    // command's high byte, it looks at op itself, and so do the registers that are ready for E_PIX (f_*_q).
+    logic       op_line, op_rect, op_blt, op_pat, op_two;
+    always_ff @(posedge clk) begin
+        op_line <= op == 3'd1;
+        op_rect <= op == 3'd2;
+        op_blt  <= op == 3'd6;
+        op_pat  <= op == 3'd7;
+        op_two  <= op == 3'd6 || op == 3'd7;
+    end
     wire        cmd_cpu = cmd[8];       // CPU data (the Trio64V+: always a source)
     wire        draw = cmd[4];
     wire        dir_x = cmd[5];         // + in X
@@ -274,8 +284,8 @@ module s3_accel (
     // (the destination of this pixel: the position for lines and
     // rectangles, the destination for BitBLT and patterns)
     wire        two = op == 3'd6 || op == 3'd7;
-    wire [11:0] px_x = two ? dx : cx;
-    wire [11:0] px_y = two ? dy : cy;
+    wire [11:0] px_x = op_two ? dx : cx;
+    wire [11:0] px_y = op_two ? dy : cy;
     // The line starts of destination and source: registers, formed when the line changes (E_START, E_NEXT). The sums behind them must not go into DSP
     // blocks: of the cascade that Vivado 2025.2 makes of
     // them the last block adds its unused C input, tied to ones, and every address is one byte too low (seen on the board, bitstream s13; the source is
@@ -289,12 +299,12 @@ module s3_accel (
     assign px_dst = ln_dst + px_off(px_x) + {dbase, 20'd0};
     // (the source: the position for BitBLT; for patterns, its 8 x 8 cell)
     (* use_dsp = "no" *) wire [21:0] src_l;
-    assign src_l = ln_src + (op == 3'd7 ? pattern : 22'd0) + {sbase, 20'd0};
-    wire [11:0] src_x = op == 3'd7 ? {9'd0, cx[2:0]} : cx;
+    assign src_l = ln_src + (op_pat ? pattern : 22'd0) + {sbase, 20'd0};
+    wire [11:0] src_x = op_pat ? {9'd0, cx[2:0]} : cx;
     (* use_dsp = "no" *) wire [21:0] src_a;
     assign src_a = src_l + px_off(src_x);
     // (the source of the first pixel of the destination's row of memory)
-    wire [12:0] src_x0 = op == 3'd7 ? (px32 ? {10'd0, cx[2:1], 1'b0} : px16 ? {10'd0, cx[2], 2'b00} : 13'd0) :
+    wire [12:0] src_x0 = op_pat ? (px32 ? {10'd0, cx[2:1], 1'b0} : px16 ? {10'd0, cx[2], 2'b00} : 13'd0) :
                                       {1'b0, cx} - (px32 ? {12'd0, px_x[0]} : px16 ? {11'd0, px_x[1:0]} : {10'd0, px_x[2:0]});
     (* use_dsp = "no" *) wire [21:0] src_a0;
     assign src_a0 = src_l + (px32 ? {{7{src_x0[12]}}, src_x0, 2'b00} : px16 ? {{8{src_x0[12]}}, src_x0, 1'b0} : {{9{src_x0[12]}}, src_x0});
@@ -437,11 +447,11 @@ module s3_accel (
     function automatic logic x_ok(logic [11:0] x);
         return dir_x ? {1'b0, x} + 13'(g_n_q) <= 13'h0fff + 13'(g_end_q) : {1'b0, x} + 13'(g_end_q) >= 13'(g_n_q);
     endfunction
-    wire         f_xok = x_ok(px_x) && (op != 3'd6 || x_ok(cx));
+    wire         f_xok = x_ok(px_x) && (!op_blt || x_ok(cx));
     wire         f_go = f_edge && f_xok;
     // (the source's step: the next row, or the other half of the pattern's line, 8 pixels of 2 bytes)
     // (32 bits a pixel: the next quarter of it, round)
-    wire  [18:0] f_si = op == 3'd7 ? (px32 ? (dir_x ? (cx[2:1] == 2'd3 ? -19'd3 : 19'd1) : (cx[2:1] == 2'd0 ? 19'd3 : -19'd1)) :
+    wire  [18:0] f_si = op_pat ? (px32 ? (dir_x ? (cx[2:1] == 2'd3 ? -19'd3 : 19'd1) : (cx[2:1] == 2'd0 ? 19'd3 : -19'd1)) :
                                       px16 ? (cx[2] ? -19'd1 : 19'd1) : 19'd0) : dir_x ? 19'd1 : -19'd1;
     wire         f_same = f_dw == f_sa[21:3] || f_sa[2:0] != 3'd0 && f_dw == f_sa[21:3] + 19'd1;
     // The row to write. Colours from display memory: the source (the row just read, or the funnel's output) mixed with the
@@ -600,8 +610,6 @@ module s3_accel (
             m_req <= 1; \
             m_we <= 1; \
             m_a <= {wc_row, 3'd0}; \
-            m_be <= wc_be; \
-            m_wd <= wc_data; \
             ret <= r; \
             st <= E_FLUSH; \
         end
@@ -631,8 +639,6 @@ module s3_accel (
             m_req <= 1; \
             m_we <= 1; \
             m_a <= {f_dw, 3'd0}; \
-            m_be <= f_be; \
-            m_wd <= f_v; \
             for (int h = 0; h < 2; h++) \
                 if (f_dw == pl_row[h]) \
                     pl_v[h] <= 0; \
@@ -642,7 +648,7 @@ module s3_accel (
                 st <= E_NEXT; \
             end else begin \
                 sx <= sx - $signed(13'(g_n_q)); \
-                cx <= op == 3'd7 ? {9'd0, dir_x ? cx[2:0] + g_n_q[2:0] : cx[2:0] - g_n_q[2:0]} : dir_x ? cx + 12'(g_n_q) : cx - 12'(g_n_q); \
+                cx <= op_pat ? {9'd0, dir_x ? cx[2:0] + g_n_q[2:0] : cx[2:0] - g_n_q[2:0]} : dir_x ? cx + 12'(g_n_q) : cx - 12'(g_n_q); \
                 dx <= dir_x ? dx + 12'(g_n_q) : dx - 12'(g_n_q); \
                 f_dw <= dir_x ? f_dw + 19'd1 : f_dw - 19'd1; \
                 f_sa[21:3] <= f_sa[21:3] + f_si; \
@@ -682,6 +688,12 @@ module s3_accel (
             for (int i = 0; i < 8; i++)
                 if (m_be[i])
                     rc_data[8 * i +: 8] <= m_wd[8 * i +: 8];
+        // What is written: loaded in every clock in which no write waits for its acknowledge; it counts only together with m_req and m_we. (S3_FWRITE is
+        // used in the five states of the row path, all other writes are the gathered row.)
+        if (!(m_req && m_we) || m_ack) begin
+            m_be <= st inside {E_BLT_FA, E_BLT_RD0, E_BLT_RD1, E_BLT_RDD, E_BLT_WR} ? f_be : wc_be;
+            m_wd <= st inside {E_BLT_FA, E_BLT_RD0, E_BLT_RD1, E_BLT_RDD, E_BLT_WR} ? f_v : wc_data;
+        end
         if (rst) begin
             st <= E_IDLE;
             running <= 0;
@@ -824,7 +836,7 @@ module s3_accel (
                     end
                 end else if (!in_clip(px_x, px_y))
                     st <= E_NEXT;
-                else if (two && (vram_mask || ((mix_dat & mix_mask) != 0 ? frgd_mix[6:5] : bkgd_mix[6:5]) == 2'd3)) begin
+                else if (op_two && (vram_mask || ((mix_dat & mix_mask) != 0 ? frgd_mix[6:5] : bkgd_mix[6:5]) == 2'd3)) begin
                     if (wc_valid && wc_row == src_a[21:3])
                         `S3_FLUSH(E_PIX)
                     else begin
@@ -858,7 +870,7 @@ module s3_accel (
                 // (the gathered row first, if it is the destination's)
                 if (pw_hold)
                     ;
-                else if (op == 3'd1 && !in_clip(px_x, px_y))
+                else if (op_line && !in_clip(px_x, px_y))
                     st <= E_NEXT;
                 else if (need_dst && wc_valid && wc_row == 19'(px_dst >> 3))
                     `S3_FLUSH(E_DST)
@@ -868,7 +880,7 @@ module s3_accel (
                 2'd0: s = bkgd_color & pmask;
                 2'd1: s = frgd_color & pmask;
                 2'd2: s = cpu_px;
-                default: s = two ? (vram_mask ? 32'(((src_dat & rd_mask & pmask) == (rd_mask & pmask))) : src_dat)
+                default: s = op_two ? (vram_mask ? 32'(((src_dat & rd_mask & pmask) == (rd_mask & pmask))) : src_dat)
                                  : 32'd0;
                 endcase
                 src_dat <= s;
@@ -881,13 +893,11 @@ module s3_accel (
                     a = px_dst;
                     old_dst <= 0;
                     dst_dat <= mix_fn(mix_f, s, 32'd0);
-                    if (draw && !(op == 3'd1 && cmd[2] && sy == 0)) begin
+                    if (draw && !(op_line && cmd[2] && sy == 0)) begin
                         if (wc_valid && wc_row != a[21:3]) begin
                             m_req <= 1;
                             m_we <= 1;
                             m_a <= {wc_row, 3'd0};
-                            m_be <= wc_be;
-                            m_wd <= wc_data;
                             pw_q <= 1;
                             pl_v <= 0;
                             wc_be <= 0;
@@ -919,7 +929,7 @@ module s3_accel (
             E_WR:
                 // The write (with CMD bit 4; the last pixel of a line not with
                 // CMD bit 2: LineTo leaves the end point out), into the row
-                if (!draw || op == 3'd1 && cmd[2] && sy == 0)
+                if (!draw || op_line && cmd[2] && sy == 0)
                     st <= E_NEXT;
                 else if (wc_valid && wc_row != w_a[21:3])
                     `S3_FLUSH(E_WR)
@@ -1001,7 +1011,7 @@ module s3_accel (
                     if (!f_go) begin
                         m_req <= 0;
                         st <= E_PIX;
-                    end else if (op == 3'd7 && (!f_mpat_q && f_vsrc_q || f_mpat_q && !pl_v[pl_h])) begin
+                    end else if (op_pat && (!f_mpat_q && f_vsrc_q || f_mpat_q && !pl_v[pl_h])) begin
                         m_req <= 0;     // (the distance to the pattern changes: checked again; or the line's other half)
                         st <= E_BLT_FA;
                     end else if (!f_vsrc_q || f_mpat_q) begin
@@ -1036,7 +1046,7 @@ module s3_accel (
                 f_grp <= 0;
                 mix_dat <= 32'(({mix_dat, 8'hff} << n) >> 8);
                 cpu_dat <= px32 ? 32'd0 : px16 ? cpu_dat >> 16 : cpu_dat >> 8;
-                if (op == 3'd1) begin
+                if (op_line) begin
                     if (sy == 0)
                         done = 1;
                     else begin
@@ -1075,7 +1085,7 @@ module s3_accel (
                 end else begin
                     // Rectangles, BitBLT, patterns: along the row, then the
                     // next row back at its start
-                    if (op == 3'd7)
+                    if (op_pat)
                         ncx = {9'd0, dir_x ? cx[2:0] + n[2:0] : cx[2:0] - n[2:0]};
                     else
                         ncx = dir_x ? cx + 12'(n) : cx - 12'(n);
@@ -1085,12 +1095,12 @@ module s3_accel (
                         row_end = 1;
                         pl_v <= 0;
                         nsx = 13'(maj_axis);
-                        if (op == 3'd7)
+                        if (op_pat)
                             ncx = {9'd0, dir_x ? ncx[2:0] - 3'(maj_axis + 1'b1) : ncx[2:0] + 3'(maj_axis + 1'b1)};
                         else
                             ncx = dir_x ? ncx - (maj_axis + 1'b1) : ncx + (maj_axis + 1'b1);
                         ndx = dir_x ? ndx - (maj_axis + 1'b1) : ndx + (maj_axis + 1'b1);
-                        if (op == 3'd7)
+                        if (op_pat)
                             ncy = {9'd0, dir_y ? cy[2:0] + 3'd1 : cy[2:0] - 3'd1};
                         else
                             ncy = dir_y ? cy + 1'b1 : cy - 1'b1;
@@ -1104,13 +1114,13 @@ module s3_accel (
                 cy <= ncy;
                 dx <= ndx;
                 dy <= ndy;
-                ln_dst <= line_at(two ? ndy : ncy);
+                ln_dst <= line_at(op_two ? ndy : ncy);
                 ln_src <= line_at(ncy);
                 sx <= nsx;
                 sy <= nsy;
                 if (done) begin
                     // The registers left where the command ended
-                    if (op == 3'd6 || op == 3'd7) begin
+                    if (op_two) begin
                         destx_distp <= 16'(ndx);
                         desty_axstp <= 16'(ndy);
                     end else begin
@@ -1120,9 +1130,9 @@ module s3_accel (
                     running <= 0;
                     cpu_in <= 0;
                     st <= E_IDLE;
-                end else if (cpu_in && (row_end && op != 3'd1 || count == 6'(n))) begin
+                end else if (cpu_in && (row_end && !op_line || count == 6'(n))) begin
                     // The batch done (a row's end drops the rest of it)
-                    if (op == 3'd2 && row_end) begin
+                    if (op_rect && row_end) begin
                         cur_x <= ncx;
                         cur_y <= ncy;
                     end
@@ -1130,7 +1140,7 @@ module s3_accel (
                 end else begin
                     if (cpu_in)
                         count <= count - 6'(n);
-                    st <= op == 3'd1 && !cpu_in ? E_DST : E_PIX;      // (a line's pixels: E_DST checks the scissors)
+                    st <= op_line && !cpu_in ? E_DST : E_PIX;      // (a line's pixels: E_DST checks the scissors)
                 end
             end
             default:                    // a command not done here: none

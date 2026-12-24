@@ -7,6 +7,7 @@
 //   - Native S3 Trio64V+ raster frame capture -> PPM snapshots
 //   - 48 kHz 16-bit stereo WAV audio recorder (SB16 + OPL3 + PC Speaker)
 //   - Scripted PS/2 Set-2 keyboard & mouse injection
+//   - CD-ROM drive (--cd image): its commands go to tools/ku5_atapi.py; --cd-on text:image puts in another disc after this line on the debug port
 // ============================================================================
 #include <array>
 #include <chrono>
@@ -24,6 +25,7 @@
 
 #include "Vpc_soc_top.h"
 #include "verilated.h"
+#include "../../sim/cd_host.h"
 
 static constexpr size_t RAM_BYTES = 128ull * 1024ull * 1024ull;
 static constexpr size_t RAM_LINES = RAM_BYTES / 32;
@@ -267,6 +269,8 @@ int main(int argc, char **argv) {
     uint64_t report_every = 5'000'000;
     std::vector<ScheduledKey> kbd_events;
     std::vector<ScheduledKey> mouse_events;
+    CdHost cd;
+    std::vector<std::pair<std::string, std::string>> cd_events;
     std::vector<AtLine> at_lines;
 
     for (int i = 1; i < argc; i++) {
@@ -293,6 +297,12 @@ int main(int argc, char **argv) {
         }
         else if (a == "--fast-win98") fast_win98 = true;
         else if (a == "--no-pipe") pipe_ram = false;
+        else if (a == "--cd" && i + 1 < argc) {        // (this program is soc/sim/tb_pc_soc)
+            std::string me = argv[0], root = me.find('/') == std::string::npos ? "../.." : me.substr(0, me.rfind('/')) + "/../..";
+            if (!cd.start({"python3", "-B", root + "/tools/ku5_atapi.py", "pipe", argv[++i]})) return 1;
+        } else if (a == "--cd-on" && i + 1 < argc) {
+            std::string spec = argv[++i]; auto sep = spec.find(':'); cd_events.push_back({spec.substr(0, sep), spec.substr(sep + 1)});
+        }
         else if (a == "--key" && i + 1 < argc) {
             // Format: cycle:hexbyte (PS/2 Set 2 byte)
             std::string spec = argv[++i];
@@ -457,6 +467,9 @@ int main(int argc, char **argv) {
     dut->blk_buf_raddr = 0;
     dut->blk_done = 0;
     dut->blk_err = 0;
+    dut->cd_busy = 0;
+    dut->cd_ans = 0;
+    int cd_wait = 0;                                   // clocks until the answer
     dut->in_req = 0;
     std::memset(&dut->in_d[0], 0, sizeof dut->in_d);
     dut->phys_ps2_kbclk_in = 1;
@@ -586,7 +599,9 @@ int main(int argc, char **argv) {
         if (blk_st == BLK_IDLE) {
             if (dut->blk_rd_req) {
                 blk_lba_q = dut->blk_lba;
-                bool ok = disk.read_sector(blk_lba_q, blk_sec);
+                const uint8_t *cd_sec = (blk_lba_q >> 27) ? cd.sector(blk_lba_q) : nullptr;
+                if (cd_sec) std::memcpy(blk_sec, cd_sec, 512);
+                bool ok = (blk_lba_q >> 27) ? cd_sec != nullptr : disk.read_sector(blk_lba_q, blk_sec);
                 if (trace_disk) {
                     std::fprintf(stderr, "[IDE] RD LBA=%u (ok=%d) @ cyc %llu\n",
                                  blk_lba_q, ok ? 1 : 0, (unsigned long long)cyc);
@@ -649,6 +664,20 @@ int main(int argc, char **argv) {
                 dut->blk_buf_raddr = blk_idx;
             }
         }
+
+        // 2b. CD-ROM drive: the answer of the host program after about 100 us
+        dut->cd_on = cd.on();                          // (every time: the first eval() writes the default value into the port)
+        if (!dut->cd_req) { dut->cd_ans = 0; dut->cd_busy = 0; cd_wait = 16000; }
+        else if (!dut->cd_ans && --cd_wait <= 0) {
+            uint32_t c[4], a[2];
+            for (int w = 0; w < 4; w++) c[w] = dut->cd_c[w];
+            cd.command(c, a);
+            dut->cd_a = a[0] | (uint64_t)a[1] << 32;
+            dut->cd_ans = 1;
+            if (trace_disk || trace_io_sum)
+                std::fprintf(stderr, "[CD] command %02x @ cyc %llu: %s, sector %x, %u bytes\n", c[0] & 255, (unsigned long long)cyc, a[1] >> 27 & 1 ? "CHECK CONDITION" : "good",
+                             (a[1] & 0x3FFFFF) << 5 | a[0] >> 27, a[0] & 0x7FFFFFF);
+        } else dut->cd_busy = 1;
 
         // 3. Scripted Keyboard & Mouse Injection
         // (input packets of ku5_vhid: 0 dx, 2 dy, 4 wheel, 5 buttons and "valid", 6 number of key bytes, 8 key bytes; three bytes of the mouse script are one event)
@@ -733,6 +762,8 @@ int main(int argc, char **argv) {
             last_pc = dut->dbg_cpu_pc;
             last_ret_cyc = cyc;
             stall_dumped = false;
+        } else if (dut->dbg_cpu_halted && ((dut->dbg_eflags >> 9) & 1)) {
+            last_ret_cyc = cyc;                                                     // (HLT with interrupts on: an idle system waits up to 10 ms for its clock)
         } else if (!stall_dumped && cyc > 1000 && (cyc - last_ret_cyc) == 500000) {
             stall_dumped = true;
             uint32_t lin_pc = dut->dbg_cs_base + last_pc;
@@ -810,6 +841,7 @@ int main(int argc, char **argv) {
                 std::fprintf(stdout, "[CON] %s\n", console_line.c_str());
                 std::fflush(stdout);
                 if (!stop_on.empty() && console_line == stop_on) stop = true;
+                for (auto &e : cd_events) if (console_line == e.first) cd.insert(e.second);
                 for (auto &e : at_lines) {
                     if (console_line.find(e.line) == std::string::npos) continue;
                     if (e.file != "-") {

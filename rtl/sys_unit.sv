@@ -15,7 +15,7 @@
 //   - CPUID (586/K6-2), RDTSC, CLTS, MOV CR/DR, LGDT/LIDT/SGDT/SIDT,
 //     LLDT/LTR/SLDT/STR, LMSW/SMSW, LAR/LSL/VERR/VERW/ARPL
 //   - MOV Sreg / PUSH Sreg / POP Sreg / LES / LDS / LSS / LFS / LGS
-//   - Port IN/OUT with IOPL & TSS I/O Permission Bitmap (IOPB) enforcement
+//   - Port IN/OUT with IOPL & TSS I/O Permission Bitmap (IOPB) enforcement; REP INS / REP OUTS by blocks (S_RIO_*)
 //   - Wakeable HLT (on INTR/NMI in sys_mode) & FSTENV/FLDENV/FSAVE/FRSTOR
 // ============================================================================
 module sys_unit #(
@@ -119,7 +119,9 @@ module sys_unit #(
   output logic [31:0]           io_wdata,
   input  logic [31:0]           io_rdata,
   input  logic                  io_ack,
-  output logic [31:0]           io_in_data_out, // captured io_rdata for INS temp-reg WB
+  output logic [31:0]           io_in_data_out, // captured io_rdata for INS temp-reg WB; SYS_REP_IO: number of elements
+  input  logic                  rio_stop,       // somebody else needs the L1D (DMA): REP INS / OUTS end their block early
+  input  logic                  a20m,           // address bit 20 is forced to 0
 
   // Architectural Writeback Pulses -> ooo_backend (while ROB drained)
   output logic                  wb_gpr_we,
@@ -147,6 +149,7 @@ module sys_unit #(
   output logic                  done,           // 1-cycle completion pulse
   output logic                  done_redirect,  // 1 -> redirect fetch to done_eip
   output logic [31:0]           done_eip,
+  output logic                  done_rep_1x,    // ... which is a REP INS / OUTS: one element at a time this time
   output logic                  done_inval_uc,  // 1 -> invalidate uop_cache + FTB (CS.D/SS.B/CR0/CR3/INVLPG/DF)
   output logic                  done_flush_bpu, // 1 -> flush RAS + FTB (true CR0/CR3/CR4/CS-mode switch only!)
   output logic                  done_set_halt,  // 1 -> enter halted state
@@ -379,7 +382,14 @@ module sys_unit #(
     S_ENTER_SEQ     = 7'd65, // ENTER alloc16, nest>=2 sequencer (zero sq_xpage deadlock!)
     S_ENTER_RD      = 7'd66, // ENTER display read continuation
     S_FBCD          = 7'd67, // FBLD / FBSTP
-    S_FTAG          = 7'd68  // FNSTENV / FNSAVE: the classes of the registers for the tag word
+    S_FTAG          = 7'd68, // FNSTENV / FNSAVE: the classes of the registers for the tag word
+    S_RIO_ADR       = 7'd69, // REP INS / REP OUTS: linear address
+    S_RIO_LEN       = 7'd70, // ... number of elements
+    S_RIO_CHK       = 7'd71, // ... segment check
+    S_RIO_TR        = 7'd72, // ... ask for the page
+    S_RIO_TRW       = 7'd73, // ... wait for it
+    S_RIO_GO        = 7'd74, // ... RAM?
+    S_RIO_RUN       = 7'd75  // ... the transfer
   } st_t;
 
   st_t st_q, mem_ret_q, desc_ret_q, stk_ret_q;
@@ -435,7 +445,7 @@ module sys_unit #(
   logic [31:0] save_eip_q, cpuid_leaf_q;
   logic [31:0] gdt_lo_tmp_q;
   logic [15:0] iopb_base_q;
-  logic        fin_redir_q, fin_inval_q, fin_bpu_q, fin_halt_q;
+  logic        fin_redir_q, fin_inval_q, fin_bpu_q, fin_halt_q, fin_1x_q;
   logic [31:0] fin_eip_q;
   logic        upd_esp_q;
   logic        last_faulted_q;
@@ -622,6 +632,51 @@ module sys_unit #(
     m_cross_c = (m_hi_be_c != 4'd0);
   end
 
+  // --------------------------------------------------------------------------
+  // REP INS / REP OUTS by blocks (SYS_REP_IO, S_RIO_*)
+  //   A block is what is left of the page, at most rCX elements. All that can fail is looked at before the first access to the port: I/O permission,
+  //   segment, page. Then the port and the memory work side by side. INS: the elements are collected in rio_d_q; the 8 bytes move on to the registers
+  //   of the memory port and are written while the next ones arrive. OUTS: 8 bytes stay in the registers of the bridge to the L1D (nobody else reads
+  //   while this unit works) and leave one element at a time. The block ends early, behind an element, for an interrupt or a DMA request: the number
+  //   of elements that were moved is the answer, rCX and rDI / rSI follow from it, so nothing is ever done twice.
+  // --------------------------------------------------------------------------
+  logic [11:0] rio_nm1_q;          // elements of the block - 1
+  logic [12:0] rio_cnt_q;          // elements read from the port / given to the port
+  logic [11:0] rio_off_q;          // offset of the next one in the page
+  logic [63:0] rio_d_q;            // INS: bytes on their way to the memory, which of them, whose they are (address), complete
+  logic [7:0]  rio_be_q;
+  logic [11:3] rio_ca_q;
+  logic        rio_full_q;
+  logic        rio_dv_q;           // OUTS: the bridge holds bytes for the port
+  logic        rio_end_q;          // no further element
+  logic        rio_stop_q, rio_wrap_c, rio_wrap_q;
+`ifdef SIMULATION
+  logic [63:0] rio_chk_q;
+`endif
+  wire         rio_in   = cc_q[2];
+  wire  [11:0] rio_onx  = rio_off_q + ((w_q == W8) ? 12'd1 : (w_q == W16) ? 12'd2 : 12'd4);
+  wire         rio_e8   = (w_q == W8) ? (&rio_off_q[2:0]) : (w_q == W16) ? (&rio_off_q[2:1]) : rio_off_q[2];      // last element of 8 bytes
+  wire         rio_last = (rio_cnt_q[11:0] == rio_nm1_q);
+  wire  [7:0]  rio_lane = ((w_q == W8) ? 8'h01 : (w_q == W16) ? 8'h03 : 8'h0F) << rio_off_q[2:0];
+  wire  [31:0] rio_rep  = (w_q == W8) ? {4{io_rdata[7:0]}} : (w_q == W16) ? {2{io_rdata[15:0]}} : io_rdata;
+  wire  [31:0] rio_dw   = rio_off_q[2] ? mem_rdata_hi : mem_rdata;
+  wire  [15:0] rio_hw   = rio_off_q[1] ? rio_dw[31:16] : rio_dw[15:0];
+  wire  [31:0] rio_el   = (w_q == W32) ? rio_dw : (w_q == W16) ? {16'd0, rio_hw} : {24'd0, rio_off_q[0] ? rio_hw[15:8] : rio_hw[7:0]};
+  // INS: rio_x an element arrives, rio_mv 8 bytes (or the rest) go to the memory port. The next access to the port starts only when its answer will find room
+  wire         rio_x    = io_rd && io_ack;
+  wire         rio_xl   = rio_x && (rio_last || rio_stop_q);
+  wire         rio_mv   = rio_full_q && !mem_req;
+  wire         rio_fn   = (rio_x && (rio_e8 || rio_last || rio_stop_q)) || (rio_full_q && !rio_mv);
+  wire         rio_mbn  = rio_mv || (mem_req && !mem_ack);
+  wire         rio_rdn  = (io_rd && !io_ack) || (rio_in && !rio_end_q && !rio_xl && (!rio_fn || !rio_mbn));
+  // OUTS: rio_ld an element goes into the register of the port, rio_rq the next 8 bytes are asked for
+  wire         rio_dv   = !rio_in && (rio_dv_q || (mem_req && mem_ack));
+  wire         rio_cut  = rio_stop_q && (rio_cnt_q != 13'd0);
+  wire         rio_ld   = rio_dv && !rio_end_q && !rio_cut && (!io_wr || io_ack);
+  wire         rio_en   = rio_in ? (rio_end_q || rio_xl) : (rio_end_q || rio_cut || (rio_ld && rio_last));
+  wire         rio_dvn  = rio_dv && !(rio_ld && rio_e8);
+  wire         rio_rq   = !rio_in && !rio_en && !rio_dvn && !mem_req;
+
   // Single Shared Segment Limit/Permission Checker across ALL 12 FSM sites (-1.5K to -2K LUTs!)
   // C2 (v6.4): 1-cycle registered seg_chk_fault_q breaks 21-level op32_q -> st_q timing path!
   logic seg_chk_fault_c, seg_chk_fault_q, seg_chk_done_q;
@@ -629,6 +684,7 @@ module sys_unit #(
     seg_desc_t   cs_seg;
     logic [31:0] cs_off, cs_lim, cs_ea, cs_sz, cs_sp, cs_poff;
     logic [7:0]  cs_lm1;
+    logic [3:0]  cs_lm1h;                                      // (more than 256 bytes: blocks of REP INS / OUTS only)
     logic        cs_wr, cs_vm, cs_is_code, cs_is_expdn, cs_is_save;
     logic [32:0] cs_end_off, cs_upper;
     cs_ea      = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
@@ -639,6 +695,7 @@ module sys_unit #(
     cs_seg     = seg_q[mseg_q];
     cs_off     = cs_ea;
     cs_lm1     = 8'd1;
+    cs_lm1h    = 4'd0;
     cs_wr      = 1'b1;
     cs_vm      = vm_w;
     case (st_q)
@@ -698,12 +755,17 @@ module sys_unit #(
         cs_wr  = (op_q == SYS_FBSTP);
         cs_vm  = vm_w;
       end
+      S_RIO_CHK: begin
+        {cs_lm1h, cs_lm1} = (w_q == W8) ? rio_nm1_q : (w_q == W16) ? {rio_nm1_q[10:0], 1'b1} : {rio_nm1_q[9:0], 2'b11};
+        cs_wr             = rio_in;
+      end
       default: ;
     endcase
     cs_lim      = seg_byte_limit(cs_seg);
     cs_is_code  = cs_seg.flags[15];
     cs_is_expdn = !cs_is_code && cs_seg.flags[14];
-    cs_end_off  = {1'b0, cs_off} + {25'd0, cs_lm1};
+    cs_end_off  = {1'b0, cs_off} + {21'd0, cs_lm1h, cs_lm1};
+    rio_wrap_c  = ma16_q && cs_end_off[16];                    // (16-bit addresses: beyond 64 KB)
     cs_upper    = cs_seg.flags[7] ? 33'h0_FFFF_FFFF : 33'h0_0000_FFFF;
     if (pe_w && !cs_vm) begin
       if (!cs_seg.flags[8] || (cs_seg.sel[15:2] == 14'd0))       seg_chk_fault_c = 1'b1;
@@ -877,6 +939,7 @@ module sys_unit #(
       mmu_sys_user   <= 1'b0;
       done           <= 1'b0;
       done_redirect  <= 1'b0;
+      done_rep_1x    <= 1'b0;
       done_eip       <= 32'd0;
       done_inval_uc  <= 1'b0;
       done_flush_bpu <= 1'b0;
@@ -924,8 +987,11 @@ module sys_unit #(
       mmu_invlpg_en    <= 1'b0;
       done          <= 1'b0;
       seg_chk_fault_q <= seg_chk_fault_c;
+      rio_wrap_q    <= rio_wrap_c;
+      rio_stop_q    <= intr_ready || rio_stop;
       if (mmu_flush_all || mmu_flush_global || mmu_invlpg_en) tl_v <= '0;
       done_redirect <= 1'b0;
+      done_rep_1x   <= 1'b0;
       done_inval_uc  <= 1'b0;
       done_flush_bpu <= 1'b0;
       done_set_halt  <= 1'b0;
@@ -990,7 +1056,7 @@ module sys_unit #(
           S_IDLE: begin
             if (req_valid) begin
               op_q           <= req_subop;
-              w_q            <= req_width;
+              w_q            <= (req_subop == SYS_REP_IO) ? width_t'(req_cc[1:0]) : req_width;
               cc_q           <= req_cc;
               mseg_q         <= req_seg_id;
               ma16_q         <= req_addr16;
@@ -1012,6 +1078,7 @@ module sys_unit #(
               fin_inval_q    <= 1'b0;
               fin_bpu_q      <= 1'b0;
               fin_halt_q     <= 1'b0;
+              fin_1x_q       <= 1'b0;
               fin_eip_q      <= req_next_pc;
               desc64_q       <= 1'b0;
               stk2_q         <= 1'b0;
@@ -1648,7 +1715,7 @@ module sys_unit #(
                   last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
-                  is_sw_int_q <= 1'b1;
+                  is_sw_int_q <= !(imm_q[15] && !imm16_q[1]);   // INT1 (F1): not for the DPL of the gate and the bit EXT, as a trap of the hardware
                   vec_num_q   <= (op_q == SYS_INTO_CHK) ? 8'd4 : imm16_q[7:0];
                   vec_err_q   <= 16'd0;
                   push_err_q  <= 1'b0;
@@ -1691,7 +1758,7 @@ module sys_unit #(
               end
 
               // ---- Port IN / OUT / IO_CHK (with IOPL + TSS IOPB!) ----
-              SYS_IN_OP, SYS_OUT_OP, SYS_IO_CHK: begin
+              SYS_IN_OP, SYS_OUT_OP, SYS_IO_CHK, SYS_REP_IO: begin
                 if (pe_w && (vm_w || (cpl_q > iopl_w))) begin
                   // Check TSS I/O Permission Bitmap!
                   if (!tr_q.flags[8] || !tr_q.flags[15] || (seg_byte_limit(tr_q) < 32'h67)) begin
@@ -1708,7 +1775,7 @@ module sys_unit #(
                   st_q <= S_FINISH;
                 end else begin
                   seq_step_q <= 5'd0;
-                  st_q <= S_IO_EXEC;
+                  st_q <= (op_q == SYS_REP_IO) ? S_RIO_ADR : S_IO_EXEC;
                 end
               end
 
@@ -3541,7 +3608,7 @@ module sys_unit #(
               st_q <= S_FINISH;
             end else begin
               seq_step_q <= 5'd0;
-              st_q <= S_IO_EXEC;
+              st_q <= (op_q == SYS_REP_IO) ? S_RIO_ADR : S_IO_EXEC;
             end
           end
 
@@ -3570,6 +3637,112 @@ module sys_unit #(
               io_rd <= (op_q == SYS_IN_OP);
               io_wr <= (op_q == SYS_OUT_OP);
             end
+          end
+
+          // ==================================================================
+          // REP INS / REP OUTS: a block of elements (see rio_*)
+          // ==================================================================
+          S_RIO_ADR: begin
+            m_addr_q <= seg_q[mseg_q].base + (ma16_q ? {16'd0, v1_q[15:0]} : v1_q);
+            m_wr_q   <= rio_in;
+            st_q     <= S_RIO_LEN;
+          end
+
+          S_RIO_LEN: begin
+            logic [31:0] cx;
+            logic [12:0] cm;                 // rCX - 1 (rCX is not 0: the micro-op before this one)
+            logic [11:0] pm;                 // elements up to the end of the page - 1
+            cx = ma16_q ? {16'd0, arch_gpr[1][15:0]} : arch_gpr[1];
+            cm = cx[12:0] - 13'd1;
+            pm = (w_q == W8) ? ~m_addr_q[11:0] : (w_q == W16) ? {1'b0, ~m_addr_q[11:1]} : {2'b00, ~m_addr_q[11:2]};
+            rio_nm1_q  <= ((cx[31:13] == 19'd0) && (cm <= {1'b0, pm})) ? cm[11:0] : pm;
+            rio_off_q  <= m_addr_q[11:0];
+            rio_cnt_q  <= 13'd0;
+            rio_be_q   <= 8'd0;
+            rio_full_q <= 1'b0;
+            rio_dv_q   <= 1'b0;
+            rio_end_q  <= 1'b0;
+            st_q       <= S_RIO_CHK;
+`ifdef SIMULATION
+            if (cx == 32'd0) $fatal(1, "sys_unit: REP INS / OUTS without a count");
+`endif
+          end
+
+          S_RIO_CHK: st_q <= S_RIO_TR;
+
+          S_RIO_TR: begin
+            if (seg_chk_fault_q || rio_wrap_q || ((w_q == W32) && (m_addr_q[1:0] != 2'd0)) || ((w_q == W16) && m_addr_q[0])) begin
+              fin_redir_q <= 1'b1;
+              fin_1x_q    <= 1'b1;
+              st_q        <= S_FINISH;
+            end else begin
+              mmu_sys_req   <= 1'b1;
+              mmu_sys_vaddr <= m_addr_q;
+              mmu_sys_wr    <= m_wr_q;
+              mmu_sys_user  <= (cpl_q == 2'd3);
+              st_q          <= S_RIO_TRW;
+            end
+          end
+
+          S_RIO_TRW: begin
+            if (mmu_sys_fault) begin
+              mmu_sys_req <= 1'b0;
+              fin_redir_q <= 1'b1;
+              fin_1x_q    <= 1'b1;
+              st_q        <= S_FINISH;
+            end else if (mmu_sys_ack) begin
+              mmu_sys_req  <= 1'b0;
+              m_lo_paddr_q <= mmu_sys_paddr;
+              st_q         <= S_RIO_GO;
+            end
+          end
+
+          S_RIO_GO: begin
+            io_port  <= v2_q[15:0];
+            io_width <= w_q;
+            if (({m_lo_paddr_q[31:21], m_lo_paddr_q[20] && !a20m, m_lo_paddr_q[19:17]} == 15'h0005) || (m_lo_paddr_q[31:30] == 2'b11)) begin      // devices in the address space
+              fin_redir_q <= 1'b1;
+              fin_1x_q    <= 1'b1;
+              st_q        <= S_FINISH;
+            end else begin
+              st_q        <= S_RIO_RUN;
+            end
+          end
+
+          S_RIO_RUN: begin
+            io_rd      <= rio_rdn;
+            io_wr      <= (io_wr && !io_ack) || rio_ld;
+            if (rio_ld) io_wdata <= rio_el;
+            for (int b = 0; b < 8; b++) if (rio_x && rio_lane[b]) rio_d_q[8*b +: 8] <= rio_rep[8*(b % 4) +: 8];
+            rio_be_q   <= (rio_mv ? 8'd0 : rio_be_q) | (rio_x ? rio_lane : 8'd0);
+            if (rio_x) rio_ca_q <= rio_off_q[11:3];
+            if (rio_x || rio_ld) begin
+              rio_off_q <= rio_onx;
+              rio_cnt_q <= rio_cnt_q + 13'd1;
+            end
+            rio_full_q <= rio_fn;
+            rio_dv_q   <= rio_dvn;
+            rio_end_q  <= rio_en;
+            mem_req      <= (mem_req && !mem_ack) || rio_mv || rio_rq;
+            mem_wdata_hi <= mem_wdata_hi;
+            mem_be_hi    <= mem_be_hi;
+            if (rio_mv || rio_rq) begin
+              mem_wr       <= rio_in;
+              mem_addr     <= {m_lo_paddr_q[31:12], rio_in ? rio_ca_q : rio_ld ? rio_onx[11:3] : rio_off_q[11:3], 3'b000};
+              mem_wdata    <= rio_d_q[31:0];
+              mem_wdata_hi <= rio_d_q[63:32];
+              mem_be       <= rio_be_q[3:0];
+              mem_be_hi    <= rio_be_q[7:4];
+            end
+            if (rio_end_q && !io_rd && !io_wr && !rio_full_q && !mem_req) begin
+              io_in_data_out <= {19'd0, rio_cnt_q};
+              st_q           <= S_FINISH;
+            end
+`ifdef SIMULATION
+            if (rio_x && rio_full_q && !rio_mv) $fatal(1, "sys_unit: REP INS: no room for an element");
+            if (mem_req && mem_ack) rio_chk_q <= {mem_rdata_hi, mem_rdata};
+            if (rio_ld && rio_dv_q && (rio_chk_q != {mem_rdata_hi, mem_rdata})) $fatal(1, "sys_unit: REP OUTS: somebody else has used the bridge to the L1D");
+`endif
           end
 
           // ==================================================================
@@ -3990,6 +4163,7 @@ module sys_unit #(
           S_FINISH: begin
             done           <= 1'b1;
             done_redirect  <= fin_redir_q;
+            done_rep_1x    <= fin_1x_q;
             done_eip       <= fin_eip_q;
             done_inval_uc  <= fin_inval_q;
             done_flush_bpu <= fin_bpu_q;
