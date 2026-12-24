@@ -57,21 +57,30 @@ module pc_audio_mixer (
                                   (vol_spk == 2'd2) ? ($signed({{6{spk_raw[15]}}, spk_raw}) <<< 3) :
                                                       ($signed({{6{spk_raw[15]}}, spk_raw}) <<< 4);
 
+  // The products with the channel volumes have registers (those of the DSP blocks), and the master volume follows them: two multiplications and two
+  // additions in one clock took 3.9 ns of logic. The 48 kHz tick takes what the sources showed one clock earlier.
+  logic signed [21:0] sb_l, sb_r, fm_l, fm_r, spk;
+  logic [4:0]         mst_l, mst_r;
+  always_ff @(posedge clk) begin
+    sb_l  <= scale_ch(sample_sb_l,  vol_voice_l);
+    sb_r  <= scale_ch(sample_sb_r,  vol_voice_r);
+    fm_l  <= scale_ch(sample_opl_l, vol_midi_l);
+    fm_r  <= scale_ch(sample_opl_r, vol_midi_r);
+    spk   <= spk_scaled;
+    mst_l <= vol_master_l;
+    mst_r <= vol_master_r;
+  end
+
   logic signed [23:0] mix_l_c, mix_r_c;
   always_comb begin
-    logic signed [21:0] sb_l, sb_r, fm_l, fm_r;
     logic signed [23:0] sum_l, sum_r;
     logic signed [29:0] m_l, m_r;
-    sb_l  = scale_ch(sample_sb_l,  vol_voice_l);
-    sb_r  = scale_ch(sample_sb_r,  vol_voice_r);
-    fm_l  = scale_ch(sample_opl_l, vol_midi_l);
-    fm_r  = scale_ch(sample_opl_r, vol_midi_r);
     // Sum channels (22b + 22b + 22b -> 24b signed)
-    sum_l = {{2{sb_l[21]}}, sb_l} + {{2{fm_l[21]}}, fm_l} + {{2{spk_scaled[21]}}, spk_scaled};
-    sum_r = {{2{sb_r[21]}}, sb_r} + {{2{fm_r[21]}}, fm_r} + {{2{spk_scaled[21]}}, spk_scaled};
+    sum_l = {{2{sb_l[21]}}, sb_l} + {{2{fm_l[21]}}, fm_l} + {{2{spk[21]}}, spk};
+    sum_r = {{2{sb_r[21]}}, sb_r} + {{2{fm_r[21]}}, fm_r} + {{2{spk[21]}}, spk};
     // Apply master volume (0..31) and shift into 24-bit full scale
-    m_l   = ($signed(sum_l) * $signed({1'b0, vol_master_l})) >>> 3;
-    m_r   = ($signed(sum_r) * $signed({1'b0, vol_master_r})) >>> 3;
+    m_l   = ($signed(sum_l) * $signed({1'b0, mst_l})) >>> 3;
+    m_r   = ($signed(sum_r) * $signed({1'b0, mst_r})) >>> 3;
     mix_l_c = sat24(m_l[25:0]);
     mix_r_c = sat24(m_r[25:0]);
   end
