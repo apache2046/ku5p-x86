@@ -2432,18 +2432,15 @@ module x86_uop_dec #(
               u[n].fp_src1_en = 1; u[n].fp_src1_st = 0; u[n].fp_pop = reg_f[0] ? 2'd1 : 2'd0; n++;
               u[n] = mk_st_fp(W32, !SIMPLE_ONLY && need_lea, 32'd0); n++;
               u_cnt = n;
-            end else if (!SIMPLE_ONLY && is_mem && reg_f == 3'd5) begin // FLD m80fp (3 LDs + 3 chained FP_MISC!)
-              u[0]            = mk_ld(REG_T0, W32, 1'b0, 1'b0, REG_NONE, 32'd0);
-              u[1]            = mk_ld(REG_T1, W32, 1'b0, 1'b0, REG_NONE, 32'd0); u[1].imm = ea_disp + 32'd4;
-              u[2]            = mk_ld(REG_T3, W16, 1'b0, 1'b0, REG_NONE, 32'd0); u[2].imm = ea_disp + 32'd8;
-              u[3]            = mk_uop(UOP_FP_MISC, FU_FP); u[3].cc = 4'd5; u[3].rs1 = REG_T0;
-              u[3].fp_dst_en  = 1'b1; u[3].fp_dst_tmp = 1'b1;
-              u[4]            = mk_uop(UOP_FP_MISC, FU_FP); u[4].cc = 4'd6; u[4].rs1 = REG_T1;
-              u[4].fp_src1_en = 1'b1; u[4].fp_src1_tmp = 1'b1; u[4].fp_dst_en = 1'b1; u[4].fp_dst_tmp = 1'b1;
-              u[5]            = mk_uop(UOP_FP_MISC, FU_FP); u[5].cc = 4'd7; u[5].rs1 = REG_T3;
-              u[5].fp_src1_en = 1'b1; u[5].fp_src1_tmp = 1'b1; u[5].fp_push = 1'b1;
-              u[5].fp_dst_en  = 1'b1; u[5].fp_dst_st = 3'd0;
-              u_cnt           = 3'd6;
+            end else if (!SIMPLE_ONLY && is_mem && reg_f == 3'd5) begin // FLD m80fp: significand (raw 64 bits) -> FP_T, sign and exponent -> T3, put together
+              u[0]            = mk_ld(REG_NONE, W32, 1'b0, 1'b0, REG_NONE, 32'd0);
+              u[0].op         = UOP_LD_FP; u[0].cc = 4'd5;
+              u[0].fp_dst_en  = 1'b1; u[0].fp_dst_tmp = 1'b1;
+              u[1]            = mk_ld(REG_T3, W16, 1'b0, 1'b0, REG_NONE, 32'd0); u[1].imm = ea_disp + 32'd8;
+              u[2]            = mk_uop(UOP_FP_MISC, FU_FP); u[2].cc = 4'd7; u[2].rs1 = REG_T3;
+              u[2].fp_src1_en = 1'b1; u[2].fp_src1_tmp = 1'b1; u[2].fp_push = 1'b1;
+              u[2].fp_dst_en  = 1'b1; u[2].fp_dst_st = 3'd0;
+              u_cnt           = 3'd3;
             end else if (!SIMPLE_ONLY && is_mem && reg_f == 3'd7) begin // FSTP m80fp
               n = 3'd0;
               if (need_lea) begin pre_v = 1'b1; pre_u = mk_lea(REG_T2); end

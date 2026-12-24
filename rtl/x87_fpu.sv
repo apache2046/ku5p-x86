@@ -304,9 +304,7 @@ module x87_fpu (
           UOP_FP_MISC: begin
             case (req0_cc[1:0])
               2'd0: misc_wb.fpcc  <= eval_fxam(f0_fa);                           // cc=4: FXAM
-              2'd1: misc_wb.fdata <= {48'd0, req0_int_old};                      // cc=5: FP80_LD_LO -> FP_T
-              2'd2: misc_wb.fdata <= {16'd0, req0_int_old, f0_fa[31:0]};         // cc=6: FP80_LD_MID -> FP_T
-              default: misc_wb.fdata <= {req0_int_old[15:0], f0_fa[63:0]};       // cc=7: FP80_LD_HI -> ST(0)
+              default: misc_wb.fdata <= {req0_int_old[15:0], f0_fa[63:0]};       // cc=7: FLD m80: sign and exponent, significand
             endcase
           end
           default: ;
