@@ -7935,13 +7935,60 @@ idtr:
     print("  PASS  [W40] PUSHFD behind CLI, STI and POPFD stores the new IF")
 
 
+# ============================================================================
+# [W42] A device read of two doublewords (FLD m64, MOVQ, one that crosses a doubleword) is made once, also when ordinary loads get their addresses at the moment
+# the first doubleword arrives: one of them went in between, its end ended the read, and the read began again (up to seven times).
+# ============================================================================
+def test_w42_wide_device_read_once():
+    READS = {"fld": "fld qword [0xE1008200]\n    fstp st0", "movq": "movq mm0, [0xE1008200]\n    emms", "crossing": "mov eax, [0xE10081FE]", "single": "mov eax, [0xE1008200]"}
+    n = 0
+    for name, rd in READS.items():
+        body = ""
+        for step in range(8):                                            # the loads behind it get their addresses later and later
+            body += "\n    " + rd.split("\n")[0] + "\n" + "".join("    imul ebx, ebx, 1\n" * (step % 4) + "    mov edx, [esi+ebx*4]\n" * (1 + step // 4) for _ in range(12)) + "\n".join(rd.split("\n")[1:]) + "\n    xor eax, eax\n    cpuid\n    mov ebx, 1\n    mov esi, 0x30000\n"
+        asm = PM32_PROLOG + """
+start:
+    ENTER_PM32
+    fninit
+    mov esi, 0x30000
+    mov ecx, 256
+.w: mov [esi+ecx*4-4], ecx
+    dec ecx
+    jnz .w
+    mov dword [0xE0000040], 0
+    mov eax, [0xE0000040]
+    xor eax, eax
+    cpuid
+    mov esi, 0x30000
+    mov ebx, 1
+""" + body + """
+    mov edx, [0xE0000040]
+    mov eax, 0xCAFE0042
+    EXIT_OK
+align 8
+gdt:
+    dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+        for seed in (1, 3, 4):
+            regs, _, out = run_asm("w42_" + name, asm, max_cycles=200000, extra_args=["--card", str(seed)])
+            e = int(re.search(r"effects=(\d+)", out)[1]); n += 8
+            assert regs["EAX"] == 0xCAFE0042 and e == 8 and regs["EDX"] == 8, f"W42 {name}, card {seed}: 8 reads, the register was read {e} times: {regs}"
+    print(f"  PASS  [W42] {n} device reads of one and two doublewords, each made once")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W41) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W42) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -7984,7 +8031,8 @@ def main():
     test_w40_rep_io_blocks()
     test_w41_rep_io_interrupts()
     test_w40_pushf_behind_flag_writers()
-    print("=== ALL 41/41 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w42_wide_device_read_once()
+    print("=== ALL 42/42 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

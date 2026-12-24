@@ -1715,7 +1715,7 @@ module sys_unit #(
                   last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
-                  is_sw_int_q <= 1'b1;
+                  is_sw_int_q <= !(imm_q[15] && !imm16_q[1]);   // INT1 (F1): not for the DPL of the gate and the bit EXT, as a trap of the hardware
                   vec_num_q   <= (op_q == SYS_INTO_CHK) ? 8'd4 : imm16_q[7:0];
                   vec_err_q   <= 16'd0;
                   push_err_q  <= 1'b0;

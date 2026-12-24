@@ -48,11 +48,12 @@ soc-build:
 		-DSIMULATION $(SOC_VFLAGS) --top-module pc_soc_top -Mdir soc/sim/obj_dir \
 		-o ../tb_pc_soc -f soc/soc_files.f soc/sim/tb_pc_soc.cpp
 
-# The x87 transcendental unit against an earlier revision: random operands, every output bit compared
+# The x87 transcendental unit against an earlier revision: random operands, every output bit compared (the bit that FPREM1 lost there is repaired in the copy)
 TRANS_REF ?= 80144b0
 trans-cmp:
 	mkdir -p sim/trans_cmp/obj_dir
-	git show $(TRANS_REF):rtl/x87_trans.sv | sed 's/^module x87_trans (/module x87_trans_ref (/' > sim/trans_cmp/obj_dir/ref.sv
+	git show $(TRANS_REF):rtl/x87_trans.sv | sed -e 's/^module x87_trans (/module x87_trans_ref (/' -e "s/addA_a_c   = {20'd0, mb_q};/addA_a_c   = {19'd0, mb_q, 1'b0};/" \
+		-e "s/{21'd0, ma_q\[63:1\]}/{20'd0, ma_q}/" -e "s/{15'd0, addA_res_c\[63:0\], 17'd0}/{15'd0, addA_res_c[64:0], 16'd0}/" > sim/trans_cmp/obj_dir/ref.sv
 	verilator --cc --exe --build -j 4 -O3 -CFLAGS "-O3" -Wno-fatal -Wno-lint --timescale-override 1ns/1ps --top-module top \
 		-Mdir sim/trans_cmp/obj_dir -o ../tb_trans sim/trans_cmp/top.sv sim/trans_cmp/obj_dir/ref.sv rtl/x87_trans_rom.sv \
 		rtl/x87_trans.sv sim/trans_cmp/tb.cpp > /dev/null
@@ -219,4 +220,4 @@ bench-full: build
 
 clean:
 	rm -rf sim/obj_dir sim/obj_len_dec sim/obj_ddr4_br sim/obj_link sim/obj_hdmi sim/obj_ata sim/obj_rtc \
-		sim/tb_k62 sim/tb_len_dec sim/tb_ddr4_bridge sim/tb_link sim/tb_hdmi_av sim/tb_ata_ide sim/tb_pcf8563_rtc sim/__pycache__
+		sim/tb_k62 sim/tb_len_dec sim/tb_ddr4_bridge sim/tb_link sim/tb_hdmi_av sim/tb_ata_ide sim/tb_atapi sim/tb_pcf8563_rtc sim/__pycache__

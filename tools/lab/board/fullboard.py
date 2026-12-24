@@ -3,9 +3,9 @@ the number of late answers of the disk server: figures of a part with late answe
 parts (default: all): check = desktop, GDI pixel checks, VGA window speed | kern = Windows kernels (Quake, Quake II, 7-Zip, nbench, Super PI) | dos = DOS games | sc = StarCraft replays and battles
 ra = Red Alert battle | diablo = Diablo timedemo | era = SPEC95-like programs | win = Windows games"""
 import os, labpath; labpath.cd('board')
-import glob, subprocess, sys, time
-PY = '../venv/bin/python'; bit, tag = sys.argv[1:3]; want = sys.argv[3].split(',') if len(sys.argv) > 3 else ['check', 'win', 'cpu', 'sc', 'kern', 'dos', 'ra', 'era', 'diablo']; T0 = time.time()
-LOG = open(f'res64/{tag}_full.txt', 'a', buffering=1); V = glob.glob('../vid/VGAWR.COM')
+import subprocess, sys, time
+PY = '../venv/bin/python'; bit, tag = sys.argv[1:3]; bit = os.path.abspath(bit); want = sys.argv[3].split(',') if len(sys.argv) > 3 else ['check', 'win', 'cpu', 'sc', 'kern', 'dos', 'ra', 'era', 'diablo']; T0 = time.time()
+LOG = open(f'res64/{tag}_full.txt', 'a', buffering=1)
 def out(*a): s = ' '.join(map(str, a)); print(s, flush=True); LOG.write(s + '\n')
 def run(*a, to=40000):
     t = time.time()
@@ -17,22 +17,25 @@ def boot(img, *put):
     for i in range(3):
         if run('start.py', bit, '--image', f'img/{img}.img', '--fresh', *p) == 0: return True
     return False
-G = ('../vid/GDICHK.EXE', 'GDICHK.EXE')
+GU = labpath.W + '/tools/lab/guest/'; EX = labpath.LAB + '/guest/'              # batch files; programs made by tools/lab/guest/build.py
+# part: image (board/img), files that are copied to D: first, scripts. lab = StarCraft, Red Alert, Diablo, ERA, ERAG, test programs; apps = applications; games_b = the Windows games of wingames.py
 P = {
- 'check':  ('n23205013', [G] + [(v, os.path.basename(v)) for v in V], [('firstcheck.py', tag)]),
- 'kern':   ('m031339', [('../bat/RUNS.BAT', 'ERAG/RUNS.BAT')], [('rung.py', tag, 'erag', 'runs', 'allres.txt', '3600', '900')]),
- 'kern2':  ('m031339', [('../bat/RUNN.BAT', 'ERAG/RUNN.BAT')], [('rung.py', tag, 'erag', 'runn', 'allres.txt', '3600', '1500')]),
- 'dos':    ('m031339', [], [('opendos.py',), ('dosgames.py', tag), ('dgcmp.py', tag, 's14')]),
- 'sc':     ('m031339', [], [('scall.py', tag)]),
- 'ra':     ('m031339', [], [('../t/ra95b.py', tag, '40')]),
- 'diablo': ('m031339', [], [('suite.py', tag, 'diablo'), ('gfile.py', 'DIABLO/STDERR.TXT')]),
- 'era':    ('m031339', [], [('era_run.py', tag, '1500')]),
- 'cpu':    ('n23181726', [], [('cpugames.py', tag)]),
- 'apps':   ('n23181726', [('../bat/APPS.BAT', 'APPS.BAT')], [('apps2.py', tag)]),
- 'scroll': ('n23181726', [], [('scrollspd.py', tag)]),
- 'soak':   ('m031339', [], [('soak.py', tag, os.environ.get('SOAK', '120'))]),
- 'dospix': ('m031339', [], [('opendos.py',), ('dospix.py', tag)]),
- 'win':    ('n23181726', [], [('wingames.py', tag)]),
+ 'check':  ('lab', [(EX + x, x) for x in ('GDICHK.EXE', 'VGAWR.COM') if os.path.exists(EX + x)], [('firstcheck.py', tag)]),
+ 'colors': ('lab', [], [('colorshd.py',)]),
+ 'kern':   ('lab', [(GU + 'RUNS.BAT', 'ERAG/RUNS.BAT')], [('rung.py', tag, 'erag', 'runs', 'allres.txt', '3600', '900')]),
+ 'kern2':  ('lab', [(GU + 'RUNN.BAT', 'ERAG/RUNN.BAT')], [('rung.py', tag, 'erag', 'runn', 'allres.txt', '3600', '1500')]),
+ 'dos':    ('lab', [], [('opendos.py',), ('dosgames.py', tag)]),
+ 'sc':     ('lab', [], [('scall.py', tag)]),
+ 'ra':     ('lab', [], [('../t/ra95b.py', tag, '40')]),
+ 'diablo': ('lab', [], [('suite.py', tag, 'diablo'), ('gfile.py', 'DIABLO/STDERR.TXT')]),
+ 'era':    ('lab', [], [('era_run.py', tag, '1500')]),
+ 'soak':   ('lab', [], [('soak.py', tag, os.environ.get('SOAK', '120'))]),
+ 'dospix': ('lab', [], [('opendos.py',), ('dospix.py', tag)]),
+ 'copy':   ('lab', [], [('copycheck.py', '2')]),
+ 'apps':   ('apps', [(GU + 'APPS.BAT', 'APPS.BAT')], [('apps2.py', tag)]),
+ 'cpu':    ('games_b', [], [('cpugames.py', tag)]),
+ 'win':    ('games_b', [], [('wingames.py', tag)]),
+ 'scroll': ('games_b', [], [('scrollspd.py', tag)]),
 }
 if 'dos' in want and 'dospix' not in want: want.insert(want.index('dos') + 1, 'dospix')
 out(f'##### {tag} {bit} {time.strftime("%d.%m. %H:%M")} parts {want}')

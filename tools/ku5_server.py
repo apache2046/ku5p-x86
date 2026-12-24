@@ -9,20 +9,25 @@ Disk      The image file is only read. Sectors the PC writes go into the .cow fi
           first, then what follows it (--ahead), then everything that was wanted in earlier runs (the .hot file), then all files of the image, boot
           partition first. After that the PC never waits for the network. Written sectors are confirmed in the background.
 Input     Key bytes and mouse movement in numbered packets, sent again until the FPGA has taken them: nothing is lost, nothing comes twice.
-Control   HTTP on 127.0.0.1:8652 (page with keyboard and mouse, /type /hotkey /mouse /move /click /hid /stat /state /disk /screenshot.png), for
+CD-ROM    With --cd the PC has a CD-ROM drive (what its commands mean: ku5_atapi.py): ISO, BIN, CUE, or a folder of this computer. The disc is changed at
+          any time:  curl -d '{"insert":"/path/of/game.iso"}' http://127.0.0.1:8652/cd   or  '{"eject":true}'; without -d: what is in it. The PC looks for
+          drives only when it starts. The image is read by a thread of its own: the disk does not wait for a slow one.
+Control   HTTP on 127.0.0.1:8652 (page with keyboard and mouse, /type /hotkey /mouse /move /click /hid /stat /state /cd /disk /screenshot.png), for
           programs and pages of this computer only; single JSON datagrams on UDP 127.0.0.1:8653 for the window KU5View.
 FPGA      protocol version 2 (soc/net/ku5_net.sv); bitstreams with version 1 (up to s29) are served, too, without the store and the numbered input.
 """
 import argparse, array, collections, errno, fcntl, functools, http.server, json, os, queue, re, select, socket, struct, subprocess, sys, tempfile, threading, time, traceback, urllib.parse, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ku5_keys import KEYS, CHARS, make, brk
+import ku5_atapi
 
 HDR = struct.Struct('<IBBHII'); MAGIC = 0x5035554B; PORT = 8650
-INFO, PIECE, WRITTEN, INPUT, ASK, LOOK = 5, 6, 7, 0x12, 0x40, 0x42                          # to the FPGA
-WANT, WRITE, CONSOLE, STATE, LOOKED = 1, 3, 0x20, 0x41, 0x43                                # from it
+INFO, PIECE, WRITTEN, INPUT, ANSWER, ASK, LOOK = 5, 6, 7, 0x12, 0x13, 0x40, 0x42            # to the FPGA
+WANT, WRITE, CONSOLE, COMMAND, STATE, LOOKED = 1, 3, 0x20, 0x21, 0x41, 0x43                 # from it
 V1_DATA, V1_ACK, V1_KEYS, V1_MOUSE = 2, 4, 0x10, 0x11
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NOTHING = bytes(516)
+CD = 1 << 27                                                                               # sectors from here on belong to the CD-ROM drive
 NOROUTE = (errno.EADDRNOTAVAIL, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EHOSTDOWN, errno.ENETDOWN)
 
 
@@ -36,7 +41,7 @@ class Aside:
 
     def do(s, f, a):
         try: f(*a)
-        except (OSError, ValueError): pass                                                 # (nobody reads any more, no room)
+        except Exception: pass                                                             # (nobody reads any more, no room)
 
     def work(s):
         for f, a in iter(s.q.get, None): s.do(f, a)
@@ -54,8 +59,10 @@ def show(t): sys.stdout.write(t); sys.stdout.flush()
 
 
 def store(path, d):
-    with open(path + '.tmp', 'wb') as f: f.write(d)
-    os.replace(path + '.tmp', path)
+    try:
+        with open(path + '.tmp', 'wb') as f: f.write(d)
+        os.replace(path + '.tmp', path)
+    except OSError as e: print(f'[DISK] {path}: {e.strerror}', file=sys.stderr, flush=True)
 
 
 def num(v, lo, hi):
@@ -85,6 +92,11 @@ def patient(f, what, t=20):
             if x.errno != told: told = x.errno; say(f'[WAIT] {what} ' + ('is not there yet' if told == errno.EADDRNOTAVAIL else 'is in use: another server?'))
             if told != errno.EADDRNOTAVAIL and time.monotonic() > e: sys.exit(f'[WAIT] {what} is still in use. Only one server at a time')
         time.sleep(0.05)
+
+
+def within(t, f, *a):
+    """f(...); None if it needs more than t seconds (then it goes on by itself)"""
+    r = []; h = threading.Thread(target=lambda: r.append(f(*a)), daemon=True); h.start(); h.join(t); return r[0] if r else None
 
 
 def sync(f):
@@ -120,12 +132,14 @@ class Disk:
         s.path, s.cow = os.path.abspath(path), cow; s.fd = os.open(path, os.O_RDONLY); s.size = os.fstat(s.fd).st_size // 512; s.over = {}; s.n = 0; s.id = 0; s.log = None    # over: 4 KB block -> data and one byte more, a bit for each changed sector (no lists: the garbage collection would look at each of them, 10 ms for a gigabyte)
         s.new = bytearray(); s.t_bad = -1e9                                                # records that are not yet in the file
         if cow:
+            if os.path.exists(cow) and os.path.samefile(path, cow): sys.exit(f'[DISK] {path} is the file for the changed sectors itself, not an image')
             s.log = patient(lambda: alone(cow), cow, wait); s.id = s.number(keep); d = open(cow, 'rb').read(); n = len(d) // 516; bad = 0
             for i in range(n):
                 if not s.id and d.startswith(NOTHING, 516 * i): bad += 1; continue         # (a power failure leaves zeros where data should be: that would be an empty partition table)
                 s.put(int.from_bytes(d[516 * i:516 * i + 4], 'little'), d[516 * i + 4:516 * i + 516])
             if len(d) % 516: os.ftruncate(s.log, n * 516)                                  # (killed in the middle of a record)
-            if bad: say(f'[DISK] {cow}: {bad} records are missing at the end. If the PC still runs, reset it'); s.rewrite()
+            if bad: say(f'[DISK] {cow}: {bad} records are missing at the end. If the PC still runs, reset it')
+            if bad or n - s.n > max(50000, s.n): s.rewrite()                               # (or most of it is out of date: servers that were killed never clean up)
         s.id = s.id or int.from_bytes(os.urandom(4), 'little') | 1
         if cow: s.note()
         say(f'[DISK] {path}: {s.size} sectors, {s.size / 2048:.0f} MB, {s.n} changed ones from earlier; number {s.id:08x}')
@@ -138,7 +152,8 @@ class Disk:
         """the same number again if the file has everything that was confirmed: what the FPGA has in its memory still counts, and the writes nobody has confirmed will come. Otherwise 0"""
         try:
             o = json.load(open(s.cow + '.id')); i = os.stat(s.cow); o = o if isinstance(o, dict) else dict(id=o[1], closed=o[0]); was, now = json.loads(o.get('image') or o['closed']), json.loads(s.sign())
-            if i.st_size and was[0] == now[0] and was[1] != now[1] and not keep: sys.exit(f'[DISK] {s.path} was changed after the sectors in {s.cow} had been written: together they are a damaged disk.\n       Delete {s.cow} to use the image as it is now, or give --keep-cow')
+            if i.st_size and (was[1] != now[1] if was[0] == now[0] else was[1][0] != now[1][0]) and not keep:                     # (a copy of both under another name is all right)
+                sys.exit(f'[DISK] The sectors in {s.cow} were written for {was[0]} as it was before. With {s.path} as it is now they are a damaged disk.\n       Delete {s.cow} to use the image as it is now, or give --keep-cow')
             if o.get('closed') == s.sign(s.cow): return o['id']
             if o.get('boot') and o['boot'] == boot() and o['image'] == s.sign() and o['file'] == i.st_ino and o['size'] <= i.st_size: return o['id']      # (killed: whatever was confirmed is there, as this computer has not stopped since)
         except (OSError, ValueError, TypeError, KeyError, IndexError): pass
@@ -235,15 +250,77 @@ class Disk:
             for a, c in (('AutoScan=1', 'AutoScan=0'), ('DoubleBuffer=1', 'DoubleBuffer=0'), ('BootMenu=1', 'BootMenu=0')): t = t.replace(a, c)
             k = t.find('\r\n;\r\n')
             if 'Logo=0' not in t and k >= 0: t = t[:k] + '\r\nLogo=0\r\nBootDelay=0\r\n' + t[k + 2:]
-            s.write(l, t[:512].ljust(512, 'x').encode('latin1'))
+            t = t[:512].ljust(512, 'x').encode('latin1')
+            if t != s.read(l, 1): s.write(l, t)
         except (StopIteration, struct.error, IndexError) as e: say('[DISK] MSDOS.SYS not found', e)
+
+
+class Cdrom(ku5_atapi.Port):
+    """the CD-ROM drive. A thread of its own answers the PC: the image may lie on a disk that sleeps, or far away, and the disk of the PC must not wait for that"""
+    def __init__(s, link):
+        super().__init__(); s.l = link; s.q = queue.SimpleQueue(); s.at = set(); s.out = collections.deque(); s.n = 0; s.busy = None          # at: questions at work; out: packets for the FPGA; busy: what is being put in
+        s.drive.on_eject, s.drive.on_load = lambda: s.eject('the PC'), lambda d: s.insert(d, 'the PC')
+        if os.environ.get('KU5_CD_LOG'): s.log = say                                       # (a line for every command of the PC)
+        s.t = threading.Thread(target=s.work, daemon=True); s.t.start()
+
+    # ---- the PC ----
+    def ask(s, d):
+        """(from the loop) a packet of the PC. It comes again every 2 ms until the answer is there, and an image may need seconds: what is at work is not done twice"""
+        k = d if d[4] == COMMAND else d[8:16]                                              # (a sector that is wanted again has another number in front)
+        if k not in s.at: s.at.add(k); s.q.put((k, d))
+
+    def work(s):
+        prompt()
+        for k, d in iter(s.q.get, None):
+            o = s.last
+            try:
+                if d[4] == COMMAND and d[30:32] == b'\0\0': s.drive.news = 0               # (this PC has not had an answer from the drive yet: the disc has been there from the beginning)
+                L = s.packet(d)
+            except Exception:                                                              # (whatever it is: without an answer the PC would stand still, its disk is on the same channel)
+                say('[CD]', traceback.format_exc()); s.drive.sense = 4, 0x44, 0; lba, fl = struct.unpack_from('<II', d, 8)
+                if d[4] == COMMAND: s.answer = HDR.pack(MAGIC, ANSWER, 0, int.from_bytes(d[6:8], 'little'), 0, 0) + struct.pack('<4BIHH', 2, 4, 0x44, 0, 0, s.med, 0); L = [s.answer]
+                else: L = [HDR.pack(MAGIC, PIECE, 1, 0, lba & ~1, fl) + bytes(1024)]
+            s.n += s.last != o; s.out.extend(L); s.at.discard(k); s.l.wake()
+
+    # ---- the hand at the drive: from any thread, also when the PC has locked the tray ----
+    def open(s, path):
+        s.busy = path
+        try:
+            d = ku5_atapi.Disc(path)
+            try:
+                if d.blocks > 1 << 24: raise ValueError(f'{path}: larger than 32 GB')      # (the number of a sector has 26 bits, see ku5_atapi.SMALL)
+                v = d.read(16, 1); d.name = v[40:72].split(b'\0')[0].decode('latin1').strip() if v[1:6] == b'CD001' else ''
+            except Exception: d.close(); raise
+            return d
+        finally: s.busy = None
+
+    def insert(s, path, who=None):
+        """the disc that was there goes out. An error (no such file, no image): nothing changes"""
+        d = path if isinstance(path, ku5_atapi.Disc) else s.open(path); super().insert(d)
+        say(f'[CD] {who + " has closed the tray: " if who else ""}{d.path} is in the drive: {repr(d.name) + ", " if d.name else ""}{d.blocks / 512:.0f} MB, {len(d.tracks)} track{"s" * (len(d.tracks) > 1)}'); return d
+
+    def eject(s, who=None):
+        with s.lock: d, o = s.drive.disc, s.drive.open; super().eject()
+        if d or not o: say(f'[CD] {who + " has opened the tray" if who else "the tray is open"}, ' + (f'{d.path} is out' if d else 'it was empty'))
+
+    def first(s, path):
+        try: s.insert(path)
+        except Exception as e: say(f'[CD] the drive stays empty: {path}: {type(e).__name__}: {e}')
+
+    def state(s):
+        """(without the lock: a slow image has it)"""
+        r = s.drive; d = r.disc; return dict(drive=True, disc=d and d.path, name=d and d.name, mb=d and round(d.blocks / 512, 1), tracks=d and len(d.tracks), tray='open' if r.open else 'closed', locked=r.locked, inserting=s.busy, commands=s.n)
+
+    def close(s):
+        s.q.put(None); s.t.join(2)
+        if not s.t.is_alive(): super().close()                                             # (to close a file that is being read would mean to wait for it)
 
 
 class Link:
     AHEAD = 64                                                                             # KB sent behind a sector that was wanted
 
     def __init__(s, disk, bind, fpga, port=PORT, ahead=AHEAD, preload=True, hot=None, trace=None, fpga_port=None, wait=20):
-        s.disk, s.peer, s.ahead, s.hot_f = disk, (fpga, fpga_port or port), ahead * 2, hot; s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.disk, s.peer, s.ahead, s.hot_f = disk, (socket.gethostbyname(fpga), fpga_port or port), ahead * 2, hot; s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         for o, v in ((socket.SO_RCVBUF, 4 << 20), (socket.SO_SNDBUF, 4 << 20)): s.k.setsockopt(socket.SOL_SOCKET, o, v)          # (with SO_REUSEADDR a server at 0.0.0.0 would start beside one at 192.168.246.1)
         patient(lambda: s.k.bind((bind, port)), f'{bind}:{port}', wait); s.k.setblocking(False); s.wk, s.wk2 = socket.socketpair(); s.wk.setblocking(False); s.run = True; s.ver = 0; s.lock = threading.Lock()
         s.st = {}; s.st_n = 0; s.st_t = 0.0; s.st_ev = threading.Condition(); s.trace = open(trace, 'wb', buffering=1 << 16) if trace else None; s.t0 = time.monotonic()
@@ -251,15 +328,17 @@ class Link:
         # writes: number of the next one, of the first one the FPGA still has; the last ones (number, sector, data)
         s.next = s.tail = None; s.past = {}; s.ack = False; s.n_want = s.n_write = s.n_again = s.n_piece = 0
         # what the FPGA has been sent: a byte for each KB; pieces sent and pieces it has counted, those since the last moment when none was missing; what the PC waits for and what follows it; what has to be sent again
-        s.there = bytearray(disk.size // 2 + 64); s.own = {}; s.back = None; s.n_sent = 0; s.n_seen = None; s.t_prog = 0.0; s.t_want = 0.0; s.preload = preload; s.jobs = None; s.done = False; s.t_link = None
+        s.there = bytearray(disk.size // 2 + 64); s.own = {}; s.back = None; s.n_sent = 0; s.n_seen = None; s.t_prog = 0.0; s.t_want = 0.0; s.l_want = -1; s.preload = preload; s.jobs = None; s.done = False; s.t_link = None
         s.fly = collections.deque(maxlen=8192); s.soon = collections.deque(); s.redo = collections.deque(); s.t_ask = 0.0; s.most = 2000
-        s.mark = 0; s.marked = s.based = False; s.n_mark = None; s.t_mark = 0.0; s.tries = 0
+        s.mark = 0x8000; s.marked = s.based = False; s.n_mark = None; s.t_mark = 0.0; s.tries = 0
         s.hot = array.array('I'); s.hot_new = []; s.hot_set = set()
         try: b = open(hot, 'rb').read(4 << 20) if hot else b''; s.hot.frombytes(b[:len(b) & ~3]); s.hot_set = set(s.hot)
         except FileNotFoundError: pass
         except OSError as e: say(f'[DISK] {hot}: {e.strerror}')
         # input: key bytes, mouse events [dx, dy, dz, buttons, may be added to]; the packet on its way (number, data, time)
         s.keys = bytearray(); s.mouse = collections.deque(); s.air = None; s.in_no = None; s.btn = 0; s.in_ev = threading.Condition(s.lock); s.looks = {}
+        s.cd = None                                                                        # the CD-ROM drive, if the PC has one
+        s.n_view = 0; s.t_v1 = 0.0                                                         # changes when the pointer of the PC may be somewhere else: another picture size, the mouse driver begins or ends, a new start
 
     def claim(s, b, rep):
         """the place of 64 KB number b in the memory of the FPGA (ku5_store.sv: 7 parts of 256 MB): True if these 64 KB have it, or may take it from others"""
@@ -267,12 +346,20 @@ class Link:
         if o == b: return True
         if o is not None:
             if not rep: return False
-            if o * 64 < len(s.there): s.there[o * 64:o * 64 + 64] = bytes(64)
+            s.leave(p)
         s.own[p] = b; return True
 
+    def leave(s, p):
+        """the place p is not the disk's any more"""
+        o = s.own.pop(p, None)
+        if o is not None and o * 64 < len(s.there): s.there[o * 64:o * 64 + 64] = bytes(64)
+
     # ---- sending ----
-    def send(s, *h, data=b''):
-        try: s.k.sendto(HDR.pack(MAGIC, *h) + data, s.peer); return True
+    def send(s, *h, data=b''): return s.raw(HDR.pack(MAGIC, *h) + data)
+
+    def raw(s, d):
+        """True; False: the queue of the network port is full; None: it will not work"""
+        try: s.k.sendto(d, s.peer); return True
         except OSError as e:
             if e.errno in (errno.ENOBUFS, errno.EAGAIN): return False
             if e.errno not in NOROUTE: say('[NET]', e)
@@ -297,12 +384,36 @@ class Link:
             if p < len(s.there): s.there[p] = 1; s.fly.append(p)
         return True
 
+    def foreign(s, p):
+        """a packet for the CD-ROM drive. A sector in it is counted by the FPGA like those of the disk, and takes the place of 64 KB of the disk; anything of the disk may take it back (ku5_store.sv)"""
+        r = s.raw(p)
+        if r and p[4] == PIECE:
+            if s.n_sent == s.n_seen: s.t_prog = time.monotonic()
+            s.n_sent += 1; b = int.from_bytes(p[8:12], 'little') >> 7; s.leave((b >> 12) % 7 * 4096 + (b & 4095))
+        return r
+
+    def deliver(s):
+        """up to 16 packets of the CD-ROM drive (then the disk may have a question); the time until the next step"""
+        for _ in range(min(16, len(s.cd.out))):
+            r = s.foreign(s.cd.out[0])
+            if r is False: return 0.0002
+            s.cd.out.popleft()
+            if r is None: s.cd.out.clear(); break                                          # (what the PC still needs it asks for again)
+        return 0
+
     # ---- what comes from the FPGA ----
+    def cdrom(s, ty, lba, fl, d):
+        """a question to the CD-ROM drive. Without a drive it can only be a sector far behind the end of the disk: zeros, as for the others there"""
+        if s.cd: s.cd.ask(d)
+        elif ty == WANT: s.foreign(HDR.pack(MAGIC, PIECE, 1, 0, lba & ~1, fl) + bytes(1024))
+
     def wanted(s, lba, seq):
-        s.n_want += 1; s.t_want = time.monotonic(); b = lba >> 3; p = b << 2; q = min(len(s.there), p + 4 + (s.ahead >> 1))
+        now = time.monotonic()
+        if lba == s.l_want and now - s.t_want < 0.0003: return                             # (the same question several times, from the time while this program was kept from running. Not longer: the CD may have taken the place of this sector since the answer)
+        s.n_want += 1; s.t_want = now; s.l_want = lba; b = lba >> 3; p = b << 2; q = min(len(s.there), p + 4 + (s.ahead >> 1))
         if b not in s.hot_set: s.hot_set.add(b); s.hot_new.append(b)
         if p < q and s.there[lba >> 1]: s.there[p:q] = bytes(q - p)                        # it was sent, but has not come, or was refused: what follows it may be missing, too
-        s.soon.clear(); s.soon += [(lba, 2, True), (b << 3, 8, False), ((b + 1) << 3, s.ahead, False)]         # this KB, however often it was sent; the others of the 4 KB; what comes next
+        s.soon.clear(); s.soon += [(lba, 1, True), (b << 3, 8, False), ((b + 1) << 3, s.ahead, False)]         # this KB, however often it was sent; the others of the 4 KB; what comes next
         while len(s.soon) > 1 and s.urgent() == 0: pass
 
     def urgent(s):
@@ -332,13 +443,14 @@ class Link:
 
     def again(s):
         """the FPGA has started again, or has another disk now: its memory is empty, its numbers begin anywhere"""
-        s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = s.n_seen = s.n_mark = s.next = s.tail = None; s.done = s.based = False; s.fly.clear(); s.redo.clear(); s.soon.clear()
+        s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = s.n_seen = s.n_mark = s.next = s.tail = None; s.l_want = -1; s.done = s.based = False; s.fly.clear(); s.redo.clear(); s.soon.clear()
 
     def packet(s, d, a):
         m, ty, sub, seq, lba, fl = HDR.unpack_from(d)
-        if len(d) < {WRITE: 528, STATE: 80, LOOKED: 528}.get(ty, 16): return                # (cut off: a short record would shift all that follow in the file)
+        if len(d) < {WRITE: 528, COMMAND: 32, STATE: 80, LOOKED: 528}.get(ty, 16): return                # (cut off: a short record would shift all that follow in the file)
         if ty == WANT and sub == 0 or ty == WRITE and sub == 0: return s.v1(ty, seq, lba, d)
-        if s.trace and ty in (WANT, WRITE): s.trace.write(struct.pack('<dBI', time.monotonic() - s.t0, 1 if ty == WANT else 2, lba))
+        if ty == COMMAND or ty == WANT and lba >= max(CD, s.disk.size): return s.cdrom(ty, lba, fl, d)           # (before anything looks at flags: here they have the number of the disc in the drive, not that of the writes)
+        if s.trace and ty in (WANT, WRITE): s.record(ty, lba)
         if ty in (WANT, WRITE):
             if fl >> 16 != s.disk.id & 0xFFFF: return                                      # still about another disk
             t = fl & 0xFFFF
@@ -355,6 +467,10 @@ class Link:
         elif ty == LOOKED and seq == s.mark: s.marked = True; s.t_mark = 0.0
         elif ty == LOOKED: s.looks[lba] = d[16:528]
 
+    def record(s, ty, lba):
+        try: s.trace.write(struct.pack('<dBI', time.monotonic() - s.t0, 1 if ty == WANT else 2, lba))
+        except OSError as e: s.trace = None; say(f'[NET] the trace ends here: {e.strerror}')                   # (the PC does not wait for a list)
+
     def v1(s, ty, seq, lba, d):
         """bitstreams with the old client: one block of 4 KB, one sector at a time"""
         if s.ver != 1: s.ver = 1; say('[NET] the FPGA has the old link (version 1)')
@@ -364,7 +480,7 @@ class Link:
         else:
             s.disk.write(lba, d[16:528]); s.n_write += 1
             if s.disk.flush(): s.send(V1_ACK, 0, seq, lba, 0)
-        if s.trace: s.trace.write(struct.pack('<dBI', time.monotonic() - s.t0, 1 if ty == WANT else 2, lba))
+        if s.trace: s.record(ty, lba)
 
     def state(s, seq, d):
         v = struct.unpack('<HHHHIIIIIHHI', d[:36]); p = struct.unpack('<BBBBHHhhBBHIII', d[36:64])
@@ -374,6 +490,7 @@ class Link:
         if s.ver != 2: s.ver = 2; say(f'[NET] linked with the FPGA (version 2, {n["hz"] / 1e6:.1f} MHz)')
         new = bool(o) and (any(n[k] < o[k] for k in ('piece', 'rd', 'wr', 'miss')) or c16(seq - o['seq']) < 0)               # configured again
         if new or o and n['id'] != o['id']: s.again()
+        if new or o and any(n[k] != o[k] for k in ('w', 'h')) or o and (n['fl'] ^ o['fl']) & 2: s.n_view += 1
         if n['id'] == s.disk.id:
             if s.next is None: s.next = s.tail = n['tail']                                  # (its numbers begin anywhere)
             if s.n_seen is None: s.n_sent = n['piece']; s.t_link = now
@@ -394,16 +511,16 @@ class Link:
 
     # ---- filling its memory ----
     def fill(s):
-        """one step: up to 16 KB; the time until the next one"""
+        """one step: 8 KB; the time until the next one"""
         now = time.monotonic()
         if s.n_seen is None or s.done or not s.preload: return 0.05
         if now - s.st_t > 0.1: return 0.02                                                 # nobody answers: the cable is out, or the FPGA is being configured
-        full = s.n_sent - s.n_seen >= (48 if now - s.t_want < 0.03 else 160)
+        full = s.n_sent - s.n_seen >= (48 if now - s.t_want < 0.03 else 96)                         # (96 KB are 0.8 ms on the line, which is always busy then: 0.3 ms there and back)
         if len(s.fly) >= s.most or not s.based or full and now - s.t_prog > 0.004: return s.settle_up(now)                   # (every 2000 pieces, more often after a loss; and at the beginning)
         if full: s.count(now, 0.002); return 0.0005
         if s.jobs is None: s.jobs = s.todo()
         t = s.n_piece; e = now + 0.0003
-        while s.n_piece - t < 16 and time.monotonic() < e:
+        while s.n_piece - t < 8 and time.monotonic() < e:
             j, s.back = s.back or (s.redo.popleft() if s.redo else next(s.jobs, None)), None
             if j is None:
                 if s.fly: return s.settle_up(now)
@@ -420,7 +537,7 @@ class Link:
         for b in s.hot:
             if 8 * b < s.disk.size: yield 8 * b, 8
         for p, n in s.disk.files():
-            for i in range(0, n or 1, 32): yield p + i, min(32, n - i)
+            for i in range(0, n or 1, 16): yield p + i, min(16, n - i)
 
     # ---- input ----
     def put_keys(s, b, wait=False):
@@ -447,8 +564,10 @@ class Link:
     def pump(s, now):
         with s.lock:
             if s.ver == 1:
-                while s.keys: s.send(V1_KEYS, min(32, len(s.keys)), 0, 0, 0, data=bytes(s.keys[:32])); del s.keys[:32]
-                while s.mouse:
+                if now < s.t_v1 or not s.keys and not s.mouse: return                      # (its queues of 32 and 64 bytes are not guarded, and a byte needs 1 ms on the emulated wire: 8 keys and a report every 10 ms)
+                s.t_v1 = now + 0.01
+                if s.keys: s.send(V1_KEYS, min(8, len(s.keys)), 0, 0, 0, data=bytes(s.keys[:8])); del s.keys[:8]
+                if s.mouse:
                     x, y, z, b, _ = m = s.mouse[0]; a, c = max(-127, min(127, x)), max(-127, min(127, y)); s.send(V1_MOUSE, 3, 0, 0, 0, data=bytes((8 | b | (a < 0) << 4 | (c < 0) << 5, a & 255, c & 255)))
                     m[0] -= a; m[1] -= c; m[2] = 0
                     if not m[0] and not m[1]: s.mouse.popleft()
@@ -503,14 +622,12 @@ class Link:
                     except OSError as e:
                         if e.errno not in NOROUTE + (errno.ECONNREFUSED,): say('[NET]', e)
                         break
-                    if len(d) >= 16 and d[:4] == b'KU5P':
-                        if a != s.peer and a[0] in (s.k.getsockname()[0], '127.0.0.1'): continue        # (not the FPGA)
-                        if a != s.peer: s.peer = a; say('[NET] the FPGA is', a[0])
-                        s.packet(d, a)
-            if s.ack and s.disk.flush(): s.ack = False; s.send(WRITTEN, 0, s.next, 0, s.tag())
-            s.pump(now); wait = s.urgent() if s.soon else s.fill()
-            if now - t_info >= 0.25: t_info = now; s.send(INFO, 0, 0, s.disk.size, s.disk.id); s.send(ASK, 0, 0, 0, 0)
+                    if a == s.peer and len(d) >= 16 and d[:4] == b'KU5P': s.packet(d, a)    # (anybody else in the network could write to the disk)
+            if s.ack and s.disk.flush(): s.ack = s.send(WRITTEN, 0, s.next, 0, s.tag()) is False
+            s.pump(now); wait = s.deliver() if s.cd and s.cd.out else s.urgent() if s.soon else s.fill()
+            if now - t_info >= 0.25: t_info = now; s.send(INFO, int(s.cd is not None), 0, s.disk.size, s.disk.id); s.send(ASK, 0, 0, 0, 0)
             if s.air: wait = min(wait, 0.004)
+            if s.ver == 1 and (s.keys or s.mouse): wait = min(wait, max(0.0005, s.t_v1 - now))
             if now - t_stat >= 5:
                 x = (s.st['rd'], s.st['wr']) if s.ver == 2 and s.st else (8 * s.n_want, s.n_write)
                 if last and x != last and x[0] >= last[0]:
@@ -531,13 +648,13 @@ class Link:
 
     def close(s, thread):
         s.run = False; s.wake(); thread.join(10); s.k.close(); s.save_hot()                # (the loop may be in the middle of a write, or waiting for the disk)
-        if s.trace: s.trace.close()
+        if s.trace: aside(s.trace.close)
 
 
 class Pc:
     """keyboard, mouse and screen as a user sees them"""
     def __init__(s, link):
-        s.l = link; s.p = None; s.scale = 1.0; s.old = (640, 480); s.down = []; s.lk = threading.RLock()        # p: where the pointer is; scale: dots for a count of the mouse
+        s.l = link; s.p = None; s.at = 0; s.scale = 1.0; s.old = (640, 480); s.down = []; s.lk = threading.RLock()        # p: where the pointer is, as long as l.n_view is at; scale: dots for a count of the mouse
         s.kl = threading.RLock(); s.one = threading.Lock(); s.over = False                 # kl: keys and "down", which has those that are held; one: one text after the other; over: nothing is pressed any more
 
     def hotkey(s, keys, hold=0.05):
@@ -574,16 +691,22 @@ class Pc:
     def end(s): s.over = True; s.release()
 
     def mode(s):
-        t = s.l.st; return (t.get('w') or 640, t.get('h') or 480)
+        t = s.l.st; return (4096, 4096) if s.l.ver == 1 else (t.get('w') or 640, t.get('h') or 480)      # (old bitstreams do not tell it)
 
     def home(s):
-        s.l.put_mouse(-4000, 4000, own=True); s.l.drained(); time.sleep(0.1); s.p = [0.0, 0.0]
+        s.at = s.l.n_view; s.l.put_mouse(-4000, 4000, own=True); s.l.drained(); time.sleep(0.1); s.p = [0.0, 0.0]
+
+    def move(s, dx, dy, dz=0, b=None):
+        """by so much: right, up and the wheel away from the user are positive"""
+        if dx or dy: s.p = None
+        s.l.put_mouse(dx, dy, -dz, 0 if s.over else b)
 
     def point(s, x, y, b=None):
         """the pointer to a dot of the picture (needs a pointer without acceleration in the PC)"""
         with s.lk:
-            w, h = s.mode()
-            if s.p is None: s.home()
+            x, y, b = num(x, -1e6, 1e6), num(y, -1e6, 1e6), 0 if s.over else b; w, h = s.mode()
+            if s.l.ver == 2 and not s.l.st.get('fl', 2) & 2: s.l.put_mouse(b=b); return    # (nobody in the PC listens to the mouse: movement would be lost)
+            if s.p is None or s.at != s.l.n_view: s.home()
             x, y = max(0, min(w - 1, x)), max(0, min(h - 1, y)); cx, cy = round((x - s.p[0]) / s.scale), round((y - s.p[1]) / s.scale); s.p = [s.p[0] + cx * s.scale, s.p[1] + cy * s.scale]; s.l.put_mouse(cx, -cy, 0, b)
 
     def click(s, b=1, double=False):
@@ -599,7 +722,7 @@ class Pc:
                 for _ in range(24): s.l.put_mouse(-60, 60, b=0, own=True); time.sleep(0.008)
                 time.sleep(0.03)
         while dx or dy:
-            a, c = max(-40, min(40, dx)), max(-40, min(40, dy)); s.l.put_mouse(a, -c, b=b, own=True); dx -= a; dy -= c; time.sleep(0.012)
+            a, c = max(-40, min(40, dx)), max(-40, min(40, dy)); s.p = None; s.l.put_mouse(a, -c, b=b, own=True); dx -= a; dy -= c; time.sleep(0.012)
 
     def screen(s):
         """(width, height, RGB) of the PC's picture, from the HDMI capture (uvcrgb serve has to run); the scaler's enlargement is undone. (close_fds=False: posix_spawn instead of fork, which stops all threads for 25 ms when there is a gigabyte of changed sectors)"""
@@ -610,9 +733,9 @@ class Pc:
         if len(d) != 1280 * 720 * 3: raise RuntimeError(f'picture of {len(d)} bytes')
         if not w or not h: w, h = s.v1_mode()
         zx, zy = (3, 3) if w <= 426 and h <= 240 else (2, 2) if w <= 640 and h <= 360 else (2, 1) if h > w and w <= 640 else (1, 1)
-        R = [r for r in range(h) if h <= 720 or r % 16 != 15]; n = min(w, 1280 // zx); x0 = max(0, 1280 - w * zx >> 1); y0 = max(0, 720 - len(R) * zy >> 1); o = bytearray(w * h * 3); y = 0
+        S = [h <= 720 or r % 16 != 15 for r in range(h)]; n = min(w, 1280 // zx); x0 = max(0, 1280 - w * zx >> 1); y0 = max(0, 720 - sum(S) * zy >> 1); o = bytearray(w * h * 3); y = 0
         for r in range(h):
-            if r in _set(R) and y0 + y * zy < 720:
+            if S[r] and y0 + y * zy < 720:
                 a = ((y0 + y * zy) * 1280 + x0) * 3; l = d[a:a + n * zx * 3]; y += 1; q = bytearray(n * 3)
                 if zx == 1: q[:] = l
                 else:
@@ -625,11 +748,6 @@ class Pc:
         r = subprocess.run([sys.executable, '-B', HERE + '/tools/ku5_jtag_probe.py', '--mode'], capture_output=True, text=True, timeout=10, close_fds=False).stdout.split()[-2:]
         if len(r) == 2 and r[0].isdigit() and int(r[0]): s.old = int(r[0]), int(r[1])
         return s.old
-
-
-_S = {}
-def _set(R):
-    k = len(R); _S.setdefault(k, set(R)); return _S[k]
 
 
 def png(w, h, rgb):
@@ -662,8 +780,8 @@ def view_port(pc, k):
             e = json.loads(d)
             if e.get('d') or e.get('b'): who = a
             if 'k' in e: pc.key(e['k'], int(e.get('d', 0)))
-            elif 'x' in e: pc.point(float(e['x']), float(e['y']), e.get('b')); e.get('dz') and pc.l.put_mouse(dz=-int(e['dz']))
-            elif 'dx' in e or 'dz' in e or 'b' in e: pc.p = None if e.get('dx') or e.get('dy') else pc.p; pc.l.put_mouse(int(e.get('dx', 0)), int(e.get('dy', 0)), -int(e.get('dz', 0)), e.get('b'))
+            elif 'x' in e: pc.point(e['x'], e['y'], e.get('b')); e.get('dz') and pc.move(0, 0, int(e['dz']))
+            elif 'dx' in e or 'dz' in e or 'b' in e: pc.move(int(e.get('dx', 0)), int(e.get('dy', 0)), int(e.get('dz', 0)), e.get('b'))
             elif 'release' in e: pc.release()
             elif 'state' in e:
                 t = pc.l.st; k.sendto(json.dumps(dict(v=pc.l.ver, w=t.get('w', 0), h=t.get('h', 0), leds=t.get('leds', 0), cx=t.get('cx', 0), cy=t.get('cy', 0), con=bool(t.get('fl2', 0) & 1), mouse=bool(t.get('fl', 0) & 2))).encode(), a)
@@ -716,7 +834,8 @@ def web(pc, port, wait=20):
                 except (LookupError, ValueError): a = -1
                 s.out(l.disk.read(a, min(16384, n)), 'application/octet-stream') if 0 <= a < 1 << 32 and n >= 0 else s.out({'error': 'lba, n'}, code=400)
             elif p == '/stat': t = l.st; s.out(dict(ver=l.ver, rd=t.get('rd', l.n_want * 8), wr=t.get('wr', l.n_write), dirty=l.disk.n))
-            elif p == '/state': s.out(dict(l.ask() if l.ver == 2 else {}, ver=l.ver, want=l.n_want, sent=l.n_piece, writes=l.n_write, twice=l.n_again, filled=l.done, x=pc.p))
+            elif p == '/state': s.out(dict(l.ask() if l.ver == 2 else {}, ver=l.ver, want=l.n_want, sent=l.n_piece, writes=l.n_write, twice=l.n_again, filled=l.done, x=pc.p, **({'cd': l.cd.state()} if l.cd else {})))
+            elif p == '/cd': s.out(l.cd.state() if l.cd else dict(drive=False))
             elif p == '/screenshot.png':
                 try: w, h, d = pc.screen(); s.out(png(w, h, d), 'image/png', X_FB_Width=w, X_FB_Height=h)
                 except Exception as e: s.out({'error': f'{type(e).__name__}: {e}'}, code=503)
@@ -742,10 +861,24 @@ def web(pc, port, wait=20):
                 if e.get('double_click') or e.get('right_click') or e.get('click'): pc.click(2 if e.get('right_click') else int(e.get('click_btn', 1)), bool(e.get('double_click')))
             elif p == '/hid':
                 if e.get('t') == 'k': pc.key(e.get('c', ''), int(bool(e.get('d'))))
-                elif e.get('t') == 'm': pc.l.put_mouse(int(e.get('dx', 0)), int(e.get('dy', 0)), -int(e.get('dz', 0)), int(e.get('b', 0)))
+                elif e.get('t') == 'm': pc.move(int(e.get('dx', 0)), int(e.get('dy', 0)), int(e.get('dz', 0)), int(e.get('b', 0)))
                 elif e.get('t') == 'r': pc.release()
+            elif p == '/cd': return s.disc(e)
             else: return s.out({'error': 'unknown'}, code=404)
             s.out({'ok': True})
+
+        def disc(s, e):
+            """{"insert": path} or {"eject": true}; the answer comes when it is done. (This port exists on 127.0.0.1 only, and pages of other sites are refused: nobody else can name a file)"""
+            c = pc.l.cd
+            if not c: return s.out({'error': 'the PC has no CD-ROM drive: this program has to be started with --cd'}, code=409)
+            if e.get('insert'):
+                f = os.path.expanduser(str(e['insert']))
+                if not os.path.isabs(f): raise ValueError('the whole path is needed')      # (this program does not run where the question was typed)
+                try: c.insert(f)
+                except (OSError, RuntimeError) as x: raise ValueError(x)
+            elif e.get('eject'): c.eject()
+            else: raise ValueError('insert or eject')
+            s.out(c.state())
     http.server.ThreadingHTTPServer.daemon_threads = True; h = patient(lambda: http.server.ThreadingHTTPServer(('127.0.0.1', port), H), f'port {port}', wait); threading.Thread(target=h.serve_forever, args=(0.1,), daemon=True).start(); return h
 
 
@@ -755,23 +888,32 @@ def main():
     a('--web-port', type=int, default=8652); a('--view-port', type=int, default=8653); a('--ahead', type=int, default=Link.AHEAD, help='KB sent behind a wanted sector'); a('--no-preload', action='store_true', help='send only what is wanted, and --ahead')
     a('--hot', help='file with the sectors wanted in earlier runs (default: ku5.hot next to the image)'); a('--trace', help='write every request of the FPGA to this file: "<dBI" seconds, 1 wanted / 2 written, sector'); a('--logo', action='store_true', help='leave MSDOS.SYS as it is')
     a('--wait', type=float, default=20, help='seconds to wait for the end of another server that has the same file or port'); a('--keep-cow', action='store_true', help='use the .cow file although the image has been changed after it was made')
-    o = ap.parse_args(); d = Disk(o.disk, o.cow or os.path.splitext(o.disk)[0] + '.cow', o.wait, o.keep_cow)
+    a('--cd', metavar='IMAGE', help='the PC has a CD-ROM drive, and this disc is in it: ISO, BIN, CUE or a folder; "-": empty (default: no drive)')
+    o = ap.parse_args(); cd = o.cd
+    if cd not in (None, '-'):
+        cd = os.path.abspath(os.path.expanduser(cd))
+        if within(1, os.path.exists, cd) is False: sys.exit(f'[CD] there is no {cd}')      # (a disk that sleeps: the PC must not wait for it)
+    d = Disk(o.disk, o.cow or os.path.splitext(o.disk)[0] + '.cow', o.wait, o.keep_cow)
+    if cd is not None and d.size > CD: sys.exit('[CD] with a CD-ROM drive the disk may have 64 GB at most')
     l = Link(d, o.bind, o.fpga_ip, o.port, o.ahead, not o.no_preload, o.hot or os.path.join(os.path.dirname(os.path.abspath(o.disk)), 'ku5.hot'), o.trace, o.fpga_port, o.wait); pc = Pc(l)
     k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); patient(lambda: k.bind(('127.0.0.1', o.view_port)), f'port {o.view_port}', o.wait); w = web(pc, o.web_port, o.wait)          # (first all that may be in use, then the first word to the FPGA)
     if not o.logo: d.quick_boot(); d.flush()
+    if cd is not None:
+        l.cd = Cdrom(l)
+        if cd != '-': within(0.2, l.cd.first, cd)                                          # (usually it is in the drive then. A folder needs longer: it comes in while the PC is on)
     aside.start(); t = threading.Thread(target=l.loop, daemon=True); t.start(); threading.Thread(target=view_port, args=(pc, k), daemon=True).start(); say(f'[NET] {o.bind}:{o.port} -> {o.fpga_ip}; http://127.0.0.1:{o.web_port}/')
     import signal
     def stop(*_): raise KeyboardInterrupt
-    for i in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(i, stop)
+    for i in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): i == signal.SIGHUP and signal.getsignal(i) == signal.SIG_IGN or signal.signal(i, stop)                  # (nohup stays nohup)
     try:
         while t.is_alive(): t.join(1)
     except KeyboardInterrupt: pass
     finally:
         for i in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(i, signal.SIG_IGN)
-        for f in (w.shutdown, w.server_close, k.close, pc.end, lambda: l.drained(0.3), l.settle, lambda: l.close(t), d.close):      # (the ports first: the next server may be waiting for them; the file in any case)
+        for f in (w.shutdown, w.server_close, k.close, pc.end, lambda: l.drained(0.3), l.settle, lambda: l.close(t), d.close, lambda: l.cd and l.cd.close()):      # (the ports first: the next server may be waiting for them; the file in any case)
             try: f()
             except Exception: say(traceback.format_exc())
-        if not aside.stop(): os._exit(0)                                                   # (a stopped terminal: the end of Python would wait for it)
+        if not aside.stop() or l.cd and l.cd.t.is_alive(): os._exit(0)                                                   # (a stopped terminal: the end of Python would wait for it)
 
 
 if __name__ == '__main__': main()
