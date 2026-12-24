@@ -40,6 +40,9 @@ module pic
 
 	//interrupt input
 	input       [15:0]  interrupt_input,
+	input               irq14_drop,         // the request of IRQ14 stays until it is acknowledged, or until this pulse, although the line falls:
+	                                        // drivers read the status of the drive (which ends its interrupt) before they enable interrupts,
+	                                        // and this drive has its data within microseconds
 
 	//interrupt output
 	output              interrupt_do,
@@ -68,6 +71,8 @@ i8259 pic_mas
 	.io_writedata(io_writedata),
 
 	.interrupt_input({interrupt_input[7:3],sla_int,interrupt_input[1:0]}),
+	.keep(8'h00),
+	.drop(8'h00),
 
 	.slave_active(sla_active),
 
@@ -88,6 +93,8 @@ i8259 pic_sla
 	.io_writedata(io_writedata),
 
 	.interrupt_input(interrupt_input[15:8]),
+	.keep(8'h40),
+	.drop({1'b0, irq14_drop, 6'd0}),
 
 	.interrupt_do(sla_int),
 	.interrupt_vector(sla_vector),
@@ -116,6 +123,8 @@ module i8259
 
 	//interrupt input
 	input      [7:0] interrupt_input,
+	input      [7:0] keep,          // these requests stay when the line falls (edge triggered mode)
+	input      [7:0] drop,          // these are forgotten
 
 	output reg       slave_active,
 	
@@ -225,12 +234,14 @@ end
 
 wire [7:0] edge_detect = interrupt_input & ~interrupt_last;
 
+wire [7:0] irr_on = irr & (interrupt_input | (ltim ? 8'h00 : keep)) & ~(drop & ~interrupt_input);
+
 reg [7:0] irr;
 always @(posedge clk) begin
 	if(rst_n == 1'b0)                 irr <= 8'h00;
 	else if(init_icw1)                irr <= 8'h00;
-	else if(acknowledge_not_spurious) irr <= (irr & interrupt_input & ~interrupt_vector_bits) | ((~ltim) ? edge_detect : interrupt_input);
-	else                              irr <= (irr & interrupt_input)                          | ((~ltim) ? edge_detect : interrupt_input);
+	else if(acknowledge_not_spurious) irr <= (irr_on & ~interrupt_vector_bits) | ((~ltim) ? edge_detect : interrupt_input);
+	else                              irr <= irr_on                            | ((~ltim) ? edge_detect : interrupt_input);
 end
 
 wire [7:0] writedata_mask = 8'h01 << io_writedata[2:0];

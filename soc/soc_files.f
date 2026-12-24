@@ -83,6 +83,7 @@ soc/vendor/s3/s3_trio64.sv
 soc/pc_atapi_cd.sv
 soc/pc_ata_ide.sv
 soc/pc_floppy.sv
+soc/pc_piix_ide.sv
 soc/pc_s3_pci_bridge.sv
 soc/pc_audio_mixer.sv
 soc/pc_video_scaler_720p.sv

@@ -74,8 +74,9 @@ static void send(const V& u, uint64_t delay) {                                  
 // ---------------------------------------------------------------------------- host: the disk
 static Sec image_sector(uint32_t id, uint32_t lba) { Sec s; uint64_t h = (uint64_t)id * 0x9E3779B97F4A7C15ULL ^ (lba * 0xD6E8FEB86659FD93ULL); for (int i = 0; i < 512; i++) { if (i % 8 == 0) { h ^= h >> 31; h *= 0xBF58476D1CE4E5B9ULL; } s[i] = h >> 8 * (i % 8); } return s; }
 static const uint32_t DISK = 0x51230007, SECTORS = 0x400000 + 4096, CD = 1u << 27, SMALL = 3u << 26, SMALL_BYTES = SMALL | 1u << 20;
-static std::map<uint32_t, Sec> cow; static uint16_t h_next = 0; static bool cd_there = true; static uint64_t info_at = 0, ack_at = 0;
+static std::map<uint32_t, Sec> cow; static uint16_t h_next = 0; static int h_tail = -1; static bool cd_there = true; static uint64_t info_at = 0, ack_at = 0;
 static Sec disk_get(uint32_t l) { auto i = cow.find(l); return i != cow.end() ? i->second : image_sector(DISK, l); }
+static void numbers(uint16_t f) { if (h_tail < 0 || (f != h_tail && ((int16_t)(f - h_next) > 0 || (int16_t)(f - h_tail) < 0))) h_next = f; h_tail = f; }     // of the writes: they begin anywhere (as ku5_server.py)
 static uint64_t late() { return one_in(30) ? 60000000 + rnd() % 120000000 : 1000000 + rnd() % 8000000; }
 static void disk_piece(uint32_t lba, bool rep, uint64_t dl) { lba &= ~1u; if (lba + 1 >= SECTORS) return; V p(1024); Sec a = disk_get(lba), b = disk_get(lba + 1); std::memcpy(&p[0], a.data(), 512); std::memcpy(&p[512], b.data(), 512); send(payload(6, rep, rnd(), lba, DISK << 16 | h_next, p), dl); }
 
@@ -120,8 +121,8 @@ static void host_frame(const V& f) {
     c_want++; EXPECT(fl >> 16 == (DISK & 0xFFFF), "request for the CD: disk number %x", fl >> 16);
     if (py.on()) { int i = 0; for (auto& x : py.ask(V(f.begin() + 42, f.begin() + 58))) send(x, dl + 1000000ull * i++ / 100); }
     else { cd_piece(fl, lba, dl); for (int i = rnd() % 6; i > 0; i--) if (lba < SMALL) cd_piece(fl, lba + 2 * i, dl); }
-  } else if (type == 1) { if ((int16_t)((uint16_t)fl - h_next) > 0) h_next = fl; disk_piece(lba, true, dl); for (int i = rnd() % 8; i > 0; i--) disk_piece(lba + 2 * i, one_in(2), dl); }
-  else if (type == 3) { if (lba & CD) bad("a write to the CD"); if (seq == h_next) { Sec s; std::memcpy(s.data(), &f[58], 512); cow[lba] = s; h_next++; } if (!ack_at) ack_at = t + dl / 4; }
+  } else if (type == 1) { numbers(fl); disk_piece(lba, true, dl); for (int i = rnd() % 8; i > 0; i--) disk_piece(lba + 2 * i, one_in(2), dl); }
+  else if (type == 3) { if (lba & CD) bad("a write to the CD"); numbers(fl); if (seq == h_next) { Sec s; std::memcpy(s.data(), &f[58], 512); cow[lba] = s; h_next++; } if (!ack_at) ack_at = t + dl / 4; }
   else if (type == 0x21) { if (ul != 24 + 16) bad("command of %d bytes", ul); EXPECT((sub & 0xFE) == 2 && lba == 0 && fl == 0, "header of a command"); cd_command(sub, seq, &f[58]); }
   else if (type != 0x41 && type != 0x20) bad("packet of type %02x", type);
 }
@@ -360,7 +361,7 @@ int main(int argc, char** argv) {
   }
   if (getenv("KU5_TRACE")) trace = atoi(getenv("KU5_TRACE"));
   d = new D; d->soc_rst = d->ui_rst = d->gmii_rst = 1; d->gmii_rx_valid = 1; d->gmii_tx_step = 1; d->app_rdy = d->app_wdf_rdy = 1; d->cmp_on = 1; d->eval(); us(1); d->ui_rst = 0; d->gmii_rst = 0; us(1); d->init_calib_complete = 1; us(1); d->soc_rst = 0;
-  cd_there = false; where = "without a drive"; for (int i = 0; i < 100 && d->q_head != 0; i++) us(1); us(400); tick(40); seq_bochs(); seq_seabios(); seq_nt(); seq_linux(); for (int i = 0; i < 5; i++) disk_io(); EXPECT(!d->cd_on, "a drive that nobody has");
+  cd_there = false; where = "without a drive"; us(500); tick(40); seq_bochs(); seq_seabios(); seq_nt(); seq_linux(); for (int i = 0; i < 5; i++) disk_io(); EXPECT(!d->cd_on, "a drive that nobody has");
   outb(ALT, 8); outb(DH, 0xB0); for (int p : {ERR, SC, SN, CL, CH, STAT, ALT}) EXPECT(inb(p) == 0, "port %x: somebody is there", p); outb(STAT, 0xA0); outb(STAT, 0xA1); outb(STAT, 0x08); tick(100); EXPECT(inb(STAT) == 0 && !d->irq, "the empty position answers"); outb(DH, 0xA0);
   cd_there = true; info_at = t; for (int i = 0; i < 1000 && !d->cd_on; i++) us(2); EXPECT(d->cd_on, "the drive does not come"); tick(5); outb(DH, 0xB0); signature("a new drive");
   if (py.on()) { seq_bochs(); seq_seabios(); seq_nt(); seq_linux(); outb(ALT, 8); outb(DH, 0xB0); outb(STAT, 0x08); session(commands); }

@@ -15,7 +15,7 @@ module atapi_wrap #(parameter int RETRY = 25000, parameter int CD_AGAIN = 13) (
   output logic cd_on, output logic [3:0] cd_st, output logic cd_sel, output logic [15:0] q_tail, q_head, output logic [31:0] n_drop, n_miss, n_kept
 );
   logic [27:0] disk_sectors, blk_lba; logic blk_rd_req, blk_wr_req, blk_buf_we, blk_done; logic [6:0] blk_buf_waddr, blk_buf_raddr; logic [31:0] blk_buf_wdata, blk_buf_rdata;
-  logic cd_req, cd_busy, cd_ans, cd_irq; logic [120:0] cd_c; logic [59:0] cd_a;
+  logic cd_req, cd_busy, cd_ans, cd_irq, irq_new; logic [120:0] cd_c; logic [59:0] cd_a;
   pc_ata_ide u_new (.clk(soc_clk), .rst(soc_rst), .blk_err(1'b0), .*);
 
   logic k_valid, k_wr, k_ready, kd_valid; logic [25:0] k_addr; logic [255:0] k_data, kd_data;
@@ -28,16 +28,16 @@ module atapi_wrap #(parameter int RETRY = 25000, parameter int CD_AGAIN = 13) (
   assign q_tail = u_link.u_store.q_tail;  assign q_head = u_link.u_store.q_head;  assign n_drop = u_link.u_store.n_drop;  assign n_miss = u_link.u_store.n_miss;
 
   // requests the controller has given up and asked for again while the first one was still on its way
-  logic again = 1'b0; wire again_c = !u_link.b_kept && u_link.bst != u_link.B_IDLE && (u_link.b_wr ? blk_wr_req : blk_rd_req) && blk_lba == u_link.b_lba; initial n_kept = 0;
+  logic again = 1'b0; wire again_c = u_link.gone && u_link.bst != u_link.B_IDLE && (u_link.b_wr ? blk_wr_req : blk_rd_req) && blk_lba == u_link.b_lba; initial n_kept = 0;
   always @(posedge soc_clk) begin again <= again_c; if (again_c && !again) n_kept <= n_kept + 1; end
 
   // --------------------------------------------------------------------------
   // The disk as it was
   // --------------------------------------------------------------------------
-  logic r_ack, r_irq, r_rd, r_wr; logic [31:0] r_rdata, r_buf; logic [27:0] r_lba;
+  logic r_ack, r_irq, r_new, r_rd, r_wr; logic [31:0] r_rdata, r_buf; logic [27:0] r_lba;
   wire  mine = !u_new.cd_go;                         // the sector that comes is for the disk
   pc_ata_ide_ref u_ref (.clk(soc_clk), .rst(soc_rst), .disk_sectors, .io_req(u_new.cd_sel ? u_new.cpu_fire : io_req), .io_wr, .io_port, .io_width, .io_wdata,
-    .io_ack(r_ack), .io_rdata(r_rdata), .irq(r_irq), .blk_rd_req(r_rd), .blk_wr_req(r_wr), .blk_lba(r_lba), .blk_buf_we(blk_buf_we && mine), .blk_buf_waddr, .blk_buf_wdata,
+    .io_ack(r_ack), .io_rdata(r_rdata), .irq(r_irq), .irq_new(r_new), .blk_rd_req(r_rd), .blk_wr_req(r_wr), .blk_lba(r_lba), .blk_buf_we(blk_buf_we && mine), .blk_buf_waddr, .blk_buf_wdata,
     .blk_buf_raddr, .blk_buf_rdata(r_buf), .blk_done(blk_done && mine), .blk_err(1'b0));
   wire [109:0] s_new = {u_new.st_q, u_new.reg_features, u_new.reg_error, u_new.reg_sec_cnt, u_new.reg_sec_num, u_new.reg_cyl_lo, u_new.reg_cyl_hi, u_new.reg_dev_head, u_new.reg_dev_ctrl,
                         u_new.st_bsy, u_new.st_drdy, u_new.st_drq, u_new.st_err, u_new.irq_q, u_new.irq_rearm_q, u_new.rem_secs_q, u_new.mult_cur_q, u_new.is_multi_q, u_new.mult_rem_q, u_new.div_busy_q, u_new.div_cnt_q, 5'd0};
@@ -47,7 +47,7 @@ module atapi_wrap #(parameter int RETRY = 25000, parameter int CD_AGAIN = 13) (
   initial begin n_diff = 0; diff = 0; end
   always @(posedge soc_clk) if (!soc_rst && cmp_on) begin
     logic [7:0] x;
-    x = {1'b0, u_new.wr_req_q && blk_buf_rdata != r_buf, (u_new.st_q == u_new.IDE_RD_DATA || u_new.st_q == u_new.IDE_WR_DATA || u_new.st_q == u_new.IDE_IDENT_RD) && u_new.buf_byte_q != u_ref.buf_byte_q, {r_rd, r_wr, r_lba} != {u_new.rd_req_q, u_new.wr_req_q, u_new.cur_lba_q},
+    x = {alone && irq_new != r_new, u_new.wr_req_q && blk_buf_rdata != r_buf, (u_new.st_q == u_new.IDE_RD_DATA || u_new.st_q == u_new.IDE_WR_DATA || u_new.st_q == u_new.IDE_IDENT_RD) && u_new.buf_byte_q != u_ref.buf_byte_q, {r_rd, r_wr, r_lba} != {u_new.rd_req_q, u_new.wr_req_q, u_new.cur_lba_q},
          s_new != s_ref, alone && irq != r_irq, alone && u_new.acc_q && !u_new.acc_wr_q && io_rdata != r_rdata, alone && io_ack != r_ack};
     if (x != 0) begin
       n_diff <= n_diff + 1; diff <= diff | x;

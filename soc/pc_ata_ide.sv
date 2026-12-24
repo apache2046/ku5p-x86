@@ -25,8 +25,9 @@ module pc_ata_ide (
   output logic        io_ack,
   output logic [31:0] io_rdata,
 
-  // Interrupt output (IRQ14)
+  // Interrupt output (IRQ14); irq_new: a new command, a request that still waits in the interrupt controller belongs to the last one
   output logic        irq,
+  output logic        irq_new,
 
   // Unified Block Backend Interface (512B = 128 x 32-bit dwords)
   output logic        blk_rd_req,
@@ -300,6 +301,8 @@ module pc_ata_ide (
       end
     end
   end
+
+  always_ff @(posedge clk) irq_new <= rst || (cpu_fire && io_wr && (is_alt_ctrl ? io_wdata[2] : reg_idx == 3'd7));
 
   always_ff @(posedge clk) begin
     io_ack <= 1'b0;

@@ -14,7 +14,7 @@ def pic(w, h, m, p):
     v = np.stack([(i & 7) * 4 + 1, ((i >> 3) & 7) * 4 + 1, ((i >> 6) & 3) * 8 + 1], -1); v[i == 255] = 31; v[i == 0] = 0; return v.astype(np.uint8)
 OLD = 'old' in sys.argv                                         # (bitstreams up to s27: modes with doubled lines are shown 1:1, half as wide as they should be)
 def shown(w, h, m, p):                                          # the whole HDMI picture, 5 bits a colour
-    v = pic(w, h, m, p)[:768, :1024]; v = v.repeat(2, 0) if OLD and w <= 400 else v; H, W = v.shape[:2]; z = 3 if W <= 426 and H <= 240 else 2 if W <= 640 and H <= 360 else 1; v = v.repeat(z, 0).repeat(z, 1)
+    v = pic(w, h, m, p)[:768, :1024]; v = v.repeat(2, 0) if OLD and w <= 400 else v; H, W = v.shape[:2]; z = 2 if W <= 640 and H <= 360 else 1; v = v.repeat(z, 0).repeat(z, 1)      # (the card doubles the lines of the modes up to 400 x 300: the scaler sees 320 x 400 and doubles the columns)
     if v.shape[0] > 720: v = v[[r for r in range(v.shape[0]) if r % 16 != 15]]
     H, W = v.shape[:2]; o = np.zeros((720, 1280, 3), np.uint8); y, x = (720 - H) // 2, (1280 - W) // 2; o[y:y + H, x:x + W] = v; return o, (y, x, H, W, z)
 T = [l.split() for l in open(O + '.txt')][1:]; n = len(T); t = [float(x[0]) for x in T]; k = [int(x[1]) for x in T] + [int(T[-1][1]) + 1]; a = np.memmap(O, np.uint8, 'r', shape=(n, 720, 1280, 3)); E = {}; R = {m: Counter() for m in M}; bad = []; other = 0; cur = None
@@ -34,12 +34,13 @@ for i in range(n):
         if r[0].all() or r[1].all(): best = (m, 'whole'); seq[m].append(int(r[1].all())); break
         if (r[0] | r[1]).all(): best = (m, 'two halves' if (np.diff(r[0][y + z:y + H - z].astype(int)) != 0).sum() <= 2 else 'mixed rows'); break
         s = float((q == e[0]).all(2).mean()), float((q == e[1]).all(2).mean())
-        if 1: best = (m, 'WRONG'); bad.append((i, m, life, round(100 * max(s), 2), int(min((q != e[p]).any(2).sum() for p in (0, 1))))); break
+        if best is None or max(s) > best[2]: best = (m, 'WRONG', max(s), (i, m, life, round(100 * max(s), 2), int(min((q != e[p]).any(2).sum() for p in (0, 1)))))      # (another mode of the same size may fit better)
     if best is None: other += life; continue
     cur = best[0]; R[cur][best[1]] += life
+    if best[1] == 'WRONG': bad.append(best[3])
 for m in M:
     s = seq[m]; c = sum(x != y for x, y in zip(s, s[1:])); print(f'mode {m:2} {"%dx%dx%d" % M[m]:13} HDMI frames: {dict(R[m])}, changes of the picture {c}{"   <<<" if R[m]["WRONG"] or not R[m]["whole"] or c < 3 or R[m]["mixed rows"] else ""}')
-print(f'{k[-1]} frames, {other} black or not a test picture; wrong (index, mode, frames, % right, pixels):', bad[:12])
+print(f'{k[-1]} frames, {other} black or not a test picture; wrong (index, mode, frames, % right, pixels):', bad[:24])
 if 'list' in sys.argv:
     for m in map(int, sys.argv[sys.argv.index('list') + 1].split(',')):
         y, x, H, W, z = geo[m]; print('mode', m, M[m]); prev = None; c = 0

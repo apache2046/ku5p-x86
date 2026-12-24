@@ -43,7 +43,7 @@ module ku5_link #(
   logic         rx_v, rx_rep, rx_pop, tx_full, tx_push, tx_we;
   logic [1:0]   rx_kind, tx_kind;  logic [27:0] rx_lba, tx_lba; logic [15:0] rx_seq, tx_seq; logic [31:0] rx_fl, tx_fl;
   logic [4:0]   rx_ln; logic [3:0] tx_ln; logic [255:0] rx_q, tx_d;
-  logic         nin_req, nin_ack, st_req, st_ack, con_v, con_pop; logic [191:0] nin_d; logic [479:0] st_d; logic [7:0] con_c;
+  logic         nin_req, nin_ack, st_req, con_v, con_pop; logic [1:0] st_ack; logic [191:0] nin_d; logic [479:0] st_d; logic [7:0] con_c;
   logic [15:0]  n_crc, n_full;
   logic         ncd_busy, ncd_ans, s_cd_on; logic [15:0] ncd_med, b_med;
   ku5_net #(.FPGA_IP(FPGA_IP), .CD_AGAIN(CD_AGAIN)) u_net (
@@ -81,32 +81,33 @@ module ku5_link #(
   typedef enum logic [2:0] { B_IDLE, B_FILL, B_WAIT, B_COPY, B_END } bst_t;
   bst_t         bst;
   logic [7:0]   bn;
+  logic         gone;                                // the controller has given this request up
+  wire          same = !gone && blk_lba == b_lba && (b_wr ? blk_wr_req : blk_rd_req);
   (* ASYNC_REG = "TRUE" *) logic [2:0] back_s;
   wire  [255:0] rb_q = rb[bn[6:3]];
-  logic         b_kept;                              // the request has stood all the time
-  wire          b_ok = b_kept && (b_wr ? blk_wr_req : blk_rd_req) && blk_lba == b_lba;
   assign blk_buf_raddr = bn[6:0];
   always_ff @(posedge soc_clk) begin
-    blk_done <= 1'b0; blk_buf_we <= 1'b0; back_s <= {back_s[1:0], b_ack}; b_kept <= b_ok;
+    blk_done <= 1'b0; blk_buf_we <= 1'b0; back_s <= {back_s[1:0], b_ack};
     blk_buf_waddr <= bn[6:0]; blk_buf_wdata <= rb_q[32*bn[2:0] +: 32];
+    gone <= (bst != B_IDLE) && !same;
     case (bst)
       B_IDLE: begin
         bn <= '0;
         if (!back_s[2] && !blk_done && (blk_rd_req || blk_wr_req)) begin
-          b_lba <= blk_lba; b_med <= ncd_med; b_wr <= !blk_rd_req; b_req <= blk_rd_req; b_kept <= 1'b1; bst <= blk_rd_req ? B_WAIT : B_FILL;
+          b_lba <= blk_lba; b_med <= ncd_med; b_wr <= !blk_rd_req; b_req <= blk_rd_req; bst <= blk_rd_req ? B_WAIT : B_FILL;
         end
       end
       B_FILL: begin bn <= bn + 8'd1; if (bn == 8'd127) begin b_req <= 1'b1; bst <= B_WAIT; end end
       B_WAIT: begin
         bn <= '0;
-        if (back_s[2]) begin bst <= b_wr ? B_END : B_COPY; blk_done <= b_wr && b_ok; end
+        if (back_s[2]) begin bst <= b_wr ? B_END : B_COPY; blk_done <= b_wr && same; end
       end
       B_COPY: begin
-        blk_buf_we <= b_ok; bn <= bn + 8'd1;
+        blk_buf_we <= same; bn <= bn + 8'd1;
         if (bn == 8'd127) bst <= B_END;
       end
       default: begin                                 // (reading: the last word is written in this clock)
-        blk_done <= !b_wr && b_req && b_ok; b_req <= 1'b0;
+        blk_done <= !b_wr && b_req && same; b_req <= 1'b0;
         if (!b_req) bst <= B_IDLE;
       end
     endcase
@@ -153,6 +154,6 @@ module ku5_link #(
     sq_ui <= {sq_ui[1:0], st_req}; sa_ui <= sq_ui[2];
     if (sq_ui[1] && !sq_ui[2]) sr_ui <= {n_wait, n_again[15:0], n_drop[15:0], n_piece, n_miss, n_wr, n_rd, disk_id, q_head, q_tail};
   end
-  assign st_ack = sq_soc[2] && sa_ui;
+  assign st_ack = {sq_soc[2], sa_ui};
   assign st_d   = {sr_soc, sr_ui};                   // (the lowest byte first: 32 bytes of the disk, 28 bytes of the PC)
 endmodule
