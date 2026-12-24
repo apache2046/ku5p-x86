@@ -1,99 +1,163 @@
 #!/usr/bin/env python3
-"""test_ku5_server.py: tools/ku5_server.py against a model of the FPGA's side (UDP on this computer): sectors wanted and written, read-ahead, the whole image sent in advance, lost packets, the server killed and started again,
-the FPGA configured again, another disk, numbered input, both programs' files. Prints PASS for each part."""
-import json, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, time, urllib.request
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); H = struct.Struct('<IBBHII'); M = 0x5035554B; R = random.Random(7); T = tempfile.mkdtemp(prefix='ku5srv'); W, V = 18652, 18653
+"""test_ku5_server.py [part ...]: tools/ku5_server.py against a model of the FPGA's side (UDP on this computer): sectors wanted and written, read-ahead, the whole image sent in advance, lost packets, the server killed and
+started again, the FPGA configured again, another disk, numbered input, both programs' files; then the parts below, each aimed at one thing that can go wrong. Prints PASS for each part.
+KU5_SERVER=<file>: another version of the program (to see that a part finds the bug it is made for)"""
+import collections, json, os, random, select, shutil, signal, socket, struct, subprocess, sys, tempfile, time, urllib.request
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); SERVER = os.environ.get('KU5_SERVER', ROOT + '/tools/ku5_server.py'); H = struct.Struct('<IBBHII'); M = 0x5035554B; R = random.Random(7); T = tempfile.mkdtemp(prefix='ku5srv'); L = []
+
+
+def free(p):
+    try:
+        for i, t in ((0, socket.SOCK_DGRAM), (1, socket.SOCK_DGRAM), (2, socket.SOCK_STREAM), (3, socket.SOCK_DGRAM)):
+            with socket.socket(socket.AF_INET, t) as k: k.bind(('127.0.0.1', p + i))
+        return True
+    except OSError: return False
+
+
+P = next(p for p in range(18650 + os.getpid() % 500 * 10, 30000, 10) if free(p)); W, V = P + 2, P + 3                # (server, FPGA, web, window: two tests at once do not disturb each other)
+def c16(x): return (x & 0xFFFF ^ 0x8000) - 0x8000
 
 
 class Fpga:
-    """the store as a dictionary of sectors, the write queue, the input counter"""
-    def __init__(s, port):
-        s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.k.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20); s.k.bind(('127.0.0.1', port + 1)); s.k.settimeout(0.0005); s.host = ('127.0.0.1', port); s.loss = 0.0; s.reset()
+    """the FPGA as the host sees it, with the rules of soc/net/ku5_store.sv and ku5_net.sv: sectors (mem) in places of 64 KB, the queue of writes with its window, both repeats after 16 ms, pieces that are refused, input packets"""
+    PLACES, WINDOW, AGAIN = 7 * 4096, 64, 0.016
 
-    def reset(s): s.mem = {}; s.id = 0; s.q = []; s.head = s.tail = 0; s.piece = s.miss = s.drop = 0; s.in_no = 0; s.input = []; s.size = 0; s.sent = 0; s.rd_no = 0
+    def __init__(s, port):
+        s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.k.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20); s.k.bind(('127.0.0.1', port + 1)); s.k.setblocking(False); s.host = ('127.0.0.1', port)
+        s.loss = 0.0; s.away = False; s.reset()                                            # away: the cable is out
+
+    def reset(s):                                                                          # configured: everything is forgotten
+        s.id = s.size = 0; s.clear(); s.piece = s.miss = s.waits = s.drop = s.short = s.n_rd = 0; s.in_no = 0; s.input = []; s.rd_no = 0; s.mouse_on = True
+
+    def clear(s): s.mem = {}; s.own = {}; s.q = collections.deque(); s.head = s.tail = s.sent = s.old = 0; s.t_wr = 0.0
 
     def tx(s, ty, sub, seq, lba, fl, d=b''):
-        if R.random() >= s.loss: s.k.sendto(H.pack(M, ty, sub, seq & 0xFFFF, lba, fl) + d, s.host)
+        if not s.away and R.random() >= s.loss: s.k.sendto(H.pack(M, ty, sub, seq & 0xFFFF, lba, fl) + d, s.host)
 
     def fl(s): return (s.id & 0xFFFF) << 16 | s.tail & 0xFFFF
 
     def state(s):
-        d = struct.pack('<HHHHIIIIIHHI', 0, 0, s.tail & 0xFFFF, s.head & 0xFFFF, s.id, 0, s.head, s.miss, s.piece, s.drop, 0, 0) + struct.pack('<BBBBHHhhBBHIII', 3, 2, 0, 0, 800, 600, 10, 20, 1, 0, 0, 5, 6, 164383562); s.tx(0x41, 2, s.in_no, 0, 0, d)
+        d = struct.pack('<HHHHIIIIIHHI', 0, 0, s.tail & 0xFFFF, s.head & 0xFFFF, s.id, s.n_rd, s.head, s.miss, s.piece, s.drop & 0xFFFF, 0, 0)
+        s.tx(0x41, 2, s.in_no, 0, 0, d + struct.pack('<BBBBHHhhBBHIII', 1 | s.mouse_on << 1, 2, 0, 0, 800, 600, 10, 20, 1, 0, 0, 5, 6, 164383562))
+
+    def place(s, b): return (b >> 12) % 7 * 4096 + (b & 4095)
+
+    def take(s, b):                                                                        # the place of 64 KB number b: what others had there is gone
+        p = s.place(b); o = s.own.get(p)
+        if o == b: return
+        if o is not None:
+            s.old = s.head
+            for l in range(128 * o, 128 * o + 128): s.mem.pop(l, None)
+        s.own[p] = b
+
+    def used(s, b): return s.own.get(s.place(b), b) != b and s.head != s.tail              # the place is needed, but the host has not got all writes
+
+    def hear(s, d):
+        m, ty, sub, seq, lba, fl = H.unpack_from(d); d = d[16:]
+        if ty == 5:
+            s.size = lba
+            if fl != s.id: s.id = fl; s.clear()
+        elif ty == 6:
+            if len(d) != 1024: s.short += 1; return                                        # (no other length is taken)
+            s.piece += 1; b = lba >> 7; o = s.own.get(s.place(b), b)
+            if not s.id or fl >> 16 != s.id & 0xFFFF or c16(fl - s.old) < 0 or o != b and (not sub & 1 or s.head != s.tail): s.drop += 1; return
+            s.take(b); lba &= ~1
+            for i in (0, 1): s.mem.setdefault(lba + i, d[512 * i:512 * i + 512])
+        elif ty == 7:
+            n = seq - s.tail & 0xFFFF
+            if s.id and fl >> 16 == s.id & 0xFFFF and 0 < n <= s.head - s.tail:
+                if s.tail - s.old >= 0x2000: s.old = s.tail - 0x1000
+                s.tail += n; s.sent = max(s.sent, s.tail); s.t_wr = time.monotonic()
+                for _ in range(n): s.q.popleft()
+        elif ty == 0x40: s.state()
+        elif ty == 0x42: s.tx(0x43, 2, seq, lba, fl, bytes(512))
+        elif ty == 0x12:
+            if seq == s.in_no + 1 & 0xFFFF: s.in_no = seq; s.input.append(d)
+            s.state()
+
+    def work(s):                                                                           # the queue: up to WINDOW on the way, all of these again without an answer
+        now = time.monotonic()
+        if s.sent == s.tail: s.t_wr = now
+        elif now - s.t_wr > s.AGAIN: s.sent = s.tail; s.t_wr = now
+        while s.sent < s.head and s.sent - s.tail < s.WINDOW: l, d = s.q[s.sent - s.tail]; s.tx(3, 2, s.sent, l, s.fl(), d); s.sent += 1
 
     def poll(s, t=0.0):
-        e = time.monotonic() + t; e2 = e + 0.01
-        while time.monotonic() < e2:
-            try: d = s.k.recv(2048)
-            except (TimeoutError, BlockingIOError):
-                if time.monotonic() >= e: return
-                continue
-            if R.random() < s.loss: continue
-            m, ty, sub, seq, lba, fl = H.unpack_from(d); d = d[16:]
-            if ty == 5:
-                s.size = lba
-                if fl != s.id: s.id = fl; s.mem = {}; s.q = []; s.head = s.tail = 0
-            elif ty == 6:
-                s.piece += 1
-                if fl >> 16 != s.id & 0xFFFF: s.drop += 1; continue
-                assert len(d) == 1024 and lba % 2 == 0
-                for i in (0, 1): s.mem.setdefault(lba + i, d[512 * i:512 * i + 512])
-            elif ty == 7:
-                if fl >> 16 == s.id & 0xFFFF:
-                    n = seq - s.tail & 0xFFFF
-                    if 0 < n <= s.head - s.tail: s.tail += n; s.q = s.q[n:]
-            elif ty == 0x40: s.state()
-            elif ty == 0x12:
-                if seq == (s.in_no + 1) & 0xFFFF: s.in_no = seq; s.input.append(d)
-                s.state()
+        e = time.monotonic() + t
+        while True:
+            s.work()
+            if select.select([s.k], [], [], max(0, min(e - time.monotonic(), 0.004)))[0]:
+                for _ in range(256):
+                    try: d = s.k.recv(2048)
+                    except BlockingIOError: break
+                    if not s.away and R.random() >= s.loss: s.hear(d)
+            if time.monotonic() >= e: return
 
+    # ---- the PC ----
     def read(s, lba, t=3.0):
-        e = time.monotonic() + t; ask = 0
+        e = time.monotonic() + t; ask = 0; s.waits += lba not in s.mem                     # (waits: without the repeats, which depend on how busy this computer is)
         while lba not in s.mem:
             now = time.monotonic(); assert now < e, f'sector {lba} never came'
-            if now > ask and s.id: ask = now + 0.02; s.miss += 1; s.rd_no += 1; s.tx(1, 2, s.rd_no, lba, s.fl())
-            s.poll()
-        return s.mem[lba]
+            if now >= ask and s.id and not s.used(lba >> 7): ask = now + s.AGAIN; s.miss += 1; s.rd_no += 1; s.tx(1, 2, s.rd_no, lba, s.fl())
+            s.poll(0.0005)
+        s.n_rd += 1; return s.mem[lba]
 
-    def write(s, lba, d): s.mem[lba] = d; s.q.append((lba, d)); s.head += 1; s.tx(3, 2, s.head - 1, lba, s.fl(), d)
+    def write(s, lba, d, t=3.0):
+        e = time.monotonic() + t
+        while not s.id or s.head - s.tail >= 512 or s.used(lba >> 7): assert time.monotonic() < e, f'sector {lba} cannot be written: {s.head - s.tail} wait'; s.poll(0.0005)
+        s.take(lba >> 7); s.mem[lba] = d; s.q.append((lba, d)); s.head += 1; s.work()
 
     def drain(s, t=4.0):
-        e = time.monotonic() + t; again = time.monotonic() + 0.02
-        while s.q:
-            s.poll(); now = time.monotonic(); assert now < e, f'{len(s.q)} writes not confirmed'
-            if now > again:
-                again = now + 0.02
-                for i, (l, d) in enumerate(s.q[:64]): s.tx(3, 2, s.tail + i, l, s.fl(), d)
+        e = time.monotonic() + t
+        while s.q: s.poll(0.0005); assert time.monotonic() < e, f'{len(s.q)} writes not confirmed'
 
 
-def start(img, *a):
-    p = subprocess.Popen([sys.executable, '-B', ROOT + '/tools/ku5_server.py', '--disk', img, '--bind', '127.0.0.1', '--port', str(P), '--fpga-ip', '127.0.0.1', '--fpga-port', str(P + 1), '--web-port', str(W), '--view-port', str(V), '--logo', *a], stdout=subprocess.DEVNULL, stderr=open(T + '/log', 'a')); time.sleep(0.4); return p
+def start(img, *a, wait=True, **k):
+    p = subprocess.Popen([sys.executable, '-B', SERVER, '--disk', img, '--bind', '127.0.0.1', '--port', str(P), '--fpga-ip', '127.0.0.1', '--fpga-port', str(P + 1), '--web-port', str(W), '--view-port', str(V), '--logo', *a],
+                         **{**dict(stdout=subprocess.DEVNULL, stderr=open(T + '/log', 'a')), **k}); L.append(p); e = time.monotonic() + 15
+    while wait and p.poll() is None and time.monotonic() < e:
+        try: web('/stat'); break
+        except OSError: time.sleep(0.03)
+    return p
 
 
-def stop(p, sig=signal.SIGTERM): p.send_signal(sig); p.wait(5)
+def stop(p, sig=signal.SIGTERM): p.send_signal(sig); p.wait(15); L.remove(p)
 
 
-def web(path, o=None): return urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{W}{path}', json.dumps(o).encode() if o is not None else None), timeout=5).read()
+def web(path, o=None, **h): return urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{W}{path}', json.dumps(o).encode() if o is not None else None, h), timeout=5).read()
 
 
-def image(name, mb, seed):
+def view(sock, **o): sock.sendto(json.dumps(o).encode(), ('127.0.0.1', V))
+
+
+def image(name, mb, seed, first=63):
     """a FAT16 disk with a few files (clusters in use), random contents"""
-    r = random.Random(seed); n = mb * 2048; f = bytearray(r.randbytes(n * 512)); struct.pack_into('<BBBBBBBBII', f, 446, 0x80, 0, 0, 0, 6, 0, 0, 0, 63, n - 63); f[510:512] = b'\x55\xaa'; b = 63 * 512; spc = 4; data = 63 + 1 + 2 * 64 + 32
+    r = random.Random(seed); n = mb * 2048; f = bytearray(r.randbytes(n * 512)); struct.pack_into('<BBBBBBBBII', f, 446, 0x80, 0, 0, 0, 6, 0, 0, 0, first, n - first); f[510:512] = b'\x55\xaa'; b = first * 512; spc = 4; data = first + 1 + 2 * 64 + 32
     f[b:b + 512] = bytes(512); struct.pack_into('<HBHBHHBH', f, b + 11, 512, spc, 1, 2, 512, 0, 0xF8, 64); f[b + 510:b + 512] = b'\x55\xaa'; c = (n - data) // spc; used = [i % 7 < 3 for i in range(c + 2)]; t = b''.join(struct.pack('<H', 0xFFFF if u else 0) for u in used)[:64 * 512].ljust(64 * 512, b'\0')
-    f[b + 512:b + 512 + 64 * 512] = t; f[b + 512 + 64 * 512:b + 512 + 128 * 512] = t; open(name, 'wb').write(f); U = set(range(0, 0)) | set(range(63, data))
+    f[b + 512:b + 512 + 64 * 512] = t; f[b + 512 + 64 * 512:b + 512 + 128 * 512] = t; open(name, 'wb').write(f); U = set(range(first, data))
     for i in range(2, c + 2):
         if used[i]: U |= set(range(data + (i - 2) * spc, data + (i - 1) * spc))
     return bytes(f), U
 
 
-def main():
-    global P
-    P = 18650; F = Fpga(P); a = T + '/a.img'; img, used = image(a, 24, 1); sec = lambda l: img[512 * l:512 * l + 512]
+def changed(cow):
+    """what is in the file of the changed sectors"""
+    d = open(cow, 'rb').read(); return {struct.unpack_from('<I', d, 516 * i)[0]: d[516 * i + 4:516 * i + 516] for i in range(len(d) // 516)}
+
+
+def filled(F, t=30):
+    e = time.monotonic() + t
+    while not json.loads(web('/state')).get('filled'): F.poll(0.02); assert time.monotonic() < e, 'the image is not sent'
+    F.poll(0.1)
+
+
+# ------------------------------------------------------------------------------------------------------------------------------------------------------ parts
+def basic():
+    F = Fpga(P); a = T + '/a.img'; img, used = image(a, 24, 1); sec = lambda l: img[512 * l:512 * l + 512]
     p = start(a, '--no-preload', '--ahead', '32')
-    for _ in range(300): R.random()
     for l in [R.randrange(0, 24 * 2048) for _ in range(150)]: assert F.read(l) == sec(l), l
-    m = F.miss; l0 = 9000
+    m = F.waits; l0 = 9000
     for l in range(l0, l0 + 400): assert F.read(l) == sec(l)
-    assert F.miss - m <= 400 // 64 + 3, F.miss - m; print(f'PASS wanted sectors, read-ahead: 400 sectors in turn with {F.miss - m} requests')
+    assert F.waits - m <= 400 // 64 + 3, F.waits - m; print(f'PASS wanted sectors, read-ahead: 400 sectors in turn with {F.waits - m} requests')
     # writes, some twice, some lost on the way; then what is in the file after a kill -9, and that the new program goes on
     truth = {}; F.loss = 0.05
     for i in range(1500):
@@ -102,7 +166,6 @@ def main():
     F.drain(); F.loss = 0; time.sleep(1.2); stop(p, signal.SIGKILL); i0 = F.id
     for i in range(40): l = R.randrange(1000, 3000); d = R.randbytes(512); F.write(l, d); truth[l] = d                          # (nobody listens)
     p = start(a, '--no-preload', '--ahead', '0'); F.poll(0.6); assert F.id != i0, 'after a kill the number of the disk has to change'; assert not F.q
-    for l in list(truth)[:0]: pass
     print('PASS writes with lost packets, killed server')
     # after a kill the last writes nobody had confirmed are gone; everything confirmed is there
     ok = 0
@@ -114,34 +177,39 @@ def main():
     for i in range(20): l = R.randrange(1000, 3000); d = R.randbytes(512); F.write(l, d); base[l] = d
     n = len(F.mem); p = start(a); F.poll(0.4); assert F.id == i0 and len(F.mem) >= n, 'the disk is the same'; F.drain(); print('PASS clean restart: same disk number, writes made meanwhile have arrived')
     # everything in use is sent in advance
-    t = time.monotonic()
-    while not json.loads(web('/state')).get('filled'):
-        F.poll(0.02); assert time.monotonic() - t < 30
-    F.poll(0.1); miss = [l for l in used if l not in F.mem]; assert not miss, (len(miss), miss[:5]); bad = [l for l in F.mem if F.mem[l] != base.get(l, sec(l))]; assert not bad, bad[:5]; print(f'PASS image in advance: {len(F.mem) / 2048:.1f} MB in {time.monotonic() - t:.1f} s ({F.drop} refused)')
+    t = time.monotonic(); filled(F); miss = [l for l in used if l not in F.mem]; assert not miss, (len(miss), miss[:5]); bad = [l for l in F.mem if F.mem[l] != base.get(l, sec(l))]; assert not bad, bad[:5]
+    print(f'PASS image in advance: {len(F.mem) / 2048:.1f} MB in {time.monotonic() - t:.1f} s ({F.drop} refused)')
     # the FPGA is configured again: empty memory, numbers from 0
-    k = F.k; F.reset(); F.poll(0.5); m = F.miss; F.write(5000, b'x' * 512); F.drain(); assert F.read(5001) == base.get(5001, sec(5001)); t = time.monotonic()
-    while not json.loads(web('/state')).get('filled') or time.monotonic() - t < 0.6: F.poll(0.02); assert time.monotonic() - t < 30
-    F.poll(0.1); assert not [l for l in used if l not in F.mem]; base[5000] = b'x' * 512; print('PASS FPGA configured again: writes from number 0, memory filled again')
+    F.reset(); F.poll(0.5); F.write(5000, b'x' * 512); F.drain(); assert F.read(5001) == base.get(5001, sec(5001)); F.poll(0.6); filled(F)
+    assert not [l for l in used if l not in F.mem]; base[5000] = b'x' * 512; print('PASS FPGA configured again: writes from number 0, memory filled again')
     # input: keys and mouse in order, nothing lost with 20 % loss
-    F.input = []; F.loss = 0.2; web('/type', {'text': 'aB1', 'delay': 0.001}); v = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s = lambda **o: v.sendto(json.dumps(o).encode(), ('127.0.0.1', V)); X = Y = Z = 0
+    F.input = []; F.loss = 0.2; web('/type', {'text': 'aB1', 'delay': 0.001}); v = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); X = Y = Z = 0
     for i in range(200):
-        x, y, z = R.randrange(-300, 300), R.randrange(-300, 300), R.randrange(-1, 2); X += x; Y += y; Z -= z; s(dx=x, dy=y, dz=z, b=i // 20 % 4)
+        x, y, z = R.randrange(-300, 300), R.randrange(-300, 300), R.randrange(-1, 2); X += x; Y += y; Z -= z; view(v, dx=x, dy=y, dz=z, b=i // 20 % 4)
         if i % 5 == 0: F.poll(0.001)
-    s(k='KeyQ', d=1); s(release=1); e = time.monotonic() + 3
-    while time.monotonic() < e: F.poll(0.02)
+    view(v, k='KeyQ', d=1); view(v, release=1); F.poll(3)
     F.loss = 0; F.poll(0.1); keys = b''.join(d[8:8 + d[6]] for d in F.input); assert keys == bytes.fromhex('1c f0 1c 12 32 f0 32 f0 12 16 f0 16 15 f0 15'), keys.hex(); q = [struct.unpack('<hhbB', d[:6]) for d in F.input if d[5] & 0x80]
     assert (sum(a[0] for a in q), sum(a[1] for a in q), sum(a[2] for a in q)) == (X, Y, Z), 'movement'; b = [a[3] & 7 for a in q]; b = [x for i, x in enumerate(b) if i == 0 or x != b[i - 1]]; assert b == [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 0] or b == [0, 1, 2, 3, 0, 1, 2, 3, 0, 1], b
-    v.settimeout(1); s(state=1); st = json.loads(v.recv(2048)); assert st['w'] == 800 and st['v'] == 2 and st['leds'] == 2; print(f'PASS input: {len(keys)} key bytes, {len(q)} mouse packets for 200 events, order and sums right with 20 % loss')
+    v.settimeout(1); view(v, state=1); st = json.loads(v.recv(2048)); assert st['w'] == 800 and st['v'] == 2 and st['leds'] == 2; print(f'PASS input: {len(keys)} key bytes, {len(q)} mouse packets for 200 events, order and sums right with 20 % loss')
     # another disk
-    b2 = T + '/b.img'; img2, _ = image(b2, 16, 2); F.write(700, b'y' * 512); stop(p); base[700] = b'y' * 512; p = start(b2, '--no-preload'); F.poll(0.5); assert not F.q and F.size == 16 * 2048
+    b2 = T + '/b.img'; img2, _ = image(b2, 16, 2); F.write(700, b'y' * 512); F.drain(); stop(p); base[700] = b'y' * 512; p = start(b2, '--no-preload'); F.poll(0.5); assert not F.q and F.size == 16 * 2048
     for l in [R.randrange(0, 16 * 2048) for _ in range(60)]: assert F.read(l) == img2[512 * l:512 * l + 512]
-    stop(p); assert open(b2, 'rb').read() == img2 and open(a, 'rb').read() == img; d = open(T + '/a.cow', 'rb').read(); got = {struct.unpack_from('<I', d, 516 * i)[0]: d[516 * i + 4:516 * i + 516] for i in range(len(d) // 516)}; bad = [l for l in got if l != 700 and got[l] != base[l]]; assert not bad, bad[:5]
-    print('PASS another disk; images untouched, changed sectors in the .cow file'); print('test_ku5_server: PASS'); shutil.rmtree(T)
+    stop(p); assert open(b2, 'rb').read() == img2 and open(a, 'rb').read() == img; got = changed(T + '/a.cow'); bad = [l for l in got if got[l] != base[l]]; assert not bad, bad[:5]; F.k.close()
+    print('PASS another disk; images untouched, changed sectors in the .cow file')
+
+
+PARTS = [basic]
 
 
 if __name__ == '__main__':
-    try: main()
+    try:
+        for f in PARTS:
+            if not sys.argv[1:] or f.__name__ in sys.argv[1:]: R.seed(7); f()
+        print('test_ku5_server: PASS')
     except BaseException:
         try: print(web('/state'))
         except Exception as e: print(e)
-        print(open(T + '/log').read()[-1500:]); subprocess.run(['pkill', '-f', f'ku5_server.py --disk {T}']); raise
+        print(open(T + '/log').read()[-1500:] if os.path.exists(T + '/log') else ''); raise
+    finally:
+        for p in L: p.kill()
+        shutil.rmtree(T)
