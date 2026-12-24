@@ -155,7 +155,9 @@ static void soc_edge() {
   if (bomb_state >= 0 && !d->soc_rst && d->cd_st == bomb_state && --bomb_wait <= 0) { bomb_state = -1; boom = true; }
 }
 static uint64_t nx_s = 3050, nx_u = 2000, nx_g = 4000;
+static uint64_t t_max = ~0ull;                                                  // a program that hangs, too, comes to an end
 static bool step() {                                                            // true after a rising edge of the PC's clock
+  if (t > t_max) { t_max = ~0ull; bad("no end"); finish(); }
   if (nx_u <= nx_s && nx_u <= nx_g) { t = nx_u; nx_u += 2000; if (!d->ui_clk) { if (!d->ui_rst) ui_sample(); d->ui_clk = 1; d->eval(); ui_drive(); d->eval(); } else { d->ui_clk = 0; d->eval(); } }
   else if (nx_s <= nx_g) { t = nx_s; nx_s += 3050; if (!d->soc_clk) { soc_edge(); return true; } d->soc_clk = 0; d->eval(); }
   else { t = nx_g; nx_g += 4000; if (!d->gmii_clk) gmii_edge(); else { d->gmii_clk = 0; d->eval(); } }
@@ -182,7 +184,7 @@ static bool one_only = false;                                                   
 static V get_bytes(int n, bool w32) { V o; while ((int)o.size() < n) { if (one_only && d->pic_int) { bad("a second IRQ14 for the same block"); one_only = false; } int w = w32 && n - (int)o.size() >= 4 ? 2 : 1; uint32_t v = io(false, DATA, w); for (int k = 0; k < (w == 2 ? 4 : 2); k++) o.push_back(v >> 8 * k); } o.resize(n); return o; }
 
 // ---------------------------------------------------------------------------- the interrupt controllers, and how Windows 98 uses them
-static uint64_t c_irq14 = 0;
+static uint64_t c_irq14 = 0; static uint8_t disk_drq = 0;                        // (the disk waits for data)
 static void pic_out(bool slave, int a0, int v) { d->pic_wr = 1; d->pic_slave = slave; d->pic_a0 = a0; d->pic_d = v; tick(); d->pic_wr = 0; tick(); }
 static void pic_init() { for (int s = 0; s < 2; s++) { pic_out(s, 0, 0x11); pic_out(s, 1, s ? 0x70 : 8); pic_out(s, 1, s ? 2 : 4); pic_out(s, 1, 1); pic_out(s, 1, s ? 0xBF : 0xFB); } }
 static void eoi() { pic_out(true, 0, 0x20); pic_out(false, 0, 0x20); }
@@ -194,7 +196,7 @@ static void irq14(const char* what) {                                           
   eoi();
 }
 static void back_to_back() { int g = gaps; gaps = 0; for (int n = one_in(4) ? 0 : one_in(3) ? rnd() % 400 : rnd() % 12; n > 0; n--) inb(STAT); gaps = g; }
-static void other_and_back() { if (!one_in(3)) return; tick(rnd() % 300); outb(DH, 0xA0); tick(8); EXPECT(!(d->cd_irq && d->pic_int), "a request of a device that is not selected"); for (int i = rnd() % 3; i >= 0; i--) { uint8_t s = inb(one_in(2) ? ALT : STAT); EXPECT((s & (BSY | DRDY | DRQ)) == DRDY, "the disk says %02x", s); } tick(rnd() % 300); outb(DH, 0xB0); }
+static void other_and_back() { if (!one_in(3)) return; tick(rnd() % 300); outb(DH, 0xA0); tick(8); EXPECT(!(d->cd_irq && d->pic_int), "a request of a device that is not selected"); for (int i = rnd() % 3; i >= 0; i--) { uint8_t s = inb(one_in(2) ? ALT : STAT); EXPECT((s & (BSY | DRDY | DRQ)) == (DRDY | disk_drq), "the disk says %02x", s); } tick(rnd() % 300); outb(DH, 0xB0); }
 
 // ---------------------------------------------------------------------------- the disk
 static std::unordered_map<uint32_t, Sec> truth; static uint64_t c_rd = 0, c_wr = 0;
@@ -212,7 +214,7 @@ static void disk_io() {
 // ---------------------------------------------------------------------------- the drive: a packet, everything is checked
 static uint64_t c_blocks = 0, c_bytes = 0;
 static uint64_t c_peek = 0;
-static void peek(int n) { if (!one_in(n)) return; c_peek++; outb(DH, 0xA0); uint8_t s = inb(one_in(2) ? ALT : STAT); EXPECT((s & (BSY | DRDY | DRQ)) == DRDY, "the disk says %02x", s); outb(DH, 0xB0); irqs = d->irq; }     // a look at the other device in the middle of everything
+static void peek(int n) { if (!one_in(n)) return; c_peek++; outb(DH, 0xA0); uint8_t s = inb(one_in(2) ? ALT : STAT); EXPECT((s & (BSY | DRDY | DRQ)) == (DRDY | disk_drq), "the disk says %02x", s); outb(DH, 0xB0); irqs = d->irq; }     // a look at the other device in the middle of everything
 struct Res { bool chk; int key; V data; int blocks; };
 static bool again = false;                                                      // PACKET although the drive waits for the bytes of the last one
 struct Cmd { uint8_t c[12]; int limit; bool ien, w32; bool out; int n; };        // n: bytes that have to come (-1: not known)
@@ -257,6 +259,14 @@ static void given_up() {
   put_words(q.c, 12, true); tick(rnd() % 160); if (one_in(2)) outb(STAT, 8); else { outb(ALT, 14); outb(ALT, 10); outb(DH, 0xB0); } med_ans.push_back(m); random_packet(); gaps = g;
 }
 
+// a write to the disk is given up in the middle of a sector, without a reset, and the PC sends packets and data to the drive: nothing of that may reach the
+// disk. (The controller before the drive knows only one data port, so it is not compared here; SRST makes both equal again.)
+static void write_given_up() {
+  where = "write given up"; d->cmp_on = 0; uint32_t lba = 9000 + rnd() % 64; outb(ALT, 10); outb(DH, 0xE0); wait_for(BSY | DRQ, 0, ALT); outb(SC, 1); outb(SN, lba); outb(CL, lba >> 8); outb(CH, 0); outb(STAT, 0x30); wait_for(BSY | DRQ, DRQ, STAT);
+  V x(512, 0x5A); put_words(x.data(), 2 * (rnd() % 250), false); disk_drq = DRQ; uint16_t m = med; for (int i = 0; i < 3; i++) { Cmd q = c_test(200 + rnd() % 300, 0, false, true, 0); q.limit = 0x800; q.ien = one_in(2); q.w32 = one_in(2); packet(q, one_in(2)); }
+  med_ans = {m}; outb(ALT, 10); outb(DH, 0xE0); uint8_t s = inb(ALT); EXPECT((s & (BSY | DRQ)) == DRQ, "the disk does not wait for its data any more: %02x", s); disk_drq = 0; outb(ALT, 14); outb(ALT, 10); tick(50); d->cmp_on = 1;
+}
+
 // ---------------------------------------------------------------------------- sequences of known programs
 static void signature(const char* after, bool other = false) {                  // (other: DEVICE RESET leaves the status of the disk alone)
   uint8_t a = inb(SC), b = inb(SN), c = inb(CL), e = inb(CH), s = inb(ALT); EXPECT(a == 1 && b == 1 && c == 0x14 && e == 0xEB, "%s: signature %02x %02x %02x %02x", after, a, b, c, e); EXPECT(other || s == 0, "%s: status %02x", after, s);
@@ -285,6 +295,7 @@ static int bochs_packet(const uint8_t* c, uint32_t length, V* data) {           
   put_words(c, 12, false); data->clear();
   if (!length) { bochs_await(0, 1000000); s = inb(STAT); }
   else for (int loops = 0;; loops++) {
+    if (loops > 100) { bad("the BIOS hangs: status %02x", s); return 9; }
     if (!loops) { inb(ALT); bochs_await(1, 1000000); } else bochs_await(0, 1000000); s = inb(STAT); inb(SC); if ((inb(SC) & 7) == 3 && (s & (DRDY | CHK)) == DRDY) break; if (s & CHK) return 3;
     int n = inb(CL) | inb(CH) << 8; V x = get_bytes(n, n % 4 == 0); data->insert(data->end(), x.begin(), x.end());
   }
@@ -401,6 +412,7 @@ static void session(int commands) {
 
 static uint64_t seed = 1;
 static void finish() {
+  if (d->early) { std::printf("ERROR: the interrupt of the drive came while it was busy\n"); errors++; }
   if (d->n_diff) { std::printf("ERROR: the disk was different in %u clocks (%02x)\n", d->n_diff, d->diff); errors++; }
   std::printf("seed %llu, loss %d/1000, %.1f ms: %llu commands (%llu repeated), %llu blocks of data, %.0f KB, %llu sectors asked for; disk: %llu sectors read, %llu written; %llu packets lost, %llu twice; %u pieces refused, %u requests given up and made again, %llu looks at the other device, %llu times IRQ14\n",
     (unsigned long long)seed, loss, t / 1e9, (unsigned long long)c_cmd, (unsigned long long)c_again, (unsigned long long)c_blocks, c_bytes / 1024.0, (unsigned long long)c_want, (unsigned long long)c_rd, (unsigned long long)c_wr, (unsigned long long)c_lost, (unsigned long long)c_dup, d->n_drop, d->n_kept, (unsigned long long)c_peek, (unsigned long long)c_irq14);
@@ -413,6 +425,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> c(argv + 6, argv + argc); c.push_back(argv[4]); if (!py.start(c)) return 1;
   }
   if (getenv("KU5_TRACE")) trace = atoi(getenv("KU5_TRACE"));
+  t_max = 100000000000ull + commands * 2000000000ull;
   d = new D; d->soc_rst = d->ui_rst = d->gmii_rst = 1; d->gmii_rx_valid = 1; d->gmii_tx_step = 1; d->app_rdy = d->app_wdf_rdy = 1; d->cmp_on = 1; d->eval(); us(1); d->ui_rst = 0; d->gmii_rst = 0; us(1); d->init_calib_complete = 1; us(1); d->soc_rst = 0; tick(4); pic_init();
   cd_there = false; where = "without a drive"; us(500); tick(40); seq_bochs(); seq_seabios(); seq_nt(); seq_linux(); for (int i = 0; i < 5; i++) disk_io(); EXPECT(!d->cd_on, "a drive that nobody has");
   outb(ALT, 8); outb(DH, 0xB0); for (int p : {ERR, SC, SN, CL, CH, STAT, ALT}) EXPECT(inb(p) == 0, "port %x: somebody is there", p); outb(STAT, 0xA0); outb(STAT, 0xA1); outb(STAT, 0x08); tick(100); EXPECT(inb(STAT) == 0 && !d->irq, "the empty position answers"); outb(DH, 0xA0);
@@ -420,9 +433,10 @@ int main(int argc, char** argv) {
   if (py.on()) { seq_bochs(); seq_seabios(); seq_nt(); seq_linux(); for (int i = 0; i < 5; i++) seq_windows(); outb(ALT, 8); outb(DH, 0xB0); outb(STAT, 0x08); session(commands); }
   else for (int i = 0; i < commands; i++) {
     if (i % 40 == 3) seq_bochs(); if (i % 40 == 13) seq_seabios(); if (i % 40 == 23) seq_nt(); if (i % 40 == 33) seq_linux(); if (i % 20 == 8) seq_windows(); gaps = i % 7 == 0 ? 0 : i % 7 == 1 ? 100 : 20;
-    if (one_in(3)) disk_io(); if (one_in(8)) read_again(); if (one_in(10)) given_up(); if (one_in(3)) surprise(); else random_packet();
+    if (one_in(3)) disk_io(); if (one_in(8)) read_again(); if (one_in(10)) given_up(); if (one_in(20)) write_given_up(); if (one_in(3)) surprise(); else random_packet();
   }
   where = "end"; for (int i = 0; i < 4000 && d->q_tail != d->q_head; i++) us(5); EXPECT(d->q_tail == d->q_head, "writes that the host did not get"); for (auto& x : truth) if (disk_get(x.first) != x.second) { bad("sector %x at the host", x.first); break; }
+  for (auto& x : cow) if (!truth.count(x.first)) { bad("sector %x was written by nobody", x.first); break; }
   if (!py.on() && commands >= 1000) { static const char* S[] = {"RST", "IDLE", "FREE", "CDB", "HOST", "NEXT", "GET", "GO", "DATA", "MORE"}; for (int s = 2; s < 10; s++) { std::printf("  %-5s", S[s]); for (int k = 0; k < 5; k++) std::printf(" %5llu", (unsigned long long)c_met[s][k]); std::printf("\n"); } }
   finish();
 }

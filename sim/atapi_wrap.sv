@@ -14,7 +14,7 @@ module atapi_wrap #(parameter int RETRY = 25000, parameter int CD_AGAIN = 13) (
   output logic [31:0] app_wdf_mask, output logic app_wdf_wren, input logic [255:0] app_rd_data, input logic app_rd_data_valid, app_rdy, app_wdf_rdy,
   // for the test
   input  logic cmp_on, output logic [31:0] n_diff, output logic [7:0] diff,
-  output logic cd_on, output logic [3:0] cd_st, output logic cd_sel, cd_irq, output logic [15:0] q_tail, q_head, output logic [31:0] n_drop, n_miss, n_kept
+  output logic cd_on, output logic [3:0] cd_st, output logic cd_sel, cd_irq, early, output logic [15:0] q_tail, q_head, output logic [31:0] n_drop, n_miss, n_kept
 );
   logic [27:0] disk_sectors, blk_lba; logic blk_rd_req, blk_wr_req, blk_buf_we, blk_done; logic [6:0] blk_buf_waddr, blk_buf_raddr; logic [31:0] blk_buf_wdata, blk_buf_rdata;
   logic cd_req, cd_busy, cd_ans, irq_new; logic [120:0] cd_c; logic [59:0] cd_a;
@@ -33,6 +33,10 @@ module atapi_wrap #(parameter int RETRY = 25000, parameter int CD_AGAIN = 13) (
                          .vw_valid(1'b0), .vw_addr(20'd0), .vw_data(256'd0), .vw_be(32'd0), .vq_valid(1'b0), .vq_addr(20'd0));
   assign cd_st = u_new.u_cd.st;  assign cd_sel = u_new.cd_sel;
   assign q_tail = u_link.u_store.q_tail;  assign q_head = u_link.u_store.q_head;  assign n_drop = u_link.u_store.n_drop;  assign n_miss = u_link.u_store.n_miss;
+
+  // the interrupt of the drive rises with the end of BSY, never before
+  logic cd_irq_q = 1'b0; initial early = 1'b0;
+  always @(posedge soc_clk) begin cd_irq_q <= cd_irq; if (cd_irq && !cd_irq_q && u_new.u_cd.busy) early <= 1'b1; end
 
   // requests the controller has given up and asked for again while the first one was still on its way
   logic again = 1'b0; wire again_c = u_link.gone && u_link.bst != u_link.B_IDLE && (u_link.b_wr ? blk_wr_req : blk_rd_req) && blk_lba == u_link.b_lba; initial n_kept = 0;

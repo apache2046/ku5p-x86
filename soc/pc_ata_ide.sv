@@ -286,7 +286,7 @@ module pc_ata_ide (
         sec_wr_be   = 4'b1111;
         sec_wr_addr = blk_buf_waddr;
         sec_wr_data = blk_buf_wdata;
-      end else if (cpu_fire && io_wr && !is_alt_ctrl && (reg_idx == 3'd0) && (st_q == IDE_WR_DATA) && !cd_sel) begin
+      end else if (cpu_fire && io_wr && !is_alt_ctrl && (reg_idx == 3'd0) && (st_q == IDE_WR_DATA)) begin
         sec_wr_addr = buf_byte_q[8:2];
         if (io_width == 2'd2) begin
           sec_wr_be   = 4'b1111;
@@ -531,7 +531,7 @@ module pc_ata_ide (
             case (reg_idx)
               3'd0: begin
                 // 0x1F0: Data Port (8/16/32-bit PIO write; data written by LUTRAM port)
-                if (st_q == IDE_WR_DATA && !cd_sel) begin
+                if (st_q == IDE_WR_DATA && !cd_sel) begin          // (not what the drive gets: the position must stay, or the disk would be written)
                   logic [9:0] adv, next_b;
                   adv    = (io_width == 2'd2) ? 10'd4 : (io_width == 2'd1) ? 10'd2 : 10'd1;
                   next_b = {1'b0, buf_byte_q} + adv;
