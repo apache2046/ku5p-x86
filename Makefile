@@ -181,4 +181,4 @@ bench-full: build
 
 clean:
 	rm -rf sim/obj_dir sim/obj_len_dec sim/obj_ddr4_br sim/obj_udp sim/obj_hdmi sim/obj_ata sim/obj_rtc \
-		sim/tb_k62 sim/tb_len_dec sim/tb_ddr4_bridge sim/tb_udp_client sim/tb_hdmi_av sim/tb_ata_ide sim/tb_pcf8563_rtc sim/__pycache__
+		sim/tb_k62 sim/tb_len_dec sim/tb_ddr4_bridge sim/tb_udp_client sim/tb_hdmi_av sim/tb_ata_ide sim/tb_atapi sim/tb_pcf8563_rtc sim/__pycache__

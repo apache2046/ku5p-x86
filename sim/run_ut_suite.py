@@ -10,15 +10,18 @@ during RTL, chipset, HDMI, Gigabit UDP, DDR4 CDC, and Vivado bring-up:
   [UT3] udp_disk_hid_client.sv Gigabit Ethernet UDP Disk + 4K Cache + HID + FB 10/10 UT
   [UT4] pc_hdmi_av.sv + pc_video_scaler_720p.sv 720p60 + 48 kHz Audio CDC 5/5 UT
   [UT5] tools/ku5_udp_server.py Host RO+COW + UDP Loopback + HID + PNG Grabber 4/4 UT
+  [UT5d] CD-ROM drive: tools/ku5_atapi.py alone; pc_atapi_cd.sv at the link to the host, with a host model and with tools/ku5_atapi.py
   [UT6] Core x86_k62_top Tier-F0 Unit Tests (5/5, if tb_k62 built or --with-cpu)
 """
 import argparse
 import importlib.util
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -225,6 +228,33 @@ def ut5c_ata_ide():
     run_cmd([exe], must_contain="ALL 5/5", label="[UT5c] tb_ata_ide")
 
 
+def ut5d_atapi():
+    print("\n>>> [UT5d] CD-ROM drive: host side alone, registers at the real link and disk store with a bad network, both together")
+    run_cmd([sys.executable, "-B", "sim/test_ku5_atapi.py"], must_contain="ALL 4 CD-ROM HOST TESTS PASSED", label="[UT5d] test_ku5_atapi")
+    exe = os.path.join(SIM, "tb_atapi")
+    rtl = ["soc/net/ku5_net.sv", "soc/net/ku5_store.sv", "soc/net/ku5_link.sv", "soc/ku5p_ddr4_bridge.sv", "soc/pc_atapi_cd.sv", "soc/pc_ata_ide.sv"]
+    if needs_rebuild(exe, rtl + ["sim/atapi_wrap.sv", "sim/tb_atapi.cpp", "sim/cd_host.h"]):
+        # the controller before the drive was added: the disk is compared with it
+        r = subprocess.run(["git", "show", "cdbe70e:soc/pc_ata_ide.sv"], cwd=ROOT, capture_output=True, text=True, check=True)
+        ref = os.path.join(SIM, "obj_atapi", "ref.sv")
+        os.makedirs(os.path.dirname(ref), exist_ok=True)
+        open(ref, "w").write(r.stdout.replace("module pc_ata_ide (", "module pc_ata_ide_ref (", 1))
+        run_cmd([
+            "verilator", "--cc", "--exe", "--build", "-j", "3", "-O3", "--x-assign", "unique", "--x-initial", "unique",
+            "-CFLAGS", "-O2 -std=c++17", "-Wno-fatal", "-Wno-lint", "-DSIMULATION", "--timescale-override", "1ns/1ps",
+            "--top-module", "atapi_wrap", "-Mdir", "sim/obj_atapi", "-o", "../tb_atapi", *rtl, ref, "sim/atapi_wrap.sv", "sim/tb_atapi.cpp",
+        ], label="build tb_atapi")
+    for a in (["1", "400", "0"], ["2", "400", "30"]):
+        run_cmd([exe, *a], must_contain="tb_atapi: PASS", label="[UT5d] tb_atapi " + " ".join(a))
+    with tempfile.TemporaryDirectory() as td:
+        discs = [os.path.join(td, n) for n in ("a.iso", "b.iso")]
+        for i, p in enumerate(discs):
+            with open(p, "wb") as f:
+                f.write(random.Random(i).randbytes(2048 * (1500 + 700 * i)))
+        run_cmd([exe, "3", "200", "30", *discs, sys.executable, "-B", "tools/ku5_atapi.py", "pipe"], must_contain="tb_atapi: PASS",
+                label="[UT5d] tb_atapi with tools/ku5_atapi.py")
+
+
 def unicorn_py():
     if importlib.util.find_spec("unicorn") is not None:
         return [sys.executable]
@@ -262,6 +292,7 @@ def main():
     ut5_udp_server()
     ut5b_pcf8563_rtc()
     ut5c_ata_ide()
+    ut5d_atapi()
     ut6_cpu_f0(require_build=args.with_cpu)
     print(f"\n=== ALL FAST MODULE UNIT TESTS PASSED ({time.time() - t0:.1f}s) ===")
 
