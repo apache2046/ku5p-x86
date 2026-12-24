@@ -180,7 +180,7 @@ static int t_full(int n) {
   const uint32_t a = 0xC000; int bad = 0, slow = 0; h.away = true;
   for (int i = 0; i < n; i++) { uint64_t t0 = t; if (!wr_now(a + i, pattern(i))) { std::printf("full: write %d of %d is not taken\n", i, n); bad++; break; } if (t - t0 > 60 * US) slow++; }
   wr(a + n, pattern(n)); if (finish(3 * RETRY)) { std::printf("full: a write more than the queue has places is taken\n"); bad++; }
-  h.away = false; if (!finish(20 * RETRY)) { std::printf("full: the last write never ends\n"); bad++; } guest_n++; if (!until([] { return d->q_tail == d->q_head; }, 40 * RETRY)) { std::printf("full: not all confirmed\n"); bad++; }
+  h.away = false; if (!finish(20 * RETRY)) { std::printf("full: the last write never ends\n"); bad++; } guest_n++; if (!until([] { return d->q_tail == d->q_head; }, 40 * RETRY + n * 10 * US)) { std::printf("full: not all confirmed\n"); bad++; }      // (a sector takes 4.7 us on the wire)
   int wrong = 0; for (int i = 0; i <= n; i++) if (img(a + i) != pattern(i)) wrong++; for (int i = 0; i <= n; i += 1 + n / 200) if (rd_now(a + i) != pattern(i)) wrong++;
   std::printf("full: %d writes without a host, %d of them slow, %d sectors wrong afterwards\n", n, slow, wrong); bad += wrong + slow; std::printf(bad ? "full: BUG\n" : "full: ok\n"); return bad;
 }
