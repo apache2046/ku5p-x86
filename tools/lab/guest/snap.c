@@ -2,8 +2,9 @@
    program and holds it while the host reads the memory (tools/lab/board/snap.py); then everything goes on. The state is a starting point for the RTL simulator (sim/snap_ckpt.py, sim/tb_ckpt.cpp).
 
    Stays resident: "start /m snap /t=40", then the program. A snapshot is taken <t> seconds after the start and when the hot key (Scroll Lock) is pressed; the machine then stops in the next timer
-   interrupt that meets an instruction of a program (ring 3, address in the range <eip>, 400000-7fffffff unless given) while no other interrupt is in service and the disk is idle. /any: anything in
-   ring 3 and V86 mode, for DOS programs; those with a DOS extender have to be started after SNAP. /n: ends after so many snapshots, /quit: after the timed ones.
+   interrupt that meets an instruction of a program (ring 3, address in the range <eip>, 400000-7fffffff unless given) while no other interrupt is in service and the disk is idle. /any: also V86 mode
+   and any address in ring 3, for DOS programs. That takes 16-bit parts of Windows, too: for a program with a DOS extender put its range behind /any (DOS/4GW: /any /eip=80000000-bfffffff), and start it
+   when SNAP is resident already, or its interrupt table does not lead here. /n: ends after so many snapshots, /quit: after the timed ones.
 
    How: the gate of the timer interrupt leads to the code below. (Windows 98 lets a program write the interrupt table. Every kind of virtual machine has its own copy: those that are there are all changed,
    a DOS extender gets a copy of a changed one.) Code and data are in 160 KB of memory from the VMM that never move, so the code can use page tables of its own, in which the first 128 MB of linear
