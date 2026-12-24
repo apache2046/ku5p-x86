@@ -558,7 +558,8 @@ module uop_cache #(
   assign f1_br_is_ind  = r_meta.br_is_ind;
   // The branch's address goes on through the hash functions to the block RAMs of the predictor in this clock. So the line holds its low bits, not an offset to
   // add; the upper part is that of the line or the next one. (Without a hit nobody looks at it.)
-  wire  [31:7]         f1_hi1 = f1_pc[31:7] + 25'd1;
+  // (dont_touch: synthesis made "the line or the next one" into one adder with br_cy as its carry input, behind the choice of the way)
+  (* dont_touch = "true" *) wire [31:7] f1_hi1 = f1_pc[31:7] + 25'd1;
   assign f1_br_pc      = {r_meta.br_cy ? f1_hi1 : f1_pc[31:7], r_meta.br_lo};
 `ifdef SIMULATION
   logic [31:0]         sim_br_pc [0:WAYS-1][0:UC_SETS-1];

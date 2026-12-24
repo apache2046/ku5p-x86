@@ -346,13 +346,13 @@
   "edits": [
    [
     "soc/vendor/s3/s3_accel.sv",
-    "if (!draw || op == 3'd1 && cmd[2] && sy == 0)",
-    "if (!draw || op == 3'd1 && cmd[3] && cmd[2] && sy == 0)"
+    "if (!draw || op_line && cmd[2] && sy == 0)",
+    "if (!draw || op_line && cmd[3] && cmd[2] && sy == 0)"
    ],
    [
     "soc/vendor/s3/s3_accel.sv",
-    "if (draw && !(op == 3'd1 && cmd[2] && sy == 0)) begin",
-    "if (draw && !(op == 3'd1 && cmd[3] && cmd[2] && sy == 0)) begin"
+    "if (draw && !(op_line && cmd[2] && sy == 0)) begin",
+    "if (draw && !(op_line && cmd[3] && cmd[2] && sy == 0)) begin"
    ]
   ]
  },
@@ -1158,6 +1158,21 @@
     "rtl/sys_unit.sv",
     "if (({m_lo_paddr_q[31:21], m_lo_paddr_q[20] && !a20m, m_lo_paddr_q[19:17]} == 15'h0005) || (m_lo_paddr_q[31:30] == 2'b11)) begin",
     "if (1'b0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "pushfd_does_not_wait",
+  "bug": "(planted) PUSHFD behind an older CLI, STI or POPF does not wait for the head of the ROB: it stores the old IF",
+  "fixed": "never there",
+  "tests": [
+   "test_w40_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "                (!iq_alu2[i].is_div || alu2_head_q[i]) &&\n",
+    ""
    ]
   ]
  }

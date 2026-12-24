@@ -1878,7 +1878,8 @@ module fetch_decode #(
         uc_c_jmp_fold <= uc_b_jmp_fold;
       end
 
-      if (uc_inval_any || uc_f2_valid || uc_bpu_override || (dec_want_uc && dec_pipe_empty)) begin
+      // (an override of the predictor in UC mode is a case of uc_f2_valid: naming it here led the predictor's late answer to 130 clock enables)
+      if (uc_inval_any || uc_f2_valid || (dec_want_uc && dec_pipe_empty)) begin
         uc_b_valid       <= 1'b0;
         uc_b_pend_commit <= 1'b0;
         uc_b_jmp_fold    <= 1'b0;
@@ -2294,6 +2295,9 @@ module fetch_decode #(
       uc_f2_br_is_ind     <= uc_f1_br_is_ind;
       uc_f2_br_pc         <= uc_f1_br_pc;
     end
+    // The address of an instruction whose prefixes are taken out alone. It is read only while 'active' is set, so it follows ibuf_pc until then and depends
+    // on nothing else (this last assignment counts, not the zeros above: they made a reset of the predictor's late redirect).
+    d1_pfx_acc_q.orig_pc <= d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc;
   end
 
   // Dedicated reset-free 4-bank 1R1W LUTRAM write block for Uop Queue (`uq_b0..b3`) + 4-bank `uq_meta_b0..b3`

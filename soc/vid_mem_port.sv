@@ -43,7 +43,7 @@ module vid_afifo #(
   assign empty = (rg == wg2);
   assign rd    = mem[rp[LD-1:0]];
   always_ff @(posedge wclk) begin
-    if (we) mem[wp[LD-1:0]] <= wd;
+    if (!full) mem[wp[LD-1:0]] <= wd;     // (the free entry takes whatever is there: nobody reads it before the pointer moves; 'we' comes late, to every bit)
     if (wrst) begin wp <= '0; wg <= '0; rg1 <= '0; rg2 <= '0; end
     else begin
       rg1 <= rg; rg2 <= rg1;
