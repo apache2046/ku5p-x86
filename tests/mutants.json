@@ -2088,5 +2088,30 @@
     "if (1'b0) begin"
    ]
   ]
+ },
+ {
+  "name": "fbstp_takes_a_bypass",
+  "bug": "FBSTP and FNSAVE read the x87 registers through the operand register of FP pipe 0 and took a result bus that was meant for the (younger) operation selected there",
+  "fixed": "int32",
+  "tests": [
+   "test_w45_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "(!sys_u_active_q && ld_fp_ok ",
+    "(ld_fp_ok "
+   ],
+   [
+    "rtl/ooo_backend.sv",
+    "(!sys_u_active_q && fp0_wb_ok && fp_wb0.fprd_en ",
+    "(fp0_wb_ok && fp_wb0.fprd_en "
+   ],
+   [
+    "rtl/ooo_backend.sv",
+    "(!sys_u_active_q && fp1_wb_ok && fp_wb1.fprd_en ",
+    "(fp1_wb_ok && fp_wb1.fprd_en "
+   ]
+  ]
  }
 ]

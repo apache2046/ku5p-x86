@@ -4952,9 +4952,10 @@ module ooo_backend #(
         logic [15:0] cw0;
         cw0 = rr_fpcw(pl_fp0.pfpcw_src);
         exf0_q.u       <= pl_fp0;
-        exf0_q.fa      <= (ld_fp_ok  && ld_fp_wb.fprd_en && (ld_fp_wb.fprd == pl_fp0.fprs1)) ? ld_fp_wb.fdata :
-                          (fp0_wb_ok && fp_wb0.fprd_en   && (fp_wb0.fprd   == pl_fp0.fprs1)) ? fp_wb0.fdata :
-                          (fp1_wb_ok && fp_wb1.fprd_en   && (fp_wb1.fprd   == pl_fp0.fprs1)) ? fp_wb1.fdata :
+        // (while the system unit reads the x87 registers through this port, fp_rd0_p is its register, not that of pl_fp0: no bypass then)
+        exf0_q.fa      <= (!sys_u_active_q && ld_fp_ok  && ld_fp_wb.fprd_en && (ld_fp_wb.fprd == pl_fp0.fprs1)) ? ld_fp_wb.fdata :
+                          (!sys_u_active_q && fp0_wb_ok && fp_wb0.fprd_en   && (fp_wb0.fprd   == pl_fp0.fprs1)) ? fp_wb0.fdata :
+                          (!sys_u_active_q && fp1_wb_ok && fp_wb1.fprd_en   && (fp_wb1.fprd   == pl_fp0.fprs1)) ? fp_wb1.fdata :
                           fp_rd0_v;
         exf0_q.fb      <= rr_fp(pl_fp0.fprs2);
         exf0_q.bypa    <= calc_byp_fp(pl_fp0.fprs1);
