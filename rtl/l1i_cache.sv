@@ -185,7 +185,13 @@ module l1i_cache (
   };
   wire [3:0] hit_w = r_val_q & tag_eq;
   wire any_hit      = |hit_w;
-  wire f2_snoop_hit = sn_s1_v_q && (sn_s1_idx_q == f2_idx) && (|(snoop_hit_w & hit_w));
+  // The line in F2 is being invalidated: tags and valid bits of both ports were read in the same clock, so for a hit it is enough to compare the two
+  // addresses, which are in flip-flops (the ways' compares behind the block RAMs came one after the other)
+  wire f2_snoop_hit = sn_s1_v_q && ({sn_s1_tag_q, sn_s1_idx_q} == f2_addr_q[31:5]);
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst && f2_req_q && !just_refilled && (state == IC_IDLE) && any_hit && (f2_snoop_hit != (sn_s1_v_q && (sn_s1_idx_q == f2_idx) && (|(snoop_hit_w & hit_w)))))
+    $fatal(1, "l1i_cache: snoop of line %h, fetch of %h", {sn_s1_tag_q, sn_s1_idx_q}, f2_addr_q[31:5]);
+`endif
   wire is_hit       = f2_req_q && any_hit && !f2_snoop_hit && (state == IC_IDLE);
 
   // Port-A BRAM read enable decoupled from f1_req (cuts u_bpu/d_override -> u_l1i/ENARDEN!)
