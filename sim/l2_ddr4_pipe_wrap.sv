@@ -132,15 +132,18 @@ module l2_ddr4_pipe_wrap (
   assign cpu_mem_rdata    = ram_pipe_en ? (rom_rd_pend_q ? rom_rdata_w : ram_rdata)
                                         : (line_is_ram   ? ram_rdata   : rom_rdata_w);
 
-  // (the video client is not used here)
-  logic         v_rst, vw_ready, vq_ready, vd_valid;
-  logic [255:0] vd_data;
+  // (the video client and the disk store are not used here)
+  logic         v_rst, vw_ready, vq_ready, vd_valid, k_ready, kd_valid;
+  logic [255:0] vd_data, kd_data;
   ku5p_ddr4_bridge u_bridge (
     .v_rst               (v_rst),
     .vw_ready            (vw_ready),
     .vq_ready            (vq_ready),
     .vd_valid            (vd_valid),
     .vd_data             (vd_data),
+    .k_ready             (k_ready),
+    .kd_valid            (kd_valid),
+    .kd_data             (kd_data),
     .soc_clk             (soc_clk),
     .soc_rst             (soc_rst),
     .ram_req             (ram_req),
