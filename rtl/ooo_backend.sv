@@ -25,6 +25,7 @@ module iq_age_pick #(
 ) (
   input  logic          clk,
   input  logic [N-1:0]  valid,
+  input  logic [N-1:0]  mw,           // slot of what comes out of a waiting room (older than the dispatch lanes)
   input  logic [N-1:0]  m0, m1, m2,   // slot targeted by dispatch lane 0 / 1 / 2 (lane 0 oldest)
   input  logic [N-1:0]  cand,
   output logic          v,
@@ -36,7 +37,7 @@ module iq_age_pick #(
   logic [N-1:0][N-1:0] old_q;
   logic [N-1:0]        tgt, gnt;
   always_comb begin
-    tgt = (m0 | m1 | m2) & ~valid;
+    tgt = (mw | m0 | m1 | m2) & ~valid;
     for (int i = 0; i < N; i++) begin
       gnt[i] = cand[i];
       for (int j = 0; j < N; j++) begin
@@ -68,11 +69,103 @@ module iq_age_pick #(
     for (int i = 0; i < N; i++) begin
       for (int j = 0; j < N; j++) begin
         if (j <= i)                old_q[i][j] <= 1'b0;
-        else if (tgt[i] && tgt[j]) old_q[i][j] <= m0[i] || (m1[i] && !m0[j]);
+        else if (tgt[i] && tgt[j]) old_q[i][j] <= mw[i] || (!mw[j] && (m0[i] || (m1[i] && !m0[j])));
         else if (tgt[i])           old_q[i][j] <= 1'b0;
         else if (tgt[j])           old_q[i][j] <= 1'b1;
       end
     end
+  end
+endmodule
+
+// ----------------------------------------------------------------------------
+// iq_wait_ctl — waiting room in front of an issue queue: positions, level, and the way that new micro-ops take
+//   Direct: from dispatch into the queue, up to 3 a clock, as long as there are free entries. The first free entry belongs to the oldest one in the waiting room, if
+//   there is one; so what comes later may stand in the queue earlier, but never without the other one getting in as well, and an old one cannot be locked out.
+//   If there is no entry for it, one a clock goes into the waiting room (a RAM of the caller). So a full queue does not hold up what stands behind it in the
+//   program, above all the loads; only the entries of the queue are compared with results and chosen from. How many micro-ops may come (cap) is in flip-flops:
+//   counted without the entry that becomes free in the same clock, and not dependent on the queue in the clock of the dispatch.
+//   pos counts all micro-ops that ever came into the room, modulo 2^PB. A branch keeps the position behind it; a misprediction cuts the room off there, or at
+//   the head if the queue has taken more than that already.
+// ----------------------------------------------------------------------------
+module iq_wait_ctl #(
+  parameter int AW = 4,                  // the room has 2^AW places
+  parameter int PB = 7                   // one bit more than a ROB index: so far behind the head a branch may lie
+) (
+  input  logic          clk,
+  input  logic          rst,
+  input  logic [3:0]    free,            // free entries of the queue
+  input  logic [1:0]    cum [0:2],       // micro-ops for this queue in the dispatch lanes 0..k
+  input  logic [1:0]    cnt,             // accepted lanes
+  input  logic          fl,              // flush: all, or what came behind fl_pos (dispatch accepts nothing in this clock)
+  input  logic          fl_all,
+  input  logic [PB-1:0] fl_pos,
+  output logic [1:0]    cap,             // so many may come in this clock
+  output logic          direct,          // ... into the queue; otherwise into the room
+  output logic          some,            // somebody waits: the first free entry is for him
+  output logic          push,            // one comes into the room, at the place pos
+  output logic          xfer,            // the oldest one leaves the room, for the first free entry
+  output logic [PB-1:0] pos,
+  output logic [AW-1:0] ra               // place of the oldest one
+);
+  logic [PB-1:0] head_q;
+  logic [AW:0]   lvl_q;
+  wire           many = (lvl_q > (AW+1)'(1));
+  wire  [1:0]    n    = (cnt == 2'd0) ? 2'd0 : cum[cnt - 2'd1];
+  wire  [PB-1:0] back = fl_pos - head_q; // what stays after a flush; negative: nothing
+  // Entries for the direct way in the next clock: the free ones without the one that somebody takes out of the room now and the one for the next in the room
+  // (at least 1..6: ge), less what comes in this clock (known late: it only selects)
+  logic [6:1]    ge;
+  logic [1:0]    less;
+  logic          wait_n;                 // somebody will wait in the next clock
+  logic [2:0]    dc;                     // at least 1, 2, 3 for dispatch
+  always_comb begin
+    for (int i = 1; i < 7; i++) ge[i] = free >= (4'(i) + {3'd0, some} + {3'd0, many});
+    push   = !direct && (n != 2'd0);
+    wait_n = many || push || (some && (free == 4'd0));
+    less   = direct ? n : {1'b0, push && !many};
+    for (int i = 0; i < 3; i++) begin
+      case (less)
+        2'd0:    dc[i] = ge[i + 1];
+        2'd1:    dc[i] = ge[i + 2];
+        2'd2:    dc[i] = ge[i + 3];
+        default: dc[i] = ge[i + 4];
+      endcase
+    end
+  end
+  assign xfer = some && (free != 4'd0) && !fl;
+  assign ra   = head_q[AW-1:0];
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      head_q <= '0;
+      pos    <= '0;
+      lvl_q  <= '0;
+      some   <= 1'b0;
+      direct <= 1'b0;
+      cap    <= 2'd0;
+    end else if (fl) begin
+      pos    <= (fl_all || back[PB-1]) ? head_q : fl_pos;
+      lvl_q  <= (fl_all || back[PB-1]) ? '0     : back[AW:0];
+      some   <= !(fl_all || back[PB-1]) && (back[AW:0] != '0);
+      direct <= 1'b0;
+      cap    <= 2'd0;
+    end else begin
+      if (push) pos    <= pos + 1'b1;
+      if (xfer) head_q <= head_q + 1'b1;
+      lvl_q  <= lvl_q + (AW+1)'(push) - (AW+1)'(xfer);
+      some   <= wait_n;
+      direct <= dc[0];
+      cap    <= (dc[2] && !wait_n) ? 2'd3 : dc[1] ? 2'd2 : {1'b0, dc[0] || (lvl_q < (AW+1)'((1 << AW) - 1))};
+    end
+`ifdef SIMULATION
+    if (!rst) begin
+      if (n > cap)                                   $fatal(1, "waiting room: %0d micro-ops come, %0d may", n, cap);
+      if (direct && ({2'd0, cap} + {3'd0, some} > free)) $fatal(1, "waiting room: %0d direct, somebody waits: %b, %0d free entries", cap, some, free);
+      if (some != (lvl_q != '0))                     $fatal(1, "waiting room: level %0d, somebody waits: %b", lvl_q, some);
+      if (pos != (head_q + PB'(lvl_q)))              $fatal(1, "waiting room: level %0d, positions %0d and %0d", lvl_q, head_q, pos);
+      if (lvl_q > (AW+1)'(1 << AW))                  $fatal(1, "waiting room: overflow");
+      if (fl && !fl_all && !back[PB-1] && (back > PB'(lvl_q))) $fatal(1, "waiting room: a flush to position %0d behind the end", fl_pos);
+    end
+`endif
   end
 endmodule
 
@@ -645,6 +738,8 @@ module ooo_backend #(
     logic [FPCW_BITS:0]                fpcw_fl_head;
     logic [LQ_PB-1:0]                  lq_tail;
     logic [SQ_BITS:0]                  sq_tail;
+    logic [ROB_BITS:0]                 wf0_pos;  // waiting rooms of the FP queues: position behind the branch
+    logic [ROB_BITS:0]                 wf1_pos;
   } ckpt_t;
 
   localparam int CKPT_W = $bits(ckpt_t);
@@ -807,8 +902,8 @@ module ooo_backend #(
     logic     spec_int;
     logic     g2_int;
     logic     rdy_cw;  // renamed FPCW readiness (replaces serializing wait_fldcw!)
-    logic [1:0] ln;    // dispatch lane it came from: the payload bank
-    logic     nw;      // dispatched in the last cycle: late_*[ln] applies
+    logic [1:0] ln;    // dispatch lane it came from, 3 = waiting room: the payload bank
+    logic     nw;      // came in the last cycle: lf*_*[ln] applies
     logic     is_ds;
     logic     is_pks;  // IQ_FP1: PACK whose result goes into the store queue
   } iq_fp_t;
@@ -2333,8 +2428,8 @@ module ooo_backend #(
   (* ram_style = "distributed" *) logic [IQ_PLW-1:0] iqp_alu2_0 [0:7], iqp_alu2_1 [0:7], iqp_alu2_2 [0:7];
   (* ram_style = "distributed" *) logic [IQ_PLW-1:0] iqp_ld_0 [0:7], iqp_ld_1 [0:7], iqp_ld_2 [0:7];
   (* ram_style = "distributed" *) logic [IQ_PLW-1:0] iqp_st_0 [0:7], iqp_st_1 [0:7], iqp_st_2 [0:7];
-  (* ram_style = "distributed" *) logic [IQ_PLW-1:0] iqp_fp0_0 [0:7], iqp_fp0_1 [0:7], iqp_fp0_2 [0:7];
-  (* ram_style = "distributed" *) logic [IQ_PLW-1:0] iqp_fp1_0 [0:7], iqp_fp1_1 [0:7], iqp_fp1_2 [0:7];
+  (* ram_style = "distributed" *) logic [IQ_PLW-1:0] iqp_fp0_0 [0:7], iqp_fp0_1 [0:7], iqp_fp0_2 [0:7], iqp_fp0_3 [0:7];
+  (* ram_style = "distributed" *) logic [IQ_PLW-1:0] iqp_fp1_0 [0:7], iqp_fp1_1 [0:7], iqp_fp1_2 [0:7], iqp_fp1_3 [0:7];
 `ifdef SIMULATION
   initial for (int i = 0; i < 8; i++) begin
     iqp_alu0_0[i] = '0; iqp_alu0_1[i] = '0; iqp_alu0_2[i] = '0;
@@ -2342,10 +2437,26 @@ module ooo_backend #(
     iqp_alu2_0[i] = '0; iqp_alu2_1[i] = '0; iqp_alu2_2[i] = '0;
     iqp_ld_0[i] = '0; iqp_ld_1[i] = '0; iqp_ld_2[i] = '0;
     iqp_st_0[i] = '0; iqp_st_1[i] = '0; iqp_st_2[i] = '0;
-    iqp_fp0_0[i] = '0; iqp_fp0_1[i] = '0; iqp_fp0_2[i] = '0;
-    iqp_fp1_0[i] = '0; iqp_fp1_1[i] = '0; iqp_fp1_2[i] = '0;
+    iqp_fp0_0[i] = '0; iqp_fp0_1[i] = '0; iqp_fp0_2[i] = '0; iqp_fp0_3[i] = '0;
+    iqp_fp1_0[i] = '0; iqp_fp1_1[i] = '0; iqp_fp1_2[i] = '0; iqp_fp1_3[i] = '0;
   end
 `endif
+  // Waiting rooms of the two FP queues (iq_wait_ctl). Most of what stood in these queues waited for operands while they held up the dispatch
+  localparam int unsigned WF_AW = 4;
+  (* ram_style = "distributed" *) logic [IQ_PLW+4:0] iqw_fp0 [0:(1<<WF_AW)-1], iqw_fp1 [0:(1<<WF_AW)-1];
+`ifdef SIMULATION
+  initial for (int i = 0; i < (1 << WF_AW); i++) begin iqw_fp0[i] = '0; iqw_fp1[i] = '0; end
+`endif
+  logic [1:0]       iqf0_cap, iqf1_cap;
+  logic             wf0_dir, wf1_dir, wf0_some, wf1_some, wf0_push, wf1_push, wf0_x, wf1_x;
+  logic [ROB_BITS:0] wf0_pos, wf1_pos;
+  logic [WF_AW-1:0] wf0_ra, wf1_ra;
+  logic             wf0_adj_q, wf1_adj_q;        // what came last stands behind the branch of the same clock
+  ren_uop_t         wf0_u, wf1_u;                // the oldest one, and which of its operands (control word, integer, condition code, B, A) were ready at the dispatch
+  logic [4:0]       wf0_rdy, wf1_rdy;
+  assign {wf0_rdy, wf0_u} = iqw_fp0[wf0_ra];
+  assign {wf1_rdy, wf1_u} = iqw_fp1[wf1_ra];
+
   ren_uop_t pl_alu0, pl_alu1, pl_alu2, pl_ld, pl_st, pl_fp0, pl_fp1;
   always_comb begin
     pl_alu0 = ren_uop_t'(iq_alu0[sel0_i].ln[1] ? iqp_alu0_2[sel0_i] : iq_alu0[sel0_i].ln[0] ? iqp_alu0_1[sel0_i] : iqp_alu0_0[sel0_i]);
@@ -2396,7 +2507,8 @@ module ooo_backend #(
     pl_st.prs2 = iq_st[sel_st_i].u.prs2;
     pl_st.pfpcw_src = iq_st[sel_st_i].u.pfpcw_src;
     pl_st.rob_idx = iq_st[sel_st_i].u.rob_idx;
-    pl_fp0 = ren_uop_t'(iq_fp0[self0_i].ln[1] ? iqp_fp0_2[self0_i] : iq_fp0[self0_i].ln[0] ? iqp_fp0_1[self0_i] : iqp_fp0_0[self0_i]);
+    pl_fp0 = ren_uop_t'(iq_fp0[self0_i].ln[1] ? (iq_fp0[self0_i].ln[0] ? iqp_fp0_3[self0_i] : iqp_fp0_2[self0_i])
+                                                     : (iq_fp0[self0_i].ln[0] ? iqp_fp0_1[self0_i] : iqp_fp0_0[self0_i]));
     pl_fp0.fprs1 = iq_fp0[self0_i].u.fprs1;
     pl_fp0.fprs2 = iq_fp0[self0_i].u.fprs2;
     pl_fp0.fpcc_src = iq_fp0[self0_i].u.fpcc_src;
@@ -2404,7 +2516,8 @@ module ooo_backend #(
     pl_fp0.pfpcw_src = iq_fp0[self0_i].u.pfpcw_src;
     pl_fp0.rob_idx = iq_fp0[self0_i].u.rob_idx;
     pl_fp0.prd_en = iq_fp0[self0_i].u.prd_en;
-    pl_fp1 = ren_uop_t'(iq_fp1[self1_i].ln[1] ? iqp_fp1_2[self1_i] : iq_fp1[self1_i].ln[0] ? iqp_fp1_1[self1_i] : iqp_fp1_0[self1_i]);
+    pl_fp1 = ren_uop_t'(iq_fp1[self1_i].ln[1] ? (iq_fp1[self1_i].ln[0] ? iqp_fp1_3[self1_i] : iqp_fp1_2[self1_i])
+                                                     : (iq_fp1[self1_i].ln[0] ? iqp_fp1_1[self1_i] : iqp_fp1_0[self1_i]));
     pl_fp1.fprs1 = iq_fp1[self1_i].u.fprs1;
     pl_fp1.fprs2 = iq_fp1[self1_i].u.fprs2;
     pl_fp1.pfpcw_src = iq_fp1[self1_i].u.pfpcw_src;
@@ -2594,6 +2707,20 @@ module ooo_backend #(
       late_fb[k] = fp_ready[lt_fb_q[k]];
       late_cc[k] = fpcc_ready[lt_cc_q[k]];
     end
+  // The same for the FP queues, with a fourth place for what came out of the waiting room (it has not been looked up before)
+  logic [FPRF_BITS-1:0] wt0_fa_q, wt0_fb_q, wt1_fa_q, wt1_fb_q;
+  logic [FPCC_BITS-1:0] wt0_cc_q;
+  logic [PRF_BITS-1:0]  wt0_p1_q;
+  always_ff @(posedge clk) begin
+    wt0_fa_q <= wf0_u.fprs1; wt0_fb_q <= wf0_u.fprs2; wt0_cc_q <= wf0_u.fpcc_src; wt0_p1_q <= wf0_u.prs1;
+    wt1_fa_q <= wf1_u.fprs1; wt1_fb_q <= wf1_u.fprs2;
+  end
+  wire [3:0] lf0_fa = {fp_ready[wt0_fa_q], late_fa};
+  wire [3:0] lf0_fb = {fp_ready[wt0_fb_q], late_fb};
+  wire [3:0] lf0_cc = {fpcc_ready[wt0_cc_q], late_cc};
+  wire [3:0] lf0_r1 = {int_spec_ready[wt0_p1_q] || exw_int(wt0_p1_q), late_r1};
+  wire [3:0] lf1_fa = {fp_ready[wt1_fa_q], late_fa};
+  wire [3:0] lf1_fb = {fp_ready[wt1_fb_q], late_fb};
 
   wire ex2_cw_wake = ex2_will_wb && ex2_q.u.writes_fpcw;
   // Wake-up of waiting entries by broadcast (a result that was there before the dispatch is seen by fpcw_is_ready_disp / seg_rdy_c)
@@ -2780,6 +2907,19 @@ module ooo_backend #(
   logic [23:0] tg_f0, tg_f1;
   logic [7:0]  vv_alu0, vv_alu1, vv_alu2, vv_ld, vv_st;
   logic [IQ_FP_SZ-1:0] vv_f0, vv_f1;
+  wire [2:0] fp0_ln = {(p_route[2] == 3'd3), (p_route[1] == 3'd3), (p_route[0] == 3'd3)};     // lanes with a micro-op for FP pipe 0 / 1
+  wire [2:0] fp1_ln = {(p_route[2] == 3'd7), (p_route[1] == 3'd7), (p_route[0] == 3'd7)};
+  wire [1:0] wl0    = fp0_ln[0] ? 2'd0 : fp0_ln[1] ? 2'd1 : 2'd2;      // ... the first of them: the one that goes into the waiting room
+  wire [1:0] wl1    = fp1_ln[0] ? 2'd0 : fp1_ln[1] ? 2'd1 : 2'd2;
+  logic [2:0] iqf0_dslot [0:2], iqf1_dslot [0:2];                      // free entries for the lanes: without the one for the waiting room
+  always_comb begin
+    iqf0_dslot[0] = wf0_some ? iqf0_fslot[1] : iqf0_fslot[0];
+    iqf0_dslot[1] = wf0_some ? iqf0_fslot[2] : iqf0_fslot[1];
+    iqf0_dslot[2] = iqf0_fslot[2];
+    iqf1_dslot[0] = wf1_some ? iqf1_fslot[1] : iqf1_fslot[0];
+    iqf1_dslot[1] = wf1_some ? iqf1_fslot[2] : iqf1_fslot[1];
+    iqf1_dslot[2] = iqf1_fslot[2];
+  end
   always_comb begin
     logic [2:0] r0, r1, r2, rl, rs, rf0, rf1;
     for (int k = 0; k < 3; k++) begin
@@ -2788,16 +2928,16 @@ module ooo_backend #(
       r2[k]  = (p_route[k] == 3'd6);
       rl[k]  = (p_route[k] == 3'd2);
       rs[k]  = (p_route[k] == 3'd5);
-      rf0[k] = (p_route[k] == 3'd3);
-      rf1[k] = (p_route[k] == 3'd7);
+      rf0[k] = fp0_ln[k];
+      rf1[k] = fp1_ln[k];
     end
     tg_alu0 = slot_tgt8(r0, iq0_fslot[0], iq0_fslot[1], iq0_fslot[2]);
     tg_alu1 = slot_tgt8(r1, iq1_fslot[0], iq1_fslot[1], iq1_fslot[2]);
     tg_alu2 = slot_tgt8(r2, iq2_fslot[0], iq2_fslot[1], iq2_fslot[2]);
     tg_ld   = slot_tgt8(rl, iql_fslot[0], iql_fslot[1], iql_fslot[2]);
     tg_st   = slot_tgt8(rs, iqs_fslot[0], iqs_fslot[1], iqs_fslot[2]);
-    tg_f0   = slot_tgt8(rf0, iqf0_fslot[0], iqf0_fslot[1], iqf0_fslot[2]);
-    tg_f1   = slot_tgt8(rf1, iqf1_fslot[0], iqf1_fslot[1], iqf1_fslot[2]);
+    tg_f0   = slot_tgt8(rf0, iqf0_dslot[0], iqf0_dslot[1], iqf0_dslot[2]);
+    tg_f1   = slot_tgt8(rf1, iqf1_dslot[0], iqf1_dslot[1], iqf1_dslot[2]);
     for (int i = 0; i < 8; i++) begin
       vv_alu0[i] = iq_alu0[i].valid; vv_alu1[i] = iq_alu1[i].valid; vv_alu2[i] = iq_alu2[i].valid;
       vv_ld[i]   = iq_ld[i].valid;   vv_st[i]   = iq_st[i].valid;
@@ -2811,16 +2951,16 @@ module ooo_backend #(
     sn_alu2 = slot_num8(r2, iq2_fslot[0], iq2_fslot[1], iq2_fslot[2]);
     sn_ld = slot_num8(rl, iql_fslot[0], iql_fslot[1], iql_fslot[2]);
     sn_st = slot_num8(rs, iqs_fslot[0], iqs_fslot[1], iqs_fslot[2]);
-    sn_fp0 = slot_num8(rf0, iqf0_fslot[0], iqf0_fslot[1], iqf0_fslot[2]);
-    sn_fp1 = slot_num8(rf1, iqf1_fslot[0], iqf1_fslot[1], iqf1_fslot[2]);
+    sn_fp0 = slot_num8(rf0, iqf0_dslot[0], iqf0_dslot[1], iqf0_dslot[2]);
+    sn_fp1 = slot_num8(rf1, iqf1_dslot[0], iqf1_dslot[1], iqf1_dslot[2]);
     for (int k = 0; k < 3; k++) begin
       pw_alu0[k] = |(tg_alu0[8*k +: 8] & ~vv_alu0);
       pw_alu1[k] = |(tg_alu1[8*k +: 8] & ~vv_alu1);
       pw_alu2[k] = |(tg_alu2[8*k +: 8] & ~vv_alu2);
       pw_ld[k] = |(tg_ld[8*k +: 8] & ~vv_ld);
       pw_st[k] = |(tg_st[8*k +: 8] & ~vv_st);
-      pw_fp0[k] = |(tg_f0[8*k +: 8] & ~vv_f0);
-      pw_fp1[k] = |(tg_f1[8*k +: 8] & ~vv_f1);
+      pw_fp0[k] = wf0_dir && (|(tg_f0[8*k +: 8] & ~vv_f0));
+      pw_fp1[k] = wf1_dir && (|(tg_f1[8*k +: 8] & ~vv_f1));
     end
   end
   wire [7:0] unused_so_alu0, unused_sn_alu0;
@@ -2829,13 +2969,13 @@ module ooo_backend #(
   wire [7:0] unused_so_st, unused_sn_st;
   wire [IQ_FP_SZ-1:0] unused_so_f0, unused_sn_f0;
   wire [IQ_FP_SZ-1:0] unused_so_f1, unused_sn_f1;
-  iq_age_pick #(.N(8), .IB(3)) u_age_alu0 (.clk(clk), .valid(vv_alu0), .m0(tg_alu0[7:0]), .m1(tg_alu0[15:8]), .m2(tg_alu0[23:16]), .cand(alu0_cand), .v(pk_alu0_v), .idx(pk_alu0_i), .ser(8'(0)), .ser_old(unused_so_alu0), .ser_nxt(unused_sn_alu0));
-  iq_age_pick #(.N(8), .IB(3)) u_age_alu1 (.clk(clk), .valid(vv_alu1), .m0(tg_alu1[7:0]), .m1(tg_alu1[15:8]), .m2(tg_alu1[23:16]), .cand(alu1_cand), .v(pk_alu1_v), .idx(pk_alu1_i), .ser(alu1_div_w), .ser_old(alu1_div_old), .ser_nxt(alu1_div_nxt));
-  iq_age_pick #(.N(8), .IB(3)) u_age_alu2 (.clk(clk), .valid(vv_alu2), .m0(tg_alu2[7:0]), .m1(tg_alu2[15:8]), .m2(tg_alu2[23:16]), .cand(alu2_cand), .v(pk_alu2_v), .idx(pk_alu2_i), .ser(8'(0)), .ser_old(unused_so_alu2), .ser_nxt(unused_sn_alu2));
-  iq_age_pick #(.N(8), .IB(3)) u_age_ld   (.clk(clk), .valid(vv_ld),   .m0(tg_ld[7:0]),   .m1(tg_ld[15:8]),   .m2(tg_ld[23:16]),   .cand(ld_cand),   .v(pk_ld_v),   .idx(pk_ld_i), .ser(8'(0)), .ser_old(unused_so_ld), .ser_nxt(unused_sn_ld));
-  iq_age_pick #(.N(8), .IB(3)) u_age_st   (.clk(clk), .valid(vv_st),   .m0(tg_st[7:0]),   .m1(tg_st[15:8]),   .m2(tg_st[23:16]),   .cand(st_cand),   .v(pk_st_v),   .idx(pk_st_i), .ser(8'(0)), .ser_old(unused_so_st), .ser_nxt(unused_sn_st));
-  iq_age_pick #(.N(IQ_FP_SZ), .IB(3)) u_age_f0 (.clk(clk), .valid(vv_f0), .m0(tg_f0[7:0]), .m1(tg_f0[15:8]), .m2(tg_f0[23:16]), .cand(fp0_cand), .v(pk_f0_v), .idx(pk_f0_i), .ser(IQ_FP_SZ'(0)), .ser_old(unused_so_f0), .ser_nxt(unused_sn_f0));
-  iq_age_pick #(.N(IQ_FP_SZ), .IB(3)) u_age_f1 (.clk(clk), .valid(vv_f1), .m0(tg_f1[7:0]), .m1(tg_f1[15:8]), .m2(tg_f1[23:16]), .cand(fp1_cand), .v(pk_f1_v), .idx(pk_f1_i), .ser(IQ_FP_SZ'(0)), .ser_old(unused_so_f1), .ser_nxt(unused_sn_f1));
+  iq_age_pick #(.N(8), .IB(3)) u_age_alu0 (.clk(clk), .valid(vv_alu0), .mw(8'd0), .m0(tg_alu0[7:0]), .m1(tg_alu0[15:8]), .m2(tg_alu0[23:16]), .cand(alu0_cand), .v(pk_alu0_v), .idx(pk_alu0_i), .ser(8'(0)), .ser_old(unused_so_alu0), .ser_nxt(unused_sn_alu0));
+  iq_age_pick #(.N(8), .IB(3)) u_age_alu1 (.clk(clk), .valid(vv_alu1), .mw(8'd0), .m0(tg_alu1[7:0]), .m1(tg_alu1[15:8]), .m2(tg_alu1[23:16]), .cand(alu1_cand), .v(pk_alu1_v), .idx(pk_alu1_i), .ser(alu1_div_w), .ser_old(alu1_div_old), .ser_nxt(alu1_div_nxt));
+  iq_age_pick #(.N(8), .IB(3)) u_age_alu2 (.clk(clk), .valid(vv_alu2), .mw(8'd0), .m0(tg_alu2[7:0]), .m1(tg_alu2[15:8]), .m2(tg_alu2[23:16]), .cand(alu2_cand), .v(pk_alu2_v), .idx(pk_alu2_i), .ser(8'(0)), .ser_old(unused_so_alu2), .ser_nxt(unused_sn_alu2));
+  iq_age_pick #(.N(8), .IB(3)) u_age_ld   (.clk(clk), .valid(vv_ld),   .mw(8'd0), .m0(tg_ld[7:0]),   .m1(tg_ld[15:8]),   .m2(tg_ld[23:16]),   .cand(ld_cand),   .v(pk_ld_v),   .idx(pk_ld_i), .ser(8'(0)), .ser_old(unused_so_ld), .ser_nxt(unused_sn_ld));
+  iq_age_pick #(.N(8), .IB(3)) u_age_st   (.clk(clk), .valid(vv_st),   .mw(8'd0), .m0(tg_st[7:0]),   .m1(tg_st[15:8]),   .m2(tg_st[23:16]),   .cand(st_cand),   .v(pk_st_v),   .idx(pk_st_i), .ser(8'(0)), .ser_old(unused_so_st), .ser_nxt(unused_sn_st));
+  iq_age_pick #(.N(IQ_FP_SZ), .IB(3)) u_age_f0 (.clk(clk), .valid(vv_f0), .mw(8'(wf0_some) << iqf0_fslot[0]), .m0(tg_f0[7:0]), .m1(tg_f0[15:8]), .m2(tg_f0[23:16]), .cand(fp0_cand), .v(pk_f0_v), .idx(pk_f0_i), .ser(IQ_FP_SZ'(0)), .ser_old(unused_so_f0), .ser_nxt(unused_sn_f0));
+  iq_age_pick #(.N(IQ_FP_SZ), .IB(3)) u_age_f1 (.clk(clk), .valid(vv_f1), .mw(8'(wf1_some) << iqf1_fslot[0]), .m0(tg_f1[7:0]), .m1(tg_f1[15:8]), .m2(tg_f1[23:16]), .cand(fp1_cand), .v(pk_f1_v), .idx(pk_f1_i), .ser(IQ_FP_SZ'(0)), .ser_old(unused_so_f1), .ser_nxt(unused_sn_f1));
 
   // Which entries of IQ_ALU1 have to wait in the next clock because they are of the divider's class: an older one of the class is still waiting, a DIV_PREP is
   // just writing the high half, or the unit is busy and is needed. Ready in flip-flops, as the choice of the entry is the start of the longest way of the
@@ -2904,8 +3044,16 @@ module ooo_backend #(
   wire [1:0] iq2_cap    = (|iq2_free[3:2])               ? 2'd3 : iq2_free[1:0];
   wire [1:0] iql_cap    = (|iql_free[3:2])               ? 2'd3 : iql_free[1:0];
   wire [1:0] iqs_cap    = (|iqs_free[3:2])               ? 2'd3 : iqs_free[1:0];
-  wire [1:0] iqf0_cap   = (iqf0_free[3] || iqf0_free[2]) ? 2'd3 : iqf0_free[1:0];
-  wire [1:0] iqf1_cap   = (iqf1_free[3] || iqf1_free[2]) ? 2'd3 : iqf1_free[1:0];
+  iq_wait_ctl #(.AW(WF_AW), .PB(ROB_BITS+1)) u_wf0 (.clk(clk), .rst(rst), .free(iqf0_free), .cum(cum_iqf0), .cnt(disp_cnt), .fl(do_flush), .fl_all(smc_flush_q),
+    .fl_pos(flush_ckpt_rd.wf0_pos), .cap(iqf0_cap), .direct(wf0_dir), .some(wf0_some), .push(wf0_push), .xfer(wf0_x), .pos(wf0_pos), .ra(wf0_ra));
+  iq_wait_ctl #(.AW(WF_AW), .PB(ROB_BITS+1)) u_wf1 (.clk(clk), .rst(rst), .free(iqf1_free), .cum(cum_iqf1), .cnt(disp_cnt), .fl(do_flush), .fl_all(smc_flush_q),
+    .fl_pos(flush_ckpt_rd.wf1_pos), .cap(iqf1_cap), .direct(wf1_dir), .some(wf1_some), .push(wf1_push), .xfer(wf1_x), .pos(wf1_pos), .ra(wf1_ra));
+  // A checkpoint is written one clock after the dispatch: the position is then the one behind the whole group
+  wire [1:0] ckpt_ln = p_ckpt[0] ? 2'd0 : p_ckpt[1] ? 2'd1 : 2'd2;
+  always_ff @(posedge clk) begin
+    wf0_adj_q <= wf0_push && (cum_iqf0[ckpt_ln] == 2'd0);
+    wf1_adj_q <= wf1_push && (cum_iqf1[ckpt_ln] == 2'd0);
+  end
 
   always_comb begin
     for (int k = 0; k < 3; k++) begin
@@ -3629,6 +3777,24 @@ module ooo_backend #(
     if (agu_st_exc_v_q && agu_st_exc_tlb_q && !(do_flush && rob_fl(flush_rng, agu_st_exc_rob_q)))
       rob_mmu_st_va[agu_st_exc_rob_q] <= agu_st_exc_va_q;
   end
+
+  // What may come into the FP queues: the dispatch lanes, and as number 3 the oldest one of the waiting room. Its operands are ready if they were at the dispatch, or
+  // else looked up in the next clock (lf*_*); only the control word, which has no such second look, is looked up here
+  ren_uop_t  nf0_u [0:3], nf1_u [0:3];
+  always_comb begin
+    for (int k = 0; k < 3; k++) begin nf0_u[k] = disp_u[k]; nf1_u[k] = disp_u[k]; end
+    nf0_u[3] = wf0_u;
+    nf1_u[3] = wf1_u;
+  end
+  wire [3:0] nf0_fa = {wf0_rdy[0], disp_rfa_ok};
+  wire [3:0] nf0_fb = {wf0_rdy[1], disp_rfb_ok};
+  wire [3:0] nf0_cc = {wf0_rdy[2], disp_rcc_ok};
+  wire [3:0] nf0_r1 = {wf0_rdy[3], disp_r1_ok | disp_s1_spec};
+  wire [3:0] nf0_s1 = {1'b0,       disp_s1_spec};
+  wire [3:0] nf0_cw = {wf0_rdy[4] || fpcw_is_ready_disp(wf0_u.pfpcw_src), disp_rcw_ok};
+  wire [3:0] nf1_fa = {wf1_rdy[0], disp_rfa_ok};
+  wire [3:0] nf1_fb = {wf1_rdy[1], disp_rfb_ok};
+  wire [3:0] nf1_cw = {wf1_rdy[4] || fpcw_is_ready_disp(wf1_u.pfpcw_src), disp_rcw_ok};
 
   // --------------------------------------------------------------------------
   // 12. Sequential State Updates
@@ -5236,7 +5402,7 @@ module ooo_backend #(
             if (iq_fp0[i].spec_fa) begin
               if (!ld_fpw_ok) iq_fp0[i].rdy_fa <= 1'b0;
             end else if (!iq_fp0[i].rdy_fa) begin
-              if (fp_is_ready(iq_fp0[i].u.fprs1) || (iq_fp0[i].nw && late_fa[iq_fp0[i].ln])) iq_fp0[i].rdy_fa <= 1'b1;
+              if (fp_is_ready(iq_fp0[i].u.fprs1) || (iq_fp0[i].nw && lf0_fa[iq_fp0[i].ln])) iq_fp0[i].rdy_fa <= 1'b1;
               else if (ld_fpw_v && (ld_fpw_fprd == iq_fp0[i].u.fprs1)) begin
                 iq_fp0[i].rdy_fa <= 1'b1; iq_fp0[i].spec_fa <= 1'b1;
               end
@@ -5245,12 +5411,12 @@ module ooo_backend #(
             if (iq_fp0[i].spec_fb) begin
               if (!ld_fpw_ok) iq_fp0[i].rdy_fb <= 1'b0;
             end else if (!iq_fp0[i].rdy_fb) begin
-              if (fp_is_ready(iq_fp0[i].u.fprs2) || (iq_fp0[i].nw && late_fb[iq_fp0[i].ln])) iq_fp0[i].rdy_fb <= 1'b1;
+              if (fp_is_ready(iq_fp0[i].u.fprs2) || (iq_fp0[i].nw && lf0_fb[iq_fp0[i].ln])) iq_fp0[i].rdy_fb <= 1'b1;
               else if (ld_fpw_v && (ld_fpw_fprd == iq_fp0[i].u.fprs2)) begin
                 iq_fp0[i].rdy_fb <= 1'b1; iq_fp0[i].spec_fb <= 1'b1;
               end
             end
-            if (!iq_fp0[i].rdy_cc && (fpcc_is_ready(iq_fp0[i].u.fpcc_src) || (iq_fp0[i].nw && late_cc[iq_fp0[i].ln]))) iq_fp0[i].rdy_cc <= 1'b1;
+            if (!iq_fp0[i].rdy_cc && (fpcc_is_ready(iq_fp0[i].u.fpcc_src) || (iq_fp0[i].nw && lf0_cc[iq_fp0[i].ln]))) iq_fp0[i].rdy_cc <= 1'b1;
             if (iq_fp0[i].spec_int) begin
               iq_fp0[i].spec_int <= 1'b0;
               if (ld_s1_cancel) iq_fp0[i].rdy_int <= 1'b0;
@@ -5258,7 +5424,7 @@ module ooo_backend #(
               iq_fp0[i].g2_int <= 1'b0;
               if (ld_s2_cancel_q[5]) iq_fp0[i].rdy_int <= 1'b0;
             end else if (!iq_fp0[i].rdy_int) begin
-              if ((int_is_ready(iq_fp0[i].u.prs1) || (iq_fp0[i].nw && late_r1[iq_fp0[i].ln]))) iq_fp0[i].rdy_int <= 1'b1;
+              if ((int_is_ready(iq_fp0[i].u.prs1) || (iq_fp0[i].nw && lf0_r1[iq_fp0[i].ln]))) iq_fp0[i].rdy_int <= 1'b1;
               else if (int_wake_g2(iq_fp0[i].u.prs1)) begin
                 iq_fp0[i].rdy_int <= 1'b1; iq_fp0[i].g2_int <= 1'b1;
               end else if (ld_wake_v && (ld_wake_prd == iq_fp0[i].u.prs1)) begin
@@ -5278,7 +5444,7 @@ module ooo_backend #(
             if (iq_fp1[i].spec_fa) begin
               if (!ld_fpw_ok) iq_fp1[i].rdy_fa <= 1'b0;
             end else if (!iq_fp1[i].rdy_fa) begin
-              if (fp_is_ready(iq_fp1[i].u.fprs1) || (iq_fp1[i].nw && late_fa[iq_fp1[i].ln])) iq_fp1[i].rdy_fa <= 1'b1;
+              if (fp_is_ready(iq_fp1[i].u.fprs1) || (iq_fp1[i].nw && lf1_fa[iq_fp1[i].ln])) iq_fp1[i].rdy_fa <= 1'b1;
               else if (ld_fpw_v && (ld_fpw_fprd == iq_fp1[i].u.fprs1)) begin
                 iq_fp1[i].rdy_fa <= 1'b1; iq_fp1[i].spec_fa <= 1'b1;
               end
@@ -5287,7 +5453,7 @@ module ooo_backend #(
             if (iq_fp1[i].spec_fb) begin
               if (!ld_fpw_ok) iq_fp1[i].rdy_fb <= 1'b0;
             end else if (!iq_fp1[i].rdy_fb) begin
-              if (fp_is_ready(iq_fp1[i].u.fprs2) || (iq_fp1[i].nw && late_fb[iq_fp1[i].ln])) iq_fp1[i].rdy_fb <= 1'b1;
+              if (fp_is_ready(iq_fp1[i].u.fprs2) || (iq_fp1[i].nw && lf1_fb[iq_fp1[i].ln])) iq_fp1[i].rdy_fb <= 1'b1;
               else if (ld_fpw_v && (ld_fpw_fprd == iq_fp1[i].u.fprs2)) begin
                 iq_fp1[i].rdy_fb <= 1'b1; iq_fp1[i].spec_fb <= 1'b1;
               end
@@ -5656,7 +5822,7 @@ module ooo_backend #(
         // Decoupled static slot match (m0/m1/m2 -> sel) runs 100% in parallel with disp_accept;
         // disp_accept[0..2] only gates the final 1-LUT write-enable (cuts 5 LUT levels off all 7 IQs!)
         begin
-          logic [2:0] r0, r1, r2, rl, rs, rf0, rf1, lane_ifm;
+          logic [2:0] r0, r1, r2, rl, rs, lane_ifm;
           logic       older_ifm;
           older_ifm = |(rob_valid_v & rob_if_mod_v);
           for (int k = 0; k < 3; k++) begin
@@ -5665,8 +5831,6 @@ module ooo_backend #(
             r2[k]  = (p_route[k] == 3'd6);
             rl[k]  = (p_route[k] == 3'd2);
             rs[k]  = (p_route[k] == 3'd5);
-            rf0[k] = (p_route[k] == 3'd3);
-            rf1[k] = (p_route[k] == 3'd7);
             lane_ifm[k] = (uq_in[k].op == UOP_SYS_OP) &&
                           (sys_subop_t'(uq_in[k].imm[5:0]) inside {SYS_CLI, SYS_STI, SYS_POPF});
           end
@@ -5803,58 +5967,61 @@ module ooo_backend #(
               iq_st[s].is_div  <= 1'b0;
             end
           end
-          for (int s = 0; s < IQ_FP_SZ; s++) begin
-            logic h0, h1, h2, m0, m1, m2, we;
-            logic [1:0] sel;
-            // IQ_FP0
-            h0 = (iqf0_fslot[0] == 3'(s)); h1 = (iqf0_fslot[1] == 3'(s)); h2 = (iqf0_fslot[2] == 3'(s));
-            m0 = rf0[0] && h0;
-            m1 = rf0[1] && (rf0[0] ? h1 : h0);
-            m2 = rf0[2] && ((rf0[0] && rf0[1]) ? h2 : (rf0[0] || rf0[1]) ? h1 : h0);
-            we = (disp_accept[0] && m0) || (disp_accept[1] && m1) || (disp_accept[2] && m2);
-            sel = m0 ? 2'd0 : m1 ? 2'd1 : 2'd2;
-            if (we) begin
-              iq_fp0[s].valid    <= 1'b1;
-              iq_fp0[s].u        <= disp_u[sel];
-              iq_fp0[s].ln      <= sel;
-              iq_fp0[s].nw      <= 1'b1;
-              iq_fp0[s].rdy_fa   <= disp_rfa_ok[sel];
-              iq_fp0[s].rdy_fb   <= disp_rfb_ok[sel];
-              iq_fp0[s].spec_fa  <= 1'b0;
-              iq_fp0[s].spec_fb  <= 1'b0;
-              iq_fp0[s].rdy_cc   <= disp_rcc_ok[sel];
-              iq_fp0[s].rdy_int  <= disp_r1_ok[sel] || disp_s1_spec[sel];
-              iq_fp0[s].spec_int <= disp_s1_spec[sel];
-              iq_fp0[s].g2_int   <= 1'b0;
-              iq_fp0[s].rdy_cw   <= disp_rcw_ok[sel];
-              iq_fp0[s].is_ds    <= 1'b0;
-              iq_fp0[s].is_pks   <= 1'b0;
-            end
-            // IQ_FP1
-            h0 = (iqf1_fslot[0] == 3'(s)); h1 = (iqf1_fslot[1] == 3'(s)); h2 = (iqf1_fslot[2] == 3'(s));
-            m0 = rf1[0] && h0;
-            m1 = rf1[1] && (rf1[0] ? h1 : h0);
-            m2 = rf1[2] && ((rf1[0] && rf1[1]) ? h2 : (rf1[0] || rf1[1]) ? h1 : h0);
-            we = (disp_accept[0] && m0) || (disp_accept[1] && m1) || (disp_accept[2] && m2);
-            sel = m0 ? 2'd0 : m1 ? 2'd1 : 2'd2;
-            if (we) begin
-              iq_fp1[s].valid    <= 1'b1;
-              iq_fp1[s].u        <= disp_u[sel];
-              iq_fp1[s].ln      <= sel;
-              iq_fp1[s].nw      <= 1'b1;
-              iq_fp1[s].rdy_fa   <= disp_rfa_ok[sel];
-              iq_fp1[s].rdy_fb   <= disp_rfb_ok[sel];
-              iq_fp1[s].spec_fa  <= 1'b0;
-              iq_fp1[s].spec_fb  <= 1'b0;
-              iq_fp1[s].is_pks   <= p_fpst[sel];
-              iq_fp1[s].rdy_cc   <= 1'b1;
-              iq_fp1[s].rdy_int  <= 1'b1;
-              iq_fp1[s].spec_int <= 1'b0;
-              iq_fp1[s].rdy_cw   <= disp_rcw_ok[sel];
-              iq_fp1[s].is_ds    <= (disp_u[sel].op inside {UOP_FP_DIV, UOP_FP_SQRT}) ||
-                                    ((disp_u[sel].op == UOP_FP_MISC) && (disp_u[sel].cc[3] || !disp_u[sel].cc[2]));
-            end
-          end
+        end
+      end
+      // ---- F. New entries of the FP queues: from the dispatch lanes, or the oldest one of the waiting room ----
+      for (int s = 0; s < IQ_FP_SZ; s++) begin
+        logic hw, h0, h1, h2, m0, m1, m2, we;
+        logic [1:0] sel;
+        // IQ_FP0
+        hw = wf0_some && (iqf0_fslot[0] == 3'(s));
+        h0 = (iqf0_dslot[0] == 3'(s)); h1 = (iqf0_dslot[1] == 3'(s)); h2 = (iqf0_dslot[2] == 3'(s));
+        m0 = fp0_ln[0] && h0;
+        m1 = fp0_ln[1] && (fp0_ln[0] ? h1 : h0);
+        m2 = fp0_ln[2] && ((fp0_ln[0] && fp0_ln[1]) ? h2 : (fp0_ln[0] || fp0_ln[1]) ? h1 : h0);
+        we = (wf0_dir && ((disp_accept[0] && m0) || (disp_accept[1] && m1) || (disp_accept[2] && m2))) || (wf0_x && hw);
+        sel = hw ? 2'd3 : m0 ? 2'd0 : m1 ? 2'd1 : 2'd2;
+        if (we) begin
+          iq_fp0[s].valid    <= 1'b1;
+          iq_fp0[s].u        <= nf0_u[sel];
+          iq_fp0[s].ln       <= sel;
+          iq_fp0[s].nw       <= 1'b1;
+          iq_fp0[s].rdy_fa   <= nf0_fa[sel];
+          iq_fp0[s].rdy_fb   <= nf0_fb[sel];
+          iq_fp0[s].spec_fa  <= 1'b0;
+          iq_fp0[s].spec_fb  <= 1'b0;
+          iq_fp0[s].rdy_cc   <= nf0_cc[sel];
+          iq_fp0[s].rdy_int  <= nf0_r1[sel];
+          iq_fp0[s].spec_int <= nf0_s1[sel];
+          iq_fp0[s].g2_int   <= 1'b0;
+          iq_fp0[s].rdy_cw   <= nf0_cw[sel];
+          iq_fp0[s].is_ds    <= 1'b0;
+          iq_fp0[s].is_pks   <= 1'b0;
+        end
+        // IQ_FP1
+        hw = wf1_some && (iqf1_fslot[0] == 3'(s));
+        h0 = (iqf1_dslot[0] == 3'(s)); h1 = (iqf1_dslot[1] == 3'(s)); h2 = (iqf1_dslot[2] == 3'(s));
+        m0 = fp1_ln[0] && h0;
+        m1 = fp1_ln[1] && (fp1_ln[0] ? h1 : h0);
+        m2 = fp1_ln[2] && ((fp1_ln[0] && fp1_ln[1]) ? h2 : (fp1_ln[0] || fp1_ln[1]) ? h1 : h0);
+        we = (wf1_dir && ((disp_accept[0] && m0) || (disp_accept[1] && m1) || (disp_accept[2] && m2))) || (wf1_x && hw);
+        sel = hw ? 2'd3 : m0 ? 2'd0 : m1 ? 2'd1 : 2'd2;
+        if (we) begin
+          iq_fp1[s].valid    <= 1'b1;
+          iq_fp1[s].u        <= nf1_u[sel];
+          iq_fp1[s].ln       <= sel;
+          iq_fp1[s].nw       <= 1'b1;
+          iq_fp1[s].rdy_fa   <= nf1_fa[sel];
+          iq_fp1[s].rdy_fb   <= nf1_fb[sel];
+          iq_fp1[s].spec_fa  <= 1'b0;
+          iq_fp1[s].spec_fb  <= 1'b0;
+          iq_fp1[s].is_pks   <= (nf1_u[sel].op == UOP_FP_PACK) && !nf1_u[sel].prd_en;
+          iq_fp1[s].rdy_cc   <= 1'b1;
+          iq_fp1[s].rdy_int  <= 1'b1;
+          iq_fp1[s].spec_int <= 1'b0;
+          iq_fp1[s].rdy_cw   <= nf1_cw[sel];
+          iq_fp1[s].is_ds    <= (nf1_u[sel].op inside {UOP_FP_DIV, UOP_FP_SQRT}) ||
+                                ((nf1_u[sel].op == UOP_FP_MISC) && (nf1_u[sel].cc[3] || !nf1_u[sel].cc[2]));
         end
       end
     end
@@ -5889,6 +6056,11 @@ module ooo_backend #(
     if (pw_fp1[0]) iqp_fp1_0[sn_fp1[2:0]] <= IQ_PLW'(disp_u[0]);
     if (pw_fp1[1]) iqp_fp1_1[sn_fp1[5:3]] <= IQ_PLW'(disp_u[1]);
     if (pw_fp1[2]) iqp_fp1_2[sn_fp1[8:6]] <= IQ_PLW'(disp_u[2]);
+    if (wf0_x) iqp_fp0_3[iqf0_fslot[0]] <= IQ_PLW'(wf0_u);
+    if (wf1_x) iqp_fp1_3[iqf1_fslot[0]] <= IQ_PLW'(wf1_u);
+    // (the place behind the last one, if it is free: written whether something comes or not)
+    if (!wf0_dir && iqf0_cap[0]) iqw_fp0[wf0_pos[WF_AW-1:0]] <= {disp_rcw_ok[wl0], disp_r1_ok[wl0], disp_rcc_ok[wl0], disp_rfb_ok[wl0], disp_rfa_ok[wl0], IQ_PLW'(disp_u[wl0])};
+    if (!wf1_dir && iqf1_cap[0]) iqw_fp1[wf1_pos[WF_AW-1:0]] <= {disp_rcw_ok[wl1], disp_r1_ok[wl1], disp_rcc_ok[wl1], disp_rfb_ok[wl1], disp_rfa_ok[wl1], IQ_PLW'(disp_u[wl1])};
     if (fcw_we) fpcw_prf[fcw_wa] <= fcw_wd;
     if (aux_ap0) aux_md [aux_tail]                                      <= {muldiv_wb.prd, muldiv_wb.prd_en, muldiv_wb.data, muldiv_wb.pflg_dst, muldiv_wb.writes_flags, muldiv_wb.pcf_dst, muldiv_wb.writes_cf, muldiv_wb.flags};
     if (aux_ap1) aux_fp [aux_tail + {2'd0, aux_ap0}]                    <= {fp_wb0.prd, fp_wb0.idata};
@@ -5953,7 +6125,13 @@ module ooo_backend #(
         if ((l3 != 2'd3) && disp_accept[l3]) rob_b3[rt_hi]                             <= ROB_INFO_W'(disp_rob_info[l3]);
       end
       // (a clock after the dispatch: the branch cannot come back from its ALU before)
-      if (ckpt_we_q) ckpt_mem[ckpt_wa_q] <= ckpt_wd_q;
+      if (ckpt_we_q) begin
+        ckpt_t cw;
+        cw         = ckpt_t'(ckpt_wd_q);
+        cw.wf0_pos = wf0_pos - (ROB_BITS+1)'(wf0_adj_q);
+        cw.wf1_pos = wf1_pos - (ROB_BITS+1)'(wf1_adj_q);
+        ckpt_mem[ckpt_wa_q] <= CKPT_W'(cw);
+      end
     end
   end
 

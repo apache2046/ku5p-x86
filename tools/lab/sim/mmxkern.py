@@ -1,6 +1,8 @@
-"""mmxkern.py [-j N] [-k REGEX] <tb_k62> [<tb_k62> ...]: real MMX code as flat programs: the MMX routines of the Xvid codec (IDCT, DCT, motion compensation, quantiser, SAD, colour conversion:
+"""mmxkern.py [-j N] [-k REGEX] [-v N] <tb_k62> [<tb_k62> ...]: real MMX code as flat programs: the MMX routines of the Xvid codec (IDCT, DCT, motion compensation, quantiser, SAD, colour conversion:
 NASM sources in LAB/dl_apps/xvid) and inner loops as software renderers of games have them. Clocks for one unit of work (difference of a long and a short run, so without the preparation), IPC;
-with several simulators the change against the first one. The checksum of the output has to be the same everywhere."""
+with several simulators the change against the first one. The checksum of the output has to be the same everywhere.
+Every kernel runs with three (-v) starting positions: the FP pipe of an MMX operation is chosen when it is decoded and then kept in the micro-op cache, so one operation more or less in front of
+the loop changes the clocks by up to 10 %; the mean counts."""
 import labpath
 import concurrent.futures as cf, math, os, re, subprocess, sys, tempfile
 X = labpath.LAB + '/dl_apps/xvid/x/src/xvidcore/src/'
@@ -341,7 +343,7 @@ KERN += [
 ]
 
 
-def program(src, body, n):
+def program(src, body, n, shift=0):
     inc = '\n'.join(f'%include "{f}"' for f in src)
     return f'''bits 32
 org 0x10000
@@ -440,7 +442,7 @@ _kernel: push ebp
     xor eax, eax
     xor edx, edx
     mov dword [cnt1], {n}
-    align 16, nop
+{each(shift, lambda i: '    paddw mm7, mm7' + chr(10))}    align 16, nop
 .lp:
 {body}
     dec dword [cnt1]
@@ -497,37 +499,42 @@ chk:  resd 1
 '''
 
 
-def assemble(k, n, D):
-    name, src, body, units, what = k; b = f'{D}/{KERN.index(k)}_{n}'
-    open(b + '.asm', 'w').write(program(src, body, n)); r = subprocess.run(['nasm', '-w-all', *{'-I' + os.path.dirname(f) + '/' for f in src}, '-f', 'bin', b + '.asm', '-o', b + '.bin'], capture_output=True, text=True)
+def assemble(k, n, D, v):
+    name, src, body, units, what = k; b = f'{D}/{KERN.index(k)}_{n}_{v}'
+    open(b + '.asm', 'w').write(program(src, body, n, v)); r = subprocess.run(['nasm', '-w-all', *{'-I' + os.path.dirname(f) + '/' for f in src}, '-f', 'bin', b + '.asm', '-o', b + '.bin'], capture_output=True, text=True)
     if r.returncode: raise SystemExit(f'{name}: ' + r.stderr[:1500])
+    return b + '.bin'
 
 
-def one(tb, k, n, D):
-    name = k[0]; b = f'{D}/{KERN.index(k)}_{n}'
-    o = subprocess.run(['nice', '-n', '15', tb, '--bin', b + '.bin', '--load', '10000', '--entry', '10010', '--ddr-lat', '8', '--max-cycles', '3000000'], capture_output=True, text=True); o = o.stdout + o.stderr
+def one(tb, f, name):
+    o = subprocess.run(['nice', '-n', '15', tb, '--bin', f, '--load', '10000', '--entry', '10010', '--ddr-lat', '8', '--max-cycles', '3000000'], capture_output=True, text=True); o = o.stdout + o.stderr
     m = re.search(r'KERNEL CYCLES=(\d+) INSNS=(\d+) UOPS=(\d+)', o); e = re.search(r'ebx=([0-9a-f]{8})', o)
     if not m or 'STATUS=HALT' not in o: raise SystemExit(f'{name}: {tb}: ' + o[-600:])
     return tuple(map(int, m.groups())), e[1], [tuple(map(int, l.split()[1:])) for l in o.split('\n') if l.startswith('MXPROBE ')]
 
 
 def main():
-    a = sys.argv[1:]; jobs = 3; rx = ''
+    a = sys.argv[1:]; jobs = 3; rx = ''; V = 3
     if '-j' in a: i = a.index('-j'); jobs = int(a[i + 1]); del a[i:i + 2]
     if '-k' in a: i = a.index('-k'); rx = a[i + 1]; del a[i:i + 2]
-    L = [k for k in KERN if re.search(rx, k[0])]; g = [0.0] * len(a); probes = {}
+    if '-v' in a: i = a.index('-v'); V = int(a[i + 1]); del a[i:i + 2]
+    L = [k for k in KERN if re.search(rx, k[0])]; g = {}; probes = {}
     with tempfile.TemporaryDirectory() as D, cf.ThreadPoolExecutor(jobs) as ex:
-        for k in L:
-            for n in (N0, N1): assemble(k, n, D)
-        F ={(k[0], t, n): ex.submit(one, t, k, n, D) for k in L for n in (N0, N1) for t in a}
+        B = {(k[0], n, v): assemble(k, n, D, v) for k in L for n in (N0, N1) for v in range(V)}
+        F = {(k[0], t, n, v): ex.submit(one, t, B[k[0], n, v], k[0]) for k in L for n in (N0, N1) for v in range(V) for t in a}
         print(f'{"kernel":44s} {"MMX etc. (x86 instructions)":>10s}' + ''.join(f'  {os.path.basename(t)[:20]:>20s}' for t in a))
         for k in L:
-            row = []; sums = set()
+            row = []; sums = [set() for _ in range(V)]
             for t in a:
-                (c0, i0, u0), e0, p0 = F[k[0], t, N0].result(); (c1, i1, u1), e1, p1 = F[k[0], t, N1].result(); w = (N1 - N0) * k[3]; row.append(((c1 - c0) / w, (i1 - i0) / w, (i1 - i0) / (c1 - c0))); sums.add((e0, e1)); probes[k[0], t] = (p0, p1, w)
-            for j, r in enumerate(row): g[j] += math.log(row[0][0] / r[0])
-            print(f'{k[0]:44s} {row[0][1]:10.1f} {k[4]:18s}' + ''.join(f'  {r[0]:8.2f} {r[2]:5.2f}' + (f' {100 * (row[0][0] / r[0] - 1):+5.1f}%' if j else ' ' * 7) for j, r in enumerate(row)) + ('' if len(sums) == 1 else f'   !!! DIFFERENT RESULTS {sums}'), flush=True)
-        print(f'{"geometric mean, speed":74s}' + ''.join(f'  {100 * (math.exp(x / len(L)) - 1):+20.2f}%' for x in g))
+                w = (N1 - N0) * k[3]; c = []; q = 0
+                for v in range(V):
+                    (c0, i0, u0), e0, p0 = F[k[0], t, N0, v].result(); (c1, i1, u1), e1, p1 = F[k[0], t, N1, v].result(); c.append((c1 - c0) / w); q = (i1 - i0) / w; sums[v].add((e0, e1)); probes.setdefault((k[0], t), (p0, p1, w))
+                m = math.exp(sum(map(math.log, c)) / V); row.append((m, q, q / m, (max(c) / min(c) - 1) * 100))
+            for j, r in enumerate(row): g.setdefault((k[0][:3] == 'x87', j), []).append(math.log(row[0][0] / r[0]))
+            print(f'{k[0]:44s} {row[0][1]:10.1f} {k[4]:18s}' + ''.join(f'  {r[0]:8.2f} {r[2]:5.2f}' + (f' {100 * (row[0][0] / r[0] - 1):+5.1f}%' if j else ' ' * 7) for j, r in enumerate(row))
+                  + ('' if all(len(x) == 1 for x in sums) else f'   !!! DIFFERENT RESULTS {sums}') + ('   range of the starting positions: ' + ', '.join(f'{r[3]:.0f} %' for r in row) if max(r[3] for r in row) >= 3 else ''), flush=True)
+        for x, n in ((False, 'geometric mean, MMX'), (True, 'geometric mean, x87')):
+            if (x, 0) in g: print(f'{n:74s}' + ''.join(f'  {100 * (math.exp(sum(g[x, j]) / len(g[x, j])) - 1):+20.2f}%' for j in range(len(a))))
     return probes, L, a
 
 
