@@ -190,7 +190,7 @@ class Link:
                 else: s.n_again += 1
         elif ty == STATE: s.state(seq, d[16:80])
         elif ty == CONSOLE: sys.stdout.write(d[16:16 + sub].decode('latin1')); sys.stdout.flush()
-        elif ty == LOOKED and s.job: s.job.got(d)
+        elif ty == LOOKED and s.job: s.job.got(d, time.monotonic())
 
     def v1(s, ty, seq, lba, d):
         """bitstreams with the old client: one block of 4 KB, one sector at a time"""
@@ -245,8 +245,7 @@ class Link:
         """n times 512 bytes of the FPGA's memory from this line on; None if they do not come"""
         with s.job_lk:
             j = Look(line, n); s.job = j; s.wake()
-            while not j.ev.wait(0.5):
-                if time.monotonic() - j.t_got > 2: break
+            while not j.ev.wait(0.5) and j.vain < 14: pass
             s.job = None; return j.buf if not j.left else None
 
     # ---- input ----
@@ -323,7 +322,7 @@ class Link:
                         if e.errno not in NOROUTE + (errno.ECONNREFUSED,): say('[NET]', e)
                         break
                     j = s.job
-                    if j and a == s.peer and len(d) == 528 and d[4] == LOOKED: j.got(d); j.t_got = now; continue
+                    if j and a == s.peer and len(d) == 528 and d[4] == LOOKED: j.got(d, now); j.vain = 0; continue
                     if len(d) >= 16 and d[:4] == b'KU5P':
                         if a != s.peer and a[0] in (s.k.getsockname()[0], '127.0.0.1'): continue        # (not the FPGA)
                         if a != s.peer: s.peer = a; say('[NET] the FPGA is', a[0])
@@ -351,23 +350,25 @@ class Link:
 
 class Look:
     """a piece of the FPGA's memory on its way: questions 42h, answers 43h. The FPGA keeps 16 packets in its queue and answers one in 5 us, so a flood of questions gets lost: the number on their way grows
-    slowly from 16 to 64 and is halved when something has not come within 5 ms. Asking twice does no harm. (got and ask run in the loop)"""
+    slowly from 16 to 64 and is halved when something is late: 5 ms, or more if answers take longer (with a fixed time an FPGA that is slow for once gets the same questions again and again, and answers little
+    else). Asking twice does no harm. vain: how often all was late since the last answer; 14 times take 3 s, and more if this computer has no time for this program. (got and ask run in the loop)"""
     HEAD = HDR.pack(MAGIC, LOOK, 0, 0, 0, 0)[:8]
 
-    def __init__(s, line, n): s.line, s.n = line, n; s.buf = bytearray(512 * n); s.here = bytearray(n); s.left = n; s.next = 0; s.air = {}; s.again = []; s.win = 16.0; s.lost = 0; s.t_got = time.monotonic(); s.ev = threading.Event()
+    def __init__(s, line, n): s.line, s.n = line, n; s.buf = bytearray(512 * n); s.here = bytearray(n); s.left = n; s.next = 0; s.air = {}; s.again = []; s.win = 16.0; s.lost = 0; s.rto = 0.005; s.twice = bytearray(n); s.vain = 0; s.ev = threading.Event()
 
-    def got(s, d):
+    def got(s, d, now):
         i = int.from_bytes(d[8:12], 'little') - s.line >> 4
         if not 0 <= i < s.n or s.here[i] or len(d) < 528: return
-        s.buf[512 * i:512 * i + 512] = d[16:528]; s.here[i] = 1; s.left -= 1; s.air.pop(i, None)
+        s.buf[512 * i:512 * i + 512] = d[16:528]; s.here[i] = 1; s.left -= 1; t = s.air.pop(i, None)
+        if t and not s.twice[i]: s.rto += (max(0.005, min(1.0, 4 * (now - t))) - s.rto) / 8                # (asked twice: nobody knows which question this answers)
         if s.win < 64: s.win += 1 / s.win
         if not s.left: s.ev.set()
 
     def ask(s, k, peer, now):
         a = s.air
-        if a and now - next(iter(a.values())) > 0.005:                                     # (they stand in the order in which they were sent)
-            late = [i for i, t in a.items() if now - t > 0.005]; s.again += late; s.lost += len(late); s.win = max(8.0, s.win / 2)
-            for i in late: del a[i]
+        if a and now - next(iter(a.values())) > s.rto:                                     # (they stand in the order in which they were sent)
+            late = [i for i, t in a.items() if now - t > s.rto]; s.again += late; s.lost += len(late); s.win = max(8.0, s.win / 2); s.rto = min(1.0, 1.5 * s.rto); s.vain += 1
+            for i in late: del a[i]; s.twice[i] = 1
         for _ in range(int(s.win) - len(a)):
             if s.again:
                 i = s.again.pop()
