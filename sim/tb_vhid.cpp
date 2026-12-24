@@ -46,7 +46,7 @@ enum Kind { KEY, ANSWER, REPLY, REPORT }; static const char* KN[] = {"key", "ans
 struct Exp { uint64_t t; uint8_t v; Kind k; bool maybe; };                     // handed over at, value, kind; may have been thrown away by the self-test
 static std::deque<Exp> qk, qm;                                                 // from the keyboard (and the controller), from the mouse
 static uint64_t last_rd; static uint8_t last_v; static bool last_ok;           // the last byte the program has read
-static struct Ctl { uint8_t cb = 0x43, want = 0; bool a2 = true, kd = false, md = false, ma = false, esc = false; uint64_t dev = 0; } C;     // command byte, command that waits for port 60h, status bit 3, interfaces closed: keyboard, mouse, mouse also for answers; F0 seen, byte for a device since
+static struct Ctl { uint8_t cb = 0x43, want = 0; bool a2 = true, kd = false, md = false, ma = false, esc = false, ib = false, ibm = false; uint64_t dev = 0; } C;     // command byte, command that waits for port 60h, status bit 3, interfaces closed: keyboard, mouse, mouse also for answers; F0 seen; input buffer full (status bit 1): with a byte for the mouse, since
 static struct { bool on, mouse; uint8_t v; uint64_t at; } due;                 // the byte a device gets in the next clock
 static const uint8_t T7[128] = {                                               // scan code set 2 to set 1 (IBM PC/AT, translation of the 8042)
   0xFF,0x43,0x41,0x3F,0x3D,0x3B,0x3C,0x58,0x64,0x44,0x42,0x40,0x3E,0x0F,0x29,0x59, 0x65,0x38,0x2A,0x70,0x1D,0x10,0x02,0x5A,0x66,0x71,0x2C,0x1F,0x1E,0x11,0x03,0x5B,
@@ -217,7 +217,7 @@ static void sample() {
   if (ek_n == 1) k_was = false; if (em_n == 1) m_was = false; if (C.cb & 1) k_was = true; if (C.cb & 2) m_was = true;
   if (ek_n > 3 && (C.cb & 1) && !d->irq_keyb && now > irq_ok) bad("a byte of the keyboard waits without IRQ1"); if (em_n > 3 && (C.cb & 2) && !d->irq_mouse && now > irq_ok) bad("a byte of the mouse waits without IRQ12");
   if (d->irq_keyb && (nk_n > 3 || (ek_n > 3 && !k_was))) bad("IRQ1 without a byte of the keyboard"); if (d->irq_mouse && (nm_n > 3 || (em_n > 3 && !m_was))) bad("IRQ12 without a byte of the mouse");
-  if (C.dev && now > C.dev + 5 && ek_n + em_n > 3) C.dev = 0;                  // the input buffer is free at the latest when an answer waits
+  static bool ib_bad = false; if (d->ibf != C.ib) { if (!ib_bad) bad("status bit 1 (input buffer full) is %d, expected %d", d->ibf, C.ib); ib_bad = true; } else ib_bad = false; bool ib_end = C.ib && now >= C.dev + 2 && (obf || (C.ibm ? C.ma : C.kd));      // free again when a byte waits for the program (as a rule the answer), or when the interface is closed and none can come
   // bytes that are handed over
   if (d->vk_take) {
     if (C.kd) bad("a byte of the keyboard although its interface is closed"); free_check("keyboard"); if (d->vm_take) bad("both devices hand over a byte in the same clock");
@@ -246,9 +246,9 @@ static void sample() {
   if (cmd) due.on = false;
   // the program
   if (d->io_cs && d->io_read) {
-    rd_obf = obf; rd_mbf = mbf; st_exp = obf | (C.dev ? 2 : 0) | (C.cb & 4) | C.a2 << 3 | 0x10 | (em ? 0x20 : 0); st_mask = (obf ? 0xFF : 0xDF) & (C.dev ? 0xFD : 0xFF);
+    rd_obf = obf; rd_mbf = mbf; st_exp = obf | C.ib << 1 | (C.cb & 4) | C.a2 << 3 | 0x10 | (em ? 0x20 : 0); st_mask = obf ? 0xFF : 0xDF;
   }
-  if (d->io_cs && d->io_write) write_port(d->io_address & 7 ? 0x64 : 0x60, d->io_writedata);
+  if (d->io_cs && d->io_write) write_port(d->io_address & 7 ? 0x64 : 0x60, d->io_writedata); if (ib_end) C.ib = false;
   // nothing may wait for ever: counted are the clocks in which the program has read everything
   bool fr = qk.empty() && qm.empty() && !obf; const uint64_t L = 2 * HOLD + 4 * GAP + 300;
   bool k_ans = !K.ans.empty() && !C.kd, m_ans = (!M.ans.empty() || M.more) && !C.ma;      // (a device waits while the other one answers a command)
@@ -257,6 +257,7 @@ static void sample() {
   if (d->in_req && !ack && M.way.size() > 9) { if (++m_full > WAIT / 2) M.tired = true; } else m_full = 0;
   bool k_full = K.keys.size() > 48, k_stop = C.kd || !K.on || K.par;
   if (d->in_req && !ack && !(k_full && k_stop)) { p_idle += fr || !k_full; max_p = std::max(max_p, p_idle); if (p_idle > WAIT + L + REP) { bad("a packet is not taken: %zu keys wait%s", K.keys.size(), M.can() ? "" : ", the mouse may not report"); p_idle = 0; } } else p_idle = 0;
+  static uint64_t ib_n = 0; ib_n = d->ibf && fr ? ib_n + 1 : 0; if (ib_n > L) { bad("the input buffer stays full although the program has read everything"); ib_n = 0; }
   bool irq = (ek && (C.cb & 1)) || (em && (C.cb & 2)); no_irq = irq && IF && !in_isr && !pk && !pm ? no_irq + 1 : 0; if (no_irq > 50) { bad("a byte waits at port 60h, but there was no edge of the interrupt"); no_irq = 0; }
 }
 static void tick() {
@@ -266,12 +267,13 @@ static void tick() {
 static void ticks(uint64_t k) { while (k--) tick(); }
 
 // ---------------------------------------------------------------- the controller's part of the model: accesses of the program
-static void to_device(bool mouse, uint8_t v) { due = {true, mouse, v, now + 1}; C.dev = now; }
+static void to_device(bool mouse, uint8_t v) { due = {true, mouse, v, now + 1}; C.ib = true; C.ibm = mouse; C.dev = now; }
 static void reply(uint8_t v) { qk.push_back({now, v, REPLY, false}); }
 static uint64_t w_bytes = 0;                                                   // bytes the devices had handed over when the program wrote last
 static void write_port(int port, uint8_t v) {
   uint8_t w = C.want; C.want = 0; C.a2 = port == 0x64; w_bytes = n.kb + n.mb; TR("program writes %02x to port %02x", v, port);
   if (port == 0x60) {
+    if (C.ib) return;                                                          // (the program did not wait for bit 1: its byte is lost)
     if (w == 0x60) { irq_ok = now + 5; C.cb = v & 0x77; C.kd = v & 0x10; C.md = C.ma = v & 0x20; }
     else if (w == 0xD2) reply(v); else if (w == 0xD3) qm.push_back({now, v, REPLY, false});
     else if (w == 0xD4) { C.ma = false; to_device(true, v); }                  // (a command opens the interface for its answer; reports wait for A8 or the command byte, as in Bochs)
@@ -339,7 +341,8 @@ static void input_free() { uint64_t e = now + LONG(); while (in8(0x64) & 2) { if
 struct Cli { bool f; Cli() : f(IF) { service(); IF = false; } ~Cli() { IF = f; } };
 static void to_kbd(uint8_t v) { Cli c; input_free(); out8(0x60, v); }
 static void to_mouse(uint8_t v) { Cli c; input_free(); out8(0x64, 0xD4); input_free(); out8(0x60, v); }
-static void to_ctl(uint8_t v) { Cli c; input_free(); out8(0x64, v); }
+static bool rude = false;                                                       // a program that does not always wait for bit 1 before a command to the controller, like many interrupt routines (AD, AE)
+static void to_ctl(uint8_t v) { Cli c; if (!rude || !one_in(4)) input_free(); out8(0x64, v); }
 static void to_ctl(uint8_t v, uint8_t p) { Cli c; input_free(); out8(0x64, v); input_free(); out8(0x60, p); }
 static bool k_done() { if (due.on || !K.ans.empty()) return false; for (auto& e : qk) if (e.k == ANSWER) return false; return true; }
 static bool m_done() { if (due.on || !M.ans.empty() || M.more) return false; for (auto& e : qm) if (e.k != REPLY) return false; return true; }
@@ -359,7 +362,7 @@ static void reset_pc(uint32_t k) { d->io_read = d->io_write = 0; IF = false; in_
 static void setup(bool irq, bool m_on, bool wheel) {                           // after a reset: what a small operating system would do
   IF = false; to_ctl(0x60, 0x44 | (irq ? 3 : 0)); if (wheel) for (int r : {200, 100, 80}) { mouse(0xF3); mouse(r); } if (m_on) mouse(0xF4); IF = irq;
 }
-static void start(const char* name) { t_name = name; hq.clear(); h_keys.clear(); hp.on = false; h_stop = false; d->in_req = 0; h_btn = 0; x_isr1 = x_isr12 = nullptr; pf = {0, 0, 10, 100}; reset_pc(20); }
+static void start(const char* name) { t_name = name; hq.clear(); h_keys.clear(); hp.on = false; h_stop = false; d->in_req = 0; h_btn = 0; x_isr1 = x_isr12 = nullptr; pf = {0, 0, 10, 100}; rude = false; reset_pc(20); }
 static void alive(const char* when) {                                          // a new key and a new movement get through
   uint64_t k = n.key, r = n.rep; uint8_t b = M.B; key_bytes({0x1C}); key_bytes({0xF0, 0x1C}); mouse_event(3, -4, 0, b ^ 1); mouse_event(-3, 4, 0, b); settle(when);
   if (K.on && !K.par && !C.kd && n.key < k + 3) bad("%s: no new key", when); if (M.on && !M.remote && !C.md && n.rep < r + 2) bad("%s: no new report", when);
@@ -461,6 +464,13 @@ static void t_race() {
     static const uint8_t EC[] = {0xF2, 0xE9, 0xF5, 0xE6}; mouse(0xE6); { Cli i; out8(0x64, 0xD4); out8(0x60, 0xEB); ticks(x); out8(0x64, 0xA7); } uint64_t k = n.key; key_bytes({0x1C});
     until([k] { return n.key > k && qk.empty(); }, LONG()); mouse(EC[x & 3]); cpu(6 * GAP); to_ctl(0xA8); cpu(6 * GAP);
   } alive("EB and the next command");
+  for (int m = 0; m < 2; m++) {                                                 // the interface is closed right behind a command, before its answer: bit 1 has to fall, the next byte for the controller must not get lost, the answer comes when the interface is open again
+    start("race"); setup(false, m, false); const uint8_t off = m ? 0xA7 : 0xAD, on = m ? 0xA8 : 0xAE, cb = m ? 0x64 : 0x54;
+    for (uint32_t x = 0; x < GAP + 30; x += x < 6 || x + 20 > GAP ? 1 : 11) for (int y = 0; y < 5; y++) {
+      m ? mouse(0xE6) : kbd(0xF4); ticks(x); if (m) out8(0x64, 0xD4); out8(0x60, m ? 0xE6 : 0xF4); ticks(y < 4 ? y : 9); out8(0x64, off); input_free();
+      if (y & 1) { to_ctl(0x60, cb); if (ctl_ask(0x20) != cb) bad("the command byte written behind %02x is lost", off); } heard.clear(); to_ctl(on); until([m] { return m ? m_done() : k_done(); }, LONG());
+    } alive("closed behind a command");
+  }
   for (int v = 0; v < 4; v++) {                                                 // port 60h is read without a look at the status, in every clock around a byte that is handed over: nothing gets lost
     bool m = v & 1; start("race"); setup(false, m, false); to_ctl(0x60, v & 2 ? 0x04 : 0x44); uint64_t& c = m ? n.mb : n.kb;
     for (int x = 0; x < 20; x++) { if (m) mouse_event(3, 1, 0, 0); else key_bytes({0x1C, 0xF0, 0x1C}); for (int at = 0; at < 3; at++) { uint64_t e = c + 1, w = now + LONG(); while (c < e && now < w) tick(); ticks(x); in8(0x60); ticks(20); while (poll()) {} } } settle("read blindly"); alive("read blindly");
@@ -621,12 +631,13 @@ static int size_pc = 100;
 static void t_random() {
   int phases = std::max(1, few(4000, 200) * size_pc / 10000);
   for (int p = 0; p < phases; p++) {
-    start("random"); bool irq = !one_in(3); setup(irq, !one_in(6), one_in(2)); pf = {one_in(8) ? 3 : (int)(rnd() % 3), (int)(rnd() % 3), 4, (uint32_t)(one_in(3) ? 40 * GAP : one_in(2) ? 3 * GAP : 40)};
+    start("random"); rude = one_in(2); bool irq = !one_in(3); setup(irq, !one_in(6), one_in(2)); pf = {one_in(8) ? 3 : (int)(rnd() % 3), (int)(rnd() % 3), 4, (uint32_t)(one_in(3) ? 40 * GAP : one_in(2) ? 3 * GAP : 40)};
     hp = {true, one_in(4) ? 0 : logspan(20, 8 * GAP), one_in(4) ? 1 : 3, one_in(6) ? 0 : 2, 4 + (int)(rnd() % 30), 2 + (int)(rnd() % 20), one_in(2) ? 6 : 0};
     int many = few(120, 40); bool cmds = !one_in(5);
     for (int i = 0; i < many; i++) {
       if (IF) cpu(logspan(1, 10 * GAP)); else { uint64_t e = now + logspan(1, 10 * GAP); while (now < e) if (!poll()) ticks(rnd() % 20); }
       if (!cmds) continue; int a = rnd() % 100; bool wait = !one_in(4);
+      if (one_in(12)) { Cli c; bool m = one_in(2); m ? to_mouse(one_in(2) ? 0xF2 : 0xE9) : to_kbd(one_in(2) ? 0xF2 : 0xEE); ticks(logspan(1, 2 * GAP)); out8(0x64, m ? 0xA7 : 0xAD); if (one_in(2)) ticks(logspan(1, 4 * GAP)); to_ctl(m ? 0xA8 : 0xAE); continue; }       // (closed behind a command, perhaps before its answer)
       if (a < 22) { static const uint8_t KC[] = {0xFF, 0xF2, 0xEE, 0xED, 0xF0, 0xF3, 0xF4, 0xF5, 0xF6, 0xFE, 0xED, 0xED, 0xF2, 0xF4}; uint8_t c = KC[rnd() % 14]; if (c == 0xFE && !K.last.v) c = 0xEE; to_kbd(c); if (wait) until(k_done, LONG());
         if (K.par || due.on) { if (!wait) cpu(logspan(1, 2 * GAP)); if (!one_in(8)) { to_kbd(c == 0xF0 ? (one_in(2) ? 0 : 2) : rnd() & 7); if (wait) until(k_done, LONG()); } } if (c == 0xF5 && !one_in(4)) { cpu(rnd() % (4 * GAP)); kbd(0xF4); } }
       else if (a < 48) { static const uint8_t MC[] = {0xFF, 0xF2, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xF0, 0xF3, 0xF4, 0xF5, 0xF6, 0xFE, 0xE9, 0xEB, 0xF2, 0xF4, 0xE8, 0xF3, 0xEB}; uint8_t c = MC[rnd() % 21]; if (c == 0xF0 && !M.on) { h_stop = true; until([] { return !d->in_req; }, LONG()); ticks(12); } to_mouse(c); if (wait) until(m_done, LONG()); h_stop = false;
@@ -639,10 +650,10 @@ static void t_random() {
         case 4: to_ctl(0xA7); if (IF) cpu(logspan(1, 6 * GAP)); to_ctl(0xA8); break;
         case 5: to_ctl(0x60, C.cb); break; case 6: to_ctl(0xD2, rnd()); break; case 7: to_ctl(0xD3, rnd()); break;
         case 8: if (one_in(3)) ctl_ask(0xAA); break; }
-      else if (a < 80) { Cli c; other(); }
       else if (a < 69) { for (int r : {200, 100, 80}) { mouse(0xF3); mouse(r); } mouse(0xF2); if (last_v != 3) bad("the knock gives %02x", last_v); if (!M.on) mouse(0xF4); }
       else if (a < 70) { reset_pc(16); setup(irq, true, one_in(2)); }
       else if (a < 74) { Cli c; ticks(logspan(1, 4 * GAP)); }
+      else if (a < 88) { Cli c; other(); }
     }
     hp.on = false; bool as_is = !M.par && !K.par && !((C.kd || !K.on) && K.keys.size() > 40); settle("random program"); if (as_is) alive("random program"); revive(); alive("both on again");
   }
