@@ -53,6 +53,7 @@ module x87_fpu (
   input  logic [x86_k62_pkg::PRF_BITS-1:0] req1_prd,
   input  logic                             req1_prd_en,
   input  logic [x86_k62_pkg::SQ_BITS-1:0]  req1_sq,        // PACK without an integer register: the store that gets the result
+  input  logic                             req1_pks,       // ... is here (also if it is just being flushed): pure FF
   input  logic [1:0]                       req1_width,     // MMX element size
   input  logic                             req1_fnx,
   input  logic                             req1_use_imm,   // MMX shift by imm8
@@ -1540,8 +1541,9 @@ module x87_fpu (
   assign fps_idx      = pko_sq;
   assign fps_w64      = pko_w64;
   assign fps_data     = pko_data;
-  // (the operation in the first stage is announced before it is known whether its number needs three stages; then it is announced again from the last one)
-  assign fps_ev_v     = pk2_valid ? !pk2_prd_en : (is_pack_req && !req1_prd_en);
+  // (the operation in the first stage is announced before it is known whether its number needs three stages; then it is announced again from the last one. One
+  // LUT behind flip-flops: on its way to the loads that wait, it has to be compared with their stores yet)
+  assign fps_ev_v     = pk2_valid ? !pk2_prd_en : req1_pks;
   assign fps_ev_idx   = pk2_valid ? pk2_sq : req1_sq;
 
   // Pure-FF early wakeup & next-cycle EX->EX bypass tags (0 LUTs on FADD/FMUL!)

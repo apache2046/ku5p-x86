@@ -983,14 +983,6 @@ module lsu (
 `endif
   wire agu_st_is_mmio    = ext_mmio_en && ((agu_st_addr[31:17] == 15'h0005) || (agu_st_addr[31:30] == 2'b11));
 
-`ifdef SIMULATION
-  always_ff @(posedge clk) if (!rst) begin
-    if (sq_h_req && !sq[sq_h].d_ok && !sq[sq_h].d_raw) $fatal(1, "lsu: a store leaves the queue without its data");
-    if (fps_ok && (sq[fps_idx].d_ok || sq[fps_idx].d_raw)) $fatal(1, "lsu: data of the FPU for store %0d, which has data already", fps_idx);
-    if (fps_ok && sq[fps_idx].valid && sq[fps_idx].committed) $fatal(1, "lsu: data of the FPU for a store that is committed");
-  end
-`endif
-
   // Pre-compute Load beat geometry at Load AGU write time (off S0 critical path!)
   logic [3:0] agu_ld_sz, agu_ld_end;
   logic       agu_ld_is_q64;
@@ -1017,6 +1009,14 @@ module lsu (
   wire        fps_ok      = fps_v && !(flush && rob_fl(flush_rng, fps_rob));
   wire        fps_known   = sq[fps_idx].valid && sq[fps_idx].addr_ready;
   wire [63:0] fps_lane    = st_lane({fps_w64 ? fps_data[63:32] : fps_data[31:0], fps_data[31:0]}, sq[fps_idx].addr[1:0] & {2{fps_known}});
+
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst) begin
+    if (sq_h_req && !sq[sq_h].d_ok && !sq[sq_h].d_raw) $fatal(1, "lsu: a store leaves the queue without its data");
+    if (fps_ok && (sq[fps_idx].d_ok || sq[fps_idx].d_raw)) $fatal(1, "lsu: data of the FPU for store %0d, which has data already", fps_idx);
+    if (fps_ok && sq[fps_idx].valid && sq[fps_idx].committed) $fatal(1, "lsu: data of the FPU for a store that is committed");
+  end
+`endif
 
   // 2-Stage Pure-FF Pipelined Speculative Load Memory-Ordering Violation Check + SMC Bloom Filter!
   // - Stage 1 (T+1): 16x 28b addr compare -> viol_vec_q[15:0] AND 4x256b SMC Bloom -> st_ready_valid/smc!

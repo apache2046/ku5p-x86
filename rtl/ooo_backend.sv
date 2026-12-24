@@ -258,6 +258,7 @@ module ooo_backend #(
   output logic [x86_k62_pkg::PRF_BITS-1:0] fpu1_req_prd,
   output logic                             fpu1_req_prd_en,
   output logic [x86_k62_pkg::SQ_BITS-1:0]  fpu1_req_sq,
+  output logic                             fpu1_req_pks,  // a PACK for the store queue is in the first stage (not flushed or flushed): pure FF
   output logic [1:0]                       fpu1_req_width,
   output logic                             fpu1_req_fnx,
   output logic                             fpu1_req_use_imm,
@@ -809,6 +810,7 @@ module ooo_backend #(
     logic [1:0] ln;    // dispatch lane it came from: the payload bank
     logic     nw;      // dispatched in the last cycle: late_*[ln] applies
     logic     is_ds;
+    logic     is_pks;  // IQ_FP1: PACK whose result goes into the store queue
   } iq_fp_t;
 
   iq_int_t iq_alu0 [0:IQ_ALU0_SZ-1];
@@ -1318,6 +1320,7 @@ module ooo_backend #(
   (* keep = "true" *) flush_rng_t  flush_rng_q, flush_rng_lsu_q, flush_rng_fpu_q;
   logic                 ex1_div_hold_q;       // an operation for the divider (not DIV_PREP) was issued to pipe 1 in the last clock
   logic                 exf1_ds_hold_q;       // a division or square root was issued to FP1 in the last clock
+  logic                 exf1_pks_q;           // ... a PACK for the store queue
   logic                 fp_ds_flight_q;       // the unit is busy, or one was issued in the last two clocks: no other one yet
   logic                 fpu0_stall_q, fpu1_stall_q;
   // pure-FF 2nd-gen speculative wakeup cancel (cuts u_l1d -> wake0..2!): one for each queue (0 ALU0, 1 ALU1, 2 ALU2, 3 LD, 4 ST, 5 FP0), because it stands
@@ -1838,6 +1841,7 @@ module ooo_backend #(
   assign fpu1_req_prd          = exf1_q.u.prd;
   assign fpu1_req_prd_en       = exf1_q.u.prd_en;
   assign fpu1_req_sq           = exf1_q.u.sq_idx;
+  assign fpu1_req_pks          = exf1_pks_q;
   assign fpu1_req_width        = exf1_q.u.width;
   assign fpu1_req_fnx          = exf1_q.u.scale[0];
   assign fpu1_req_use_imm      = exf1_q.u.use_imm;
@@ -3874,6 +3878,7 @@ module ooo_backend #(
       flush_rng_fpu_q  <= '0;
       ex1_div_hold_q   <= 1'b0;
       exf1_ds_hold_q   <= 1'b0;
+      exf1_pks_q       <= 1'b0;
       fp_ds_flight_q   <= 1'b0;
       fpu0_stall_q     <= 1'b0;
       fpu1_stall_q     <= 1'b0;
@@ -4963,6 +4968,7 @@ module ooo_backend #(
 
       exf1_q.valid <= self1_v;
       exf1_ds_hold_q <= self1_v && iq_fp1[self1_i].is_ds;
+      exf1_pks_q     <= self1_v && iq_fp1[self1_i].is_pks;
       fp_ds_flight_q <= fpu_divsqrt_busy || exf1_ds_hold_q || (self1_v && iq_fp1[self1_i].is_ds);
       begin
         logic [15:0] cw1;
@@ -5822,6 +5828,7 @@ module ooo_backend #(
               iq_fp0[s].g2_int   <= 1'b0;
               iq_fp0[s].rdy_cw   <= disp_rcw_ok[sel];
               iq_fp0[s].is_ds    <= 1'b0;
+              iq_fp0[s].is_pks   <= 1'b0;
             end
             // IQ_FP1
             h0 = (iqf1_fslot[0] == 3'(s)); h1 = (iqf1_fslot[1] == 3'(s)); h2 = (iqf1_fslot[2] == 3'(s));
@@ -5839,6 +5846,7 @@ module ooo_backend #(
               iq_fp1[s].rdy_fb   <= disp_rfb_ok[sel];
               iq_fp1[s].spec_fa  <= 1'b0;
               iq_fp1[s].spec_fb  <= 1'b0;
+              iq_fp1[s].is_pks   <= p_fpst[sel];
               iq_fp1[s].rdy_cc   <= 1'b1;
               iq_fp1[s].rdy_int  <= 1'b1;
               iq_fp1[s].spec_int <= 1'b0;

@@ -478,6 +478,7 @@ module x86_k62_top #(
   logic [FPCC_BITS-1:0] fpu1_req_fpcc_dst;
   logic [PRF_BITS-1:0] fpu1_req_prd;
   logic [SQ_BITS-1:0]  fpu1_req_sq;
+  logic                fpu1_req_pks;
   logic [79:0]        fpu1_req_fa, fpu1_req_fb;
   logic [1:0]         fpu1_req_bypa, fpu1_req_bypb;
 
@@ -1397,7 +1398,7 @@ module x86_k62_top #(
     .fpu1_req_fp_writes_cc(fpu1_req_fp_writes_cc),
     .fpu1_req_prd(fpu1_req_prd),
     .fpu1_req_prd_en(fpu1_req_prd_en),
-    .fpu1_req_sq(fpu1_req_sq),
+    .fpu1_req_sq(fpu1_req_sq), .fpu1_req_pks(fpu1_req_pks),
     .fpu1_req_width(fpu1_req_width),
     .fpu1_req_use_imm(fpu1_req_use_imm),
     .fpu1_req_fnx(fpu1_req_fnx),
@@ -1738,7 +1739,7 @@ module x86_k62_top #(
     .req1_fp_writes_cc(fpu1_req_fp_writes_cc),
     .req1_prd(fpu1_req_prd),
     .req1_prd_en(fpu1_req_prd_en),
-    .req1_sq(fpu1_req_sq),
+    .req1_sq(fpu1_req_sq), .req1_pks(fpu1_req_pks),
     .req1_width(fpu1_req_width),
     .req1_use_imm(fpu1_req_use_imm),
     .req1_fnx(fpu1_req_fnx),
