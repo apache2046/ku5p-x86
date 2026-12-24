@@ -1024,5 +1024,111 @@
     "tq_v ? P_DISK : P_CON"
    ]
   ]
+ },
+ {
+  "name": "rep_io_length_after_stop",
+  "bug": "planted: a block of REP INS / OUTS that ends early for an interrupt reports its full length",
+  "fixed": "",
+  "tests": [
+   "test_w41_.*",
+   "rep_io"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "io_in_data_out <= {19'd0, rio_cnt_q};",
+    "io_in_data_out <= {19'd0, {1'b0, rio_nm1_q} + 13'd1};"
+   ]
+  ]
+ },
+ {
+  "name": "rep_io_sent_back_for_ever",
+  "bug": "REP INS / OUTS at an odd address made no progress when interrupts came at a short distance (found by the random programs, never in a bitstream)",
+  "fixed": "",
+  "tests": [
+   "test_w41_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "dev_rd_q <= !rst && (rio_1x_q || (",
+    "dev_rd_q <= !rst && (1'b0 || ("
+   ]
+  ]
+ },
+ {
+  "name": "rep_io_no_room",
+  "bug": "planted: the next element is read from the port although the last 8 bytes have not left for the memory",
+  "fixed": "",
+  "tests": [
+   "rep_io"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "&& !rio_xl && (!rio_fn || !rio_mbn));",
+    "&& !rio_xl);"
+   ]
+  ]
+ },
+ {
+  "name": "rep_io_limit_of_first_element",
+  "bug": "planted: the segment limit is checked for the first element of a block only",
+  "fixed": "",
+  "tests": [
+   "rep_io"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "{cs_lm1h, cs_lm1} = (w_q == W8) ? rio_nm1_q : (w_q == W16) ? {rio_nm1_q[10:0], 1'b1} : {rio_nm1_q[9:0], 2'b11};",
+    "{cs_lm1h, cs_lm1} = 12'd0;"
+   ]
+  ]
+ },
+ {
+  "name": "rep_io_beyond_64k",
+  "bug": "planted: a block with 16-bit addresses goes on behind 64 KB instead of at 0",
+  "fixed": "",
+  "tests": [
+   "rep_io"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "if (seg_chk_fault_q || rio_wrap_q || ",
+    "if (seg_chk_fault_q || "
+   ]
+  ]
+ },
+ {
+  "name": "rep_io_dma_waits",
+  "bug": "planted: a DMA request waits for the end of the block",
+  "fixed": "",
+  "tests": [
+   "test_w40_.*"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "<= intr_ready || rio_stop;",
+    "<= intr_ready;"
+   ]
+  ]
+ },
+ {
+  "name": "rep_io_video_memory",
+  "bug": "planted: a block goes to video memory with 8 bytes at a time",
+  "fixed": "",
+  "tests": [
+   "test_w40_.*"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "if (({m_lo_paddr_q[31:21], m_lo_paddr_q[20] && !a20m, m_lo_paddr_q[19:17]} == 15'h0005) || (m_lo_paddr_q[31:30] == 2'b11)) begin",
+    "if (1'b0) begin"
+   ]
+  ]
  }
 ]

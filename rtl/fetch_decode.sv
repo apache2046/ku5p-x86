@@ -705,6 +705,7 @@ module fetch_decode #(
   ucode_seq u_ucode (
     .valid(d2_p0.valid), .pc(d2_p0.pc), .next_pc(d2_p0.next_pc),
     .cs_d_mode(fe_cs_d_q), .ss_b_mode(fe_ss_b_q), .df_flag(df_flag),
+    .rio_blk(sys_mode && !df_flag && !rep_single_q && !tf_q),
     .pfx_66(d2_p0.pfx_66), .pfx_67(d2_p0.pfx_67),
     .pfx_rep(d2_p0.pfx_rep), .pfx_f2(d2_p0.pfx_f2), .seg_ovr(d2_p0.seg_ovr),
     .is_0f(d2_p0.is_0f), .op(d2_p0.op), .imm(d2_p0.imm),
