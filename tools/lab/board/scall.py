@@ -23,7 +23,7 @@ for attempt in range(3):
     b.snap(f'suite_{tag}_menu.png'); b.key('KeyS', delay=3); b.key('KeyE', delay=3); b.key('KeyO', delay=3); b.snap(f'suite_{tag}_ep.png')
 if sc.state() == 'other': sys.exit('StarCraft does not run')
 if 'x16' in what:
-    for i in (0, 7): go('screplay.py', str(i), tag, n=1); go('ana.py', f'res_{tag}_{i}.json'); time.sleep(3)
+    for i in (0, 1): go('screplay.py', str(i), tag, n=1); go('ana.py', f'res_{tag}_{i}.json'); time.sleep(3)
 if 'fight' in what: go('sc1x.py', '0', tag, '0.68', '66', '437', '60')
 if 'prof' in what: go('prof.py', '20', f'prof_{tag}_fight.npy', n=14)
 if 'mass' in what:

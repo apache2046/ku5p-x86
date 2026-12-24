@@ -984,3 +984,10 @@ DOS 游戏 s18 对 s14 `[板]`：Doom 206.7/210.8/197.1 fps（+10.7/+9.9/+9.0%�
 测试程序的启动代码：`tools/lab/guest/crt98.c`＋`build.py`（只用 MSVCRT/KERNEL32，Win98 可直接运行）。**入口函数里不要用内联汇编改 ESP**（编译器按旧 ESP 取局部变量，参数全错），用 `force_align_arg_pointer`。
 回归：`vid_scaler`、`s3_cursor` 进快速回归；`make s3-big` 拆成 9 路并行。regress.py 需要带 `unicorn` 的 python（`.build/lab/venv`）。
 
+### 6.5 KU5View：实时看 HDMI 的小窗口（用户要求，2026-12-24）
+
+- `open .build/KU5View.app`（源码 `tools/hdmicap/ku5view.m`，构建 `mkview.py`，测试 `test_view.py [live]`）。只读 `uvcrgb serve` 的共享内存，不需要 root，不影响录制；看不见时停画。菜单栏图标 “KU5”。
+- ⌘H 显示/隐藏，⌘M 最小化，⌘T 置顶，⌘F 裁黑边，⌘0/1/2 尺寸，**⌘K 键盘鼠标接管板子，⌃⌥ 释放**（走 8652 端口的 HID 服务，默认关闭；真板记事本试过 `[板]`）。**用户可能正在用它操作板子：烧写或跑自动测试前先说一声。**
+- 自己的错：**共享内存里是 B、G、R 顺序**，`uvcrgb raw/rec` 写文件时才换成 R、G、B；窗口第一版红蓝互换，由用户发现。测试数据是按同一个错误假设造的，所以全部通过。教训：测试必须和独立来源比较（现在 `live` 与帧缓冲比）。
+- 另一处：没有标 sRGB 的 IOSurface 在广色域显示器上数值原样送出，颜色过艳；已标注，用 CARenderer 离屏验证（不截用户的屏幕）。
+
