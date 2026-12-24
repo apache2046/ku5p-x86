@@ -112,13 +112,13 @@ class Fpga:
         while s.q: s.poll(0.0005); assert time.monotonic() < e, f'{len(s.q)} writes not confirmed'
 
 
-def start(img, *a, wait=True, **k):
-    p = subprocess.Popen([sys.executable, '-B', SERVER, '--disk', img, '--bind', '127.0.0.1', '--port', str(P), '--fpga-ip', '127.0.0.1', '--fpga-port', str(P + 1), '--web-port', str(W), '--view-port', str(V), '--logo', *a],
+def start(img, *a, wait=True, logo=False, **k):
+    p = subprocess.Popen([sys.executable, '-B', SERVER, '--disk', img, '--bind', '127.0.0.1', '--port', str(P), '--fpga-ip', '127.0.0.1', '--fpga-port', str(P + 1), '--web-port', str(W), '--view-port', str(V), *([] if logo else ['--logo']), *a],
                          **{**dict(stdout=subprocess.DEVNULL, stderr=open(T + '/log', 'a')), **k}); L.append(p); e = time.monotonic() + 15
     while wait and p.poll() is None and time.monotonic() < e:
         try: web('/stat'); break
         except OSError: time.sleep(0.03)
-    return p
+    assert not wait or p.poll() is None, 'the server does not start'; return p
 
 
 def stop(p, sig=signal.SIGTERM): p.send_signal(sig); p.wait(15); L.remove(p)
@@ -376,21 +376,23 @@ def numbers():
 
 
 def late():
-    """how long the PC waits for a sector while the image is sent: with a table of 24 MB (FAT32, mostly empty) in it, with web requests. Time stamps of the kernel, so that this program's own slowness does not count"""
+    """how long the PC waits for a sector while the image is sent: with a table of 24 MB (FAT32, nearly empty) in it, with web requests. Time stamps of the kernel, so that this program's own slowness does not count"""
     import array
-    a = T + '/l.img'; n = 3 << 21; fs = 47000; t = array.array('I', bytes(fs * 512)); m = bytearray(512); b = bytearray(512); F = Fpga(P); F.k.setsockopt(socket.SOL_SOCKET, 0x0400 if sys.platform == 'darwin' else 29, 1)
-    for i in range(len(t)): t[i] = 0x0FFFFFFF * (i < len(t) // 20 or i % 200000 == 0)
-    struct.pack_into('<BBBBBBBBII', m, 446, 0x80, 0, 0, 0, 12, 0, 0, 0, 63, n - 63); struct.pack_into('<HBHBHHBHHHII', b, 11, 512, 1, 32, 2, 0, 0, 0xF8, 0, 63, 255, 63, n - 63); struct.pack_into('<I', b, 36, fs); m[510:] = b[510:] = b'\x55\xaa'
+    a = T + '/l.img'; n = 9 << 20; half = 6 << 20; fs = 47000; t = array.array('I', bytes(fs * 512)); m = bytearray(512); b = bytearray(512); F = Fpga(P); F.k.setsockopt(socket.SOL_SOCKET, 0x0400 if sys.platform == 'darwin' else 29, 1)
+    for i in range(len(t) // 200): t[i] = 0x0FFFFFFF
+    struct.pack_into('<BBBBBBBBII', m, 446, 0x80, 0, 0, 0, 12, 0, 0, 0, 63, half - 63); struct.pack_into('<BBBBBBBBII', m, 462, 0, 0, 0, 0, 0x83, 0, 0, 0, half, n - half); struct.pack_into('<HBHBHHBHHHII', b, 11, 512, 1, 32, 2, 0, 0, 0xF8, 0, 63, 255, 63, half - 63); struct.pack_into('<I', b, 36, fs); m[510:] = b[510:] = b'\x55\xaa'
     with open(a, 'wb') as f: f.truncate(n * 512); f.write(m); f.seek(63 * 512); f.write(b); f.seek(95 * 512); f.write(t.tobytes())
-    p = start(a); F.poll(0.3); W = []; stop_ = []
+    p = start(a); W = []; stop_ = []
+    while not F.id: F.poll(0.001)
     def load():
         while not stop_:
             try: web('/disk?lba=1000000&n=16384'); web('/stat'); time.sleep(0.02)
             except OSError: pass
-    h = threading.Thread(target=load, daemon=True); h.start(); want = None; again = 0; got = set()
+    h = threading.Thread(target=load, daemon=True); h.start(); want = None; again = 0; got = set(); e = time.monotonic() + 60
     while len(W) < 500:
+        assert time.monotonic() < e and p.poll() is None, f'{len(W)} answers in 60 s'
         if want is None:
-            F.poll(R.random() * 0.006); want = R.randrange(n // 2, n) & ~127
+            F.poll(R.random() * 0.006); want = R.randrange(half, n) & ~127
             if want in got: want = None; continue
             t0 = time.time(); F.rd_no += 1; F.miss += 1; F.tx(1, 2, F.rd_no, want, F.fl()); t1 = time.time(); again = t1 + 0.016
         elif time.time() > again: F.tx(1, 2, F.rd_no, want, F.fl()); again += 0.016
@@ -403,13 +405,13 @@ def late():
                 s, u = struct.unpack('<qi', x[0][2][:12]); want = None
                 if t1 - t0 < 0.0001: W.append((s + u * 1e-6 - t0) * 1e3)                                      # (else this program was kept from running in between)
             F.hear(d)
-    stop_.append(1); h.join(6); stop(p); F.k.close(); W.sort(); m = len(W); assert W[m // 2] < 1 and W[m * 9 // 10] < 5, f'median {W[m // 2]:.2f}, 90 % {W[m * 9 // 10]:.2f} ms'
+    stop_.append(1); h.join(6); stop(p); F.k.close(); W.sort(); m = len(W); assert W[m // 2] < 1 and W[m * 99 // 100] < 4 and W[-1] < 40, f'median {W[m // 2]:.2f}, 99 % {W[m * 99 // 100]:.2f}, worst {W[-1]:.2f} ms'
     print(f'PASS answer for a wanted sector while the image is sent: median {W[m // 2]:.2f} ms, 99 % {W[m * 99 // 100]:.2f} ms, worst {W[-1]:.2f} ms ({F.piece >> 10} MB beside it)')
 
 
 def aside():
     """things that take long or go wrong beside the disk: a terminal that has been stopped (nobody reads what the server prints), a .hot file with half a number, one that cannot be written"""
-    F = Fpga(P); a = T + '/o.img'; c = Pc(F, image(a, 64, 15)[0], 0, 64 * 2048 - 8); open(T + '/o.hot', 'wb').write(bytes(4 * 100 + 3)); r, w = os.pipe(); p = start(a, '--no-preload', '--ahead', '0', '--hot', T + '/o.hot', stdout=w, stderr=w); assert p.poll() is None, 'the server does not start'; F.poll(0.3)
+    F = Fpga(P); a = T + '/o.img'; c = Pc(F, image(a, 64, 15)[0], 0, 64 * 2048 - 8); open(T + '/o.hot', 'wb').write(bytes(4 * 100 + 3)); r, w = os.pipe(); p = start(a, '--no-preload', '--ahead', '0', '--hot', T + '/o.hot', stdout=w, stderr=w); F.poll(0.3)
     for i in range(3000): F.tx(0x20, 32, 0, 0, 0, b'x' * 32); i % 50 or F.poll(0.001)
     c.check(50); c.write(50); F.drain(); os.unlink(T + '/o.hot'); os.mkdir(T + '/o.hot.tmp')
     for l in range(0, 5000 * 8, 8): F.read(l)
@@ -497,6 +499,19 @@ const key = (t, c) => H[t]({code: c, preventDefault() {}}), wait = ms => new Pro
 document.pointerLockElement = null; document.onpointerlockchange?.(); key('keyup', 'KeyW'); document.onmouseup({button: 2}); await wait(30); window.onpagehide?.(); el.onclick(); key('keydown', 'KeyS'); await wait(20); window.onpagehide?.(); console.log(JSON.stringify({L, most})) })()'''.replace('SCRIPT', s)
     r = subprocess.run([node, '-'], input=js, capture_output=True, text=True, timeout=20); assert r.returncode == 0, r.stderr; r = json.loads(r.stdout); k = lambda c, d: {'t': 'k', 'c': c, 'd': d}; mv = lambda x, y, z, b: {'t': 'm', 'dx': x, 'dy': y, 'dz': z, 'b': b}
     want = [k('KeyA', 1), k('KeyA', 0), mv(27, -18, 0, 0), mv(0, 0, 1, 0), mv(0, 0, 0, 2), k('KeyW', 1), {'t': 'r'}, k('KeyS', 1), 'beacon {"t":"r"}']; assert r['L'] == want and r['most'] == 1, r; print('PASS script of the web page: in order, one request at a time, released with the pointer')
+
+
+def owner():
+    """whose packets, whose files: a sector sent by somebody else in the network, MSDOS.SYS changed once and not at every start, a .cow file of another image, given as the image, full of old records; nohup"""
+    F = Fpga(P); a = T + '/j.img'; w = T + '/j.cow'; img = bytearray(image(a, 16, 20)[0]); data = 63 + 1 + 128 + 32; text = b'[Paths]\r\nWinDir=C:\\WINDOWS\r\n[Options]\r\nBootMenu=1\r\nAutoScan=1\r\n;\r\n;' + b'x' * 600; img[512 * (data - 32):512 * data] = b'WIN98      \x08'.ljust(32, b'\0') + b'MSDOS   SYS'.ljust(26, b'\0') + struct.pack('<HI', 2, len(text)) + bytes(31 * 512 + 448); img[512 * data:512 * data + 512] = text[:512]
+    open(a, 'wb').write(img); c = Pc(F, bytes(img), 5000, 5100); boot = lambda **k: start(a, '--no-preload', logo=True, **k); p = boot(preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN)); F.poll(0.4); d = F.read(data)
+    assert d == text[:512].replace(b'BootMenu=1', b'BootMenu=0').replace(b'AutoScan=1', b'AutoScan=0').replace(b'\r\n;\r\n', b'\r\nLogo=0\r\nBootDelay=0\r\n;\r\n')[:512], d; k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); k.connect(('10.255.255.255', 9)); me = k.getsockname()[0]; k.close()
+    k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); k.bind((me, 0)); k.sendto(H.pack(M, 3, 0, 0, 0, 0) + bytes(512), ('127.0.0.1', P)); F.poll(0.2); F.mem.pop(0, None); assert F.read(0) == c.right(0), f'a packet from {me} has overwritten the partition table'; k.close()
+    p.send_signal(signal.SIGHUP); F.poll(0.3); assert p.poll() is None, 'nohup'; stop(p, signal.SIGKILL); n = os.path.getsize(w); p = boot(); F.poll(0.3); stop(p, signal.SIGKILL); assert os.path.getsize(w) == n, 'the same MSDOS.SYS is written again at every start'; i0 = F.id
+    c.write(3); open(w, 'ab').write(b''.join(struct.pack('<I', 5200 + i % 10) + struct.pack('<Q', i) * 64 for i in range(60000))); p = boot(); F.drain(); c.write(3); F.drain(); assert os.path.getsize(w) < 100 * 516 and F.id == i0; assert F.read(5203) == struct.pack('<Q', 59993) * 64; stop(p); got = changed(w); assert all(got[l] == d for l, d in c.new.items())
+    b = T + '/j.raw'; open(b, 'wb').write(img[:8 << 20])
+    for x in ([b], [w, '--cow', w]): p = start(*x, wait=False); e = p.wait(5); assert e, f'{x} is served'; L.remove(p)
+    assert changed(w) == got; F.k.close(); print('PASS packets of others, MSDOS.SYS, a .cow file of another image or given as the image or full of old records, nohup')
 
 
 class Old(Fpga):
@@ -603,13 +618,26 @@ def chaos():
     f.close(); F.k.close(); print('PASS everything in any order: ' + ', '.join(f'{v} {k}' for k, v in sorted(count.items())))
 
 
-PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside, sticks, strangers, page, pointer, older, chaos]
+PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside, sticks, strangers, page, pointer, owner, older, chaos]
+
+
+def together():
+    """all parts, four at a time, each in a process of its own (70 s one after the other); the one that measures times alone at the end"""
+    from concurrent.futures import ThreadPoolExecutor
+    run = lambda f: subprocess.run([sys.executable, '-B', os.path.abspath(__file__), f.__name__], capture_output=True, text=True); bad = 0
+    with ThreadPoolExecutor(4) as x: L = [(f, x.submit(run, f)) for f in PARTS if f is not late]; L = [(f, r.result()) for f, r in L]
+    for f, r in L + [(late, run(late))]:
+        o = r.stdout.strip().split('\n'); print('\n'.join(l for l in o if l != 'test_ku5_server: PASS'), flush=True); bad += r.returncode != 0
+        if r.returncode: print(f'FAILED: {f.__name__}\n' + r.stderr[-3000:], flush=True)
+    return bad
 
 
 if __name__ == '__main__':
+    if not sys.argv[1:]:
+        shutil.rmtree(T); bad = together(); print(f'test_ku5_server: {"PASS" if not bad else f"FAILED ({bad})"}'); sys.exit(bad != 0)
     try:
         for f in PARTS:
-            if not sys.argv[1:] or f.__name__ in sys.argv[1:]: R.seed(7); f()
+            if f.__name__ in sys.argv[1:]: R.seed(7); f()
         print('test_ku5_server: PASS')
     except BaseException:
         try: print(web('/state'))
