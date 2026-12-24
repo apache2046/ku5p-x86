@@ -1331,7 +1331,7 @@
   "bug": "REP INS / OUTS at an odd address made no progress when interrupts came at a short distance (found by the random programs, never in a bitstream)",
   "fixed": "",
   "tests": [
-   "test_w41_.*"
+   "test_w44_.*"
   ],
   "edits": [
    [
@@ -1373,9 +1373,10 @@
  },
  {
   "name": "rep_io_beyond_64k",
-  "bug": "planted: a block with 16-bit addresses goes on behind 64 KB instead of at 0",
+  "bug": "planted: a block with 16-bit addresses in a segment larger than 64 KB goes on behind 64 KB instead of at 0",
   "fixed": "",
   "tests": [
+   "test_w43_.*",
    "rep_io"
   ],
   "edits": [
@@ -1391,7 +1392,7 @@
   "bug": "planted: a DMA request waits for the end of the block",
   "fixed": "",
   "tests": [
-   "test_w40_.*"
+   "test_w40_rep_io_blocks"
   ],
   "edits": [
    [
@@ -1406,7 +1407,7 @@
   "bug": "planted: a block goes to video memory with 8 bytes at a time",
   "fixed": "",
   "tests": [
-   "test_w40_.*"
+   "test_w40_rep_io_blocks"
   ],
   "edits": [
    [
@@ -1927,6 +1928,21 @@
   ]
  },
  {
+  "name": "cd_data_port_waits_too_late",
+  "bug": "planted: at the end of a sector in the middle of a block the data port waits one clock too late: only a processor that asks for the next element at once (REP INS by blocks) reads old data",
+  "fixed": "",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "  assign hold   = (st == A_MORE);",
+    "  logic more_q; always_ff @(posedge clk) more_q <= (st == A_MORE);\n  assign hold   = (st == A_MORE) && more_q;"
+   ]
+  ]
+ },
+ {
   "name": "device_read_begins_again",
   "bug": "v6.4: an ordinary load went between the two halves of a device read; its end ended the read, which began again from its first half",
   "fixed": "int32",
@@ -1962,6 +1978,103 @@
   ]
  },
  {
+  "name": "large_page_one_flag",
+  "bug": "one flag for the whole TLB: once any 4 MB page was in use every INVLPG flushed everything (31 clocks an access instead of 6)",
+  "fixed": "this commit",
+  "tests": [
+   "nt5_large_page_clocks"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "lp_mem[inv_lp_q ? inv_lpa_q : w_vaddr_q[31:22]] <= !inv_lp_q;",
+    "lp_mem[inv_lp_q ? inv_lpa_q : w_vaddr_q[31:22]] <= !inv_lp_q;\n  logic lp_any_q; always_ff @(posedge clk) lp_any_q <= !rst && (lp_any_q || lp_set_q);"
+   ],
+   [
+    "rtl/mmu_tlb.sv",
+    "inv_lp_q  <= invlpg_en && lp_rd;",
+    "inv_lp_q  <= invlpg_en && lp_any_q;"
+   ]
+  ]
+ },
+ {
+  "name": "large_page_scrub_again",
+  "bug": "every walk of a 4 MB page retires the older translations, not only the first one of its 4 MB: with global pages one scrub after the other",
+  "fixed": "this commit",
+  "tests": [
+   "nt5_large_page_clocks"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "if (!lp_w_q) begin",
+    "if (1'b1) begin"
+   ]
+  ]
+ },
+ {
+  "name": "large_page_invlpg_one_set",
+  "bug": "rule: INVLPG of an address in a 4 MB page has to drop all 4 KB pieces of it",
+  "fixed": "",
+  "tests": [
+   "nt5_large_page_invalidation",
+   "nt5_random_page_sizes"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "inv_lp_q  <= invlpg_en && lp_rd;",
+    "inv_lp_q  <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "large_page_old_small_pages",
+  "bug": "rule: the first 4 MB page of a range retires the 4 KB translations that were there before",
+  "fixed": "",
+  "tests": [
+   "nt5_switch_to_large_pages",
+   "nt5_random_page_sizes"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "if (!lp_w_q) begin",
+    "if (1'b0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "sincos_pair_not_cleared",
+  "bug": "planted: another operation between FSIN and FCOS of the same operand overwrites the registers of the pair, and the second one still uses them",
+  "fixed": "never there",
+  "tests": [
+   "test_x87_trans"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "            pair_v_q <= pair_hit_c;             // (every",
+    "            if (pair_hit_c) pair_v_q <= 1'b1;             // (every"
+   ]
+  ]
+ },
+ {
+  "name": "sincos_pair_any_operand",
+  "bug": "planted: the second instruction of a sine and cosine pair takes the result of another operand",
+  "fixed": "never there",
+  "tests": [
+   "test_x87_trans"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "&& (fa_q == pair_fa_q);",
+    ";"
+   ]
+  ]
+ },
+ {
   "name": "parts_keep_the_way",
   "bug": "a load in several parts keeps stage S0 while it waits for a store that crosses a page; an older load whose address comes last cannot pass, nothing moves until the next interrupt",
   "fixed": "fpst (int32 and before)",
@@ -1973,6 +2086,31 @@
     "rtl/lsu.sv",
     "if (mb_active && !s1_valid && !lq[mb_lq_idx].is_mmio && !lq[mb_lq_idx].xpage_zero) begin",
     "if (1'b0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "fbstp_takes_a_bypass",
+  "bug": "FBSTP and FNSAVE read the x87 registers through the operand register of FP pipe 0 and took a result bus that was meant for the (younger) operation selected there",
+  "fixed": "int32",
+  "tests": [
+   "test_w45_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "(!sys_u_active_q && ld_fp_ok ",
+    "(ld_fp_ok "
+   ],
+   [
+    "rtl/ooo_backend.sv",
+    "(!sys_u_active_q && fp0_wb_ok && fp_wb0.fprd_en ",
+    "(fp0_wb_ok && fp_wb0.fprd_en "
+   ],
+   [
+    "rtl/ooo_backend.sv",
+    "(!sys_u_active_q && fp1_wb_ok && fp_wb1.fprd_en ",
+    "(fp1_wb_ok && fp_wb1.fprd_en "
    ]
   ]
  }
