@@ -389,6 +389,24 @@ module x87_trans (
   end
   wire [83:0] addA_res_c = addA_sub_c ? (addA_a_c - addA_b_c) : (addA_a_c + addA_b_c);
 
+  // The logarithm takes a step when X + (X >>> i) <= 2. That was read off the sum of adder A, 84 bits compared behind 84 bits added, and the adder's inputs
+  // for other states (op_q, horn_exp_q) stood before both: false paths to 168 clock enables. 2 - X - (X >>> i) >= 0 from the two registers alone is one row
+  // of LUTs (three numbers to two, one of them a constant) and one carry chain; only the sign is used.
+  localparam logic [84:0] BKM_K = {1'b0, Q80_TWO} + 85'd2;       // (-X = ~X + 1, twice)
+  logic [84:0] bkm_a_c, bkm_b_c, bkm_s_c, bkm_c_c, bkm_d_c;
+  always_comb begin
+    bkm_a_c = ~{cx_q[83], cx_q};
+    bkm_b_c = ~{sh_r_q[83], sh_r_q};
+    bkm_s_c = bkm_a_c ^ bkm_b_c ^ BKM_K;
+    bkm_c_c = {(bkm_a_c[83:0] & bkm_b_c[83:0]) | (BKM_K[83:0] & (bkm_a_c[83:0] | bkm_b_c[83:0])), 1'b0};
+    bkm_d_c = bkm_s_c + bkm_c_c;
+  end
+  wire        bkm_step_c = !bkm_d_c[84];
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst && (st_q == ST_CORDIC) && cd_ph_q && (cd_mode_q == 2'd3) && (bkm_step_c != ($signed(addA_res_c) <= $signed(Q80_TWO))))
+    $fatal(1, "x87_trans: step of the logarithm, X %h, shifted %h", cx_q, sh_r_q);
+`endif
+
   wire        addB_sub_c = !cd_t_c;
   wire [83:0] addB_res_c = addB_sub_c ? (84'(cy_q) - 84'(sh_r_q)) : (84'(cy_q) + 84'(sh_r_q));
 
@@ -1088,7 +1106,7 @@ module x87_trans (
                   cx_q <= $signed(addA_res_c);
                 end
               end else begin                // BKM L-mode (FLOG2 / FLOG2P1)
-                if ($signed(addA_res_c) <= $signed(Q80_TWO)) begin
+                if (bkm_step_c) begin           // X + (X >>> i) <= 2
                   cx_q <= $signed(addA_res_c);
                   cz_q <= $signed(addC_res_c);
                 end
