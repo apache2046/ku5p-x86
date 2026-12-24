@@ -329,6 +329,7 @@ module fetch_decode #(
   logic               f1_alt_go_c, f1_alt_bad_c, uc_f1_stale;
   logic [UC_BITS-3:0] f1_set_nx_c;             // f1_set_early_c as if the L1I had no miss
   logic               f1_miss_c;               // it has one: the fetch goes back
+  logic               f1_go_uc_c, f1_go_nx_c;  // the fetch goes on: next line of the micro-op cache / sequential address
   uop_cache #(.UC_BITS(UC_BITS), .GEN_W(UC_GEN_W)) u_uc (
     .clk           (clk),
     .rst           (rst),
@@ -1617,8 +1618,8 @@ module fetch_decode #(
         ibuf_pc_early_c = ((ibuf_pop_cnt != 2'd0) && (ibuf_cnt == 6'd0)) ? fh.pc : ibuf_pc_adv_c;
     end
   end
-  wire         f1_go_uc_c  = uc_f1_raw_req && !d2_false_redir_c;
-  wire         f1_go_nx_c  = !rst && !redirect_valid && !d2_false_redir_c && !uc_f1_stale && !l1i_refill_busy && if_tlb_ok &&
+  assign       f1_go_uc_c  = uc_f1_raw_req && !d2_false_redir_c;
+  assign       f1_go_nx_c  = !rst && !redirect_valid && !d2_false_redir_c && !uc_f1_stale && !l1i_refill_busy && if_tlb_ok &&
                              (uc_mode_q ? !uc_f1_hit_eff : (!dec_want_uc && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4)));
   assign       f1_miss_c   = !rst && !redirect_valid && !d2_false_redir_c && !uc_mode_q && l1i_f2_valid && f2_meta_valid && !l1i_f2_hit;
 `ifdef SIMULATION
