@@ -146,6 +146,15 @@ _snap_code:                                 # the gate of IRQ0: interrupts are o
     in al, dx
     test al, 0x88
     jnz .Lchain
+    mov al, 0x0a                            # and no interrupt of a disk that has not been taken yet? (one that is masked may wait for ever)
+    out 0xa0, al
+    in al, 0xa0
+    mov ah, al
+    in al, 0xa1
+    not al
+    and al, ah
+    test al, 0xc0
+    jnz .Lchain
 
     # ---- save ----
     mov dword ptr [ebx+S_ARM], 0
@@ -207,6 +216,7 @@ _snap_code:                                 # the gate of IRQ0: interrupts are o
     je .Lpic
     mov al, 0x0a
     out 0x20, al
+    out 0xa0, al
     mov al, 0xc2                            # PIT: status and count of counter 0, then the largest count within two periods
     out 0x43, al
     in al, 0x40
