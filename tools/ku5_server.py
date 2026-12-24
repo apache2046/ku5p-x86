@@ -57,6 +57,13 @@ def store(path, d):
     os.replace(path + '.tmp', path)
 
 
+def num(v, lo, hi):
+    """a number out of a message, within limits; an error if it is none"""
+    v = float(v)
+    if v != v: raise ValueError('not a number')
+    return max(lo, min(hi, v))
+
+
 def c16(x): return (x & 0xFFFF ^ 0x8000) - 0x8000                                          # difference of two numbers of 16 bits
 
 
@@ -411,6 +418,7 @@ class Link:
 
     def put_mouse(s, dx=0, dy=0, dz=0, b=None, own=False):
         """movement (right and up are positive), wheel, buttons (1 left, 2 right, 4 middle); own: a report of its own"""
+        dx, dy, dz, b = int(num(dx, -20000, 20000)), int(num(dy, -20000, 20000)), int(num(dz, -127, 127)), b if b is None else int(b) & 7
         with s.lock:
             b = s.btn if b is None else b; m = s.mouse; s.btn = b
             if m and not own and m[-1][4] and m[-1][3] == b: m[-1][0] += dx; m[-1][1] += dy; m[-1][2] += dz
@@ -519,31 +527,40 @@ class Pc:
     """keyboard, mouse and screen as a user sees them"""
     def __init__(s, link):
         s.l = link; s.p = None; s.scale = 1.0; s.old = (640, 480); s.down = []; s.lk = threading.RLock()        # p: where the pointer is; scale: dots for a count of the mouse
+        s.kl = threading.RLock(); s.one = threading.Lock(); s.over = False                 # kl: keys and "down", which has those that are held; one: one text after the other; over: nothing is pressed any more
 
     def hotkey(s, keys, hold=0.05):
-        K = [k for k in keys if k in KEYS]
-        for k in K: s.l.put_keys(make(k)); time.sleep(0.02)
-        time.sleep(hold)
-        for k in reversed(K): s.l.put_keys(brk(k)); time.sleep(0.02)
+        K = [k for k in keys if k in KEYS]; hold = num(hold, 0, 60)
+        with s.one:
+            for k in K: s.key(k, 1); time.sleep(0.02)
+            time.sleep(hold)
+            for k in reversed(K): s.key(k, 0); time.sleep(0.02)
 
     def type(s, text, delay=0.035):
-        for ch in text:
-            if ch not in CHARS: continue
-            k, sh = CHARS[ch]
-            if sh: s.l.put_keys(make('ShiftLeft')); time.sleep(0.015)
-            s.l.put_keys(make(k)); time.sleep(delay); s.l.put_keys(brk(k))
-            if sh: time.sleep(0.015); s.l.put_keys(brk('ShiftLeft'))
-            time.sleep(delay)
+        delay = num(delay, 0, 5)
+        with s.one:                                                                        # (two at once would share the shift key)
+            for ch in text:
+                if ch not in CHARS or s.over: continue
+                k, sh = CHARS[ch]
+                if sh: s.key('ShiftLeft', 1); time.sleep(0.015)
+                s.key(k, 1); time.sleep(delay); s.key(k, 0)
+                if sh: time.sleep(0.015); s.key('ShiftLeft', 0)
+                time.sleep(delay)
 
     def key(s, k, d):
         if k not in KEYS: return
-        s.l.put_keys(make(k) if d else brk(k))
-        if d and k not in s.down: s.down.append(k)
-        elif not d and k in s.down: s.down.remove(k)
+        with s.kl:
+            if d and s.over: return
+            s.l.put_keys(make(k) if d else brk(k))
+            if d and k not in s.down: s.down.append(k)
+            elif not d and k in s.down: s.down.remove(k)
 
     def release(s):
-        for k in list(s.down): s.key(k, 0)
+        with s.kl:
+            for k in list(s.down): s.key(k, 0)
         if s.l.btn: s.l.put_mouse(b=0)
+
+    def end(s): s.over = True; s.release()
 
     def mode(s):
         t = s.l.st; return (t.get('w') or 640, t.get('h') or 480)
@@ -559,7 +576,7 @@ class Pc:
             x, y = max(0, min(w - 1, x)), max(0, min(h - 1, y)); cx, cy = round((x - s.p[0]) / s.scale), round((y - s.p[1]) / s.scale); s.p = [s.p[0] + cx * s.scale, s.p[1] + cy * s.scale]; s.l.put_mouse(cx, -cy, 0, b)
 
     def click(s, b=1, double=False):
-        for i in range(2 if double else 1):
+        for i in range(0 if s.over else 2 if double else 1):
             if i: time.sleep(0.08)
             s.l.put_mouse(b=b, own=True); time.sleep(0.04); s.l.put_mouse(b=0, own=True)
 
@@ -609,22 +626,38 @@ def png(w, h, rgb):
     return b'\x89PNG\r\n\x1a\n' + c(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + c(b'IDAT', zlib.compress(raw, 4)) + c(b'IEND', b'')
 
 
+def gone(a):
+    """nobody has this port of this computer any more: the program that had it has ended"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as k:
+        try: k.bind(a); return True
+        except OSError: return False
+
+
 def view_port(pc, k):
     """JSON datagrams of KU5View"""
+    k.settimeout(0.5); who = None; t = said = 0.0                                          # who: the program that has pressed something. If it ends without a word, its keys and buttons go up
     while pc.l.run:
+        now = time.monotonic()
+        if who and now - t > 0.5:
+            t = now
+            if not pc.down and not pc.l.btn: who = None
+            elif gone(who): say('[VIEW] the program that held', *pc.down, 'a button' if pc.l.btn else '', 'down has ended'); pc.release(); who = None
         try: d, a = k.recvfrom(4096)
+        except socket.timeout: continue
         except OSError:                                                                    # (closed: the end)
             if k.fileno() < 0: break
             continue
         try:
             e = json.loads(d)
+            if e.get('d') or e.get('b'): who = a
             if 'k' in e: pc.key(e['k'], int(e.get('d', 0)))
             elif 'x' in e: pc.point(float(e['x']), float(e['y']), e.get('b')); e.get('dz') and pc.l.put_mouse(dz=-int(e['dz']))
             elif 'dx' in e or 'dz' in e or 'b' in e: pc.p = None if e.get('dx') or e.get('dy') else pc.p; pc.l.put_mouse(int(e.get('dx', 0)), int(e.get('dy', 0)), -int(e.get('dz', 0)), e.get('b'))
             elif 'release' in e: pc.release()
             elif 'state' in e:
                 t = pc.l.st; k.sendto(json.dumps(dict(v=pc.l.ver, w=t.get('w', 0), h=t.get('h', 0), leds=t.get('leds', 0), cx=t.get('cx', 0), cy=t.get('cy', 0), con=bool(t.get('fl2', 0) & 1), mouse=bool(t.get('fl', 0) & 2))).encode(), a)
-        except (ValueError, KeyError, TypeError) as x: say('[VIEW]', x, d[:80])
+        except Exception as x:                                                             # (whatever it was, the next one is right again)
+            if now - said > 1: said = now; say('[VIEW]', type(x).__name__, x, d[:80])
 
 
 PAGE = """<!doctype html><meta charset=utf-8><title>KU5P-X86</title><style>body{background:#0f172a;color:#e2e8f0;font:15px system-ui;text-align:center}#p{width:1280px;max-width:98vw;outline:2px solid #38bdf8}</style>
@@ -662,8 +695,10 @@ def web(pc, port, wait=20):
 
         def do_POST(s):
             p = urllib.parse.urlsplit(s.path).path; r = s.rfile.read(int(s.headers.get('Content-Length', 0)))
-            try: e = json.loads(r) if r else {}
-            except ValueError: return s.out({'error': 'no JSON'}, code=400)
+            try: s.act(p, json.loads(r) if r else {})
+            except (LookupError, ValueError, TypeError, AttributeError, OverflowError) as x: s.out({'error': f'{type(x).__name__}: {x}'}, code=400)
+
+        def act(s, p, e):
             if p == '/type': pc.type(str(e.get('text', '')), float(e.get('delay', 0.035)))
             elif p == '/hotkey': pc.hotkey(e.get('keys', []), float(e.get('hold', 0.05)))
             elif p == '/move': pc.point(float(e['x']), float(e['y'])); pc.l.drained()
@@ -700,7 +735,7 @@ def main():
     except KeyboardInterrupt: pass
     finally:
         for i in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(i, signal.SIG_IGN)
-        for f in (w.shutdown, w.server_close, k.close, pc.release, lambda: l.drained(0.3), l.settle, lambda: l.close(t), d.close):      # (the ports first: the next server may be waiting for them; the file in any case)
+        for f in (w.shutdown, w.server_close, k.close, pc.end, lambda: l.drained(0.3), l.settle, lambda: l.close(t), d.close):      # (the ports first: the next server may be waiting for them; the file in any case)
             try: f()
             except Exception: say(traceback.format_exc())
         if not aside.stop(): os._exit(0)                                                   # (a stopped terminal: the end of Python would wait for it)

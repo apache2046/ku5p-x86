@@ -147,9 +147,14 @@ def changed(cow):
 
 def meanwhile(F, f, *a, **k):
     """f() while the FPGA goes on"""
-    r = []; t = threading.Thread(target=lambda: r.append(f(*a, **k)), daemon=True); t.start()
+    r = []; bad = []
+    def g():
+        try: r.append(f(*a, **k))
+        except Exception as e: bad.append(e)
+    t = threading.Thread(target=g, daemon=True); t.start()
     while t.is_alive(): F.poll(0.002)
-    return r[0] if r else None
+    if bad: raise bad[0]
+    return r[0]
 
 
 def filled(F, t=30):
@@ -411,7 +416,44 @@ def aside():
     c.check(20); assert p.poll() is None; os.close(r); os.close(w); F.tx(0x20, 3, 0, 0, 0, b'end'); c.check(20); stop(p); c.saved(T + '/o.cow', 'at the end'); F.k.close(); print('PASS a stopped terminal, a closed one, a .hot file with half a number, one that cannot be written')
 
 
-PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside]
+def keys(F): return b''.join(d[8:8 + d[6]] for d in F.input)
+
+
+def typed(b):
+    """the text of a stream of key codes, as a PC with a US keyboard reads it; and the keys that are down at its end"""
+    sys.path.insert(0, os.path.dirname(SERVER)); from ku5_keys import CHARS, KEYS
+    C = {(KEYS[k], s): c for c, (k, s) in reversed(CHARS.items())}; t = ''; down = set(); i = 0
+    while i < len(b):
+        e = b[i] == 0xE0; i += e; u = b[i] == 0xF0; i += u; k = (0xE0, b[i]) if e else (b[i],); i += 1; (down.discard if u else down.add)(k)
+        if not u and k not in ((0x12,), (0x59,)): t += C.get((k, (0x12,) in down or (0x59,) in down), '?')
+    return t, down
+
+
+def buttons(F): return [struct.unpack('<hhbB', d[:6])[3] & 7 for d in F.input if d[5] & 0x80]
+
+
+def sticks():
+    """keys and buttons go up when the program that holds them ends, when a request is wrong, when the server ends; two texts at once stay two texts; no datagram can stop the server"""
+    F = Fpga(P); a = T + '/i.img'; image(a, 8, 16); p = start(a, '--no-preload'); F.poll(0.4); new = lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM); v = new(); u = new()
+    for m in (b'{"x":1,"y":1,"b":"1x"}', b'{"dx":1e999}', b'{"dx":1,"dy":1,"b":[]}', b'[' * 4000, b'"k"', b'[1]', b'7', b'\xff\xfe', b'{"k":["a"],"d":1}', b'{"x":NaN,"y":1e999,"b":0}', b'{"dx":1e300,"dy":-1e300,"b":0}'): v.sendto(m, ('127.0.0.1', V))
+    F.poll(0.6); F.input = []; view(v, k='KeyA', d=1); view(v, k='KeyA', d=0); F.poll(0.4); assert p.poll() is None and typed(keys(F)) == ('a', set()), f'after wrong datagrams: {keys(F).hex()}'
+    F.input = []; view(v, k='ShiftLeft', d=1); view(v, k='KeyW', d=1); view(v, dx=1, dy=0, b=1); F.poll(2.0); assert len(typed(keys(F))[1]) == 2 and buttons(F)[-1] == 1, 'a program that lives and holds keys was disturbed'
+    v.close(); F.poll(1.5); assert not typed(keys(F))[1] and buttons(F)[-1] == 0, f'the program that held them has ended: {typed(keys(F))[1]} still down, buttons {buttons(F)[-1]}'
+    F.input = []
+    for o in ({'text': 'A', 'delay': -1}, {'text': 'B', 'delay': 'x'}):
+        try: meanwhile(F, web, '/type', o)
+        except Exception: pass
+    F.poll(0.3); assert not typed(keys(F))[1], f'a text with a wrong delay leaves keys down: {typed(keys(F))}'
+    F.input = []; A, B = 'Hello World ' * 3, '{["|"]} ' * 4; h = [threading.Thread(target=web, args=('/type', {'text': t, 'delay': 0.002})) for t in (A, B)]; [x.start() for x in h]
+    while any(x.is_alive() for x in h): F.poll(0.005)
+    F.poll(0.2); t = typed(keys(F))[0]; assert t in (A + B, B + A), f'two texts at once: {t!r}'
+    F.input = []; x = threading.excepthook; threading.excepthook = lambda *a: 0; h = threading.Thread(target=lambda: web('/type', {'text': 'ABCDEFGH' * 40, 'delay': 0.01}), daemon=True); h.start(); view(u, dx=0, dy=0, b=2); F.poll(0.4); p.send_signal(signal.SIGTERM); e = time.monotonic() + 10
+    while p.poll() is None and time.monotonic() < e: F.poll(0.005)
+    assert p.poll() is not None; L.remove(p); F.poll(0.1); assert len(typed(keys(F))[0]) > 3 and not typed(keys(F))[1] and buttons(F)[-1] == 0, f'the server has ended while a text was typed: {typed(keys(F))[1]} still down, buttons {buttons(F)[-1]}'
+    h.join(5); threading.excepthook = x; F.k.close(); u.close(); print('PASS no key and no button sticks: program ended, wrong requests, end of the server; two texts at once')
+
+
+PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside, sticks]
 
 
 if __name__ == '__main__':
