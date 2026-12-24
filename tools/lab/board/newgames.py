@@ -31,7 +31,8 @@ G = {
  'tsdemo': ('tsdemo', 260, ['see:menu:60', '@320,256', 'see:load:20', '@385,370', 'see:city:60', 3], 'city', 12, ['!320,478', 2, '!320,1', 2, '!638,240', 2, '!1,240', 2, '!320,240', 1], ['Escape', 1.5, '@320,296', 1.5, '@204,260', 5, '@320,392', 5], None),
  'worms2': ('worms2', 300, ['see:title:60', 2, '@320,240', 'try:game:110', 1], 'game', 10, [], ['Escape', 2, '@169,184', 2, 'click', 9, 'Escape', 5], None),                    # hot seat: after a minute it is the other player's turn and the view moves on
  'tr2':    ('tr2', 150, [9, '@464,459', 'see:lara:60', 2], 'lara', 12, ['hold:ArrowUp:3', 'hold:ArrowLeft:1.5', 'hold:ArrowUp:3', 'hold:ArrowRight:1.5'], ['AltLeft+F4', 4, '@400,478', 4], None),
- 'fallout': ('fallout', 260, [9, '@480,388', 3, '@490,336', 12, 'Escape', 2.5, 'Escape', 'see:menu:30', '@438,98', 5, '@89,330', 4, 'Enter', 'see:junktown:60', 2], 'junktown', 12, ['!2,200', 2.5, '!638,200', 2.5, '!320,2', 2.5, '!320,200', 1], ['F10', 1.5, 'KeyY', 3] + ['Escape', 2] * 8 + ['@438,221', 4], None),
+ 'tr2b':   ('tr2b', 150, [9, '@464,459', 'see:venice:60', 2], 'venice', 12, ['hold:ArrowUp:3', 'hold:ArrowLeft:1.5', 'hold:ArrowUp:3', 'hold:ArrowRight:1.5'], ['AltLeft+F4', 4, '@400,478', 4], None),
+ 'fallout': ('fallout', 260, [9, '@480,388', 3, '@490,336', 12, 'Escape', 2.5, 'Escape', 'see:menu:30', '@438,98', 5, '@89,330', 4, 'Enter', 'see:junktown:60', 2], 'junktown', 12, ['!2,200', 2.5, '!638,200', 2.5, '!320,2', 2.5, '!320,200', 1], ['F10', 1.5, 'KeyY', 6, '@438,221', 4] + ['click', 3] * 4, None),
  'smac':   ('smac', 200, [10, 'Enter', 'see:menu:60', '@608,195', 15, 'Enter', 3, 'Enter', 3, 'Enter', 3], None, 10, ['hold:ArrowRight:2', 'hold:ArrowDown:2', 'hold:ArrowLeft:2'], [], None),                                  # another map every time
  'unreal': ('unreal', 330, [35, 'Tab', 0.6, '=timedemo 1 1 2\n', 40], None, 10, [150], [], cycles),
 }
@@ -46,17 +47,20 @@ class Stop(Exception): pass
 
 
 def go(game, A):
+    last = seen = None
     for a in A:
         if isinstance(a, (int, float)): time.sleep(a * SL if a >= 3 else a)
         elif a == 'click': b.mouse(0, 0, click=True)                 # where the pointer is
         elif a[:4] in ('see:', 'try:'):
-            _, name, most = a.split(':'); t = time.time(); c = best = -1
-            while c <= 0.9 and time.time() - t < float(most) * SL: time.sleep(0.4); c = like('ng.png', game, name) if b.snap('ng.png') else -1; best = max(best, c)
+            _, name, most = a.split(':'); most = float(most) * SL; t = tc = time.time(); c = best = -1
+            while c <= 0.9 and time.time() - t < most:
+                time.sleep(0.4); ok = b.snap('ng.png'); c = like('ng.png', game, name) if ok else -1; best = max(best, c)
+                if c <= 0.9 and ok and last and seen and time.time() - tc > max(4, most / 5) and like('ng.png', game, seen) > 0.9: b.click(*last); tc = time.time()          # still the picture before the click: a menu that has just come up may not take one
             if c <= 0.9 and a[0] == 't': continue
-            if c <= 0.9: raise Stop(f'never saw {name} in {float(most) * SL:.0f} s (likeness at most {best})')
-            shot(game, name); time.sleep(0.5)
+            if c <= 0.9: raise Stop(f'never saw {name} in {most:.0f} s (likeness at most {best})')
+            shot(game, name); time.sleep(1); seen, last = name, None
         elif a[0] == '=': b.type(a[1:], 0.03)
-        elif a[0] == '@': b.click(*map(int, a[1:].split(',')))
+        elif a[0] == '@': last = tuple(map(int, a[1:].split(','))); b.click(*last)
         elif a[0] == '!': b.move(*map(int, a[1:].split(',')))
         elif a.startswith('hold:'): b.key(*a.split(':')[1].split('+'), hold=float(a.split(':')[2]))
         else: b.key(*a.split('+'), delay=0.4)
