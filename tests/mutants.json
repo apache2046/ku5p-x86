@@ -61,6 +61,36 @@
   ]
  },
  {
+  "name": "l1i_predecode_bits_of_another_line",
+  "bug": "planted: the prefix bits written with a line are those of the data that the L2 shows in this clock",
+  "fixed": "",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1i_cache.sv",
+    "refill_w[256 + i] = is_pfx_byte(refill_buf[i*8 +: 8]);",
+    "refill_w[256 + i] = is_pfx_byte(l2_rdata[i*8 +: 8]);"
+   ]
+  ]
+ },
+ {
+  "name": "l1i_predecode_bits_of_another_way",
+  "bug": "planted: ways 0 and 1 exchanged for the predecode bits",
+  "fixed": "",
+  "tests": [
+   "caches_.*"
+  ],
+  "edits": [
+   [
+    "rtl/l1i_cache.sv",
+    "(way == 2'd0) ? r_data0[P +: 4] : (way == 2'd1) ? r_data1[P +: 4]",
+    "(way == 2'd0) ? r_data1[P +: 4] : (way == 2'd1) ? r_data0[P +: 4]"
+   ]
+  ]
+ },
+ {
   "name": "l1d_bypass_high_half",
   "bug": "planted: a store of 8 bytes next to a load in the same clock, upper half",
   "fixed": "",
@@ -346,13 +376,13 @@
   "edits": [
    [
     "soc/vendor/s3/s3_accel.sv",
-    "if (!draw || op == 3'd1 && cmd[2] && sy == 0)",
-    "if (!draw || op == 3'd1 && cmd[3] && cmd[2] && sy == 0)"
+    "if (!draw || op_line && cmd[2] && sy == 0)",
+    "if (!draw || op_line && cmd[3] && cmd[2] && sy == 0)"
    ],
    [
     "soc/vendor/s3/s3_accel.sv",
-    "if (draw && !(op == 3'd1 && cmd[2] && sy == 0)) begin",
-    "if (draw && !(op == 3'd1 && cmd[3] && cmd[2] && sy == 0)) begin"
+    "if (draw && !(op_line && cmd[2] && sy == 0)) begin",
+    "if (draw && !(op_line && cmd[3] && cmd[2] && sy == 0)) begin"
    ]
   ]
  },
@@ -459,6 +489,21 @@
     "rtl/uop_cache.sv",
     "    redo_q   <= rst || (nx_alt && (t_any || p_any || alt_bad));\n",
     "    redo_q   <= rst || (nx_alt && alt_bad);\n"
+   ]
+  ]
+ },
+ {
+  "name": "uop_cache_set_not_read_again_behind_a_miss",
+  "bug": "planted: the set that was read while the L1I found a miss is taken for that of the missed address",
+  "fixed": "",
+  "tests": [
+   "smc_.*_plain_.*|branch_rollback_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/uop_cache.sv",
+    "if (nx_bad && !nx_alt) redo_q <= 1'b1;",
+    "if (1'b0) redo_q <= 1'b1;"
    ]
   ]
  },
@@ -686,6 +731,36 @@
   ]
  },
  {
+  "name": "fetch_direction_without_the_loop_predictor",
+  "bug": "planted: the direction that selects the next address is only that of the counters",
+  "fixed": "",
+  "tests": [
+   "branch_rollback_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "assign y = dir_known ? (dir_val ? if_tkn : if_not) : (dir_cnt ? if_tkn : if_not);",
+    "assign y = dir_cnt ? if_tkn : if_not;"
+   ]
+  ]
+ },
+ {
+  "name": "fetch_set_of_the_other_direction",
+  "bug": "planted: the set of the micro-op cache is not that of the address behind a branch that is finally not taken",
+  "fixed": "",
+  "tests": [
+   "branch_rollback_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "(f1_ovr_not_c ? uc_hash(f1_bpu_fall_c) : f1_set_early_c);",
+    "(f1_ovr_not_c ? uc_hash(bpu_d_tgt_taken) : f1_set_early_c);"
+   ]
+  ]
+ },
+ {
   "name": "return_stack_not_aligned",
   "bug": "the return stack stays one entry off after a return that bypassed it (RETF, a return used as a jump): every later return of the chain is predicted wrongly",
   "fixed": "6616d03 (v6.4 and all versions before s23)",
@@ -697,6 +772,36 @@
     "rtl/bpu.sv",
     "      al_v_q    <= redirect_valid && (bpu_arch_restore",
     "      al_v_q    <= 1'b0 && redirect_valid && (bpu_arch_restore"
+   ]
+  ]
+ },
+ {
+  "name": "predictor_index_without_the_carry",
+  "bug": "planted: the address sums for the predictor of a branch in the next 128 bytes are those of the line",
+  "fixed": "",
+  "tests": [
+   "test_w25_.*|branch_rollback_.*"
+  ],
+  "edits": [
+   [
+    "rtl/uop_cache.sv",
+    "bpu_x({rm[w].br_cy ? f1_hi1 : f1_pc[31:7], rm[w].br_lo});",
+    "bpu_x({f1_pc[31:7], rm[w].br_lo});"
+   ]
+  ]
+ },
+ {
+  "name": "predictor_index_misses_port_b",
+  "bug": "planted: a hit through the second port of the tags does not select the address sums for the predictor",
+  "fixed": "",
+  "tests": [
+   "branch_rollback_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/uop_cache.sv",
+    "wire [WAYS-1:0] rhx = rh & {WAYS{f1_br_sel}};",
+    "wire [WAYS-1:0] rhx = rh & {WAYS{f1_br_sel && !alt_q}};"
    ]
   ]
  },
@@ -945,8 +1050,8 @@
   "edits": [
    [
     "soc/net/ku5_store.sv",
-    "e_old <= !have || !id_ok || d_old[15];",
-    "e_old <= !have || !id_ok;"
+    "(!id_ok || d_old[15])",
+    "!id_ok"
    ]
   ]
  },
@@ -1022,6 +1127,622 @@
     "soc/net/ku5_net.sv",
     "(tq_v && !(con_due && tp == P_DISK)) ? P_DISK : P_CON",
     "tq_v ? P_DISK : P_CON"
+   ]
+  ]
+ },
+ {
+  "name": "rep_io_length_after_stop",
+  "bug": "planted: a block of REP INS / OUTS that ends early for an interrupt reports its full length",
+  "fixed": "",
+  "tests": [
+   "test_w41_.*",
+   "rep_io"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "io_in_data_out <= {19'd0, rio_cnt_q};",
+    "io_in_data_out <= {19'd0, {1'b0, rio_nm1_q} + 13'd1};"
+   ]
+  ]
+ },
+ {
+  "name": "rep_io_sent_back_for_ever",
+  "bug": "REP INS / OUTS at an odd address made no progress when interrupts came at a short distance (found by the random programs, never in a bitstream)",
+  "fixed": "",
+  "tests": [
+   "test_w41_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "dev_rd_q <= !rst && (rio_1x_q || (",
+    "dev_rd_q <= !rst && (1'b0 || ("
+   ]
+  ]
+ },
+ {
+  "name": "rep_io_no_room",
+  "bug": "planted: the next element is read from the port although the last 8 bytes have not left for the memory",
+  "fixed": "",
+  "tests": [
+   "rep_io"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "&& !rio_xl && (!rio_fn || !rio_mbn));",
+    "&& !rio_xl);"
+   ]
+  ]
+ },
+ {
+  "name": "rep_io_limit_of_first_element",
+  "bug": "planted: the segment limit is checked for the first element of a block only",
+  "fixed": "",
+  "tests": [
+   "rep_io"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "{cs_lm1h, cs_lm1} = (w_q == W8) ? rio_nm1_q : (w_q == W16) ? {rio_nm1_q[10:0], 1'b1} : {rio_nm1_q[9:0], 2'b11};",
+    "{cs_lm1h, cs_lm1} = 12'd0;"
+   ]
+  ]
+ },
+ {
+  "name": "rep_io_beyond_64k",
+  "bug": "planted: a block with 16-bit addresses goes on behind 64 KB instead of at 0",
+  "fixed": "",
+  "tests": [
+   "rep_io"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "if (seg_chk_fault_q || rio_wrap_q || ",
+    "if (seg_chk_fault_q || "
+   ]
+  ]
+ },
+ {
+  "name": "rep_io_dma_waits",
+  "bug": "planted: a DMA request waits for the end of the block",
+  "fixed": "",
+  "tests": [
+   "test_w40_.*"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "<= intr_ready || rio_stop;",
+    "<= intr_ready;"
+   ]
+  ]
+ },
+ {
+  "name": "rep_io_video_memory",
+  "bug": "planted: a block goes to video memory with 8 bytes at a time",
+  "fixed": "",
+  "tests": [
+   "test_w40_.*"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "if (({m_lo_paddr_q[31:21], m_lo_paddr_q[20] && !a20m, m_lo_paddr_q[19:17]} == 15'h0005) || (m_lo_paddr_q[31:30] == 2'b11)) begin",
+    "if (1'b0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "pushfd_does_not_wait",
+  "bug": "(planted) PUSHFD behind an older CLI, STI or POPF does not wait for the head of the ROB: it stores the old IF",
+  "fixed": "never there",
+  "tests": [
+   "test_w40_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "                (!iq_alu2[i].is_div || alu2_head_q[i]) &&\n",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "transcendental_rounds_to_pc",
+  "bug": "v6.4 to s28: transcendental instructions, FPREM and FPREM1 rounded to the precision control: pow(10, 2) = 99.99999999999997 with the control word of Windows programs",
+  "fixed": "this commit",
+  "tests": [
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_fpu.sv",
+    "req1_fpcw_mode[1:0] | {2{req1_cc[3]}};",
+    "req1_fpcw_mode[1:0];"
+   ]
+  ]
+ },
+ {
+  "name": "fptan_division_rounds_to_pc",
+  "bug": "v6.4 to s28: the division at the end of FPTAN rounded to the precision control (as the multiplications of FYL2X and FYL2XP1)",
+  "fixed": "this commit",
+  "tests": [
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x86_uop_dec.sv",
+    "                  u[2].cc = 4'd8; // 64 bits, whatever the precision control says\n",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "vhid_status_bit5",
+  "bug": "virtual keyboard and mouse before their first bitstream: status bit 5: the mouse has a byte, too",
+  "fixed": "8042: status bit 5 tells the source of the byte at port 60h",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "status_mousebufferfull,      // Bit 5",
+    "~(mouse_fifo_empty),         // Bit 5"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_read_again",
+  "bug": "virtual keyboard and mouse before their first bitstream: port 60h read again behind a byte of the mouse gives an old key",
+  "fixed": "8042: port 60h read again gives the last byte, also when it was from the mouse",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "    else if(status_mousebufferfull)  keyb_fifo_q_last <= mouse_fifo_q;",
+    "    else if(1'b0)  keyb_fifo_q_last <= mouse_fifo_q;"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_selftest_flags",
+  "bug": "virtual keyboard and mouse before their first bitstream: self-test leaves the full output buffer",
+  "fixed": "8042: the self-test (AA) empties the output buffer, too; 55h is the first byte behind it",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "if(rst_n == 1'b0 || cmd_self_test)                  status_mousebufferfull",
+    "if(rst_n == 1'b0)                  status_mousebufferfull"
+   ],
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "if(rst_n == 1'b0 || cmd_self_test)                                          status_outputbufferfull",
+    "if(rst_n == 1'b0)                                          status_outputbufferfull"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_key_twice",
+  "bug": "virtual keyboard and mouse before their first bitstream: a byte that is taken in the clock of a command is sent again",
+  "fixed": "ku5_vhid: a key byte that is taken in the clock in which a command arrives was sent twice",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "if (vk_v && vk_take) begin\n      vk_v <= 1'b0; klast",
+    "if (vk_v && vk_take && !vk_cmd) begin\n      vk_v <= 1'b0; klast"
+   ],
+   [
+    "soc/ku5_vhid.sv",
+    "vk_take ? vk_d : klast",
+    "klast"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_reset_half_packet",
+  "bug": "virtual keyboard and mouse before their first bitstream: keyboard reset leaves the rest of a packet",
+  "fixed": "ku5_vhid: a reset of the keyboard forgets a packet as a whole",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "kr <= kw + 7'(fill)",
+    "kr <= kw"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_parameter",
+  "bug": "virtual keyboard and mouse before their first bitstream: a command in place of a parameter is taken for the parameter",
+  "fixed": "ku5_vhid: a command in place of the parameter of the one before is a command",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "kc[7] && !v_cmd_d[7];",
+    "kc[7];"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_release_press",
+  "bug": "virtual keyboard and mouse before their first bitstream: an answer between F0 and the code turns a release into a press",
+  "fixed": "8042, ku5_vhid: an answer between the F0 and the code of a key turned the release into a press",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "keyb_recv_buffer != 8'hF0 && ~(keyb_recv_ans))",
+    "keyb_recv_buffer != 8'hF0)"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_two_bytes",
+  "bug": "virtual keyboard and mouse before their first bitstream: both devices hand over a byte at the same time",
+  "fixed": "8042, ku5_vhid: one byte at a time from both devices, answers first",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "keyb_state == PS2_IDLE  && ~(vm_open && ~(vk_first))",
+    "keyb_state == PS2_IDLE"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_answer_not_first",
+  "bug": "virtual keyboard and mouse before their first bitstream: a key or a report goes before the answer to a command",
+  "fixed": "8042, ku5_vhid: one byte at a time from both devices, answers first",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "(vk_a == vm_a)? v_turn : vk_a;",
+    "v_turn;"
+   ],
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "wire        v_ask    = (",
+    "wire        v_ask    = 1'b0 && ("
+   ]
+  ]
+ },
+ {
+  "name": "vhid_press_with_movement",
+  "bug": "virtual keyboard and mouse before their first bitstream: movement behind a press is added to it",
+  "fixed": "ku5_vhid: a button changes at the place where the host changed it",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "sum_v && (sum_c || e_big);",
+    "sum_v && (e_new || e_big);"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_press_too_early",
+  "bug": "virtual keyboard and mouse before their first bitstream: a long way has the new buttons from its first report on",
+  "fixed": "ku5_vhid: a button changes at the place where the host changed it",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "r_last ? cur.b : rb",
+    "cur.b"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_clipping",
+  "bug": "virtual keyboard and mouse before their first bitstream: sums are cut at 16 bits",
+  "fixed": "ku5_vhid: no movement is lost when the sum gets bigger than 16 bits",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "wire          e_big = ",
+    "wire          e_big = 1'b0 && "
+   ]
+  ]
+ },
+ {
+  "name": "vhid_keys_stopped",
+  "bug": "virtual keyboard and mouse before their first bitstream: a mouse that may not report stops the keys",
+  "fixed": "ku5_vhid: a mouse that may not report does not stop the keys",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "stuck <= 1'b1; end",
+    "stuck <= 1'b0; end"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_mouse_stopped",
+  "bug": "virtual keyboard and mouse before their first bitstream: a full queue of keys stops packets without keys",
+  "fixed": "ku5_vhid: a mouse that may not report does not stop the keys",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "(kq_n <= 7'd48 || i_n == 0)",
+    "(kq_n <= 7'd48)"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_report_lost",
+  "bug": "virtual keyboard and mouse before their first bitstream: a report that is cut off is lost",
+  "fixed": "ku5_vhid: a report that is cut off by a command comes again",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "    if (vm_cmd) begin\n      mc <= 8'h00;",
+    "    if (vm_cmd) begin\n      if (m_rep) take_part;\n      mc <= 8'h00;"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_f4_keeps",
+  "bug": "virtual keyboard and mouse before their first bitstream: F4 does not forget what was before",
+  "fixed": "ku5_vhid: F4 forgets what was before, a report that was asked for ends with the next command",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "(!listen || (vm_cmd && !mpar && v_cmd_d == 8'hF4))",
+    "(!listen)"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_eb_left",
+  "bug": "virtual keyboard and mouse before their first bitstream: a report that was asked for comes behind the next command",
+  "fixed": "ku5_vhid: F4 forgets what was before, a report that was asked for ends with the next command",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "m_rep <= 1'b0; m_more <= 1'b0;      // (",
+    "m_rep <= 1'b0;      // ("
+   ]
+  ]
+ },
+ {
+  "name": "vhid_wheel_unknown",
+  "bug": "virtual keyboard and mouse before their first bitstream: reports of nothing for the wheel before its knock",
+  "fixed": "ku5_vhid: no reports of nothing for the wheel before its knock; F6 is no part of the knock",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/ku5_vhid.sv",
+    "z: wheel ? i_z : 8'sd0}",
+    "z: i_z}"
+   ]
+  ]
+ },
+ {
+  "name": "vhid_d4_opens",
+  "bug": "virtual keyboard and mouse before their first bitstream: D4 opens a closed interface for reports, too",
+  "fixed": "8042: a command to the mouse (D4) opens a closed interface for its answer, not for reports",
+  "tests": [
+   "vhid"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/ps2.v",
+    "~(v_ask || disable_mouse_visible)",
+    "~(v_ask)"
+   ]
+  ]
+ },
+ {
+  "name": "cd_data_of_the_disc_before",
+  "bug": "rule: after a change of the disc no sector of the old one",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "(!c_lba[27] || row.med == c_med)",
+    "1'b1"
+   ]
+  ]
+ },
+ {
+  "name": "cd_answer_to_another_command",
+  "bug": "rule: an answer that comes late belongs to the command with its number",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_net.sv",
+    "&& r_seq[7:0] == cd_c[119:112] ",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "cd_command_not_repeated",
+  "bug": "rule: a command is sent until it is answered",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_net.sv",
+    "if (!cd_req_s[2] || (&cd_t)) cd_due",
+    "if (!cd_req_s[2]) cd_due"
+   ]
+  ]
+ },
+ {
+  "name": "cd_block_ends_inside_a_doubleword",
+  "bug": "CD-ROM drive before its first bitstream: with a byte count limit like 1022 a 32-bit access at the end of a block lost two bytes of the next one",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "(lim[0] || lim[1] && lim[11:2] != 10'd0)",
+    "lim[0]"
+   ]
+  ]
+ },
+ {
+  "name": "cd_small_answer_in_two_blocks",
+  "bug": "CD-ROM drive before its first bitstream: 18 bytes of sense data with a limit of 18 came as 16 and 2",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "!rest[27] && rest[26:0] != 27'd0 && ",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "cd_irq_before_drq",
+  "bug": "rule: the interrupt rises with DRQ or with the end of the command, not before",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "      A_GO:   begin irq <= 1'b1; st <= blk ? A_DATA : A_IDLE; end\n",
+    "      A_GO:   if (!irq) irq <= 1'b1; else st <= blk ? A_DATA : A_IDLE;\n"
+   ]
+  ]
+ },
+ {
+  "name": "cd_irq14_of_an_earlier_command",
+  "bug": "rule: a request that waits in the interrupt controller is forgotten with a new command to the drive, whose line falls one clock later than that of the disk",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_ata_ide.sv",
+    "cd_pkt || (cd_sel && acc_q && acc_wr_q && (acc_alt_q ? acc_data_q[2] : acc_reg_q == 3'd7)) || (cd_on",
+    "(cd_on"
+   ]
+  ]
+ },
+ {
+  "name": "cd_irq14_twice_after_a_look_at_the_disk",
+  "bug": "CD-ROM drive before its first bitstream: the disk was selected while the request of the drive was up, then the drive again: two interrupts for one block",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_ata_ide.sv",
+    " || (cd_on && irq && slave_sel != cd_sel);",
+    ";"
+   ]
+  ]
+ },
+ {
+  "name": "cd_irq14_lost_after_a_look_at_the_disk",
+  "bug": "rule: a request whose status was read already does not come again, so it must stay when the other device is selected",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_ata_ide.sv",
+    "(cd_on && irq && slave_sel != cd_sel)",
+    "(cd_on && slave_sel != cd_sel)"
+   ]
+  ]
+ },
+ {
+  "name": "cd_reset_not_reported",
+  "bug": "rule: the host program hears of a reset of the drive (lock of the tray)",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "fresh <= rs; rs <= 1'b0; cd_req",
+    "fresh <= 1'b0; rs <= 1'b0; cd_req"
+   ]
+  ]
+ },
+ {
+  "name": "cd_data_written_to_the_disk",
+  "bug": "rule: when a write to the disk is given up in the middle of a sector, the data the PC sends to the CD-ROM drive afterwards must not fill it up",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_ata_ide.sv",
+    "if (st_q == IDE_WR_DATA && !cd_sel) begin",
+    "if (st_q == IDE_WR_DATA) begin"
    ]
   ]
  }

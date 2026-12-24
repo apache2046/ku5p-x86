@@ -220,6 +220,7 @@ module x86_k62_top #(
   logic [3:0]         bpu_f1_pred_end_off;
   logic               bpu_pre_en;
   logic [31:0]        bpu_pre_pc;
+  bpu_x_t             bpu_pre_xa, bpu_pre_xb;
   logic               bpu_d_br_valid, bpu_d_uc_br, bpu_d_snap_req, bpu_d_ftb_ok, bpu_d_ftb_clear;
   logic [31:0]        bpu_d_br_pc, bpu_d_fetch_pc;
   logic [3:0]         bpu_d_br_end_off;
@@ -227,7 +228,8 @@ module x86_k62_top #(
   logic [31:0]        bpu_d_direct_target, bpu_d_next_pc;
   logic               bpu_d_f1_pred_taken;
   logic [31:0]        bpu_d_f1_pred_target;
-  logic               bpu_d_pred_taken, bpu_d_override;
+  logic               bpu_d_pred_taken;
+  logic               bpu_d_dir_known, bpu_d_dir_val, bpu_d_dir_cnt, bpu_d_ovr_tkn, bpu_d_ovr_not;
   logic [31:0]        bpu_d_pred_target, bpu_d_tgt_taken;
   logic [BR_TAG_BITS-1:0] bpu_d_br_tag;
 
@@ -236,8 +238,9 @@ module x86_k62_top #(
   logic [31:0]        l1i_f1_addr;
   logic               l1i_f2_valid, l1i_f2_hit;
   logic [255:0]       l1i_f2_line;
+  logic [95:0]        l1i_f2_pd;
   logic [31:0]        l1i_f2_addr;
-  logic               l1i_miss_busy;
+  logic               l1i_miss_busy, l1i_refill_busy;
   logic               smc_inval_pulse, l1i_evict_inval;
   logic               smc_hot_pulse, l1i_f2_hot;   // stores into marked lines (code that is changed again and again)
   logic [3:0]         l1i_meta_we;
@@ -359,7 +362,7 @@ module x86_k62_top #(
   logic [15:0]        arch_fpcw;
   logic [3:0]         arch_fpcc;
   logic [2:0]         arch_fp_top;
-  logic               sys_unit_busy, sys_unit_done, sys_done_redirect, sys_done_inval_uc, sys_done_flush_bpu;
+  logic               sys_unit_busy, sys_unit_done, sys_done_redirect, sys_done_rep_1x, sys_done_inval_uc, sys_done_flush_bpu;
   logic               sys_done_set_halt, sys_done_faulted, sys_intr_ready;
   logic [31:0]        sys_done_eip, sys_io_in_data;
   logic [4:0]         sys_done_fault_vec;
@@ -767,6 +770,8 @@ module x86_k62_top #(
     .f1_pred_end_off(bpu_f1_pred_end_off),
     .pre_en(bpu_pre_en),
     .pre_pc(bpu_pre_pc),
+    .pre_xa(bpu_pre_xa),
+    .pre_xb(bpu_pre_xb),
     .d_br_valid(bpu_d_br_valid),
     .d_snap_req(bpu_d_snap_req),
     .d_uc_br(bpu_d_uc_br),
@@ -786,7 +791,11 @@ module x86_k62_top #(
     .d_pred_taken(bpu_d_pred_taken),
     .d_pred_target(bpu_d_pred_target),
     .d_tgt_taken(bpu_d_tgt_taken),
-    .d_override(bpu_d_override),
+    .d_dir_known(bpu_d_dir_known),
+    .d_dir_val(bpu_d_dir_val),
+    .d_dir_cnt(bpu_d_dir_cnt),
+    .d_ovr_tkn(bpu_d_ovr_tkn),
+    .d_ovr_not(bpu_d_ovr_not),
     .d_br_tag(bpu_d_br_tag),
     .ex_br(ex_br)
   );
@@ -804,8 +813,10 @@ module x86_k62_top #(
     .f2_valid(l1i_f2_valid),
     .f2_hit(l1i_f2_hit),
     .f2_line(l1i_f2_line),
+    .f2_pd(l1i_f2_pd),
     .f2_addr(l1i_f2_addr),
     .miss_busy(l1i_miss_busy),
+    .refill_busy(l1i_refill_busy),
     .snoop_valid(smc_snoop_valid),
     .snoop_line_addr(smc_snoop_line_addr),
     .smc_inval_pulse(smc_inval_pulse),
@@ -1001,6 +1012,7 @@ module x86_k62_top #(
     .io_rdata(io_rdata),
     .io_ack(io_ack),
     .io_in_data_out(sys_io_in_data),
+    .rio_stop(dma_req), .a20m(ext_a20m),
     .wb_gpr_we(sys_wb_gpr_we),
     .wb_gpr_idx(sys_wb_gpr_idx),
     .wb_gpr_data(sys_wb_gpr_data),
@@ -1020,6 +1032,7 @@ module x86_k62_top #(
     .busy(sys_unit_busy),
     .done(sys_unit_done),
     .done_redirect(sys_done_redirect),
+    .done_rep_1x(sys_done_rep_1x),
     .done_eip(sys_done_eip),
     .done_inval_uc(sys_done_inval_uc),
     .done_flush_bpu(sys_done_flush_bpu),
@@ -1169,9 +1182,11 @@ module x86_k62_top #(
     .l1i_f2_valid(l1i_f2_valid),
     .l1i_f2_hit(l1i_f2_hit),
     .l1i_f2_line(l1i_f2_line),
+    .l1i_f2_pd(l1i_f2_pd),
     .l1i_f2_addr(l1i_f2_addr),
     .l1i_f2_hot(l1i_f2_hot),
     .l1i_miss_busy(l1i_miss_busy),
+    .l1i_refill_busy(l1i_refill_busy),
     .smc_inval(smc_any_snoop_pulse || smc_uc_inval),
     .smc_hot_inval(smc_hot_pulse),
     .uc_evict_inval(uc_cam_evict_inval),
@@ -1186,6 +1201,8 @@ module x86_k62_top #(
     .bpu_f1_pred_end_off(bpu_f1_pred_end_off),
     .bpu_pre_en(bpu_pre_en),
     .bpu_pre_pc(bpu_pre_pc),
+    .bpu_pre_xa(bpu_pre_xa),
+    .bpu_pre_xb(bpu_pre_xb),
     .bpu_d_br_valid(bpu_d_br_valid),
     .bpu_d_snap_req(bpu_d_snap_req),
     .bpu_d_uc_br(bpu_d_uc_br),
@@ -1205,7 +1222,11 @@ module x86_k62_top #(
     .bpu_d_pred_taken(bpu_d_pred_taken),
     .bpu_d_pred_target(bpu_d_pred_target),
     .bpu_d_tgt_taken(bpu_d_tgt_taken),
-    .bpu_d_override(bpu_d_override),
+    .bpu_d_dir_known(bpu_d_dir_known),
+    .bpu_d_dir_val(bpu_d_dir_val),
+    .bpu_d_dir_cnt(bpu_d_dir_cnt),
+    .bpu_d_ovr_tkn(bpu_d_ovr_tkn),
+    .bpu_d_ovr_not(bpu_d_ovr_not),
     .bpu_d_br_tag(bpu_d_br_tag),
     .uq_out(uq_uops),
     .uq_meta_out(uq_meta),
@@ -1471,6 +1492,7 @@ module x86_k62_top #(
     .sys_unit_busy(sys_unit_busy),
     .sys_unit_done(sys_unit_done),
     .sys_done_redirect(sys_done_redirect),
+    .sys_done_rep_1x(sys_done_rep_1x),
     .sys_done_eip(sys_done_eip),
     .sys_done_inval_uc(sys_done_inval_uc),
     .sys_done_flush_bpu(sys_done_flush_bpu),
