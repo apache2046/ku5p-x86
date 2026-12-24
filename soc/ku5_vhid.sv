@@ -50,6 +50,7 @@ module ku5_vhid #(
   logic [7:0]   klast;
   logic [9:0]   kgap;                                // microseconds since port 60h was read
   assign kq_n = kw - kr;
+  wire          kpar = kc[7] && !v_cmd_d[7];         // the parameter; a command in its place is done as a command, the old one is given up
   wire          k_room = (kq_n <= 7'd48) && (fill == 0);
 
   always_ff @(posedge clk) begin
@@ -61,9 +62,10 @@ module ku5_vhid #(
     // a command
     if (vk_cmd) begin
       kc <= 8'h00; ka_n <= 2'd1; ka <= 24'h0000FA; vk_v <= 1'b0;                       // (a byte that was not taken comes again after the answer)
-      if (kc == 8'hED) leds <= {v_cmd_d[2], v_cmd_d[1], v_cmd_d[0]};
-      else if (kc == 8'hF0) begin if (v_cmd_d == 8'h00) begin ka_n <= 2'd2; ka <= 24'h0002FA; end end
-      else if (kc != 8'hF3)
+      if (kpar) begin
+        if (kc == 8'hED) leds <= {v_cmd_d[2], v_cmd_d[1], v_cmd_d[0]};
+        if (kc == 8'hF0 && v_cmd_d == 8'h00) begin ka_n <= 2'd2; ka <= 24'h0002FA; end
+      end else
         case (v_cmd_d)
           8'hFF: begin ka_n <= 2'd2; ka <= 24'h00AAFA; leds <= 3'd0; kb_on <= 1'b1; kr <= kw + 7'(fill); end     // (also what is still to be put in)
           8'hF2: begin ka_n <= 2'd3; ka <= 24'h83ABFA; end
@@ -120,6 +122,7 @@ module ku5_vhid #(
   wire  [31:0]  report = {{4{pz[3]}}, pz, py[7:0], px[7:0], 2'b00, py[8], px[8], 1'b1, cur.b};
   wire          wheel = (ms_id == 8'd3);
   wire          mfree = (ma_n == 0) && !vm_v && !mc[7];
+  wire          mpar = mc[7] && (v_cmd_d[7:5] != 3'b111);     // the parameter of E8 or F3 (see kpar)
 
   always_ff @(posedge clk) begin
     // movement of the host
@@ -136,8 +139,8 @@ module ku5_vhid #(
     if (mtime != 0 && us) mtime <= mtime - 13'd1;
     if (vm_cmd) begin
       mc <= 8'h00; ma_n <= 3'd1; ma <= 32'h000000FA; vm_v <= 1'b0;     // (a report that was cut off is lost, as on a wire)
-      if (mc == 8'hE8) mres <= v_cmd_d;
-      else if (mc == 8'hF3) begin
+      if (mpar && mc == 8'hE8) mres <= v_cmd_d;
+      else if (mpar) begin
         mrate <= v_cmd_d; mrate1 <= mrate; if (mrate1 == 8'd200 && mrate == 8'd100 && v_cmd_d == 8'd80) ms_id <= 8'd3;
       end else
         case (v_cmd_d)
