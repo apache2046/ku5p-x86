@@ -245,7 +245,7 @@ class Host:
     """snap.py - tools/ku5_server.py - model of the FPGA (sim/test_ku5_server.py), whose memory is that of a machine with SNAP.EXE: on(code) is called for every key it knows that has been released"""
     def __init__(s, vram):
         import test_ku5_server as S
-        S.P = 18650; s.S = S; s.F = S.Fpga(S.P); shutil.rmtree(S.T); S.T = T; s.vram = vram; s.n = 0; s.keys = []; s.on = lambda k: None; open(T + '/disk.img', 'wb').write(bytes(4 * MB)); s.ram(b''); s.p = S.start(T + '/disk.img', '--no-preload'); s.F.poll(0.6)
+        s.S = S; s.F = S.Fpga(S.P); shutil.rmtree(S.T, ignore_errors=True); S.T = T; s.vram = vram; s.n = 0; s.keys = []; s.on = lambda k: None; open(T + '/disk.img', 'wb').write(bytes(4 * MB)); s.ram(b''); s.p = S.start(T + '/disk.img', '--no-preload'); S.linked(s.F)
     def ram(s, m): F = s.F; F.ram = bytearray(132 * MB); F.ram[:len(m)] = m; F.ram[128 * MB:] = s.vram
     def snap(s, *a):
         """runs snap.py; returns its exit code and what it says"""
@@ -253,7 +253,7 @@ class Host:
         while p.poll() is None:
             s.F.poll(0.001); k = b''.join(d[8:8 + d[6]] for d in s.F.input[s.n:]); s.n = len(s.F.input)
             for x in re.findall(rb'\xf0[\x7e\x03\x76]', k): s.keys.append(x[1]); s.on(x[1])
-        return p.returncode, open(T + '/snap.out').read()
+        assert s.p.poll() is None, f'the server has ended ({s.p.returncode}): {open(T + "/log").read()[-3000:]}\n{open(T + "/snap.out").read()}'; return p.returncode, open(T + '/snap.out').read()
     def end(s): s.S.stop(s.p); s.F.k.close()
 
 
@@ -284,9 +284,9 @@ def rtl(tb):
     print('PASS RTL: without emptying the caches the check says so:', 'not even the sums are there' if w is None else f'megabytes {w}')
     for win in (False, True):
         C.convert(bytearray(d), T + '/c', windows=win); o = run('c', n=1500000); assert 'E9: PROGRAM OK' in o and 'WRONG' not in o and 'FAULT' not in o, o; print('PASS RTL: from the checkpoint the program goes on to its end,', "through the system's timer code" if win else 'directly')
-    x = bytearray(d); struct.pack_into('<II', x, BLK + C.F['VGAID'], 0x88115333, 0xE0000000); C.convert(x, T + '/c', board=True); v = bytearray(4 * MB); struct.pack_into('<I', v, 3 * MB + 0x120, 0xFEED1234); open(T + '/c.vram', 'wb').write(v)      # as from the board: S3 with 4 MB
+    x = bytearray(d); struct.pack_into('<II', x, BLK + C.F['VGAID'], 0x88115333, 0xE0000000); C.convert(x, T + '/c', board=True); v = bytearray(4 * MB); struct.pack_into('<I', v, 3 * MB + 0x120, 0xFEED1234); open(T + '/v', 'wb').write(v)      # as from the board: S3 with 4 MB
     with open(T + '/c.ram', 'r+b') as f: f.seek(PT1 + 4 * 0x200); f.write(struct.pack('<4I', *(0xE0000007 + i for i in (0, 2 * MB, 3 * MB, 0x1008000)))); f.seek(PROG + 4088); f.write(struct.pack('<II', 30000 - 100, 0xFEED1234))                  # (near the end)
-    o = run('c', n=60000, more=['--vram', T + '/c.vram']); assert 'E9: PROGRAM OK' in o, o; o = run('c', n=60000); assert 'E9: PROGRAM WRONG' in o, o; print('PASS RTL: frame buffer of 4 MB where the board has it, with the contents of the display memory, engine idle')
+    o = run('c', n=60000, more=['--vram', T + '/v']); assert 'E9: PROGRAM OK' in o, o; o = run('c', n=60000); assert 'E9: PROGRAM WRONG' in o, o; os.rename(T + '/v', T + '/c.vram'); o = run('c', n=60000); assert 'E9: PROGRAM OK' in o, o; print('PASS RTL: frame buffer of 4 MB where the board has it, with the contents of the display memory, engine idle')
 
 
 BOOT = '''

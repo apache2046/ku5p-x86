@@ -9,7 +9,7 @@ link; another server: KU5_WEB=<port>), lets the machine go on (not with --hold),
 board). The simulator has to come to the same 128 MB. --sim <tb_ckpt> does --test and this comparison:
   tb_ckpt --ram <name>_t.ram --regs <name>_t.regs --warm 0 --insns 99999999 --quiet --dump-ram <name>_t.sim; sim/snap_ckpt.py --compare <name>_t.sim <name>_t.after"""
 import labpath
-import json, os, struct, subprocess, sys, time, urllib.error, urllib.request
+import http.client, json, os, struct, subprocess, sys, time, urllib.error, urllib.request
 sys.path.insert(0, labpath.W + '/sim'); PORT = int(os.environ.get('KU5_WEB', 8652)); MB = 1 << 20
 
 
@@ -20,6 +20,9 @@ def web(path, o=None, t=120):
             if e.code != 504 or i == 3: raise SystemExit(f'{path}: the server says {e.code} {e.reason} {e.read()[:200].decode(errors="replace")}')
             print('no answer from the FPGA, once more', flush=True)
         except urllib.error.URLError as e: raise SystemExit(f'no server at port {PORT}: {e.reason}')
+        except (http.client.HTTPException, OSError) as e:                                  # (the FPGA did not answer any more in the middle of it, or nothing came for two minutes)
+            if o is not None or i == 3: raise SystemExit(f'{path}: {type(e).__name__} {e}')
+            print(f'{path}: {type(e).__name__}, once more', flush=True)
 
 
 def look(addr, n):
