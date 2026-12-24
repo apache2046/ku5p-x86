@@ -149,7 +149,7 @@ def build(py, tb, jobs, soc=False):
     r = subprocess.run(['make', 'lint'], cwd=ROOT, capture_output=True, text=True); e = [l for l in (r.stdout + r.stderr).split('\n') if re.search('%(Error|Warning)', l)]
     if r.returncode or e: print('\n'.join(e[:12])); sys.exit('!!! lint')
     B = []
-    if tb == SIM + '/tb_k62' and newer(tb, R + [SIM + '/tb_k62.cpp', SIM + '/lfb_card.h']): B.append(['make', 'build'])
+    if tb == SIM + '/tb_k62' and newer(tb, R + [SIM + '/tb_k62.cpp', SIM + '/lfb_card.h', SIM + '/rep_io_port.h']): B.append(['make', 'build'])
     if newer(SIM + '/obj_caches/caches', [ROOT + '/' + f for f in CACHES]): os.makedirs(SIM + '/obj_caches', exist_ok=True); B.append(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'))
     if newer(SIM + '/obj_muldiv/muldiv', [ROOT + '/' + f for f in MULDIV]): os.makedirs(SIM + '/obj_muldiv', exist_ok=True); B.append(verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'))
     if soc: B.append(['make', 'soc-build', 'SOC_VFLAGS=-GS3_MB=4'])

@@ -881,8 +881,8 @@ int main(int argc, char** argv) {
       }
     }
 
-    // Deadlock watchdog (no retired uops for 50,000 cycles)
-    if (dut->cnt_retired_uops != last_ret_cnt) {
+    // Deadlock watchdog (no retired uops for 50,000 cycles, and no answer from a port: a block of REP INS / OUTS is one uop for up to 4,096 of them)
+    if (dut->cnt_retired_uops != last_ret_cnt || io_ack_now) {
       last_ret_cnt = dut->cnt_retired_uops;
       last_ret_cyc = total_cycles;
     } else if (total_cycles - last_ret_cyc > 50000) {

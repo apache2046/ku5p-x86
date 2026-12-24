@@ -17,10 +17,11 @@ python3 sim/regress.py quick --only 'w3[0-9]|caches'     # 只跑名字匹配的
 | 组 | 内容 | 能抓什么 |
 | :--- | :--- | :--- |
 | module | `sim/ut/caches.cpp`：L1I＋L1D＋L2 按顶层方式连接，随机装载/存储/取指/DMA 对参考内存；`sim/ut/eq.py`：改动过的模块（整数 ALU、微指令译码器、x87 展开、余数修正）与最后一次验证过的版本逐拍对拍；`run_ut_suite.py` 的外设模块 | 丢存储、旧指令残留、死等；面积/时序改写时悄悄改变功能 |
-| directed | `test_win98_std.py` W1～W39、`test_sys_m12.py`、`test_paging_m13.py`、`func_conformance.py`、`diff_unicorn.py` 等 | 每个修过的缺陷都有一个会在旧模型上失败的定向测试 |
+| directed | `test_win98_std.py` W1～W41、`test_sys_m12.py`、`test_paging_m13.py`、`func_conformance.py`、`diff_unicorn.py` 等 | 每个修过的缺陷都有一个会在旧模型上失败的定向测试 |
 | corpus | `tests/corpus/*.asm`（同名 `.shell` 是外层的分页/中断代码） | 随机测试中真正失败过的程序，原样保存；时序窗口很窄，所以外壳也要一起存 |
 | random | `fuzz_unicorn.py` 14 类 ×（平坦 / 分页＋中断 / 全程单步）、`fuzz_lfb.py` 显存读缓冲、`fuzz_tags.py` 标记字 | 新问题。种子每天变化：**同样的种子跑再多遍也不会发现新问题** |
 | random／directed（指令集） | `fuzz_isa.py`：其他生成器从不产生的指令形式；`--mode pf`：ring 3 程序的页随时缺失或只读，任何指令都可能缺页重做；`test_isa_sys.py`：LOCK、门、段界限、特权、未定义操作码、缺页重做；`x87_exact.py`：用整数精确算术核对 x87（全部舍入/精度控制）；`silicon386.py`：与真实 80386 的结果逐条比较（实模式、V86、16/32 位保护模式、段界限边界；完整的 941 个文件用环境变量 `SILICON386` 指定） | 参考模拟器自己的错误（Unicorn 2.1.4 在 LOOPE/LOOPNE 之后丢失 CF）；**已知未修的缺陷列在两个文件的 `OPEN` 表里，修好 RTL 后删掉对应项** |
+| random | `fuzz_unicorn.py` 14 类 ×（平坦 / 分页＋中断 / 全程单步）、`fuzz_lfb.py` 显存读缓冲、`fuzz_tags.py` 标记字、`fuzz_rep_io.py` 端口串指令（REP INS/OUTS）对模型 | 新问题。种子每天变化：**同样的种子跑再多遍也不会发现新问题** |
 | speed | `run_perf_suite.py` 探针，对比 `tests/baselines/r*.json` 最新一份，慢 2% 以上报错 | 不小心变慢 |
 
 **新增缺陷的处理规则**（修完不算完，下面都做了才算）：
