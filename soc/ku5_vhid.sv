@@ -130,6 +130,7 @@ module ku5_vhid #(
   wire          r_last = (cur.x == 16'(px)) && (cur.y == 16'(py)) && (!wheel || cur.z == 8'(pz));      // nothing is left for another report; before that the buttons are the old ones
   wire  [31:0]  report = {{4{pz[3]}}, pz, py[7:0], px[7:0], 2'b00, py[8], px[8], 1'b1, r_last ? cur.b : rb};
   logic         m_rep;                               // ma is a report of cur
+  wire          listen = ms_on || mremote;
   wire          mfree = (ma_n == 0) && !vm_v && !mc[7];
   wire          mpar = mc[7] && (v_cmd_d[7:5] != 3'b111);     // the parameter of E8 or F3 (see kpar)
 
@@ -153,7 +154,7 @@ module ku5_vhid #(
       if (m_rep && ma_n == 3'd1) take_part;
     end else if (!ob_empty) vm_v <= 1'b0;
     if (vm_cmd) begin
-      mc <= 8'h00; ma_n <= 3'd1; ma <= 32'h000000FA; vm_a <= 1'b1; vm_v <= 1'b0; m_rep <= 1'b0;      // (a report that is cut off comes again as a whole)
+      mc <= 8'h00; ma_n <= 3'd1; ma <= 32'h000000FA; vm_a <= 1'b1; vm_v <= 1'b0; m_rep <= 1'b0; m_more <= 1'b0;      // (a report that is cut off comes again as a whole)
       if (mpar && mc == 8'hE8) mres <= v_cmd_d;
       else if (mpar) begin
         mrate <= v_cmd_d; mrate1 <= mrate; if (mrate1 == 8'd200 && mrate == 8'd100 && v_cmd_d == 8'd80) ms_id <= 8'd3;
@@ -163,7 +164,7 @@ module ku5_vhid #(
           8'hF2: begin ma_n <= 3'd2; ma <= {16'd0, ms_id, 8'hFA}; end
           8'hE9: begin ma_n <= 3'd4; ma <= {mrate, mres, 1'b0, mremote, ms_on, mscale, 1'b0, mb[0], mb[2], mb[1], 8'hFA}; end
           8'hEB: begin ma_n <= 3'd1; m_more <= 1'b1; end             // one report now
-          8'hF4: begin ms_on <= 1'b1; cur_v <= 1'b0; sum_v <= 1'b0; mr <= mw; rb <= mb; end
+          8'hF4: ms_on <= 1'b1;                                      // (what was there before is forgotten: below)
           8'hF5: ms_on <= 1'b0;
           8'hF6: begin ms_on <= 1'b0; mres <= 8'd2; mrate <= 8'd100; mremote <= 1'b0; mscale <= 1'b0; end
           8'hF0: mremote <= 1'b1;
@@ -175,12 +176,13 @@ module ku5_vhid #(
         endcase
     end else if (ma_n != 0) begin
       if (!vm_v && ob_empty && mgap >= 10'(GAP_US)) begin vm_v <= 1'b1; vm_d <= ma[7:0]; end
-    end else if (mfree && m_more) begin              // asked for: a report even without movement
-      m_more <= 1'b0; ma <= cur_v ? report : {24'd0, 5'b00001, mb}; ma_n <= wheel ? 3'd4 : 3'd3; m_rep <= cur_v;
-    end else if (mfree && cur_v && !ms_on && !mremote) begin cur_v <= 1'b0; rb <= cur.b; end     // nobody listens
-    else if (mfree && cur_v && ms_on && !mremote && mtime == 0) begin
+    end else if (mfree && m_more) begin              // asked for: a report even without movement (what waits is there after a clock or two)
+      if (cur_v || !(sum_v || mq_some)) begin m_more <= 1'b0; ma <= cur_v ? report : {24'd0, 5'b00001, mb}; ma_n <= wheel ? 3'd4 : 3'd3; m_rep <= cur_v; end
+    end else if (mfree && cur_v && ms_on && !mremote && mtime == 0) begin
       ma <= report; ma_n <= wheel ? 3'd4 : 3'd3; vm_a <= 1'b0; m_rep <= 1'b1; mtime <= 13'(REPORT_US);
     end
+    // nobody listens, or reporting is switched on: what has been until now is forgotten
+    if (!listen || (vm_cmd && !mpar && v_cmd_d == 8'hF4)) begin sum_v <= 1'b0; cur_v <= 1'b0; mw <= '0; mr <= '0; rb <= (in_ack && i_m) ? i_b : mb; end
     if (!ob_empty || vm_v) mgap <= '0; else if (us && mgap != '1) mgap <= mgap + 10'd1;
     if (rst) begin
       sum_v <= 1'b0; cur_v <= 1'b0; mb <= '0; mw <= '0; mr <= '0; ma_n <= '0; mc <= '0; vm_v <= 1'b0; ms_on <= 1'b0; ms_id <= '0; mres <= 8'd2; mrate <= 8'd100; mrate1 <= '0; mremote <= 1'b0; mscale <= 1'b0;
