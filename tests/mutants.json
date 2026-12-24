@@ -1960,5 +1960,72 @@
     "rem_exp_q     <= ea_q - 18'sd63;"
    ]
   ]
+ },
+ {
+  "name": "large_page_one_flag",
+  "bug": "one flag for the whole TLB: once any 4 MB page was in use every INVLPG flushed everything (31 clocks an access instead of 6)",
+  "fixed": "this commit",
+  "tests": [
+   "nt5_large_page_clocks"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "lp_mem[inv_lp_q ? inv_lpa_q : w_vaddr_q[31:22]] <= !inv_lp_q;",
+    "lp_mem[inv_lp_q ? inv_lpa_q : w_vaddr_q[31:22]] <= !inv_lp_q;\n  logic lp_any_q; always_ff @(posedge clk) lp_any_q <= !rst && (lp_any_q || lp_set_q);"
+   ],
+   [
+    "rtl/mmu_tlb.sv",
+    "inv_lp_q  <= invlpg_en && lp_rd;",
+    "inv_lp_q  <= invlpg_en && lp_any_q;"
+   ]
+  ]
+ },
+ {
+  "name": "large_page_scrub_again",
+  "bug": "every walk of a 4 MB page retires the older translations, not only the first one of its 4 MB: with global pages one scrub after the other",
+  "fixed": "this commit",
+  "tests": [
+   "nt5_large_page_clocks"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "if (!lp_w_q) begin",
+    "if (1'b1) begin"
+   ]
+  ]
+ },
+ {
+  "name": "large_page_invlpg_one_set",
+  "bug": "rule: INVLPG of an address in a 4 MB page has to drop all 4 KB pieces of it",
+  "fixed": "",
+  "tests": [
+   "nt5_large_page_invalidation",
+   "nt5_random_page_sizes"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "inv_lp_q  <= invlpg_en && lp_rd;",
+    "inv_lp_q  <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "large_page_old_small_pages",
+  "bug": "rule: the first 4 MB page of a range retires the 4 KB translations that were there before",
+  "fixed": "",
+  "tests": [
+   "nt5_switch_to_large_pages",
+   "nt5_random_page_sizes"
+  ],
+  "edits": [
+   [
+    "rtl/mmu_tlb.sv",
+    "if (!lp_w_q) begin",
+    "if (1'b0) begin"
+   ]
+  ]
  }
 ]
