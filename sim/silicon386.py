@@ -10,8 +10,7 @@ instruction, with all operand / address size prefixes, segment overrides, LOCK, 
   --mode limit: 32-bit code in ring 3, the segment of the memory operand ends exactly behind the operand, or one byte earlier (exception 13 or 12, nothing changed);
   the same with an expand-down segment.
 
-OPEN: LOCK in front of instructions that cannot be locked raises no exception 6, and a far return / IRET (32 bits) to an offset above the segment limit faults at the target
-instead of at the return; POP of a segment register with 32 bits reads 4 bytes (the 80386 reads 2). --open counts these as errors.
+OPEN: a far return / IRET (32 bits) to an offset above the segment limit faults at the target instead of at the return; POP of a segment register with 32 bits reads 4 bytes (the 80386 reads 2). --open counts these as errors.
 
 Flags that Intel leaves undefined are compared separately ("undefined flags"): a difference there is reported, not counted as wrong.
 Differences between the 80386 and a P6 that are not errors are listed in p6_differs().
@@ -82,7 +81,7 @@ def other_mode(T, mode, lim=None):
     """the test for another mode: (input line, addresses to compare, expected registers, expected memory) or None"""
     r, m = T['init']; f, mf = T['final']; want = {**r, **f}; p, op, mrm = decode(T['bytes']); b = T['bytes'][:-1]; e = want['eip'] - 1; g = mrm >> 3 & 7; seq = e == r['eip'] + len(b)
     faulted = not seq and op not in RELATIVE | {0xC2, 0xC3, 0xE8, 0xE9, 0xEA, 0xEB, 0xCA, 0xCB, 0xCF, 0x9A, 0xFF, 0xCD, 0xCC, 0xCE}
-    if faulted or p6_differs(T) or 0xF0 in p or (op == 0xFF and g in ((3, 5) if mode[:2] == 'pm' else ())): return None
+    if faulted or p6_differs(T) or 0xF0 in p and not seq or (op == 0xFF and g in ((3, 5) if mode[:2] == 'pm' else ())): return None
     if not seq and (want['esp'] - r['esp']) & 0xFFFF == 0xFFFA and op not in (0x9A,): return None                     # (an exception of a transfer)
     if mode == 'v86' and op in (0xCC, 0xCD, 0xCE, 0xF06): return None
     if mode[:2] == 'pm' and (op in SEGLOAD | {0x06, 0x0E, 0x16, 0x1E, 0xFA0, 0xFA8, 0x8C} or [x for x in p if x in (0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65)][-1:] == [0x2E]): return None      # (other selectors; writes through CS)
@@ -194,13 +193,12 @@ def undefined(T):
 
 def open_defect(T):
     p, op, m = decode(T['bytes'])
-    return 0xF0 in p or 0x66 in p and op in (0xCA, 0xCB, 0xCF, 0x07, 0x17, 0x1F, 0xFA1, 0xFA9)
+    return 0x66 in p and op in (0xCA, 0xCB, 0xCF, 0x07, 0x17, 0x1F, 0xFA1, 0xFA9)
 
 
 def p6_differs(T):
     """instructions that a P6 executes in another way than the 80386"""
     p, op, m = decode(T['bytes']); b = T['bytes'][len(p) + (op > 255):]
-    if 0xF0 in p and op in (0xFA3,) or (0xF0 in p and op == 0xFBA and m >> 3 & 7 == 4): return 'LOCK BT: the 80386 allows it'
     if op == 0x61 and 0x66 in p: return 'POPAD: the 80386 loads the upper half of ESP from the stack'
     if 0x67 in p and len(b) > 3 and m < 0xC0 and m & 7 == 4 and b[2] >> 3 & 7 == 4 and b[2] >> 6 and T['modrm']: return 'SIB without index: the 80386 scales the base'
     return ''

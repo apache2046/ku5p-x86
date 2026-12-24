@@ -5,7 +5,7 @@ TSS): the expected result is written down from the manual, or is that of the sam
 
   python3 sim/test_isa_sys.py [--only REGEX] [--full] [--open] [--tb sim/tb_k62]
 
-  lock      #UD for LOCK in front of everything that cannot be locked          length   more than 15 bytes: #GP
+  lock      every opcode with LOCK: #UD if it cannot be locked                 length   more than 15 bytes: #GP
   tasks     IRET with NT, task gates, JMP to a TSS                             gates    16 / 32-bit gates, parameters, 16-bit TSS, RETF / IRET to outer rings and V86
   strings   REP strings that reach the segment limit halfway (both directions) stack    every stack instruction at the end of the stack: #SS, nothing changed
   flags     POPF for every CPL and IOPL                                        priv     privileged instructions in ring 3 and V86, V86-only #UD, IOPL
@@ -19,8 +19,7 @@ import argparse, os, re, struct, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); SYS = 0x2000000; D = 0x30000
 GPR, SEG = ['eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi'], ['es', 'cs', 'ss', 'ds', 'fs', 'gs']
-OPEN = {'lock .*': 'LOCK never raises #UD (no decoding of F0h: rtl/fetch_decode.sv, rtl/x86_len_dec.sv only skip it)',
-        'length 1[67].*': 'no limit of 15 bytes for an instruction',
+OPEN = {'length 1[67].*': 'no limit of 15 bytes for an instruction',
         'tasks .*': 'no hardware task switches: IRET ignores NT, task gates and JMP / CALL to a TSS raise #GP (rtl/sys_unit.sv S_VEC_IDT_CHK, S_FAR_DESC_CHK, SYS_IRET)',
         'debug .*breakpoint.*': 'breakpoints in DR0..DR3 never fire', 'stack enter 0x20,0': 'ENTER does not check the final ESP', 'x87 MMX, EM=1': '#NM instead of #UD'}
 
@@ -75,10 +74,30 @@ class Suite:
         if k and not s.a.open: s.opened.setdefault(k, []).append(name); return
         s.bad += 1; print(f'  WRONG {name}: {"; ".join(e)[:300]}')
 
+    def many(s, group, L):
+        """one program with all instructions of L = [(name, bytes, vector or None, offset of the instruction in the bytes)], run twice, 0..4 bytes of another instruction in front of
+        each: the handler of a fault notes its address and goes on behind it; EBX -> memory"""
+        A, H, d, F = 0x100000, SYS + 0x3000, lambda v: struct.pack('<I', v & 0xFFFFFFFF), (b'', b'\x40', b'\x8B\xC1', b'\x8B\x43\x04', b'\x8B\x44\x23\x08'); c = b'\xC7\x05' + d(A - 4) + d(2); W = []
+        for i, (n, b, v, o) in enumerate(L):
+            x = 0x10000 + len(c) + 20 + len(F[i % 5]); W.append(2 if v is None else 2 * (x + o + (v << 24)) & 0xFFFFFFFF)
+            c += b'\xBC' + d(0x80000) + b'\xBB' + d(D) + b'\xB9' + d(i) + b'\xBA' + d(x + len(b) + 7) + F[i % 5] + b + b'\x83\x05' + d(A + 4 * i) + b'\x01'
+        c += b'\xFF\x0D' + d(A - 4); c += b'\x0F\x85' + d(10 - len(c) - 6); assert len(c) < 0x20000; h = {v: H + 0x40 * v for v in (6, 13)}
+        o = s.t.run(c, maxc=3000000, chk=[A + i for i in range(4 * len(L))], idt={v: a & 0xFFFF | 0x10 << 16 | 0x8E << 40 | a >> 16 << 48 for v, a in h.items()},
+                    mem={a: (b'\x83\xC4\x04' if v == 13 else b'') + b'\x8B\x04\x24\x05' + d(v << 24) + b'\x01\x04\x8D' + d(A) + b'\x89\x14\x24\xCF' for v, a in h.items()})
+        if not o['ok'] or o['eip'] != 0x10000 + len(c): s.n += 1; s.report(f'{group} program', [f'does not get to its end: eip {o["eip"]:x}, vector {o["vec"]}'])
+        for (n, b, v, _), w, g in zip(L, W, struct.unpack(f'<{len(L)}I', o['mem'])): s.n += 1; s.report(f'{group} {n} {b.hex()}', [] if g == w else [f'noted {g:x} want {w:x} (vector {v})'])
+
     # ---- groups
     def lock(s):
-        for c in ('lock add [0x30000], eax', 'lock bts [0x30000], eax', 'lock cmpxchg8b [0x30000]', 'lock xchg [0x30000], eax', 'lock not byte [0x30000]', 'lock xadd [0x30000], al', 'lock inc dword [0x30000]', 'lock sbb byte [0x30000], 3', 'lock btc dword [0x30000], 3'): s.check('locked ' + c[5:], s.t.run(asm(c)))
-        for c in ('add eax, ebx', 'mov [0x30000], eax', 'add eax, [0x30000]', 'cmp [0x30000], eax', 'nop', 'bt [0x30000], eax', 'db 0x0F, 0xC7, 0xC8', 'xchg eax, ebx', 'fld1', 'push eax', 'movsd', 'test [0x30000], eax'): s.check('lock ' + c, s.t.run(asm('db 0xF0\n' + c)), vec=6)
+        mrm = lambda o: o & 7 < 4 if o < 0x40 else o in {0x62, 0x63, 0x69, 0x6B, *range(0x80, 0x90), 0xC0, 0xC1, *range(0xC4, 0xC8), *range(0xD0, 0xD4), *range(0xD8, 0xE0), 0xF6, 0xF7, 0xFE, 0xFF} if o < 256 else o & 0xF0 not in (0xF80, 0xF30) and o not in range(0xFC8, 0xFD0); L = []
+        grp = {*range(0x80, 0x84), 0x8F, 0xC0, 0xC1, 0xC6, 0xC7, *range(0xD0, 0xD4), *range(0xD8, 0xE0), 0xF6, 0xF7, 0xFE, 0xFF, 0xF00, 0xF01, 0xF18, 0xF71, 0xF72, 0xF73, 0xFBA, 0xFC7}; imm = {0x80: 1, 0x81: 4, 0x82: 1, 0x83: 1, 0xFBA: 1}
+        ok = lambda o, g: o < 0x38 and o & 6 == 0 or o in (0x86, 0x87, 0xFAB, 0xFB3, 0xFBB, 0xFB0, 0xFB1, 0xFC0, 0xFC1) or o in range(0x80, 0x84) and g < 7 or o in (0xF6, 0xF7) and g in (2, 3) or o in (0xFE, 0xFF) and g < 2 or o == 0xFBA and g > 4 or o == 0xFC7 and g == 1
+        for o in [*range(256), *range(0xF00, 0x1000)]:
+            if o in (0x0F, 0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3): continue
+            for g in range(8) if mrm(o) and (o in grp or s.a.full) else (o % 8,):
+                for m in (3, 0xC1) if mrm(o) else (3,): L.append(('every opcode', b'\xF0' + (b'\x0F' if o > 255 else b'') + bytes([o & 255, m | g << 3]) + b'\x05' * imm.get(o, 0), None if ok(o, g) and m == 3 else 6, 0))
+        for p in ('66F0', 'F066', '26F0', 'F03E66', '66F03E', '663EF0', 'F0F0', 'F0663E66', '663EF066', '663E66F0', 'F02E663E66', '662E663EF0', '67F0', 'F067', 'F3F0', 'F0F2'): L += [('prefixes', bytes.fromhex(p + c), v, 0) for c, v in (('0103', None), ('8B03', 6), ('F71B', None), ('90', 6), ('A5', 6), ('AB', 6), ('60', 6), ('C3', 6))]
+        L += [('behind a jump over it', b'\x39\xC9' + bytes([j, len(c)]) + c, v, 4) for c in (b'\xF0\x89\xC8', b'\xF0\x40', b'\xF0\xB0\x05') for j, v in ((0x75, 6), (0x74, None))]; s.many('lock', L)
 
     def length(s):
         for k in (13, 14, 15, 16): s.check(f'length {k + 1}: {k} prefixes and INC EAX', s.t.run(b'\x2E' * k + b'\x40'), **(dict(vec=13) if k > 14 else dict(eax=1)))

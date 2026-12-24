@@ -934,5 +934,50 @@
     "is_sw_int_q <= 1'b1;"
    ]
   ]
+ },
+ {
+  "name": "lock_never_faults",
+  "bug": "v6.4 to s28: LOCK in front of an instruction that cannot be locked was ignored instead of #UD",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "wire        d2_ud    = d2_lock_q && !lock_ok(d2_p0.is_0f, d2_p0.op, d2_p0.modrm);",
+    "wire        d2_ud    = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "lock_lost_with_the_first_prefixes",
+  "bug": "LOCK as one of the prefixes that are taken out before the instruction (three or more)",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "d2_lock_q          <= (d1_pfx_acc_q.active && d1_lock_q) || ib_pf0[0]",
+    "d2_lock_q          <= ib_pf0[0]"
+   ]
+  ]
+ },
+ {
+  "name": "lock_second_slot",
+  "bug": "LOCK must keep an instruction out of slot 1 and out of the hammocks, which do not look at it",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "ibuf_b[i] inside {8'h67, 8'hF0, 8'hF1};",
+    "ibuf_b[i] inside {8'h67, 8'hF1};"
+   ]
+  ]
  }
 ]
