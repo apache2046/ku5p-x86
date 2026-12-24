@@ -22,7 +22,6 @@ GPR, SEG = ['eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi'], ['es', 'cs'
 OPEN = {'lock .*': 'LOCK never raises #UD (no decoding of F0h: rtl/fetch_decode.sv, rtl/x86_len_dec.sv only skip it)',
         'length 1[67].*': 'no limit of 15 bytes for an instruction',
         'tasks .*': 'no hardware task switches: IRET ignores NT, task gates and JMP / CALL to a TSS raise #GP (rtl/sys_unit.sv S_VEC_IDT_CHK, S_FAR_DESC_CHK, SYS_IRET)',
-        'debug INT1': 'F1h (INT1, ICEBP) does nothing instead of vector 1 (rtl/x86_uop_dec.sv, next to 8\'hCC)',
         'debug .*breakpoint.*': 'breakpoints in DR0..DR3 never fire', 'stack enter 0x20,0': 'ENTER does not check the final ESP', 'x87 MMX, EM=1': '#NM instead of #UD'}
 
 
@@ -137,7 +136,16 @@ class Suite:
         s.check('priv LMSW keeps PE', s.t.run(asm('xor eax, eax\nlmsw ax')), cr0=0x11); s.check('priv SMSW writes 16 bits', s.t.run(asm('smsw [0x30000]\nmov eax, [0x30000]'), mem={0x30000: 0xAAAAAAAA}), eax=0xAAAA0011)
 
     def debug(s):
-        s.check('debug INT1', s.t.run(b'\xF1'), vec=1); s.check('debug execution breakpoint', s.t.run(asm('mov eax, b1\nmov dr0, eax\nmov eax, 0x403\nmov dr7, eax\nmov eax, 5\nb1: nop\nmov eax, 9')), vec=1, eax=5)
+        gate = lambda off, tp=0x8E: off & 0xFFFF | 0x10 << 16 | tp << 40 | off >> 16 << 48; H = asm('inc dword [0x30000]\nmov edx, dr6\niretd', org=0x10800); h = SYS + 0x801; r = s.t.run      # F1h: vector 1 like a trap of the
+        s.check('debug INT1, ring 0', r(b'\xF1'), eip=h, esp=0x80000 - 12); s.check('debug INT1, ring 3, gate for ring 0', r(b'\xF1', cpl=3), eip=h, cpl=0, f5=0x10001, f4=0x23)     # hardware: next address, no DPL, no IOPL
+        s.check('debug INT1, two prefixes', r(b'\x66\x2E\xF1', cpl=3), eip=h, f5=0x10003); s.check('debug INT1, four prefixes', r(b'\x66\x2E\x66\x3E\xF1', cpl=3), eip=h, f5=0x10005)
+        s.check('debug CD 01, ring 3, gate for ring 0', r(b'\xCD\x01', cpl=3), vec=13, err=0x0A, f5=0x10000); s.check('debug INT3, ring 3, gate for ring 0', r(b'\xCC', cpl=3), vec=13, err=0x1A, f5=0x10000)
+        s.check('debug INT1, gate not present', r(b'\xF1', cpl=3, idt={1: gate(0x10800, 0x0E)}), vec=11, err=0x0B, f5=0x10000); s.check('debug INT3, gate not present', r(b'\xCC', cpl=3, idt={3: gate(0x10800, 0x6E)}), vec=11, err=0x1A, f5=0x10000)
+        V = {x: (0x3000, 0x30000, 0xFFFF, 0x3F20) for x in SEG}; V.update(ss=(0x7000, 0x70000, 0xFFFF, 0x3F20), cs=(0x1000, 0x10000, 0xFFFF, 0xBF20)); s.check('debug INT1, V86, IOPL 0', r(b'\xF1', eip=0, segs=V, fl=0x20002, regs=dict(esp=0x8000), mem={0x10000: b'\xF1\xF4'}), eip=h, f9=1, f8=0x1000)
+        s.check('debug INT1 while single steps are on', r(asm('pushfd\nor dword [esp], 0x100\npopfd\ndb 0xF1\nnop'), idt={1: gate(0x10800)}, mem={0x10800: asm('mov eax, [esp]\nmov edx, dr6', org=0x10800) + b'\xF4'}), eax=0x1000A, edx=0xFFFF0FF0)
+        for off in range(17):                                                                                                                            # (three times: decoded, then perhaps from the micro-op cache; behind and in front of an instruction that could share its clock)
+            o = r(asm(f'times {off} nop\nmov ecx, 3\nx: inc eax\ndb 0xF1\nadd ebx, 2\ndb 0xF1\ndec ecx\njnz x'), idt={1: gate(0x10800)}, mem={0x10800: H, 0x30000: 0}, chk=[0x30000]); o['n'] = o['mem'][0]; s.check(f'debug INT1 in a loop at +{off}', o, n=6, eax=3, ebx=6, edx=0xFFFF0FF0)
+        s.check('debug execution breakpoint', s.t.run(asm('mov eax, b1\nmov dr0, eax\nmov eax, 0x403\nmov dr7, eax\nmov eax, 5\nb1: nop\nmov eax, 9')), vec=1, eax=5)
         s.check('debug data breakpoint', s.t.run(asm('mov eax, 0x30000\nmov dr1, eax\nmov eax, 0xD0040C\nmov dr7, eax\nmov eax, 5\nmov [0x30000], eax\nmov eax, 9')), vec=1, eax=5)
 
     def x87(s):

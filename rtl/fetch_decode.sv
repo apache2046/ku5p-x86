@@ -172,6 +172,9 @@ module fetch_decode #(
       ib_pseg[i] = byte_seg_pfx(ibuf_b[i]);
     end
   end
+  // Instructions for slot 0 only, by one of their first three bytes: 16-bit addresses (67) and what is checked beside the decoder (see d2_alt)
+  logic [6:1]       ib_only0;
+  always_comb for (int i = 1; i <= 6; i++) ib_only0[i] = ibuf_b[i] inside {8'h67, 8'hF1};
   logic [5:0]       ibuf_cnt;      // 0..32 valid contiguous bytes in ibuf[0..ibuf_cnt-1]
   logic [31:0]      ibuf_pc;       // PC of ibuf_b[0]
   logic             ibuf_has_taken;// 1 -> last chunk in ibuf had pred_taken=1
@@ -518,6 +521,9 @@ module fetch_decode #(
   // D2b Pipeline Register (completely breaks u_bpu & u_dec0 -> uq[0:15] & uc_b paths!)
   dec_uop_t            d3_u [0:3];
   logic [2:0]          d3_n;
+  // Found out beside the decoder: the instruction in slot 0 is not what the decoder makes of it. Its first uop is replaced in D2b, the others never retire.
+  typedef enum logic [1:0] {ALT_NO, ALT_INT1} alt_t;
+  alt_t                d3_alt_q;
   logic                d3_br_valid;
   logic                d3_bpu_tkn;
   logic [31:0]         d3_bpu_tgt;
@@ -690,6 +696,11 @@ module fetch_decode #(
     .df_flag(df_flag), .fpu_trap_nm(fe_fpu_nm_q), .fpu_trap_fwait(fe_fpu_fw_q),
     .vm_mode(1'b0), .tsc_trap(1'b0), .mx_pipe1(1'b0), .u(d2_u1), .u_cnt(d2_n1)
   );
+
+  // D2 has no time left behind the decoders: the exceptions below are decided from the bytes, in parallel, and take effect one stage later (d3_alt_q).
+  // INT1 (F1): the decoder makes a NOP of it.
+  wire        d2_int1  = !d2_p0.is_0f && (d2_p0.op == 8'hF1);
+  wire        d2_alt   = d2_int1;
 
   dec_uop_t   d2_push_u [0:3];
   logic [2:0] d2_push_n;
@@ -996,6 +1007,11 @@ module fetch_decode #(
         end
       end
     end
+    if (d3_alt_q != ALT_NO) begin
+      d3_push_u[0]             = mk_rep_base(UOP_SYS_OP, FU_SYS, d3_u[0].pc, d3_u[0].next_pc);
+      d3_push_u[0].imm         = {16'd1, 3'b101, 7'd0, SYS_INT_SW};         // vector 1; bit 15: as INT3, no look at the IOPL
+      d3_push_u[0].is_last_uop = 1'b1;
+    end
     // Gate DFE off in sys_mode so #PF/#GP/#SS/#DE and external IRQ frames ALWAYS capture precise EFLAGS!
     if (d3_from_dec && !sys_mode) begin
       for (int k = 3; k >= 0; k--) begin
@@ -1102,7 +1118,8 @@ module fetch_decode #(
       assign s1_dpos_a[g]  = 4'(g) + s1_ado_a[g];
       assign s1_ipos_a[g]  = 4'(g) + s1_aio_a[g];
       // Disable Slot 1 pairing on 16-bit CS, 0x67 addr16, 3+ prefixes, or branches (zero extra LUTs!)
-      assign s1_pair_ok[g] = fe_cs_d_q && !d1_pfx_acc_q.active && !s1_p67_a[g] &&
+      wire   s1_only0      = ib_only0[g] || (ibuf_pa[g] && (ib_only0[g+1] || (ibuf_pa[g+1] && ib_only0[g+2])));
+      assign s1_pair_ok[g] = fe_cs_d_q && !d1_pfx_acc_q.active && !s1_only0 &&
                              !(ibuf_pa[g] && ibuf_pa[g+1] && ibuf_pa[g+2]) &&
                              !s1_ser_a[g] && !s1_br_a[g] && (s1_tot_a[g] <= 5'd15) &&
                              (ibuf_cnt >= {1'b0, s1_tot_a[g]});
@@ -1667,6 +1684,7 @@ module fetch_decode #(
       d3_from_dec          <= 1'b0;
       mx_pipe1_q <= 1'b0;
       d3_cache_ok          <= 1'b0;
+      d3_alt_q             <= ALT_NO;
       d3_start_pc          <= 32'd0;
       d3_end_pc            <= 32'd0;
       d3_br_cond           <= 1'b0;
@@ -1761,6 +1779,7 @@ module fetch_decode #(
         d3_bpu_tgt  <= bpu_d_pred_target;
         d3_bpu_tag  <= bpu_d_br_tag;
         d3_from_dec <= 1'b0;
+        d3_alt_q    <= ALT_NO;
       end else if (!d3_stall) begin
         logic        d2_df_str;
         d2_df_str  = !d2_p0.is_0f && (d2_p0.op inside {8'hA4, 8'hA5, 8'hAA, 8'hAB});
@@ -1771,6 +1790,7 @@ module fetch_decode #(
             else if (d2_push_u[k].op inside {UOP_MMX_M, UOP_FP_PACK})     mx_pipe1_q <= 1'b0;
           end
         d3_n        <= d2_push_n;
+        d3_alt_q    <= (d2_p0.valid && !d2_p0_cs_flt && d2_int1) ? ALT_INT1 : ALT_NO;
         d3_br_valid <= d2_br.br_valid;
         d3_bpu_tkn  <= eff_bpu_tkn;
         d3_bpu_tgt  <= eff_bpu_tgt;
@@ -1778,7 +1798,7 @@ module fetch_decode #(
         d3_from_dec <= d2_p0.valid;
         d3_cache_ok <= d2_p0.valid && !d2_emit_hi && !d2_needs_hi &&
                        !d2_is_ucode && !d2_df_str && !d2_no_uc_q && !uc_inval_any &&
-                       !d2_p0.pfx_rep && !d2_p0.pfx_f2 && !d2_br.false_ftb_trunc;
+                       !d2_p0.pfx_rep && !d2_p0.pfx_f2 && !d2_br.false_ftb_trunc && !d2_alt;
         d3_hot_q    <= d2_hot_c;
         d3_start_pc <= d2_p0.pc;
         d3_end_pc   <= d2_p1.valid ? d2_p1.next_pc : d2_p0.next_pc;

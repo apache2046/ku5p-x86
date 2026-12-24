@@ -874,5 +874,65 @@
     ""
    ]
   ]
+ },
+ {
+  "name": "int1_is_nop",
+  "bug": "v6.4 to s28: F1h (INT1, ICEBP) did nothing instead of vector 1",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "wire        d2_int1  = !d2_p0.is_0f && (d2_p0.op == 8'hF1);",
+    "wire        d2_int1  = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "int1_from_the_uop_cache",
+  "bug": "an exception that is found beside the decoder (d3_alt_q) must not go into the micro-op cache, which has the uops of the decoder",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "!d2_br.false_ftb_trunc && !d2_alt;",
+    "!d2_br.false_ftb_trunc;"
+   ]
+  ]
+ },
+ {
+  "name": "int1_second_slot",
+  "bug": "only slot 0 has the check for INT1 and LOCK: such an instruction must not go into slot 1",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "&& !d1_pfx_acc_q.active && !s1_only0 &&",
+    "&& !d1_pfx_acc_q.active && !s1_p67_a[g] &&"
+   ]
+  ]
+ },
+ {
+  "name": "int1_looks_at_the_dpl",
+  "bug": "INT1 is delivered as a trap of the hardware: the DPL of the gate does not matter, the bit EXT is set",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "is_sw_int_q <= !(imm_q[15] && !imm16_q[1]);",
+    "is_sw_int_q <= 1'b1;"
+   ]
+  ]
  }
 ]
