@@ -28,7 +28,8 @@ OPEN = {
     'constant': 'FLDPI, FLDL2E, FLDL2T, FLDLG2, FLDLN2 ignore the rounding control (rtl/x87_fpu.sv fp_const_val)',
     'scale': 'FSCALE: overflow and underflow ignore the rounding control',
     'nan': 'two NaNs with the same significand, or a signalling m32 / m64 next to a quiet NaN: the other one is returned',
-    'push': 'FPTAN and FSINCOS push although C2 = 1 (argument of 2^63 or more), the operand is lost (rtl/x86_uop_dec.sv D9 F2, D9 FB)',
+    'push': 'FPTAN and FSINCOS push although C2 = 1 (argument of 2^63 or more), the operand is lost (rtl/x86_uop_dec.sv D9 F2, D9 FB). C2 is known when they execute, the push '
+            'happens when they are renamed: three more uops (FNSTSW T0, AND, exit if not zero) do not fit into a line of the micro-op cache, nor into the time of the decoder',
     'tan': 'FPTAN of a NaN or an infinity: 1.0 on top of the NaN instead of a second NaN'}
 
 
@@ -279,6 +280,7 @@ def make(r, only):
     elif k in ('fprem', 'fprem1'):
         if r.random() < 0.6 and cb == 'norm' and ca == 'norm': a = (a[0], max(1, min(0x7FFE, b[1] + r.choice([0, 1, 2, 3, 5, 10, 30, 62, 63, 64, 65, 100, 1000, -1, -2, -3]))), a[2])
         if ca == cb == 'norm' and a[1] - b[1] > 4000: a = (a[0], b[1] + r.randrange(200) if b[1] + 200 < 0x7FFF else b[1], a[2])
+        if k == 'fprem1' and ca == cb == 'norm' and a[1] < 0x7FFE and r.random() < 0.3: a = (a[0], a[1], a[2] | r.getrandbits(1)); b = (b[0], a[1] + 1, TOPB | (a[2] & TOPB - 1) >> r.randrange(1, 64))      # b/2 < a < b
         z, cc = fprem(a, b, k[-1] == '1'); res = [z]; cm = C0 | C1 | C2 | C3 if cc is not None else 0; cc = cc or 0
         code = X('D9F8' if k == 'fprem' else 'D9F5') + X('9BDFE0') + X('F6C404') + X('75F6')      # again until C2 = 0
     elif k in ('fst32', 'fst64'): w = k == 'fst32'; v = fst(a, rc, *((24, 8) if w else (53, 11))); out = v.to_bytes(4 if w else 8, 'little'); res = [a]; code = X('D915' if w else 'DD15') + b'OUT4'; lim = ca in ('den', 'unsup')

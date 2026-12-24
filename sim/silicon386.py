@@ -277,4 +277,4 @@ if __name__ == '__main__':
                 x = 0
                 for u in und: x |= sum(set(u[4])) if isinstance(u[4], list) else 0xFFFF
                 print(f'{name:14s} {len(und)}/{len(R)} undefined flags or results differ (bits {x:x}), e.g. #{und[0][0]} {und[0][1]} [{und[0][2]}]')
-    print(f'=== real 80386, {a.mode}: {tot - nb}/{tot} instructions right, {no} open (LOCK without exception 6, 32-bit far returns beyond the limit, POP of a segment register at the end of the stack), {len(F)} files; other undefined flags: {nu} ==='); sys.exit(nb != 0)
+    print(f'=== real 80386, {a.mode}: {tot - nb}/{tot} instructions right, {no} open (32-bit far returns beyond the limit, POP of a segment register at the end of the stack), {len(F)} files; other undefined flags: {nu} ==='); sys.exit(nb != 0)
