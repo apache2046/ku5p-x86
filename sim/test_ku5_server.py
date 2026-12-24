@@ -2,7 +2,7 @@
 """test_ku5_server.py [part ...]: tools/ku5_server.py against a model of the FPGA's side (UDP on this computer): sectors wanted and written, read-ahead, the whole image sent in advance, lost packets, the server killed and
 started again, the FPGA configured again, another disk, numbered input, both programs' files; then the parts below, each aimed at one thing that can go wrong. Prints PASS for each part.
 KU5_SERVER=<file>: another version of the program (to see that a part finds the bug it is made for)"""
-import collections, json, os, random, select, shutil, signal, socket, struct, subprocess, sys, tempfile, time, urllib.request
+import collections, json, os, random, select, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); SERVER = os.environ.get('KU5_SERVER', ROOT + '/tools/ku5_server.py'); H = struct.Struct('<IBBHII'); M = 0x5035554B; R = random.Random(7); T = tempfile.mkdtemp(prefix='ku5srv'); L = []
 
 
@@ -144,9 +144,16 @@ def changed(cow):
     d = open(cow, 'rb').read(); return {struct.unpack_from('<I', d, 516 * i)[0]: d[516 * i + 4:516 * i + 516] for i in range(len(d) // 516)}
 
 
+def meanwhile(F, f, *a, **k):
+    """f() while the FPGA goes on"""
+    r = []; t = threading.Thread(target=lambda: r.append(f(*a, **k)), daemon=True); t.start()
+    while t.is_alive(): F.poll(0.002)
+    return r[0] if r else None
+
+
 def filled(F, t=30):
     e = time.monotonic() + t
-    while not json.loads(web('/state')).get('filled'): F.poll(0.02); assert time.monotonic() < e, 'the image is not sent'
+    while not json.loads(meanwhile(F, web, '/state')).get('filled'): F.poll(0.02); assert time.monotonic() < e, 'the image is not sent'
     F.poll(0.1)
 
 
@@ -156,7 +163,7 @@ def basic():
     p = start(a, '--no-preload', '--ahead', '32')
     for l in [R.randrange(0, 24 * 2048) for _ in range(150)]: assert F.read(l) == sec(l), l
     m = F.waits; l0 = 9000
-    for l in range(l0, l0 + 400): assert F.read(l) == sec(l)
+    for l in range(l0, l0 + 400): assert F.read(l) == sec(l); l % 8 or F.poll(0.0002)       # (the PC takes 190 us for 4 KB, and longer than that to ask for the next ones)
     assert F.waits - m <= 400 // 64 + 3, F.waits - m; print(f'PASS wanted sectors, read-ahead: 400 sectors in turn with {F.waits - m} requests')
     # writes, some twice, some lost on the way; then what is in the file after a kill -9, and that the new program goes on
     truth = {}; F.loss = 0.05
@@ -309,7 +316,60 @@ def runs():
     print('PASS image in advance: clusters at odd sectors, no partition table')
 
 
-PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs]
+def holes():
+    """what gets lost on the way while the image is sent is sent again; the server notices when the FPGA lacks something it should have"""
+    F = Fpga(P); a = T + '/h.img'; img, used = image(a, 30, 12); lack = lambda: [l for l in used if l not in F.mem]
+    p = start(a)
+    while len(F.mem) < 3000: F.poll(0.005)
+    n = len(F.mem); F.away = True; F.poll(0.7); F.away = False; filled(F); m = lack(); assert n < len(used), n; assert not m, f'the cable was out for 0.7 s: {len(m)} of {len(used)} sectors were never sent'; stop(p)
+    F.reset(); F.loss = 0.02; p = start(a); F.poll(0.3); filled(F); F.loss = 0; m = lack(); assert not m, f'2 % lost: {len(m)} of {len(used)} sectors were never sent'
+    F.poll(0.3); n = F.piece; F.poll(0.5); assert F.piece == n, 'it goes on sending'
+    for l in range(20000, 21000): F.mem.pop(l, None)
+    n = F.waits
+    for l in range(20000, 21000): assert F.read(l) == img[512 * l:512 * l + 512]; l % 8 or F.poll(0.0002)
+    assert F.waits - n <= 1000 // 64 + 4, f'500 KB the FPGA has lost, read in turn: {F.waits - n} waits'; stop(p); F.k.close(); print(f'PASS nothing is missing after a loss: cable out, 2 % lost; 500 KB forgotten: {F.waits - n} waits')
+
+
+def program(name='srv'):
+    """the server as a module"""
+    import importlib.util
+    s = importlib.util.spec_from_file_location(name, SERVER); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); return m
+
+
+class Flaky:
+    """a network port with a full queue, or without an address, whenever bad() says so"""
+    def __init__(s, k): s.k, s.bad, s.t = k, lambda: 0, 0.0
+    def sendto(s, d, a):
+        e = s.bad()
+        if e: raise OSError(e, os.strerror(e))
+        return s.k.sendto(d, a)
+    def recvfrom(s, n): r = s.k.recvfrom(n); s.t = time.monotonic(); return r
+    def __getattr__(s, n): return getattr(s.k, n)
+
+
+def queue():
+    """ENOBUFS (the queue of the network port is full because of the image that is being sent) and no address: what the PC waits for is tried again at once, nothing of the image is left out"""
+    import errno
+    m = program(); F = Fpga(P); a = T + '/q.img'; img, used = image(a, 24, 13); d = m.Disk(a); l = m.Link(d, '127.0.0.1', '127.0.0.1', P, fpga_port=P + 1, preload=False); l.k = Flaky(l.k); t = threading.Thread(target=l.loop, daemon=True); t.start(); F.poll(0.4)
+    l.k.bad = lambda: errno.ENOBUFS if time.monotonic() - l.k.t < 0.001 else 0; W = []
+    for i in range(40): s = R.randrange(0, 24 * 2048) & ~127; t0 = time.monotonic(); assert F.read(s) == img[512 * s:512 * s + 512]; W.append(time.monotonic() - t0); F.poll(0.004)
+    W.sort(); assert W[20] < 0.009, f'queue full for a millisecond after each question: the answer takes {W[20] * 1e3:.1f} ms'
+    l.k.bad = lambda: errno.EADDRNOTAVAIL if time.monotonic() % 0.1 > 0.05 else 0; l.preload = True; e = time.monotonic() + 30
+    while not l.done: F.poll(0.01); assert time.monotonic() < e
+    l.k.bad = lambda: 0; F.poll(0.2); miss = [x for x in used if x not in F.mem]; assert not miss, f'address of the port gone now and then: {len(miss)} of {len(used)} sectors were never sent'
+    l.run = False; t.join(5); l.k.close(); F.k.close(); print(f'PASS queue of the network port full: answer after {W[20] * 1e3:.1f} ms; address gone while the image is sent: nothing left out')
+
+
+def numbers():
+    """the FPGA has been running for long and the server is started again: its pieces are taken (not as older than a write), the numbers of the writes go over 65535"""
+    F = Fpga(P); a = T + '/m.img'; img, used = image(a, 16, 14); c = Pc(F, img); p = start(a, '--no-preload'); F.poll(0.3); stop(p)
+    for n in (20000, 65300):
+        F.head = F.tail = F.sent = n; F.old = n - 5000; F.mem = {}; F.own = {}; F.drop = 0; p = start(a); F.poll(0.2); filled(F); miss = [l for l in used if l not in F.mem]; assert not miss, f'after {n} writes and a restart of the server {len(miss)} of {len(used)} sectors are not there, {F.drop} pieces refused'
+        c.write(700); F.drain(); c.check(100); stop(p, signal.SIGKILL); c.saved(T + '/m.cow', f'writes {n} to {F.head}')
+    F.k.close(); print('PASS server started again after 20000 writes, numbers of the writes over 65535')
+
+
+PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers]
 
 
 if __name__ == '__main__':
