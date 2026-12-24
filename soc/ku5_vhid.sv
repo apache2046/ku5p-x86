@@ -111,8 +111,9 @@ module ku5_vhid #(
   logic [2:0]   mb, rb;                              // buttons at the end of all that is known; in the last report
   (* ram_style = "distributed" *) ev_t mq [0:7]; logic [3:0] mw, mr;
   wire          mq_full = (4'(mw - mr) == 4'd8), mq_some = (mw != mr);
-  wire          e_new = (i_b != mb), e_any = e_new || (i_x != 0) || (i_y != 0) || (i_z != 0);
-  assign ev = '{b: i_b, x: i_x, y: i_y, z: i_z};
+  wire          wheel = (ms_id == 8'd3);             // (before the knock there is no wheel)
+  assign ev = '{b: i_b, x: i_x, y: i_y, z: wheel ? i_z : 8'sd0};
+  wire          e_new = (i_b != mb), e_any = e_new || (i_x != 0) || (i_y != 0) || (ev.z != 0);
   wire signed [16:0] sx = add17(sum.x, ev.x), sy = add17(sum.y, ev.y);  wire signed [8:0] sz = add9(sum.z, ev.z);
   wire          e_big = (sx[16] != sx[15]) || (sy[16] != sy[15]) || (sz[8] != sz[7]);      // too much for one sum
   wire          e_own = sum_v && (sum_c || e_big);   // needs a sum of its own
@@ -126,7 +127,6 @@ module ku5_vhid #(
   logic [9:0]   mgap; logic [12:0] mtime;
   logic         m_more;
   wire signed [8:0] px = part(cur.x), py = part(cur.y); wire signed [3:0] pz = part_z(cur.z);
-  wire          wheel = (ms_id == 8'd3);
   wire          r_last = (cur.x == 16'(px)) && (cur.y == 16'(py)) && (!wheel || cur.z == 8'(pz));      // nothing is left for another report; before that the buttons are the old ones
   wire  [31:0]  report = {{4{pz[3]}}, pz, py[7:0], px[7:0], 2'b00, py[8], px[8], 1'b1, r_last ? cur.b : rb};
   logic         m_rep;                               // ma is a report of cur
@@ -166,7 +166,7 @@ module ku5_vhid #(
           8'hEB: begin ma_n <= 3'd1; m_more <= 1'b1; end             // one report now
           8'hF4: ms_on <= 1'b1;                                      // (what was there before is forgotten: below)
           8'hF5: ms_on <= 1'b0;
-          8'hF6: begin ms_on <= 1'b0; mres <= 8'd2; mrate <= 8'd100; mremote <= 1'b0; mscale <= 1'b0; end
+          8'hF6: begin ms_on <= 1'b0; mres <= 8'd2; mrate <= 8'd100; mrate1 <= 8'd0; mremote <= 1'b0; mscale <= 1'b0; end
           8'hF0: mremote <= 1'b1;
           8'hEA: mremote <= 1'b0;
           8'hE6: mscale <= 1'b0;
