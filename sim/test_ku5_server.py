@@ -401,7 +401,16 @@ def late():
     print(f'PASS answer for a wanted sector while the image is sent: median {W[m // 2]:.2f} ms, 99 % {W[m * 99 // 100]:.2f} ms, worst {W[-1]:.2f} ms ({F.piece >> 10} MB beside it)')
 
 
-PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late]
+def aside():
+    """things that take long or go wrong beside the disk: a terminal that has been stopped (nobody reads what the server prints), a .hot file with half a number, one that cannot be written"""
+    F = Fpga(P); a = T + '/o.img'; c = Pc(F, image(a, 64, 15)[0], 0, 64 * 2048 - 8); open(T + '/o.hot', 'wb').write(bytes(4 * 100 + 3)); r, w = os.pipe(); p = start(a, '--no-preload', '--ahead', '0', '--hot', T + '/o.hot', stdout=w, stderr=w); assert p.poll() is None, 'the server does not start'; F.poll(0.3)
+    for i in range(3000): F.tx(0x20, 32, 0, 0, 0, b'x' * 32); i % 50 or F.poll(0.001)
+    c.check(50); c.write(50); F.drain(); os.unlink(T + '/o.hot'); os.mkdir(T + '/o.hot.tmp')
+    for l in range(0, 5000 * 8, 8): F.read(l)
+    c.check(20); assert p.poll() is None; os.close(r); os.close(w); F.tx(0x20, 3, 0, 0, 0, b'end'); c.check(20); stop(p); c.saved(T + '/o.cow', 'at the end'); F.k.close(); print('PASS a stopped terminal, a closed one, a .hot file with half a number, one that cannot be written')
+
+
+PARTS = [basic, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, aside]
 
 
 if __name__ == '__main__':

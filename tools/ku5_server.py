@@ -12,7 +12,7 @@ Control   HTTP on 127.0.0.1:8652 (page with keyboard and mouse, /type /hotkey /m
           datagrams on UDP 127.0.0.1:8653 for the window KU5View.
 FPGA      protocol version 2 (soc/net/ku5_net.sv); bitstreams with version 1 (up to s29) are served, too, without the store and the numbered input.
 """
-import argparse, array, collections, errno, fcntl, functools, http.server, json, os, select, socket, struct, subprocess, sys, tempfile, threading, time, traceback, urllib.parse, zlib
+import argparse, array, collections, errno, fcntl, functools, http.server, json, os, queue, select, socket, struct, subprocess, sys, tempfile, threading, time, traceback, urllib.parse, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ku5_keys import KEYS, CHARS, make, brk
 
@@ -25,8 +25,36 @@ NOTHING = bytes(516)
 NOROUTE = (errno.EADDRNOTAVAIL, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EHOSTDOWN, errno.ENETDOWN)
 
 
-def say(*a):
-    print(*a, file=sys.stderr, flush=True)
+class Aside:
+    """what may take long or fail without harm - a terminal that has been stopped, a disk that sleeps - is done by a thread of its own, one after the other. aside(f, ...): f(...) there"""
+    def __init__(s): s.q = s.t = None
+
+    def start(s): s.q = queue.SimpleQueue(); s.t = threading.Thread(target=s.work, daemon=True); s.t.start()
+
+    def __call__(s, f, *a): s.q.put((f, a)) if s.q else s.do(f, a)
+
+    def do(s, f, a):
+        try: f(*a)
+        except (OSError, ValueError): pass                                                 # (nobody reads any more, no room)
+
+    def work(s):
+        for f, a in iter(s.q.get, None): s.do(f, a)
+
+    def stop(s):
+        """False: it hangs"""
+        s.q.put(None); s.t.join(2); s.q = None; return not s.t.is_alive()
+
+
+aside = Aside()
+def say(*a): aside(lambda: print(*a, file=sys.stderr, flush=True))
+
+
+def show(t): sys.stdout.write(t); sys.stdout.flush()
+
+
+def store(path, d):
+    with open(path + '.tmp', 'wb') as f: f.write(d)
+    os.replace(path + '.tmp', path)
 
 
 def c16(x): return (x & 0xFFFF ^ 0x8000) - 0x8000                                          # difference of two numbers of 16 bits
@@ -218,7 +246,9 @@ class Link:
         s.there = bytearray(disk.size // 2 + 64); s.own = {}; s.back = None; s.n_sent = 0; s.n_seen = None; s.t_prog = 0.0; s.t_want = 0.0; s.preload = preload; s.jobs = None; s.done = False; s.t_link = None
         s.fly = collections.deque(maxlen=8192); s.soon = collections.deque(); s.redo = collections.deque(); s.t_ask = 0.0; s.most = 2000
         s.hot = array.array('I'); s.hot_new = []; s.hot_set = set()
-        if hot and os.path.exists(hot): s.hot.frombytes(open(hot, 'rb').read()[:4 << 20]); s.hot_set = set(s.hot)
+        try: b = open(hot, 'rb').read(4 << 20) if hot else b''; s.hot.frombytes(b[:len(b) & ~3]); s.hot_set = set(s.hot)
+        except FileNotFoundError: pass
+        except OSError as e: say(f'[DISK] {hot}: {e.strerror}')
         # input: key bytes, mouse events [dx, dy, dz, buttons, may be added to]; the packet on its way (number, data, time)
         s.keys = bytearray(); s.mouse = collections.deque(); s.air = None; s.in_no = None; s.btn = 0; s.in_ev = threading.Condition(s.lock); s.looks = {}
 
@@ -306,7 +336,7 @@ class Link:
                 if seq == s.next: s.disk.write(lba, d[16:528]); s.past[seq & 255] = seq, lba, d[16:528]; s.next = s.next + 1 & 0xFFFF; s.n_write += 1; s.claim(lba >> 7, 1)
                 else: s.n_again += 1
         elif ty == STATE: s.state(seq, d[16:80])
-        elif ty == CONSOLE: sys.stdout.write(d[16:16 + sub].decode('latin1')); sys.stdout.flush()
+        elif ty == CONSOLE: aside(show, d[16:16 + sub].decode('latin1'))
         elif ty == LOOKED: s.looks[lba] = d[16:528]
 
     def v1(s, ty, seq, lba, d):
@@ -426,7 +456,15 @@ class Link:
 
     # ---- the loop ----
     def loop(s):
-        sys.setswitchinterval(0.0002); prompt(); t_info = t_stat = 0.0; last = None; seen = rest = time.monotonic(); wait = 0.01                    # (an answer that comes late is waiting time of the PC. Another thread that computes gives way after 0.2 ms, not 5)
+        sys.setswitchinterval(0.0002); prompt(); said = -9.0                               # (an answer that comes late is waiting time of the PC. Another thread that computes gives way after 0.2 ms, not 5)
+        while s.run:
+            try: s.turns()
+            except Exception:                                                              # (without this program the PC has no disk: whatever is wrong with one packet, it goes on)
+                if time.monotonic() - said > 1: said = time.monotonic(); say('[ERROR]', traceback.format_exc())
+            time.sleep(0.005)
+
+    def turns(s):
+        t_info = t_stat = 0.0; last = None; seen = rest = time.monotonic(); wait = 0.01; n_sync = s.n_write
         while s.run:
             t = time.monotonic()
             try: r, _, _ = select.select([s.k, s.wk], [], [], wait)
@@ -459,15 +497,11 @@ class Link:
                 if last and x != last and x[0] >= last[0]:
                     say(f'[STAT] RD={x[0] // 8}x4K ({(x[0] - last[0]) / 2048 / (now - t_stat):.2f} MB/s) WR={x[1]}x512B ({(x[1] - last[1]) / 2048 / (now - t_stat):.2f} MB/s) dirty={s.disk.n}' + (f' waits={s.st["miss"]} ({s.st["wait"] * 1.024e-3:.0f} ms)' if s.ver == 2 and s.st else ''))
                 last = x; t_stat = now
+                if s.n_write != n_sync and s.disk.log is not None: n_sync = s.n_write; aside(os.fsync, s.disk.log)       # (so that a power failure of this computer costs the PC some seconds, not half a minute)
             if s.hot_f and len(s.hot_new) > 4096: s.save_hot()
 
     def save_hot(s):
-        if s.hot_f and s.hot_new:
-            s.hot.extend(s.hot_new); s.hot_new = []
-            try:
-                with open(s.hot_f + '.tmp', 'wb') as f: f.write(s.hot.tobytes())
-                os.replace(s.hot_f + '.tmp', s.hot_f)
-            except OSError as e: say(f'[DISK] {s.hot_f}: {e.strerror}')                    # (only a help for the next run)
+        if s.hot_f and s.hot_new: s.hot.extend(s.hot_new); s.hot_new = []; aside(store, s.hot_f, s.hot.tobytes())             # (only a help for the next run)
 
     def settle(s, t=1.0):
         """before the end: the writes the FPGA still has are fetched"""
@@ -657,7 +691,7 @@ def main():
     l = Link(d, o.bind, o.fpga_ip, o.port, o.ahead, not o.no_preload, o.hot or os.path.join(os.path.dirname(os.path.abspath(o.disk)), 'ku5.hot'), o.trace, o.fpga_port, o.wait); pc = Pc(l)
     k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); patient(lambda: k.bind(('127.0.0.1', o.view_port)), f'port {o.view_port}', o.wait); w = web(pc, o.web_port, o.wait)          # (first all that may be in use, then the first word to the FPGA)
     if not o.logo: d.quick_boot(); d.flush()
-    t = threading.Thread(target=l.loop, daemon=True); t.start(); threading.Thread(target=view_port, args=(pc, k), daemon=True).start(); say(f'[NET] {o.bind}:{o.port} -> {o.fpga_ip}; http://127.0.0.1:{o.web_port}/')
+    aside.start(); t = threading.Thread(target=l.loop, daemon=True); t.start(); threading.Thread(target=view_port, args=(pc, k), daemon=True).start(); say(f'[NET] {o.bind}:{o.port} -> {o.fpga_ip}; http://127.0.0.1:{o.web_port}/')
     import signal
     def stop(*_): raise KeyboardInterrupt
     for i in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(i, stop)
@@ -668,7 +702,8 @@ def main():
         for i in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(i, signal.SIG_IGN)
         for f in (w.shutdown, w.server_close, k.close, pc.release, lambda: l.drained(0.3), l.settle, lambda: l.close(t), d.close):      # (the ports first: the next server may be waiting for them; the file in any case)
             try: f()
-            except Exception: traceback.print_exc()
+            except Exception: say(traceback.format_exc())
+        if not aside.stop(): os._exit(0)                                                   # (a stopped terminal: the end of Python would wait for it)
 
 
 if __name__ == '__main__': main()
