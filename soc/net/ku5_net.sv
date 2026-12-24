@@ -247,13 +247,14 @@ module ku5_net #(
     end
   end
 
+  wire step = gmii_tx_step || !gmii_tx_en;           // the output registers take the next byte (100 Mbit/s: each stands for two clocks)
   assign con_pop = con_v && !con_due && !(ts != T_IDLE && tp == P_CON);
   always_ff @(posedge gmii_clk) begin
     tq_pop <= 1'b0;
     if (q_due && st_free && !(ts != T_IDLE && tp == P_STATE)) st_req <= 1'b1;
     if (con_pop) begin con_buf[con_n[4:0]] <= con_d; con_n <= con_n + 6'd1; con_t <= '0; con_due <= (con_n == 6'd31) || (con_d == 8'h0A); end
     else if (con_n != 0 && !con_due) begin con_t <= con_t + 18'd1; if (&con_t) con_due <= 1'b1; end            // (2 ms without a character)
-    case (ts)
+    if (step) case (ts)
       T_IDLE: begin
         gmii_tx_en <= 1'b0; gmii_txd <= 8'h00; tk <= '0; ol <= '0;
         if (tx_go) begin
@@ -263,13 +264,13 @@ module ku5_net #(
       end
       T_PRE: begin
         gmii_tx_en <= 1'b1; gmii_txd <= (tk == 4'd7) ? 8'hD5 : 8'h55;
-        if (gmii_tx_step) begin
+        if (step) begin
           tk <= tk + 4'd1; if (tk == 4'd7) begin ts <= T_BODY; tn <= '0; tcrc <= '1; osh <= oq; ol <= 4'd1; end
         end
       end
       T_BODY: begin
         gmii_tx_en <= 1'b1; gmii_txd <= tb;
-        if (gmii_tx_step) begin
+        if (step) begin
           tcrc <= crc8(tcrc, tb); tn <= tn + 11'd1;
           if (tn >= 11'd58) begin if (dn[4:0] == 5'd31) begin osh <= oq; ol <= ol + 4'd1; end else osh <= {8'h00, osh[255:8]}; end
           if (tn + 11'd1 == tend) begin ts <= T_FCS; tk <= '0; end
@@ -277,7 +278,7 @@ module ku5_net #(
       end
       T_FCS: begin
         gmii_tx_en <= 1'b1; gmii_txd <= ~tcrc[8*tk[1:0] +: 8];
-        if (gmii_tx_step) begin
+        if (step) begin
           tk <= tk + 4'd1;
           if (tk == 4'd3) begin
             ts <= T_GAP; tk <= '0; n_tx <= n_tx + 8'd1;
@@ -289,7 +290,7 @@ module ku5_net #(
       end
       default: begin
         gmii_tx_en <= 1'b0; gmii_txd <= 8'h00;
-        if (gmii_tx_step) begin tk <= tk + 4'd1; if (tk == 4'd11) ts <= T_IDLE; end
+        if (step) begin tk <= tk + 4'd1; if (tk == 4'd15) ts <= T_IDLE; end           // (nothing is sent now, so every clock counts, at 100 Mbit/s half a byte)
       end
     endcase
     if (gmii_rst) begin ts <= T_IDLE; tp <= P_ARP; gmii_tx_en <= 1'b0; gmii_txd <= '0; ip_id <= 16'd1; con_n <= '0; con_due <= 1'b0; con_t <= '0; st_req <= 1'b0; n_tx <= '0; tq_pop <= 1'b0; tk <= '0; tn <= '0; tend <= 11'd60; end

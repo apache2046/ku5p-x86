@@ -316,7 +316,7 @@ class Link:
         s.fly.clear(); s.n_sent = s.n_seen; s.most = max(16, s.most // 4)
 
     def again(s):
-        """the FPGA has started again, or has another disk now: its memory is empty, its numbers begin at 0"""
+        """the FPGA has started again, or has another disk now: its memory is empty, its numbers begin anywhere"""
         s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = s.n_seen = s.next = s.tail = None; s.done = False; s.fly.clear(); s.redo.clear(); s.soon.clear()
 
     def packet(s, d, a):
@@ -359,7 +359,7 @@ class Link:
         new = bool(o) and (any(n[k] < o[k] for k in ('piece', 'rd', 'wr', 'miss')) or c16(seq - o['seq']) < 0)               # configured again
         if new or o and n['id'] != o['id']: s.again()
         if n['id'] == s.disk.id:
-            if s.next is None: s.next = s.tail = n['tail']
+            if s.next is None: s.next = s.tail = n['tail']                                  # (its numbers begin anywhere)
             if s.n_seen is None: s.n_sent = n['piece']; s.t_link = now
             if n['piece'] != s.n_seen: s.t_prog = now
             s.n_seen = n['piece']

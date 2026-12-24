@@ -69,6 +69,10 @@ sim/tb_vid_port
 soc/sim/win_post/obj_dir/
 soc/sim/win_post/tb_win_post
 sim/tb_link
+sim/tb_link_rev
+sim/tb_link_phy
+sim/obj_link_rev/
+sim/obj_link_phy/
 sim/tb_vhid
 sim/obj_link/
 sim/obj_vhid/

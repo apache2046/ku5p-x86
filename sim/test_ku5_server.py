@@ -24,12 +24,13 @@ class Fpga:
 
     def __init__(s, port):
         s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.k.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20); s.k.bind(('127.0.0.1', port + 1)); s.k.setblocking(False); s.host = ('127.0.0.1', port)
-        s.loss = 0.0; s.away = s.still = False; s.reset()                                  # away: the cable is out; still: no reports of the state
+        s.loss = 0.0; s.away = s.still = False; s.first = None; s.reset()                                  # away: the cable is out; still: no reports of the state
 
     def reset(s):                                                                          # configured: everything is forgotten
-        s.id = s.size = 0; s.clear(); s.piece = s.miss = s.waits = s.drop = s.short = s.n_rd = 0; s.in_no = 0; s.input = []; s.rd_no = 0; s.mouse_on = True
+        s.id = s.size = 0; s.clear(); s.piece = s.miss = s.waits = s.drop = s.short = s.n_rd = s.n_wr = 0; s.in_no = 0; s.input = []; s.rd_no = 0; s.mouse_on = True
 
-    def clear(s): s.mem = {}; s.own = {}; s.q = collections.deque(); s.head = s.tail = s.sent = s.old = 0; s.t_wr = 0.0
+    def clear(s):                                                                          # first: number of the first write (None: anywhere, as the hardware has it since 3390d2a)
+        s.mem = {}; s.own = {}; s.q = collections.deque(); s.head = s.tail = s.sent = s.old = R.randrange(65536) if s.first is None else s.first; s.t_wr = 0.0
 
     def tx(s, ty, sub, seq, lba, fl, d=b''):
         if not s.away and R.random() >= s.loss: s.k.sendto(H.pack(M, ty, sub, seq & 0xFFFF, lba, fl) + d, s.host)
@@ -37,7 +38,7 @@ class Fpga:
     def fl(s): return (s.id & 0xFFFF) << 16 | s.tail & 0xFFFF
 
     def state(s):
-        d = struct.pack('<HHHHIIIIIHHI', 0, 0, s.tail & 0xFFFF, s.head & 0xFFFF, s.id, s.n_rd, s.head, s.miss, s.piece, s.drop & 0xFFFF, 0, 0)
+        d = struct.pack('<HHHHIIIIIHHI', 0, 0, s.tail & 0xFFFF, s.head & 0xFFFF, s.id, s.n_rd, s.n_wr, s.miss, s.piece, s.drop & 0xFFFF, 0, 0)
         if not s.still: s.tx(0x41, 2, s.in_no, 0, 0, d + struct.pack('<BBBBHHhhBBHIII', 1 | s.mouse_on << 1, 2, 0, 0, 800, 600, 10, 20, 1, 0, 0, 5, 6, 164383562))
 
     def place(s, b): return (b >> 12) % 7 * 4096 + (b & 4095)
@@ -104,7 +105,7 @@ class Fpga:
     def write(s, lba, d, t=3.0):
         e = time.monotonic() + t
         while not s.id or s.head - s.tail >= 512 or s.used(lba >> 7): assert time.monotonic() < e, f'sector {lba} cannot be written: {s.head - s.tail} wait'; s.poll(0.0005)
-        s.take(lba >> 7); s.mem[lba] = d; s.q.append((lba, d)); s.head += 1; s.work()
+        s.take(lba >> 7); s.mem[lba] = d; s.q.append((lba, d)); s.head += 1; s.n_wr += 1; s.work()
 
     def drain(s, t=4.0):
         e = time.monotonic() + t
@@ -228,10 +229,10 @@ def killed():
 
 
 def again():
-    """the FPGA is configured again while the server runs on: its numbers start at 0, also those of the input packets"""
+    """the FPGA is configured again while the server runs on: the numbers of its writes start at 0 (bitstreams before 3390d2a), at the same number as before, or anywhere; those of the input packets at 0"""
     F = Fpga(P); a = T + '/n.img'; c = Pc(F, image(a, 8, 4)[0]); p = start(a, '--no-preload'); F.poll(0.3); v = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    for i in range(6):                                                                     # (still: the first writes come before the first report of the state)
-        c.write(1 + i % 3); F.drain(); F.reset(); F.still = i > 2; c.write(1 + i // 2); F.drain(); F.still = False; c.saved(T + '/n.cow', f'round {i}: FPGA configured again after {1 + i % 3} writes')
+    for i in range(12):                                                                    # (still: the first writes come before the first report of the state)
+        F.first = 0 if i < 6 else F.tail if i < 9 else None; c.write(1 + i % 3); F.drain(); F.reset(); F.still = i % 6 > 2; c.write(1 + i % 6 // 2); F.drain(); F.still = False; c.saved(T + '/n.cow', f'round {i}: FPGA configured again after {1 + i % 3} writes')
     for i in range(3): view(v, k='KeyA', d=1); view(v, k='KeyA', d=0); F.poll(0.1)
     assert F.in_no >= 3; F.away = True; F.poll(0.1); view(v, k='KeyB', d=1); view(v, k='KeyB', d=0); F.poll(0.1); F.reset(); F.away = False; F.poll(0.6); F.input = []; view(v, k='KeyC', d=1); view(v, k='KeyC', d=0); F.poll(0.5)
     k = b''.join(d[8:8 + d[6]] for d in F.input); assert k == bytes.fromhex('21 f0 21'), f'keys after the FPGA was configured again: {k.hex()}'
@@ -267,7 +268,7 @@ def full():
     F = Fpga(P); a = T + '/f.img'; c = Pc(F, image(a, 8, 7)[0], 1000, 1500); room = lambda n: dict(preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (516 * n + 200,) * 2))
     for end, sig in ((500, signal.SIGKILL), (1000, signal.SIGTERM)):
         p = start(a, '--no-preload', **room(end - 400)); n = 0
-        try: c.write(end - F.head); F.drain(1.5)
+        try: c.write(500); F.drain(1.5)
         except AssertionError: n = len(F.q)
         assert p.poll() is None, 'the server has ended'; assert n >= 400, f'{n} writes wait: at least {400 - n} were confirmed without being in the file'; c.check(50); stop(p, sig); p = start(a, '--no-preload'); F.drain(); stop(p, signal.SIGKILL); c.saved(T + '/f.cow', 'after there was room again')
     p = start(a, '--no-preload', **room(len(c.new) // 2)); i0 = F.id; F.poll(0.3); stop(p); assert not os.path.exists(T + '/f.cow.tmp') and 'f.cow.tmp: File too large' in open(T + '/log').read(); p = start(a, '--no-preload'); F.poll(0.3); assert F.id == i0; c.check(50); stop(p); c.saved(T + '/f.cow', 'no room at the end, where every sector is written once'); F.k.close()
@@ -284,7 +285,7 @@ def stopped():
             if F.head - F.tail < 500: c.write(1)
             F.poll(0.0005)
         L.remove(p); got = changed(T + '/s.cow'); q = {l for l, _ in F.q}; bad = [l for l, d in c.new.items() if l not in q and got.get(l) != d]; assert not bad, f'round {i}: {len(bad)} confirmed sectors are not in the file'
-    p = start(a, '--no-preload'); F.drain(); stop(p); c.saved(T + '/s.cow', 'at the end'); F.k.close(); print(f'PASS server ended {i + 1} times while the PC was writing ({F.head} writes)')
+    p = start(a, '--no-preload'); F.drain(); stop(p); c.saved(T + '/s.cow', 'at the end'); F.k.close(); print(f'PASS server ended {i + 1} times while the PC was writing ({F.n_wr} writes)')
 
 
 def torn():

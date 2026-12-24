@@ -66,8 +66,9 @@ module pc_video_scaler_720p (
     pk_c = pk_q;
     if (src_de) pk_c[{sx_q[2:0], 5'd0} +: 32] = {8'd0, src_rgb};
   end
-  wire          in_pic = (sx_q < MAXW) && (sy_q < (src_ilace ? (MAXH >> 1) : MAXH));
-  wire          put    = src_ce && !(src_vs && !old_vs_q) && (src_de ? (in_pic && (sx_q[2:0] == 3'd7)) : (in_line_q && (sx_q[2:0] != 3'd0) && (sx_q < MAXW) && (sy_q < MAXH)));
+  wire  [10:0]  rows_max = src_ilace ? (MAXH >> 1) : MAXH;
+  wire          in_pic = (sx_q < MAXW) && (sy_q < rows_max);      // of a larger picture the upper left part is shown: the counters stop
+  wire          put    = src_ce && !(src_vs && !old_vs_q) && (src_de ? (in_pic && (sx_q[2:0] == 3'd7)) : (in_line_q && (sx_q[2:0] != 3'd0) && in_pic));
   // The next buffer: not the one just completed, not the one before (the output may be about to take it), not the one shown
   logic [1:0]   n_buf;
   always_comb begin
@@ -109,16 +110,15 @@ module pc_video_scaler_720p (
         end else if (put && fw_v && !fw_rdy) begin
           bad_frame_q <= 1'b1;                                 // dots are lost (the memory was too busy): this picture is not shown
           if (src_de) sx_q <= sx_q + 11'd1;
-          else begin line_w_q <= sx_q; sx_q <= 11'd0; if (sy_q != 11'h7FF) sy_q <= sy_q + 11'd1; in_line_q <= 1'b0; end
+          else begin line_w_q <= sx_q; sx_q <= 11'd0; if (sy_q != rows_max) sy_q <= sy_q + 11'd1; in_line_q <= 1'b0; end
         end else if (src_de) begin
-          if (!in_pic) bad_frame_q <= 1'b1;
-          if (sx_q != 11'h7FF) sx_q <= sx_q + 11'd1;
+          if (sx_q != MAXW) sx_q <= sx_q + 11'd1;
           in_line_q <= 1'b1;
         end else if (in_line_q) begin
           if ((sy_q != 11'd0) && (line_w_q != sx_q)) bad_frame_q <= 1'b1;
           line_w_q  <= sx_q;
           sx_q      <= 11'd0;
-          if (sy_q != 11'h7FF) sy_q <= sy_q + 11'd1;
+          if (sy_q != rows_max) sy_q <= sy_q + 11'd1;
           in_line_q <= 1'b0;
         end
       end
