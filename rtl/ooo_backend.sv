@@ -1311,9 +1311,11 @@ module ooo_backend #(
   logic [6:0]  pmu_flush_vec_q;
   // Pure FF registered flush range (a copy for each region of the chip) & busy signals (kills rob_head -> u_fpu & u_fpu -> u_be!)
   (* keep = "true" *) flush_rng_t  flush_rng_q, flush_rng_lsu_q, flush_rng_fpu_q;
-  logic [1:0]           ex1_div_hold, exf1_ds_hold;
+  logic [1:0]           ex1_div_hold;
+  logic                 exf1_ds_hold_q;       // a division or square root was issued to FP1 in the last clock
+  logic                 fp_ds_flight_q;       // the unit is busy, or one was issued in the last two clocks: no other one yet
   logic                 muldiv_prep_busy_q;
-  logic                 muldiv_busy_q, fpu_ds_busy_q, fpu0_stall_q, fpu1_stall_q;
+  logic                 muldiv_busy_q, fpu0_stall_q, fpu1_stall_q;
   // pure-FF 2nd-gen speculative wakeup cancel (cuts u_l1d -> wake0..2!): one for each queue (0 ALU0, 1 ALU1, 2 ALU2, 3 LD, 4 ST, 5 FP0), because it stands
   // before the choice of all of them (one flip-flop had 185 loads; dont_touch: opt_design would join them again)
   (* dont_touch = "true" *) logic [5:0] ld_s2_cancel_q;
@@ -2202,9 +2204,8 @@ module ooo_backend #(
     else           return 4'b0000;
   endfunction
 
-  // Check if any DIV / FP_DIV_SQRT op is currently in flight (100% local FFs!)
+  // Check if any DIV op is currently in flight (100% local FFs!)
   wire div_in_flight        = muldiv_busy_q || (|ex1_div_hold);
-  wire fp_divsqrt_in_flight = fpu_ds_busy_q || (|exf1_ds_hold);
   // C1 (v6.4): Gate post-select ONLY on sel*_v (completely breaks u_sys/st_q -> ex*_q[v1]/D 23-LL path!)
   wire pipe_issue_en        = !do_flush && !pipe_freeze_sys;
 
@@ -2280,7 +2281,7 @@ module ooo_backend #(
       fp1_cand[i] = iq_fp1[i].valid &&
                     iq_fp1[i].rdy_fa && iq_fp1[i].rdy_fb &&
                     iq_fp1[i].rdy_cw &&
-                    (!iq_fp1[i].is_ds || !fp_divsqrt_in_flight);
+                    (!iq_fp1[i].is_ds || !fp_ds_flight_q);
     end
   end
   // No place for another integer result: looked at behind the choice (the chosen operation waits then, and with it the younger ones of its pipe: rare). Before it,
@@ -3810,10 +3811,10 @@ module ooo_backend #(
       flush_rng_lsu_q  <= '0;
       flush_rng_fpu_q  <= '0;
       ex1_div_hold     <= 2'b00;
-      exf1_ds_hold     <= 2'b00;
+      exf1_ds_hold_q   <= 1'b0;
+      fp_ds_flight_q   <= 1'b0;
       muldiv_busy_q    <= 1'b0;
       muldiv_prep_busy_q <= 1'b0;
-      fpu_ds_busy_q    <= 1'b0;
       fpu0_stall_q     <= 1'b0;
       fpu1_stall_q     <= 1'b0;
       fp0_int_stall_q  <= 1'b0;
@@ -4003,7 +4004,6 @@ module ooo_backend #(
       end
       muldiv_busy_q <= muldiv_div_busy;
       muldiv_prep_busy_q <= muldiv_prep_busy;
-      fpu_ds_busy_q <= fpu_divsqrt_busy;
       fpu0_stall_q  <= fpu_wb0_stall;
       fpu1_stall_q  <= fpu_wb1_stall;
       // Integer results: at most two of pipe 0 on the way (aux_q then stays below 8 entries for every arrival pattern of MUL/DIV, FNSTSW,
@@ -4906,7 +4906,8 @@ module ooo_backend #(
       if (self0_ok) iq_fp0[self0_i].valid <= 1'b0;
 
       exf1_q.valid <= self1_v;
-      exf1_ds_hold <= {exf1_ds_hold[0], self1_v && iq_fp1[self1_i].is_ds};
+      exf1_ds_hold_q <= self1_v && iq_fp1[self1_i].is_ds;
+      fp_ds_flight_q <= fpu_divsqrt_busy || exf1_ds_hold_q || (self1_v && iq_fp1[self1_i].is_ds);
       begin
         logic [15:0] cw1;
         cw1 = rr_fpcw(pl_fp1.pfpcw_src);
