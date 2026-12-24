@@ -1,6 +1,6 @@
 // ============================================================================
 // l1i_cache.sv — 64 KiB 4-Way Set-Associative BRAM L1 Instruction Cache (v6.3)
-// - 512 sets x 4 ways x 32-byte lines (16 RAMB36E2 data)
+// - 512 sets x 4 ways x 32-byte lines, with three predecode bits for every byte (20 RAMB36E2 data)
 // - Pure TDP BRAM tag arrays (4 x 512x18b = 2 RAMB36E2, ZERO tag LUTRAMs!)
 //   Moves 18-bit tag compare from F1 (after I-TLB!) into F2 (pure BRAM OREGs),
 //   eliminating C9 (-0.224 ns) AND freeing 768 LUTRAMs while doubling L1I size!
@@ -32,6 +32,17 @@ module tdp_bram_l1i_tag (
   end
 endmodule
 
+// Way of the line in F2 as a number (way 3 if none of the others hits), one instance with dont_touch for each group of bytes. (Nets with dont_touch are not copies: synthesis made the
+// one-hot selects once and put a LUT1 for each of the eight nets behind them. The number needs one LUT6 for the four ways of a bit, the one-hot select two LUTs.)
+module l1i_way_sel (
+  input  logic [2:0] v,                  // valid bits of ways 0..2
+  input  logic [2:0] eq,                 // their tags are equal
+  output logic [1:0] way
+);
+  wire [2:0] h = v & eq;
+  assign way = h[0] ? 2'd0 : h[1] ? 2'd1 : h[2] ? 2'd2 : 2'd3;
+endmodule
+
 module l1i_cache (
   input  logic         clk,
   input  logic         rst,
@@ -42,6 +53,7 @@ module l1i_cache (
   output logic         f2_valid,
   output logic         f2_hit,
   output logic [255:0] f2_line,
+  output logic [95:0]  f2_pd,             // predecode bits of the 32 bytes: {opcode with ModRM, 0Fh, prefix}, 32 bits each
   output logic [31:0]  f2_addr,
   output logic         miss_busy,
   output logic         refill_busy,       // the same without a miss that F2 finds in this clock (from flip-flops)
@@ -80,11 +92,13 @@ module l1i_cache (
   localparam int IDX_BITS = 9;
   localparam int TAG_BITS = 18; // [31:14]
 
-  // Data arrays (SDP BRAM: 512 x 256 -> 4 RAMB36E2 per way = 16 RAMB36E2 total)
-  (* ram_style = "block" *)       logic [255:0] data_w0 [0:SETS-1];
-  (* ram_style = "block" *)       logic [255:0] data_w1 [0:SETS-1];
-  (* ram_style = "block" *)       logic [255:0] data_w2 [0:SETS-1];
-  (* ram_style = "block" *)       logic [255:0] data_w3 [0:SETS-1];
+  // Data arrays (SDP BRAM: 512 x 352 -> 5 RAMB36E2 per way = 20 RAMB36E2 total). A word is the line and its predecode bits: they are written together and nothing else
+  // writes them, so the bits always belong to the bytes, whatever happens to the line (snoops, refills, resets).
+  localparam int DATA_W   = 256 + 96;
+  (* ram_style = "block" *)       logic [DATA_W-1:0] data_w0 [0:SETS-1];
+  (* ram_style = "block" *)       logic [DATA_W-1:0] data_w1 [0:SETS-1];
+  (* ram_style = "block" *)       logic [DATA_W-1:0] data_w2 [0:SETS-1];
+  (* ram_style = "block" *)       logic [DATA_W-1:0] data_w3 [0:SETS-1];
   // Compact valid (512x4b = 32 LUTs) & 3-bit Tree-PLRU (512x3b = 24 LUTs) in 1W2R LUTRAM
   (* ram_style = "distributed" *) logic [3:0]   val_mem  [0:SETS-1];
   (* ram_style = "distributed" *) logic [2:0]   plru_mem [0:SETS-1];
@@ -95,7 +109,7 @@ module l1i_cache (
 
   logic                f2_req_q;
   logic [31:0]         f2_addr_q;
-  logic [255:0]        r_data0, r_data1, r_data2, r_data3;
+  logic [DATA_W-1:0]   r_data0, r_data1, r_data2, r_data3;
   logic [3:0]          r_val_q;
   logic [2:0]          r_plru_q;
   logic [TAG_BITS-1:0] r_tag0, r_tag1, r_tag2, r_tag3;
@@ -292,14 +306,43 @@ module l1i_cache (
   end
 `endif
 
+  // Predecode bits of a byte. They depend on nothing but the byte, so they are made when the line is written: in F2 the byte comes late (way, alignment), and the
+  // decoding behind it was the end of the longest path of the fetch.
+  function automatic logic is_pfx_byte(input logic [7:0] x);
+    return (x == 8'h66) || (x == 8'h67) || (x == 8'hF3) || (x == 8'hF2) ||
+           (x == 8'h2E) || (x == 8'h3E) || (x == 8'h26) ||
+           (x == 8'h36) || (x == 8'h64) || (x == 8'h65) || (x == 8'hF0);
+  endfunction
+
+  // NOTE: Avoid mixing '?' wildcards and exact literals in the same comma-separated
+  // casez item — Vivado 2025.2 synth_design silently drops '?' wildcards in mixed lists!
+  function automatic logic byte_has_modrm_1b(input logic [7:0] x);
+    return ((x[7:6] == 2'b00) && !x[2]) ||              // 00..03, 08..0B, ..., 38..3B (8'b00??_?0??)
+           (x[7:4] == 4'h8) ||                          // 80..8F
+           (x[7:3] == 5'b1101_1) ||                     // D8..DF (x87 FPU, 8'b1101_1???)
+           (x == 8'h62) || (x == 8'h63) || (x == 8'h69) || (x == 8'h6B) ||
+           (x == 8'hC0) || (x == 8'hC1) || (x == 8'hC4) || (x == 8'hC5) || (x == 8'hC6) || (x == 8'hC7) ||
+           (x == 8'hD0) || (x == 8'hD1) || (x == 8'hD2) || (x == 8'hD3) ||
+           (x == 8'hF6) || (x == 8'hF7) || (x == 8'hFE) || (x == 8'hFF);
+  endfunction
+  logic [DATA_W-1:0] refill_w;
+  always_comb begin
+    refill_w[255:0] = refill_buf;
+    for (int i = 0; i < 32; i++) begin
+      refill_w[256 + i] = is_pfx_byte(refill_buf[i*8 +: 8]);
+      refill_w[288 + i] = (refill_buf[i*8 +: 8] == 8'h0F);
+      refill_w[320 + i] = byte_has_modrm_1b(refill_buf[i*8 +: 8]);
+    end
+  end
+
   // Synchronous BRAM data ports + single-write LUTRAM val/plru
   always_ff @(posedge clk) begin
     if (refill_go) begin
       case (miss_way_q)
-        2'd0:    data_w0[wr_idx] <= refill_buf;
-        2'd1:    data_w1[wr_idx] <= refill_buf;
-        2'd2:    data_w2[wr_idx] <= refill_buf;
-        default: data_w3[wr_idx] <= refill_buf;
+        2'd0:    data_w0[wr_idx] <= refill_w;
+        2'd1:    data_w1[wr_idx] <= refill_w;
+        2'd2:    data_w2[wr_idx] <= refill_w;
+        default: data_w3[wr_idx] <= refill_w;
       endcase
     end
     if (v_we) val_mem[v_wi]  <= v_wd;
@@ -314,22 +357,26 @@ module l1i_cache (
     end
   end
 
-  // 8 replicated 3-bit one-hot selects (dont_touch stops ExploreArea merging -> fo=32 each vs fo=259, -0.35 ns!)
-  logic [255:0] f2_line_w;
-  genvar gi;
+  // Way multiplexer: 8 groups of 4 bytes with their predecode bits, each with its own select (44 loads)
+  logic [DATA_W-1:0] f2_w;
+  genvar gi, gj;
   generate
     for (gi = 0; gi < 8; gi++) begin : g_l1i_mux
-      (* dont_touch = "true" *) wire [2:0] hw_rep = r_val_q[2:0] & tag_eq[2:0];
-      assign f2_line_w[gi*32 +: 32] = hw_rep[0] ? r_data0[gi*32 +: 32] :
-                                       hw_rep[1] ? r_data1[gi*32 +: 32] :
-                                       hw_rep[2] ? r_data2[gi*32 +: 32] :
-                                                   r_data3[gi*32 +: 32];
+      wire [1:0] way;
+      (* dont_touch = "true" *) l1i_way_sel u_way (.v(r_val_q[2:0]), .eq(tag_eq[2:0]), .way(way));
+      wire [31:0] m_b = (way == 2'd0) ? r_data0[gi*32 +: 32] : (way == 2'd1) ? r_data1[gi*32 +: 32] : (way == 2'd2) ? r_data2[gi*32 +: 32] : r_data3[gi*32 +: 32];
+      assign f2_w[gi*32 +: 32] = m_b;
+      for (gj = 0; gj < 3; gj++) begin : g_pd
+        localparam int P = 256 + gj*32 + gi*4;
+        assign f2_w[P +: 4] = (way == 2'd0) ? r_data0[P +: 4] : (way == 2'd1) ? r_data1[P +: 4] : (way == 2'd2) ? r_data2[P +: 4] : r_data3[P +: 4];
+      end
     end
   endgenerate
 
   assign f2_valid          = f2_req_q && (state == IC_IDLE) && !just_refilled;
   assign f2_hit            = is_hit;
-  assign f2_line           = f2_line_w;
+  assign f2_line           = f2_w[255:0];
+  assign f2_pd             = f2_w[256 +: 96];
   assign f2_addr           = f2_addr_q;
   assign miss_busy         = (state != IC_IDLE) || (f2_req_q && !is_hit && !just_refilled);
   assign refill_busy       = (state != IC_IDLE);

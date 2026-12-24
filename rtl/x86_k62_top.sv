@@ -238,6 +238,7 @@ module x86_k62_top #(
   logic [31:0]        l1i_f1_addr;
   logic               l1i_f2_valid, l1i_f2_hit;
   logic [255:0]       l1i_f2_line;
+  logic [95:0]        l1i_f2_pd;
   logic [31:0]        l1i_f2_addr;
   logic               l1i_miss_busy, l1i_refill_busy;
   logic               smc_inval_pulse, l1i_evict_inval;
@@ -812,6 +813,7 @@ module x86_k62_top #(
     .f2_valid(l1i_f2_valid),
     .f2_hit(l1i_f2_hit),
     .f2_line(l1i_f2_line),
+    .f2_pd(l1i_f2_pd),
     .f2_addr(l1i_f2_addr),
     .miss_busy(l1i_miss_busy),
     .refill_busy(l1i_refill_busy),
@@ -1178,6 +1180,7 @@ module x86_k62_top #(
     .l1i_f2_valid(l1i_f2_valid),
     .l1i_f2_hit(l1i_f2_hit),
     .l1i_f2_line(l1i_f2_line),
+    .l1i_f2_pd(l1i_f2_pd),
     .l1i_f2_addr(l1i_f2_addr),
     .l1i_f2_hot(l1i_f2_hot),
     .l1i_miss_busy(l1i_miss_busy),
