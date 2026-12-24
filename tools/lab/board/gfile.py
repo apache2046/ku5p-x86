@@ -1,26 +1,20 @@
-"""gfile.py <file on D:>... [--to dir] [--ls dir]: files of the running guest's D: through my UDP server (image plus what the guest has written), reading only the blocks that are needed.
+"""gfile.py <file on D:>... [--to dir] [--ls dir]: files of the running PC's D: from tools/ku5_server.py (image plus what the PC has written), reading only the blocks that are needed.
 As a module: Guest().read('ERAG/ALLRES.TXT') -> bytes, .ls('ERAG')"""
 import labpath
-import importlib.util, os, select, socket, struct, sys, time
-sys.path.insert(0, (labpath.LAB + '/board/')); from hostip import hostip
-_s = importlib.util.spec_from_file_location('u', (labpath.W + '/tools/ku5_udp_server.py')); u = importlib.util.module_from_spec(_s); _s.loader.exec_module(u)
+import os, struct, sys, time, urllib.request
 class Guest:
-    def __init__(g, port=8650, part=314572800):
-        g.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); g.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20); g.s.bind((hostip(), 0)); g.dst = (hostip(), port); g.c = {}; g.p = part; g.nreq = 0
+    def __init__(g, port=8652, part=314572800):
+        g.u = f'http://127.0.0.1:{port}/disk'; g.c = {}; g.p = part; g.nreq = 0
         b = g.rd(0, 512); assert b[510:512] == b'\x55\xaa', 'no boot sector'; g.bps, g.spc, rs, nf, re, ts, _, f16 = struct.unpack_from('<HBHBHHBH', b, 11); f32, = struct.unpack_from('<I', b, 36); g.fs = f16 or f32; ts = ts or struct.unpack_from('<I', b, 32)[0]
         g.fat = rs * g.bps; g.root = (rs + nf * g.fs) * g.bps; g.re = re; g.data = g.root + (re * 32 + g.bps - 1) // g.bps * g.bps; n = (ts - g.data // g.bps) // g.spc; g.t = 12 if n < 4085 else 16 if n < 65525 else 32; g.rc = struct.unpack_from('<I', b, 44)[0]; g.cl = g.spc * g.bps
     def blocks(g, L):
-        L = [b for b in L if b not in g.c]; pend = {}; got = {}; i = 0; t0 = time.time()
-        while i < len(L) or pend:
-            while i < len(L) and len(pend) < 16: b = L[i]; i += 1; g.s.sendto(struct.pack(u.HDR_FMT, u.MAGIC, u.T_RD_REQ, 0, b & 0xffff, b * 8, 0), g.dst); pend[b] = time.time(); g.nreq += 1
-            if select.select([g.s], [], [], 0.05)[0]:
-                d = g.s.recv(2048); m, pt, sub, seq, lba, fl = struct.unpack_from(u.HDR_FMT, d, 0); b = lba // 8
-                if m == u.MAGIC and pt == u.T_RD_DATA and b in pend:
-                    k = got.setdefault(b, {}); k[sub] = d[u.HDR_SZ:u.HDR_SZ + 1024]
-                    if len(k) == 4: g.c[b] = b''.join(k[j] for j in range(4)); del pend[b]
-            for b, t in list(pend.items()):
-                if time.time() - t > 0.4: got.pop(b, None); g.s.sendto(struct.pack(u.HDR_FMT, u.MAGIC, u.T_RD_REQ, 0, b & 0xffff, b * 8, 0), g.dst); pend[b] = time.time()
-            if time.time() - t0 > 60: raise TimeoutError('server does not answer')
+        L = [b for b in dict.fromkeys(L) if b not in g.c]; i = 0
+        while i < len(L):
+            n = 1
+            while i + n < len(L) and n < 2048 and L[i + n] == L[i] + n: n += 1
+            d = urllib.request.urlopen(f'{g.u}?lba={L[i] * 8}&n={n * 8}', timeout=20).read(); g.nreq += 1; assert len(d) == n * 4096
+            for k in range(n): g.c[L[i] + k] = d[4096 * k:4096 * k + 4096]
+            i += n
     def rd(g, off, n): a = g.p + off; b0, b1 = a // 4096, (a + n - 1) // 4096; g.blocks(range(b0, b1 + 1)); return b''.join(g.c[b] for b in range(b0, b1 + 1))[a - b0 * 4096:][:n]
     def nxt(g, c):
         if g.t == 12: v, = struct.unpack('<H', g.rd(g.fat + c * 3 // 2, 2)); v = v >> 4 if c & 1 else v & 0xfff; return None if v >= 0xff8 else v

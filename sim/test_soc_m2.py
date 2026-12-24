@@ -23,7 +23,6 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TB_SOC = os.path.join(ROOT, "soc", "sim", "tb_pc_soc")
-TB_UDP = os.path.join(ROOT, "sim", "tb_udp_client")
 
 
 def build_verify_mbr():
@@ -301,24 +300,6 @@ def test_t0_vivado_casez_lint():
             print("  !!!", b)
         raise SystemExit(1)
     print("+++ PASSED [T0] 0 comma-mixed casez '?' wildcards across rtl/ and soc/")
-
-
-def test_t1_udp():
-    print("\n>>> [T1] Gigabit Ethernet Pure-RTL UDP Disk + 4K Cache + HID + Console", flush=True)
-    udp_deps = ["soc/net/udp_disk_hid_client.sv", "sim/tb_udp_client.cpp"]
-    if needs_rebuild(TB_UDP, udp_deps):
-        r = subprocess.run([
-            "verilator", "--cc", "--exe", "--build", "-j", "0", "-O3", "--x-assign", "0", "-Wall",
-            "-GRETRY_TICKS=24'd2000",
-            "--top-module", "udp_disk_hid_client", "-Mdir", "sim/obj_udp",
-            "-o", "../tb_udp_client", "soc/net/udp_disk_hid_client.sv", "sim/tb_udp_client.cpp"
-        ], cwd=ROOT)
-        assert r.returncode == 0
-    r = subprocess.run([TB_UDP], cwd=ROOT, capture_output=True, text=True)
-    print(r.stdout.strip())
-    if r.returncode != 0 or "ALL 13/13" not in r.stdout:
-        print(r.stderr)
-        sys.exit(1)
 
 
 def test_t2_soc_e2e():
@@ -657,7 +638,6 @@ def test_t4_s3_lfb_kbd_opl3():
 
 def main():
     test_t0_vivado_casez_lint()
-    test_t1_udp()
     test_t3_hdmi_av()
     test_t2_soc_e2e()
     test_t4_s3_lfb_kbd_opl3()

@@ -28,7 +28,7 @@ def capture_help():
     print('采集驱动没有运行。请在另一个终端里执行（一直开着，Ctrl+C 结束）：\n  sudo ' + UVC + ' serve')
 
 
-def server(): return [l for l in run('pgrep', '-fl', f'ku5_udp_server.py.*--web-port {PORT}').stdout.strip().split('\n') if l]
+def server(): return [l for l in run('pgrep', '-fl', 'ku5_server.py --disk').stdout.strip().split('\n') if l]
 
 
 def view():

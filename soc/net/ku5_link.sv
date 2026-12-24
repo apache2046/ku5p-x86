@@ -40,7 +40,7 @@ module ku5_link #(
   logic         rx_v, rx_rep, rx_pop, tx_full, tx_push, tx_we;
   logic [1:0]   rx_kind, tx_kind;  logic [27:0] rx_lba, tx_lba; logic [15:0] rx_seq, tx_seq; logic [31:0] rx_fl, tx_fl;
   logic [4:0]   rx_ln; logic [3:0] tx_ln; logic [255:0] rx_q, tx_d;
-  logic         nin_req, nin_ack, st_req, st_ack, con_v, con_pop; logic [191:0] nin_d; logic [479:0] st_d; logic [7:0] con_c;
+  logic         nin_req, nin_ack, st_req, con_v, con_pop; logic [1:0] st_ack; logic [191:0] nin_d; logic [479:0] st_d; logic [7:0] con_c;
   logic [15:0]  n_crc, n_full;
   ku5_net #(.FPGA_IP(FPGA_IP)) u_net (
     .gmii_clk, .gmii_rst, .gmii_rx_dv, .gmii_rx_valid, .gmii_rx_er, .gmii_rxd, .gmii_tx_step, .gmii_tx_en, .gmii_txd,
@@ -136,6 +136,6 @@ module ku5_link #(
     sq_ui <= {sq_ui[1:0], st_req}; sa_ui <= sq_ui[2];
     if (sq_ui[1] && !sq_ui[2]) sr_ui <= {n_wait, n_again[15:0], n_drop[15:0], n_piece, n_miss, n_wr, n_rd, disk_id, q_head, q_tail};
   end
-  assign st_ack = sq_soc[2] && sa_ui;
+  assign st_ack = {sq_soc[2], sa_ui};
   assign st_d   = {sr_soc, sr_ui};                   // (the lowest byte first: 32 bytes of the disk, 28 bytes of the PC)
 endmodule

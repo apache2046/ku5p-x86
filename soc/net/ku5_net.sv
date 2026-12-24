@@ -61,7 +61,7 @@ module ku5_net #(
   // ---- input packets: a level until in_ack comes back (soc_clk) ----
   output logic         in_req, output logic [191:0] in_d, input logic in_ack_a,
   // ---- state: st_req until st_ack comes back, st_d stands then ----
-  output logic         st_req, input logic st_ack_a, input logic [479:0] st_d,
+  output logic         st_req, input logic [1:0] st_ack_a, input logic [479:0] st_d,        // (an answer from each of the two other clocks)
   // ---- console characters ----
   input  logic         con_v, input logic [7:0] con_d, output logic con_pop,
 
@@ -98,7 +98,8 @@ module ku5_net #(
   logic         arp_due; logic [47:0] arp_mac; logic [31:0] arp_ip;
   logic         q_due;                               // the host wants an answer
   logic [15:0]  in_no;                               // input packet taken last: only the next one is taken
-  (* ASYNC_REG = "TRUE" *) logic [1:0] in_ack_s, st_ack_s;
+  (* ASYNC_REG = "TRUE" *) logic [1:0] in_ack_s, st_a0, st_a1;
+  wire          st_up = st_a1[0] && st_a1[1], st_down = !st_a1[0] && !st_a1[1];
   wire          in_busy = in_req || in_ack_s[1];
   wire  [11:0]  po = rp - 12'd58;                    // place in the data
 
@@ -120,7 +121,7 @@ module ku5_net #(
   end
 
   always_ff @(posedge gmii_clk) begin
-    rg_we <= 1'b0; in_ack_s <= {in_ack_s[0], in_ack_a}; st_ack_s <= {st_ack_s[0], st_ack_a};
+    rg_we <= 1'b0; in_ack_s <= {in_ack_s[0], in_ack_a}; st_a0 <= st_ack_a; st_a1 <= st_a0;
     if (tx_go && tp_nx == P_ARP)   arp_due <= 1'b0;
     if (tx_go && tp_nx == P_STATE) q_due   <= 1'b0;
     if (in_req && in_ack_s[1]) begin in_req <= 1'b0; in_no <= in_no + 16'd1; q_due <= 1'b1; end       // taken: tell the host
@@ -211,11 +212,11 @@ module ku5_net #(
   logic [15:0]  ip_id;
   logic [7:0]   con_buf [0:31]; logic [5:0] con_n; logic [17:0] con_t; logic con_due;
   logic         tx_go;
-  assign tx_go = (ts == T_IDLE) && (arp_due || (link && (st_ack_s[1] || tq_v || con_due)));
-  assign tp_nx = arp_due ? P_ARP : st_ack_s[1] ? P_STATE : (tq_v && !(con_due && tp == P_DISK)) ? P_DISK : P_CON;      // (the console after a sector at the latest)
+  assign tx_go = (ts == T_IDLE) && (arp_due || (link && (st_up || tq_v || con_due)));
+  assign tp_nx = arp_due ? P_ARP : st_up ? P_STATE : (tq_v && !(con_due && tp == P_DISK)) ? P_DISK : P_CON;      // (the console after a sector at the latest)
 
   // state: asked for with a level, the registers stand while the answer is up
-  wire          st_free = !st_req && !st_ack_s[1];
+  wire          st_free = !st_req && st_down;
   wire [15:0]   udp_len = 16'd24 + ((tp == P_STATE) ? 16'd64 : (tp == P_CON) ? 16'(con_n) : (t_kind == 2'd0) ? 16'd0 : 16'd512);
   wire [15:0]   ip_len  = udp_len + 16'd20;
   logic [15:0]  ip_sum;

@@ -19,15 +19,17 @@ while A:
     elif k == '--put': put.append((A.pop(0), A.pop(0)))
     elif k == '--fresh': fresh = True
     elif k == '--trace': more += ['--trace', os.path.abspath(A.pop(0))]
+    elif k == '--no-preload': more += [k]
+    elif k == '--ahead': more += [k, A.pop(0)]
     else: sys.exit('? ' + k)
 if put or fresh:
     assert img, '--put and --fresh need --image'; n = time.strftime('img/n%d%H%M%S.img'); r = run('cp', '-c', img, n); assert r.returncode == 0, r.stderr; img = os.path.abspath(n); E = dict(os.environ, MTOOLS_SKIP_CHECK='1')
     for s, d in put: r = subprocess.run(['mcopy', '-D', 'o', '-i', img + '@@314572800', s, '::/' + d], env=E, capture_output=True, text=True); assert r.returncode == 0, r.stderr
     print('new image', img)
 def serve(img):
-    L = [l.split(None, 1) for l in run('pgrep', '-fl', f'ku5_udp_server.py --disk {os.getcwd()}/img/').stdout.strip().split('\n') if l]
+    L = [l.split(None, 1) for l in run('pgrep', '-fl', f'ku5_(udp_)?server.py --disk {os.getcwd()}/img/').stdout.strip().split('\n') if l]
     for p, c in L: subprocess.run(['kill', p])
-    time.sleep(1.5); log = open('server_run.log', 'w'); subprocess.Popen(['/opt/homebrew/bin/python3', '-B', '-u', 'tools/ku5_udp_server.py', '--disk', img, '--cow', img[:-4] + '.cow', '--bind', hostip(), '--fpga-ip', '10.10.23.246', '--hid-web', '--no-browser', '--web-port', '8652', '--logo-off'] + more, cwd=W, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    time.sleep(1.5); log = open('server_run.log', 'w'); subprocess.Popen(['/opt/homebrew/bin/python3', '-B', '-u', 'tools/ku5_server.py', '--disk', img, '--cow', img[:-4] + '.cow', '--bind', hostip()] + more, cwd=W, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 if img: serve(img); time.sleep(2)
 for i in range(4):
     r = run('openFPGALoader', '-c', 'digilent_hs2', bit); print('configured' if 'done 1' in r.stdout + r.stderr else (r.stdout + r.stderr)[-300:]); t0 = time.time(); ok = False

@@ -49,7 +49,7 @@ module ku5_store #(
   output logic [27:0]  sectors, output logic [31:0] disk_id,
   output logic [15:0]  q_tail, q_head,               // writes the host has, writes the guest has made
   output logic         busy,                         // the PC waits for the host
-  output logic [31:0]  n_rd, n_wr, n_miss, n_piece, n_drop, n_wait, n_again
+  output logic [31:0]  n_rd, n_wr, n_miss, n_piece, n_drop, n_wait, n_again          // (n_piece: all that came, so the host knows how many are on their way)
 );
   // --------------------------------------------------------------------------
   // Where a sector is: 256 MB parts 1..7 of the DDR4 (part number of the disk modulo 7), the table at 240 MB
@@ -92,9 +92,8 @@ module ku5_store #(
     if (dq_we) dq[q_head[8:0]] <= c_lba;
     dq_q <= dq[send_q[8:0]];
   end
-  wire [15:0] dq_n    = q_head - q_tail;             // the host does not have them yet
-  wire [15:0] dq_air  = send_q - q_tail;             // on the way
-  wire        dq_none = (q_head == q_tail);
+  logic [15:0] dq_n, dq_air; logic dq_none;          // writes the host does not have yet; on the way; none: a clock behind the numbers (which change at the end of a job)
+  always_ff @(posedge clk) begin dq_n <= q_head - q_tail; dq_air <= send_q - q_tail; dq_none <= (q_head == q_tail); end
   logic [15:0] old_q;                                // a piece the host read before it had this many writes may be old
 
   // --------------------------------------------------------------------------
@@ -137,7 +136,7 @@ module ku5_store #(
   always_ff @(posedge clk) begin
     rx_pop <= 1'b0; tx_push <= 1'b0; dq_we <= 1'b0; c_v <= 1'b0; pv <= {pv[0], 1'b0}; pl0 <= ln[4:0]; pl1 <= pl0;
     if (dq_we) q_head <= q_head + 16'd1;
-    can_send <= (send_q != q_head) && (dq_air < 16'(WINDOW));
+    can_send <= (send_q != q_head) && (16'(send_q - q_tail) < 16'(WINDOW));
 
     // the controller's request is gone (end of the handshake, or the PC was reset)
     if (!b_req) begin b_ack <= 1'b0; asked <= 1'b0; hopeful <= 1'b1; end
@@ -171,7 +170,7 @@ module ku5_store #(
       S_RX: begin                                    // a packet of the host
         st <= S_IDLE; e_old <= !have || !id_ok || d_old[15];
         case (rx_kind)
-          2'd0: begin job <= J_PIECE; c_lba <= {rx_lba[27:1], 1'b0}; st <= S_PLACE; end
+          2'd0: begin job <= J_PIECE; c_lba <= {rx_lba[27:1], 1'b0}; n_piece <= n_piece + 32'd1; st <= S_PLACE; end
           2'd1: begin                                // the host has all writes before number rx_seq
             rx_pop <= 1'b1;
             if (have && id_ok && d_tail != 16'd0 && d_tail <= dq_n) begin
@@ -221,7 +220,7 @@ module ku5_store #(
           else if (e_same && e_h0 && e_h1) rx_pop <= 1'b1;
           else begin
             if (!e_same) begin row <= '{used: 1'b1, no: c_lba[27:7], here: '0}; if (e_used) old_q <= q_head; end
-            ln <= (e_same && e_h0) ? 6'd16 : 6'd0; ln_end <= (e_same && e_h1) ? 5'd15 : 5'd31; n_piece <= n_piece + 32'd1; st <= S_PIECE;
+            ln <= (e_same && e_h0) ? 6'd16 : 6'd0; ln_end <= (e_same && e_h1) ? 5'd15 : 5'd31; st <= S_PIECE;
           end
         end
       end

@@ -7,9 +7,9 @@ during RTL, chipset, HDMI, Gigabit UDP, DDR4 CDC, and Vivado bring-up:
   [UT0] Vivado 2025.2 Synthesis Safety Lint (mixed casez wildcards, ASYNC_REG)
   [UT1] x86_len_dec.sv Exhaustive 256-Opcode 16b/32b + ModR/M/SIB Predecode UT
   [UT2] ku5p_ddr4_bridge.sv Async CDC (122.92 MHz <-> 250 MHz MIG) 6/6 UT
-  [UT3] udp_disk_hid_client.sv Gigabit Ethernet UDP Disk + 4K Cache + HID + FB 10/10 UT
+  [UT3] ku5_link: network, disk store in the DDR4, input, console
   [UT4] pc_hdmi_av.sv + pc_video_scaler_720p.sv 720p60 + 48 kHz Audio CDC 5/5 UT
-  [UT5] tools/ku5_udp_server.py Host RO+COW + UDP Loopback + HID + PNG Grabber 4/4 UT
+  [UT5] tools/ku5_server.py: disk, input, restarts
   [UT6] Core x86_k62_top Tier-F0 Unit Tests (5/5, if tb_k62 built or --with-cpu)
 """
 import argparse
@@ -142,18 +142,10 @@ def ut2b_l2_ddr4_pipe():
     run_cmd([exe], must_contain="ALL 3/3", label="[UT2b] tb_l2_ddr4_pipe")
 
 
-def ut3_udp_client():
-    print("\n>>> [UT3] udp_disk_hid_client Pure-RTL Gigabit UDP + 4K Cache + HID UT")
-    exe = os.path.join(SIM, "tb_udp_client")
-    deps = ["soc/net/udp_disk_hid_client.sv", "sim/tb_udp_client.cpp"]
-    if needs_rebuild(exe, deps):
-        run_cmd([
-            "verilator", "--cc", "--exe", "--build", "-j", "0", "-O3", "--x-assign", "0", "-Wall",
-            "-GRETRY_TICKS=24'd2000",
-            "--top-module", "udp_disk_hid_client", "-Mdir", "sim/obj_udp",
-            "-o", "../tb_udp_client", "soc/net/udp_disk_hid_client.sv", "sim/tb_udp_client.cpp",
-        ], label="build tb_udp_client")
-    run_cmd([exe], must_contain="ALL 13/13", label="[UT3] tb_udp_client")
+def ut3_link():
+    print("\n>>> [UT3] ku5_link: network, disk store in the DDR4, input packets, console (tb_link)")
+    subprocess.run(["make", "link-build"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    run_cmd([os.path.join(SIM, "tb_link"), "1", "60", "20"], must_contain="tb_link: PASS", label="[UT3] tb_link")
 
 
 def ut4_hdmi_av():
@@ -190,10 +182,9 @@ def ut4_hdmi_av():
     run_cmd([dec], must_contain="HDMI AUDIO AND PACKETS RIGHT", label="[UT4] tb_hdmi_decode")
 
 
-def ut5_udp_server():
-    print("\n>>> [UT5] Host ku5_udp_server.py RO+COW + UDP Loopback + HID Scancode UT")
-    run_cmd([sys.executable, os.path.join(SIM, "test_udp_server.py")],
-            must_contain="ALL 4 HOST UDP SERVER TESTS PASSED", label="[UT5] test_udp_server")
+def ut5_server():
+    print("\n>>> [UT5] tools/ku5_server.py against a model of the FPGA's side")
+    run_cmd([sys.executable, "-B", os.path.join(SIM, "test_ku5_server.py")], must_contain="test_ku5_server: PASS", label="[UT5] test_ku5_server")
 
 
 def ut5b_pcf8563_rtc():
@@ -257,9 +248,9 @@ def main():
     ut1_len_dec()
     ut2_ddr4_bridge()
     ut2b_l2_ddr4_pipe()
-    ut3_udp_client()
+    ut3_link()
     ut4_hdmi_av()
-    ut5_udp_server()
+    ut5_server()
     ut5b_pcf8563_rtc()
     ut5c_ata_ide()
     ut6_cpu_f0(require_build=args.with_cpu)

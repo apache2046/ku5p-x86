@@ -126,6 +126,21 @@ vid-port-4:
 vid-port-5:
 	sim/tb_scaler 3
 
+# The link to the host: network, disk store in the DDR4, input packets (tb_link: seed, milliseconds, packets lost of 1000)
+link-build:
+	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module link_wrap -Mdir sim/obj_link -o ../tb_link \
+		soc/ku5p_ddr4_bridge.sv soc/net/ku5_net.sv soc/net/ku5_store.sv soc/net/ku5_link.sv sim/link_wrap.sv sim/tb_link.cpp > /dev/null
+link: link-build
+	$(MAKE) -j 4 link-1 link-2 link-3 link-4
+link-1:
+	sim/tb_link 1 300 0 calm
+link-2:
+	sim/tb_link 2 400 0
+link-3:
+	sim/tb_link 3 400 20
+link-4:
+	sim/tb_link 4 400 80
+
 # Displayed columns of every Win98 S3 driver mode
 s3-crtc:
 	verilator --cc --exe --build -j 4 -O3 -Wno-fatal -Wno-lint --timescale-override 1ns/1ps --top-module top \
@@ -165,7 +180,7 @@ test-paging: build
 test-soc: soc-build
 	python3 sim/test_soc_m2.py
 	python3 sim/test_pc_chipset_std.py
-	python3 sim/test_udp_server.py
+	python3 -B sim/test_ku5_server.py
 
 perf-sys: build
 	python3 sim/perf_sys_probes.py
@@ -180,5 +195,5 @@ bench-full: build
 	python3 sim/run_perf_suite.py --mode full --ddr-lat 25 --fmax 192.20 --compare tests/baselines/v5.6.json
 
 clean:
-	rm -rf sim/obj_dir sim/obj_len_dec sim/obj_ddr4_br sim/obj_udp sim/obj_hdmi sim/obj_ata sim/obj_rtc \
-		sim/tb_k62 sim/tb_len_dec sim/tb_ddr4_bridge sim/tb_udp_client sim/tb_hdmi_av sim/tb_ata_ide sim/tb_pcf8563_rtc sim/__pycache__
+	rm -rf sim/obj_dir sim/obj_len_dec sim/obj_ddr4_br sim/obj_link sim/obj_hdmi sim/obj_ata sim/obj_rtc \
+		sim/tb_k62 sim/tb_len_dec sim/tb_ddr4_bridge sim/tb_link sim/tb_hdmi_av sim/tb_ata_ide sim/tb_pcf8563_rtc sim/__pycache__
