@@ -9,16 +9,10 @@ After an intended change of the function set REF (below) to the commit that was 
 """
 import argparse, concurrent.futures as cf, os, re, shutil, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-REF = {'int_alu': '5b61700', 'uop_dec': '5b61700', 'x87_expand': '5b61700', 'x87_rem': '5b61700'}
+REF = {'int_alu': '5b61700', 'uop_dec': '1c25a9c', 'x87_expand': '5b61700', 'x87_rem': '5b61700'}
 # Repairs that change the function on purpose: (text in REF, text now, how often). They are made in the reference before the comparison, so that everything else is
 # still compared; empty the list when REF moves on.
-_MUL = '''                  u[1] = mk_uop(UOP_FP_MUL, FU_FP);
-                  u[1].fp_src1_en = 1; u[1].fp_src1_st = 1; u[1].fp_src2_en = 1; u[1].fp_src2_tmp = 1;
-'''
-_DIV = '''                  u[2] = mk_uop(UOP_FP_DIV, FU_FP);
-                  u[2].fp_src1_en = 1; u[2].fp_src1_tmp = 1;'''
-REPAIRS = {'uop_dec': [(_MUL, _MUL.replace(";\n", "; u[1].cc = 4'd8;\n", 1), 2),                      # FYL2X, FYL2XP1, FPTAN: 64 bits, whatever the precision control says
-                       (_DIV, _DIV.replace(";\n", "; u[2].cc = 4'd8;\n", 1), 1)]}
+REPAIRS = {}
 FILE = {'int_alu': 'rtl/int_alu.sv', 'uop_dec': 'rtl/x86_uop_dec.sv', 'x87_expand': 'rtl/x87_expand.sv', 'x87_rem': 'rtl/x87_fpu.sv'}
 CPP = '''#include "Vtop.h"
 #include "verilated.h"

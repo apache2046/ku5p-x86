@@ -2043,5 +2043,75 @@
     "if (1'b0) begin"
    ]
   ]
+ },
+ {
+  "name": "sincos_pair_not_cleared",
+  "bug": "planted: another operation between FSIN and FCOS of the same operand overwrites the registers of the pair, and the second one still uses them",
+  "fixed": "never there",
+  "tests": [
+   "test_x87_trans"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "            pair_v_q <= pair_hit_c;             // (every",
+    "            if (pair_hit_c) pair_v_q <= 1'b1;             // (every"
+   ]
+  ]
+ },
+ {
+  "name": "sincos_pair_any_operand",
+  "bug": "planted: the second instruction of a sine and cosine pair takes the result of another operand",
+  "fixed": "never there",
+  "tests": [
+   "test_x87_trans"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "&& (fa_q == pair_fa_q);",
+    ";"
+   ]
+  ]
+ },
+ {
+  "name": "parts_keep_the_way",
+  "bug": "a load in several parts keeps stage S0 while it waits for a store that crosses a page; an older load whose address comes last cannot pass, nothing moves until the next interrupt",
+  "fixed": "fpst (int32 and before)",
+  "tests": [
+   "test_w43_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "if (mb_active && !s1_valid && !lq[mb_lq_idx].is_mmio && !lq[mb_lq_idx].xpage_zero) begin",
+    "if (1'b0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "fbstp_takes_a_bypass",
+  "bug": "FBSTP and FNSAVE read the x87 registers through the operand register of FP pipe 0 and took a result bus that was meant for the (younger) operation selected there",
+  "fixed": "int32",
+  "tests": [
+   "test_w45_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "(!sys_u_active_q && ld_fp_ok ",
+    "(ld_fp_ok "
+   ],
+   [
+    "rtl/ooo_backend.sv",
+    "(!sys_u_active_q && fp0_wb_ok && fp_wb0.fprd_en ",
+    "(fp0_wb_ok && fp_wb0.fprd_en "
+   ],
+   [
+    "rtl/ooo_backend.sv",
+    "(!sys_u_active_q && fp1_wb_ok && fp_wb1.fprd_en ",
+    "(fp1_wb_ok && fp_wb1.fprd_en "
+   ]
+  ]
  }
 ]

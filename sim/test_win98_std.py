@@ -8168,13 +8168,133 @@ idtr:
     print(f"  PASS  [W44] REP INS / OUTS go on with interrupts every {a} clocks (handler included), sent back or not: INSD {a} and {b}, OUTSD {c} and {d}")
 
 
+# ============================================================================
+# [W43] A load in several parts that has begun, and an older store whose address comes then and crosses a page: the load has to wait until the store has left. It kept
+# the way into the L1D while it waited; the store waited for an older load whose address came last, and that load found the way blocked. Nothing moved until the next
+# interrupt (up to int32; found by fuzz_isa.py --mode pf --cat fp_sq_fwd). No interrupts here, and the address of the store comes one clock later in each step.
+# ============================================================================
+def test_w43_parts_give_way():
+    LOADS = {"mov": ("mov ecx, [esi+6]", "add ebx, ecx"), "fild": ("fild qword [esi+10]", "fistp qword [0x100800]\n    add ebx, [0x100804]"), "movq": ("movq mm0, [esi+13]", "movd ecx, mm0\n    emms\n    add ebx, ecx"),
+             "page": ("mov ecx, [esi+0xBFE]", "add ebx, ecx")}
+    body = ""
+    for name, (ld, use) in LOADS.items():
+        for step in range(16):
+            body += f"""
+    mov edi, 0x100FFD
+    mov edx, 0x100400
+{"    imul edx, edx, 1" + chr(10) + ("    imul edx, edx, 1" + chr(10)) * 9}{("    add edi, 0" + chr(10)) * step}    add ebx, [edx]
+    mov [edi], ebp
+    {ld}
+    {use}
+    rol ebx, 3
+"""
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    mov edi, 0x30000
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    mov dword [0x30000], 0x00031007
+    mov edi, 0x31000
+    mov eax, 7
+    mov ecx, 1024
+.pt:
+    stosd
+    add eax, 0x1000
+    loop .pt
+    mov dword [0x31000 + 0x100*4], 0x00060007
+    mov dword [0x31000 + 0x101*4], 0x00080007
+    mov eax, 0x30000
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+    fninit
+    mov edi, 0x100400
+    mov ecx, 1024
+.fill:
+    imul eax, ecx, 0x01234567
+    stosd
+    loop .fill
+    mov esi, 0x100400
+    xor ebx, ebx
+    mov ebp, 3
+.again:
+""" + body + r"""
+    dec ebp
+    jnz near .again
+    mov eax, 0xCAFE0043
+    EXIT_OK
+align 8
+gdt:
+    dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, _ = run_asm("w43_parts_give_way", asm)
+    # the same without any overlap in time: every step is finished before the next instruction starts
+    ser = asm.replace("    add ebx, [edx]\n", "    pusha\n    cpuid\n    popa\n    add ebx, [edx]\n    pusha\n    cpuid\n    popa\n").replace("    mov [edi], ebp\n", "    mov [edi], ebp\n    pusha\n    cpuid\n    popa\n")
+    ref, _, _ = run_asm("w43_reference", ser, max_cycles=900000)
+    assert regs["EAX"] == 0xCAFE0043 and regs["EBX"] == ref["EBX"], f"W43 failed: {regs} want {ref}"
+    print(f"  PASS  [W43] {3 * 16 * len(LOADS)} loads in several parts beside a store that crosses a page and an older load whose address comes last")
+
+
+# ============================================================================
+# [W45] FBSTP and FNSAVE in front of younger x87 results: the system unit reads the registers through the operand register of FP pipe 0, whose bypasses compared
+# with the operation that was selected there: a younger FLD or FDIV that delivered in that clock got into the memory image. The distance goes through all clocks.
+# ============================================================================
+def test_w45_fbstp_fnsave_before_younger_results():
+    YOUNG = {"fld": ["fld qword [X]", "fadd st0, st0"], "fdiv": ["fld qword [X]", "fdiv qword [Y]", "fadd st0, st0"], "fsqrt": ["fld qword [X]", "fsqrt", "fadd st0, st0"]}
+    ND, D, n = 48, 0x30000, 0
+    c80 = lambda v: struct.pack("<QH", 1 << 63 | (struct.unpack("<Q", struct.pack("<d", v))[0] & (1 << 52) - 1) << 11, (struct.unpack("<Q", struct.pack("<d", v))[0] >> 52) - 1023 + 16383)
+    for op, sz in (("fbstp", 16), ("fnsave", 128)):
+        for y, L in YOUNG.items():
+            o = []
+            for d in range(ND):
+                o += ["fninit"] + (["fld qword [X]", "fld qword [Y]"] if op == "fnsave" else []) + ["fld qword [V]", "xor eax, eax", "cpuid", "mov eax, 1"] + ["add eax, 1"] * d
+                o += ["fbstp tword [edi]" if op == "fbstp" else "fnsave [edi]"] + L + ["fninit", f"add edi, {sz}"]
+            asm = PM32_PROLOG + f"""
+start:
+    ENTER_PM32
+    mov edi, 0x{D:x}
+    """ + "\n    ".join(o) + """
+    mov eax, 0xCAFE0045
+    EXIT_OK
+align 8
+gdt:
+    dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+align 8
+X: dq 7.0
+Y: dq 3.0
+V: dq 1234.0
+"""
+            regs, _, out = run_asm(f"w45_{op}_{y}", asm, max_cycles=400000, extra_args=["--dump-mem", f"{D:x}:{sz * ND}"])
+            m = bytes.fromhex(re.search(r"MEM\s+\w+:\s*([0-9a-f ]*)", out)[1]); assert regs["EAX"] == 0xCAFE0045 and len(m) == sz * ND
+            want = bytes([0x34, 0x12] + [0] * 8) if op == "fbstp" else c80(1234.0) + c80(3.0) + c80(7.0)
+            at = 0 if op == "fbstp" else 28
+            bad = [d for d in range(ND) if m[sz * d + at:sz * d + at + len(want)] != want]; n += ND
+            assert not bad, f"W45: {op.upper()} in front of {y.upper()}: {len(bad)} of {ND} memory images are wrong, distances {bad[:6]}"
+    print(f"  PASS  [W45] {n} x FBSTP / FNSAVE with younger x87 results on their way: right memory images")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W44) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W45) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -8220,7 +8340,9 @@ def main():
     test_w42_wide_device_read_once()
     test_w43_rep_io_through_64k()
     test_w44_rep_io_progress()
-    print("=== ALL 44/44 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w43_parts_give_way()
+    test_w45_fbstp_fnsave_before_younger_results()
+    print("=== ALL 46/46 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

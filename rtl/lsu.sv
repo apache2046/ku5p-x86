@@ -73,10 +73,21 @@ module lsu (
   input  logic                             agu_st_valid,
   input  logic [x86_k62_pkg::SQ_BITS-1:0]  agu_st_sq_idx,
   input  logic [31:0]                      agu_st_addr,
-  input  logic [31:0]                      agu_st_addr_p3,
+  input  logic [31:0]                      agu_st_addr_px, // last byte of the store's container: address + 7 for 64 bits, + 3 for the others
   input  logic                             agu_st_cross,
   input  logic [19:0]                      agu_st_pfn1,
   input  logic [31:0]                      agu_st_wdata,
+  input  logic                             agu_st_fpd,     // no data here: the FPU delivers it (fps_*), before or after the address
+
+  // Data of the stores of FST, FIST, MOVQ ..., straight from the FPU into the entry of the store. fps_ev: the data of this store will be in the queue in the clock
+  // after the next one, as far as is known (a number that needs the long way through the FPU is announced twice)
+  input  logic                             fps_v,
+  input  logic [x86_k62_pkg::ROB_BITS-1:0] fps_rob,
+  input  logic [x86_k62_pkg::SQ_BITS-1:0]  fps_idx,
+  input  logic                             fps_w64,        // 64 bits; otherwise the lower 32
+  input  logic [63:0]                      fps_data,
+  input  logic                             fps_ev_v,
+  input  logic [x86_k62_pkg::SQ_BITS-1:0]  fps_ev_idx,
 
   // Store Retirement from ROB (up to 3 stores committed per cycle)
   input  logic [1:0]                       ret_st_cnt,
@@ -158,6 +169,11 @@ module lsu (
   output logic                             ld_s1_cancel,
   output x86_k62_pkg::cdb_t                ld_int_wb,
   output x86_k62_pkg::fp_cdb_t             ld_fp_wb,
+  // Early wake-up for the users of a floating point load: sent in stage S1, before it is known whether the load hits; ld_fpw_ok one clock later: the
+  // number is on ld_fp_wb now. Both sides are flip-flops.
+  output logic                             ld_fpw_v,
+  output logic [x86_k62_pkg::FPRF_BITS-1:0] ld_fpw_fprd,
+  output logic                             ld_fpw_ok,
 
   // Counters & Status
   output logic                             sq_empty,
@@ -215,22 +231,28 @@ module lsu (
   logic [20:0]      ssit_clr_cnt;
 
   // --------------------------------------------------------------------------
-  // Store Queue (16 entries — v6.4: drain-time byte shift saves 1,152 FFs & ~2.2K LUTs!)
+  // Store Queue (16 entries of up to 64 bits)
+  // The data lies in lanes: the byte of address A in byte A[1:0] of a doubleword. A store of up to 64 bits covers up to three doublewords; dlo holds the first and
+  // the third one (they never need the same lane), dhi the second one of a 64-bit store. For the others dlo holds both. So a load only chooses between two halves.
+  // Address and data come independently for stores of the FPU. Data that is here before the address is not in its lanes yet (d_raw): that is right for addresses
+  // that are multiples of 4; the others are turned when they leave the queue, and loads that need them wait for that.
   // --------------------------------------------------------------------------
   typedef struct packed {
     logic                 valid;
     logic                 addr_ready;
     logic                 committed;
+    logic                 d_ok;     // the data is here and in its lanes. Cleared when the entry becomes free (the data may come before the store itself)
+    logic                 d_raw;    // the data came before the address
     logic [ROB_BITS-1:0]  rob_idx;
     width_t               width;
     logic [31:0]          addr;
-    logic [31:0]          addr_p3;  // pre-added agu_addr + 3 (eliminates 32b subtractor in S1 + 32x27b SMC adders!)
-    logic [31:0]          wdata;
-    logic [3:0]           raw_m;    // pre-decoded 4-bit store width mask (0 LUTs in S1 fwd + drain shift!)
-    logic                 crosses;
+    logic [31:0]          addr_px;  // last byte of the container: addr + 7 (64 bits), addr + 3 (others)
+    logic [31:0]          dlo, dhi;
+    logic                 crosses;  // covers more than one doubleword
     logic                 page_cross; // 1 -> store straddles non-contiguous 4 KiB page boundary (PFN0->pfn1)
     logic [19:0]          pfn1;       // translated next-page PFN for Beat 1 drain!
     logic                 is_mmio;  // 1 -> uncached MMIO store (drains to mmio_* instead of L1D!)
+    logic                 is_mmio1; // ... the part of the store that lies in the next page
     logic                 is_lfb;   // 1 -> MMIO store inside the LFB window (from the registered address; stable long before commit)
     logic                 is_win;   // 1 -> ... inside the window at A0000-BFFFF
     logic                 is_eng;   // 1 -> ... a register of the drawing engine
@@ -259,11 +281,17 @@ module lsu (
   // 1-entry shadow of store drained from sq_head on edge S0->S1 + S0 pre-matched SQ hit/dlo!
   logic                 last_st_v;
   logic [SQ_BITS-1:0]   last_sq_h_q;
-  logic [31:0]          last_st_wdata;
-  logic [7:0]       s1_sq_hit_q [0:SQ_SIZE-1];
-  logic [3:0]       s1_sq_dlo_q [0:SQ_SIZE-1];
-  logic [7:0]       s1_last_hit_q;
-  logic [3:0]       s1_last_dlo_q;
+  logic [31:0]          last_st_dlo, last_st_dhi;
+  logic [7:0]         s1_sq_hit_q [0:SQ_SIZE-1];   // bytes of the window that the store covers
+  logic [SQ_SIZE-1:0] s1_sq_any_q;                 // ... any of them
+  logic [1:0]         s1_sq_hs_q  [0:SQ_SIZE-1];   // which half of the store's data (1 = dhi) for the lower and the upper doubleword of the window
+  logic [7:0]         s1_last_hit_q;
+  logic [1:0]         s1_last_hs_q;
+  // Loads that wait for the data of a store: they have miss_wait set like those that wait for the L1D, lq_dw_q tells the reason
+  logic [LQ_SIZE-1:0] lq_dw_q;
+  logic [SQ_BITS-1:0] lq_dw_sq_q [0:LQ_SIZE-1];
+  logic               dw_all_q;                    // a store with data out of its lanes has left the queue: all of them look again
+  logic [SQ_SIZE-1:0] fps_ev_q;                    // announcement of the last clock
   // Exact 4-Way L1I Shadow Tag Mirror (8x 512x19 SDP RAMB18E2 = 4 BRAM36 tiles)
   // + 3x 32,768x1 SDP BRAM (3 RAMB36E2) Exact 4 KiB Physical Evicted-Code Page Bitmap!
   // Eliminates 16-entry CAM (-900 LUTs!) AND 100% of 17-eviction UC/FTB/RAS wipe storms!
@@ -314,7 +342,7 @@ module lsu (
     end
   end
 `endif
-  wire [31:0] s0_smc_hi_a   = agu_st_cross ? {agu_st_pfn1, 12'h000} : agu_st_addr_p3;
+  wire [31:0] s0_smc_hi_a   = agu_st_cross ? {agu_st_pfn1, 12'h000} : agu_st_addr_px;
   wire [8:0]  s0_smc_lo_idx = agu_st_addr[13:5];
   wire [8:0]  s0_smc_hi_idx = s0_smc_hi_a[13:5];
   wire [14:0] s0_smc_lo_pg  = smc_pg_idx(agu_st_addr[31:12]);
@@ -379,7 +407,8 @@ module lsu (
   assign sq_empty    = (sq_head == sq_commit_ptr);
 
   // Forward declarations for SQ head drain (used by sq_older initialization & clear)
-  logic        st_split_beat;
+  logic [1:0]  st_beat_q;          // the doubleword of the store with which this part begins (0, 1, 2)
+  logic        st_pg2_q;           // ... lies in the next page
   logic [31:0] st_hi_addr_q;
   logic        mmio_ld_busy_q;
   logic [LQ_BITS-1:0] mmio_ld_lq_q;
@@ -405,12 +434,16 @@ module lsu (
   logic               dev_fire_q;  // ... was sent in the last clock
   wire [SQ_BITS-1:0] sq_h            = sq_head[SQ_BITS-1:0];
   wire               sq_h_req        = sq[sq_h].valid && sq[sq_h].committed && sq[sq_h].addr_ready;
-  wire               sq_h_is_mmio    = sq[sq_h].is_mmio;
-  wire               sq_h_same_line  = !sq_h_is_mmio && sq[sq_h].crosses && (sq[sq_h].addr[4:2] != 3'b111);
-  wire               sq_h_line_cross = sq[sq_h].crosses && (sq_h_is_mmio || (sq[sq_h].addr[4:2] == 3'b111));
-  wire               sq_h_win        = sq[sq_h].is_win && win_en;
-  wire               sq_h_eng        = sq[sq_h].is_eng && eng_en;
-  wire               sq_h_post       = (sq[sq_h].is_lfb && lfb_en) || sq_h_win || sq_h_eng;      // leaves without waiting for an answer
+  wire               sq_h_is_mmio    = st_pg2_q ? sq[sq_h].is_mmio1 : sq[sq_h].is_mmio;
+  // Parts: the L1D takes two neighbouring doublewords of a line in one clock, the device bus one doubleword
+  wire               sq_h_w64        = (sq[sq_h].width == W64);
+  wire               sq_h_eol        = (sq[sq_h].addr[4:2] == 3'b111);                           // the first doubleword is the last one of its line
+  wire  [1:0]        sq_h_last_dw    = sq_h_w64 ? ((sq[sq_h].addr[1:0] != 2'd0) ? 2'd2 : 2'd1) : {1'b0, sq[sq_h].crosses};
+  wire               sq_h_last       = sq_h_is_mmio ? (st_beat_q == sq_h_last_dw) :
+                                       (st_beat_q != 2'd0) || (sq_h_eol ? (sq_h_last_dw == 2'd0) : !sq_h_last_dw[1]);
+  wire               sq_h_win        = sq[sq_h].is_win && win_en && !st_pg2_q;
+  wire               sq_h_eng        = sq[sq_h].is_eng && eng_en && !st_pg2_q;
+  wire               sq_h_post       = (sq[sq_h].is_lfb && lfb_en && !st_pg2_q) || sq_h_win || sq_h_eng;      // leaves without waiting for an answer
   assign             lfb_post_win    = sq_h_win;
   assign             lfb_post_eng    = sq_h_eng;
   // A device write keeps its request until the answer. Early frame buffer reads use the same bus; one that has begun before the address of the write was
@@ -422,7 +455,7 @@ module lsu (
   assign             lfb_post_v      = mmio_st_go && sq_h_post && lfb_post_ok;
   wire               sq_drain_step   = sq_h_is_mmio ? (mmio_st_go && (sq_h_post ? lfb_post_ok : mmio_ack))
                                                     : (l1d_st_req && l1d_st_ack);
-  wire               sq_drain_fin    = sq_drain_step && (!sq_h_line_cross || st_split_beat);
+  wire               sq_drain_fin    = sq_drain_step && sq_h_last;
 
   // Allocation slot index assignment, initial sq_older bitmask & 1-LUT dep_zero!
   logic [SQ_SIZE-1:0] ld_sq_older_c [0:2];
@@ -513,6 +546,7 @@ module lsu (
   logic                 s1_int_last_q; // pre-latched (beat==max_beat)&&!is_fp&&prd_en (kills s1_max_beat->IQ!)
   logic                 s1_aligned0_q; // pre-latched (addr[1:0]==0)&&(is_q64||beat==0) -> bypasses 96->64 shift in u_expand!
   logic [FPRF_BITS-1:0] s1_fprd;
+  logic                 s1_fpw_q;      // last part of a floating point load whose number may take the fast path of x87_expand
 
   // S2 registered integer load writeback (pure FF -> breaks u_l1d/u_lsu -> u_be!)
   cdb_t               s2_ld_wb_q;
@@ -657,8 +691,11 @@ module lsu (
   assign ld_wake_prd = lq[s0_lq_idx].prd;
 
   // S1 BRAM-Tag Hit Confirmation (also include full-SQ-forwarded L1D misses so wakeup isn't canceled!)
+  // s1_blk: older stores (s1_blk_c) cover bytes of the load, and their data is not here yet. From flip-flops; it joins in the last LUT behind the L1D hit
+  logic [SQ_SIZE-1:0] s1_blk_c;
+  wire s1_blk          = |s1_blk_c;
   wire s1_l1d_hit      = l1d_ld_resp_valid && l1d_ld_resp_hit;
-  wire s1_hit_or_fwd   = s1_l1d_hit || (!s1_is_mmio_q && s1_full_fwd);
+  wire s1_hit_or_fwd   = !s1_blk && (s1_l1d_hit || (!s1_is_mmio_q && s1_full_fwd));
   wire s1_int_last     = s1_valid && s1_int_last_q;
   assign ld_s1_will_wb = s1_int_last && s1_hit_or_fwd && !(flush && rob_fl(flush_rng, s1_rob_idx));
   assign ld_s1_prd     = s1_prd;
@@ -667,41 +704,57 @@ module lsu (
   // S0 Pre-Match: Pure address overlap compare (ZERO is_older_sq / sq_drain_fin in S0!)
   // Uses pre-added lq[pick_idx].addr_hi_p1 (ZERO 28b CARRY8 adder after pick_idx!) and direct sq_h
   // compare for s0_last_hit (age/valid/drain gating deferred to S1 where timing has huge slack!).
-  logic [7:0] s0_raw_hit [0:SQ_SIZE-1];
-  logic [3:0] s0_raw_dlo [0:SQ_SIZE-1];
-  logic [7:0] s0_last_hit;
-  logic [3:0] s0_last_dlo;
-  wire [27:0] s0_hi_p1 = mb_active ? mb_hi_p1_q : lq[pick_idx].addr_hi_p1;
+  logic [7:0]         s0_raw_hit [0:SQ_SIZE-1];
+  logic [SQ_SIZE-1:0] s0_raw_any;
+  logic [1:0]         s0_raw_hs  [0:SQ_SIZE-1];
+  logic [7:0]         s0_last_hit;
+  logic [1:0]         s0_last_hs;
+  wire [27:0]         s0_hi_p1 = mb_active ? mb_hi_p1_q : lq[pick_idx].addr_hi_p1;
+  // Bytes of the window that a store covers. d: distance from the first byte of the window to the last byte of the store's container (0..15)
+  function automatic logic [7:0] st_cover(input logic [3:0] d, input width_t w);
+    for (int b = 0; b < 8; b++)
+      case (w)
+        W8:      st_cover[b] = (d == 4'(b + 3));
+        W16:     st_cover[b] = (d == 4'(b + 2)) || (d == 4'(b + 3));
+        W64:     st_cover[b] = (d >= 4'(b)) && (d <= 4'(b + 7));
+        default: st_cover[b] = (d >= 4'(b)) && (d <= 4'(b + 3));
+      endcase
+  endfunction
+  // ... whether it covers any; the window has 8 (q64) or 4 bytes
+  function automatic logic st_cover_any(input logic [3:0] d, input width_t w, input logic q64);
+    case (w)
+      W8:      return (d >= 4'd3) && (d <= (q64 ? 4'd10 : 4'd6));
+      W16:     return (d >= 4'd2) && (d <= (q64 ? 4'd10 : 4'd6));
+      W64:     return (d <= (q64 ? 4'd14 : 4'd10));
+      default: return (d <= (q64 ? 4'd10 : 4'd6));
+    endcase
+  endfunction
   always_comb begin
     logic [2:0] d_hi2;
     logic [3:0] d_lo;
-    logic [10:0] sh_m;
-    sq_entry_t   sq_he;
-    d_hi2 = 3'd0; d_lo = 4'd0; sh_m = 11'd0;
+    logic [7:0] m;
+    logic       eq, x;
+    sq_entry_t  sq_he;
+    d_hi2 = 3'd0; d_lo = 4'd0; m = 8'd0; eq = 1'b0; x = 1'b0;
     for (int s = 0; s < SQ_SIZE; s++) begin
-      s0_raw_hit[s] = 8'd0;
-      d_hi2         = {1'b0, sq[s].addr_p3[3:2]} - {1'b0, s0_word_addr[3:2]};
-      d_lo          = {d_hi2[1:0], sq[s].addr_p3[1:0]};
-      s0_raw_dlo[s] = d_lo;
-      if (sq[s].valid && sq[s].addr_ready && !sq[s].page_cross &&
-          (sq[s].addr_p3[31:4] == (d_hi2[2] ? s0_hi_p1 : s0_word_addr[31:4])) &&
-          (d_lo <= 4'd10)) begin
-        sh_m          = {7'd0, sq[s].raw_m} << d_lo;
-        s0_raw_hit[s] = s0_is_q64 ? sh_m[10:3] : {4'd0, sh_m[6:3]};
-      end
+      d_hi2         = {1'b0, sq[s].addr_px[3:2]} - {1'b0, s0_word_addr[3:2]};
+      d_lo          = {d_hi2[1:0], sq[s].addr_px[1:0]};
+      eq            = sq[s].valid && sq[s].addr_ready && !sq[s].page_cross && (sq[s].addr_px[31:4] == (d_hi2[2] ? s0_hi_p1 : s0_word_addr[31:4]));
+      m             = st_cover(d_lo, sq[s].width);
+      x             = sq[s].addr[2] ^ s0_word_addr[2];
+      s0_raw_hit[s] = eq ? {m[7:4] & {4{s0_is_q64}}, m[3:0]} : 8'd0;
+      s0_raw_any[s] = eq && st_cover_any(d_lo, sq[s].width, s0_is_q64);
+      s0_raw_hs[s]  = {(sq[s].width == W64) && !x, (sq[s].width == W64) && x};
     end
     // Dedicated parallel compare against sq[sq_head] for s1_last_hit_q (0-mux!)
     sq_he       = sq[sq_head[SQ_BITS-1:0]];
-    s0_last_hit = 8'd0;
-    d_hi2       = {1'b0, sq_he.addr_p3[3:2]} - {1'b0, s0_word_addr[3:2]};
-    d_lo        = {d_hi2[1:0], sq_he.addr_p3[1:0]};
-    s0_last_dlo = d_lo;
-    if (sq_he.valid && sq_he.addr_ready && !sq_he.page_cross &&
-        (sq_he.addr_p3[31:4] == (d_hi2[2] ? s0_hi_p1 : s0_word_addr[31:4])) &&
-        (d_lo <= 4'd10)) begin
-      sh_m        = {7'd0, sq_he.raw_m} << d_lo;
-      s0_last_hit = s0_is_q64 ? sh_m[10:3] : {4'd0, sh_m[6:3]};
-    end
+    d_hi2       = {1'b0, sq_he.addr_px[3:2]} - {1'b0, s0_word_addr[3:2]};
+    d_lo        = {d_hi2[1:0], sq_he.addr_px[1:0]};
+    eq          = sq_he.valid && sq_he.addr_ready && !sq_he.page_cross && (sq_he.addr_px[31:4] == (d_hi2[2] ? s0_hi_p1 : s0_word_addr[31:4]));
+    m           = st_cover(d_lo, sq_he.width);
+    x           = sq_he.addr[2] ^ s0_word_addr[2];
+    s0_last_hit = eq ? {m[7:4] & {4{s0_is_q64}}, m[3:0]} : 8'd0;
+    s0_last_hs  = {(sq_he.width == W64) && !x, (sq_he.width == W64) && x};
   end
 
   // --------------------------------------------------------------------------
@@ -709,17 +762,19 @@ module lsu (
   //     Fixed-index binary tree with 1-bit wrap-half priority (s < sq_head wins
   //     over s >= sq_head; within each half larger index s is strictly younger!)
   // --------------------------------------------------------------------------
-  logic [7:0]  s1_fwd_mask;
-  logic [63:0] s1_fwd_data;
-  // Window byte b = store byte (b + 3 - d) mod 4
-  function automatic logic [31:0] st_rot(input logic [31:0] w, input logic [1:0] d);
-    case (d)
-      2'd0:    return {w[23:0], w[31:24]};
-      2'd1:    return {w[15:0], w[31:16]};
-      2'd2:    return {w[7:0],  w[31:8]};
-      default: return w;
-    endcase
-  endfunction
+  logic [7:0]         s1_fwd_mask;
+  logic [63:0]        s1_fwd_data;
+  // Which of the stores without data the load waits for: the youngest one, whose data mostly comes last. Not for one that has just been announced: if there is no
+  // other, the load tries again at once
+  logic [SQ_SIZE-1:0] fps_ev_c, s1_park_c;
+  logic [SQ_BITS-1:0] s1_park_i;
+  always_comb begin
+    for (int s = 0; s < SQ_SIZE; s++) fps_ev_c[s] = fps_ev_v && (fps_ev_idx == SQ_BITS'(s));
+    s1_park_c = s1_blk_c & ~fps_ev_c & ~fps_ev_q;
+    s1_park_i = '0;
+    for (int s = 0; s < SQ_SIZE; s++) if (s1_park_c[s]) s1_park_i = SQ_BITS'(s);
+    for (int s = 0; s < SQ_SIZE; s++) if (s1_park_c[s] && (SQ_BITS'(s) < sq_head[SQ_BITS-1:0])) s1_park_i = SQ_BITS'(s);     // (behind the end of the ring)
+  end
   always_comb begin
     logic [7:0]  st_hit  [0:SQ_SIZE-1], st_wrap [0:SQ_SIZE-1];
     logic [63:0] st_dat  [0:SQ_SIZE-1];
@@ -737,11 +792,12 @@ module lsu (
     w_s     = 1'b0;
     pr      = 1'b0;
 
-    // 1. Bytes of the store by position (a rotation, the same for both halves of the window: only bytes of the store are ever hit)
+    // 1. The half of the store's data for each doubleword of the window (the bytes are in their lanes already)
     //    + pure-FF 1-bit older gate (ZERO s1_sq_snap subtractors!)
     for (int s = 0; s < SQ_SIZE; s++) begin
-      st_dat[s]  = {2{st_rot(sq[s].wdata, s1_sq_dlo_q[s][1:0])}};
-      en_s       = s1_sq_older_q[s] && sq[s].valid && sq[s].addr_ready;
+      st_dat[s]   = {s1_sq_hs_q[s][1] ? sq[s].dhi : sq[s].dlo, s1_sq_hs_q[s][0] ? sq[s].dhi : sq[s].dlo};
+      en_s        = s1_sq_older_q[s] && sq[s].valid && sq[s].addr_ready;
+      s1_blk_c[s] = en_s && s1_sq_any_q[s] && !sq[s].d_ok;
       w_s        = (SQ_BITS'(s) < sq_h_lo);
       st_hit[s]  = en_s ? s1_sq_hit_q[s] : 8'd0;
       st_wrap[s] = {8{w_s}};
@@ -749,7 +805,7 @@ module lsu (
 
     // 2. Shadow of store that drained from sq_head on edge S0->S1 (pre-matched in S0!)
     last_hit = (last_st_v && s1_last_older_q) ? s1_last_hit_q : 8'd0;
-    last_dat = {2{st_rot(last_st_wdata, s1_last_dlo_q[1:0])}};
+    last_dat = {s1_last_hs_q[1] ? last_st_dhi : last_st_dlo, s1_last_hs_q[0] ? last_st_dhi : last_st_dlo};
 
     // 3. Fixed-Index 4-Level Split-MSB Reduction Tree (16 -> 8 -> 4 -> 2 -> 1)
     for (int j = 0; j < 8; j++) begin
@@ -797,7 +853,7 @@ module lsu (
 
   always_comb begin
     s1_full_fwd     = s1_is_q64 ? (&s1_fwd_mask) : (&s1_fwd_mask[3:0]);
-    s1_can_complete = s1_valid && (s1_is_mmio_q || s1_full_fwd || (l1d_ld_resp_valid && l1d_ld_resp_hit));
+    s1_can_complete = s1_valid && (s1_is_mmio_q || (!s1_blk && (s1_full_fwd || (l1d_ld_resp_valid && l1d_ld_resp_hit))));
 
     // l1d_ld_resp_rdata == l1d_ld_resp_rdata64[31:0], and !s1_is_q64 never reads upper 32b -> saves 1 LUT!
     s1_merged64 = s1_is_mmio_q ? {32'd0, mmio_ld_rdata_q} : l1d_ld_resp_rdata64;
@@ -862,10 +918,14 @@ module lsu (
     .in_fprd     (s1_fprd),
     .busy        (exp_busy),
     .out_valid   (exp_out_valid),
+    .out_fast    (ld_fpw_ok),
     .out_ext80   (exp_out_ext80),
     .out_rob     (exp_out_rob),
     .out_fprd    (exp_out_fprd)
   );
+
+  assign ld_fpw_v    = s1_valid && s1_fpw_q;
+  assign ld_fpw_fprd = s1_fprd;
 
   always_comb begin
     ld_fp_wb         = '0;
@@ -878,34 +938,42 @@ module lsu (
 
   // --------------------------------------------------------------------------
   // Committed Store Drain from SQ Head -> L1D Port B OR Uncached MMIO Bus
-  // v6.4: Compute shifted lo/hi data & be ONCE on sq[sq_h] (saves 1,152 FFs & ~2.2K LUTs!)
+  // Doublewords 0, 1 and 2 of the store; the bytes are in their lanes, only data that came before an odd address is turned here
   // --------------------------------------------------------------------------
-  logic [7:0]  sq_h_rbe;
-  logic [63:0] sq_h_rdat;
-  always_comb begin
-    sq_h_rbe  = {4'd0, sq[sq_h].raw_m} << sq[sq_h].addr[1:0];
-    sq_h_rdat = {32'd0, sq[sq_h].wdata} << {sq[sq_h].addr[1:0], 3'b000};
-  end
-  wire [3:0]  sq_h_lo_be   = sq_h_rbe[3:0];
-  wire [3:0]  sq_h_hi_be   = sq_h_rbe[7:4];
-  wire [31:0] sq_h_lo_data = sq_h_rdat[31:0];
-  wire [31:0] sq_h_hi_data = sq_h_rdat[63:32];
+  // (byte i of w to byte i + r; what leaves at the top enters below)
+  function automatic logic [63:0] st_lane(input logic [63:0] w, input logic [1:0] r);
+    case (r)
+      2'd1:    return {w[55:0], w[63:56]};
+      2'd2:    return {w[47:0], w[63:48]};
+      2'd3:    return {w[39:0], w[63:40]};
+      default: return w;
+    endcase
+  endfunction
+  function automatic logic [3:0] st_mask(input width_t w);
+    return (w == W8) ? 4'b0001 : (w == W16) ? 4'b0011 : 4'b1111;
+  endfunction
+  wire  [1:0]  sq_h_r    = sq[sq_h].addr[1:0];
+  wire  [63:0] sq_h_lane = st_lane({sq[sq_h].dhi, sq[sq_h].dlo}, sq_h_r & {2{sq[sq_h].d_raw}});
+  wire  [7:0]  sq_h_rbe  = {4'd0, st_mask(sq[sq_h].width)} << sq_h_r;
+  wire  [3:0]  sq_h_be1  = sq_h_w64 ? 4'hF : sq_h_rbe[7:4];                    // doubleword 1
+  wire  [3:0]  sq_h_be2  = sq_h_w64 ? ~sq_h_rbe[3:0] : 4'd0;                   // doubleword 2
+  wire  [31:0] sq_h_dw1  = sq_h_w64 ? sq_h_lane[63:32] : sq_h_lane[31:0];
 
   assign l1d_st_req      = sq_h_req && !sq_h_is_mmio;
-  assign l1d_st_addr     = st_split_beat ? st_hi_addr_q : {sq[sq_h].addr[31:2], 2'b00};
-  assign l1d_st_wdata    = st_split_beat ? sq_h_hi_data : sq_h_lo_data;
-  assign l1d_st_be       = st_split_beat ? sq_h_hi_be   : sq_h_lo_be;
-  assign l1d_st_hi_wdata = sq_h_hi_data;
-  assign l1d_st_hi_be    = (!st_split_beat && sq_h_same_line) ? sq_h_hi_be : 4'd0;
+  assign l1d_st_addr     = (st_beat_q != 2'd0) ? st_hi_addr_q : {sq[sq_h].addr[31:2], 2'b00};
+  assign l1d_st_wdata    = st_beat_q[0] ? sq_h_dw1 : sq_h_lane[31:0];
+  assign l1d_st_be       = (st_beat_q == 2'd0) ? sq_h_rbe[3:0] : st_beat_q[0] ? sq_h_be1 : sq_h_be2;
+  assign l1d_st_hi_wdata = st_beat_q[0] ? sq_h_lane[31:0] : sq_h_dw1;
+  assign l1d_st_hi_be    = st_beat_q[0] ? sq_h_be2 : ((st_beat_q == 2'd0) && !sq_h_eol) ? sq_h_be1 : 4'd0;
 
   assign dev_ld_go       = dev_fire_q;
   assign mmio_req        = (mmio_ld_busy_q && !mmio_ld_lfb_q) || (mmio_st_go && !sq_h_post);
   assign lfb_rd_req      = mmio_ld_busy_q && mmio_ld_lfb_q;
   assign mmio_busy       = mmio_ld_busy_q || lfb_rd_busy || (mb_active && lq[mb_lq_idx].is_mmio) || (s1_valid && s1_is_mmio_q);
   assign mmio_wr         = !mmio_ld_busy_q && mmio_st_go;
-  assign mmio_addr       = mmio_ld_busy_q ? mmio_ld_addr_q : (st_split_beat ? st_hi_addr_q : {sq[sq_h].addr[31:2], 2'b00});
-  assign mmio_wdata      = st_split_beat ? sq_h_hi_data : sq_h_lo_data;
-  assign mmio_be         = mmio_ld_busy_q ? mmio_ld_be_q : (st_split_beat ? sq_h_hi_be : sq_h_lo_be);
+  assign mmio_addr       = mmio_ld_busy_q ? mmio_ld_addr_q : l1d_st_addr;
+  assign mmio_wdata      = l1d_st_wdata;
+  assign mmio_be         = mmio_ld_busy_q ? mmio_ld_be_q : l1d_st_be;
 
   wire agu_ld_is_mmio    = ext_mmio_en && agu_ld_dev;
 `ifdef SIMULATION
@@ -929,14 +997,26 @@ module lsu (
     agu_ld_max_beat = (agu_ld_is_q64 && !agu_ld_end[3]) ? 2'd0 : agu_ld_end[3:2];
   end
 
-  // Pre-compute store width mask & word-cross flag at Store AGU write time
-  logic [3:0]  agu_asz, agu_raw_m;
+  // Size and doubleword-cross flag of the store in the AGU; integer data goes into its lanes here
+  logic [3:0]  agu_asz;
   logic        agu_crosses;
   always_comb begin
     agu_asz     = byte_size(sq[agu_st_sq_idx].width, 1'b0, 3'd0);
-    agu_raw_m   = (agu_asz == 4'd1) ? 4'b0001 : (agu_asz == 4'd2) ? 4'b0011 : 4'b1111;
     agu_crosses = (({2'b0, agu_st_addr[1:0]} + agu_asz) > 4'd4);
   end
+  wire [63:0] agu_st_lane = st_lane({2{agu_st_wdata}}, agu_st_addr[1:0]);
+  // Data of the FPU: into its lanes if the address is known (a free entry still has the address of its last store: valid counts)
+  wire        fps_ok      = fps_v && !(flush && rob_fl(flush_rng, fps_rob));
+  wire        fps_known   = sq[fps_idx].valid && sq[fps_idx].addr_ready;
+  wire [63:0] fps_lane    = st_lane({fps_w64 ? fps_data[63:32] : fps_data[31:0], fps_data[31:0]}, sq[fps_idx].addr[1:0] & {2{fps_known}});
+
+`ifdef SIMULATION
+  always_ff @(posedge clk) if (!rst) begin
+    if (sq_h_req && !sq[sq_h].d_ok && !sq[sq_h].d_raw) $fatal(1, "lsu: a store leaves the queue without its data");
+    if (fps_ok && (sq[fps_idx].d_ok || sq[fps_idx].d_raw)) $fatal(1, "lsu: data of the FPU for store %0d, which has data already", fps_idx);
+    if (fps_ok && sq[fps_idx].valid && sq[fps_idx].committed) $fatal(1, "lsu: data of the FPU for a store that is committed");
+  end
+`endif
 
   // 2-Stage Pure-FF Pipelined Speculative Load Memory-Ordering Violation Check + SMC Bloom Filter!
   // - Stage 1 (T+1): 16x 28b addr compare -> viol_vec_q[15:0] AND 4x256b SMC Bloom -> st_ready_valid/smc!
@@ -947,10 +1027,11 @@ module lsu (
   logic [SQ_BITS-1:0]  viol_chk_sq_q;
   logic [ROB_BITS-1:0] viol_chk_rob_q;
   logic [31:0]         viol_chk_addr_q;
-  logic [31:0]         viol_chk_addr_p3_q;
+  logic [31:0]         viol_chk_addr_px_q;
   logic                viol_chk_cross_q;
   logic [19:0]         viol_chk_pfn1_q;
   logic [3:0]          viol_chk_lomin_q;
+  logic                viol_chk_w64_q;
   logic                viol_chk_mmio_q;
   logic [LQ_SIZE-1:0]  viol_chk_dep_q;
   logic                viol_vec_v_q;
@@ -966,7 +1047,9 @@ module lsu (
 
   assign stk_valid = viol_chk_v_q;
   assign stk_line0 = viol_chk_addr_q[31:5];
-  assign stk_line1 = viol_chk_cross_q ? {viol_chk_pfn1_q, 7'd0} : viol_chk_addr_p3_q[31:5];
+  assign stk_line1 = viol_chk_cross_q ? {viol_chk_pfn1_q, 7'd0} : viol_chk_addr_px_q[31:5];
+
+  wire [31:12] viol_hi_pg_c = viol_chk_cross_q ? viol_chk_pfn1_q : viol_chk_addr_px_q[31:12];     // page of the last byte
 
   assign viol_chk_busy = viol_vec_v_q;
   assign viol_chk_rob  = viol_vec_rob_q;
@@ -988,19 +1071,19 @@ module lsu (
     ov_c       = '0;
     for (int i = 0; i < LQ_SIZE; i++) begin
       lsz      = byte_size(lq[i].width, lq[i].is_fp, lq[i].cc[2:0]);
-      lo_max   = 4'd2 + lsz;
-      d_lo     = {1'b0, viol_chk_addr_p3_q[3:0]} - {1'b0, lq[i].addr[3:0]};
+      lo_max   = (viol_chk_w64_q ? 4'd6 : 4'd2) + lsz;
+      d_lo     = {1'b0, viol_chk_addr_px_q[3:0]} - {1'b0, lq[i].addr[3:0]};
       // Check BOTH contiguous PA0+1 (handles 1-3B stores at PFN0:0xFFD..FFF whose addr+3 wraps)
       // AND translated PFN1 (handles non-cross-page stores at PFN1:0x000..006 vs cross-page loads!)
-      hi_eq    = (viol_chk_addr_p3_q[31:4] == (d_lo[4] ? lq[i].addr_hi_p1 : lq[i].addr[31:4])) ||
-                 (lq[i].page_cross && d_lo[4] && (viol_chk_addr_p3_q[31:4] == {lq[i].pfn1, 8'h00}));
+      hi_eq    = (viol_chk_addr_px_q[31:4] == (d_lo[4] ? lq[i].addr_hi_p1 : lq[i].addr[31:4])) ||
+                 (lq[i].page_cross && d_lo[4] && (viol_chk_addr_px_q[31:4] == {lq[i].pfn1, 8'h00}));
       // Rare (<0.05%) 4 KiB cross-page stores conservatively replay younger issued loads (kills 64x20b comparators, -700 LUTs!)
       cross_ov = viol_chk_cross_q;
       ov_c[i] = cross_ov || (viol_dev_c && lq_lfb_q[i]) || (hi_eq && (d_lo[3:0] >= viol_chk_lomin_q) && (d_lo[3:0] <= lo_max));
       viol_vec_c[i] = st_ok && lq[i].valid && lq[i].addr_ready && lq[i].issued &&
                       viol_chk_dep_q[i] && !(flush && rob_fl(flush_rng, lq[i].rob_idx)) && ov_c[i];
     end
-    smc_hi_a  = viol_chk_cross_q ? {viol_chk_pfn1_q, 12'h000} : viol_chk_addr_p3_q;
+    smc_hi_a  = viol_chk_cross_q ? {viol_chk_pfn1_q, 12'h000} : viol_chk_addr_px_q;
     eff_lo_m0 = (l1i_m_we_q[0] && (l1i_m_wi_q == viol_chk_addr_q[13:5])) ? l1i_m_wd_q : sh_fwd_lo_q[0] ? sh_fwd_wd_q : sh_lo_m0_q;
     eff_lo_m1 = (l1i_m_we_q[1] && (l1i_m_wi_q == viol_chk_addr_q[13:5])) ? l1i_m_wd_q : sh_fwd_lo_q[1] ? sh_fwd_wd_q : sh_lo_m1_q;
     eff_lo_m2 = (l1i_m_we_q[2] && (l1i_m_wi_q == viol_chk_addr_q[13:5])) ? l1i_m_wd_q : sh_fwd_lo_q[2] ? sh_fwd_wd_q : sh_lo_m2_q;
@@ -1111,7 +1194,7 @@ module lsu (
     lf_conf_c   = 1'b0;
     be_s        = 4'd0;
     for (int s = 0; s < SQ_SIZE; s++) begin
-      be_s = sq[s].raw_m << sq[s].addr[1:0];
+      be_s = st_mask(sq[s].width) << sq[s].addr[1:0];
       if (lf_c_old_q[s] && sq[s].valid && sq[s].addr_ready && sq[s].is_mmio &&
           (sq[s].crosses || !lf_c_one_q || (sq_cls_q[s] && !sq[s].is_lfb) ||
            ((sq[s].addr[13:2] == lf_c_a_q) && (|(be_s & lf_c_be_q))))) lf_conf_c = 1'b1;
@@ -1153,12 +1236,17 @@ module lsu (
       s1_last_older_q <= 1'b0;
       s1_int_last_q   <= 1'b0;
       s1_aligned0_q   <= 1'b0;
+      s1_fpw_q        <= 1'b0;
       s2_ld_wb_q      <= '0;
       mb_active       <= 1'b0;
       mb_word_addr_q  <= 32'd0;
       mb_hi_p1_q      <= 28'd0;
-      st_split_beat   <= 1'b0;
+      st_beat_q       <= 2'd0;
+      st_pg2_q        <= 1'b0;
       st_hi_addr_q    <= 32'd0;
+      lq_dw_q         <= '0;
+      dw_all_q        <= 1'b0;
+      fps_ev_q        <= '0;
       mmio_ld_busy_q  <= 1'b0;
       mmio_ld_lq_q    <= '0;
       mmio_ld_addr_q  <= 32'd0;
@@ -1174,10 +1262,11 @@ module lsu (
       viol_chk_sq_q      <= '0;
       viol_chk_rob_q     <= '0;
       viol_chk_addr_q    <= 32'd0;
-      viol_chk_addr_p3_q <= 32'd0;
+      viol_chk_addr_px_q <= 32'd0;
       viol_chk_cross_q   <= 1'b0;
       viol_chk_pfn1_q    <= 20'd0;
       viol_chk_lomin_q   <= 4'd0;
+      viol_chk_w64_q     <= 1'b0;
       viol_chk_mmio_q    <= 1'b0;
       viol_chk_dep_q     <= '0;
       viol_vec_v_q       <= 1'b0;
@@ -1211,13 +1300,15 @@ module lsu (
       sq_hits_ic_q     <= 1'b0;
       last_st_v       <= 1'b0;
       last_sq_h_q     <= '0;
-      last_st_wdata   <= 32'd0;
+      last_st_dlo     <= 32'd0;
+      last_st_dhi     <= 32'd0;
       for (int s = 0; s < SQ_SIZE; s++) begin
         s1_sq_hit_q[s] <= 8'd0;
-        s1_sq_dlo_q[s] <= 4'd0;
+        s1_sq_hs_q[s]  <= 2'd0;
       end
+      s1_sq_any_q     <= '0;
       s1_last_hit_q   <= 8'd0;
-      s1_last_dlo_q   <= 4'd0;
+      s1_last_hs_q    <= 2'd0;
       cnt_sq_forwards <= 32'd0;
       for (int i = 0; i < LQ_SIZE; i++) begin
         lq[i].valid      <= 1'b0;
@@ -1227,6 +1318,8 @@ module lsu (
       for (int i = 0; i < SQ_SIZE; i++) begin
         sq[i].valid      <= 1'b0;
         sq[i].page_cross <= 1'b0;
+        sq[i].d_ok       <= 1'b0;
+        sq[i].d_raw      <= 1'b0;
       end
     end else begin
       // Stage 0 -> Stage 1 (capture store AGU inputs into pure FFs)
@@ -1237,10 +1330,11 @@ module lsu (
       viol_chk_sq_q      <= agu_st_sq_idx;
       viol_chk_rob_q     <= sq[agu_st_sq_idx].rob_idx;
       viol_chk_addr_q    <= agu_st_addr;
-      viol_chk_addr_p3_q <= agu_st_addr_p3;
+      viol_chk_addr_px_q <= agu_st_addr_px;
       viol_chk_cross_q   <= agu_st_cross;
       viol_chk_pfn1_q    <= agu_st_pfn1;
-      viol_chk_lomin_q   <= 4'd4 - agu_asz;
+      viol_chk_lomin_q   <= (agu_asz == 4'd8) ? 4'd0 : (4'd4 - agu_asz);
+      viol_chk_w64_q     <= (agu_asz == 4'd8);
       viol_chk_mmio_q    <= agu_st_is_mmio;
       sh_fwd_lo_q        <= (l1i_m_wi_q == s0_smc_lo_idx) ? l1i_m_we_q : 4'd0;
       sh_fwd_hi_q        <= (l1i_m_wi_q == s0_smc_hi_idx) ? l1i_m_we_q : 4'd0;
@@ -1304,7 +1398,10 @@ module lsu (
       // (place and data of the store that leaves are taken along in every clock, last_st_v says whether there was one)
       last_st_v        <= 1'b0;
       last_sq_h_q      <= sq_h;
-      last_st_wdata    <= sq[sq_h].wdata;
+      last_st_dlo      <= sq_h_lane[31:0];
+      last_st_dhi      <= sq_h_lane[63:32];
+      dw_all_q         <= sq_drain_fin && sq[sq_h].d_raw && (sq_h_r != 2'd0);
+      fps_ev_q         <= fps_ev_c;
       // Page-crossing stores keep the acknowledged path (their second half may leave the LFB window)
       // (once, a clock after the address has come: the windows do not move while stores wait)
       if (viol_chk_v_q) begin
@@ -1312,6 +1409,9 @@ module lsu (
         sq[viol_chk_sq_q].is_eng <= !viol_chk_xpf_q && (viol_chk_addr_q[31:26] == lfb_tag[11:6]) && (viol_chk_addr_q[25:16] == 10'h100) &&
                                     (viol_chk_addr_q[15:8] != 8'h83) && (viol_chk_addr_q[15:7] != 9'h103);
         sq[viol_chk_sq_q].is_lfb <= !viol_chk_xpf_q && (viol_chk_addr_q[31:22] == lfb_tag[11:2]) && (lfb_4m || (viol_chk_addr_q[21:20] == lfb_tag[1:0]));
+        sq[viol_chk_sq_q].is_mmio1 <= ext_mmio_en && ((viol_hi_pg_c[31:17] == 15'h0005) || (viol_hi_pg_c[31:30] == 2'b11));
+        // The data was here before the address, and it lies in its lanes. (In time for the first load that sees the address: it compares in this clock.)
+        if (sq[viol_chk_sq_q].d_raw && (viol_chk_addr_q[1:0] == 2'd0)) sq[viol_chk_sq_q].d_ok <= 1'b1;
       end
       l1i_f1_req_q     <= l1i_f1_req_in;
       l1i_f1_line_q    <= l1i_f1_line_in;
@@ -1336,7 +1436,7 @@ module lsu (
           if (sq[s].valid && sq[s].addr_ready && !sq[s].is_mmio &&
               ((sq[s].addr[31:5] == l1i_f1_line_q) ||
                (sq[s].crosses && ((sq[s].page_cross ? {sq[s].pfn1, 7'd0}
-                                                    : sq[s].addr_p3[31:5]) == l1i_f1_line_q)))) begin
+                                                    : sq[s].addr_px[31:5]) == l1i_f1_line_q)))) begin
             if (sq[s].committed) sq_smc_inval_out <= 1'b1;
             else                 sq_smc_q[s]      <= 1'b1;
           end
@@ -1349,7 +1449,7 @@ module lsu (
               (!sq[s].addr_ready ||
                (sq[s].addr[31:5] == l1i_miss_line_in) ||
                (sq[s].crosses && ((sq[s].page_cross ? {sq[s].pfn1, 7'd0}
-                                                    : sq[s].addr_p3[31:5]) == l1i_miss_line_in)))) begin
+                                                    : sq[s].addr_px[31:5]) == l1i_miss_line_in)))) begin
             sq_hits_ic_q <= 1'b1;
           end
         end
@@ -1363,10 +1463,13 @@ module lsu (
         lq[i].xpage_zero <= ((lq[i].sq_older & xp_nx_c) == '0);
       end
 
-      // Clear all LQ miss_wait flags on refill completion or whenever L1D returns to idle (0-deadlock!)
-      if (l1d_refill_done || !l1d_busy) begin
-        for (int i = 0; i < LQ_SIZE; i++) lq[i].miss_wait <= 1'b0;
-      end
+      // Clear all LQ miss_wait flags on refill completion or whenever L1D returns to idle (0-deadlock!); those that wait for the data of a store
+      // when it is announced: chosen in the next clock, they find it in the one after that
+      for (int i = 0; i < LQ_SIZE; i++)
+        if (lq_dw_q[i] ? (dw_all_q || (fps_ev_v && (fps_ev_idx == lq_dw_sq_q[i]))) : (l1d_refill_done || !l1d_busy)) begin
+          lq[i].miss_wait <= 1'b0;
+          lq_dw_q[i]      <= 1'b0;
+        end
 
       // 1. Register Dual AGU results (1 Load + 1 Store in parallel!)
       // Wide data/control fields gate on pure-FF `agu_*_en` (ZERO D-TLB delay on fanout-88 CE pins!);
@@ -1375,14 +1478,21 @@ module lsu (
         if (sq[agu_st_sq_idx].valid && !(flush && rob_fl(flush_rng, sq[agu_st_sq_idx].rob_idx))) begin
           sq[agu_st_sq_idx].addr_ready <= agu_st_valid;
           sq[agu_st_sq_idx].addr       <= agu_st_addr;
-          sq[agu_st_sq_idx].addr_p3    <= agu_st_addr_p3;
+          sq[agu_st_sq_idx].addr_px    <= agu_st_addr_px;
           sq[agu_st_sq_idx].page_cross <= agu_st_cross;
           sq[agu_st_sq_idx].pfn1       <= agu_st_pfn1;
-          sq[agu_st_sq_idx].wdata      <= agu_st_wdata;
-          sq[agu_st_sq_idx].raw_m      <= agu_raw_m;
           sq[agu_st_sq_idx].crosses    <= agu_crosses;
           sq[agu_st_sq_idx].is_mmio    <= agu_st_is_mmio;
+          if (!agu_st_fpd) begin
+            sq[agu_st_sq_idx].dlo      <= agu_st_lane[31:0];
+            sq[agu_st_sq_idx].d_ok     <= 1'b1;
+          end
         end
+      end
+      if (fps_ok) begin
+        {sq[fps_idx].dhi, sq[fps_idx].dlo} <= fps_lane;
+        sq[fps_idx].d_ok  <= fps_known;
+        sq[fps_idx].d_raw <= !fps_known;
       end
       // The number of the second page comes last from the TLB: it is entered a clock later. The first one who reads it is stage S1 of the first beat, two clocks
       // behind the address; the check of stores looks only at loads that have been sent.
@@ -1442,6 +1552,16 @@ module lsu (
             mb_word_addr_q <= mb_next_w;
             mb_hi_p1_q     <= mb_next_w[31:4] + 28'd1;
           end
+        end else if (!s1_is_mmio_q && s1_blk) begin
+          // The data of an older store is still on its way from the FPU. The load waits for it. One of several parts begins again then: what the store waits
+          // for may be the result of an older load, and that needs the way through S0. (Nothing has been taken: a store whose address comes now need not repeat it.)
+          mb_active            <= 1'b0;
+          lq[s1_lq_idx].issued <= 1'b0;
+          if (|s1_park_c) begin
+            lq[s1_lq_idx].miss_wait <= 1'b1;
+            lq_dw_q[s1_lq_idx]      <= 1'b1;
+            lq_dw_sq_q[s1_lq_idx]   <= s1_park_i;
+          end
         end else if (!s1_is_mmio_q && !l1d_refill_done) begin
           // Load missed L1D: park in miss_wait so HUM picker immediately serves younger LQ hits!
           lq[s1_lq_idx].miss_wait <= 1'b1;
@@ -1451,6 +1571,12 @@ module lsu (
       // (e.g., while beat 0/1 is waiting on L1D refill or between beats)!
       if (flush && mb_active && rob_fl(flush_rng, lq[mb_lq_idx].rob_idx)) begin
         mb_active <= 1'b0;
+      end
+      // An older store turned out to cross a page after the first part was read: the load has to wait until that store has left, but not here. The store may be
+      // waiting for an older load, which needs the way through S0 (it stood still then until the next interrupt). The load begins again, as from the start.
+      if (mb_active && !s1_valid && !lq[mb_lq_idx].is_mmio && !lq[mb_lq_idx].xpage_zero) begin
+        mb_active            <= 1'b0;
+        lq[mb_lq_idx].issued <= 1'b0;
       end
 
       // 3. Latch S0 -> S1 Load Stage + 0-CE S0 Pre-Matched SQ Hit/Offset Masks!
@@ -1472,12 +1598,15 @@ module lsu (
       s1_int_last_q   <= (s0_beat == s0_max_beat) && !lq[s0_lq_idx].is_fp && lq[s0_lq_idx].prd_en;
       s1_aligned0_q   <= (lq[s0_lq_idx].addr[1:0] == 2'd0) && (s0_is_q64 || (s0_beat == 2'd0));
       s1_fprd         <= lq[s0_lq_idx].fprd;
+      s1_fpw_q        <= (s0_beat == s0_max_beat) && lq[s0_lq_idx].is_fp && (lq[s0_lq_idx].addr[1:0] == 2'd0) && (s0_is_q64 || (s0_beat == 2'd0)) &&
+                         (lq[s0_lq_idx].cc[2:0] inside {3'd0, 3'd1, 3'd5, 3'd6});
       for (int s = 0; s < SQ_SIZE; s++) begin
         s1_sq_hit_q[s] <= s0_raw_hit[s];
-        s1_sq_dlo_q[s] <= s0_raw_dlo[s];
+        s1_sq_hs_q[s]  <= s0_raw_hs[s];
       end
+      s1_sq_any_q   <= s0_raw_any;
       s1_last_hit_q <= s0_last_hit;
-      s1_last_dlo_q <= s0_last_dlo;
+      s1_last_hs_q  <= s0_last_hs;
       s1_lq_oh_q    <= '0;
       s1_is_mmio_q  <= 1'b0;
       if (mmio_ld_busy_q) begin
@@ -1511,6 +1640,7 @@ module lsu (
             s1_prd                 <= lq[mmio_ld_lq_q].prd;
             s1_prd_en              <= lq[mmio_ld_lq_q].prd_en;
             s1_int_last_q          <= 1'b0; // MMIO wakes cleanly via registered S2 WB
+            s1_fpw_q               <= 1'b0;
             s1_aligned0_q          <= (lq[mmio_ld_lq_q].addr[1:0] == 2'd0) && (mmio_ld_beat_q == 2'd0);
             s1_fprd                <= lq[mmio_ld_lq_q].fprd;
           end else begin
@@ -1567,12 +1697,22 @@ module lsu (
 
       // 6. Drain Committed Store from SQ Head into L1D Port B OR Uncached MMIO Bus
       if (sq_drain_step) begin
-        if (sq_h_line_cross && !st_split_beat) begin
-          st_split_beat <= 1'b1;
-          st_hi_addr_q  <= sq[sq_h].page_cross ? {sq[sq_h].pfn1, 12'h000} : {sq[sq_h].addr_p3[31:2], 2'b00};
+        if (!sq_h_last) begin
+          // The next part: the doubleword behind this one (device), or the first one that the L1D could not take: the next line, or the third doubleword
+          logic [1:0]  nb;
+          logic [19:0] hp;
+          nb = (sq_h_is_mmio || sq_h_eol) ? (st_beat_q + 2'd1) : 2'd2;
+          hp = sq[sq_h].page_cross ? sq[sq_h].pfn1 : sq[sq_h].addr_px[31:12];
+          st_beat_q    <= nb;
+          st_hi_addr_q <= (nb[0] && sq_h_w64) ? (sq_h_eol ? {hp, sq[sq_h].addr_px[11:5], 5'd0} : {sq[sq_h].addr[31:5], sq[sq_h].addr[4:2] + 3'd1, 2'b00})
+                                              : {hp, sq[sq_h].addr_px[11:2], 2'b00};
+          st_pg2_q     <= (sq[sq_h].addr_px[12] != sq[sq_h].addr[12]) && !(nb[0] && sq_h_w64 && !sq_h_eol);
         end else begin
-          st_split_beat    <= 1'b0;
+          st_beat_q        <= 2'd0;
+          st_pg2_q         <= 1'b0;
           sq[sq_h].valid   <= 1'b0;
+          sq[sq_h].d_ok    <= 1'b0;
+          sq[sq_h].d_raw   <= 1'b0;
           sq_head          <= sq_head + 1'b1;
           // Shadow drained store for 1 cycle so concurrent S0->S1 load sees it + clears sq_older from pure FF!
           last_st_v        <= 1'b1;
@@ -1617,6 +1757,7 @@ module lsu (
             lq[s].issued     <= 1'b0;
             lq[s].done       <= 1'b0;
             lq[s].miss_wait  <= 1'b0;
+            lq_dw_q[s]       <= 1'b0;
             lq_rel_q[s]      <= 1'b0;
           end
         end
@@ -1649,6 +1790,11 @@ module lsu (
           end
           for (int i = 0; i < SQ_SIZE; i++) begin
             if (sq[i].valid && !sq[i].committed && rob_fl(flush_rng, sq[i].rob_idx)) sq[i].valid <= 1'b0;
+            // (data for a store that has not come yet is flushed together with it: they are parts of one instruction)
+            if (!sq[i].valid || (!sq[i].committed && rob_fl(flush_rng, sq[i].rob_idx))) begin
+              sq[i].d_ok  <= 1'b0;
+              sq[i].d_raw <= 1'b0;
+            end
           end
           lq_tail <= smc_full_flush ? lq_head : ckpt_lq_tail;
           if (!smc_full_flush && lq_ckpt_d[LQ_PB-1]) lq_head <= ckpt_lq_tail;
