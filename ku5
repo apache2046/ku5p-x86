@@ -3,7 +3,7 @@
 
   ./ku5 start [--bit 位流或版本号] [--image 镜像]   启动磁盘/键鼠服务，烧写位流，启动 Windows 98，打开画面窗口
   ./ku5 stop                                        正常关闭 Windows，停止服务
-  ./ku5 view                                        只打开画面窗口（⌘K 键鼠控制板子，⌃⌥ 释放）
+  ./ku5 view                                        只打开画面窗口（⌘K 键鼠控制板子，⌘G 游戏模式）
   ./ku5 shot 文件.png                               存一张 HDMI 画面（无损 RGB）
   ./ku5 status                                      服务、采集驱动、板子的状态
   ./ku5 capture                                     采集驱动怎么启动（需要在自己的终端里输入密码）
@@ -28,7 +28,7 @@ def capture_help():
     print('采集驱动没有运行。请在另一个终端里执行（一直开着，Ctrl+C 结束）：\n  sudo ' + UVC + ' serve')
 
 
-def server(): return [l for l in run('pgrep', '-fl', f'ku5_udp_server.py.*--web-port {PORT}').stdout.strip().split('\n') if l]
+def server(): return [l for l in run('pgrep', '-fl', 'ku5_server.py --disk').stdout.strip().split('\n') if l]
 
 
 def view():

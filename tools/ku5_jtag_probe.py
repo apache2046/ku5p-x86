@@ -587,6 +587,7 @@ def main():
     ap.add_argument("--xray", action="store_true", help="Read all 4 USER4 X-Ray banks (regs, faults, IRQs, UDP)")
     ap.add_argument("--read-rtc", action="store_true", help="Read onboard battery-backed PCF8563 hardware RTC")
     ap.add_argument("--pmu", type=int, default=0, help="Measure hardware PMU breakdown over N seconds")
+    ap.add_argument("--mode", action="store_true", help="Print columns and rows of the picture on the screen")
     ap.add_argument("--fps", type=int, default=0, help="Measure exact hardware S3 unique FPS, MIPS & PMU over N seconds")
     ap.add_argument("--profile", type=int, default=0, metavar="SEC", help="Statistical profile of the running software over SEC seconds (from s17 on)")
     ap.add_argument("--set-rtc", default=None, help="Set onboard PCF8563 RTC ('now' or 'YYYY-MM-DD HH:MM:SS')")
@@ -647,6 +648,9 @@ def main():
                 fl_line = fmt_flush_breakdown(fa, fb, d_cyc, d_ins)
                 if fl_line:
                     print(f"  {fl_line}")
+        if args.mode:
+            v = decode_video_fps(jtag.read_fps_pmu_snapshot()[1])
+            print(v["src_w"], v["src_h"]) if v else print(0, 0)
         if args.fps > 0:
             t0 = time.monotonic()
             b0_a, b4_a, b5_a, b6_a = jtag.read_fps_pmu_snapshot()

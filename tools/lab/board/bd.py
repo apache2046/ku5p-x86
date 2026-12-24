@@ -5,11 +5,11 @@ class B:
     def post(s,p,o): return urllib.request.urlopen(urllib.request.Request(s.u+p,json.dumps(o).encode(),{'Content-Type':'application/json'}),timeout=20).read()
     def key(s,*k,delay=0.3,hold=0.05): s.post('/hotkey',{'keys':list(k),'hold':hold}); time.sleep(delay)
     def type(s,t,delay=0.035): s.post('/type',{'text':t,'delay':delay})
-    def mouse(s,dx,dy,**k): s.post('/mouse',dict(dx=dx,dy=dy,**k))
-    SC=2.0                                       # screen pixels per mouse count (checked with mcal.py)
+    G=2                                          # the test images have a pointer without acceleration (MOUSE.REG): 1 dot a count; the scripts think in steps of 2 dots, as it was before
+    def mouse(s,dx,dy,**k): s.post('/mouse',dict(dx=dx*s.G,dy=dy*s.G,**k))
     def move(s,x,y):
-        s.mouse(0,0,reset_corner=True); time.sleep(0.05); dx,dy=round(x/s.SC),round(y/s.SC)
-        while dx>0 or dy>0: a,c=min(3,dx),min(3,dy); s.mouse(a,c); dx-=a; dy-=c
+        if s.stat()['ver']==2: s.post('/move',{'x':x,'y':y}); return
+        s.mouse(0,0,reset_corner=True); time.sleep(0.05); s.post('/mouse',dict(dx=round(x),dy=round(y)))
     def click(s,x,y,double=False,btn=1):
         s.move(x,y); time.sleep(0.15); s.mouse(0,0,**({'double_click':True} if double else {'click':True,'click_btn':btn}))
     def snap(s,f):

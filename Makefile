@@ -72,7 +72,7 @@ s3-accel-cmp:
 # Posted writes into the window at A0000h (all modes, banks, registers) against the same card with a handshake for every access
 win-post:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module top -Mdir soc/sim/win_post/obj_dir -o ../tb_win_post \
-		soc/sim/win_post/top.sv soc/vendor/s3/ega.sv soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_overlay.sv soc/vendor/s3/s3_trio64.sv soc/pc_s3_pci_bridge.sv soc/sim/win_post/tb.cpp > /dev/null
+		soc/sim/win_post/top.sv soc/vendor/s3/ega.sv soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_overlay.sv soc/vendor/s3/s3_trio64.sv soc/pc_piix_ide.sv soc/pc_s3_pci_bridge.sv soc/sim/win_post/tb.cpp > /dev/null
 	for s in 1 2 3 4; do soc/sim/win_post/tb_win_post 60 $$s & p="$$p $$!"; done; for q in $$p; do wait $$q || exit 1; done
 
 # The S3 with 4 MB (memory port, DDR4 bridge) against the 1 MB version (every clock of the raster) and an ideal drawing engine
@@ -126,6 +126,29 @@ vid-port-4:
 vid-port-5:
 	sim/tb_scaler 3
 
+# The link to the host: network, disk store in the DDR4, input packets (tb_link: seed, milliseconds, packets lost of 1000)
+link-build:
+	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module link_wrap -Mdir sim/obj_link -o ../tb_link \
+		soc/ku5p_ddr4_bridge.sv soc/net/ku5_net.sv soc/net/ku5_store.sv soc/net/ku5_link.sv sim/link_wrap.sv sim/tb_link.cpp > /dev/null
+	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module link_wrap -Mdir sim/obj_link_rev -o ../tb_link_rev \
+		soc/ku5p_ddr4_bridge.sv soc/net/ku5_net.sv soc/net/ku5_store.sv soc/net/ku5_link.sv sim/link_wrap.sv sim/tb_link_rev.cpp > /dev/null
+	verilator --cc --exe --build -j 4 -O2 --x-assign fast -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module link_phy_wrap -Mdir sim/obj_link_phy -o ../tb_link_phy \
+		soc/net/rgmii_phy_ku5p.sv soc/net/ku5_net.sv sim/link_phy_wrap.sv sim/tb_link_phy.cpp > /dev/null
+link: link-build
+	$(MAKE) -j 4 link-1 link-2 link-3 link-4 link-5
+link-1:
+	sim/tb_link 1 300 0 calm
+link-2:
+	sim/tb_link 2 400 0
+link-3:
+	sim/tb_link 3 400 20
+link-4:
+	sim/tb_link 4 400 80
+# (single races, found by a review; the real PHY module at 1000 and 100 Mbit/s)
+link-5:
+	for t in ack wake late abort again reset look old disk; do sim/tb_link_rev $$t || exit 1; done
+	sim/tb_link_phy
+
 # Displayed columns of every Win98 S3 driver mode
 s3-crtc:
 	verilator --cc --exe --build -j 4 -O3 -Wno-fatal -Wno-lint --timescale-override 1ns/1ps --top-module top \
@@ -165,7 +188,7 @@ test-paging: build
 test-soc: soc-build
 	python3 sim/test_soc_m2.py
 	python3 sim/test_pc_chipset_std.py
-	python3 sim/test_udp_server.py
+	python3 -B sim/test_ku5_server.py
 
 perf-sys: build
 	python3 sim/perf_sys_probes.py
@@ -180,5 +203,5 @@ bench-full: build
 	python3 sim/run_perf_suite.py --mode full --ddr-lat 25 --fmax 192.20 --compare tests/baselines/v5.6.json
 
 clean:
-	rm -rf sim/obj_dir sim/obj_len_dec sim/obj_ddr4_br sim/obj_udp sim/obj_hdmi sim/obj_ata sim/obj_rtc \
-		sim/tb_k62 sim/tb_len_dec sim/tb_ddr4_bridge sim/tb_udp_client sim/tb_hdmi_av sim/tb_ata_ide sim/tb_pcf8563_rtc sim/__pycache__
+	rm -rf sim/obj_dir sim/obj_len_dec sim/obj_ddr4_br sim/obj_link sim/obj_hdmi sim/obj_ata sim/obj_rtc \
+		sim/tb_k62 sim/tb_len_dec sim/tb_ddr4_bridge sim/tb_link sim/tb_hdmi_av sim/tb_ata_ide sim/tb_pcf8563_rtc sim/__pycache__

@@ -567,7 +567,10 @@ module pc_soc_top #(
   wire cpu_io_req = cpu_io_rd || cpu_io_wr;
 
   wire io_is_ide = ({cpu_io_port[15:3], 3'd0} == 16'h01F0) || (cpu_io_port == 16'h03F6);
-  wire io_is_s3  = (cpu_io_port[15:2] == 14'h033E) || // 0x0CF8..0x0CFB PCI Addr
+  logic        ide_bm_en;
+  logic [11:0] ide_bm_base;
+  wire io_is_s3  = (ide_bm_en && cpu_io_port[15:4] == ide_bm_base) || // bus master registers of the IDE controller (PCI 0:1.1)
+                   (cpu_io_port[15:2] == 14'h033E) || // 0x0CF8..0x0CFB PCI Addr
                    (cpu_io_port[15:2] == 14'h033F) || // 0x0CFC..0x0CFF PCI Data
                    ((cpu_io_port >= 16'h03B0) && (cpu_io_port <= 16'h03DF)) || // VGA
                    (cpu_io_port[15:2] == 14'h10BA) || // 0x42E8..0x42EB S3 Subsys
@@ -576,7 +579,7 @@ module pc_soc_top #(
   wire io_is_isa = cpu_io_req && !io_is_ide && !io_is_s3;
 
   // ---- Primary ATA/IDE ----
-  logic        ide_ack, irq_14;
+  logic        ide_ack, irq_14, irq_14_new;
   logic [31:0] ide_rdata;
 
   pc_ata_ide u_ide (
@@ -591,6 +594,7 @@ module pc_soc_top #(
     .io_ack        (ide_ack),
     .io_rdata      (ide_rdata),
     .irq           (irq_14),
+    .irq_new       (irq_14_new),
     .blk_rd_req    (blk_rd_req),
     .blk_wr_req    (blk_wr_req),
     .blk_lba       (blk_lba),
@@ -642,6 +646,9 @@ module pc_soc_top #(
     .wdata    (s3_sel_io ? cpu_io_wdata : cpu_mmio_wdata),
     .ack      (s3_ack_w),
     .rdata    (s3_rdata_w),
+    .bm_en    (ide_bm_en),
+    .bm_base  (ide_bm_base),
+    .ide_irq  ({1'b0, irq_14}),
     .lfb_en   (cpu_lfb_en),
     .lfb_tag  (cpu_lfb_tag),
     .lfb_rdy  (cpu_lfb_rdy),
@@ -713,6 +720,7 @@ module pc_soc_top #(
   wire com1_cs       = (isa_port[15:3] == 13'h007F);                         // 0x3F8-0x3FF
   wire elcr_cs       = (isa_port[15:1] == 15'h0268);                         // 0x4D0-0x4D1
   wire bochs_dbg_cs  = (isa_port == 16'h00E9) || (isa_port == 16'h0402);     // Bochs debug console
+  wire ide2_cs       = (isa_port[15:3] == 13'h002E) || (isa_port == 16'h0376); // 0x170-0x177, 0x376: second IDE channel, no drive (status 0)
 
   logic [7:0] pic_rdata, pit_rdata, rtc_rdata, dma_rdata, ps2_rdata, sound_rdata, fdc_rdata;
   logic [7:0] elcr0_q, elcr1_q;
@@ -744,6 +752,7 @@ module pc_soc_top #(
     else if (com1_cs)                                    isa_mux_byte = com1_rdata_c;
     else if (elcr_cs)                                    isa_mux_byte = isa_port[0] ? elcr1_q : elcr0_q;
     else if (bochs_dbg_cs)                               isa_mux_byte = 8'hE9;
+    else if (ide2_cs)                                    isa_mux_byte = 8'h00;
     else                                                 isa_mux_byte = 8'hFF;
   end
 
@@ -907,6 +916,7 @@ module pc_soc_top #(
     .io_master_cs     (pic_master_cs),
     .io_slave_cs      (pic_slave_cs),
     .interrupt_input  (pic_irq_bus),
+    .irq14_drop       (irq_14_new),
     .interrupt_do     (pic_intr_do),
     .interrupt_vector (pic_intr_vec),
     .interrupt_done   (cpu_inta)

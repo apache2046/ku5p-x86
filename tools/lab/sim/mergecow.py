@@ -1,4 +1,4 @@
-"""mergecow.py <image> <overlay.cow> <new image>: image with the overlay of ku5_udp_server.py written into it (the two sources are only read)"""
+"""mergecow.py <image> <overlay.cow> <new image>: image with the overlay of ku5_server.py written into it (the two sources are only read)"""
 import shutil, struct, sys
 a, c, o = sys.argv[1:4]; shutil.copyfile(a, o); n = 0
 with open(c, 'rb') as f, open(o, 'r+b') as g:
