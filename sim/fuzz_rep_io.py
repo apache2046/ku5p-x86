@@ -4,7 +4,8 @@ Random REP INS / REP OUTS: every width, count, alignment and direction, 16- and 
 pages that are missing, read-only or for the supervisor, ports without permission, a port that answers after 0 to 31 clocks, single step; in ring 0,
 in ring 3 (IOPL 3 or the I/O permission bitmap), in V86 mode (bitmap) and in real mode; with interrupts at any distance and a DMA master beside it.
 Half of the operations in ring 0 are what the disk driver of Windows 98 does: flat 32-bit addresses with paging, 128 to 2048 words or doublewords, pages that
-end in the middle of a sector, missing pages, and read-only pages that CR0.WP = 0 lets the supervisor write.
+end in the middle of a sector, missing pages, and read-only pages that CR0.WP = 0 lets the supervisor write. Many of those with 16-bit addresses go through
+64 KB in a segment that is larger. A run of 40 programs and more without one of the last two fails.
 The port (sim/rep_io_port.h) counts its accesses. In every interrupt and fault the handler compares this number with what rCX says is done, and rDI / rSI with
 both: an access too many, too early or twice is found where it happens. Memory, the sum of the written data and the list of faults (vector, error code,
 page, rCX) are compared with a model in this file.
@@ -30,13 +31,13 @@ class Prog:
         s.paged = s.mode != REAL; s.wb = 0xC00000 if s.mode in (RING0, RING3) else 0x60000; s.cpl3 = s.mode in (RING3, V86); s.iopl3 = s.mode == RING3 and r.random() < 0.4
         s.perm = r.sample(range(NP), NP) if s.paged else list(range(NP)); s.phys = PA if s.paged else s.wb; s.page = [OK] * NP
         s.mem = bytearray(NP * 4096); s.n = s.wn = s.sum = 0; s.log = []; s.code = []; s.op = 0; s.nel = 0
-        s.irqmask = r.choice([63, 255, 255]); s.irqadd = {RING0: 0, REAL: 0, RING3: 40, V86: 90}[s.mode]; s.lfsr = r.getrandbits(31) | 1; s.wp = r.random() < 0.5; s.wp0 = 0
+        s.irqmask = r.choice([63, 255, 255]); s.irqadd = {RING0: 0, REAL: 0, RING3: 40, V86: 90}[s.mode]; s.lfsr = r.getrandbits(31) | 1; s.wp = r.random() < 0.5; s.wp0 = s.wraps = 0
         # segments of the 32-bit modes: base and limit somewhere in the window. (kind, base, limit, B): 0 data, 1 read-only, 2 expand-down
         s.desc = []
         for i in range(8):
             k = r.choice([0, 0, 0, 0, 1, 2]); b = s.wb + r.randrange(0, (NP - 18) * 4096, r.choice([1, 2, 4, 4096])); lim = r.choice([0xFFFF, 0xFFFFF, r.randrange(0x100, 0xFFFF), r.randrange(1, 17) * 4096 - 1]); db = r.randrange(2)
             if k == 2: lim = r.randrange(0, 0xF000); db = 0 if i % 2 else db
-            s.desc.append((k, b, lim, db))
+            s.desc.append((k, b, lim, db) if i else (0, b & ~3 | 4, 0xFFFFF, db))      # (the first one larger than 64 KB and not at a page boundary, for 16-bit addresses that come back to 0)
 
     # ---- memory as the program sees it
     def pa(s, lin): o = lin - s.wb; return s.perm[o >> 12] << 12 | o & 0xFFF
@@ -60,10 +61,12 @@ class Prog:
         r = s.r; w = r.choice([1, 2, 2, 4, 4]); ins = r.random() < 0.55; df = r.random() < 0.12; pm = s.mode in (RING0, RING3); tf = r.random() < 0.05; i = s.op; s.op += 1
         n = r.choice([0, 1, 2, 3, r.randrange(1, 40), r.randrange(1, 40), r.randrange(40, 300), r.randrange(256 // w, 2048 // w + 1), r.choice([512, 1024, 2048, 4096, 8192]) // w, r.randrange(1, 9000) // w])
         if tf: n = min(n, 20)
-        a16 = r.random() < (0.25 if pm else 0.85); deny = s.cpl3 and not s.iopl3 and r.random() < 0.06; port = 0x180 if deny else 0x160; seg = None; sreg = None
-        big = NP * 4096; disk = s.mode == RING0 and r.random() < 0.5
+        a16 = r.random() < (0.4 if pm else 0.85); deny = s.cpl3 and not s.iopl3 and r.random() < 0.06; port = 0x180 if deny else 0x160; seg = None; sreg = None
+        big = NP * 4096; disk = s.mode == RING0 and r.random() < 0.5; wrap = a16 and not disk and not tf and r.random() < (0.5 if pm else 0.2)      # (16-bit addresses through 64 KB)
         if disk: w = r.choice([2, 4, 4]); df = tf = a16 = False; n = r.choice([128, 256, 256, 512, 1024, 2048, r.randrange(128, 2049)])
         elif pm and (a16 or r.random() < 0.45): sreg = r.randrange(8); seg = s.desc[sreg]
+        if wrap and pm:
+            c = [i for i, d in enumerate(s.desc) if d[2] > 0xFFFF and (d[0] == 0 or d[0] == 1 and not ins)]; sreg = r.choice(c); seg = s.desc[sreg]
         if not pm: para = (s.wb >> 4) + r.randrange(0, (NP - 17) * 256); seg = (0, para << 4, 0xFFFF, 0)
         # start: often at a page or line boundary, often aligned
         lo, hi = (s.wb, s.wb + big) if seg is None else (seg[1], min(s.wb + big, seg[1] + 0x10000))
@@ -72,8 +75,9 @@ class Prog:
         elif k < 0.33 and seg: lin = seg[1] + min(seg[2], 0xFFFF) - r.choice([0, 1, 3, 7, r.randrange(1, 600)])
         else: lin = r.randrange(lo, hi) // al * al
         if disk: lin = r.randrange(lo, hi - n * w, r.choice([w, w, 4, 16, 512]))       # (kernel buffers and locked pages of a program: at any element)
+        if wrap: m = r.choice([1, 2, 3, r.randrange(1, 40), r.randrange(1, 400)]); n = m + r.choice([1, 2, r.randrange(1, 40), r.randrange(1, 400)]); lin = seg[1] + ((m - 1) * w if df else 0x10000 - m * w)
         lin = max(lo, min(lin, hi - w)); base = 0 if seg is None else seg[1]; off = lin - base
-        if seg is None or (seg[0] == 2 and seg[3]) or seg[2] > 0xFFFF or not a16:           # stay inside the window: no wrap
+        if not wrap and (seg is None or (seg[0] == 2 and seg[3]) or seg[2] > 0xFFFF or not a16):           # stay inside the window: no wrap
             room = (lin - lo) // w + 1 if df else (s.wb + big - lin) // w
             if seg is not None: room = min(room, (off // w + 1) if df else (0x10000 + 64 - off) // w)
             n = min(n, max(0, room))
@@ -86,6 +90,9 @@ class Prog:
             x = base + off + (n - 1) * (-w if df else w); a, b = min(base + off, x), max(base + off, x) + w - 1; pool = [p for p in range(NP) if a - s.wb >> 12 <= p <= b - s.wb >> 12]
             if not n or not pool or r.random() < 0.25: pool = list(range(NP))
             for p in r.sample(pool, min(len(pool), r.randrange(1, 6))): st = r.choice([NP_, NP_, RO] + ([SU] if s.cpl3 else [])); s.page[p] = st; attr.append((p, st))
+        if disk and ins and not s.wp and r.random() < 0.6:                                      # a read-only page that the supervisor may write
+            p = r.randrange(lin - s.wb >> 12, (lin + n * w - 1 - s.wb >> 12) + 1)
+            if s.page[p] == OK: s.page[p] = RO; attr.append((p, RO))
         # the model
         left = n; o = off; step = -w if df else w; m16 = lambda x: x & 0xFFFF if a16 else x; gp = False
         if deny and n: s.log.append((13, 0, 0, left)); gp = True
@@ -98,6 +105,7 @@ class Prog:
                 for b in range(w): s.mem[A[b]] = v >> 8 * b & 255
             else:
                 v = sum(s.mem[A[b]] << 8 * b for b in range(w)); s.sum = ((s.sum << 5 | s.sum >> 27) & M32) ^ (v + w & M32); s.wn += 1
+            s.wraps += a16 and not df and not tf and o + step > 0xFFFF and seg[2] > 0xFFFF and (base + o + w) & 0xFFF != 0 and (base + o) % w == 0      # (only rio_wrap_c keeps a block from going on behind 64 KB)
             o = m16(o + step); left -= 1; s.nel += 1
         e_ptr = (ptr & ~0xFFFF | o & 0xFFFF) if a16 else o & M32; e_cx = cx & ~0xFFFF | left if a16 else left
         # the code
@@ -398,7 +406,7 @@ def run(a):
     st = re.search(r'STATUS=(\w+) CYCLES=(\d+)', o)
     if not st or st[1] != 'HALT': return seed, s.mode, 'no clean end: ' + ' '.join(l for l in o.split('\n') if re.search('STATUS|DEADLOCK|ERROR|atal|REGS', l))[:400], {}
     ms = re.findall(r'^MEM \w+:(.*)$', o, re.M); low, win = (bytes.fromhex(x) for x in ms); v = lambda x: int.from_bytes(low[x - LOG:x - LOG + 4], 'little')
-    n = v(0xE034); log = [tuple(v(LOG + 16 * i + 4 * j) for j in range(4)) for i in range(min(n, 1500))]; info = dict(cycles=int(st[2]), irqs=v(0xE028), checks=v(0xE02C), dbs=v(0xE038), faults=n, elements=s.nel, ops=s.op, wp0=s.wp0)
+    n = v(0xE034); log = [tuple(v(LOG + 16 * i + 4 * j) for j in range(4)) for i in range(min(n, 1500))]; info = dict(cycles=int(st[2]), irqs=v(0xE028), checks=v(0xE02C), dbs=v(0xE038), faults=n, elements=s.nel, ops=s.op, wp0=s.wp0, wraps=s.wraps)
     d = re.search(r'DMA n=(\d+) bad=(\d+) maxwait=(\d+)', o)
     if d: info['dma'] = int(d[1]); info['dmawait'] = int(d[3])
     if v(0xE03C) != 0x600D600D: return seed, s.mode, f"the program found an error: {v(0xE03C):08x}, " + ' '.join(l for l in o.split('\n') if 'REGS' in l) + f" at {v(0xE01C):x}, {n} faults", info
@@ -418,4 +426,7 @@ if __name__ == '__main__':
             for k, x in info.items(): T[k] = max(T.get(k, 0), x) if k == 'dmawait' else T.get(k, 0) + x
             if e: bad += 1; print(f'  FAIL seed {seed} mode {mode}: {e}', flush=True) if bad <= 12 else None
             elif a.v: print(f'  ok   seed {seed} mode {mode} {info}', flush=True)
+    if a.seeds >= 40 and a.mode is None:                                                          # (both come some 20 times and more in 40 programs)
+        for k, x in (('wraps', 'block through 64 KB'), ('wp0', 'write to a read-only page with CR0.WP = 0')):
+            if not T.get(k): bad += 1; print(f'  FAIL no {x} in all these programs')
     print(f"=== REP INS / OUTS: {a.seeds - bad}/{a.seeds} programs right; " + ', '.join(f'{v:,} {k}' for k, v in T.items()) + ' ==='); sys.exit(bad != 0)
