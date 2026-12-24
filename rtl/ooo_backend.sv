@@ -110,28 +110,41 @@ module iq_wait_ctl #(
   logic [PB-1:0] head_q;
   logic [AW:0]   lvl_q;
   wire           many = (lvl_q > (AW+1)'(1));
-  wire  [1:0]    n    = (cnt == 2'd0) ? 2'd0 : cum[cnt - 2'd1];
   wire  [PB-1:0] back = fl_pos - head_q; // what stays after a flush; negative: nothing
+  // Next state for 0..3 accepted lanes. Their number is the last signal of the dispatch to come: it only selects.
   // Entries for the direct way in the next clock: the free ones without the one that somebody takes out of the room now and the one for the next in the room
-  // (at least 1..6: ge), less what comes in this clock (known late: it only selects)
-  logic [6:1]    ge;
-  logic [1:0]    less;
-  logic          wait_n;                 // somebody will wait in the next clock
-  logic [2:0]    dc;                     // at least 1, 2, 3 for dispatch
+  // (at least 1..6: ge), less what comes in this clock
+  typedef struct packed {
+    logic       push;
+    logic       some;
+    logic       direct;
+    logic [1:0] cap;
+  } next_t;
+  logic [6:1] ge;
+  (* keep = "true" *) next_t nx [0:3];
+  next_t      nxt;
   always_comb begin
     for (int i = 1; i < 7; i++) ge[i] = free >= (4'(i) + {3'd0, some} + {3'd0, many});
-    push   = !direct && (n != 2'd0);
-    wait_n = many || push || (some && (free == 4'd0));
-    less   = direct ? n : {1'b0, push && !many};
-    for (int i = 0; i < 3; i++) begin
-      case (less)
-        2'd0:    dc[i] = ge[i + 1];
-        2'd1:    dc[i] = ge[i + 2];
-        2'd2:    dc[i] = ge[i + 3];
-        default: dc[i] = ge[i + 4];
-      endcase
+    for (int j = 0; j < 4; j++) begin
+      logic [1:0] n, less;
+      logic [2:0] dc;                    // at least 1, 2, 3 for dispatch
+      n             = (j == 0) ? 2'd0 : cum[(j == 0) ? 0 : j - 1];
+      nx[j].push    = !direct && (n != 2'd0);
+      nx[j].some    = many || nx[j].push || (some && (free == 4'd0));
+      less          = direct ? n : {1'b0, nx[j].push && !many};
+      for (int i = 0; i < 3; i++)
+        case (less)
+          2'd0:    dc[i] = ge[i + 1];
+          2'd1:    dc[i] = ge[i + 2];
+          2'd2:    dc[i] = ge[i + 3];
+          default: dc[i] = ge[i + 4];
+        endcase
+      nx[j].direct  = dc[0];
+      nx[j].cap     = (dc[2] && !nx[j].some) ? 2'd3 : dc[1] ? 2'd2 : {1'b0, dc[0] || (lvl_q < (AW+1)'((1 << AW) - 1))};
     end
+    nxt = nx[cnt];
   end
+  assign push = nxt.push;
   assign xfer = some && (free != 4'd0) && !fl;
   assign ra   = head_q[AW-1:0];
   always_ff @(posedge clk) begin
@@ -152,13 +165,13 @@ module iq_wait_ctl #(
       if (push) pos    <= pos + 1'b1;
       if (xfer) head_q <= head_q + 1'b1;
       lvl_q  <= lvl_q + (AW+1)'(push) - (AW+1)'(xfer);
-      some   <= wait_n;
-      direct <= dc[0];
-      cap    <= (dc[2] && !wait_n) ? 2'd3 : dc[1] ? 2'd2 : {1'b0, dc[0] || (lvl_q < (AW+1)'((1 << AW) - 1))};
+      some   <= nxt.some;
+      direct <= nxt.direct;
+      cap    <= nxt.cap;
     end
 `ifdef SIMULATION
     if (!rst) begin
-      if (n > cap)                                   $fatal(1, "waiting room: %0d micro-ops come, %0d may", n, cap);
+      if ((cnt != 2'd0) && (cum[cnt - 2'd1] > cap))  $fatal(1, "waiting room: %0d micro-ops come, %0d may", cum[cnt - 2'd1], cap);
       if (direct && ({2'd0, cap} + {3'd0, some} > free)) $fatal(1, "waiting room: %0d direct, somebody waits: %b, %0d free entries", cap, some, free);
       if (some != (lvl_q != '0))                     $fatal(1, "waiting room: level %0d, somebody waits: %b", lvl_q, some);
       if (pos != (head_q + PB'(lvl_q)))              $fatal(1, "waiting room: level %0d, positions %0d and %0d", lvl_q, head_q, pos);
