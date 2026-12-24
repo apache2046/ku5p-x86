@@ -90,7 +90,7 @@ assign ob_empty = outputbuffer_idle && keyb_fifo_empty && mouse_fifo_empty && vk
 always @(posedge clk) begin
     if(rst_n == 1'b0)                             vk_st <= 2'd0;
     else if(vk_take)                              vk_st <= 2'd1;
-    else if(vk_st == 2'd1)                        vk_st <= 2'd2;
+    else if(vk_st == 2'd1 && ~(cmd_self_test))    vk_st <= 2'd2;          // (the 55h of the self-test comes first)
     else if(vk_st == 2'd2 && ~(ps2_kb_reply_done)) vk_st <= 2'd0;
 end
 // A command for them: taken at once
@@ -262,7 +262,7 @@ end
 // IRQ is asserted when keyboard data is available and interrupts are enabled
 // IRQ is cleared when data is read
 always @(posedge clk) begin
-    if(rst_n == 1'b0)                                                                                       irq_keyb <= 1'b0;
+    if(rst_n == 1'b0 || cmd_self_test)                                                                      irq_keyb <= 1'b0;
     else if(io_read_valid && io_address[2:0] == 3'd0 && status_outputbufferfull && ~(status_mousebufferfull))    irq_keyb <= 1'b0;
     else if(allow_irq_keyb && status_outputbufferfull && ~(status_mousebufferfull))                         irq_keyb <= 1'b1;
 end
@@ -271,7 +271,7 @@ end
 // IRQ is asserted when mouse data is available and interrupts are enabled
 // IRQ is cleared when data is read
 always @(posedge clk) begin
-    if(rst_n == 1'b0)                                                           irq_mouse <= 1'b0;
+    if(rst_n == 1'b0 || cmd_self_test)                                          irq_mouse <= 1'b0;
     else if(io_read_valid && io_address[2:0] == 3'd0 && status_mousebufferfull) irq_mouse <= 1'b0;
     else if(allow_irq_mouse && status_mousebufferfull)                          irq_mouse <= 1'b1;
 end
@@ -282,7 +282,7 @@ wire outputbuffer_idle = ~(status_mousebufferfull) && ~(status_outputbufferfull)
 // Mouse buffer full flag (mouse data takes priority over keyboard)
 reg status_mousebufferfull;
 always @(posedge clk) begin
-    if(rst_n == 1'b0)                                   status_mousebufferfull <= 1'b0;
+    if(rst_n == 1'b0 || cmd_self_test)                  status_mousebufferfull <= 1'b0;  // (the self-test empties the FIFOs: the byte that was offered is gone, too)
     else if(io_read_valid && io_address[2:0] == 3'd0)   status_mousebufferfull <= 1'b0;  // Clear on read
     else if(outputbuffer_idle && ~(mouse_fifo_empty))   status_mousebufferfull <= 1'b1;  // Set when mouse data available
 end
@@ -290,7 +290,7 @@ end
 // Output buffer full flag (either keyboard or mouse data available)
 reg status_outputbufferfull;
 always @(posedge clk) begin
-    if(rst_n == 1'b0)                                                           status_outputbufferfull <= 1'b0;
+    if(rst_n == 1'b0 || cmd_self_test)                                          status_outputbufferfull <= 1'b0;
     else if(io_read_valid && io_address[2:0] == 3'd0)                           status_outputbufferfull <= 1'b0;  // Clear on read
     else if(outputbuffer_idle && (~(mouse_fifo_empty) || ~(keyb_fifo_empty)))   status_outputbufferfull <= 1'b1;  // Set when any data available
 end
