@@ -1409,6 +1409,9 @@ module lsu (
       // A part of a load that is not the last one: kept whether it hits or not. s1_final_raw changes only the doubleword of this part, and a part that has
       // missed is read again before the next one, so the late hit of the L1D does not have to reach 96 clock enables.
       if (s1_valid && (s1_beat != s1_max_beat)) mb_accum <= s1_final_raw;
+`ifdef SIMULATION
+      if (s1_valid && (s1_beat != s1_max_beat) && mb_active && (mb_lq_idx != s1_lq_idx)) $fatal(1, "lsu: parts of two loads are collected at the same time");
+`endif
 
       // 2. Complete S1 Load -> Latch S2 Integer WB (only reset 1-bit valid -> kills /R fanout!)
       s2_ld_wb_q.valid <= 1'b0;
