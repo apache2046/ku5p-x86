@@ -33,6 +33,11 @@ module pc_s3_pci_bridge #(
   output logic        ack,
   output logic [31:0] rdata,
 
+  // IDE controller 0:1.1 (pc_piix_ide.sv): place of its bus master registers, for the decoder of the ports; interrupts of the channels
+  output logic        bm_en,
+  output logic [11:0] bm_base,
+  input  logic [1:0]  ide_irq,
+
   // Posted LFB writes straight from the CPU store queue (no handshake; the CPU only posts while lfb_rdy)
   output logic        lfb_en,      // LFB window mapped & linear 8/16 bpp fast mode active
   output logic [11:0] lfb_tag,     // paddr[31:20] of the window (S3_MB = 4: only [31:22] count)
@@ -109,6 +114,7 @@ module pc_s3_pci_bridge #(
   wire        sel_hb   = pci_en && (pci_bus == 8'd0) && (pci_dev == 5'd0) && (pci_fn == 3'd0);
   wire        sel_isa  = pci_en && (pci_bus == 8'd0) && (pci_dev == 5'd1) && (pci_fn == 3'd0);
   wire        sel_s3   = pci_en && (pci_bus == 8'd0) && (pci_dev == 5'd2) && (pci_fn == 3'd0);
+  wire        sel_ide  = pci_en && (pci_bus == 8'd0) && (pci_dev == 5'd1) && (pci_fn == 3'd1);
 
   function automatic logic [7:0] read_hb_cfg(input logic [7:0] reg_a);
     case (reg_a)
@@ -192,6 +198,11 @@ module pc_s3_pci_bridge #(
   wire        is_cfc_port = (cur_io_port[15:2] == 14'h033F); // 0x0CFC..0x0CFF
   wire        is_vga_port = (cur_io_port >= 16'h03B0) && (cur_io_port <= 16'h03DF);
   wire [7:0]  cur_cfg_reg = {pci_cfg_addr_q[7:2], cur_io_port[1:0]};
+  wire        is_bm_port  = bm_en && (cur_io_port[15:4] == bm_base);
+
+  logic [7:0] ide_cfg_q, ide_bm_q;
+  pc_piix_ide u_ide (.clk, .rst, .cfg_we((st_q == ST_BYTE_LOOP) && q_is_io && is_cfc_port && sel_ide && q_we), .cfg_a(cur_cfg_reg), .cfg_d(cur_io_wbyte), .cfg_q(ide_cfg_q),
+    .bm_en, .bm_base, .bm_we((st_q == ST_BYTE_LOOP) && q_is_io && is_bm_port && q_we), .bm_a(cur_io_port[3:0]), .bm_d(cur_io_wbyte), .bm_q(ide_bm_q), .irq(ide_irq));
 
   // S3 Trio64V+ Engine I/O port or MMIO dword alignment
   // For S3 Engine I/O ports (is_io=1, not CF8/CFC/3B0-3DF):
@@ -372,7 +383,7 @@ module pc_s3_pci_bridge #(
         end
 
         ST_DISPATCH: begin
-          if (q_is_io && (is_cf8_port || is_cfc_port || is_vga_port)) begin
+          if (q_is_io && (is_cf8_port || is_cfc_port || is_vga_port || is_bm_port)) begin
             st_q <= ST_BYTE_LOOP;
           end else if (!q_is_io && s3_rom_hit) begin
             st_q <= ST_ROM_WAIT;
@@ -403,12 +414,14 @@ module pc_s3_pci_bridge #(
             end else begin
               byte_idx_q <= byte_idx_q + 2'd1;
             end
-          end else if (is_cfc_port) begin
+          end else if (is_cfc_port || is_bm_port) begin
             logic [7:0] cfg_b;
-            cfg_b = sel_hb  ? read_hb_cfg(cur_cfg_reg)  :
+            cfg_b = is_bm_port ? ide_bm_q :
+                    sel_hb  ? read_hb_cfg(cur_cfg_reg)  :
+                    sel_ide ? ide_cfg_q                 :
                     sel_isa ? read_isa_cfg(cur_cfg_reg) :
                     sel_s3  ? s3_cfg_q                  : 8'hFF;
-            if (q_we) begin
+            if (q_we && is_cfc_port) begin
               if (sel_hb) begin
                 if (cur_cfg_reg == 8'h04) hb_cmd_q <= cur_io_wbyte;
                 if (cur_cfg_reg >= 8'h59 && cur_cfg_reg <= 8'h5F) begin
@@ -420,8 +433,8 @@ module pc_s3_pci_bridge #(
                 if (cur_cfg_reg >= 8'h60 && cur_cfg_reg <= 8'h63)
                   isa_pirq_q[cur_cfg_reg[1:0]] <= cur_io_wbyte;
               end
-              // Note: sel_s3 write happens directly via s3_cfg_wr_cpu!
-            end else begin
+              // Note: sel_s3 write happens directly via s3_cfg_wr_cpu! (sel_ide and the bus master registers: pc_piix_ide)
+            end else if (!q_we) begin
               acc_rdata_q[8*byte_idx_q +: 8] <= cfg_b;
             end
             if (byte_idx_q == byte_max_q) begin

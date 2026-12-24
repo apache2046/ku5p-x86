@@ -72,7 +72,7 @@ s3-accel-cmp:
 # Posted writes into the window at A0000h (all modes, banks, registers) against the same card with a handshake for every access
 win-post:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module top -Mdir soc/sim/win_post/obj_dir -o ../tb_win_post \
-		soc/sim/win_post/top.sv soc/vendor/s3/ega.sv soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_overlay.sv soc/vendor/s3/s3_trio64.sv soc/pc_s3_pci_bridge.sv soc/sim/win_post/tb.cpp > /dev/null
+		soc/sim/win_post/top.sv soc/vendor/s3/ega.sv soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_overlay.sv soc/vendor/s3/s3_trio64.sv soc/pc_piix_ide.sv soc/pc_s3_pci_bridge.sv soc/sim/win_post/tb.cpp > /dev/null
 	for s in 1 2 3 4; do soc/sim/win_post/tb_win_post 60 $$s & p="$$p $$!"; done; for q in $$p; do wait $$q || exit 1; done
 
 # The S3 with 4 MB (memory port, DDR4 bridge) against the 1 MB version (every clock of the raster) and an ideal drawing engine
@@ -146,7 +146,7 @@ link-4:
 	sim/tb_link 4 400 80
 # (single races, found by a review; the real PHY module at 1000 and 100 Mbit/s)
 link-5:
-	for t in ack wake late abort again reset look old; do sim/tb_link_rev $$t || exit 1; done
+	for t in ack wake late abort again reset look old disk; do sim/tb_link_rev $$t || exit 1; done
 	sim/tb_link_phy
 
 # Displayed columns of every Win98 S3 driver mode

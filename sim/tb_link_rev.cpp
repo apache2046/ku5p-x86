@@ -8,6 +8,7 @@
 //     again  the FPGA starts again (new bitstream, reset key) while the server goes on with the same disk
 //     reset  the shortest reset of the PC in every clock of a request (a check, no bug known)
 //     look   packets 42 and 43 (a check, no bug known)
+//     disk   another disk; pieces of the one before come late (a check of the rule)
 //     old    a piece the host read before a write, arriving after the sector's place was taken by others (a check of the rule, no bug known)
 // ============================================================================
 #include <array>
@@ -166,7 +167,14 @@ static int t_old() {
   std::printf("old: %d of 40 sectors with old data, %u pieces refused\n", bad, d->n_drop); std::printf(bad ? "old: BUG\n" : "old: ok\n"); return bad;
 }
 
+static int t_disk() {        // another disk: pieces of the one before that come late must not be taken, whatever number of writes they carry
+  const uint32_t a = 0xB000; int bad = 0; for (int i = 0; i < 5; i++) wr_now(0x9F00 + i, pattern(i)); until([] { return d->q_tail == d->q_head; }, 4 * RETRY); uint32_t before = h.id << 16; uint16_t n = h.next; std::vector<V> stale; for (int k = 0; k < 64; k++) stale.push_back(two(a + 2 * k));
+  h.id = 0x5A5A4321; h.img.clear(); h.tail = -1; for (int k = 0; k < 128; k++) h.img[a + k] = pattern(5000 + k); send(5, 0, 0, h.sectors, h.id); run(1500 * US);
+  for (int k = 0; k < 64; k++) { uint32_t l = a + 2 * k; send(6, k & 1, 0, l, before | (uint16_t)(n + 0x2000 * (k >> 1 & 7)), stale[k]); run(20 * US); if (rd_now(l) != img(l) || rd_now(l + 1) != img(l + 1)) bad++; }
+  std::printf("disk: %d of 64 pairs of sectors with the data of the disk before\n", bad); std::printf(bad ? "disk: BUG\n" : "disk: ok\n"); return bad;
+}
+
 int main(int argc, char** argv) {
   std::string w = argc > 1 ? argv[1] : ""; int n = argc > 2 ? atoi(argv[2]) : 400; if (argc > 3) rs ^= strtoull(argv[3], 0, 0) * 0xD1342543DE82EF95ULL; d = new Vlink_wrap; start();
-  int r = w == "ack" ? t_ack(n) : w == "wake" ? t_wake(n) : w == "late" ? t_late(n > 60 ? 60 : n) : w == "abort" ? t_abort() : w == "reset" ? t_reset() : w == "look" ? t_look() : w == "again" ? t_again() : w == "old" ? t_old() : (std::printf("ack | wake | late | abort | again | reset | look | old\n"), 2); return r ? 1 : 0;
+  int r = w == "ack" ? t_ack(n) : w == "wake" ? t_wake(n) : w == "late" ? t_late(n > 60 ? 60 : n) : w == "abort" ? t_abort() : w == "reset" ? t_reset() : w == "look" ? t_look() : w == "again" ? t_again() : w == "old" ? t_old() : w == "disk" ? t_disk() : (std::printf("ack | wake | late | abort | again | reset | look | old | disk\n"), 2); return r ? 1 : 0;
 }
