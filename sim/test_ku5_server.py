@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """test_ku5_server.py: tools/ku5_server.py against a model of the FPGA's side (UDP on this computer): sectors wanted and written, read-ahead, the whole image sent in advance, lost packets, the server killed and started again,
-the FPGA configured again, another disk, numbered input, both programs' files. Prints PASS for each part."""
-import json, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, time, urllib.request
+the FPGA configured again, another disk, numbered input, its memory read over HTTP, both programs' files. Prints PASS for each part."""
+import json, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); H = struct.Struct('<IBBHII'); M = 0x5035554B; R = random.Random(7); T = tempfile.mkdtemp(prefix='ku5srv'); W, V = 18652, 18653
 
 
 class Fpga:
     """the store as a dictionary of sectors, the write queue, the input counter"""
     def __init__(s, port):
-        s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.k.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20); s.k.bind(('127.0.0.1', port + 1)); s.k.settimeout(0.0005); s.host = ('127.0.0.1', port); s.loss = 0.0; s.reset()
+        s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.k.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20); s.k.bind(('127.0.0.1', port + 1)); s.k.settimeout(0.0005); s.host = ('127.0.0.1', port); s.loss = 0.0; s.ram = R.randbytes(4 << 20); s.n_look = 0; s.reset()
 
     def reset(s): s.mem = {}; s.id = 0; s.q = []; s.head = s.tail = 0; s.piece = s.miss = s.drop = 0; s.in_no = 0; s.input = []; s.size = 0; s.sent = 0; s.rd_no = 0
 
@@ -42,6 +42,7 @@ class Fpga:
                     n = seq - s.tail & 0xFFFF
                     if 0 < n <= s.head - s.tail: s.tail += n; s.q = s.q[n:]
             elif ty == 0x40: s.state()
+            elif ty == 0x42: a = (lba & ~15) * 32 % len(s.ram); s.n_look += 1; s.tx(0x43, 0, seq, lba, s.fl(), s.ram[a:a + 512])
             elif ty == 0x12:
                 if seq == (s.in_no + 1) & 0xFFFF: s.in_no = seq; s.input.append(d)
                 s.state()
@@ -72,7 +73,19 @@ def start(img, *a):
 def stop(p, sig=signal.SIGTERM): p.send_signal(sig); p.wait(5)
 
 
-def web(path, o=None): return urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{W}{path}', json.dumps(o).encode() if o is not None else None), timeout=5).read()
+def web(path, o=None, t=5): return urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{W}{path}', json.dumps(o).encode() if o is not None else None), timeout=t).read()
+
+
+def meanwhile(F, f):
+    """f() in a thread while the FPGA answers"""
+    r = []; t = threading.Thread(target=lambda: r.append(f())); t.start()
+    while t.is_alive(): F.poll(0.001)
+    return r[0]
+
+
+def code(path):
+    try: web(path, t=20); return 200
+    except urllib.error.HTTPError as e: return e.code
 
 
 def image(name, mb, seed):
@@ -132,6 +145,16 @@ def main():
     F.loss = 0; F.poll(0.1); keys = b''.join(d[8:8 + d[6]] for d in F.input); assert keys == bytes.fromhex('1c f0 1c 12 32 f0 32 f0 12 16 f0 16 15 f0 15'), keys.hex(); q = [struct.unpack('<hhbB', d[:6]) for d in F.input if d[5] & 0x80]
     assert (sum(a[0] for a in q), sum(a[1] for a in q), sum(a[2] for a in q)) == (X, Y, Z), 'movement'; b = [a[3] & 7 for a in q]; b = [x for i, x in enumerate(b) if i == 0 or x != b[i - 1]]; assert b == [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 0] or b == [0, 1, 2, 3, 0, 1, 2, 3, 0, 1], b
     v.settimeout(1); s(state=1); st = json.loads(v.recv(2048)); assert st['w'] == 800 and st['v'] == 2 and st['leds'] == 2; print(f'PASS input: {len(keys)} key bytes, {len(q)} mouse packets for 200 events, order and sums right with 20 % loss')
+    # the memory of the FPGA: whole, with 5 % loss, a small piece at the end of a megabyte, wrong questions, no answer at all; sectors are served while it is read
+    F.n_look = 0; t = time.monotonic(); d = meanwhile(F, lambda: web('/look?line=0&n=8192', t=60)); t = time.monotonic() - t; assert d == F.ram, 'memory'; n0 = F.n_look; F.loss = 0.05
+    d = meanwhile(F, lambda: web('/look?line=0x10000&n=2048', t=60)); F.loss = 0; assert d == F.ram[2 << 20:3 << 20], 'memory with loss'; n1 = F.n_look - n0
+    d = meanwhile(F, lambda: web('/look?line=65520&n=1')); assert d == F.ram[65520 * 32:65536 * 32]
+    r = []; th = threading.Thread(target=lambda: r.append(web('/look?line=0&n=4096', t=60))); th.start(); m = 0
+    while th.is_alive(): l = R.randrange(0, 24 * 2048); F.mem.pop(l, None); assert F.read(l) == base.get(l, sec(l)); m += 1
+    assert r[0] == F.ram[:2 << 20] and m, m
+    bad = [meanwhile(F, lambda q=q: code('/look?' + q)) for q in ('line=1&n=1', 'line=0&n=0', 'n=1', 'line=x', 'line=0&n=65537', 'line=0x3fffff0&n=2')]; assert bad == [400] * 6, bad
+    F.loss = 1.0; assert meanwhile(F, lambda: code('/look?line=0&n=4')) == 504; F.loss = 0
+    print(f'PASS memory: 4 MB in {t:.2f} s with {n0} questions, 1 MB with 5 % loss with {n1}, {m} sectors served meanwhile')
     # another disk
     b2 = T + '/b.img'; img2, _ = image(b2, 16, 2); F.write(700, b'y' * 512); stop(p); base[700] = b'y' * 512; p = start(b2, '--no-preload'); F.poll(0.5); assert not F.q and F.size == 16 * 2048
     for l in [R.randrange(0, 16 * 2048) for _ in range(60)]: assert F.read(l) == img2[512 * l:512 * l + 512]

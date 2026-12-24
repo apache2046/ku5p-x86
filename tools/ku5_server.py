@@ -10,6 +10,8 @@ Disk      The image file is only read. Sectors the PC writes go into the .cow fi
 Input     Key bytes and mouse movement in numbered packets, sent again until the FPGA has taken them: nothing is lost, nothing comes twice.
 Control   HTTP on 127.0.0.1:8652 (page with keyboard and mouse, /type /hotkey /mouse /move /click /hid /stat /state /screenshot.png), and single JSON
           datagrams on UDP 127.0.0.1:8653 for the window KU5View.
+Memory    GET /look?line=<number of a 32-byte line of the DDR4, a multiple of 16>&n=<1..65536>: n times 512 bytes. Line 0 is the PC's address 0 (128 MB), line 0x400000 the
+          video memory. Lines the processor has changed may still be in its caches (tools/lab/board/snap.py stops the PC for a correct picture).
 FPGA      protocol version 2 (soc/net/ku5_net.sv); bitstreams with version 1 (up to s29) are served, too, without the store and the numbered input.
 """
 import argparse, array, collections, errno, http.server, json, os, select, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
@@ -129,7 +131,7 @@ class Link:
         s.hot = array.array('I'); s.hot_new = []; s.hot_set = set()
         if hot and os.path.exists(hot): s.hot.frombytes(open(hot, 'rb').read()[:4 << 20]); s.hot_set = set(s.hot)
         # input: key bytes, mouse events [dx, dy, dz, buttons, may be added to]; the packet on its way (number, data, time)
-        s.keys = bytearray(); s.mouse = collections.deque(); s.air = None; s.in_no = None; s.btn = 0; s.in_ev = threading.Condition(s.lock); s.looks = {}
+        s.keys = bytearray(); s.mouse = collections.deque(); s.air = None; s.in_no = None; s.btn = 0; s.in_ev = threading.Condition(s.lock); s.job = None; s.job_lk = threading.Lock()
 
     def claim(s, b, rep):
         """the place of 64 KB number b in the memory of the FPGA (ku5_store.sv: 7 parts of 256 MB): True if these 64 KB have it, or may take it from others"""
@@ -188,7 +190,7 @@ class Link:
                 else: s.n_again += 1
         elif ty == STATE: s.state(seq, d[16:80])
         elif ty == CONSOLE: sys.stdout.write(d[16:16 + sub].decode('latin1')); sys.stdout.flush()
-        elif ty == LOOKED: s.looks[lba] = d[16:528]
+        elif ty == LOOKED and s.job: s.job.got(d)
 
     def v1(s, ty, seq, lba, d):
         """bitstreams with the old client: one block of 4 KB, one sector at a time"""
@@ -220,6 +222,7 @@ class Link:
     def fill(s):
         """one step: up to 32 KB; the time until the next one"""
         now = time.monotonic()
+        if s.job: return 0.0005                                                            # (its queue for packets is short)
         if s.n_seen is None or s.done or not s.preload: return 0.05
         if s.n_sent - s.n_seen > 0 and now - s.t_prog > 0.03: s.n_sent = s.n_seen                    # (some got lost)
         if s.n_sent - s.n_seen >= (48 if now - s.t_want < 0.03 else 160): return 0.0005
@@ -236,6 +239,15 @@ class Link:
             if 8 * b < s.disk.size: yield 8 * b, 8
         for p, n in s.disk.files():
             for i in range(0, n, 128): yield p + i, min(128, n - i)
+
+    # ---- reading its memory ----
+    def look(s, line, n):
+        """n times 512 bytes of the FPGA's memory from this line on; None if they do not come"""
+        with s.job_lk:
+            j = Look(line, n); s.job = j; s.wake()
+            while not j.ev.wait(0.5):
+                if time.monotonic() - j.t_got > 2: break
+            s.job = None; return j.buf if not j.left else None
 
     # ---- input ----
     def put_keys(s, b, wait=False):
@@ -310,12 +322,15 @@ class Link:
                     except OSError as e:
                         if e.errno not in NOROUTE + (errno.ECONNREFUSED,): say('[NET]', e)
                         break
+                    j = s.job
+                    if j and a == s.peer and len(d) == 528 and d[4] == LOOKED: j.got(d); j.t_got = now; continue
                     if len(d) >= 16 and d[:4] == b'KU5P':
                         if a != s.peer and a[0] in (s.k.getsockname()[0], '127.0.0.1'): continue        # (not the FPGA)
                         if a != s.peer: s.peer = a; say('[NET] the FPGA is', a[0])
                         s.packet(d, a)
                 if s.ack: s.ack = False; s.send(WRITTEN, 0, s.next, 0, s.tag())
             s.pump(now); wait = s.fill()
+            if s.job: s.job.ask(s.k, s.peer, now)
             if now - t_info >= 0.25: t_info = now; s.send(INFO, 0, 0, s.disk.size, s.disk.id); s.send(ASK, 0, 0, 0, 0)
             if s.air: wait = min(wait, 0.004)
             if now - t_fl > 1: t_fl = now; s.disk.flush()
@@ -332,6 +347,36 @@ class Link:
     def close(s):
         s.run = False; s.wake(); time.sleep(0.05); s.k.close(); s.save_hot()
         if s.trace: s.trace.close()
+
+
+class Look:
+    """a piece of the FPGA's memory on its way: questions 42h, answers 43h. The FPGA keeps 16 packets in its queue and answers one in 5 us, so a flood of questions gets lost: the number on their way grows
+    slowly from 16 to 64 and is halved when something has not come within 5 ms. Asking twice does no harm. (got and ask run in the loop)"""
+    HEAD = HDR.pack(MAGIC, LOOK, 0, 0, 0, 0)[:8]
+
+    def __init__(s, line, n): s.line, s.n = line, n; s.buf = bytearray(512 * n); s.here = bytearray(n); s.left = n; s.next = 0; s.air = {}; s.again = []; s.win = 16.0; s.lost = 0; s.t_got = time.monotonic(); s.ev = threading.Event()
+
+    def got(s, d):
+        i = int.from_bytes(d[8:12], 'little') - s.line >> 4
+        if not 0 <= i < s.n or s.here[i] or len(d) < 528: return
+        s.buf[512 * i:512 * i + 512] = d[16:528]; s.here[i] = 1; s.left -= 1; s.air.pop(i, None)
+        if s.win < 64: s.win += 1 / s.win
+        if not s.left: s.ev.set()
+
+    def ask(s, k, peer, now):
+        a = s.air
+        if a and now - next(iter(a.values())) > 0.005:                                     # (they stand in the order in which they were sent)
+            late = [i for i, t in a.items() if now - t > 0.005]; s.again += late; s.lost += len(late); s.win = max(8.0, s.win / 2)
+            for i in late: del a[i]
+        for _ in range(int(s.win) - len(a)):
+            if s.again:
+                i = s.again.pop()
+                if s.here[i]: continue
+            elif s.next < s.n: i = s.next; s.next += 1
+            else: return
+            try: k.sendto(s.HEAD + (s.line + 16 * i).to_bytes(8, 'little'), peer)
+            except OSError: s.again.append(i); return
+            a[i] = now
 
 
 class Pc:
@@ -470,6 +515,13 @@ def web(pc, port):
             p = urllib.parse.urlsplit(s.path).path; l = pc.l
             if p == '/': s.out(PAGE.encode(), 'text/html; charset=utf-8')
             elif p == '/disk': q = urllib.parse.parse_qs(urllib.parse.urlsplit(s.path).query); s.out(l.disk.read(int(q['lba'][0]), min(16384, int(q['n'][0]))), 'application/octet-stream')
+            elif p == '/look':
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(s.path).query)
+                try: a, n = int(q['line'][0], 0), int(q.get('n', ['1'])[0], 0)
+                except (KeyError, ValueError): a = -1
+                if a < 0 or a % 16 or not 1 <= n <= 65536 or a + 16 * n > 1 << 26: return s.out({'error': 'line: a multiple of 16; n: 1 to 65536; not beyond 2 GB'}, code=400)
+                if l.ver != 2: return s.out({'error': 'no FPGA with the new link'}, code=503)
+                d = l.look(a, n); s.out({'error': 'no answer from the FPGA'}, code=504) if d is None else s.out(bytes(d), 'application/octet-stream')
             elif p == '/stat': t = l.st; s.out(dict(ver=l.ver, rd=t.get('rd', l.n_want * 8), wr=t.get('wr', l.n_write), dirty=l.disk.n))
             elif p == '/state': s.out(dict(l.ask() if l.ver == 2 else {}, ver=l.ver, want=l.n_want, sent=l.n_piece, writes=l.n_write, twice=l.n_again, filled=l.done, x=pc.p))
             elif p == '/screenshot.png':
