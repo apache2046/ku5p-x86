@@ -41,6 +41,7 @@ module fetch_decode #(
   input  logic                             sys_mode_in, // 1=enforce CS limit faults
   input  logic                             fpu_trap_nm, // CR0.EM || CR0.TS -> #NM on x87 D8..DF
   input  logic                             fpu_trap_fwait, // CR0.TS && CR0.MP -> #NM on FWAIT (9B)
+  input  logic                             mmx_ud,         // CR0.EM -> #UD on MMX instructions
   input  logic                             vm_mode,     // 1=V86 mode (PUSHF/POPF check IOPL)
   input  logic                             tf_mode,     // EFLAGS.TF: one instruction at a time (nothing fused)
   input  logic                             tsc_trap,    // 1=CR0.PE && CR4.TSD && CPL!=0 (RDTSC #GP)
@@ -194,6 +195,10 @@ module fetch_decode #(
       ib_pseg[i] = byte_seg_pfx(ibuf_b[i]);
     end
   end
+  // Instructions for slot 0 only, by one of their first three bytes: 16-bit addresses (67) and what is checked beside the decoder (see d2_alt)
+  logic [6:1]       ib_only0;
+  always_comb for (int i = 1; i <= 6; i++) ib_only0[i] = ibuf_b[i] inside {8'h67, 8'hF0, 8'hF1};
+  wire  [1:0]       ib_pf0 = {ibuf_b[1] == 8'hF0, ibuf_b[0] == 8'hF0};
   logic [5:0]       ibuf_cnt;      // 0..32 valid contiguous bytes in ibuf[0..ibuf_cnt-1]
   (* extract_enable = "no" *) logic [31:0] ibuf_pc;   // PC of ibuf_b[0] (no enable: it would wait for the direction of the branch, see ibuf_pc_d_c)
   logic             ibuf_has_taken;// 1 -> last chunk in ibuf had pred_taken=1
@@ -209,6 +214,8 @@ module fetch_decode #(
     logic        hot;
   } pfx_acc_t;
   pfx_acc_t         d1_pfx_acc_q;
+  logic             d1_lock_q;     // LOCK is among the prefixes taken out before (this and the next mean something only with d1_pfx_acc_q.active)
+  logic [2:0]       d1_pk_q;       // how many times two prefixes were taken out; 7: at least
   cm_store_t        cm [0:3];
   logic [1:0]       cm_head, cm_tail;
   logic [2:0]       cm_cnt;
@@ -329,6 +336,7 @@ module fetch_decode #(
   logic               f1_alt_go_c, f1_alt_bad_c, uc_f1_stale;
   logic [UC_BITS-3:0] f1_set_nx_c;             // f1_set_early_c as if the L1I had no miss
   logic               f1_miss_c;               // it has one: the fetch goes back
+  logic               f1_go_uc_c, f1_go_nx_c;  // the fetch goes on: next line of the micro-op cache / sequential address
   uop_cache #(.UC_BITS(UC_BITS), .GEN_W(UC_GEN_W)) u_uc (
     .clk           (clk),
     .rst           (rst),
@@ -553,6 +561,9 @@ module fetch_decode #(
   // D2b Pipeline Register (completely breaks u_bpu & u_dec0 -> uq[0:15] & uc_b paths!)
   dec_uop_t            d3_u [0:3];
   logic [2:0]          d3_n;
+  // Found out beside the decoder: the instruction in slot 0 is not what the decoder makes of it. Its first uop is replaced in D2b, the others never retire.
+  typedef enum logic [1:0] {ALT_NO, ALT_INT1, ALT_UD, ALT_GP} alt_t;
+  alt_t                d3_alt_q;
   logic                d3_br_valid;
   logic                d3_bpu_tkn;
   logic [31:0]         d3_bpu_tgt;
@@ -722,6 +733,40 @@ module fetch_decode #(
     .df_flag(df_flag), .fpu_trap_nm(fe_fpu_nm_q), .fpu_trap_fwait(fe_fpu_fw_q),
     .vm_mode(1'b0), .tsc_trap(1'b0), .mx_pipe1(1'b0), .u(d2_u1), .u_cnt(d2_n1)
   );
+
+  // D2 has no time left behind the decoders: the exceptions below are decided from the bytes, in parallel, and take effect one stage later (d3_alt_q).
+  // INT1 (F1): the decoder makes a NOP of it. LOCK: allowed in front of a read-modify-write of memory by ADD OR ADC SBB AND SUB XOR, INC DEC NOT NEG, XCHG XADD CMPXCHG
+  // CMPXCHG8B, BTS BTR BTC, else #UD; the decoder does not see it (each of these is atomic anyway).
+  // MMX instructions with CR0.EM = 1: #UD (the decoder makes #NM of them); all of 0F 6x, 7x, Dx, Ex and Fx are MMX or undefined.
+  // More than 15 bytes: #GP. That takes three prefixes, so two of them were taken out alone (d1_peel) and there is no slot 1; behind the seventh time there are at least two bytes.
+  function automatic logic lock_ok(input logic i0f, input logic [7:0] o, input logic [7:0] m);
+    logic x;
+    if (i0f)
+      case (o)
+        8'hAB, 8'hB0, 8'hB1, 8'hB3, 8'hBB, 8'hC0, 8'hC1: x = 1'b1;
+        8'hBA:   x = m[5] && (m[4:3] != 2'd0);
+        8'hC7:   x = (m[5:3] == 3'd1);
+        default: x = 1'b0;
+      endcase
+    else
+      case (o)
+        8'h00, 8'h01, 8'h08, 8'h09, 8'h10, 8'h11, 8'h18, 8'h19, 8'h20, 8'h21, 8'h28, 8'h29, 8'h30, 8'h31, 8'h86, 8'h87: x = 1'b1;
+        8'h80, 8'h81, 8'h82, 8'h83: x = (m[5:3] != 3'd7);
+        8'hF6, 8'hF7: x = (m[5:4] == 2'd1);
+        8'hFE, 8'hFF: x = (m[5:4] == 2'd0);
+        default: x = 1'b0;
+      endcase
+    return x && (m[7:6] != 2'b11);
+  endfunction
+  logic       d2_lock_q;
+  logic [2:0] d2_pk_q;
+  wire        d2_long  = (&d2_pk_q) || ({1'b0, d2_pk_q, 1'b0} + d2_br.consumed > 5'd15);
+  wire        d2_int1  = !d2_p0.is_0f && (d2_p0.op == 8'hF1);
+  logic       fe_mmx_ud_q;
+  always_ff @(posedge clk) fe_mmx_ud_q <= mmx_ud;
+  wire        d2_mmx_ud = fe_mmx_ud_q && d2_p0.is_0f && (d2_p0.op[7:4] inside {4'h6, 4'h7, 4'hD, 4'hE, 4'hF});
+  wire        d2_ud    = (d2_lock_q && !lock_ok(d2_p0.is_0f, d2_p0.op, d2_p0.modrm)) || d2_mmx_ud;
+  wire        d2_alt   = d2_int1 || d2_ud || d2_long;
 
   dec_uop_t   d2_push_u [0:3];
   logic [2:0] d2_push_n;
@@ -1029,6 +1074,11 @@ module fetch_decode #(
         end
       end
     end
+    if (d3_alt_q != ALT_NO) begin
+      d3_push_u[0]             = mk_rep_base((d3_alt_q == ALT_INT1) ? UOP_SYS_OP : UOP_FAULT, FU_SYS, d3_u[0].pc, d3_u[0].next_pc);
+      d3_push_u[0].imm         = (d3_alt_q == ALT_INT1) ? {16'd1, 3'b101, 7'd0, SYS_INT_SW} : {27'd0, (d3_alt_q == ALT_GP) ? EXC_GP : EXC_UD};         // vector 1; bit 15: as INT3, no look at the IOPL
+      d3_push_u[0].is_last_uop = 1'b1;
+    end
     // Gate DFE off in sys_mode so #PF/#GP/#SS/#DE and external IRQ frames ALWAYS capture precise EFLAGS!
     if (d3_from_dec && !sys_mode) begin
       for (int k = 3; k >= 0; k--) begin
@@ -1135,7 +1185,8 @@ module fetch_decode #(
       assign s1_dpos_a[g]  = 4'(g) + s1_ado_a[g];
       assign s1_ipos_a[g]  = 4'(g) + s1_aio_a[g];
       // Disable Slot 1 pairing on 16-bit CS, 0x67 addr16, 3+ prefixes, or branches (zero extra LUTs!)
-      assign s1_pair_ok[g] = fe_cs_d_q && !d1_pfx_acc_q.active && !s1_p67_a[g] &&
+      wire   s1_only0      = ib_only0[g] || (ibuf_pa[g] && (ib_only0[g+1] || (ibuf_pa[g+1] && ib_only0[g+2])));
+      assign s1_pair_ok[g] = fe_cs_d_q && !d1_pfx_acc_q.active && !s1_only0 &&
                              !(ibuf_pa[g] && ibuf_pa[g+1] && ibuf_pa[g+2]) &&
                              !s1_ser_a[g] && !s1_br_a[g] && (s1_tot_a[g] <= 5'd15) &&
                              (ibuf_cnt >= {1'b0, s1_tot_a[g]});
@@ -1617,8 +1668,8 @@ module fetch_decode #(
         ibuf_pc_early_c = ((ibuf_pop_cnt != 2'd0) && (ibuf_cnt == 6'd0)) ? fh.pc : ibuf_pc_adv_c;
     end
   end
-  wire         f1_go_uc_c  = uc_f1_raw_req && !d2_false_redir_c;
-  wire         f1_go_nx_c  = !rst && !redirect_valid && !d2_false_redir_c && !uc_f1_stale && !l1i_refill_busy && if_tlb_ok &&
+  assign       f1_go_uc_c  = uc_f1_raw_req && !d2_false_redir_c;
+  assign       f1_go_nx_c  = !rst && !redirect_valid && !d2_false_redir_c && !uc_f1_stale && !l1i_refill_busy && if_tlb_ok &&
                              (uc_mode_q ? !uc_f1_hit_eff : (!dec_want_uc && (fb_cnt < 3'd3) && ((fb_cnt + {2'b0, f2_meta_valid}) < 3'd4)));
   assign       f1_miss_c   = !rst && !redirect_valid && !d2_false_redir_c && !uc_mode_q && l1i_f2_valid && f2_meta_valid && !l1i_f2_hit;
 `ifdef SIMULATION
@@ -1746,6 +1797,7 @@ module fetch_decode #(
       d3_from_dec          <= 1'b0;
       mx_pipe1_q <= 1'b0;
       d3_cache_ok          <= 1'b0;
+      d3_alt_q             <= ALT_NO;
       d3_start_pc          <= 32'd0;
       d3_end_pc            <= 32'd0;
       d3_br_cond           <= 1'b0;
@@ -1840,6 +1892,7 @@ module fetch_decode #(
         d3_bpu_tgt  <= bpu_d_pred_target;
         d3_bpu_tag  <= bpu_d_br_tag;
         d3_from_dec <= 1'b0;
+        d3_alt_q    <= ALT_NO;
       end else if (!d3_stall) begin
         logic        d2_df_str;
         d2_df_str  = !d2_p0.is_0f && (d2_p0.op inside {8'hA4, 8'hA5, 8'hAA, 8'hAB});
@@ -1850,6 +1903,7 @@ module fetch_decode #(
             else if (d2_push_u[k].op inside {UOP_MMX_M, UOP_FP_PACK})     mx_pipe1_q <= 1'b0;
           end
         d3_n        <= d2_push_n;
+        d3_alt_q    <= (!d2_p0.valid || d2_p0_cs_flt) ? ALT_NO : d2_long ? ALT_GP : d2_ud ? ALT_UD : d2_int1 ? ALT_INT1 : ALT_NO;
         d3_br_valid <= d2_br.br_valid;
         d3_bpu_tkn  <= eff_bpu_tkn;
         d3_bpu_tgt  <= eff_bpu_tgt;
@@ -1857,7 +1911,7 @@ module fetch_decode #(
         d3_from_dec <= d2_p0.valid;
         d3_cache_ok <= d2_p0.valid && !d2_emit_hi && !d2_needs_hi &&
                        !d2_is_ucode && !d2_df_str && !d2_no_uc_q && !uc_inval_any &&
-                       !d2_p0.pfx_rep && !d2_p0.pfx_f2 && !d2_br.false_ftb_trunc;
+                       !d2_p0.pfx_rep && !d2_p0.pfx_f2 && !d2_br.false_ftb_trunc && !d2_alt;
         d3_hot_q    <= d2_hot_c;
         d3_start_pc <= d2_p0.pc;
         d3_end_pc   <= d2_p1.valid ? d2_p1.next_pc : d2_p0.next_pc;
@@ -2082,6 +2136,8 @@ module fetch_decode #(
         d2_p0.valid        <= !d2_redirect && d1_v0;
         d2_no_uc_q         <= (!d2_redirect && d1_v0) ? (uc_inval_any || ibuf_no_uc_q) : 1'b0;
         d2_pfx_hot_q       <= d1_pfx_acc_q.hot;
+        d2_lock_q          <= (d1_pfx_acc_q.active && d1_lock_q) || ib_pf0[0] || (ibuf_pa[0] && ib_pf0[1]);
+        d2_pk_q            <= d1_pfx_acc_q.active ? d1_pk_q : 3'd0;
         d2_p0.pc           <= d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc;
         d2_p0.next_pc      <= d1_pc0_next;
         d2_p0.pfx_66       <= s0_p66;
@@ -2346,6 +2402,11 @@ module fetch_decode #(
     // The address of an instruction whose prefixes are taken out alone. It is read only while 'active' is set, so it follows ibuf_pc until then and depends
     // on nothing else (this last assignment counts, not the zeros above: they made a reset of the predictor's late redirect).
     d1_pfx_acc_q.orig_pc <= d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc;
+  end
+
+  always_ff @(posedge clk) if (d1_peel_go) begin
+    d1_lock_q <= (d1_pfx_acc_q.active && d1_lock_q) || (|ib_pf0);
+    d1_pk_q   <= !d1_pfx_acc_q.active ? 3'd1 : (&d1_pk_q) ? 3'd7 : d1_pk_q + 3'd1;
   end
 
   // Dedicated reset-free 4-bank 1R1W LUTRAM write block for Uop Queue (`uq_b0..b3`) + 4-bank `uq_meta_b0..b3`

@@ -1623,6 +1623,10 @@ module lsu (
             s1_is_q64              <= 1'b0;
             s1_beat                <= mmio_ld_beat_q;
             s1_max_beat            <= mmio_ld_max_beat_q;
+            if (mmio_ld_beat_q != mmio_ld_max_beat_q) begin    // the next one is asked for now: no other load in between (its end would end the read, which would begin again)
+              mb_active <= 1'b1;
+              mb_lq_idx <= mmio_ld_lq_q;
+            end
             s1_is_fp               <= lq[mmio_ld_lq_q].is_fp;
             s1_width               <= lq[mmio_ld_lq_q].width;
             s1_cc                  <= lq[mmio_ld_lq_q].cc;

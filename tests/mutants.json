@@ -15,6 +15,186 @@
   ]
  },
  {
+  "name": "int1_is_nop",
+  "bug": "v6.4 to s28: F1h (INT1, ICEBP) did nothing instead of vector 1",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "wire        d2_int1  = !d2_p0.is_0f && (d2_p0.op == 8'hF1);",
+    "wire        d2_int1  = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "int1_from_the_uop_cache",
+  "bug": "an exception that is found beside the decoder (d3_alt_q) must not go into the micro-op cache, which has the uops of the decoder",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "!d2_br.false_ftb_trunc && !d2_alt;",
+    "!d2_br.false_ftb_trunc;"
+   ]
+  ]
+ },
+ {
+  "name": "int1_second_slot",
+  "bug": "only slot 0 has the check for INT1 and LOCK: such an instruction must not go into slot 1",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "&& !d1_pfx_acc_q.active && !s1_only0 &&",
+    "&& !d1_pfx_acc_q.active && !s1_p67_a[g] &&"
+   ]
+  ]
+ },
+ {
+  "name": "int1_looks_at_the_dpl",
+  "bug": "INT1 is delivered as a trap of the hardware: the DPL of the gate does not matter, the bit EXT is set",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "is_sw_int_q <= !(imm_q[15] && !imm16_q[1]);",
+    "is_sw_int_q <= 1'b1;"
+   ]
+  ]
+ },
+ {
+  "name": "lock_never_faults",
+  "bug": "v6.4 to s28: LOCK in front of an instruction that cannot be locked was ignored instead of #UD",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "(d2_lock_q && !lock_ok(d2_p0.is_0f, d2_p0.op, d2_p0.modrm)) || d2_mmx_ud;",
+    "d2_mmx_ud;"
+   ]
+  ]
+ },
+ {
+  "name": "lock_lost_with_the_first_prefixes",
+  "bug": "LOCK as one of the prefixes that are taken out before the instruction (three or more)",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "d2_lock_q          <= (d1_pfx_acc_q.active && d1_lock_q) || ib_pf0[0]",
+    "d2_lock_q          <= ib_pf0[0]"
+   ]
+  ]
+ },
+ {
+  "name": "lock_second_slot",
+  "bug": "LOCK must keep an instruction out of slot 1 and out of the hammocks, which do not look at it",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "ibuf_b[i] inside {8'h67, 8'hF0, 8'hF1};",
+    "ibuf_b[i] inside {8'h67, 8'hF1};"
+   ]
+  ]
+ },
+ {
+  "name": "no_limit_of_15_bytes",
+  "bug": "v6.4 to s28: instructions of more than 15 bytes were executed instead of #GP",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "wire        d2_long  = (&d2_pk_q) || ({1'b0, d2_pk_q, 1'b0} + d2_br.consumed > 5'd15);",
+    "wire        d2_long  = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "limit_of_16_bytes",
+  "bug": "the limit is 15 bytes",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "+ d2_br.consumed > 5'd15);",
+    "+ d2_br.consumed > 5'd16);"
+   ]
+  ]
+ },
+ {
+  "name": "long_instruction_count_wraps",
+  "bug": "the number of prefix pairs taken out must stay at its maximum",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "(&d1_pk_q) ? 3'd7 : d1_pk_q + 3'd1;",
+    "d1_pk_q + 3'd1;"
+   ]
+  ]
+ },
+ {
+  "name": "mmx_em_is_nm",
+  "bug": "v6.4 to s28: MMX instructions with CR0.EM = 1 raised #NM instead of #UD",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "d2_p0.modrm)) || d2_mmx_ud;",
+    "d2_p0.modrm));"
+   ]
+  ]
+ },
+ {
+  "name": "fprem1_loses_a_bit",
+  "bug": "v6.4 to s28: FPREM1 of a dividend between half and one divisor lost its lowest bit",
+  "fixed": "this commit",
+  "tests": [
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "            addA_b_c   = {20'd0, ma_q};\n            addA_sub_c = 1'b1;\n          end\n          2'b10",
+    "            addA_b_c   = {20'd0, ma_q[63:1], 1'b0};\n            addA_sub_c = 1'b1;\n          end\n          2'b10"
+   ]
+  ]
+ },
+ {
   "name": "l1i_invalidation_lost",
   "bug": "an invalidation that compared its tags in the clock of a refill was lost: old instructions stayed",
   "fixed": "fde90d4",
@@ -1050,8 +1230,8 @@
   "edits": [
    [
     "soc/net/ku5_store.sv",
-    "e_old <= !have || !id_ok || d_old[15];",
-    "e_old <= !have || !id_ok;"
+    "(!id_ok || d_old[15])",
+    "!id_ok"
    ]
   ]
  },
@@ -1578,6 +1758,206 @@
     "soc/vendor/pc_chipset/ps2.v",
     "~(v_ask || disable_mouse_visible)",
     "~(v_ask)"
+   ]
+  ]
+ },
+ {
+  "name": "cd_data_of_the_disc_before",
+  "bug": "rule: after a change of the disc no sector of the old one",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "(!c_lba[27] || row.med == c_med)",
+    "1'b1"
+   ]
+  ]
+ },
+ {
+  "name": "cd_answer_to_another_command",
+  "bug": "rule: an answer that comes late belongs to the command with its number",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_net.sv",
+    "&& r_seq[7:0] == cd_c[119:112] ",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "cd_command_not_repeated",
+  "bug": "rule: a command is sent until it is answered",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_net.sv",
+    "if (!cd_req_s[2] || (&cd_t)) cd_due",
+    "if (!cd_req_s[2]) cd_due"
+   ]
+  ]
+ },
+ {
+  "name": "cd_block_ends_inside_a_doubleword",
+  "bug": "CD-ROM drive before its first bitstream: with a byte count limit like 1022 a 32-bit access at the end of a block lost two bytes of the next one",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "(lim[0] || lim[1] && lim[11:2] != 10'd0)",
+    "lim[0]"
+   ]
+  ]
+ },
+ {
+  "name": "cd_small_answer_in_two_blocks",
+  "bug": "CD-ROM drive before its first bitstream: 18 bytes of sense data with a limit of 18 came as 16 and 2",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "!rest[27] && rest[26:0] != 27'd0 && ",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "cd_irq_before_drq",
+  "bug": "rule: the interrupt rises with DRQ or with the end of the command, not before",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "      A_GO:   begin irq <= 1'b1; st <= blk ? A_DATA : A_IDLE; end\n",
+    "      A_GO:   if (!irq) irq <= 1'b1; else st <= blk ? A_DATA : A_IDLE;\n"
+   ]
+  ]
+ },
+ {
+  "name": "cd_irq14_of_an_earlier_command",
+  "bug": "rule: a request that waits in the interrupt controller is forgotten with a new command to the drive, whose line falls one clock later than that of the disk",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_ata_ide.sv",
+    "cd_pkt || (cd_sel && acc_q && acc_wr_q && (acc_alt_q ? acc_data_q[2] : acc_reg_q == 3'd7)) || (cd_on",
+    "(cd_on"
+   ]
+  ]
+ },
+ {
+  "name": "cd_irq14_twice_after_a_look_at_the_disk",
+  "bug": "CD-ROM drive before its first bitstream: the disk was selected while the request of the drive was up, then the drive again: two interrupts for one block",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_ata_ide.sv",
+    " || (cd_on && irq && slave_sel != cd_sel);",
+    ";"
+   ]
+  ]
+ },
+ {
+  "name": "cd_irq14_lost_after_a_look_at_the_disk",
+  "bug": "rule: a request whose status was read already does not come again, so it must stay when the other device is selected",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_ata_ide.sv",
+    "(cd_on && irq && slave_sel != cd_sel)",
+    "(cd_on && slave_sel != cd_sel)"
+   ]
+  ]
+ },
+ {
+  "name": "cd_reset_not_reported",
+  "bug": "rule: the host program hears of a reset of the drive (lock of the tray)",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_atapi_cd.sv",
+    "fresh <= rs; rs <= 1'b0; cd_req",
+    "fresh <= 1'b0; rs <= 1'b0; cd_req"
+   ]
+  ]
+ },
+ {
+  "name": "cd_data_written_to_the_disk",
+  "bug": "rule: when a write to the disk is given up in the middle of a sector, the data the PC sends to the CD-ROM drive afterwards must not fill it up",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/pc_ata_ide.sv",
+    "if (st_q == IDE_WR_DATA && !cd_sel) begin",
+    "if (st_q == IDE_WR_DATA) begin"
+   ]
+  ]
+ },
+ {
+  "name": "device_read_begins_again",
+  "bug": "v6.4: an ordinary load went between the two halves of a device read; its end ended the read, which began again from its first half",
+  "fixed": "int32",
+  "tests": [
+   "test_w42_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "            if (mmio_ld_beat_q != mmio_ld_max_beat_q) begin    // the next one",
+    "            if (1'b0) begin    // the next one"
+   ]
+  ]
+ },
+ {
+  "name": "fprem_partial_step_leaves_quotient_bits",
+  "bug": "v6.4: a partial step of FPREM took 63 off the difference of the exponents; with a rest of 1 or 2 the three quotient bits of the last step were wrong (argument reduction of old run-time libraries)",
+  "fixed": "int32",
+  "tests": [
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "div_cnt_q     <= {2'b01, ed[4:0]} + 7'd1;",
+    "div_cnt_q     <= 7'd64;"
+   ],
+   [
+    "rtl/x87_trans.sv",
+    "rem_exp_q     <= ea_q - $signed({12'd0, 1'b1, ed[4:0]});",
+    "rem_exp_q     <= ea_q - 18'sd63;"
    ]
   ]
  }

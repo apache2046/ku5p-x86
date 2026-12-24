@@ -12,6 +12,7 @@ module link_phy_wrap (
   logic gmii_clk, gmii_rx_dv, gmii_rx_valid, gmii_rx_er, gmii_tx_step, gmii_tx_en, rx_v, eth_rst_n, link; logic [7:0] gmii_rxd, gmii_txd;
   rgmii_phy_ku5p u_phy (.*, .txc_invert(1'b0));
   ku5_net u_net (.*, .gmii_rst(rst), .ui_clk(gmii_clk), .ui_rst(rst), .rx_v, .rx_kind(), .rx_rep(), .rx_lba(), .rx_seq(), .rx_fl(), .rx_pop(rx_v), .rx_ln(5'd0), .rx_q(), .tx_full(), .tx_push(1'b0), .tx_kind(2'd0), .tx_lba(28'd0), .tx_seq(16'd0),
-    .tx_fl(32'd0), .tx_we(1'b0), .tx_ln(4'd0), .tx_d(256'd0), .in_req(), .in_d(), .in_ack_a(1'b0), .st_req(), .st_ack_a('0), .st_d(480'd0), .con_v(1'b0), .con_d(8'd0), .con_pop(), .n_full());
+    .tx_fl(32'd0), .tx_we(1'b0), .tx_ln(4'd0), .tx_d(256'd0), .in_req(), .in_d(), .in_ack_a(1'b0), .st_req(), .st_ack_a('0), .st_d(480'd0),
+    .cd_req_a(1'b0), .cd_c('0), .cd_busy(), .cd_ans(), .cd_a(), .cd_med(), .con_v(1'b0), .con_d(8'd0), .con_pop(), .n_full());
   assign ts = 3'(u_net.ts);
 endmodule

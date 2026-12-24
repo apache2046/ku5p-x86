@@ -8,7 +8,7 @@ plain is not for forms: the simulator without --sys-mode has segment limits of 6
 
 forms  every integer operation with every operand size, register / memory / immediate form, 32-bit and 16-bit addressing, segment and useless prefixes, unusual
        encodings: string instructions with DF and all REP forms, BCD, XLAT, SALC, LOOP / JCXZ, ENTER / LEAVE, PUSHA / POPA, PUSHF / POPF, LAHF / SAHF, BOUND, BSWAP,
-       RCL / RCR, SHLD / SHRD, CMPXCHG(8B), XADD, bit strings, stack operations with 16 bits. The generator knows which flags are undefined and does not look at them.
+       RCL / RCR, SHLD / SHRD, CMPXCHG(8B), XADD, bit strings, LOCK, stack operations with 16 bits. The generator knows which flags are undefined and does not look at them.
 pf     the program runs in ring 3 (IOPL 3); its pages (code, data, stack) are absent or read-only at first and again whenever an interrupt likes: the page fault
        handler repairs one page and returns. The result has to be the one of Unicorn without any fault: every instruction can be repeated after a fault.
 """
@@ -26,10 +26,14 @@ R = {8: ['al', 'cl', 'dl', 'bl', 'ah', 'ch', 'dh', 'bh'], 16: ['ax', 'cx', 'dx',
 SZ = {8: 'byte', 16: 'word', 32: 'dword', 48: '', 64: 'qword'}
 
 
+# (Unicorn 2.1.4 takes the flags of LOCK NEG from the old value; silicon386.py has LOCK NEG)
+LOCKABLE = re.compile(r'((add|or|adc|sbb|and|sub|xor|inc|dec|not|xchg|xadd|cmpxchg|bts|btr|btc) (byte |word |dword )?|cmpxchg8b )\[')
+
+
 class Forms:
     def __init__(s, r, below=False): s.below = below; s.r = r; s.L = []; s.U = 0; s.n = 0
 
-    def e(s, *l): s.L += l
+    def e(s, *l): s.L += ['lock ' + x if LOCKABLE.match(x) and s.r.random() < 0.15 else x for x in l]
     def flags(s, d=0, u=0): s.U = s.U & ~d | u                      # defined / undefined after the instruction
     def lab(s): s.n += 1; return f'.q{s.n}'
     def reg(s, w, no=()): return s.r.choice([x for i, x in enumerate(R[w]) if (w == 8 or i != 4) and x not in no])

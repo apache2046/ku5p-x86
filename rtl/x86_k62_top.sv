@@ -1162,6 +1162,7 @@ module x86_k62_top #(
     .sys_mode_in(eff_sys_mode),
     .fpu_trap_nm(eff_sys_mode && (arch_cr0[2] || arch_cr0[3])),
     .fpu_trap_fwait(eff_sys_mode && arch_cr0[3] && arch_cr0[1]),
+    .mmx_ud(eff_sys_mode && arch_cr0[2]),
     .vm_mode(eff_sys_mode && sys_vm_out),
     .cpl3(arch_cpl == 2'd3),
     .itlb_chg(mmu_itlb_chg),
