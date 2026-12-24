@@ -152,6 +152,12 @@ module x87_trans (
   logic [83:0]        mul_lo_q;
   logic [3:0]         mul_cnt_q;
 
+  // Sine and cosine of the same operand (FSINCOS, FPTAN, or a program that asks for both): the iteration leaves both in cx_q / cy_q, and they stay there until
+  // another operation starts. pair_v_q: they belong to the operand pair_fa_q; the second instruction goes straight to the assembly of its result.
+  logic               pair_v_q;
+  logic [79:0]        pair_fa_q;
+  wire                pair_hit_c = pair_v_q && (op_q[2:1] == 2'd1) && (fa_q == pair_fa_q);
+
   // Shared 85-bit Restoring Divider & FPREM Shift-Subtractor
   logic [84:0]        div_rem_q, div_den_q;
   logic [80:0]        div_quot_q;
@@ -489,6 +495,8 @@ module x87_trans (
       prep_mbig_q   <= 64'd0;
       prep_msm_q    <= 64'd0;
       sh_r_q        <= 84'sd0;
+      pair_v_q      <= 1'b0;
+      pair_fa_q     <= 80'd0;
     end else begin
       done     <= 1'b0;
       need_rnd <= 1'b0;
@@ -552,7 +560,10 @@ module x87_trans (
           // ST_UNPACK_A / B: Share ST_NORM_SH to normalize fa & fb
           // ------------------------------------------------------------------
           ST_UNPACK_A: begin
-            if (!norm_rdy_q) begin
+            pair_v_q <= pair_hit_c;             // (every other operation overwrites the registers of the pair)
+            if (pair_hit_c) begin
+              st_q <= ST_CORDIC_FIN;
+            end else if (!norm_rdy_q) begin
               norm_lz_q  <= 7'd0;
               norm_ret_q <= ST_UNPACK_A;
               st_q       <= ST_NORM_SH;
@@ -1377,6 +1388,8 @@ module x87_trans (
                 fin_exp_q  <= 18'sd0;
                 fin_mag_q  <= {12'd0, addA_res_c};
                 fin_fpcc_q <= 4'd0;
+                pair_v_q   <= 1'b1;
+                pair_fa_q  <= fa_q;
                 st_q       <= ST_NORM;
               end
               2'd1: begin // FPATAN Vectoring CORDIC -> quadrant reconstruction via shared addA

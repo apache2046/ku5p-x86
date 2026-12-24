@@ -1580,5 +1580,35 @@
     "~(v_ask)"
    ]
   ]
+ },
+ {
+  "name": "sincos_pair_not_cleared",
+  "bug": "planted: another operation between FSIN and FCOS of the same operand overwrites the registers of the pair, and the second one still uses them",
+  "fixed": "never there",
+  "tests": [
+   "test_x87_trans"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "            pair_v_q <= pair_hit_c;             // (every",
+    "            if (pair_hit_c) pair_v_q <= 1'b1;             // (every"
+   ]
+  ]
+ },
+ {
+  "name": "sincos_pair_any_operand",
+  "bug": "planted: the second instruction of a sine and cosine pair takes the result of another operand",
+  "fixed": "never there",
+  "tests": [
+   "test_x87_trans"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "&& (fa_q == pair_fa_q);",
+    ";"
+   ]
+  ]
  }
 ]
