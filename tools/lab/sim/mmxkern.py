@@ -7,6 +7,7 @@ X = labpath.LAB + '/dl_apps/xvid/x/src/xvidcore/src/'
 IDCT, FDCT, MEM, INT, QH, SAD, CBP, RGB, YUYV = (X + p for p in ('dct/x86_asm/idct_mmx.asm', 'dct/x86_asm/fdct_mmx_ffmpeg.asm', 'utils/x86_asm/mem_transfer_mmx.asm', 'image/x86_asm/interpolate8x8_mmx.asm',
     'quant/x86_asm/quantize_h263_mmx.asm', 'motion/x86_asm/sad_mmx.asm', 'bitstream/x86_asm/cbp_mmx.asm', 'image/x86_asm/colorspace_rgb_mmx.asm', 'image/x86_asm/colorspace_yuyv_mmx.asm'))
 # data: 30000 coefficients (8 blocks), 30800 work blocks, 31000 picture A (64 bytes a line), 32000 picture B, 33000 output 8 bit, 34000 Y, 34400 U, 34600 V, 35000 output 32 bit, 36000 table of 256 colours, 36800 constants
+N0, N1 = 6, 18                       # iterations of the short and the long run
 C, W, A, B, O, Y, U, V, P, T, K = 0x30000, 0x30800, 0x31000, 0x32000, 0x33000, 0x34000, 0x34400, 0x34600, 0x35000, 0x36000, 0x36800
 
 
@@ -242,6 +243,104 @@ KERN = [
 ]
 
 
+# x87 code as a control group: it uses the same queues, pipes and registers. F: 64 fp32 numbers, D: 64 fp64 numbers, M: matrix 3x4 (fp32), outputs in P
+F, D, M = 0x36900, 0x36A00, 0x36C00
+KERN += [
+ ('x87: transform a vertex, compiler style', [], '    emms\n' + loop(8, each(3, lambda r: f'''    fld dword [{F} + ebx]
+    fmul dword [{M} + {16 * r}]
+    fld dword [{F} + ebx + 4]
+    fmul dword [{M} + {16 * r + 4}]
+    faddp st1, st0
+    fld dword [{F} + ebx + 8]
+    fmul dword [{M} + {16 * r + 8}]
+    faddp st1, st0
+    fadd dword [{M} + {16 * r + 12}]
+    fstp dword [{P} + ebx + {4 * r}]
+''') + '    add ebx, 12\n'), 8, 'vertex'),
+ ('x87: transform a vertex, with FXCH (Quake)', [], '    emms\n' + loop(8, f'''    fld dword [{F} + ebx]
+    fmul dword [{M}]
+    fld dword [{F} + ebx]
+    fmul dword [{M + 16}]
+    fld dword [{F} + ebx]
+    fmul dword [{M + 32}]
+    fld dword [{F} + ebx + 4]
+    fmul dword [{M + 4}]
+    fld dword [{F} + ebx + 4]
+    fmul dword [{M + 20}]
+    fxch st1
+    faddp st4, st0
+    fld dword [{F} + ebx + 4]
+    fmul dword [{M + 36}]
+    fxch st1
+    faddp st3, st0
+    faddp st1, st0
+    fxch st2
+    fadd dword [{M + 12}]
+    fxch st1
+    fadd dword [{M + 28}]
+    fxch st2
+    fadd dword [{M + 44}]
+    fxch st1
+    fstp dword [{P} + ebx]
+    fxch st1
+    fstp dword [{P} + ebx + 4]
+    fstp dword [{P} + ebx + 8]
+    add ebx, 12
+'''), 8, 'vertex'),
+ ('x87: dot product, fp64', [], '    emms\n' + '    fldz\n' + loop(32, f'''    fld qword [{D} + ebx*8]
+    fmul qword [{D} + ebx*8 + 64]
+    faddp st1, st0
+    inc ebx
+''') + f'    fstp qword [{P}]\n', 32, 'element'),
+ ('x87: y = a x + y, fp64, 4 times unrolled', [], '    emms\n' + f'    fld qword [{D}]\n' + loop(8, each(4, lambda i: f'''    fld qword [{D} + ebx + {8 * i}]
+    fmul st0, st1
+    fadd qword [{P} + ebx + {8 * i}]
+    fstp qword [{P} + ebx + {8 * i}]
+''') + '    add ebx, 32\n') + '    fstp st0\n', 32, 'element'),
+ ('x87: FFT butterfly, fp32', [], '    emms\n' + loop(8, f'''    fld dword [{F} + ebx + 32]
+    fmul dword [{M}]
+    fld dword [{F} + ebx + 36]
+    fmul dword [{M + 4}]
+    fsubp st1, st0
+    fld dword [{F} + ebx + 32]
+    fmul dword [{M + 4}]
+    fld dword [{F} + ebx + 36]
+    fmul dword [{M}]
+    faddp st1, st0
+    fld dword [{F} + ebx]
+    fld st0
+    fadd st0, st3
+    fxch st1
+    fsubrp st3, st0
+    fld dword [{F} + ebx + 4]
+    fld st0
+    fadd st0, st3
+    fxch st1
+    fsubrp st3, st0
+    fstp dword [{P} + ebx + 4]
+    fstp dword [{P} + ebx]
+    fstp dword [{P} + ebx + 36]
+    fstp dword [{P} + ebx + 32]
+    add ebx, 8
+'''), 8, 'butterfly'),
+ ('x87: span set-up with FDIV and FISTP (Quake)', [], '    emms\n' + loop(8, f'''    fld dword [{F} + ebx*4]
+    fadd dword [{M}]
+    fld dword [{F} + ebx*4 + 4]
+    fadd dword [{M + 4}]
+    fld dword [{F} + ebx*4 + 8]
+    fadd dword [{M + 16}]
+    fld1
+    fdiv st0, st1
+    fmul st2, st0
+    fmulp st3, st0
+    fstp st0
+    fistp dword [{P} + ebx*4]
+    fistp dword [{P} + ebx*4 + 64]
+    inc ebx
+'''), 8, 'span'),
+]
+
+
 def program(src, body, n):
     inc = '\n'.join(f'%include "{f}"' for f in src)
     return f'''bits 32
@@ -274,8 +373,8 @@ _kernel: push ebp
     add edi, 2
     dec ecx
     jnz .c
-    mov edi, {A}                    ; pictures: any bytes
-    mov ecx, 0x1600
+    mov edi, {A}                    ; pictures: any bytes, 1 KB, then repeated every 0x404 bytes (so that no two lines are the same)
+    mov ecx, 0x101
 .p: imul eax, eax, 0x19660D
     add eax, 0x3C6EF35F
     mov edx, eax
@@ -285,6 +384,9 @@ _kernel: push ebp
     add edi, 4
     dec ecx
     jnz .p
+    mov esi, {A}
+    mov ecx, 0x14FF
+    rep movsd
     mov dword [{K}], 0
     mov dword [{K + 4}], 0
     mov dword [{K + 8}], 0x00F800F8
@@ -312,6 +414,25 @@ _kernel: push ebp
     add edi, 8
     cmp edi, {K + 104}
     jne .k
+    mov esi, {A}                    ; x87: numbers between 1 and 2
+    mov edi, {F}
+    mov ebx, {D}
+    mov ecx, 64
+.f: mov edx, [esi]
+    and edx, 0x7FFFFF
+    or edx, 0x3F800000
+    mov [edi], edx
+    fld dword [edi]
+    fstp qword [ebx]
+    add ebx, 8
+    add esi, 4
+    add edi, 4
+    dec ecx
+    jnz .f
+    mov esi, {F}
+    mov edi, {M}
+    mov ecx, 12
+    rep movsd
     movq mm3, [{K + 32}]
     movq mm4, [{K + 40}]
     movq mm5, [{K + 48}]
@@ -325,15 +446,43 @@ _kernel: push ebp
     dec dword [cnt1]
     jnz near .lp
     emms
-    mov ebx, [chk]                  ; checksum of everything that may have been written
+    mov ebx, [chk]                  ; checksum of what the kernels write: coefficients and work blocks, 8-bit output, Y U V, 32-bit output
+    xor eax, eax
+    xor edx, edx
+    xor ebp, ebp
     mov esi, {C}
-    mov ecx, 0x1A00
-.s: rol ebx, 5
+    mov ecx, 0xC0
+    call .sum
+    mov esi, {O}
+    mov ecx, 0x40
+    call .sum
+    mov esi, {Y}
+    mov ecx, 0x80
+    call .sum
+    mov esi, {P}
+    mov ecx, 0x100
+    call .sum
+    rol edx, 7
+    rol ebp, 14
+    add eax, edx
+    add ebx, ebp
+    rol eax, 3
+    xor eax, ebx
+    jmp .end
+.sum:
+    rol ebx, 5
     add ebx, [esi]
-    add esi, 4
+    rol eax, 5
+    add eax, [esi + 4]
+    rol edx, 5
+    add edx, [esi + 8]
+    rol ebp, 5
+    add ebp, [esi + 12]
+    add esi, 16
     dec ecx
-    jnz .s
-    mov eax, ebx
+    jnz .sum
+    ret
+.end:
     pop edi
     pop esi
     pop ebx
@@ -348,13 +497,15 @@ chk:  resd 1
 '''
 
 
-def one(tb, k, n, D):
+def assemble(k, n, D):
     name, src, body, units, what = k; b = f'{D}/{KERN.index(k)}_{n}'
-    if not os.path.exists(b + '.bin'):
-        open(b + '.asm', 'w').write(program(src, body, n)); r = subprocess.run(['nasm', '-w-all', *{'-I' + os.path.dirname(f) + '/' for f in src}, '-f', 'bin', b + '.asm', '-o', b + '.tmp'], capture_output=True, text=True)
-        if r.returncode: raise SystemExit(f'{name}: ' + r.stderr[:1500])
-        os.replace(b + '.tmp', b + '.bin')
-    o = subprocess.run(['nice', '-n', '15', tb, '--bin', b + '.bin', '--load', '10000', '--entry', '10010', '--ddr-lat', '25', '--max-cycles', '3000000'], capture_output=True, text=True); o = o.stdout + o.stderr
+    open(b + '.asm', 'w').write(program(src, body, n)); r = subprocess.run(['nasm', '-w-all', *{'-I' + os.path.dirname(f) + '/' for f in src}, '-f', 'bin', b + '.asm', '-o', b + '.bin'], capture_output=True, text=True)
+    if r.returncode: raise SystemExit(f'{name}: ' + r.stderr[:1500])
+
+
+def one(tb, k, n, D):
+    name = k[0]; b = f'{D}/{KERN.index(k)}_{n}'
+    o = subprocess.run(['nice', '-n', '15', tb, '--bin', b + '.bin', '--load', '10000', '--entry', '10010', '--ddr-lat', '8', '--max-cycles', '3000000'], capture_output=True, text=True); o = o.stdout + o.stderr
     m = re.search(r'KERNEL CYCLES=(\d+) INSNS=(\d+) UOPS=(\d+)', o); e = re.search(r'ebx=([0-9a-f]{8})', o)
     if not m or 'STATUS=HALT' not in o: raise SystemExit(f'{name}: {tb}: ' + o[-600:])
     return tuple(map(int, m.groups())), e[1], [tuple(map(int, l.split()[1:])) for l in o.split('\n') if l.startswith('MXPROBE ')]
@@ -366,12 +517,14 @@ def main():
     if '-k' in a: i = a.index('-k'); rx = a[i + 1]; del a[i:i + 2]
     L = [k for k in KERN if re.search(rx, k[0])]; g = [0.0] * len(a); probes = {}
     with tempfile.TemporaryDirectory() as D, cf.ThreadPoolExecutor(jobs) as ex:
-        F = {(k[0], t, n): ex.submit(one, t, k, n, D) for k in L for n in (6, 26) for t in a}
+        for k in L:
+            for n in (N0, N1): assemble(k, n, D)
+        F ={(k[0], t, n): ex.submit(one, t, k, n, D) for k in L for n in (N0, N1) for t in a}
         print(f'{"kernel":44s} {"MMX etc. (x86 instructions)":>10s}' + ''.join(f'  {os.path.basename(t)[:20]:>20s}' for t in a))
         for k in L:
             row = []; sums = set()
             for t in a:
-                (c0, i0, u0), e0, p0 = F[k[0], t, 6].result(); (c1, i1, u1), e1, p1 = F[k[0], t, 26].result(); w = 20 * k[3]; row.append(((c1 - c0) / w, (i1 - i0) / w, (i1 - i0) / (c1 - c0))); sums.add((e0, e1)); probes[k[0], t] = (p0, p1, w)
+                (c0, i0, u0), e0, p0 = F[k[0], t, N0].result(); (c1, i1, u1), e1, p1 = F[k[0], t, N1].result(); w = (N1 - N0) * k[3]; row.append(((c1 - c0) / w, (i1 - i0) / w, (i1 - i0) / (c1 - c0))); sums.add((e0, e1)); probes[k[0], t] = (p0, p1, w)
             for j, r in enumerate(row): g[j] += math.log(row[0][0] / r[0])
             print(f'{k[0]:44s} {row[0][1]:10.1f} {k[4]:18s}' + ''.join(f'  {r[0]:8.2f} {r[2]:5.2f}' + (f' {100 * (row[0][0] / r[0] - 1):+5.1f}%' if j else ' ' * 7) for j, r in enumerate(row)) + ('' if len(sums) == 1 else f'   !!! DIFFERENT RESULTS {sums}'), flush=True)
         print(f'{"geometric mean, speed":74s}' + ''.join(f'  {100 * (math.exp(x / len(L)) - 1):+20.2f}%' for x in g))
