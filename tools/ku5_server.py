@@ -350,7 +350,7 @@ class Look:
         with s.lk:
             try:
                 if not s.p or s.p.poll() is not None: s.start()
-                s.busy = True; socket.send_fds(s.ctl, [json.dumps(dict(line=line, n=n, to=s.l.peer)).encode()], [conn.fileno()]); return s.ctl.recv(16).decode() or 'cut'
+                s.busy = True; socket.send_fds(s.ctl, [json.dumps({'line': line, 'n': n, 'to': s.l.peer, 'from': s.l.k.getsockname()[0]}).encode()], [conn.fileno()]); return s.ctl.recv(16).decode() or 'cut'
             except OSError as e: say('[LOOK]', e); return 'cut'
             finally: s.busy = False
 
