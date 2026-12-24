@@ -6,7 +6,7 @@ sys.path.insert(0, '.')
 from bd import B
 from gfile import Guest
 N = next((int(a) for a in sys.argv[1:] if a.isdigit()), 1); KILL = 'kill' in sys.argv; b = B(); PY = [sys.executable, '-B']; bad = 0
-def ps(): return [l.split(None, 1) for l in subprocess.run(['pgrep', '-fl', 'ku5_server.py --disk'], capture_output=True, text=True).stdout.strip().split('\n') if l]
+def ps(): return [l.split(None, 1) for l in subprocess.run(['pgrep', '-fl', f'ku5_server.py --disk {os.getcwd()}/img/'], capture_output=True, text=True).stdout.strip().split('\n') if l]
 def tree(g, d, p=''):
     for n, ln, isdir, c, size, when in g.ls(d):
         if n in ('.', '..'): continue
