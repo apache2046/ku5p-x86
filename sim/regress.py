@@ -18,6 +18,7 @@ import argparse, concurrent.futures as cf, glob, importlib.util, json, os, rando
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIM, OUT, CORPUS = ROOT + '/sim', ROOT + '/sim/out/regress', ROOT + '/tests/corpus'
 ME = os.path.abspath(__file__)
+SILICON = os.environ.get('SILICON386', '/Volumes/ext_data/github/XCKU5P/x86_graphics_reference_library/verification/80386-silicon/v1_ex_real_mode')      # (20 files; all 941: github.com/SingleStepTests/80386)
 CACHES = ['rtl/l1i_cache.sv', 'rtl/l1d_cache.sv', 'rtl/l2_uram_cache.sv', 'sim/ut/caches_wrap.sv', 'sim/ut/caches.cpp']
 MULDIV = ['rtl/x86_k62_pkg.sv', 'rtl/int_muldiv.sv', 'sim/ut/muldiv_wrap.sv', 'sim/ut/muldiv.cpp']
 
@@ -99,6 +100,12 @@ def tasks(tier, py, tb, seed, jobs):
     T.append(('random', 'frame_buffer_late_dev', [py, '-B', SIM + '/fuzz_lfb.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000 + 500000), '--only', 'late_dev', '--no-irq', '--jobs', '4' if full else '2'], 'a device write between the doublewords of an early frame buffer read'))
     T.append(('random', 'rep_io', [py, '-B', SIM + '/fuzz_rep_io.py', '--tb', tb, '--seeds', str(1000 if full else 40), '--base', str(seed * 1000), '--jobs', '4' if full else '2'], 'REP INS / OUTS: an element read twice, lost, or before its fault; registers in interrupts and faults'))
     T.append(('random', 'tag_word', [py, '-B', SIM + '/fuzz_tags.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000), '--jobs', '2'], 'x87 / MMX tag word'))
+    T.append(('module', 'x87_exact', [py, '-B', SIM + '/x87_exact.py', '--tb', tb, '--n', '300000' if full else '15000', '--seed', str(seed)], 'x87 against exact arithmetic: rounding, precision, NaN, denormal results, transcendental instructions'))
+    T.append(('directed', 'isa_sys', [py, '-B', SIM + '/test_isa_sys.py', '--tb', tb, *(['--full'] if full else [])], 'LOCK, gates, limits, restart after page faults, privileges, undefined opcodes'))
+    for mode in ('sys', 'pf'): T.append(('random', f'isa_forms_{mode}', [py, '-B', SIM + '/fuzz_isa.py', '--tb', tb, '--mode', mode, '--n', '1500' if full else '60', '--seed', str(seed * 1000), '--jobs', '4' if full else '2'], 'instruction forms that the other generators never make; pf: page faults at any instruction'))
+    T.append(('random', 'page_faults', [py, '-B', SIM + '/fuzz_isa.py', '--tb', tb, '--mode', 'pf', '--cat', 'all', '--n', '60' if full else '4', '--seed', str(seed * 1000), '--jobs', '4' if full else '2'], 'every random category with absent and read-only pages'))
+    if os.path.isdir(SILICON):
+        for mode in ('real', 'v86', 'pm16', 'pm32r3', 'limit'): T.append(('directed', f'silicon386_{mode}', [py, '-B', SIM + '/silicon386.py', SILICON, '--tb', tb, '--mode', mode, '--per-file', '200' if full else '25' if mode != 'limit' else '6', '--jobs', '2'], 'results of a real 80386'))
     b = sorted(glob.glob(ROOT + '/tests/baselines/r*.json'), key=lambda p: int(re.findall(r'\d+', os.path.basename(p))[0]))
     T.append(('speed', 'probes', [py, '-B', SIM + '/run_perf_suite.py', '--tb', tb, '--mode', 'fast' if full else 'probes', '--ddr-lat', '25', '--fmax', '160', *(['--compare', b[-1], '--fail-on-regress', '2.0'] if b else [])], 'no probe slower than the last baseline'))
     return T

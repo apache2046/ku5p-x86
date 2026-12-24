@@ -2302,6 +2302,7 @@ module x86_uop_dec #(
                   u[0] = mk_uop(UOP_FP_MISC, FU_FP);
                   u[0].cc = 4'd14; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0; u[0].fp_dst_en = 1; u[0].fp_dst_tmp = 1;
                   u[1] = mk_uop(UOP_FP_MUL, FU_FP);
+                  u[1].cc = 4'd8; // 64 bits, whatever the precision control says
                   u[1].fp_src1_en = 1; u[1].fp_src1_st = 1; u[1].fp_src2_en = 1; u[1].fp_src2_tmp = 1;
                   u[1].fp_dst_en = 1; u[1].fp_dst_st = 1; u[1].fp_pop = 2'd1;
                   u_cnt = 3'd2;
@@ -2313,6 +2314,7 @@ module x86_uop_dec #(
                   u[1].cc = 4'd11; u[1].fp_src1_en = 1; u[1].fp_src1_st = 0; u[1].fp_dst_en = 1; u[1].fp_dst_st = 0;
                   u[1].fp_writes_cc = 1'b1;
                   u[2] = mk_uop(UOP_FP_DIV, FU_FP);
+                  u[2].cc = 4'd8; // 64 bits, whatever the precision control says
                   u[2].fp_src1_en = 1; u[2].fp_src1_tmp = 1; u[2].fp_src2_en = 1; u[2].fp_src2_st = 0;
                   u[2].fp_dst_en = 1; u[2].fp_dst_st = 0;
                   u[3] = mk_uop(UOP_FP_CONST, FU_FP);
@@ -2359,6 +2361,7 @@ module x86_uop_dec #(
                   u[0] = mk_uop(UOP_FP_MISC, FU_FP);
                   u[0].cc = 4'd15; u[0].fp_src1_en = 1; u[0].fp_src1_st = 0; u[0].fp_dst_en = 1; u[0].fp_dst_tmp = 1;
                   u[1] = mk_uop(UOP_FP_MUL, FU_FP);
+                  u[1].cc = 4'd8; // 64 bits, whatever the precision control says
                   u[1].fp_src1_en = 1; u[1].fp_src1_st = 1; u[1].fp_src2_en = 1; u[1].fp_src2_tmp = 1;
                   u[1].fp_dst_en = 1; u[1].fp_dst_st = 1; u[1].fp_pop = 2'd1;
                   u_cnt = 3'd2;
