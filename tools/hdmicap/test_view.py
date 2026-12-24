@@ -6,7 +6,7 @@ B = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../.build/KU5Vi
 with tempfile.TemporaryDirectory() as D:
     for w, h in ((512, 384), (640, 400), (640, 480), (720, 400), (800, 600), (960, 600), (960, 720), (1024, 720), (1280, 700), (1280, 720)):
         p = r.integers(1, 256, (h, w, 3), dtype=np.uint8); a = np.zeros((720, 1280, 3), np.uint8); y, x = (720 - h) // 2, (1280 - w) // 2; a[y:y + h, x:x + w] = p; a.tofile(D + '/a.raw'); o = subprocess.run([B, '--test', D + '/o.png', D + '/a.raw'], capture_output=True, text=True); q = np.asarray(Image.open(D + '/o.png').convert('RGB'))
-        ok = o.returncode == 0 and q.shape == p.shape and int(np.abs(q.astype(int) - p).max()) <= 1; bad += not ok; print(f'{w}x{h}:', o.stdout.strip(), 'drawn', q.shape[1::-1], 'largest difference', int(np.abs(q.astype(int) - p).max()) if q.shape == p.shape else '-', '' if ok else '  <<< WRONG')
+        ok = o.returncode == 0 and q.shape == p.shape and int(np.abs(q.astype(int) - p).max()) <= 1; bad += not ok; print(f'{w}x{h}:', o.stdout.strip().replace('\n', '; '), 'drawn', q.shape[1::-1], 'largest difference', int(np.abs(q.astype(int) - p).max()) if q.shape == p.shape else '-', '' if ok else '  <<< WRONG')
 L = []
 class H(http.server.BaseHTTPRequestHandler):
     def do_POST(s): L.append((s.path, json.loads(s.rfile.read(int(s.headers['Content-Length']))))); s.send_response(204); s.end_headers()
