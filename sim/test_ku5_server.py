@@ -267,7 +267,20 @@ def full():
     print('PASS no room on the disk: reads go on, writes wait and arrive later')
 
 
-PARTS = [basic, killed, again, two, rivals, full]
+def stopped():
+    """the end of the server (SIGTERM) while the PC writes all the time"""
+    F = Fpga(P); a = T + '/s.img'; c = Pc(F, image(a, 8, 8)[0], 1000, 9000)
+    for i in range(5):
+        p = start(a, '--no-preload'); c.write(700); p.send_signal(signal.SIGTERM); e = time.monotonic() + 15
+        while p.poll() is None:
+            assert time.monotonic() < e, 'the server does not end'
+            if F.head - F.tail < 500: c.write(1)
+            F.poll(0.0005)
+        L.remove(p); got = changed(T + '/s.cow'); q = {l for l, _ in F.q}; bad = [l for l, d in c.new.items() if l not in q and got.get(l) != d]; assert not bad, f'round {i}: {len(bad)} confirmed sectors are not in the file'
+    p = start(a, '--no-preload'); F.drain(); stop(p); c.saved(T + '/s.cow', 'at the end'); F.k.close(); print(f'PASS server ended {i + 1} times while the PC was writing ({F.head} writes)')
+
+
+PARTS = [basic, killed, again, two, rivals, full, stopped]
 
 
 if __name__ == '__main__':

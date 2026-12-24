@@ -12,7 +12,7 @@ Control   HTTP on 127.0.0.1:8652 (page with keyboard and mouse, /type /hotkey /m
           datagrams on UDP 127.0.0.1:8653 for the window KU5View.
 FPGA      protocol version 2 (soc/net/ku5_net.sv); bitstreams with version 1 (up to s29) are served, too, without the store and the numbered input.
 """
-import argparse, array, collections, errno, fcntl, functools, http.server, json, os, select, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
+import argparse, array, collections, errno, fcntl, functools, http.server, json, os, select, socket, struct, subprocess, sys, tempfile, threading, time, traceback, urllib.parse, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ku5_keys import KEYS, CHARS, make, brk
 
@@ -399,10 +399,22 @@ class Link:
             if s.hot_f and len(s.hot_new) > 4096: s.save_hot()
 
     def save_hot(s):
-        if s.hot_f and s.hot_new: s.hot.extend(s.hot_new); s.hot_new = []; open(s.hot_f + '.tmp', 'wb').write(s.hot.tobytes()); os.replace(s.hot_f + '.tmp', s.hot_f)
+        if s.hot_f and s.hot_new:
+            s.hot.extend(s.hot_new); s.hot_new = []
+            try:
+                with open(s.hot_f + '.tmp', 'wb') as f: f.write(s.hot.tobytes())
+                os.replace(s.hot_f + '.tmp', s.hot_f)
+            except OSError as e: say(f'[DISK] {s.hot_f}: {e.strerror}')                    # (only a help for the next run)
 
-    def close(s):
-        s.run = False; s.wake(); time.sleep(0.05); s.k.close(); s.save_hot()
+    def settle(s, t=1.0):
+        """before the end: the writes the FPGA still has are fetched"""
+        e = time.monotonic() + t
+        while s.ver == 2 and time.monotonic() < e:
+            n = s.ask(0.1)
+            if n.get('head') == n.get('tail') or n.get('id') != s.disk.id: break
+
+    def close(s, thread):
+        s.run = False; s.wake(); thread.join(10); s.k.close(); s.save_hot()                # (the loop may be in the middle of a write, or waiting for the disk)
         if s.trace: s.trace.close()
 
 
@@ -582,11 +594,15 @@ def main():
     t = threading.Thread(target=l.loop, daemon=True); t.start(); threading.Thread(target=view_port, args=(pc, k), daemon=True).start(); say(f'[NET] {o.bind}:{o.port} -> {o.fpga_ip}; http://127.0.0.1:{o.web_port}/')
     import signal
     def stop(*_): raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop)
+    for i in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(i, stop)
     try:
         while t.is_alive(): t.join(1)
     except KeyboardInterrupt: pass
-    finally: signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGINT, signal.SIG_IGN); w.shutdown(); w.server_close(); k.close(); l.close(); d.close()          # (ports first: the next server may be waiting for them)
+    finally:
+        for i in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(i, signal.SIG_IGN)
+        for f in (w.shutdown, w.server_close, k.close, pc.release, lambda: l.drained(0.3), l.settle, lambda: l.close(t), d.close):      # (the ports first: the next server may be waiting for them; the file in any case)
+            try: f()
+            except Exception: traceback.print_exc()
 
 
 if __name__ == '__main__': main()
