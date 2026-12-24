@@ -280,7 +280,20 @@ def stopped():
     p = start(a, '--no-preload'); F.drain(); stop(p); c.saved(T + '/s.cow', 'at the end'); F.k.close(); print(f'PASS server ended {i + 1} times while the PC was writing ({F.head} writes)')
 
 
-PARTS = [basic, killed, again, two, rivals, full, stopped]
+def torn():
+    """what a power failure of this computer leaves: zeros at the end of the .cow file (they would be the partition table), a record cut off; a packet that is too short; an image that somebody has changed after the .cow file was made"""
+    F = Fpga(P); a = T + '/z.img'; w = T + '/z.cow'; img, _ = image(a, 8, 9); c = Pc(F, img, 0, 3000); p = start(a, '--no-preload'); c.write(200); F.drain(); i0 = F.id; stop(p, signal.SIGKILL)
+    if os.path.exists(w + '.id') and 'boot' in (o := json.load(open(w + '.id'))): json.dump({**o, 'boot': 'the one before'}, open(w + '.id', 'w'))
+    with open(w, 'ab') as f: f.write(bytes(516 * 3) + b'\1\2\3\4' + bytes(100))
+    F.reset(); p = start(a, '--no-preload'); F.poll(0.3); assert F.id != i0, 'after a power failure the last writes may be missing: the FPGA has to forget its sectors'; assert F.read(0) == c.right(0), 'the partition table is gone'; c.check(100)
+    F.head += 1; F.sent += 1; F.q.append((2000, b'short')); F.tx(3, 2, F.sent - 1, 2000, F.fl(), b'short'); F.poll(0.005); F.q[-1] = (2000, b's' * 512); c.new[2000] = F.mem[2000] = b's' * 512; c.write(20); F.drain(); stop(p, signal.SIGKILL); c.saved(w, 'after a short packet')
+    os.utime(a, ns=(1, 10 ** 18)); p = start(a, '--no-preload', wait=False); e = time.monotonic() + 3
+    while p.poll() is None and time.monotonic() < e: F.poll(0.02)
+    assert p.poll() not in (None, 0), 'an image that was changed after its .cow file was made is used with it'; L.remove(p); p = start(a, '--no-preload', '--keep-cow'); F.reset(); F.poll(0.3); c.check(100); stop(p); c.saved(w, 'at the end'); F.k.close()
+    print('PASS zeros and half a record at the end of the .cow file, a short packet, a changed image')
+
+
+PARTS = [basic, killed, again, two, rivals, full, stopped, torn]
 
 
 if __name__ == '__main__':

@@ -21,6 +21,7 @@ INFO, PIECE, WRITTEN, INPUT, ASK, LOOK = 5, 6, 7, 0x12, 0x40, 0x42              
 WANT, WRITE, CONSOLE, STATE, LOOKED = 1, 3, 0x20, 0x41, 0x43                                # from it
 V1_DATA, V1_ACK, V1_KEYS, V1_MOUSE = 2, 4, 0x10, 0x11
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+NOTHING = bytes(516)
 NOROUTE = (errno.EADDRNOTAVAIL, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EHOSTDOWN, errno.ENETDOWN)
 
 
@@ -69,14 +70,17 @@ def alone(path):
 
 
 class Disk:
-    def __init__(s, path, cow=None, wait=20):
-        s.path, s.cow = os.path.abspath(path), cow; s.fd = os.open(path, os.O_RDONLY); s.size = os.fstat(s.fd).st_size // 512; s.over = {}; s.n = 0; s.log = None    # over: 4 KB block -> [data, mask of the changed sectors]
+    def __init__(s, path, cow=None, wait=20, keep=False):
+        s.path, s.cow = os.path.abspath(path), cow; s.fd = os.open(path, os.O_RDONLY); s.size = os.fstat(s.fd).st_size // 512; s.over = {}; s.n = 0; s.id = 0; s.log = None    # over: 4 KB block -> [data, mask of the changed sectors]
         s.new = bytearray(); s.t_bad = -1e9                                                # records that are not yet in the file
         if cow:
-            s.log = patient(lambda: alone(cow), cow, wait); d = open(cow, 'rb').read(); n = len(d) // 516
-            for i in range(n): s.put(int.from_bytes(d[516 * i:516 * i + 4], 'little'), d[516 * i + 4:516 * i + 516])
+            s.log = patient(lambda: alone(cow), cow, wait); s.id = s.number(keep); d = open(cow, 'rb').read(); n = len(d) // 516; bad = 0
+            for i in range(n):
+                if not s.id and d.startswith(NOTHING, 516 * i): bad += 1; continue         # (a power failure leaves zeros where data should be: that would be an empty partition table)
+                s.put(int.from_bytes(d[516 * i:516 * i + 4], 'little'), d[516 * i + 4:516 * i + 516])
             if len(d) % 516: os.ftruncate(s.log, n * 516)                                  # (killed in the middle of a record)
-        s.id = s.number()
+            if bad: say(f'[DISK] {cow}: {bad} records are missing at the end. If the PC still runs, reset it'); s.rewrite()
+        s.id = s.id or int.from_bytes(os.urandom(4), 'little') | 1
         if cow: s.note()
         say(f'[DISK] {path}: {s.size} sectors, {s.size / 2048:.0f} MB, {s.n} changed ones from earlier; number {s.id:08x}')
 
@@ -84,14 +88,15 @@ class Disk:
         f = lambda p: [os.stat(p).st_size, os.stat(p).st_mtime_ns] if p and os.path.exists(p) else []
         return json.dumps([s.path, f(s.path)] + ([f(cow)] if cow else []))
 
-    def number(s):
-        """the same number again if the file has everything that was confirmed: what the FPGA has in its memory still counts, and the writes nobody has confirmed will come"""
+    def number(s, keep):
+        """the same number again if the file has everything that was confirmed: what the FPGA has in its memory still counts, and the writes nobody has confirmed will come. Otherwise 0"""
         try:
-            o = json.load(open(s.cow + '.id')); i = os.stat(s.cow); o = o if isinstance(o, dict) else dict(id=o[1], closed=o[0])
+            o = json.load(open(s.cow + '.id')); i = os.stat(s.cow); o = o if isinstance(o, dict) else dict(id=o[1], closed=o[0]); was, now = json.loads(o.get('image') or o['closed']), json.loads(s.sign())
+            if i.st_size and was[0] == now[0] and was[1] != now[1] and not keep: sys.exit(f'[DISK] {s.path} was changed after the sectors in {s.cow} had been written: together they are a damaged disk.\n       Delete {s.cow} to use the image as it is now, or give --keep-cow')
             if o.get('closed') == s.sign(s.cow): return o['id']
             if o.get('boot') and o['boot'] == boot() and o['image'] == s.sign() and o['file'] == i.st_ino and o['size'] <= i.st_size: return o['id']      # (killed: whatever was confirmed is there, as this computer has not stopped since)
         except (OSError, ValueError, TypeError, KeyError, IndexError): pass
-        return int.from_bytes(os.urandom(4), 'little') | 1
+        return 0
 
     def note(s, closed=None):                                                              # for number(), in one step
         i = os.fstat(s.log); f = s.cow + '.id'
@@ -130,21 +135,25 @@ class Disk:
             if time.monotonic() - s.t_bad > 10: s.t_bad = time.monotonic(); say(f'[DISK] {s.cow}: {e.strerror}. The writes of the PC wait until that is over')
             return False
 
+    def rewrite(s):
+        """a new file with every sector once takes the place of the old one"""
+        t = s.cow + '.tmp'; os.path.exists(t) and os.unlink(t); f = alone(t); q = bytearray()
+        try:
+            for b, (d, m) in sorted(s.over.items()):
+                for k in range(8):
+                    if m >> k & 1: q += (8 * b + k).to_bytes(4, 'little') + d[512 * k:512 * k + 512]
+                while len(q) > 1 << 20: del q[:os.write(f, q)]
+            while q: del q[:os.write(f, q)]
+            sync(f); s.note(s.sign(t)); os.replace(t, s.cow); os.close(s.log); s.log = f
+        except OSError: os.close(f); os.unlink(t); raise
+
     def close(s):
         if s.log is None or not s.flush(): return
-        t = s.cow + '.tmp'; n = os.fstat(s.log).st_size // 516
         try:
-            if n - s.n > s.n // 8:                                                         # every sector once. Not for a few: that would be a gigabyte copied at every end
-                with open(t, 'wb') as f:
-                    for b, (d, m) in sorted(s.over.items()):
-                        for k in range(8):
-                            if m >> k & 1: f.write((8 * b + k).to_bytes(4, 'little') + d[512 * k:512 * k + 512])
-                    f.flush(); sync(f.fileno())
-                s.note(s.sign(t)); os.replace(t, s.cow)
-            else: sync(s.log); s.note(s.sign(s.cow))
-        except OSError as e:                                                               # (no room for a second file: the first one is as good)
-            say(f'[DISK] {t}: {e.strerror}'); os.path.exists(t) and os.unlink(t); s.note(s.sign(s.cow))
-        os.close(s.log); s.log = None; say(f'[DISK] {s.n} changed sectors in {s.cow}')
+            if os.fstat(s.log).st_size // 516 - s.n > s.n // 8: s.rewrite()                # (not for a few sectors: that would be a gigabyte copied at every end)
+            else: sync(s.log)
+        except OSError as e: say(f'[DISK] {s.cow}.tmp: {e.strerror}')                      # (no room for a second file: the first one is as good)
+        s.note(s.sign(s.cow)); os.close(s.log); s.log = None; say(f'[DISK] {s.n} changed sectors in {s.cow}')
 
     def files(s):
         """ranges (first sector, number) of everything the file systems use, boot partition first; the whole disk if it is not FAT"""
@@ -241,6 +250,7 @@ class Link:
 
     def packet(s, d, a):
         m, ty, sub, seq, lba, fl = HDR.unpack_from(d)
+        if len(d) < {WRITE: 528, STATE: 80, LOOKED: 528}.get(ty, 16): return                # (cut off: a short record would shift all that follow in the file)
         if ty == WANT and sub == 0 or ty == WRITE and sub == 0: return s.v1(ty, seq, lba, d)
         if s.trace and ty in (WANT, WRITE): s.trace.write(struct.pack('<dBI', time.monotonic() - s.t0, 1 if ty == WANT else 2, lba))
         if ty in (WANT, WRITE):
@@ -586,8 +596,8 @@ def main():
     a('--disk', required=True, help='raw image of the disk (never written)'); a('--cow', help='file for the changed sectors (default: image name with .cow)'); a('--bind', default='0.0.0.0'); a('--fpga-ip', default='10.10.23.246'); a('--port', type=int, default=PORT); a('--fpga-port', type=int)
     a('--web-port', type=int, default=8652); a('--view-port', type=int, default=8653); a('--ahead', type=int, default=Link.AHEAD, help='KB sent behind a wanted sector'); a('--no-preload', action='store_true', help='send only what is wanted, and --ahead')
     a('--hot', help='file with the sectors wanted in earlier runs (default: ku5.hot next to the image)'); a('--trace', help='write every request of the FPGA to this file: "<dBI" seconds, 1 wanted / 2 written, sector'); a('--logo', action='store_true', help='leave MSDOS.SYS as it is')
-    a('--wait', type=float, default=20, help='seconds to wait for the end of another server that has the same file or port')
-    o = ap.parse_args(); d = Disk(o.disk, o.cow or os.path.splitext(o.disk)[0] + '.cow', o.wait)
+    a('--wait', type=float, default=20, help='seconds to wait for the end of another server that has the same file or port'); a('--keep-cow', action='store_true', help='use the .cow file although the image has been changed after it was made')
+    o = ap.parse_args(); d = Disk(o.disk, o.cow or os.path.splitext(o.disk)[0] + '.cow', o.wait, o.keep_cow)
     l = Link(d, o.bind, o.fpga_ip, o.port, o.ahead, not o.no_preload, o.hot or os.path.join(os.path.dirname(os.path.abspath(o.disk)), 'ku5.hot'), o.trace, o.fpga_port, o.wait); pc = Pc(l)
     k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); patient(lambda: k.bind(('127.0.0.1', o.view_port)), f'port {o.view_port}', o.wait); w = web(pc, o.web_port, o.wait)          # (first all that may be in use, then the first word to the FPGA)
     if not o.logo: d.quick_boot(); d.flush()
