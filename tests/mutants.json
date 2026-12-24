@@ -463,6 +463,21 @@
   ]
  },
  {
+  "name": "uop_cache_set_not_read_again_behind_a_miss",
+  "bug": "planted: the set that was read while the L1I found a miss is taken for that of the missed address",
+  "fixed": "",
+  "tests": [
+   "smc_.*_plain_.*|branch_rollback_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/uop_cache.sv",
+    "if (nx_bad && !nx_alt) redo_q <= 1'b1;",
+    "if (1'b0) redo_q <= 1'b1;"
+   ]
+  ]
+ },
+ {
   "name": "l2_fill_answers_with_old_line",
   "bug": "a line from the memory answered a read of the L1 while a newer version of the line waited in the posted write (found by the module bench)",
   "fixed": "l2pipe",
@@ -727,6 +742,36 @@
     "rtl/bpu.sv",
     "      al_v_q    <= redirect_valid && (bpu_arch_restore",
     "      al_v_q    <= 1'b0 && redirect_valid && (bpu_arch_restore"
+   ]
+  ]
+ },
+ {
+  "name": "predictor_index_without_the_carry",
+  "bug": "planted: the address sums for the predictor of a branch in the next 128 bytes are those of the line",
+  "fixed": "",
+  "tests": [
+   "test_w25_.*|branch_rollback_.*"
+  ],
+  "edits": [
+   [
+    "rtl/uop_cache.sv",
+    "bpu_x({rm[w].br_cy ? f1_hi1 : f1_pc[31:7], rm[w].br_lo});",
+    "bpu_x({f1_pc[31:7], rm[w].br_lo});"
+   ]
+  ]
+ },
+ {
+  "name": "predictor_index_misses_port_b",
+  "bug": "planted: a hit through the second port of the tags does not select the address sums for the predictor",
+  "fixed": "",
+  "tests": [
+   "branch_rollback_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/uop_cache.sv",
+    "wire [WAYS-1:0] rhx = rh & {WAYS{f1_br_sel}};",
+    "wire [WAYS-1:0] rhx = rh & {WAYS{f1_br_sel && !alt_q}};"
    ]
   ]
  },

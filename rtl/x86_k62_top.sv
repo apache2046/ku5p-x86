@@ -220,6 +220,7 @@ module x86_k62_top #(
   logic [3:0]         bpu_f1_pred_end_off;
   logic               bpu_pre_en;
   logic [31:0]        bpu_pre_pc;
+  bpu_x_t             bpu_pre_xa, bpu_pre_xb;
   logic               bpu_d_br_valid, bpu_d_uc_br, bpu_d_snap_req, bpu_d_ftb_ok, bpu_d_ftb_clear;
   logic [31:0]        bpu_d_br_pc, bpu_d_fetch_pc;
   logic [3:0]         bpu_d_br_end_off;
@@ -238,7 +239,7 @@ module x86_k62_top #(
   logic               l1i_f2_valid, l1i_f2_hit;
   logic [255:0]       l1i_f2_line;
   logic [31:0]        l1i_f2_addr;
-  logic               l1i_miss_busy;
+  logic               l1i_miss_busy, l1i_refill_busy;
   logic               smc_inval_pulse, l1i_evict_inval;
   logic               smc_hot_pulse, l1i_f2_hot;   // stores into marked lines (code that is changed again and again)
   logic [3:0]         l1i_meta_we;
@@ -768,6 +769,8 @@ module x86_k62_top #(
     .f1_pred_end_off(bpu_f1_pred_end_off),
     .pre_en(bpu_pre_en),
     .pre_pc(bpu_pre_pc),
+    .pre_xa(bpu_pre_xa),
+    .pre_xb(bpu_pre_xb),
     .d_br_valid(bpu_d_br_valid),
     .d_snap_req(bpu_d_snap_req),
     .d_uc_br(bpu_d_uc_br),
@@ -811,6 +814,7 @@ module x86_k62_top #(
     .f2_line(l1i_f2_line),
     .f2_addr(l1i_f2_addr),
     .miss_busy(l1i_miss_busy),
+    .refill_busy(l1i_refill_busy),
     .snoop_valid(smc_snoop_valid),
     .snoop_line_addr(smc_snoop_line_addr),
     .smc_inval_pulse(smc_inval_pulse),
@@ -1179,6 +1183,7 @@ module x86_k62_top #(
     .l1i_f2_addr(l1i_f2_addr),
     .l1i_f2_hot(l1i_f2_hot),
     .l1i_miss_busy(l1i_miss_busy),
+    .l1i_refill_busy(l1i_refill_busy),
     .smc_inval(smc_any_snoop_pulse || smc_uc_inval),
     .smc_hot_inval(smc_hot_pulse),
     .uc_evict_inval(uc_cam_evict_inval),
@@ -1193,6 +1198,8 @@ module x86_k62_top #(
     .bpu_f1_pred_end_off(bpu_f1_pred_end_off),
     .bpu_pre_en(bpu_pre_en),
     .bpu_pre_pc(bpu_pre_pc),
+    .bpu_pre_xa(bpu_pre_xa),
+    .bpu_pre_xb(bpu_pre_xb),
     .bpu_d_br_valid(bpu_d_br_valid),
     .bpu_d_snap_req(bpu_d_snap_req),
     .bpu_d_uc_br(bpu_d_uc_br),

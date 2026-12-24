@@ -163,6 +163,7 @@ module uop_cache #(
   input  logic [UC_BITS-3:0]        alt_set,        // ... and of the one after a branch that is finally predicted otherwise
   input  logic                      nx_alt,         // the next address is that one
   input  logic                      alt_bad,        // ... but alt_set is not its set
+  input  logic                      nx_bad,         // nx_set is not the set of the next address, that was known too late (looked at only if the next address is not that of alt_set)
   output logic                      f1_stale,       // the arrays do not show the set of f1_pc: keep the address, it is read again
   output logic [UC_BITS-3:0]        f1_next_set,    // set of f1_next_pc
   output logic                      f1_hit,
@@ -178,6 +179,9 @@ module uop_cache #(
   output logic                      f1_br_is_ret,
   output logic                      f1_br_is_ind,
   output logic [31:0]               f1_br_pc,
+  input  logic                      f1_br_sel,     // the predictor gets this address in this clock
+  output x86_k62_pkg::bpu_x_t       f1_br_xa,      // bpu_x(f1_br_pc) = f1_br_xa | f1_br_xb (ways 0 and 1 | ways 2 and 3); both 0 if the predictor gets another address
+  output x86_k62_pkg::bpu_x_t       f1_br_xb,
   input  logic                      f1_dir,        // direction of the conditional branch at the end of the line (uc_dir)
   input  logic [31:0]               f1_ras,        // top of the return stack, including the call / return in F2
 
@@ -467,6 +471,7 @@ module uop_cache #(
   always_ff @(posedge clk) begin
     alt_q    <= !rst && nx_alt;
     redo_q   <= rst || (nx_alt && (t_any || p_any || alt_bad));
+    if (nx_bad && !nx_alt) redo_q <= 1'b1;
     t_any_q  <= t_any;
     p_any_q  <= p_any;
     t_wset_q <= t_wset;
@@ -561,6 +566,16 @@ module uop_cache #(
   // (dont_touch: synthesis made "the line or the next one" into one adder with br_cy as its carry input, behind the choice of the way)
   (* dont_touch = "true" *) wire [31:7] f1_hi1 = f1_pc[31:7] + 25'd1;
   assign f1_br_pc      = {r_meta.br_cy ? f1_hi1 : f1_pc[31:7], r_meta.br_lo};
+  // What the indices of the tables need of this address (bpu_x) is made for every way beside the comparison of the tags; the hit selects it in two halves, and the predictor joins
+  // them in the LUT that adds the histories. The hit gets there through a LUT of its own (rhx, dont_touch): its 46 more loads would slow down the address of the next line.
+  (* dont_touch = "true" *) wire [WAYS-1:0] rhx = rh & {WAYS{f1_br_sel}};
+  logic [$bits(bpu_x_t)-1:0] br_xw [0:WAYS-1];
+  for (genvar w = 0; w < WAYS; w++) begin : g_brx
+    (* dont_touch = "true" *) wire [$bits(bpu_x_t)-1:0] br_x = bpu_x({rm[w].br_cy ? f1_hi1 : f1_pc[31:7], rm[w].br_lo});
+    assign br_xw[w] = br_x;
+  end
+  assign f1_br_xa      = (rhx[0] ? br_xw[0] : '0) | (rhx[1] ? br_xw[1] : '0);
+  assign f1_br_xb      = (rhx[2] ? br_xw[2] : '0) | (rhx[3] ? br_xw[3] : '0);
 `ifdef SIMULATION
   logic [31:0]         sim_br_pc [0:WAYS-1][0:UC_SETS-1];
   always_ff @(posedge clk) begin
