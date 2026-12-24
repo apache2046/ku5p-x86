@@ -188,7 +188,7 @@ def mutants(py, only, jobs, seed):
                     k = [t for t in tasks('quick', py, D + '/sim/tb_k62', seed + 100 * i, 2) if re.fullmatch(n, t[1])]
                     if not k: return m, None, f'no test {n}', time.time() - t0
                     for g, name, c, w in k:
-                        c = [x.replace(ROOT, D) for x in c]; nk += 1
+                        c = [x if x == py else x.replace(ROOT, D) for x in c]; nk += 1
                         try: f += subprocess.run(c, cwd=D, stdin=subprocess.DEVNULL, capture_output=True, timeout=900).returncode != 0
                         except subprocess.TimeoutExpired: f += 1
                     if f: break

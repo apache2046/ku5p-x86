@@ -41,15 +41,25 @@ class B:
             s._k(c, True); time.sleep(0.03); s._k(c, False)
             if sh: time.sleep(0.02); s._k('shift', False)
             time.sleep(delay)
-    def rel(s, dx, dy): s.ev(*[{'type': 'rel', 'data': {'axis': a, 'value': int(v)}} for a, v in (('x', dx), ('y', dy)) if v])
-    def btn(s, n, down): s.ev({'type': 'btn', 'data': {'down': down, 'button': n}})
+    def irq12(s): return int(s.q('human-monitor-command', **{'command-line': 'info irq'}).split('isa-i8259')[-1].split('\n12:')[1].split('\n')[0])
+    def served(s, n0, most=2.5):
+        """wait until the guest has fetched the mouse packet (3 or 4 interrupts): QEMU adds up motion that is not fetched yet, on a slow host the way to the corner would be mixed with the way back"""
+        t = time.time()
+        while time.time() - t < most and s.irq12() < n0 + 3: time.sleep(0.01)
+        time.sleep(0.004)
+    def rel(s, dx, dy): n = s.irq12(); s.ev(*[{'type': 'rel', 'data': {'axis': a, 'value': int(v)}} for a, v in (('x', dx), ('y', dy))]); s.served(n)
+    def flush(s, n=2):
+        for _ in range(n): s.rel(0, 0)
+    def btn(s, n, down): i = s.irq12(); s.ev({'type': 'btn', 'data': {'down': down, 'button': n}}); s.served(i)
     def mouse(s, dx, dy, reset_corner=False, click=False, double_click=False, click_btn=1, **k):
-        if reset_corner:                             # QEMU adds up motion that the guest has not fetched yet: wait until it has, or the way back is subtracted from the next one
-            for _ in range(10): s.rel(-120, -120); time.sleep(0.04)
-            time.sleep(0.45)
-        while dx or dy:
-            a, c = max(-90, min(90, dx)), max(-90, min(90, dy)); s.rel(a, c); dx -= a; dy -= c; time.sleep(0.035)
-        for _ in range(2 if double_click else 1 if click else 0): n = {1: 'left', 2: 'right', 3: 'middle'}[click_btn]; s.btn(n, True); time.sleep(0.09); s.btn(n, False); time.sleep(0.09)
+        if reset_corner:
+            for _ in range(12): s.rel(-110, -110)
+            s.flush()
+        while dx or dy: a, c = max(-100, min(100, dx)), max(-100, min(100, dy)); s.rel(a, c); dx -= a; dy -= c
+        s.flush()
+        n = {1: 'left', 2: 'right', 3: 'middle'}[click_btn]
+        for _ in range(2 if double_click else 0): s.btn(n, True); time.sleep(0.09); s.btn(n, False); time.sleep(0.09)
+        if click: s.btn(n, True); time.sleep(0.25); s.btn(n, False); time.sleep(0.1)
     def move(s, x, y): s.mouse(0, 0, reset_corner=True); s.mouse(round(x), round(y)); time.sleep(0.2)
     def click(s, x, y, double=False, btn=1): s.move(x, y); time.sleep(0.15); s.mouse(0, 0, click=not double, double_click=double, click_btn=btn)
     def snap(s, f):
