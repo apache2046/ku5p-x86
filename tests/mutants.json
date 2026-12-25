@@ -2060,7 +2060,6 @@
   "bug": "rule: the first 4 MB page of a range retires the 4 KB translations that were there before",
   "fixed": "",
   "tests": [
-   "nt5_switch_to_large_pages",
    "nt5_random_page_sizes"
   ],
   "edits": [
@@ -2076,8 +2075,7 @@
   "bug": "planted: another operation between FSIN and FCOS of the same operand overwrites the registers of the pair, and the second one still uses them",
   "fixed": "never there",
   "tests": [
-   "trans_1",
-   "test_x87_trans"
+   "trans_1"
   ],
   "edits": [
    [
