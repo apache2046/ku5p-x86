@@ -812,16 +812,26 @@ module ooo_backend #(
 `endif
   logic                 ckpt_free_found;
   logic [CKPT_BITS-1:0] ckpt_free_id;
+  // Two trees over groups of four, the group bits kept. Written as a search from place to place, "is there one" came out of the synthesis as the end of a chain of 12 LUTs, and it goes
+  // into lane_ok: 27 levels from ckpt_valid to the ready bits of the FP queues in the trial s34b (17 in s33, by luck).
+  (* keep = "true" *) logic [3:0] ckpt_fr_g;
+  logic [1:0]                     ckpt_fr_i [0:3];
   always_comb begin
-    ckpt_free_found = 1'b0;
-    ckpt_free_id    = '0;
-    for (int c = 0; c < CKPT_NUM; c++) begin
-      if (!ckpt_free_found && !ckpt_valid[c]) begin
-        ckpt_free_found = 1'b1;
-        ckpt_free_id    = CKPT_BITS'(c);
-      end
+    for (int g = 0; g < 4; g++) begin
+      ckpt_fr_g[g] = !(&ckpt_valid[4*g +: 4]);
+      ckpt_fr_i[g] = !ckpt_valid[4*g] ? 2'd0 : !ckpt_valid[4*g+1] ? 2'd1 : !ckpt_valid[4*g+2] ? 2'd2 : 2'd3;
     end
+    ckpt_free_found = |ckpt_fr_g;
+    ckpt_free_id    = ckpt_fr_g[0] ? {2'd0, ckpt_fr_i[0]} : ckpt_fr_g[1] ? {2'd1, ckpt_fr_i[1]} : ckpt_fr_g[2] ? {2'd2, ckpt_fr_i[2]} : ckpt_fr_g[3] ? {2'd3, ckpt_fr_i[3]} : 4'd0;
   end
+`ifdef SIMULATION
+  always @(posedge clk) if (!rst) begin
+    logic f; logic [CKPT_BITS-1:0] i;
+    f = 1'b0; i = '0;
+    for (int c = 0; c < CKPT_NUM; c++) if (!f && !ckpt_valid[c]) begin f = 1'b1; i = CKPT_BITS'(c); end
+    if ((f != ckpt_free_found) || (i != ckpt_free_id)) $fatal(1, "free checkpoint: %b %0d, not %b %0d", ckpt_free_found, ckpt_free_id, f, i);
+  end
+`endif
 
   // --------------------------------------------------------------------------
   // 3. Reorder Buffer (64 entries: 64-bit valid/done FFs + 4-bank 1R1W LUTRAM!)
