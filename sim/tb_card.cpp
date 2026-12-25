@@ -266,6 +266,12 @@ static void t_fill() {
   Card c = four(0x4440000, 2000); window(&c, -1); power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); window(&c, 1); menu(0xA1); if (!until([] { return started(2, 1); }, 20000)) BAD("no disk"); rd(1900); wr(17); uint64_t t0 = t;
   if (!until([] { return d->card_st[0] >> 14 & 1; }, 200000)) BAD("the memory is never full"); double v = 1936 * 512 / ((t - t0) / 1e6); run(200); std::printf("  1 MB filled with %.1f MB/s; clock of the card %s afterwards\n", v, c.c.hv[0] ? "high" : "low"); CHECK(v > 17, "filling is slow"); uint64_t k = c.c.clocks; run(300); CHECK(k == c.c.clocks, "the clock of the card goes on when there is nothing to do");
   for (uint32_t i = 0; i < 1936; i++) if (!c.reads.count(c.disks[1].start + i)) { BAD("sector %u was never read", i); break; } out(); for (int i = 0; i < 400; i++) { uint32_t l = rnd() % 2000; one_in(4) ? wr(l) : rd(l); } ends(c);
+  // the same with the next disk, chosen in the menu and by JTAG: what was complete of the disk before says nothing about this one. Only then "everything is in the memory" is true, and the card can go
+  for (int n : {3, 0}) {
+    if (n == 3) { window(&c, -1); power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); window(&c, 3); menu(0xA3); } else { put(&c); run(100); window(&c, 0); jtag(0x50); }
+    if (!until([&] { return started(2, n); }, 40000)) BAD("disk %d does not start", n); if (!until([] { return d->card_st[0] >> 14 & 1; }, 200000)) BAD("the memory is never full (disk %d)", n);
+    uint32_t gone = 0; for (uint32_t i = 0; i < c.disks[n].len; i++) gone += !c.reads.count(c.disks[n].start + i); CHECK(!gone, "disk %d: %u sectors were never read, but everything is said to be in the memory", n, gone); run(200); out(); for (int i = 0; i < 200; i++) rd(rnd() % c.disks[n].len); ends(c);
+  }
 }
 // sectors that cannot be read: an error for the PC, everything else goes on
 static void t_bad() {

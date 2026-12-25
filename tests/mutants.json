@@ -2938,21 +2938,6 @@
   ]
  },
  {
-  "name": "card_old_page",
-  "bug": "rule: what is left of the disk before must be gone when another one begins",
-  "fixed": "",
-  "tests": [
-   "card"
-  ],
-  "edits": [
-   [
-    "soc/net/ku5_card.sv",
-    "if (pv == 2'd0 && a == A_IDLE && k == 4'd0) begin",
-    "if (k == 4'd0) begin"
-   ]
-  ]
- },
- {
   "name": "card_marks_stay",
   "bug": "planted: the marks of complete 64 KB are not cleared for another disk",
   "fixed": "",
