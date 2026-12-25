@@ -133,6 +133,9 @@ def faults():
     """damaged blocks and answers, blocks the card refuses, commands it does not hear, packets lost in the network: everything is done again until it is right"""
     s = Sim(); s.do('fill 3'); s.c.start(); s.set(flip_data=300, flip_cmd=200, drop_cmd=200, refuse=200, loss=300); d = noise(1 << 19, 4); s.c.write(5000, d); r = bytes(s.c.read(5000, 1024)); q = bytes(s.c.read(100000, 1024)); s.set(flip_data=0, flip_cmd=0, drop_cmd=0, refuse=0, loss=0)
     assert r == d == s.get(5000, 1024); assert q == s.get(100000, 1024); x = s.end(); assert x['faults'] > 5 and x['lost'] > 3 and s.c.retries > 5, (x, s.c.retries); print(f'   {x["faults"]} faults of the card, {x["lost"]} packets lost, {s.c.retries} new starts')
+    # only packets get lost, but many: each one of the 1024 with data counts (with few losses it is luck whether one of these is among them)
+    s = Sim(busy_min=1e5, busy_max=1e6); s.do('fill 3'); s.c.start(); s.set(loss=60); d = noise(1 << 20, 9); s.c.write(9000, d); s.set(loss=0); g = b''.join(s.get(9000 + a, 512) for a in range(0, 2048, 512)); w = sum(g[i:i + 512] != d[i:i + 512] for i in range(0, 1 << 20, 512)); assert w == 0, f'{w} wrong sectors after lost packets'
+    s.set(loss=60); r = bytes(s.c.read(9000, 2048)); s.set(loss=0); assert r == d, 'read wrongly with lost packets'; x = s.end(); assert x['lost'] > 20, x; print(f'   {x["lost"]} more packets lost, no wrong sector')
 
 
 def pulled():

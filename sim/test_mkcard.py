@@ -109,10 +109,14 @@ def main():
         with open(D + 'x.img', 'rb') as f: v = K.Fat16(f, K.MENU + 63); same(v.tree(), {y: d for y, d in R.items() if y != x and not y.startswith(x + b'/')}, nm); assert v.lost == 0, v.lost
     e = refuse(K.make, D + 'x.img', [('A', p, None)], say=quiet, leave=[('A', 'NOTHING.X')]); assert 'there is no' in e, e; refuse(K.make, D + 'x.img', [('A', p, None)], say=quiet, leave=[('B', nm)])
     f = disk(D + 'ntfs.img', 120000, [(7, 63, 119937, 1)]); f.close(); e = refuse(K.make, D + 'x.img', [('XP', D + 'ntfs.img', None)], say=quiet); assert 'type 07' in e, e
-    f = disk(p := D + 'big.img', 131072, [(14, 63, 20417, 1), (14, 20480, 110592, 0)]); fat16(f, 63, 20417, rnd, 0.3, spc=1); fat16(f, 20480, 110592, rnd, 0.3); f.close()
+    while True:                                                                            # (drawn again until there is a file with two clusters or more, and another one)
+        f = disk(p := D + 'big.img', 131072, [(14, 63, 20417, 1), (14, 20480, 110592, 0)]); fat16(f, 63, 20417, rnd, 0.3, spc=1); fat16(f, 20480, 110592, rnd, 0.3); f.close()
+        with open(p, 'rb') as f: v = K.Fat16(f, 20480)
+        two = [c for c in range(2, v.n + 2) if 2 <= v.fat[c] <= v.n + 1 and v.fat[v.fat[c]] >= 0xFFF8]; end = [c for c in range(2, v.n + 2) if v.fat[c] >= 0xFFF8 and two and c != v.fat[two[0]]]
+        if two and end: break
     f = disk(D + 'free.img', 120000, [(7, 63, 60000, 1)]); f.close(); out = []; K.make(D + 'x.img', [('XP', D + 'free.img', None)], say=out.append)                 # (nothing is used behind the new end)
     with open(D + 'big.img', 'r+b') as f:                                                  # two files with the same cluster
-        v = K.Fat16(f, 20480); c = next(c for c in range(2, v.n) if 2 <= v.fat[c] < 0xFFF0 and v.fat[v.fat[c]] >= 0xFFF8); o = next(c2 for c2 in range(2, v.n) if v.fat[c2] >= 0xFFF8 and c2 != v.fat[c]); v.fat[o] = v.fat[c]; v.put(v.rs, v.fat.tobytes())
+        v = K.Fat16(f, 20480); v.fat[end[0]] = v.fat[two[0]]; v.put(v.rs, v.fat.tobytes())
     refuse(K.make, D + 'x.img', [('A', D + 'big.img', None)], say=quiet)
     # four disks, the full size of the board; sectors the PC has written; what is on the card is what was in the images
     K.MOST = FULL; I = []; D4 = [('Windows 98', 40000), ('Windows 2000', FULL), ('Windows XP', 30001), ('Linux', 65536)]
