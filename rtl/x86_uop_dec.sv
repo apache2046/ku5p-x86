@@ -1053,23 +1053,22 @@ module x86_uop_dec #(
               end
               u[n].fp_dst_en    = 1'b1; u[n].fp_dst_st = reg_f; u[n].fp_pop = 2'd3; n++;
               u_cnt             = n;
-            end else if ((op == 8'h6E) || (op == 8'h6F)) begin // MOVD mm, r/m32 / MOVQ mm, mm/m64
+            end else if (((op == 8'h6F) || (op == 8'h7F)) && !is_mem) begin // MOVQ mm, mm (load and store form)
+              u[0]              = mk_sys(SYS_MMX_CPY, op[4] ? rm : reg_f, op[4] ? reg_f : rm, 1'b0, 16'd0);
+              u[0].op           = UOP_FP_CPY; u[0].fu = FU_FP;
+              u[0].fp_src2_en   = 1'b1; u[0].fp_src2_st = op[4] ? reg_f : rm;
+              u[0].fp_dst_en    = 1'b1; u[0].fp_dst_st  = op[4] ? rm : reg_f; u[0].fp_pop = 2'd3;
+              u_cnt             = 3'd1;
+            end else if ((op == 8'h6E) || (op == 8'h6F)) begin // MOVD mm, r/m32 / MOVQ mm, m64
               if (is_mem) begin
                 u[0]            = mk_ld(REG_NONE, W32, 1'b0, 1'b0, REG_NONE, 32'd0);
                 u[0].op         = UOP_LD_FP; u[0].cc = op[0] ? 4'd5 : 4'd6;
               end else begin
-                u[0]            = mk_uop((op[0] && mx_pipe1) ? UOP_MMX_M : UOP_MMX_A, FU_FP);
-                u[0].cc         = op[0] ? MXA_MOV : MXA_MOVD;
-                u[0].fp_src2_en = op[0]; u[0].fp_src2_st = rm;
-                if (!op[0]) u[0].rs1 = {1'b0, rm};
+                u[0]            = mk_uop(UOP_MMX_A, FU_FP);
+                u[0].cc         = MXA_MOVD;
+                u[0].rs1        = {1'b0, rm};
               end
               u[0].fp_dst_en    = 1'b1; u[0].fp_dst_st = reg_f; u[0].fp_pop = 2'd3;
-              u_cnt             = 3'd1;
-            end else if ((op == 8'h7F) && !is_mem) begin // MOVQ mm, mm (store form)
-              u[0]              = mk_uop(mx_pipe1 ? UOP_MMX_M : UOP_MMX_A, FU_FP);
-              u[0].cc           = MXA_MOV;
-              u[0].fp_src2_en   = 1'b1; u[0].fp_src2_st = reg_f;
-              u[0].fp_dst_en    = 1'b1; u[0].fp_dst_st  = rm; u[0].fp_pop = 2'd3;
               u_cnt             = 3'd1;
             end else begin // MOVD r/m32, mm / MOVQ m64, mm: raw significand -> integer register or store
               n = 3'd0;

@@ -1332,7 +1332,8 @@ def gen_fp_sq_fwd(rng, n_ops=110):
 # ---------------------------------------------------------------------------
 # Category 17: the issue queues of the two FP pipes and the waiting rooms in front of them. A slow number (a load that misses the caches, a division) holds up long chains of
 # MMX or x87 operations until queues and waiting rooms are full; between them operations that are ready at once, integer registers, condition codes and control words as operands, and
-# branches that nobody can predict, known early or late: they cut the waiting rooms off in the middle, or behind what has already gone into the queue
+# branches that nobody can predict, known early or late: they cut the waiting rooms off in the middle, or behind what has already gone into the queue. After copies several registers of
+# the program stand in one physical register: FRSTOR and FBLD (with --sys, in the system unit) must not write into it
 # ---------------------------------------------------------------------------
 def gen_fp_queue(rng, blocks=5):
     S = SCRATCH_BASE; F = S + 0x300; W = S + 0x200; far = 0x100000
@@ -1342,9 +1343,18 @@ def gen_fp_queue(rng, blocks=5):
     lines += [f"mov word [0x{F + 0x40 + 2 * i:x}], 0x{w:x}" for i, w in enumerate((0x37F, 0x27F, 0xF7F, 0x77F))]
     lines += [f"mov dword [0x{F + 0x50 + 4 * i:x}], {rng.randrange(1, 9)}" for i in range(4)]
     lines += ["mov esi, 0", f"mov ebx, 0x{rng.getrandbits(32) | 1:08x}", f"mov dword [0x21f00], {rng.randint(8, 16)}"]
-    if mmx: lines += [f"movq mm{i}, [0x{S + 8 * rng.randrange(32):x}]" for i in range(8)]
-    lines += [".loop:"]
-    lab = [0]; late_flags = rng.random() < 0.4
+    lines += [f"mov dword [0x{F + 0x70:x}], 0x{''.join(rng.choice('0123456789') for _ in range(8))}", f"mov dword [0x{F + 0x74:x}], 0x12", f"mov dword [0x{F + 0x78:x}], 0"]
+    if mmx: lines += [f"movq mm{i}, [0x{S + 8 * i + 64:x}]" for i in range(8)]
+    else: lines += ["fninit"] + [f"fld dword [0x{F + 4 * i:x}]" for i in range(5)]
+    lines += [f"%ifdef SYSM\n    fnsave [0x{S + 0x800:x}]\n    frstor [0x{S + 0x800:x}]\n%endif", ".loop:"]
+    lab = [0]; late_flags = rng.random() < 0.4; img = S + 0x800                                     # image for FRSTOR: eight (five) different numbers
+
+    def system():
+        if rng.random() < 0.7 or mmx:
+            if mmx: a = rng.randrange(8); lines.extend(f"movq mm{b}, mm{a}" for b in rng.sample(range(8), rng.randint(1, 5)))
+            else: lines.extend(f"fst st{i}" for i in rng.sample(range(1, 5), rng.randint(1, 3)))
+            lines.append(f"%ifdef SYSM\n    frstor [0x{img:x}]\n%endif")
+        else: lines.append(f"%ifdef SYSM\n    fbld [0x{F + 0x70:x}]\n    faddp st{rng.randrange(1, 5)}, st0\n%endif")
 
     def step(): lines.extend(["mov edx, ebx", "shl edx, 13", "xor ebx, edx", "mov edx, ebx", "shr edx, 17", "xor ebx, edx", "mov edx, ebx", "shl edx, 5", "xor ebx, edx"])
 
@@ -1389,7 +1399,7 @@ def gen_fp_queue(rng, blocks=5):
         elif k < 0.98: lines.append(f"fldcw [0x{F + 0x40 + 2 * rng.randrange(4):x}]")
         else: lines.append(f"fdiv {m}")
 
-    op = mx if mmx else fx
+    def op(p): system() if rng.random() < 0.012 else mx(p) if mmx else fx(p)
     for _ in range(blocks):
         if mmx:
             slow_int(); lines += ["movd mm0, eax", f"{rng.choice(['paddw', 'punpckldq', 'pmullw'])} mm0, mm{rng.randrange(4, 8)}"]

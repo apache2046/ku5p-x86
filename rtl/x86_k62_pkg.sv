@@ -230,7 +230,8 @@ package x86_k62_pkg;
     SYS_ENTER      = 6'd59,  // C8 ENTER alloc16, nest>=2 (runs in sys_unit -> zero sq_xpage deadlock!)
     SYS_FBLD       = 6'd60,  // FBLD m80bcd  (serial BCD -> binary conversion, about 100 cycles)
     SYS_FBSTP      = 6'd61,  // FBSTP m80bcd (serial binary -> BCD conversion, about 130 cycles)
-    SYS_REP_IO     = 6'd62   // REP INS / REP OUTS: the elements up to the end of the page (UOP_IN with cc = {1, INS, element width})
+    SYS_REP_IO     = 6'd62,  // REP INS / REP OUTS: the elements up to the end of the page (UOP_IN with cc = {1, INS, element width})
+    SYS_MMX_CPY    = 6'd63   // MOVQ mm, mm whose source was written by an x87 instruction (treg = destination, aux = source)
   } sys_subop_t;
 
   // Internal RISC86 Micro-Operation Opcodes (7-bit for clean system/x87/ALU2 expansion)
@@ -322,7 +323,10 @@ package x86_k62_pkg;
     UOP_MMX_M      = 7'd76,  // FP pipe 1: everything except MOVD mm, r32
     // MOV / POP Sreg, LES..LGS: ALU2 looks the selector up in the descriptor cache and writes a renamed segment register. imm holds the
     // complete sys_unit operation: on a miss or any irregular case it runs at the ROB head as before (and flushes younger uops)
-    UOP_SEGLD      = 7'd77
+    UOP_SEGLD      = 7'd77,
+    // Copy of an FP register (MOVQ mm, mm): the destination gets the physical register of source 2. Only the renaming sees it: no queue, no pipe, done at once.
+    // If the source of a MOVQ holds an x87 number, imm is a complete operation of the system unit, which does the copy at the ROB head
+    UOP_FP_CPY     = 7'd78
   } uop_op_t;
 
   // Functions of UOP_MMX_A / UOP_MMX_M: arithmetic and logic (MXA_*), multiply / shift / pack / unpack (MXM_*)
@@ -410,6 +414,7 @@ package x86_k62_pkg;
     logic       is_cwp;    // allocates a control register: FLDCW or a segment load
     logic       is_ckpt;
     logic       is_seg;    // segment load: last uop of its dispatch group
+    logic       is_cpy;    // UOP_FP_CPY
   } uq_meta_t;
 
   function automatic uq_meta_t calc_uq_meta(input dec_uop_t u);
@@ -421,7 +426,8 @@ package x86_k62_pkg;
     m.is_cwp   = (u.op == UOP_FP_FLDCW) || (u.op == UOP_SEGLD);
     m.is_ckpt  = u.is_branch || (u.op inside {UOP_CLD, UOP_STD});
     m.is_seg   = (u.op == UOP_SEGLD);
-    is_nop_l   = (u.op == UOP_NOP) || (u.fu == FU_SYS);
+    m.is_cpy   = (u.op == UOP_FP_CPY);
+    is_nop_l   = (u.op == UOP_NOP) || (u.op == UOP_FP_CPY) || (u.fu == FU_SYS);
     is_fp_p1   = (u.op inside {UOP_FP_MUL, UOP_FP_DIV, UOP_FP_SQRT, UOP_FP_PACK, UOP_MMX_M}) ||
                  ((u.op == UOP_FP_MISC) && (u.cc[3] || !u.cc[2]));
     if (is_nop_l)                                      m.qtype = 4'd4;

@@ -78,6 +78,42 @@ module iq_age_pick #(
 endmodule
 
 // ----------------------------------------------------------------------------
+// fp_release — which physical FP registers come free when micro-ops retire
+//   After a copy two registers of the program stand in one physical register. It is free when the last of them gets another one: when, counted for the lane that
+//   replaces it, no register of the commit map names it any more, with what the lanes up to this one add and take away. The answer comes a clock later.
+// ----------------------------------------------------------------------------
+module fp_release #(
+  parameter int B = 6,
+  parameter int A = 9
+) (
+  input  logic         clk,
+  input  logic         rst,
+  input  logic [B-1:0] map [0:A-1],      // commit map before this clock's micro-ops
+  input  logic [2:0]   v,                // lane k writes a register: nw instead of old
+  input  logic [B-1:0] nw  [0:2],
+  input  logic [B-1:0] old [0:2],
+  output logic [2:0]   fr_v,
+  output logic [B-1:0] fr_p [0:2]
+);
+  logic [2:0] fr;
+  always_comb
+    for (int k = 0; k < 3; k++) begin
+      logic [3:0] names;
+      logic [1:0] less;
+      names = 4'd0;
+      less  = 2'd0;
+      for (int r = 0; r < A; r++)  names = names + 4'(map[r] == old[k]);
+      for (int j = 0; j <= k; j++) names = names + 4'(v[j] && (nw[j]  == old[k]));
+      for (int j = 0; j <= k; j++) less  = less  + 2'(v[j] && (old[j] == old[k]));
+      fr[k] = v[k] && (names == {2'd0, less});
+    end
+  always_ff @(posedge clk) begin
+    fr_v <= rst ? 3'd0 : fr;
+    fr_p <= old;
+  end
+endmodule
+
+// ----------------------------------------------------------------------------
 // iq_wait_ctl — waiting room in front of an issue queue: positions, level, and the way that new micro-ops take
 //   Direct: from dispatch into the queue, up to 3 a clock, as long as there are free entries. The first free entry belongs to the oldest one in the waiting room, if
 //   there is one; so what comes later may stand in the queue earlier, but never without the other one getting in as well, and an old one cannot be locked out.
@@ -470,6 +506,7 @@ module ooo_backend #(
   output logic [7:0]                       arch_fp_tag,    // the x87 registers that hold a value
   input  logic [2:0]                       sys_fp_ridx,
   output logic [79:0]                      arch_fp_rdata,
+  output logic                             arch_fp_quiet,  // no result of the FP pipes is on its way
 `ifdef SIMULATION
   output logic [79:0]                      arch_fp_rdata_c,
 `endif
@@ -721,6 +758,8 @@ module ooo_backend #(
   logic [1:0]           cffl_cap_q;
 
   logic [FPRF_BITS:0]   fp_fl_head, fp_fl_tail;
+  logic [FPRF_BITS:0]   fp_fl_chead;      // the head for the commit map: all micro-ops that took a register up to here have retired
+  logic [FPRF_BITS-1:0] fp_fl_cnext;      // the register there
   logic [1:0]           fpfl_cap_q;
 
   logic [FPCC_BITS:0]   fpcc_fl_head, fpcc_fl_tail;
@@ -745,6 +784,7 @@ module ooo_backend #(
     logic [FPCW_BITS-1:0]              fpcw_rat;
     logic [4:0][FPCW_BITS-1:0]         seg_rat;
     logic [2:0]                        fp_top;
+    logic [7:0]                        mmxr;
     logic [PRF_BITS:0]                 int_fl_head;
     logic [FLG_BITS:0]                 flg_fl_head;
     logic [CF_BITS:0]                  cf_fl_head;
@@ -808,6 +848,7 @@ module ooo_backend #(
     logic [FPRF_BITS-1:0] old_fprd;
     logic                 fprd_en;
     logic [3:0]           fp_dst_a;
+    logic                 fp_alloc;       // ... a new one, not the one of another register (copy)
     logic                 fp_xchg;
     logic [2:0]           fp_xchg_si;
     logic [2:0]           fp_new_top;
@@ -994,6 +1035,7 @@ module ooo_backend #(
     logic [FPRF_BITS-1:0] fprd;
     logic [FPRF_BITS-1:0] old_fprd;
     logic [3:0]           fp_dst_a;
+    logic                 fp_alloc;       // ... a new one, not the one of another register (copy)
     logic                 fp_xchg;
     logic [2:0]           fp_xchg_si;
     logic [2:0]           fp_new_top;
@@ -1265,25 +1307,70 @@ module ooo_backend #(
   logic [FPRF_BITS-1:0] fp_fl_wd    [0:2];
   logic [FPCC_BITS-1:0] fpcc_fl_wd  [0:2];
   logic [2:0]           int_fl_we, flg_fl_we, cf_fl_we, fp_fl_we, fpcc_fl_we;
+  // FP registers that the commit map gets: from the retiring micro-ops, and in lane 0 from the system unit (FRSTOR, FBLD; no micro-op retires then). As a register may
+  // stand for two, the system unit does not write into it but takes a new one like everybody else: the next one behind those of the retired micro-ops. A younger
+  // micro-op that holds it will be flushed, and has written its result already: the system unit waits until none is on its way (arch_fp_quiet)
+  logic                 sys_fv_q;
+  logic [2:0]           ret_fv;
+  logic [2:0]           fpr_v;
+  logic [FPRF_BITS-1:0] fpr_p [0:2];
+  logic [FPRF_BITS-1:0] ret_fnw [0:2], ret_fold [0:2];
+  always_comb
+    for (int k = 0; k < 3; k++) begin
+      ret_fv[k]   = (ret_q[k].valid && ret_q[k].fprd_en) || ((k == 0) && sys_fv_q);
+      ret_fnw[k]  = ret_q[k].fprd;
+      ret_fold[k] = ret_q[k].old_fprd;
+    end
+  fp_release #(.B(FPRF_BITS), .A(ARCH_FPREGS)) u_fp_rel (.clk(clk), .rst(rst), .map(aret_fp_rat), .v(ret_fv), .nw(ret_fnw), .old(ret_fold), .fr_v(fpr_v), .fr_p(fpr_p));
+`ifdef SIMULATION
+  logic sys_fp_own_q;
+  // Every register is in the ring, taken by a micro-op that has not retired, or named by the commit map
+  always_ff @(posedge clk) if (!rst && !(|fl_busy)) begin
+    int n;
+    n = 0;
+    for (int r = 0; r < ARCH_FPREGS; r++) begin
+      logic first;
+      first = 1'b1;
+      for (int q = 0; q < r; q++) if (aret_fp_rat[q] == aret_fp_rat[r]) first = 1'b0;
+      if (first) n = n + 1;
+      for (int k = 0; k < 3; k++) if (fpr_v[k] && (aret_fp_rat[r] == fpr_p[k])) $fatal(1, "FP register %0d comes free, but R%0d stands in it", fpr_p[k], r);
+    end
+    if (int'((FPRF_BITS+1)'(fp_fl_tail - fp_fl_chead)) + $countones(fpr_v) != FPRF_SIZE - n)
+      $fatal(1, "FP registers: %0d free for the commit map, %0d more in this clock, %0d in use", (FPRF_BITS+1)'(fp_fl_tail - fp_fl_chead), $countones(fpr_v), n);
+    if (do_flush && smc_flush_q && (|ret_fv)) $fatal(1, "a flush of everything while the commit map changes");
+    if (sys_wb_fp_we && ((ret_cnt != 2'd0) || (|ret_fv))) $fatal(1, "the system unit writes an FP register while the commit map changes");
+    sys_fp_own_q <= !do_flush && (sys_fp_own_q || sys_wb_fp_we);
+    if ((sys_fp_own_q || sys_wb_fp_we) && (ld_fp_wb.valid || fp_wb0.valid || fp_wb1.valid)) $fatal(1, "a result for an FP register behind a write of the system unit");
+    // What an MMX instruction has written has ones in the upper bits, and so has every copy of it
+    for (int k = 0; k < 3; k++)
+      if (ret_fv[k] && ret_q[k].valid && (ret_q[k].fp_tg == 3'd3) && (rd_fp_prf(ret_q[k].fprd) >> 64 != 80'hFFFF))
+        $fatal(1, "MMX register %0d holds %h", ret_q[k].fp_dst_a, rd_fp_prf(ret_q[k].fprd));
+  end
+`endif
+
   always_comb begin
     for (int k = 0; k < 3; k++) begin
       int_fl_we[k]  = ret_q[k].valid && ret_q[k].prd_en;
       int_fl_wd[k]  = ret_q[k].old_prd;
       flg_fl_we[k]  = ret_q[k].valid && ret_q[k].writes_flags;
       cf_fl_we[k]   = ret_q[k].valid && ret_q[k].writes_cf;
-      fp_fl_we[k]   = ret_q[k].valid && ret_q[k].fprd_en;
+      fp_fl_we[k]   = fpr_v[k];
       fpcc_fl_we[k] = ret_q[k].valid && ret_q[k].fp_writes_cc;
       flg_fl_wd[k]  = ret_q[k].old_pflg;
       cf_fl_wd[k]   = ret_q[k].old_pcf;
-      fp_fl_wd[k]   = ret_q[k].old_fprd;
+      fp_fl_wd[k]   = fpr_p[k];
       fpcc_fl_wd[k] = ret_q[k].old_fpcc;
     end
   end
-  free_ring #(.BITS(PRF_BITS))                 u_int_fl  (.clk(clk), .rst(rst), .busy(fl_busy[0]), .head(int_fl_head[PRF_BITS-1:0]),   .rd(int_fl_win),  .tail(int_fl_tail[PRF_BITS-1:0]),   .we(int_fl_we),  .wd(int_fl_wd));
-  free_ring #(.BITS(FLG_BITS))                 u_flg_fl  (.clk(clk), .rst(rst), .busy(fl_busy[1]), .head(flg_fl_head[FLG_BITS-1:0]),   .rd(flg_fl_win),  .tail(flg_fl_tail[FLG_BITS-1:0]),   .we(flg_fl_we),  .wd(flg_fl_wd));
-  free_ring #(.BITS(CF_BITS))                  u_cf_fl   (.clk(clk), .rst(rst), .busy(fl_busy[2]), .head(cf_fl_head[CF_BITS-1:0]),     .rd(cf_fl_win),   .tail(cf_fl_tail[CF_BITS-1:0]),     .we(cf_fl_we),   .wd(cf_fl_wd));
-  free_ring #(.BITS(FPRF_BITS))                u_fp_fl   (.clk(clk), .rst(rst), .busy(fl_busy[3]), .head(fp_fl_head[FPRF_BITS-1:0]),   .rd(fp_fl_win),   .tail(fp_fl_tail[FPRF_BITS-1:0]),   .we(fp_fl_we),   .wd(fp_fl_wd));
-  free_ring #(.BITS(FPCC_BITS))                u_fpcc_fl (.clk(clk), .rst(rst), .busy(fl_busy[4]), .head(fpcc_fl_head[FPCC_BITS-1:0]), .rd(fpcc_fl_win), .tail(fpcc_fl_tail[FPCC_BITS-1:0]), .we(fpcc_fl_we), .wd(fpcc_fl_wd));
+  wire [PRF_BITS-1:0]  unused_int_rd1;
+  wire [FLG_BITS-1:0]  unused_flg_rd1;
+  wire [CF_BITS-1:0]   unused_cf_rd1;
+  wire [FPCC_BITS-1:0] unused_fpcc_rd1;
+  free_ring #(.BITS(PRF_BITS))                 u_int_fl  (.clk(clk), .rst(rst), .busy(fl_busy[0]), .head(int_fl_head[PRF_BITS-1:0]),   .rd(int_fl_win), .head1(PRF_BITS'(0)), .rd1(unused_int_rd1),  .tail(int_fl_tail[PRF_BITS-1:0]),   .we(int_fl_we),  .wd(int_fl_wd));
+  free_ring #(.BITS(FLG_BITS))                 u_flg_fl  (.clk(clk), .rst(rst), .busy(fl_busy[1]), .head(flg_fl_head[FLG_BITS-1:0]),   .rd(flg_fl_win), .head1(FLG_BITS'(0)), .rd1(unused_flg_rd1),  .tail(flg_fl_tail[FLG_BITS-1:0]),   .we(flg_fl_we),  .wd(flg_fl_wd));
+  free_ring #(.BITS(CF_BITS))                  u_cf_fl   (.clk(clk), .rst(rst), .busy(fl_busy[2]), .head(cf_fl_head[CF_BITS-1:0]),     .rd(cf_fl_win), .head1(CF_BITS'(0)), .rd1(unused_cf_rd1),   .tail(cf_fl_tail[CF_BITS-1:0]),     .we(cf_fl_we),   .wd(cf_fl_wd));
+  free_ring #(.BITS(FPRF_BITS))                u_fp_fl   (.clk(clk), .rst(rst), .busy(fl_busy[3]), .head(fp_fl_head[FPRF_BITS-1:0]),   .rd(fp_fl_win), .head1(fp_fl_chead[FPRF_BITS-1:0]), .rd1(fp_fl_cnext),   .tail(fp_fl_tail[FPRF_BITS-1:0]),   .we(fp_fl_we),   .wd(fp_fl_wd));
+  free_ring #(.BITS(FPCC_BITS))                u_fpcc_fl (.clk(clk), .rst(rst), .busy(fl_busy[4]), .head(fpcc_fl_head[FPCC_BITS-1:0]), .rd(fpcc_fl_win), .head1(FPCC_BITS'(0)), .rd1(unused_fpcc_rd1), .tail(fpcc_fl_tail[FPCC_BITS-1:0]), .we(fpcc_fl_we), .wd(fpcc_fl_wd));
 
   // Hardware Self-Modifying Code (SMC) ROB-Head Drain & Refetch FSM
   typedef enum logic [1:0] { SMC_IDLE = 2'd0, SMC_DRAIN = 2'd1, SMC_SNOOP = 2'd2 } smc_st_t;
@@ -2072,6 +2159,8 @@ module ooo_backend #(
   // Segment load for the system unit: it failed in the pipeline, or a cached descriptor has been overwritten since it was looked up
   wire seg_stale       = seg_stale_q || seg_kill;
   wire rob_h0_seg_slow = (rob_h0.op == UOP_SEGLD) && (rob_h0_done ? seg_stale : rob_sys_v[rob_head[ROB_BITS-1:0]]);
+  // Copy of an MMX register for the system unit: the source holds an x87 number
+  wire rob_h0_slow     = rob_h0_seg_slow || ((rob_h0.op == UOP_FP_CPY) && !rob_h0_done);
   wire sys_h0_committed_se = (rob_cnt != '0) && rob_h0_valid && rob_h0_done &&
                              rob_sys_v[rob_head[ROB_BITS-1:0]];
   // Pure-FF quiesce stage: freeze all 7 IQs + dispatch via sys_quiesce_q BEFORE launching u_sys/u_mmu!
@@ -2084,7 +2173,7 @@ module ooo_backend #(
                             ((sys_mode && intr_rdy && !begun_insn && !in_atomic_ret_q && !sys_h0_committed_se) ||
                              (sys_mode && (rob_h0_exc || scan_exc_q) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) ||
                              (sys_mode && !rob_h0_done && (rob_h0.op == UOP_FAULT) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) ||
-                             (((rob_h0.is_sys && !rob_h0_done && sys_h0_is_u_sys) || rob_h0_seg_slow) && sys_h0_srdy && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))));
+                             (((rob_h0.is_sys && !rob_h0_done && sys_h0_is_u_sys) || rob_h0_slow) && sys_h0_srdy && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))));
   // v6.3: Deferred mem_viol — check if at least 1 complete x86 instruction is strictly older than mem_viol_rob_q!
   logic mv_has_older_insn;
   always_comb begin
@@ -2131,7 +2220,7 @@ module ooo_backend #(
                             !(dbg_step_mode && (rob_h0.pc != init_entry_pc));
   wire sys_u_launch_op    = sys_drain_rdy && !sys_u_launch_intr && !mmu_dw_launch && !sys_u_launch_exc && !sys_u_launch_fault &&
                             (rob_cnt != '0) && rob_h0_valid &&
-                            ((rob_h0.is_sys && !rob_h0_done && sys_h0_is_u_sys) || rob_h0_seg_slow) && sys_h0_srdy &&
+                            ((rob_h0.is_sys && !rob_h0_done && sys_h0_is_u_sys) || rob_h0_slow) && sys_h0_srdy &&
                             !(dbg_step_mode && (rob_h0.pc != init_entry_pc));
   wire sys_u_launch_any   = sys_u_launch_intr || sys_u_launch_exc || sys_u_launch_fault || sys_u_launch_op;
   wire pipe_freeze_sys    = sys_quiesce_q || sys_u_in_flight || mmu_dw_req_q || mmu_dw_busy || mmu_dw_done;
@@ -2574,7 +2663,8 @@ module ooo_backend #(
           5: w = iq_fp0[i].valid && ((!iq_fp0[i].rdy_int && int_spec_ready[iq_fp0[i].u.prs1]) || (!iq_fp0[i].rdy_fa && fp_ready[iq_fp0[i].u.fprs1]) || (!iq_fp0[i].rdy_fb && fp_ready[iq_fp0[i].u.fprs2]) || (!iq_fp0[i].rdy_cc && fpcc_ready[iq_fp0[i].u.fpcc_src]));
           default: w = iq_fp1[i].valid && ((!iq_fp1[i].rdy_fa && fp_ready[iq_fp1[i].u.fprs1]) || (!iq_fp1[i].rdy_fb && fp_ready[iq_fp1[i].u.fprs2]));
         endcase
-        miss_n[q][i] <= (rst || !w) ? 4'd0 : miss_n[q][i] + 4'd1;
+        // (FRSTOR takes registers that younger micro-ops have as their destination; those who wait for them will be flushed)
+        miss_n[q][i] <= (rst || !w || ((q >= 5) && sys_u_active_q)) ? 4'd0 : miss_n[q][i] + 4'd1;
         if (!rst && w && (miss_n[q][i] == 4'd8)) $fatal(1, "issue queue %0d entry %0d missed a wake-up", q, i);
       end
     end
@@ -2886,6 +2976,7 @@ module ooo_backend #(
   // Step 10a: Per-lane static decode & unconditional prefix sums (parallel!)
   logic [2:0] p_seg;            // segment load
   logic [2:0] p_fcw;            // FLDCW
+  logic [2:0] p_cpy;            // copy of an FP register: takes none
   logic [2:0] p_val, p_prd, p_fpst, p_flg, p_cf, p_fprd, p_fpcc, p_fpcw, p_ckpt, p_ld, p_st;
   logic [2:0] p_route [0:2];
   logic [1:0] pre_prd [0:2], cum_prd [0:2];
@@ -3082,6 +3173,24 @@ module ooo_backend #(
     .fl_pos(flush_ckpt_rd.wf0_pos), .cap(iqf0_cap), .direct(wf0_dir), .some(wf0_some), .push(wf0_push), .xfer(wf0_x), .pos(wf0_pos), .ra(wf0_ra));
   iq_wait_ctl #(.AW(WF_AW), .PB(ROB_BITS+1)) u_wf1 (.clk(clk), .rst(rst), .free(iqf1_free), .cum(cum_iqf1), .cnt(disp_cnt), .fl(do_flush), .fl_all(smc_flush_q),
     .fl_pos(flush_ckpt_rd.wf1_pos), .cap(iqf1_cap), .direct(wf1_dir), .some(wf1_some), .push(wf1_push), .xfer(wf1_x), .pos(wf1_pos), .ra(wf1_ra));
+  // Registers R0..R7 that hold an MMX number: written by an MMX instruction, and no x87 instruction has written a register since. Their bits 79..64 are ones. Only
+  // such a register can be the source of a copy at rename; from any other one the copy differs in these bits, and the system unit does it (cpy_slow). MMX
+  // instructions have absolute register numbers, so this does not wait for the stack pointer
+  logic [7:0] mmxr_q, aret_mmxr;
+  logic [7:0] snap_mmxr [0:2];
+  logic [2:0] cpy_slow;
+  always_comb begin
+    logic [7:0] c;
+    logic       mmx;
+    c = mmxr_q;
+    for (int k = 0; k < 3; k++) begin
+      mmx         = (uq_in[k].fp_pop == 2'd3);
+      cpy_slow[k] = p_cpy[k] && mmx && !c[uq_in[k].fp_src2_st];
+      if (uq_in[k].fp_xchg || (uq_in[k].fp_dst_en && !uq_in[k].fp_dst_tmp && !mmx)) c = 8'd0;
+      else if (uq_in[k].fp_dst_en && !uq_in[k].fp_dst_tmp)                          c[uq_in[k].fp_dst_st] = 1'b1;
+      snap_mmxr[k] = c;
+    end
+  end
   // A checkpoint is written one clock after the dispatch: the position is then the one behind the whole group
   wire [1:0] ckpt_ln = p_ckpt[0] ? 2'd0 : p_ckpt[1] ? 2'd1 : 2'd2;
   always_ff @(posedge clk) begin
@@ -3096,7 +3205,8 @@ module ooo_backend #(
       p_fpst[k]   = uq_meta_in[k].is_fpst;
       p_flg[k]    = uq_in[k].writes_flags;
       p_cf[k]     = uq_in[k].writes_cf;
-      p_fprd[k]   = uq_in[k].fp_dst_en;
+      p_cpy[k]    = uq_meta_in[k].is_cpy;
+      p_fprd[k]   = uq_in[k].fp_dst_en && !uq_meta_in[k].is_cpy;
       p_fpcc[k]   = uq_in[k].fp_writes_cc;
       p_fpcw[k]   = uq_meta_in[k].is_cwp;
       p_seg[k]    = uq_meta_in[k].is_seg;
@@ -3230,18 +3340,18 @@ module ooo_backend #(
 
     dec_uop_t             du;
     ren_uop_t             ru;
-    logic [3:0]           fp_s1_a, fp_s2_a, fp_d_a, s0_a, si_a;
+    logic [3:0]           fp_s1_a, fp_s2_a, fp_d_a, s0_a;
     logic [2:0]           after_push_top, map_top;
     logic                 is_mmx;
     logic [ROB_BITS-1:0]  this_rob;
-    logic [FPRF_BITS-1:0] tmp_fp;
-    logic                 tmp_fp_rdy;
+    logic [FPRF_BITS-1:0] tmp_fp, rd_fp;
+    logic                 tmp_fp_rdy, rd_fp_rdy;
     logic                 raw1, raw2, raw_flg, raw_cf, raw_fpcc, raw_fpcw;
     logic [PRF_BITS-1:0]  r_base1, r_base2, r_base_d;
 
     du = '0; ru = '0;
-    fp_s1_a = 4'd0; fp_s2_a = 4'd0; fp_d_a = 4'd0; s0_a = 4'd0; si_a = 4'd0;
-    after_push_top = 3'd0; map_top = 3'd0; is_mmx = 1'b0; this_rob = '0; tmp_fp = '0; tmp_fp_rdy = 1'b0;
+    fp_s1_a = 4'd0; fp_s2_a = 4'd0; fp_d_a = 4'd0; s0_a = 4'd0;
+    after_push_top = 3'd0; map_top = 3'd0; is_mmx = 1'b0; this_rob = '0; tmp_fp = '0; tmp_fp_rdy = 1'b0; rd_fp = '0; rd_fp_rdy = 1'b0;
     raw1 = 1'b0; raw2 = 1'b0; raw_flg = 1'b0; raw_cf = 1'b0; raw_fpcc = 1'b0; raw_fpcw = 1'b0; rd_seg = 1'b0;
     r_base1 = '0; r_base2 = '0; r_base_d = '0;
 
@@ -3391,23 +3501,27 @@ module ooo_backend #(
       disp_rfa_ok[k] = !ru.fprs1_en || cur_fp_rdy[fp_s1_a];
       disp_rfb_ok[k] = !ru.fprs2_en || cur_fp_rdy[fp_s2_a];
 
-      disp_old_fprd[k] = p_fprd[k] ? cur_fp_rat[fp_d_a] : '0;
+      disp_old_fprd[k] = du.fp_dst_en ? cur_fp_rat[fp_d_a] : '0;
 
       // Apply lane k's x87 stack mutation onto rolling cur_fp_rat / cur_fp_rdy / cur_fp_top
-      if (du.fp_xchg) begin
-        s0_a             = {1'b0, cur_fp_top};
-        si_a             = {1'b0, (cur_fp_top + du.fp_src2_st)};
-        tmp_fp           = cur_fp_rat[s0_a];
-        cur_fp_rat[s0_a] = cur_fp_rat[si_a];
-        cur_fp_rat[si_a] = tmp_fp;
-        tmp_fp_rdy       = cur_fp_rdy[s0_a];
-        cur_fp_rdy[s0_a] = cur_fp_rdy[si_a];
-        cur_fp_rdy[si_a] = tmp_fp_rdy;
-      end
-      if (p_fprd[k]) begin
-        cur_fp_rat[fp_d_a] = alloc_fprd[k];
-        cur_fp_rdy[fp_d_a] = 1'b0;
-      end
+      // FXCH swaps ST(0) and ST(i); a copy gives its destination the register of the source; a result gets a new one. FXCH and the copy read the map where the second
+      // operand of the lane reads it, so the copy adds no way through the map to those that are there
+      s0_a       = {1'b0, cur_fp_top};
+      tmp_fp     = cur_fp_rat[s0_a];
+      tmp_fp_rdy = cur_fp_rdy[s0_a];
+      rd_fp      = cur_fp_rat[fp_s2_a];
+      rd_fp_rdy  = cur_fp_rdy[fp_s2_a];
+      for (int r = 0; r < ARCH_FPREGS; r++)
+        if ((du.fp_xchg && (s0_a == 4'(r))) || (p_cpy[k] && (fp_d_a == 4'(r)))) begin
+          cur_fp_rat[r] = rd_fp;
+          cur_fp_rdy[r] = rd_fp_rdy;
+        end else if (du.fp_xchg && (fp_s2_a == 4'(r))) begin
+          cur_fp_rat[r] = tmp_fp;
+          cur_fp_rdy[r] = tmp_fp_rdy;
+        end else if (p_fprd[k] && (fp_d_a == 4'(r))) begin
+          cur_fp_rat[r] = alloc_fprd[k];
+          cur_fp_rdy[r] = 1'b0;
+        end
       cur_fp_top = is_mmx ? 3'd0 : (after_push_top + {1'b0, du.fp_pop});
 
       for (int r = 0; r < ARCH_FPREGS; r++) snap_fp_rat[k][r] = cur_fp_rat[r];
@@ -3464,7 +3578,7 @@ module ooo_backend #(
         arch_rd: du.rd, prd: ru.prd, old_prd: disp_old_prd[k], prd_en: ru.prd_en,
         pflg_dst: ru.pflg_dst, old_pflg: disp_old_pflg[k], writes_flags: ru.writes_flags,
         pcf_dst: ru.pcf_dst, old_pcf: disp_old_pcf[k], writes_cf: ru.writes_cf,
-        fprd: ru.fprd, old_fprd: disp_old_fprd[k], fprd_en: ru.fprd_en,
+        fprd: p_cpy[k] ? ru.fprs2 : ru.fprd, old_fprd: disp_old_fprd[k], fprd_en: du.fp_dst_en, fp_alloc: ru.fprd_en,
         fp_dst_a: fp_d_a, fp_xchg: du.fp_xchg,
         fp_xchg_si: ru.fp_top_snap + du.fp_src2_st,
         fp_new_top: cur_fp_top,
@@ -3490,6 +3604,7 @@ module ooo_backend #(
       snap_ckpt[k].fpcw_rat     = snap_fpcw_rat[k];
       for (int s = 0; s < 5; s++) snap_ckpt[k].seg_rat[s] = seg_rat[s];      // a branch and a segment load are never in one group in this order
       snap_ckpt[k].fp_top       = snap_fp_top[k];
+      snap_ckpt[k].mmxr         = snap_mmxr[k];
       snap_ckpt[k].int_fl_head  = int_fl_head  + (PRF_BITS+1)'(cum_prd[k]);
       snap_ckpt[k].flg_fl_head  = flg_fl_head  + (FLG_BITS+1)'(cum_flg[k]);
       snap_ckpt[k].cf_fl_head   = cf_fl_head   + (CF_BITS+1)'(cum_cf[k]);
@@ -3594,7 +3709,7 @@ module ooo_backend #(
       t_i = t_i + (PRF_BITS+1)'(ret_q[k].valid && ret_q[k].prd_en);
       t_f = t_f + (FLG_BITS+1)'(ret_q[k].valid && ret_q[k].writes_flags);
       t_c = t_c + (CF_BITS+1)'(ret_q[k].valid && ret_q[k].writes_cf);
-      t_p = t_p + (FPRF_BITS+1)'(ret_q[k].valid && ret_q[k].fprd_en);
+      t_p = t_p + (FPRF_BITS+1)'(fpr_v[k]);
       t_q = t_q + (FPCC_BITS+1)'(ret_q[k].valid && ret_q[k].fp_writes_cc);
     end
     for (int j = 0; j < 4; j++) begin
@@ -3602,7 +3717,7 @@ module ooo_backend #(
         h_i = !do_flush ? int_fl_head  : smc_flush_q ? int_fl_tail  - (PRF_BITS+1)'(PRF_SIZE - ARCH_REGS)      : flush_ckpt_rd.int_fl_head;
         h_f = !do_flush ? flg_fl_head  : smc_flush_q ? flg_fl_tail  - (FLG_BITS+1)'(FLG_SIZE - 1)              : flush_ckpt_rd.flg_fl_head;
         h_c = !do_flush ? cf_fl_head   : smc_flush_q ? cf_fl_tail   - (CF_BITS+1)'(CF_SIZE - 1)                : flush_ckpt_rd.cf_fl_head;
-        h_p = !do_flush ? fp_fl_head   : smc_flush_q ? fp_fl_tail   - (FPRF_BITS+1)'(FPRF_SIZE - ARCH_FPREGS)  : flush_ckpt_rd.fp_fl_head;
+        h_p = !do_flush ? fp_fl_head   : smc_flush_q ? fp_fl_chead                                             : flush_ckpt_rd.fp_fl_head;
         h_q = !do_flush ? fpcc_fl_head : smc_flush_q ? fpcc_fl_tail - (FPCC_BITS+1)'(FPCC_SIZE - 1)            : flush_ckpt_rd.fpcc_fl_head;
         h_w = !do_flush ? fpcw_fl_head : smc_flush_q ? fpcw_fl_tail - (FPCW_BITS+1)'(CWP_FREE)                 : flush_ckpt_rd.fpcw_fl_head;
         t_r = !do_flush ? rob_tail     : smc_flush_q ? rob_head                                                : flush_ckpt_rd.rob_tail;
@@ -3800,6 +3915,12 @@ module ooo_backend #(
                                                  : pl_fp0.fprs1;
   wire [79:0]          fp_rd0_v = rd_fp_prf(fp_rd0_p);
   assign arch_fp_rdata          = exf0_q.fa;     // a clock later (no result of the FP pipes is on its way while the system unit works)
+  // Nothing has started for 15 clocks (longer than any operation with a fixed time, with all waiting for the write port), and the unit for the long ones is idle
+  logic [3:0]          fp_quiet_q;
+  assign arch_fp_quiet          = &fp_quiet_q;
+  always_ff @(posedge clk)
+    if (rst || exf0_q.valid || exf1_q.valid || fp_ds_flight_q) fp_quiet_q <= 4'd0;
+    else if (!arch_fp_quiet)                                   fp_quiet_q <= fp_quiet_q + 4'd1;
 `ifdef SIMULATION
   assign arch_fp_rdata_c        = fp_rd0_v;
 `endif
@@ -3968,6 +4089,10 @@ module ooo_backend #(
       cffl_cap_q <= 2'd0;
 
       fp_fl_head <= '0;
+      fp_fl_chead <= '0;
+      sys_fv_q <= 1'b0;
+      mmxr_q <= 8'd0;
+      aret_mmxr <= 8'd0;
       fp_fl_tail <= (FPRF_BITS+1)'(FPRF_SIZE - ARCH_FPREGS);
       fpfl_cap_q <= 2'd0;
 
@@ -4564,9 +4689,9 @@ module ooo_backend #(
         rob_done_v[fps_rob] <= 1'b1;
       if (sys_wb_fp_we) begin
         // Architectural FRSTOR write MUST take priority over any speculative younger FLD!
-        fp_prf_w0[aret_fp_rat[{1'b0, sys_wb_fp_idx}]]  <= sys_wb_fp_data;
-        fp_prf_lvt[aret_fp_rat[{1'b0, sys_wb_fp_idx}]] <= 2'd0;
-        fp_ready[aret_fp_rat[{1'b0, sys_wb_fp_idx}]]   <= 1'b1;
+        fp_prf_w0[fp_fl_cnext]  <= sys_wb_fp_data;
+        fp_prf_lvt[fp_fl_cnext] <= 2'd0;
+        fp_ready[fp_fl_cnext]   <= 1'b1;
       end else if (ld_fp_wb.valid && !(do_flush && rob_fl(flush_rng, ld_fp_wb.rob_idx))) begin
         if (ld_fp_wb.fprd_en) begin
           fp_prf_w0[ld_fp_wb.fprd]  <= ld_fp_wb.fdata;
@@ -4790,7 +4915,7 @@ module ooo_backend #(
           sys_u_is_temp_in_q  <= 1'b0;
           sys_u_in_merge_q    <= 1'b0;
         end else begin
-          // UOP_SYS_OP (v6.4: zero-flush POPF when is_mem_q=1 & !df_chg), or a segment load that could not be done in the pipeline
+          // UOP_SYS_OP (v6.4: zero-flush POPF when is_mem_q=1 & !df_chg), or a segment load or copy that could not be done in the pipeline
           sys_subop_t su_sub;
           logic       su_popf_fast;
           su_sub              = sys_subop_t'(rob_h0.imm[5:0]);
@@ -5528,7 +5653,7 @@ module ooo_backend #(
             writes_flags: re.writes_flags, pflg_dst: re.pflg_dst, old_pflg: re.old_pflg,
             writes_cf: re.writes_cf, pcf_dst: re.pcf_dst, old_pcf: re.old_pcf,
             fprd_en: re.fprd_en, fprd: re.fprd, old_fprd: re.old_fprd,
-            fp_dst_a: re.fp_dst_a, fp_xchg: re.fp_xchg,
+            fp_dst_a: re.fp_dst_a, fp_alloc: re.fp_alloc, fp_xchg: re.fp_xchg,
             fp_xchg_si: re.fp_xchg_si, fp_new_top: re.fp_new_top, fp_tg: re.fp_tg,
             fp_writes_cc: re.fp_writes_cc, fpcc_dst: re.fpcc_dst, old_fpcc: re.old_fpcc,
             writes_fpcw: re.writes_fpcw, is_seg: (re.op == UOP_SEGLD), seg_id: re.seg_id, pfpcw_dst: re.pfpcw_dst, old_pfpcw: re.old_pfpcw,
@@ -5543,6 +5668,13 @@ module ooo_backend #(
             last_ret_next_pc_q <= re.next_pc;
           end
         end
+      end
+      sys_fv_q <= sys_wb_fp_we;
+      if (sys_wb_fp_we) begin                                            // the system unit writes R[sys_wb_fp_idx]
+        ret_q[0].fprd     <= fp_fl_cnext;
+        ret_q[0].old_fprd <= aret_fp_rat[{1'b0, sys_wb_fp_idx}];
+        ret_q[0].fp_dst_a <= {1'b0, sys_wb_fp_idx};
+        ret_q[0].fp_alloc <= 1'b1;
       end
       // Stage D2 REP Trip-Count Tracker (100% pure-FF inputs ret_q/ret_rep_* -> cuts 25 LL off rob_done_v!)
       rep_train_v_q <= 1'b0;
@@ -5645,9 +5777,6 @@ module ooo_backend #(
             if (ret_q[k].writes_cf) begin
               n_cfl_t = n_cfl_t + 1'b1;
             end
-            if (ret_q[k].fprd_en) begin
-              n_fpfl_t = n_fpfl_t + 1'b1;
-            end
             if (ret_q[k].fp_writes_cc) begin
               n_fpccfl_t = n_fpccfl_t + 1'b1;
             end
@@ -5662,6 +5791,9 @@ module ooo_backend #(
               inc_insns = inc_insns + ((ret_rep_kind_q[k] == 2'd2) ? 4'd4 : ret_q[k].is_fused ? 4'd2 : 4'd1); // 4x REP group
           end
         end
+
+        for (int k = 0; k < 3; k++) n_fpfl_t = n_fpfl_t + (FPRF_BITS+1)'(fpr_v[k]);
+        fp_fl_chead <= fp_fl_chead + (FPRF_BITS+1)'(ret_fv[0] && ret_q[0].fp_alloc) + (FPRF_BITS+1)'(ret_fv[1] && ret_q[1].fp_alloc) + (FPRF_BITS+1)'(ret_fv[2] && ret_q[2].fp_alloc);
 
         // Flat per-register Commit RAT priority muxes (1-LUT6 per bit!)
         for (int r = 0; r < ARCH_REGS; r++) begin
@@ -5681,11 +5813,11 @@ module ooo_backend #(
         else if (ret_q[0].valid && ret_q[0].writes_cf)    aret_cf_rat  <= ret_q[0].pcf_dst;
 
         for (int r = 0; r < ARCH_FPREGS; r++) begin
-          if (ret_q[2].valid && ret_q[2].fprd_en && (ret_q[2].fp_dst_a == 4'(r)))
+          if (ret_fv[2] && (ret_q[2].fp_dst_a == 4'(r)))
             aret_fp_rat[r] <= ret_q[2].fprd;
-          else if (ret_q[1].valid && ret_q[1].fprd_en && (ret_q[1].fp_dst_a == 4'(r)))
+          else if (ret_fv[1] && (ret_q[1].fp_dst_a == 4'(r)))
             aret_fp_rat[r] <= ret_q[1].fprd;
-          else if (ret_q[0].valid && ret_q[0].fprd_en && (ret_q[0].fp_dst_a == 4'(r)))
+          else if (ret_fv[0] && (ret_q[0].fp_dst_a == 4'(r)))
             aret_fp_rat[r] <= ret_q[0].fprd;
           else if (ret_q[0].valid && ret_q[0].fp_xchg && (4'(r) == {1'b0, ret_q[0].fp_new_top}))
             aret_fp_rat[r] <= xchg_si_v;
@@ -5716,6 +5848,17 @@ module ooo_backend #(
             end
           end
           aret_fp_tag <= sys_wb_fp_tag_we ? sys_wb_fp_tag : tg;
+        end
+        begin
+          logic [7:0] c;
+          c = aret_mmxr;
+          for (int k = 0; k < 3; k++)
+            if (ret_q[k].valid && (ret_q[k].fp_xchg || (ret_q[k].fprd_en && !ret_q[k].fp_dst_a[3]))) begin
+              if (ret_q[k].fp_tg == 3'd3) c[ret_q[k].fp_dst_a[2:0]] = 1'b1;
+              else                        c = 8'd0;
+            end
+          if (sys_wb_fp_we) c[sys_wb_fp_idx] = &sys_wb_fp_data[79:64];   // (a program gets its MMX registers back)
+          aret_mmxr <= c;
         end
         if (sys_wb_fp_st_we)     aret_fp_top <= sys_wb_fp_top;
         else if (ret_q[2].valid) aret_fp_top <= ret_q[2].fp_new_top;
@@ -5761,11 +5904,12 @@ module ooo_backend #(
           fpcw_rat <= aret_fpcw_rat;
           for (int s = 0; s < 5; s++) seg_rat[s] <= aret_seg_rat[s];
           fp_top   <= aret_fp_top;
+          mmxr_q   <= aret_mmxr;
 
           int_fl_head  <= int_fl_tail  - (PRF_BITS+1)'(PRF_SIZE - ARCH_REGS);
           flg_fl_head  <= flg_fl_tail  - (FLG_BITS+1)'(FLG_SIZE - 1);
           cf_fl_head   <= cf_fl_tail   - (CF_BITS+1)'(CF_SIZE - 1);
-          fp_fl_head   <= fp_fl_tail   - (FPRF_BITS+1)'(FPRF_SIZE - ARCH_FPREGS);
+          fp_fl_head   <= fp_fl_chead;
           fpcc_fl_head <= fpcc_fl_tail - (FPCC_BITS+1)'(FPCC_SIZE - 1);
           fpcw_fl_head <= fpcw_fl_tail - (FPCW_BITS+1)'(CWP_FREE);
           rob_tail     <= rob_head;
@@ -5779,6 +5923,7 @@ module ooo_backend #(
           fpcw_rat <= flush_ckpt_rd.fpcw_rat;
           for (int s = 0; s < 5; s++) seg_rat[s] <= flush_ckpt_rd.seg_rat[s];
           fp_top   <= flush_ckpt_rd.fp_top;
+          mmxr_q   <= flush_ckpt_rd.mmxr;
 
           int_fl_head  <= flush_ckpt_rd.int_fl_head;
           flg_fl_head  <= flush_ckpt_rd.flg_fl_head;
@@ -5809,6 +5954,7 @@ module ooo_backend #(
         fpcw_rat <= n_fpcw_rat;
         for (int s = 0; s < 5; s++) seg_rat[s] <= n_seg_rat[s];
         fp_top   <= n_fp_top;
+        mmxr_q   <= (disp_cnt == 2'd3) ? snap_mmxr[2] : (disp_cnt == 2'd2) ? snap_mmxr[1] : snap_mmxr[0];
 
         int_fl_head  <= n_int_fl_head;
         flg_fl_head  <= n_flg_fl_head;
@@ -5848,9 +5994,9 @@ module ooo_backend #(
 
             // Populate ROB valid & done FFs
             rob_valid_v[ridx]  <= 1'b1;
-            rob_done_v[ridx]   <= (du.op == UOP_NOP); // NOP & FXCH complete at dispatch!
+            rob_done_v[ridx]   <= (du.op == UOP_NOP) || (p_cpy[k] && !cpy_slow[k]); // NOP, FXCH and copies of FP registers complete at dispatch!
             rob_last_v[ridx]   <= du.is_last_uop;
-            rob_sys_v[ridx]    <= (du.fu == FU_SYS);
+            rob_sys_v[ridx]    <= (du.fu == FU_SYS) || cpy_slow[k];
             rob_exc_v[ridx]    <= 1'b0;
             rob_if_mod_v[ridx] <= (du.op == UOP_SYS_OP) &&
                                   (sys_subop_t'(du.imm[5:0]) inside {SYS_CLI, SYS_STI, SYS_POPF});

@@ -14,6 +14,8 @@ module free_ring #(
   output logic            busy,
   input  logic [BITS-1:0] head,
   output logic [BITS-1:0] rd [0:NR-1],
+  input  logic [BITS-1:0] head1,         // one more place, anywhere
+  output logic [BITS-1:0] rd1,
   input  logic [BITS-1:0] tail,
   input  logic [NW-1:0]   we,            // these registers come back, in this order
   input  logic [BITS-1:0] wd [0:NW-1]
@@ -35,7 +37,7 @@ module free_ring #(
   end
   assign busy = init_q;
 
-  logic [BITS-1:0] b_rd [0:3];
+  logic [BITS-1:0] b_rd [0:3], b_rd1 [0:3];
   for (genvar b = 0; b < 4; b++) begin : g_bank
     (* ram_style = "distributed" *) logic [BITS-1:0] m [0:(1<<AW)-1];
 `ifdef SIMULATION
@@ -65,8 +67,10 @@ module free_ring #(
       w_a = init_q ? cnt_q : (tail[BITS-1:2] + AW'({1'b0, tail[1:0]} > 3'(b)));
     end
     always_ff @(posedge clk) if (w_en) m[w_a] <= w_d;
-    assign b_rd[b] = m[head[BITS-1:2] + AW'({1'b0, head[1:0]} > 3'(b))];
+    assign b_rd[b]  = m[head[BITS-1:2] + AW'({1'b0, head[1:0]} > 3'(b))];
+    assign b_rd1[b] = m[head1[BITS-1:2]];
   end
+  assign rd1 = b_rd1[head1[1:0]];
   for (genvar r = 0; r < NR; r++) begin : g_rd
     assign rd[r] = b_rd[2'(head[1:0] + 2'(r))];
   end

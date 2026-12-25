@@ -5934,6 +5934,125 @@ start:
     fstp dword [0x30040]
     cmp dword [0x30040], 0x3F800000
     jne fail
+    ; ---- bits 79..64: ones in every register that an MMX instruction writes, also in the copy of an x87 number, whose source keeps its own
+%macro REG 5                                 ; image, register, significand (upper, lower half), bits 79..64
+    cmp dword [%1+28+10*%2], %4
+    jne fail
+    cmp dword [%1+28+10*%2+4], %3
+    jne fail
+    cmp word [%1+28+10*%2+8], %5
+    jne fail
+%endmacro
+    fninit
+    fld1
+    fldpi
+    fldz                                     ; R7 = 1.0, R6 = pi, R5 = 0.0
+    movq mm0, mm7
+    movq mm1, mm0
+    db 0x0F, 0x7F, 0xF2                      ; movq mm2, mm6 (store form)
+    movq mm3, mm5
+    fnsave [0x30100]                         ; (TOP = 0: ST(i) = R(i))
+    mov edx, 0x3011
+    REG 0x30100, 0, 0x80000000, 0, 0xFFFF
+    REG 0x30100, 1, 0x80000000, 0, 0xFFFF
+    REG 0x30100, 2, 0xC90FDAA2, 0x2168C235, 0xFFFF
+    REG 0x30100, 3, 0, 0, 0xFFFF
+    REG 0x30100, 5, 0, 0, 0
+    REG 0x30100, 6, 0xC90FDAA2, 0x2168C235, 0x4000
+    REG 0x30100, 7, 0x80000000, 0, 0x3FFF
+    frstor [0x30100]                         ; R0..R3 come back as MMX numbers, R5..R7 as x87 numbers
+    movq mm4, mm1
+    movq mm5, mm6
+    movq mm6, mm4
+    fnsave [0x30180]
+    mov edx, 0x3012
+    REG 0x30180, 0, 0x80000000, 0, 0xFFFF
+    REG 0x30180, 2, 0xC90FDAA2, 0x2168C235, 0xFFFF
+    REG 0x30180, 4, 0x80000000, 0, 0xFFFF
+    REG 0x30180, 5, 0xC90FDAA2, 0x2168C235, 0xFFFF
+    REG 0x30180, 6, 0x80000000, 0, 0xFFFF
+    REG 0x30180, 7, 0x80000000, 0, 0x3FFF
+    frstor [0x30180]
+    emms
+    fld1
+    fldpi
+    fxch                                     ; R6 = 1.0, R7 = pi
+    movq mm0, mm7
+    movq mm1, mm6
+    movq mm2, mm4                            ; MMX number, but x87 instructions have written since
+    fnsave [0x30100]
+    mov edx, 0x3013
+    REG 0x30100, 0, 0xC90FDAA2, 0x2168C235, 0xFFFF
+    REG 0x30100, 1, 0x80000000, 0, 0xFFFF
+    REG 0x30100, 2, 0x80000000, 0, 0xFFFF
+    REG 0x30100, 6, 0x80000000, 0, 0x3FFF
+    REG 0x30100, 7, 0xC90FDAA2, 0x2168C235, 0x4000
+    ; all kinds of writers, each on top of an x87 number
+    frstor [0x30100]
+    emms
+    fld1
+    fldpi
+    fldpi
+    fldpi
+    fldpi
+    fldpi
+    fldpi
+    fldpi
+    mov ecx, 0x00030005
+    movq mm0, [0x30000]
+    movd mm1, [0x30000]
+    movd mm2, ecx
+    movq mm3, mm0
+    pmullw mm3, mm2
+    psrlq mm4, 3
+    pxor mm5, mm5
+    packuswb mm6, mm2
+    paddd mm7, [0x30000]
+    fnsave [0x30180]
+    mov edx, 0x3014
+    REG 0x30180, 0, 0x89ABCDEF, 0x01234567, 0xFFFF
+    REG 0x30180, 1, 0, 0x01234567, 0xFFFF
+    REG 0x30180, 2, 0, 0x00030005, 0xFFFF
+    REG 0x30180, 3, 0, 0x03695B03, 0xFFFF
+    REG 0x30180, 4, 0x1921FB54, 0x442D1846, 0xFFFF
+    REG 0x30180, 5, 0, 0, 0xFFFF
+    REG 0x30180, 6, 0x00000305, 0x0000FF00, 0xFFFF
+    REG 0x30180, 7, 0x09ABCDEF, 0x01234567, 0xFFFF
+    ; a mispredicted path writes a register with an MMX instruction: when it is taken back, the x87 number is there again, and its copy needs new upper bits
+    mov ecx, 40
+    mov esi, 0x2545F491
+.mp:
+    fninit
+    fld1                                     ; R7 = 1.0
+    mov eax, esi
+    shl eax, 13
+    xor esi, eax
+    mov eax, esi
+    shr eax, 17
+    xor esi, eax
+    mov eax, esi
+    shl eax, 5
+    xor esi, eax
+    imul eax, esi, 0x01000193
+    imul eax, eax, 0x01000193
+    test eax, 0x10000                        ; known late, nobody can predict it
+    jz .mp_copy
+    paddd mm7, mm7                           ; 1.0 + 1.0 as MMX numbers: 0
+    movq mm1, mm7
+    movq mm2, mm1
+    jmp .mp_next
+.mp_copy:
+    movq mm1, mm7
+    movq mm2, mm1
+    fnsave [0x30100]
+    mov edx, 0x3015
+    REG 0x30100, 1, 0x80000000, 0, 0xFFFF
+    REG 0x30100, 2, 0x80000000, 0, 0xFFFF
+    REG 0x30100, 7, 0x80000000, 0, 0x3FFF
+.mp_next:
+    dec ecx
+    jnz .mp
+    fninit
     ; ---- 16-bit addressing, segment override, base + index store
     mov ebx, 0x3000
     mov esi, 0x10
@@ -5992,7 +6111,7 @@ idtr:
 """
     regs, _, out = run_asm("w30_mmx", asm, max_cycles=1500000)
     assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0030, f"W30 failed: {regs}\n{out}"
-    print("  PASS  [W30] MMX architecture: CPUID, #NM / #UD, x87 aliasing, FNSAVE / FRSTOR, addressing forms")
+    print("  PASS  [W30] MMX architecture: CPUID, #NM / #UD, x87 aliasing, FNSAVE / FRSTOR, upper bits of copies, addressing forms")
 
 
 # ============================================================================
@@ -8299,6 +8418,91 @@ V: dq 1234.0
     print(f"  PASS  [W45] {n} x FBSTP / FNSAVE with younger x87 results on their way: right memory images")
 
 
+
+# ============================================================================
+# [W46] The system unit writes FP registers (MOVQ mm, mm from an x87 number, FRSTOR) while younger FP operations are in the pipes. The physical register that it takes for
+# its result is the destination of one of them: their results must not come after it. A chain of multiplications in front of the instruction gives the younger operations
+# a start of 0 to 70 clocks.
+# ============================================================================
+def test_w46_fp_registers_written_before_younger_results():
+    body = []
+    for n in range(24):
+        pre = "\n".join(["    mov eax, 3"] + ["    imul eax, eax, 7"] * n); op = ["fdiv st0, st6", "fsqrt", "fsin"][n % 3]
+        body.append(f"""
+    fninit
+""" + "    fldpi\n" * 8 + pre + f"""
+    movq mm1, mm6
+    {op}
+    fadd st0, st5
+    fmul st0, st5
+    movq [0x30050], mm1
+    movq [0x30058], mm6
+    mov edx, {0x4600 + n}
+    cmp dword [0x30054], 0xC90FDAA2
+    jne fail
+    cmp dword [0x30050], 0x2168C235
+    jne fail
+    cmp dword [0x3005C], 0xC90FDAA2
+    jne fail
+    fninit
+    fldl2e
+    fldpi
+    fild dword [num]
+    fldln2
+    fsin
+    fst qword [0x30070]
+    fstp st0
+    fldln2
+    fnsave [0x30100]
+    fldpi
+    fldpi
+{pre}
+    frstor [0x30100]
+    fsin
+    fstp qword [0x30078]
+    fistp dword [0x30080]
+    mov edx, {0x4640 + n}
+    mov eax, [0x30070]
+    cmp eax, [0x30078]
+    jne fail
+    mov eax, [0x30074]
+    cmp eax, [0x3007C]
+    jne fail
+    cmp dword [0x30080], 12345678
+    jne fail
+""")
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    mov dword [0x32000], 2                   ; the second time out of the micro-op cache
+.again:
+""" + "\n".join(body) + r"""
+    dec dword [0x32000]
+    jnz .again
+    xor edx, edx
+    mov eax, 0xCAFE0046
+    EXIT_OK
+fail:
+    mov eax, 0xDEAD0046
+    EXIT_OK
+align 8
+num:  dd 12345678
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw 23
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w46_fp_sys", asm, max_cycles=1500000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0046, f"W46 failed: {regs}\n{out}"
+    print("  PASS  [W46] MOVQ from an x87 number and FRSTOR with younger x87 results on their way: right registers")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
@@ -8353,6 +8557,7 @@ def main():
     test_w44_rep_io_progress()
     test_w43_parts_give_way()
     test_w45_fbstp_fnsave_before_younger_results()
+    test_w46_fp_registers_written_before_younger_results()
     print("=== ALL 46/46 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
