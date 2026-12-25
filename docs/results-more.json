@@ -41,6 +41,20 @@
    "new": null,
    "lower": false,
    "source": "res64/v64_ng.json"
+  },
+  {
+   "name": "百战天虫 2 试玩版，自动对战（fps）",
+   "v64": null,
+   "new": null,
+   "lower": false,
+   "source": "res64/v64a_ng.json"
+  },
+  {
+   "name": "半人马座阿尔法星 试玩版，地图滚动（fps）",
+   "v64": null,
+   "new": null,
+   "lower": false,
+   "source": "res64/v64a_ng.json"
   }
  ],
  "disk": [
@@ -110,8 +124,8 @@
    "source": ""
   },
   {
-   "name": "Livermore 循环，几何平均（MFLOPS）",
-   "v64": 30.6,
+   "name": "Livermore 循环，全部的几何平均（MFLOPS）",
+   "v64": 29.7,
    "new": null,
    "lower": false,
    "source": ""
