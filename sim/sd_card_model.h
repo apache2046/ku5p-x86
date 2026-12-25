@@ -73,18 +73,18 @@ struct SdCard {
   void put(uint64_t edge) { nxt.t0 = edge + t_oh; nxt.t1 = edge + (st < STBY ? t_od_id : t_od); oq.push_back(nxt); while (oq.size() > 6) { cur = oq.front(); oq.pop_front(); } }
 
   // ---- clock ----
-  bool hot = false;                                                                       // put in while the host was at work: what it sees first may be half a command
+  bool hot = false;                                                                       // put in while the host was at work: what it sees first may be half a command, with the clock of the card before
   uint64_t clocks = 0; bool fresh = true; int hs_in = -1;
   void fall() {
     if (!in) return; if (t_fall > t_rise) return;
-    uint64_t w = now - t_rise; if (had_rise && w < (hs ? 7000u : 10000u)) bad("the clock is high for only %.1f ns", w / 1e3);
+    uint64_t w = now - t_rise; if (!hot && had_rise && w < (hs ? 7000u : 10000u)) bad("the clock is high for only %.1f ns", w / 1e3);
     t_fall = now; if (!hs) put(now);
   }
   void rise() {
     if (!in) return;
     if (had_rise) {
       uint64_t p = now - t_rise, lo = now - t_fall; mhz = 1e6 / p; double lim = st < STBY ? f_ident : hs ? 50.01 : 25.01;
-      if (mhz > lim) bad("%.2f MHz in state %d (%s speed), %.2f allowed", mhz, st, hs ? "high" : "default", lim); if (lo < (hs ? 7000u : 10000u)) bad("the clock is low for only %.1f ns", lo / 1e3);
+      if (!hot) { if (mhz > lim) bad("%.2f MHz in state %d (%s speed), %.2f allowed", mhz, st, hs ? "high" : "default", lim); if (lo < (hs ? 7000u : 10000u)) bad("the clock is low for only %.1f ns", lo / 1e3); }
     }
     for (int i = 1; i < 5; i++) if (now - chg[i] < (hs ? 6000u : 5000u) && (i < 3 || !hv[4]) && chg[i]) { bad("setup time: line %d changed %.1f ns before the clock", i, (now - chg[i]) / 1e3); chg[i] = 0; }
     t_rise = now; had_rise = true; clocks++;
