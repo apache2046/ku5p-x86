@@ -116,7 +116,17 @@ def dry():
             real(kb, data)
         if old: s.b.state = as_old
         s.b.fill = late; s.c.start(); assert s.b.st['version'] == 1 + (not old); d = noise(3072 * 512, 77); s.c.write(9000, d); g = b''.join(s.get(9000 + a, 512) for a in range(0, 3072, 512))
-        w = [i for i in range(3072) if g[i * 512:i * 512 + 512] != d[i * 512:i * 512 + 512]]; assert not w and not s.c.retries, (len(w), 'wrong sectors', w[:8], s.c.retries); assert (k[0] == 0) if old else (k[0] > 20), k; s.end()
+        w = [i for i in range(3072) if g[i * 512:i * 512 + 512] != d[i * 512:i * 512 + 512]]; assert not w and not s.c.retries, (len(w), 'wrong sectors', w[:8], s.c.retries); assert (k[0] == 0) if old else (k[0] > 20), k
+        # reading: the ring is full, and the program comes late with every new limit: the FPGA stops the clock of the card in the CRC of the last block that has room (it is not counted yet) and writes nothing over what has not been fetched
+        ask = s.b.ask; k[0] = 0
+
+        def slow(ty, *a, **o):
+            if ty == K.LIMIT:
+                e = time.time() + 30
+                while ask(K.STATE)['pos'] < s.b.st['lim'] - 1: assert s.b.st['run'] and time.time() < e, 'the FPGA does not fill the ring'; time.sleep(0.01)
+                time.sleep(0.05); st = ask(K.STATE); assert st['pos'] == st['lim'] - 1 and st['run'], f'the FPGA may read {st["lim"]} blocks and has read {st["pos"]}'; k[0] += 1
+            return ask(ty, *a, **o)
+        s.b.ask = slow; assert bytes(s.c.read(9000, 3072)) == d and not s.c.retries and k[0] > 10, k; s.b.ask = ask; s.end()
 
 
 def faults():

@@ -2992,8 +2992,8 @@
   "edits": [
    [
     "soc/net/sd_reader.sv",
-    "way <= way + 2'd1; m <= M_AGAIN;",
-    "m <= M_AGAIN;"
+    "way <= way + 2'd1; at_once <= 1'b1;",
+    "at_once <= 1'b1;"
    ]
   ]
  },
@@ -3114,6 +3114,21 @@
     "soc/cardtool/sd_remote.sv",
     "room <= (d == D_ROOM) && (pos < lim);",
     "room <= (pos != lim);"
+   ]
+  ]
+ },
+ {
+  "name": "tool_reads_over_the_limit",
+  "bug": "planted: the clock of the card does not stop when the ring is full of blocks nobody has fetched",
+  "fixed": "",
+  "tests": [
+   "card_tool"
+  ],
+  "edits": [
+   [
+    "soc/cardtool/sd_remote.sv",
+    "next <= (pos + 32'd1 != lim) || fin || sink;",
+    "next <= 1'b1;"
    ]
   ]
  },

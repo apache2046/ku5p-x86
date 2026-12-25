@@ -1,6 +1,6 @@
 // tb_card_top.cpp — the whole FPGA (ku5p_pc_top) with a card in the slot and no cable: BIOS, menu of the card, keys of the board, reset, BIOS again, boot sector of the
 // chosen disk.   usage: tb_card_top <card.img> <most million clocks of the PC> [event ...]
-//   event  "text=keys"   after this text on the debug port press these keys of the board one after the other: 0, 1 (each for one and a half ticks of the PC's clock)
+//   event  "text=keys"   after this text on the debug port press these keys of the board one after the other: 0, 1 (each for 55 ms of the PC's clock, 33 ms between them)
 //          "text=stop"   the test is over and good; "text=reset": KEY0 for a short time (the PC starts again from the same disk)
 // The clock rate of the PC is a parameter of the build (8 MHz: the BIOS's ticks come after 440,000 clocks, not 9 million). Started by sim/test_card_soc.py.
 #include <cstdint>
@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
       if (r->ku5p_pc_top__DOT__dbg_char_we) { char ch = r->ku5p_pc_top__DOT__dbg_char_data; all += ch; if (ch == '\n') { std::printf("[%.2f M] | %s\n", n / 1e6, line.c_str()); std::fflush(stdout); line.clear(); } else if (ch != '\r') line += ch; }
       if (n % 4096 == 0) for (auto& e : ev) if (!e.done && all.find(e.text) != std::string::npos) {
         e.done = true; std::printf("[%.2f M] \"%s\": %s\n", n / 1e6, e.text.c_str(), e.keys.c_str()); if (e.keys == "stop") { good = true; break; } if (e.keys == "reset") { keys.push_back({n + 1000, 2}); keys.push_back({n + 60000, 3}); all.clear(); continue; }
-        uint64_t a = n + 2 * TICK; for (char k : e.keys) { keys.push_back({a, 3 & ~(1 << (k - '0'))}); a += TICK * 3 / 2; keys.push_back({a, 3}); a += TICK * 3 / 2; }
+        uint64_t a = n + 2 * TICK; for (char k : e.keys) { keys.push_back({a, 3 & ~(1 << (k - '0'))}); a += TICK; keys.push_back({a, 3}); a += TICK * 6 / 10; }
       }
     }
   }

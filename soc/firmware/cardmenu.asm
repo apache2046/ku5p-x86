@@ -85,32 +85,45 @@ menu:
         in      al, PORT
         and     al, 3
         mov     [held], al              ; a key that is held since power on is no choice
+        mov     [raw], al
 again:  mov     al, [wait_s]            ; the time begins again with every key
         mov     [left], al
         mov     byte [part], 0
         call    draw
         call    left_out
-loop1:  in      al, PORT                ; the keys of the board: whoever was pressed since the last tick
+loop1:  in      al, PORT                ; the keys of the board: they count when they have been still for 10 ms
         and     al, 3
-        or      [seen], al
-        mov     ah, 1
+        mov     bl, al
+        call    timer
+        mov     cx, [last]
+        mov     [last], ax
+        sub     cx, ax                  ; the time since the last look
+        cmp     bl, [raw]
+        je      .still
+        mov     [raw], bl
+        mov     word [quiet], 0
+        jmp     .keys
+.still: add     [quiet], cx
+        jnc     .long
+        mov     word [quiet], 0xFFFF
+.long:  cmp     word [quiet], 24000
+        jb      .keys
+        mov     ah, [held]
+        not     ah
+        and     ah, bl                  ; new ones
+        mov     [held], bl
+        test    ah, 1
+        jnz     go
+        test    ah, 2
+        jnz     next
+.keys:  mov     ah, 1
         int     0x16
         jnz     keyboard
         mov     eax, [TICKS]
         cmp     eax, [tick]
         je      loop1
         mov     [tick], eax
-        mov     al, [seen]              ; a tick: 55 ms, longer than a key bounces
-        mov     ah, [held]
-        not     ah
-        and     ah, al                  ; new ones
-        mov     [held], al
-        mov     byte [seen], 0
-        test    ah, 1
-        jnz     go
-        test    ah, 2
-        jnz     next
-        add     byte [part], 10
+        add     byte [part], 10         ; a tick: 55 ms
         cmp     byte [part], 182
         jb      loop1
         sub     byte [part], 182
@@ -191,6 +204,16 @@ tell:   mov     dx, 0x0504
 .stop:  hlt
         jmp     .stop
 
+; ---- ax: the timer's counter. It falls by 2 every 838 ns (as the BIOS sets it; by 1 in the other mode: then the keys need 20 ms)
+timer:  cli
+        xor     al, al
+        out     0x43, al
+        in      al, 0x40
+        mov     ah, al
+        in      al, 0x40
+        xchg    al, ah
+        sti
+        ret
 ; ---- all disks, the marked one bright; tells the FPGA which one it is
 draw:   xor     cx, cx
 .disk:  mov     al, cl
@@ -344,7 +367,9 @@ wait_s: db      0
 left:   db      0
 part:   db      0
 held:   db      0
-seen:   db      0
+raw:    db      0                       ; the keys as they are, for how long, the counter at the last look
+quiet:  dw      0
+last:   dw      0
 tick:   dd      0
 label_: times   17 db 0
 line:   times   41 db 0
