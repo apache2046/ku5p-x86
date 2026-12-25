@@ -334,7 +334,9 @@ ReactOS 用本项目的 BIOS 在 QEMU 里能启动到桌面。下文改动过的
 
 ### 9.3 上板
 
-需要带 54b67a3 的位流（s31 起；s30 没有这个控制器，预计停在 0x7B，没有试过）。Windows 要先关机。
+**结果 `[板]`（2026-12-25 15:39，s33）：从加电到桌面 11 秒，18 个阶段全部走到。** s31 停在引导程序：IDENTIFY 数据的第 5 字（每扇区字节数）为 0，BIOS 原样交给 INT 13h AH＝48h，引导程序以为扇区长度是 0；s33 起已改（笔记 3.6c）。
+
+需要 s33 以后的位流。Windows 要先关机。
 
 ```
 python3 -B tools/lab/setup.py                 # 只要一次：给新脚本建链接
@@ -343,13 +345,13 @@ python3 -B start.py <位流> --image img/reactos.img --fresh --no-desktop
 python3 -B rosstage.py server_run.log --wait 180
 ```
 
-- `--no-desktop` 是新加的：否则 `start.py` 等不到 Windows 的桌面，60 秒后会重新烧写。**这几条命令没有在板上试过。**
-- `rosstage.py` 不带参数时列出 18 个阶段、每个阶段的信息和它说明什么；QEMU 里从加载器到桌面约 36 秒。
+- `--no-desktop` 是新加的：否则 `start.py` 等不到 Windows 的桌面，60 秒后会重新烧写。
+- `rosstage.py` 不带参数时列出 18 个阶段、每个阶段的信息和它说明什么；QEMU 里从加载器到桌面约 36 秒，板上 11 秒。
 - COM1 只能发送，对 ReactOS 够用：它的环回检测通不过，但接着检测 scratch 寄存器，能通过（`ns16550.c` 的 `ComPortTest2`）`[源]`。微软的内核只做环回检测，见 2.7。
 - 参考图在 `.build/lab/ros/ref/`。普通 VGA 的桌面上，任务栏右端的黑白竖条在 QEMU 里也有，不是我们的错。
 - 关机：Win+R，`shutdown /s /t 0`，等到“It is now safe to turn off your computer”。
 
-### 9.4 整机仿真
+### 9.4 整机仿真（已被 9.3 的板上结果取代，留作记录）
 
 **没有到 ReactOS。** `[仿]` `tb_pc_soc`（合并后的 e37c49a）编译好了，从 `reactos_sim.img`（菜单不等待）启动，两个多小时只走了约 500 万拍，还在 BIOS 自检，没有停住，也没有读盘。
 原因是主机：夜里负载 100 以上，本任务的进程限在 4 个能效核上，只有 0.7 kHz。到启动驱动程序估计要几亿拍，主机空闲时（50～90 kHz）是一两个小时：
@@ -360,3 +362,10 @@ python3 -B .build/wt/nt/tools/lab/board/rosstage.py .build/lab/ros/soc2.con.txt
 ```
 
 所以本核、S3 和 `pc_piix_ide.sv` 上还没有跑过 ReactOS。只看过源码 `[源]`：它的磁盘驱动只用我们的盘认识的命令，键盘和鼠标的检测步骤 `ps2.v` 都能应答。有 s31 位流时，直接上板比仿真快。
+
+### 9.5 Windows 2000 的下一步
+
+1. 用户自己的安装光盘做成 ISO：`./ku5 start --cd win2000.iso`（光驱已在 Windows 98 里核对过，见笔记 3.7）。
+2. 从光盘引导没有试过；稳妥的办法：在 Windows 98 里先把光盘的 `I386` 目录拷到 D:，重新启动到 DOS 方式，运行 `SMARTDRV` 和 `D:\I386\WINNT.EXE`。没有 ACPI，HAL 应选“Standard PC”。（都没有试过。）
+3. 预计会遇到的：显卡先是普通 VGA（安装光盘应带有 S3 老卡的驱动，没有核实）；没有任务门，#DF 会无声停住（2.3）；COM1 不能双向，不能用内核调试器（2.7）。
+4. 出问题时先看 ReactOS 能不能过同一步：同样的引导方式、同样的磁盘和键鼠驱动结构。
