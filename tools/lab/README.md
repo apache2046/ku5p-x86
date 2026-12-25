@@ -17,6 +17,7 @@
 | `ana.py` | ana.py <res_*.json>...: a StarCraft replay (screplay.py): seconds at every tenth of it, mean frame rate and IPC, frame rate over the progress |
 | `apps2.py` | apps2.py <tag>: runs D:\APPS.BAT (Winamp, MPlayer, mpeg2dec, LAME, Xvid, Crafty, Prime95, MMX speed test, VirtualDub), waits for its log, reads the result files from the guest's disk and compares every checksum with the reference from QEMU (apps/<name>/ref/mmx … |
 | `appsrun.py` | open a DOS box and start all applications that write checksums, one after another |
+| `around.py` | around.py <tag> <game of newgames.py> [seconds=...]: what is on HDMI AROUND the picture of a game (every other tool cuts the black border off): newgames.py plays, meanwhile the whole 1280x720 picture is looked at about 8 times a second; the frame around the pi … |
 | `audlvl.py` | audlvl.py <seconds> [label]: level of the samples that go to HDMI (peak of one picture's time, about every 60 ms): time course in dBFS |
 | `bcap.py` | bcap.py <out.npy> <seconds> <decx> <decy>: capture the board's screen as fast as possible (RGB565, decimated), all frames of the most common size |
 | `bd.py` | bd.py — thin client for the KU5 UDP server's web API (keys, mouse, screenshots) |
@@ -35,6 +36,7 @@
 | `curhd.py` | curhd.py [seconds] [again]: the hardware cursor on the HDMI output: the mouse moves in circles over the empty part of the desktop; EVERY HDMI picture must be the background plus one whole cursor at one place. A picture whose upper part shows the cursor at one  … |
 | `ddb.py` | ddb.py <n>: the same on the board |
 | `demover.py` | demover.py <tag> [doom,heretic,hexen,strife]: pictures of the DOS games on the board against the complete reference sequences (QEMU); a DOS box is open |
+| `deskicons.py` | deskicons.py list <image> what gets an icon on the desktop of that image (lab, games_a, games_c, games_d, apps) deskicons.py make <bitstream> <image>... board: a copy of the image, Windows makes the shortcuts itself (MKLNK.EXE), shut down, the changes are writ … |
 | `deskwait.py` | deskwait.py [max_s]: wait until the board shows the 800x600 desktop (teal), then 5 s more |
 | `dgcmp.py` | dgcmp.py <tag> [reference tag]: results of dosgames.py side by side (realtics: smaller is better; fps: larger is better) |
 | `diskab.py` | diskab.py <bitstream> <image>...: times of file operations in a DOS box of Windows for each image (DT.BAT: read a big file, copy, many small files, directory of C:, delete) |
@@ -159,6 +161,7 @@
 | `strip.py` | strip.py [n]: put pictures next to each other: strip.py out.png a.png b.png ... |
 | `suite.py` | suite.py <tag> [diablo] [sc] [mass] [s3]: the board measurements in one go, starting from the desktop (or an open DOS box) |
 | `swapcheck.py` | swapcheck.py <bitstream> [n=3]: another disk while the PC is still writing: Windows on one image copies a file full of marks without end, then start.py starts another image; no sector with a mark may be in the .cow file of the new one. Done n times with start. … |
+| `swapdrive.py` | swapdrive.py <image>...: the swap file of Windows 98 goes to D: (SYSTEM.INI, [386Enh] PagingDrive=D:): C: of our images has only some 25 MB free, and after a few large games in a row Windows said "Hard Disk is Full". Images that are not running; changed as a c … |
 | `text3.py` | 3D Text started three times: which colours does it choose? |
 | `thmouse.py` | thmouse.py <game of wingames.py> <y>: where the pointer of a game ends after the same movement sent at different speeds; strips of the pictures with a red cross at the place meant |
 | `tidyimg.py` | tidyimg.py [hours=1]: removes the clones start.py makes for single runs (img/nDDHHMMSS.img with .cow, .id, .hot) that are older than so many hours; the one the server uses now stays |
@@ -341,10 +344,12 @@
 | `fliprun.c` | fliprun.c - a game's loop: draw the whole back buffer in one colour, flip, draw at once again. Every picture on the monitor must have ONE colour; a mixed one means that the driver was told too early that a flip was done and the drawing went into the buffer sti … |
 | `gdichk.c` | gdichk.c - random GDI operations on the screen (S3 driver, drawing engine) and on a DIB section (software); every pixel compared. For the first error of every kind: position of the wrong pixels, and what the driver has programmed into the engine (own code) GDI … |
 | `gdiregs.c` | gdiregs.c - times GDI operations and reads back what the S3 driver programmed into the drawing engine (own code) |
-| `grun.c` | GRUN <seconds> <program and arguments>: start a program; when the time is over end it and everything it has started, and restore the display mode. So a series of games always starts from a clean desktop. (Win98: Toolhelp32 from KERNEL32) |
+| `grun.c` | GRUN <seconds> <program and arguments>: start a program; when the time is over end it and everything it has started, and restore the display mode. So a series of games always starts from a clean desktop. GRUN <seconds> - starts nothing: ends what somebody else … |
+| `mklnk.c` | MKLNK [list]: makes shortcuts on the desktop of Windows 98 from a list (default D:\ICONS\ICONS.LST), one per line, fields separated by \|: title \| program \| arguments \| directory \| icon file \| number of the icon in it \| 1 normal, 7 minimized Lines that begin wi … |
 | `modechk.c` | modechk.c - shows an exactly known picture in every DirectDraw display mode and logs the CRTC registers (own code) |
 | `modegdi.c` | modegdi.c - like modechk, but through ChangeDisplaySettings/GDI (the way SDL 1.2's windib driver sets modes): two-colour pattern, CRTC log |
 | `play.py` | play.py <image>...: puts D:\PLAY.BAT on disk images (not on one that is running): "play" lists what is there, "play <name>" starts it. The list is made from the programs that are on the image |
+| `rundos.c` | RUNDOS <directory> <command> [arguments]: starts a DOS program full screen in its directory; its window closes when it ends. For shortcuts on the desktop: the shell of Windows 98 does not take an .lnk to a DOS program (it wants a .pif), and COMMAND.COM /c does … |
 | `setbpp.c` | SETBPP <bits> [width height]: the desktop with so many bits for a dot (kept in the registry), without a question; D:\BPP.TXT tells the mode afterwards |
 | `snap.c` | SNAP [/t=<seconds>] [/n=<number>] [/every=<seconds>] [/eip=<from>-<to>] [/any] [/key=<virtual key>] [/wait=<seconds>] [/quit]: stops the machine at an instruction of the running program and holds it while the host reads the memory (tools/lab/board/snap.py); th … |
 | `spin.c` | SPIN <seconds>: keeps known values in all registers, in x87 and in flags, and checks them in a loop: a snapshot (snap.c) must not change anything for the program it stops. Result on the screen and on port E9h |

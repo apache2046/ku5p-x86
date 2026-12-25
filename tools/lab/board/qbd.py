@@ -8,7 +8,7 @@ import labpath
 import json, os, re, socket, subprocess, sys, time
 V = labpath.LAB + '/games_vm'
 QC = {'Escape': 'esc', 'Enter': 'ret', 'Space': 'spc', 'Tab': 'tab', 'Backspace': 'backspace', 'Delete': 'delete', 'Insert': 'insert', 'Home': 'home', 'End': 'end', 'PageUp': 'pgup', 'PageDown': 'pgdn',
-      'ArrowUp': 'up', 'ArrowDown': 'down', 'ArrowLeft': 'left', 'ArrowRight': 'right', 'ControlLeft': 'ctrl', 'ControlRight': 'ctrl_r', 'AltLeft': 'alt', 'AltRight': 'alt_r', 'ShiftLeft': 'shift', 'ShiftRight': 'shift_r',
+      'ArrowUp': 'up', 'ArrowDown': 'down', 'ArrowLeft': 'left', 'ArrowRight': 'right', 'ControlLeft': 'ctrl', 'ControlRight': 'ctrl_r', 'AltLeft': 'alt', 'AltRight': 'alt_r', 'ShiftLeft': 'shift', 'ShiftRight': 'shift_r', 'MetaLeft': 'meta_l', 'MetaRight': 'meta_r',
       'Minus': 'minus', 'Equal': 'equal', 'BracketLeft': 'bracket_left', 'BracketRight': 'bracket_right', 'Semicolon': 'semicolon', 'Quote': 'apostrophe', 'Backquote': 'grave_accent', 'Backslash': 'backslash',
       'Comma': 'comma', 'Period': 'dot', 'Slash': 'slash', 'NumpadAdd': 'kp_add', 'NumpadSubtract': 'kp_subtract', 'NumpadEnter': 'kp_enter', 'CapsLock': 'caps_lock', 'Pause': 'pause'}
 QC |= {'Key' + c.upper(): c for c in 'abcdefghijklmnopqrstuvwxyz'} | {'Digit' + c: c for c in '0123456789'} | {f'F{i}': f'f{i}' for i in range(1, 13)} | {f'Numpad{i}': f'kp_{i}' for i in range(10)}
@@ -132,7 +132,7 @@ def act(b, A, d='.'):
 def start(name, snap=False, vga='cirrus', cdrom=None, cpu='pentium2,-apic'):
     k = f'{V}/{name}.qmp'; os.path.exists(k) and os.unlink(k)
     # -nodefaults: no CD-ROM and no floppy drive, as on the board
-    c = ['nice', '-n', '19', '/opt/homebrew/bin/qemu-system-i386', '-nodefaults', '-name', name, '-cpu', cpu, '-m', '128',
+    c = ['nice', '-n', os.environ.get('QEMU_NICE', '19'), '/opt/homebrew/bin/qemu-system-i386', '-nodefaults', '-name', name, '-cpu', cpu, '-m', '128',
          '-drive', f'file={V}/{name}.img,format=raw,if=ide,index=0,cache=unsafe', *(['-snapshot'] if snap else []), *(['-cdrom', cdrom] if cdrom else []),
          '-vga', vga, '-audiodev', 'none,id=snd0', '-device', 'sb16,audiodev=snd0,irq=5,dma=1,dma16=5,iobase=0x220', '-device', 'adlib,audiodev=snd0,iobase=0x220', '-nic', 'none', '-rtc', 'base=localtime', '-display', 'none', '-qmp', f'unix:{k},server=on,wait=off', '-qmp', f'unix:{k}2,server=on,wait=off', '-pidfile', f'{V}/{name}.pid', *os.environ.get('QEMU_MORE', '').split()]          # (QEMU_MORE: further options)
     subprocess.Popen(c, stdin=subprocess.DEVNULL, stdout=open(f'{V}/{name}.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)

@@ -1,5 +1,6 @@
 /* GRUN <seconds> <program and arguments>: start a program; when the time is over end it and everything it has started, and restore the display mode.
-   So a series of games always starts from a clean desktop. (Win98: Toolhelp32 from KERNEL32) */
+   So a series of games always starts from a clean desktop. GRUN <seconds> - starts nothing: ends what somebody else starts in that time (an icon on the desktop).
+   (Win98: Toolhelp32 from KERNEL32) */
 #include <windows.h>
 #include <tlhelp32.h>
 #include <stdio.h>
@@ -24,6 +25,7 @@ int main(int argc, char **argv) {
     sec = atoi(argv[1]); cmd[0] = 0;
     for (i = 2; i < argc; i++) { if (i > 2) strcat(cmd, " "); strcat(cmd, argv[i]); }
     nold = list(old, NULL, 256); memset(&si, 0, sizeof si); si.cb = sizeof si;
+    if (!strcmp(argv[2], "-")) { Sleep(sec * 1000); goto over; }
     if (!CreateProcess(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { printf("cannot start %s (%lu)\n", cmd, GetLastError()); return 2; }
     t0 = GetTickCount(); i = WaitForSingleObject(pi.hProcess, sec * 1000);
     printf("%s: %s after %lu ms\n", cmd, i == WAIT_TIMEOUT ? "stopped" : "ended", GetTickCount() - t0);
@@ -32,6 +34,7 @@ int main(int argc, char **argv) {
         if (!j) return 0;                                                          /* nothing left of it: what comes now was started by somebody else (the next game), leave it alone */
         Sleep(500);
     }
+over:
     nmine = list(mine, NULL, 256);          /* only these: a game that is started while this is still at work belongs to somebody else */
     for (round = 0; round < 4; round++) {
         n = list(now, nm, 256);

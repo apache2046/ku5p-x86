@@ -1,6 +1,6 @@
 """deskicons.py list <image>                 what gets an icon on the desktop of that image (lab, games_a, games_c, games_d, apps)
 deskicons.py make <bitstream> <image>...      board: a copy of the image, Windows makes the shortcuts itself (MKLNK.EXE), shut down, the changes are written into the copy: img/desk_<image>.img; a picture of the desktop: desk_<image>.png
-deskicons.py try <bitstream> <image> [names]  board: starts every shortcut of img/desk_<image>.img the way a double click does, a picture after a while (frames/icon_<image>_<name>.png and one sheet), ends it with GRUN
+deskicons.py try <bitstream> <image> [names]  board: starts every shortcut of img/desk_<image>.img the way a double click does, a picture after a while (frames/icon_<image>_<name>.png and one sheet); GRUN, started before it, ends it
 The test programs use the images without icons (more icons = other places on the desktop); ./ku5 start makes the user's own disk from img/desk_<image>.img.
 Icons of DOS games are made from our own pictures of the games: .build/lab/desktop/<name>.png -> 32x32, 256 colours"""
 import os, labpath; labpath.cd('board')
@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 sys.path[:0] = ['.', labpath.W + '/tools/lab/guest']
 from play import Img
-PY = labpath.LAB + '/venv/bin/python'; PIX = labpath.LAB + '/desktop'; os.makedirs(PIX, exist_ok=True); E = dict(os.environ, MTOOLS_SKIP_CHECK='1'); DOS = 'C:\\COMMAND.COM'
+PY = labpath.LAB + '/venv/bin/python'; PIX = labpath.LAB + '/desktop'; os.makedirs(PIX, exist_ok=True); E = dict(os.environ, MTOOLS_SKIP_CHECK='1'); WAIT = 'start /m d:\\grun %d -'
 # name (also of the icon's picture), title on the desktop, directory on D:, program that has to be there, how it starts: a Windows program with arguments, or 'dos <command>'; seconds until something is to be seen; registry file
 T = [('starcraft', 'StarCraft Brood War', 'BW', 'BWSTART.EXE', '\\bwstart.exe', 22, ''), ('redalert', 'Red Alert', 'RA95', 'RA95.EXE', 'ra95.exe', 25, ''), ('diablo', 'Diablo', 'DIABLO', 'DEVILU~1.EXE', 'devilu~1.exe', 22, ''),
      ('warcraft', 'WarCraft', 'WAR1', 'WAR.EXE', 'dos war.exe', 20, ''), ('warcraft2', 'WarCraft II', 'WAR2', 'RUN.BAT', 'dos run.bat', 25, ''), ('pal', 'Chinese Paladin', 'PAL', 'PLAY.BAT', 'dos play.bat', 20, ''),
@@ -53,7 +53,8 @@ def lst(im):
         own = f'{PIX}/{n}.png'; dos = cmd.startswith('dos ')
         if os.path.exists(own): ico(own, f'{PIX}/{n.upper()[:8]}.ICO'); I.append(n.upper()[:8]); icon = f'D:\\ICONS\\{n.upper()[:8]}.ICO'
         else: icon = 'C:\\WINDOWS\\SYSTEM\\PIFMGR.DLL' if dos else ''
-        if dos: L.append(f'{title}|{DOS}|/c {cmd[4:]}|D:\\{d}|{icon}|0|1')
+        if n == 'starcraft': icon = 'D:\\BW\\STARCR~1.EXE'
+        if dos: L.append(f'{title}|D:\\ICONS\\RUNDOS.EXE|D:\\{d} {cmd[4:]}|D:\\{d}|{icon}|0|1')
         else: x, _, a = cmd.partition(' '); x = 'D:' + x if x[0] == '\\' else f'D:\\{d}\\{x}'; L.append(f'{title}|{x}|{a}|D:\\{d}|{icon}|0|1')
     return L, I
 
@@ -77,7 +78,7 @@ def make(bit, im):
     import run
     out = f'img/desk_{im}.img'; tmp = f'img/n_desk_{im}.img'; L, I = lst(im); subprocess.run(['cp', '-c', f'img/{im}.img', tmp], check=True); [os.remove(x) for x in glob.glob(tmp[:-4] + '.cow*')]
     open('ICONS.LST', 'w', newline='').write('\r\n'.join(L) + '\r\n'); c = lambda *a: subprocess.run(a, env=E, capture_output=True, text=True); c('mmd', '-i', tmp + '@@314572800', '::/ICONS')
-    for f in ['ICONS.LST', labpath.LAB + '/guest/MKLNK.EXE'] + [f'{PIX}/{i}.ICO' for i in I]: r = c('mcopy', '-D', 'o', '-i', tmp + '@@314572800', f, '::/ICONS/' + os.path.basename(f)); assert r.returncode == 0, r.stderr
+    for f in ['ICONS.LST', labpath.LAB + '/guest/MKLNK.EXE', labpath.LAB + '/guest/RUNDOS.EXE'] + [f'{PIX}/{i}.ICO' for i in I]: r = c('mcopy', '-D', 'o', '-i', tmp + '@@314572800', f, '::/ICONS/' + os.path.basename(f)); assert r.returncode == 0, r.stderr
     b = start(bit, tmp); run.start('d:\\icons\\mklnk.exe', b); time.sleep(12); b.key('Escape', delay=0.5)
     r = subprocess.run([PY, '-B', 'down.py', 'noexit'], capture_output=True, text=True).stdout; assert 'safe to turn off' in r, r
     subprocess.run([PY, '-B', labpath.W + '/tools/ku5_jtag_probe.py', '--ctrl', '1'], capture_output=True); time.sleep(1)
@@ -92,7 +93,7 @@ def attempt(bit, im, only):
     from bd import B
     src = f'img/desk_{im}.img'; b = start(bit, src, '--fresh'); b.snap(f'desk_{im}.png'); H = [t for t in games(im, src) if not only or t[0] in only]; F = []
     for n, title, d, p, cmd, sec, reg in H:
-        t0 = time.time(); most = sec + 14; run.start(f'\\grun {most} start "C:\\WINDOWS\\Desktop\\{title}.lnk"'.replace('\\grun', 'd:\\grun'), b); time.sleep(sec); f = f'frames/icon_{im}_{n}.png'; s = b.snap(f); a = np.asarray(Image.open(f).convert('RGB')).astype(int) if s else None; still = s and dosbox.desktop(a); F.append((n, f, s)); print(f'{n:12s} {s} {"DESKTOP: nothing to be seen of it" if still else ""}', flush=True)
+        t0 = time.time(); most = sec + 17; run.start(WAIT % most, b); time.sleep(2.5); run.start(f'"C:\\WINDOWS\\Desktop\\{title}.lnk"', b); time.sleep(sec); f = f'frames/icon_{im}_{n}.png'; s = b.snap(f); a = np.asarray(Image.open(f).convert('RGB')).astype(int) if s else None; still = s and dosbox.desktop(a); F.append((n, f, s)); print(f'{n:12s} {s} {"DESKTOP: nothing to be seen of it" if still else ""}', flush=True)
         while time.time() - t0 < most + 40:
             time.sleep(2)
             if time.time() - t0 > most + 5 and dosbox.desktop(dosbox.pic(b)): break

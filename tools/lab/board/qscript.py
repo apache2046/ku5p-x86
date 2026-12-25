@@ -56,6 +56,12 @@ F = types.ModuleType('gfile'); F.Guest = Files; sys.modules['gfile'] = F; os.pat
 import dosbox                                   # its test for the desktop: the green 0/128/128 is 0/120/120 in the 16-bit colour of QEMU
 dosbox.desktop = lambda a: a.shape[:2] == (600, 800) and (abs(a - [0, 128, 128]).max(axis=2) < 14).mean() > 0.35
 
+import run as runpy_                            # the same for the grey of its Run dialog: 192 is 184
+def dialog(b):
+    import numpy as np; from PIL import Image
+    f = labpath.LAB + '/board/run_w.png'; s = b.snap(f); a = np.asarray(Image.open(f).convert('RGB')).astype(int); h = a.shape[0]; r = a[h - 185:h - 45, 14:340]; return a.shape[1] >= 640 and (np.abs(r - 192).max(axis=2) < 12).mean() > 0.5 and (r.sum(axis=2) > 740).mean() > 0.05
+runpy_.dialog = dialog
+
 
 def nonet(*a, **k): raise RuntimeError('no network here: ' + str(a[:1]))
 urllib.request.urlopen = nonet
@@ -101,7 +107,7 @@ def fake(a):
     raise RuntimeError('not allowed in QEMU: ' + ' '.join(a)[:200])
 
 
-def mine(a): return isinstance(a, list) and (a[0].startswith('/opt/homebrew/bin/m') or a[:4] == ['nice', '-n', '19', '/opt/homebrew/bin/qemu-system-i386'])       # mtools for gfile, and QEMU itself
+def mine(a): return isinstance(a, list) and (a[0].startswith('/opt/homebrew/bin/m') or a[:2] + a[3:4] == ['nice', '-n', '/opt/homebrew/bin/qemu-system-i386'])       # mtools for gfile, and QEMU itself
 def run(a, *r, **k):
     if mine(a): return run0(a, *r, **k)
     p = fake(a); return subprocess.CompletedProcess(a, 0, p.communicate()[0] if p else '', '')
