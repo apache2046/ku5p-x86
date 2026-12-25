@@ -1,13 +1,6 @@
 {
  "games": [
   {
-   "name": "半条命 Uplink，时间演示 ku1（382 帧，秒，4 遍取最好）",
-   "v64": 28.95,
-   "new": null,
-   "lower": true,
-   "source": "res64/v64_cg.txt, 25.12."
-  },
-  {
    "name": "帝国时代 2 试玩版，1024×768，自带帧率记录的平均（fps）",
    "v64": 65.2,
    "new": null,

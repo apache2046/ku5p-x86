@@ -11,7 +11,9 @@
   ./ku5 capture                                     采集驱动怎么启动（需要在自己的终端里输入密码）
 
 默认位流是 release/current；默认镜像是 .build/lab/board/img/win98.img（第一次从 lab.img 克隆），
-对它的修改保存在旁边的 win98.cow 里，下次启动还在。"""
+对它的修改保存在旁边的 win98.cow 里，下次启动还在。
+--image 也可以只写名字：lab（星际、红警、暗黑、Quake…）、games_a、games_c（两批游戏试玩版）、apps（应用程序），
+第一次用时克隆一份 my_<名字>.img 给你，不动原来的。Windows 里按 Win+R 输入 d:\\play 列出这张盘上的游戏，d:\\play 名字 启动。"""
 import json, os, subprocess, sys, urllib.error, urllib.request
 W = os.path.dirname(os.path.realpath(__file__)); sys.path.insert(0, W + '/tools/lab')
 from labpath import LAB, PY
@@ -54,7 +56,12 @@ def start(a):
         if k == '--bit':
             v = a.pop(0); c = [v, f'{W}/release/{v}/ku5p_x86_pc_soc.bit', f'{W}/.build/{v}/fpga/out_pc_soc/ku5p_x86_pc_soc.bit']; bit = next((x for x in c if os.path.isfile(x)), None)
             if not bit: sys.exit('找不到位流 ' + v)
-        elif k == '--image': img = os.path.abspath(a.pop(0))
+        elif k == '--image':
+            v = a.pop(0); src = f'{B}/img/{v}.img'; img = os.path.abspath(v)
+            if not os.path.exists(img) and '/' not in v and os.path.exists(src):
+                img = f'{B}/img/my_{v}.img'
+                if not os.path.exists(img): subprocess.run(['cp', '-c', src, img], check=True)
+            if not os.path.exists(img): sys.exit('没有这个镜像：' + v)
         elif k == '--cd': v = a.pop(0); more += [k, v if v == '-' else os.path.abspath(v)]
         else: sys.exit('不认识的参数 ' + k)
     if img == IMG and not os.path.exists(img):
