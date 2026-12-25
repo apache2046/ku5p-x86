@@ -15,12 +15,12 @@ def open_box(b, tries=6):
         if is_box(a):
             if a.shape[:2] == (600, 800): b.click(400, 300); time.sleep(0.4)          # (after a game the window has no focus: keys would be lost)
             b.key('Escape', delay=0.2); b.type('\nd:\ncd \\\ncls\n', 0.03); time.sleep(0.6); return i + 1
-        b.key('Escape', delay=0.4); b.key('ControlLeft', 'Escape', delay=1.0); b.key('KeyR', delay=1.2); b.type('command\n', 0.03); time.sleep(3)
+        b.key('Escape', delay=0.4); b.key('MetaLeft', 'KeyR', delay=1.2); b.type('command\n', 0.03); time.sleep(3)
     return 0
 def start_prog(b, cmd, tries=4, wait=25):
     """Start / Run cmd; True when the desktop has gone (another mode, or a window over most of it)"""
     for i in range(tries):
-        b.key('Escape', delay=0.4); b.key('ControlLeft', 'Escape', delay=1.0); b.key('KeyR', delay=1.2); b.type(cmd + '\n', 0.02); t = time.time()
+        b.key('Escape', delay=0.4); b.key('MetaLeft', 'KeyR', delay=1.2); b.type(cmd + '\n', 0.02); t = time.time()
         while time.time() - t < wait:
             time.sleep(1)
             if not desktop(pic(b)): return i + 1
