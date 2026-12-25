@@ -137,7 +137,7 @@ class Forms:
             w = r.choice([16, 32]); q = r.random(); g = s.reg(w); s.e(f'imul {g}, {s.rm(w, (g,), 0.6)}' + (f", 0x{s.imm(w if q < 0.6 else 8) if q < 0.6 else r.randrange(128):x}" if q > 0.3 else '')); s.flags(ALL, SF | ZF | AF | PF)
         elif k == 15:
             w = s.w(); d = r.randrange(1, 1 << w - 1); m = s.mem(w, ('eax', 'ax', 'al', 'ah', 'edx', 'dx', 'dl', 'dh')) if r.random() < 0.5 else None; q = r.choice(['div', 'idiv'])
-            hi = r.randrange(d) if q == 'div' else r.choice([0, r.randrange(max(1, d // 2))]); lo = r.getrandbits(w)
+            hi = r.randrange(d) if q == 'div' else r.choice([0, r.randrange(max(1, d // 2))]); lo = r.getrandbits(w) >> (q == 'idiv' and d == 1)          # (128 / 1 does not fit into a signed byte: a divide error)
             if m: s.e(f'mov {SZ[w]} {m}, 0x{d:x}'); t = f'{SZ[w]} {m}'
             else: t = {8: 'bl', 16: 'bx', 32: 'ebx'}[w]; s.e(f'mov {t}, 0x{d:x}')
             s.e(f'mov ax, 0x{hi << 8 | lo:x}' if w == 8 else f'mov {R[w][2]}, 0x{hi:x}\nmov {R[w][0]}, 0x{lo:x}', f'{q} {t}'); s.flags(0, ALL)

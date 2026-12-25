@@ -9,7 +9,7 @@ def load(t):
     D = collections.OrderedDict()
     def put(g, n, v, up=True): D[g, n] = (v, up)
     for i, n in ((0, 'BOTA replay x16, s'), (7, 'LONG replay x16, s')):
-        x = rd(f'res_{t}_{i}.json')
+        x = rd(f'res_{t}_{i}.json') or i and rd(f'res_{t}_1.json')          # (LONG was the eighth replay of the list, on lab.img it is the second)
         if x: P = json.loads(x)['prog']; m = max(p for _, p in P); put('StarCraft', n, next(a for a, p in P if p >= m - 1e-6), False) if m > 0.98 else None
     M = [json.loads(x) for x in (rd(f'mass_{t}{k}.json') for k in ('', 'b', 'c')) if x]
     if M: put('StarCraft', '200 v 200, first 5 s, fps', sum(r[0][1] for r in M) / len(M)); put('StarCraft', '200 v 200, first 20 s, fps', sum(sum(q[1] for q in r[:4]) / 4 for r in M) / len(M))
