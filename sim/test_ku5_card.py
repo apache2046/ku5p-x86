@@ -66,6 +66,16 @@ def speed():
         assert len(v[K.MHZ25]) >= 4, v; s.end(); print('  ', o, 'good sampling times at 25 / 50 MHz:', v[1], v[2])
 
 
+def margin():
+    """the time at which the card changes its lines is found to one step of 4 ns, for any delay"""
+    def one(x):
+        i, (tx, rx, od) = x; s = Sim(tx_clk=tx, tx_cmd=tx, rx=rx, t_od=od, t_oh=od - 300, ncr=1 + i % 3); s.c.start(); d = -(-(tx + rx + od) // 4000)
+        for sp, T in ((K.MHZ25, 10), (K.MHZ50, 5)):
+            e, t = K.eye(s.c, sp, 6); assert (e, t) == ((d - 1) % T + 1, T), f'{tx + rx + od} ps, period of {T} steps: found {e} instead of {(d - 1) % T + 1}'
+        s.end()
+    with cf.ThreadPoolExecutor(6) as ex: list(ex.map(one, enumerate(((2200, 1500, 5000), (3000, 2000, 4500), (3000, 2000, 7300), (4000, 2500, 8800), (4800, 3000, 11000), (4800, 3000, 13900)))))
+
+
 def writing():
     """an image with data, holes and an end that is not a multiple of anything: what is on the card afterwards is the file, also where it was full before; cards that erase to ones; a slow one"""
     Q = 1 << 10; K.CHUNK = 96 * Q
@@ -113,7 +123,7 @@ def limits():
 
 
 def main():
-    T = [kinds, nothing, speed, writing, faults, pulled, limits]; T = [t for t in T if len(sys.argv) < 2 or t.__name__ in sys.argv[1:]]; bad = 0
+    T = [kinds, nothing, speed, margin, writing, faults, pulled, limits]; T = [t for t in T if len(sys.argv) < 2 or t.__name__ in sys.argv[1:]]; bad = 0
     for t in T:
         t0 = time.time()
         try: t(); print(f'ok    {t.__name__:10s} {time.time() - t0:5.1f} s  {t.__doc__.split(":")[0]}', flush=True)
