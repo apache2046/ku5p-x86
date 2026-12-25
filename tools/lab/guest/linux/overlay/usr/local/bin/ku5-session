@@ -1,0 +1,12 @@
+#!/bin/bash
+# the desktop session: window manager, panel, wallpaper
+log() { echo "<4>KU5 $*" > /dev/kmsg 2> /dev/null; }
+log "X server is up"
+export XDG_CURRENT_DESKTOP=openbox XDG_MENU_PREFIX= NO_AT_BRIDGE=1 GTK_OVERLAY_SCROLLING=0 GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1
+eval "$(dbus-launch --sh-syntax --exit-with-session)"
+xset s off -dpms m 2/1 4 b off
+[ -r ~/.Xresources ] && xrdb -merge ~/.Xresources
+hsetroot -fill /usr/local/share/ku5/wallpaper.jpg 2> /dev/null || xsetroot -solid '#22384f'
+openbox --config-file ~/.config/openbox/rc.xml & W=$!
+( sleep 1; tint2 > /dev/null 2>&1 & sleep 2; log "desktop is ready" ) &
+wait $W

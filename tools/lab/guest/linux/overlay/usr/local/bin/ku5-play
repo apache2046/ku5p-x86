@@ -1,0 +1,8 @@
+#!/bin/bash
+# plays the MP3 files named, or all below ~/Music and the CD;  keys of mpg123: space = pause, n/p = next/previous, +/- = volume, q = end
+if [ $# = 0 ]; then
+  mapfile -t L < <(find ~/Music /media/cdrom -iname '*.mp3' 2> /dev/null | sort)
+  [ ${#L[@]} = 0 ] && { echo "No MP3 files in ~/Music or on the CD (first: Tools, Open the CD)."; sleep 4; exit; }
+  set -- "${L[@]}"
+fi
+exec mpg123 -C --title "$@"

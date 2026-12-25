@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+<menu id="games" label="Games">
+  <item label="Doom (shareware episode)"><action name="Execute"><execute>ku5-game doom</execute></action></item>
+  <item label="Freedoom: Phase 1"><action name="Execute"><execute>ku5-game freedoom1</execute></action></item>
+  <item label="Freedoom: Phase 2"><action name="Execute"><execute>ku5-game freedoom2</execute></action></item>
+  <item label="Heretic (shareware episode)"><action name="Execute"><execute>ku5-game heretic</execute></action></item>
+  <item label="Hexen (demo)"><action name="Execute"><execute>ku5-game hexen</execute></action></item>
+  <separator />
+  <item label="Quake (shareware), 400x300"><action name="Execute"><execute>ku5-game quake 400 300</execute></action></item>
+  <item label="Quake (shareware), 640x480"><action name="Execute"><execute>ku5-game quake 640 480</execute></action></item>
+  <separator />
+  <item label="OpenTTD"><action name="Execute"><execute>ku5-game openttd</execute></action></item>
+  <item label="SuperTux"><action name="Execute"><execute>ku5-game supertux</execute></action></item>
+  <separator />
+  <item label="Doom: speed test"><action name="Execute"><execute>ku5-game doomtest</execute></action></item>
+  <item label="Quake: speed test"><action name="Execute"><execute>ku5-game quaketest</execute></action></item>
+</menu>
+<menu id="office" label="Office and graphics">
+  <item label="Gnumeric (tables)"><action name="Execute"><execute>gnumeric</execute></action></item>
+  <item label="GIMP (pictures)"><action name="Execute"><execute>gimp</execute></action></item>
+  <item label="Viewnior (view pictures)"><action name="Execute"><execute>viewnior</execute></action></item>
+  <item label="Galculator"><action name="Execute"><execute>galculator</execute></action></item>
+</menu>
+<menu id="sound" label="Sound">
+  <item label="Volume"><action name="Execute"><execute>xterm -T Volume -e alsamixer</execute></action></item>
+  <item label="Play a test tone"><action name="Execute"><execute>xterm -T Tone -e speaker-test -c 2 -t sine -l 2</execute></action></item>
+  <item label="Play music (mpg123)"><action name="Execute"><execute>xterm -T mpg123 -e ku5-play</execute></action></item>
+</menu>
+<menu id="tools" label="Tools">
+  <item label="Task viewer (htop)"><action name="Execute"><execute>xterm -T htop -e htop</execute></action></item>
+  <item label="Open the CD"><action name="Execute"><execute>ku5-cd</execute></action></item>
+  <item label="Screen shot to the desktop folder"><action name="Execute"><execute>scrot -d 3 /home/ku5/shot-%H%M%S.png</execute></action></item>
+  <item label="Screen saver now"><action name="Execute"><execute>ku5-saver</execute></action></item>
+  <item label="Self test"><action name="Execute"><execute>xterm -T "Self test" -hold -e sudo /root/selftest.sh</execute></action></item>
+  <separator />
+  <item label="Window manager settings"><action name="Execute"><execute>obconf</execute></action></item>
+  <item label="Look of the programs"><action name="Execute"><execute>lxappearance</execute></action></item>
+</menu>
+<menu id="root-menu" label="Linux">
+  <separator label="Linux on the FPGA PC" />
+  <item label="Terminal"><action name="Execute"><execute>xterm</execute></action></item>
+  <item label="Files (Thunar)"><action name="Execute"><execute>thunar</execute></action></item>
+  <item label="Editor (Geany)"><action name="Execute"><execute>geany</execute></action></item>
+  <item label="Run ..."><action name="Execute"><execute>gmrun</execute></action></item>
+  <separator />
+  <menu id="games" />
+  <menu id="office" />
+  <menu id="sound" />
+  <menu id="tools" />
+  <menu id="client-list-menu" />
+  <separator />
+  <item label="Read me"><action name="Execute"><execute>geany /home/ku5/README.txt</execute></action></item>
+  <item label="Restart the desktop"><action name="Restart" /></item>
+  <item label="Leave the desktop"><action name="Exit"><prompt>no</prompt></action></item>
+  <item label="Restart the PC"><action name="Execute"><execute>sudo reboot</execute></action></item>
+  <item label="Shut down"><action name="Execute"><execute>sudo poweroff</execute></action></item>
+</menu>
+</openbox_menu>

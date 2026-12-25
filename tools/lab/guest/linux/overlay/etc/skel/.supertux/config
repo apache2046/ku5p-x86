@@ -1,0 +1,8 @@
+(supertux-config
+	(fullscreen #f)
+	(sound      #t)
+	(music      #t)
+	(show_fps   #f)
+	(video      "sdl")
+	(joystick   -1)
+)

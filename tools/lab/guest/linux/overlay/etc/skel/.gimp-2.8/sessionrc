@@ -1,0 +1,35 @@
+# GIMP sessionrc
+
+(session-info "toplevel"
+    (factory-entry "gimp-single-image-window")
+    (position 0 0)
+    (size 796 540)
+    (open-on-exit)
+    (aux-info
+        (left-docks-width "150")
+        (right-docks-width "180"))
+    (gimp-toolbox
+        (side left)
+        (book
+            (dockable "gimp-tool-options"
+                (tab-style automatic))))
+    (gimp-dock
+        (side right)
+        (book
+            (dockable "gimp-layer-list"
+                (tab-style automatic))
+            (dockable "gimp-channel-list"
+                (tab-style automatic))
+            (dockable "gimp-undo-history"
+                (tab-style automatic)))
+        (book
+            (position 260)
+            (dockable "gimp-brush-grid"
+                (tab-style automatic))
+            (dockable "gimp-pattern-grid"
+                (tab-style automatic)))))
+(hide-docks no)
+(single-window-mode yes)
+(last-tip-shown 1)
+
+# end of sessionrc

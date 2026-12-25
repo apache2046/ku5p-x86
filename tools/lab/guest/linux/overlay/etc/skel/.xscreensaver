@@ -1,0 +1,26 @@
+timeout:	8:00:00
+cycle:		0:00:40
+lock:		False
+splash:		False
+fade:		False
+unfade:		False
+dpmsEnabled:	False
+mode:		random
+selected:	-1
+programs:	\
+		galaxy -root		\n\
+		xmatrix -root		\n\
+		penrose -root		\n\
+		deluxe -root		\n\
+		euler2d -root		\n\
+		moire2 -root		\n\
+		metaballs -root		\n\
+		attraction -root -mode balls	\n\
+		hopalong -root		\n\
+		coral -root		\n\
+		whirlwindwarp -root	\n\
+		grav -root		\n\
+		drift -root		\n\
+		cloudlife -root		\n\
+		rorschach -root		\n\
+		fireworkx -root		\n

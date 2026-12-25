@@ -1,0 +1,14 @@
+# packages that stay (their dependencies stay, too; recommended ones do not)
+linux-image-4.9.0-3-686 initramfs-tools systemd-sysv udev dbus kmod sudo e2fsprogs dosfstools util-linux mount login passwd procps psmisc hostname
+less nano vim-tiny htop file bzip2 xz-utils zip unzip p7zip rsync screen bc locales tzdata keyboard-configuration man-db manpages bash-completion cpio eject debconf-i18n
+pciutils sysvinit-utils init lsb-base bsdmainutils
+alsa-utils lame libcap2-bin mawk
+xserver-xorg-core xserver-xorg-input-libinput xserver-xorg-video-fbdev xserver-xorg-video-vesa xserver-xorg-legacy xinit xauth x11-xserver-utils x11-xkb-utils x11-utils x11-apps xterm xkb-data xinput xdotool wmctrl
+xfonts-base xfonts-75dpi xfonts-scalable fonts-dejavu-core fonts-dejavu-extra fonts-liberation fonts-droid-fallback
+openbox obconf tint2 hsetroot gmrun lxappearance dbus-x11 dmz-cursor-theme xdg-utils xdg-user-dirs hicolor-icon-theme cbpp-ui-theme gnome-icon-theme cbpp-wallpapers
+thunar thunar-data geany geany-common galculator viewnior scrot xscreensaver xscreensaver-data xsel clipit
+gtk2-engines gtk2-engines-murrine gtk2-engines-pixbuf murrine-themes shared-mime-info desktop-file-utils
+gnumeric gnumeric-common gimp gimp-data
+gcc g++ make libc6-dev gdb strace
+libsdl1.2debian libsdl-image1.2
+cowsay figlet

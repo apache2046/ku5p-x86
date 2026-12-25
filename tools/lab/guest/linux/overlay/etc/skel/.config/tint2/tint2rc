@@ -1,0 +1,95 @@
+# panel: starters, windows, clock
+# 1 panel, 2 active window, 3 window, 4 tooltip
+rounded = 0
+border_width = 0
+background_color = #1c2733 100
+border_color = #1c2733 100
+
+rounded = 2
+border_width = 1
+background_color = #3c5a78 100
+border_color = #7f9fbf 100
+
+rounded = 2
+border_width = 1
+background_color = #283747 100
+border_color = #3a4d61 100
+
+rounded = 2
+border_width = 1
+background_color = #222222 100
+border_color = #888888 100
+
+panel_monitor = all
+panel_position = bottom center horizontal
+panel_items = LTSC
+panel_size = 100% 30
+panel_margin = 0 0
+panel_padding = 4 2 6
+panel_dock = 0
+wm_menu = 1
+panel_layer = normal
+panel_background_id = 1
+disable_transparency = 1
+strut_policy = follow_size
+autohide = 0
+
+taskbar_mode = single_desktop
+taskbar_padding = 2 0 4
+taskbar_background_id = 0
+taskbar_name = 0
+
+task_icon = 1
+task_text = 1
+task_centered = 0
+task_maximum_size = 150 28
+task_padding = 5 2 5
+task_background_id = 3
+task_active_background_id = 2
+task_iconified_background_id = 1
+task_font = DejaVu Sans 8
+task_font_color = #d0d8e0 100
+task_active_font_color = #ffffff 100
+task_iconified_font_color = #90a0b0 100
+font_shadow = 0
+
+launcher_padding = 2 1 6
+launcher_background_id = 0
+launcher_icon_size = 24
+launcher_icon_theme = gnome
+launcher_tooltip = 1
+launcher_item_app = /usr/local/share/ku5/menu.desktop
+launcher_item_app = /usr/local/share/ku5/terminal.desktop
+launcher_item_app = /usr/local/share/ku5/files.desktop
+launcher_item_app = /usr/local/share/ku5/editor.desktop
+launcher_item_app = /usr/local/share/ku5/volume.desktop
+launcher_item_app = /usr/local/share/ku5/doom.desktop
+launcher_item_app = /usr/local/share/ku5/quake.desktop
+
+systray = 1
+systray_padding = 2 0 4
+systray_background_id = 0
+systray_icon_size = 20
+
+time1_format = %H:%M
+time1_font = DejaVu Sans 11
+time2_format = %Y-%m-%d
+time2_font = DejaVu Sans 6
+clock_font_color = #ffffff 100
+clock_padding = 6 0
+clock_background_id = 0
+clock_lclick_command = xterm -T Calendar -geometry 66x36 -hold -e cal -y
+
+tooltip = 1
+tooltip_padding = 4 3
+tooltip_show_timeout = 0.4
+tooltip_hide_timeout = 0.1
+tooltip_background_id = 4
+tooltip_font_color = #ffffff 100
+tooltip_font = DejaVu Sans 9
+
+mouse_middle = none
+mouse_right = close
+mouse_scroll_up = none
+mouse_scroll_down = none
+battery = 0

@@ -1,0 +1,19 @@
+#!/bin/bash
+# ku5-game NAME [width height] : starts a game with settings that suit an 800x600 screen and a 164 MHz processor
+G=/usr/share/games; export SDL_VIDEO_CENTERED=1 SDL_AUDIODRIVER=${SDL_AUDIODRIVER:-alsa}
+echo "<4>KU5 game $*" > /dev/kmsg 2> /dev/null
+# Chocolate Doom: a 640x480 window; the music comes from the card's own OPL3 chip (the program may use its ports, see setcap in the documentation)
+cd_() { local p=$1 w=$2; shift 2; exec $p -iwad $G/doom/$w -window -geometry 640x480 "$@"; }
+case $1 in
+  doom)      cd_ chocolate-doom doom1.wad ;;
+  freedoom1) cd_ chocolate-doom freedoom1.wad ;;
+  freedoom2) cd_ chocolate-doom freedoom2.wad ;;
+  heretic)   cd_ chocolate-heretic heretic1.wad ;;
+  hexen)     cd_ chocolate-hexen hexen.wad ;;
+  doomtest)  xterm -T "Doom: speed test" -hold -e sh -c "chocolate-doom -iwad $G/doom/doom1.wad -window -geometry 640x480 -timedemo demo3 2>&1 | grep -i -e fps -e gametic" ;;
+  quake)     cd $G/quake; exec tyr-quake -mem 32 -sndspeed 11025 -basedir $G/quake -window -width ${2:-400} -height ${3:-300} +_windowed_mouse 1 ;;
+  quaketest) cd $G/quake; xterm -T "Quake: speed test" -hold -e sh -c "echo 'The result appears here at the end of the demo; then close the game window.'; stdbuf -oL tyr-quake -mem 32 -sndspeed 11025 -basedir $G/quake -window -width ${2:-320} -height ${3:-240} +timedemo demo1 2>&1 | grep --line-buffered fps" ;;
+  openttd)   exec openttd -r 780x540 ;;
+  supertux)  exec supertux ;;              # (a window: ~/.supertux/config)
+  *) echo "ku5-game doom|freedoom1|freedoom2|heretic|hexen|quake|openttd|supertux|doomtest|quaketest" ;;
+esac

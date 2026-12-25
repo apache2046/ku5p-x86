@@ -1,0 +1,33 @@
+# made by ku5-startx from /usr/local/lib/ku5/xorg.conf.in
+Section "ServerFlags"
+  Option "BlankTime" "0"
+  Option "StandbyTime" "0"
+  Option "SuspendTime" "0"
+  Option "OffTime" "0"
+  Option "DontVTSwitch" "false"
+EndSection
+Section "Module"
+  Disable "glx"
+  Disable "dri2"
+  Disable "dri3"
+EndSection
+Section "Monitor"
+  Identifier "monitor"
+  HorizSync 28-80
+  VertRefresh 50-90
+EndSection
+Section "Device"
+  Identifier "card"
+  Driver "@DRIVER@"
+  Option "ShadowFB" "true"
+EndSection
+Section "Screen"
+  Identifier "screen"
+  Device "card"
+  Monitor "monitor"
+  DefaultDepth @DEPTH@
+  SubSection "Display"
+    Depth @DEPTH@
+    Modes "@MODE@" "800x600" "640x480"
+  EndSubSection
+EndSection

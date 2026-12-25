@@ -1,0 +1,12 @@
+#!/bin/bash
+# starts the desktop. The display driver: /dev/fb0 there (s3fb on the board, vesafb) -> fbdev; else vesa (the card's BIOS)
+log() { echo "<4>KU5 $*" > /dev/kmsg 2> /dev/null; }
+if [ -e /dev/fb0 ]; then D=fbdev; B=$(cat /sys/class/graphics/fb0/bits_per_pixel); S=$(cat /sys/class/graphics/fb0/modes 2> /dev/null | head -1 | sed 's/^[A-Z]://; s/p.*//'); N=$(cat /sys/class/graphics/fb0/name)
+else D=vesa; B=16; S=800x600; N="BIOS"; fi
+[ "$B" = 32 ] && B=24
+[ $D = fbdev ] && X='/Modes/d' || X=''          # the frame buffer keeps the mode that the kernel has set
+sed -e "$X" -e "s/@DRIVER@/$D/" -e "s/@DEPTH@/$B/" -e "s/@MODE@/${S:-800x600}/" /usr/local/lib/ku5/xorg.conf.in > /tmp/xorg.conf && sudo cp /tmp/xorg.conf /etc/X11/xorg.conf
+log "starting X: driver $D, $S, $B bits, $N"
+cd ~; startx /usr/local/bin/ku5-session -- -nolisten tcp vt1 > ~/.xlog 2>&1
+r=$?; log "X has ended ($r)"; [ $r = 0 ] || { grep -E '\(EE\)' /var/log/Xorg.0.log | head -5 | while read l; do log "$l"; done; }
+echo "The desktop has ended. Again: ku5-startx     off: sudo poweroff"

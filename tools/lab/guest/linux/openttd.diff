@@ -1,0 +1,66 @@
+--- a/src/fontcache.cpp
++++ b/src/fontcache.cpp
+@@ -527,8 +527,8 @@
+ 	aa = (slot->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY);
+ 
+ 	/* Add 1 pixel for the shadow on the medium font. Our sprite must be at least 1x1 pixel */
+-	int width  = max(1, slot->bitmap.width + (this->fs == FS_NORMAL));
+-	int height = max(1, slot->bitmap.rows  + (this->fs == FS_NORMAL));
++	int width  = max(1, (int)slot->bitmap.width + (this->fs == FS_NORMAL));
++	int height = max(1, (int)slot->bitmap.rows  + (this->fs == FS_NORMAL));
+ 
+ 	/* Limit glyph size to prevent overflows later on. */
+ 	if (width > 256 || height > 256) usererror("Font glyph is too large");
+--- a/src/gfxinit.cpp
++++ b/src/gfxinit.cpp
+@@ -159,6 +159,8 @@
+ }
+ 
+ /** Actually load the sprite tables. */
++extern uint _num_baseset_grfs;
++
+ static void LoadSpriteTables()
+ {
+ 	memset(_palette_remap_grf, 0, sizeof(_palette_remap_grf));
+@@ -217,8 +219,21 @@
+ 	master->next = top;
+ 	_grfconfig = master;
+ 
++	/* The additions of an older base set (OpenGFX 0.4.7) lack some sprites: load OpenTTD's own ones before them. */
++	GRFConfig *own = NULL;
++	if (strcmp(used_set->files[GFT_EXTRA].filename, "openttd.grf") != 0) {
++		own = new GRFConfig("openttd.grf");
++		own->palette |= GRFP_GRF_DOS;
++		FillGRFDetails(own, false, BASESET_DIR);
++		ClrBit(own->flags, GCF_INIT_ONLY);
++		own->next = master;
++		_grfconfig = own;
++	}
++	_num_baseset_grfs = own != NULL ? 2 : 1;
++
+ 	LoadNewGRF(SPR_NEWGRFS_BASE, i);
+ 
++	delete own;
+ 	/* Free and remove the top element. */
+ 	delete master;
+ 	_grfconfig = top;
+--- a/src/newgrf.cpp
++++ b/src/newgrf.cpp
+@@ -9190,6 +9190,8 @@
+  * @param load_index The offset for the first sprite to add.
+  * @param file_index The Fio index of the first NewGRF to load.
+  */
++uint _num_baseset_grfs = 1; ///< The first so many files are looked up in the directory of the base sets.
++
+ void LoadNewGRF(uint load_index, uint file_index)
+ {
+ 	/* In case of networking we need to "sync" the start values
+@@ -9255,7 +9257,7 @@
+ 			if (c->status == GCS_DISABLED || c->status == GCS_NOT_FOUND) continue;
+ 			if (stage > GLS_INIT && HasBit(c->flags, GCF_INIT_ONLY)) continue;
+ 
+-			Subdirectory subdir = slot == file_index ? BASESET_DIR : NEWGRF_DIR;
++			Subdirectory subdir = slot < file_index + _num_baseset_grfs ? BASESET_DIR : NEWGRF_DIR;
+ 			if (!FioCheckFileExists(c->filename, subdir)) {
+ 				DEBUG(grf, 0, "NewGRF file is missing '%s'; disabling", c->filename);
+ 				c->status = GCS_NOT_FOUND;

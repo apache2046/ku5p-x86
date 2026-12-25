@@ -1,0 +1,4 @@
+#!/bin/bash
+# mounts the CD (again) and shows it
+sudo umount /media/cdrom 2> /dev/null
+if sudo mount /media/cdrom 2> /tmp/cd.err; then exec thunar /media/cdrom; else exec xterm -T CD -e sh -c 'cat /tmp/cd.err; echo "No CD in the drive?"; sleep 4'; fi

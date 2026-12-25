@@ -1,0 +1,29 @@
+Where the parts of this system come from, and their licences
+============================================================
+
+Distribution: CrunchBang++ 9.0 i386 (Debian 9 "stretch"), file cbpp-9.0-i386-20170621.iso, MD5 d2a7cf74c27845ea5c3593214ec65eaa
+  https://github.com/CBPP/cbpp/releases/tag/v9        packages: the licence of each one is in /usr/share/doc/<package>/copyright; sources: https://archive.debian.org (stretch)
+
+Built from source (compiler: gcc 6.3 of Debian 9, -O2 -march=i686, no SSE), installed in /usr/local:
+  Linux 4.9.337                 GPL-2.0          https://github.com/gregkh/linux/tree/v4.9.337
+    configuration: /boot/config-4.9.337-ku5p. One change, drivers/video/fbdev/s3fb.c: the linear frame buffer is opened with a window of 4 MB (CR58 bits 0-1), not only switched on
+  Chocolate Doom 2.3.0          GPL-2.0          https://github.com/chocolate-doom/chocolate-doom/tree/chocolate-doom-2.3.0
+    changed: asks for all four ports of the OPL3 (opl/opl_linux.c)
+  TyrQuake 0.71                 GPL-2.0          https://github.com/sezero/tyrquake (commit e3a16759)
+  OpenTTD 1.4.4                 GPL-2.0          https://github.com/OpenTTD/OpenTTD/tree/1.4.4
+    changed: its own openttd.grf is loaded before the additions of OpenGFX; a type cast in fontcache.cpp
+  SuperTux 0.1.3                GPL-2.0          https://github.com/SuperTux/supertux/tree/v0.1.3
+  mpg123                        LGPL-2.1         https://github.com/madebr/mpg123 (commit c7e837ba)
+  SDL_mixer, SDL_net 1.2 (linked in; with libogg, libvorbis, libmikmod)   zlib, BSD, LGPL   https://github.com/libsdl-org/SDL_mixer/tree/SDL-1.2, https://github.com/libsdl-org/SDL_net/tree/SDL-1.2
+
+Data in /usr/share/games:
+  freedoom1.wad, freedoom2.wad  BSD              Freedoom 0.13.0, https://github.com/freedoom/freedoom/releases/tag/v0.13.0
+  OpenGFX 0.4.7                 GPL-2.0          https://github.com/OpenTTD/OpenGFX   (in /usr/local/share/games/openttd/baseset, like the next)
+  OpenSFX 0.2.3                 CC Sampling Plus 1.0   https://github.com/OpenTTD/OpenSFX/tree/0.2.3   (packed from the source; authors: credits.txt)
+  doom1.wad                     shareware 1.9, id Software: may be passed on unchanged (doom-license.txt)
+  heretic1.wad                  shareware 1.2, Raven / id Software (heretic-license.txt)
+  hexen.wad                     demonstration version of its publisher
+  quake/id1/pak0.pak            shareware 1.06, id Software (quake-license.txt)
+
+~/Music/prelude.mp3             J. S. Bach, Prelude in C major BWV 846 (public domain), calculated for this system
+Wallpaper, menus, self test     made for this system

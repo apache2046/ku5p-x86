@@ -1,0 +1,5 @@
+#!/bin/bash
+# the screen saver at once (its list of pictures, none with OpenGL: ~/.xscreensaver)
+xscreensaver-command -activate > /dev/null 2>&1 && exit
+xscreensaver -no-splash > /dev/null 2>&1 &
+sleep 2; exec xscreensaver-command -activate > /dev/null 2>&1

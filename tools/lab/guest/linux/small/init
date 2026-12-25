@@ -1,0 +1,21 @@
+#!/bin/busybox sh
+# the first process of the small test system
+export PATH=/bin:/sbin HOME=/root TERM=linux
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null; mkdir -p /dev/pts; mount -t devpts pts /dev/pts
+say() { echo "$*"; echo "<4>KU5SMALL $*" > /dev/kmsg; }
+say "system is up: $(uname -r), $(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo) MB, $(awk '{print $1}' /proc/uptime) s after the start"
+if ! grep -q ku5.shell /proc/cmdline; then
+  F=0
+  say "CPU:$(awk -F: '/model name/{print $2}' /proc/cpuinfo), flags$(awk -F: '/^flags/{print $2}' /proc/cpuinfo)"
+  ku5test all 48 > /tmp/t; F=$?; while read l; do say "$l"; done < /tmp/t
+  # disk: read the first 16 MB twice
+  if [ -b /dev/sda ]; then say "disk: $(cat /proc/partitions | awk '$4=="sda"{print $3/1024 " MB"}')"; A=$(dd if=/dev/sda bs=64k count=256 2>/dev/null | md5sum); echo 3 > /proc/sys/vm/drop_caches; S=$(awk '{print $1*100}' /proc/uptime); B=$(dd if=/dev/sda bs=64k count=256 2>/dev/null | md5sum); E=$(awk '{print $1*100}' /proc/uptime)
+    if [ "$A" = "$B" ]; then say "OK    disk read twice, 16 MB in $((E - S))0 ms"; else say "FAIL  disk: two different readings"; F=$((F + 1)); fi
+  else say "FAIL  no disk /dev/sda"; F=$((F + 1)); fi
+  if [ -e /dev/fb0 ]; then hwtest fb > /tmp/t; r=$?; while read l; do say "$l"; done < /tmp/t; [ $r = 0 ] || F=$((F + 1)); else say "no frame buffer (text mode)"; fi
+  if modprobe snd-sb16 port=0x220 fm_port=0x388 irq=5 dma8=1 dma16=5 2>/dev/null && modprobe snd-pcm-oss 2>/dev/null; then say "sound: $(sed -n 's/.*: //p' /proc/asound/cards | head -1)"; hwtest tone > /tmp/t; r=$?; while read l; do say "$l"; done < /tmp/t; [ $r = 0 ] || F=$((F + 1)); say "interrupts of the sound card: $(awk '/SoundBlaster/{print $2}' /proc/interrupts)"; else say "no Sound Blaster 16"; fi
+  say "timer: $(awk '/timer/{print $2; exit}' /proc/interrupts) interrupts in $(awk '{print $1}' /proc/uptime) s"
+  if [ $F = 0 ]; then say "RESULT: PASS"; else say "RESULT: FAIL ($F)"; fi
+fi
+echo; echo "A shell. Tests: ku5test all 64, hwtest fb, hwtest tone, hwtest mouse.  Off: just switch off, nothing is written."
+while :; do setsid sh -c 'exec sh </dev/tty1 >/dev/tty1 2>&1'; sleep 1; done
