@@ -14,7 +14,7 @@ def frame(box, col):
     f = f'frames/sp_{tag}_{n}.png'; n += 1; s = b.snap(f); a = np.asarray(Image.open(f).convert('RGB')).astype(int)
     if a.shape[:2] != (600, 800): return None
     x0, y0, x1, y1 = box; m = (np.abs(a[y0:y1, x0:x1] - np.array(col)).max(axis=2) < 40).sum(axis=0); c = np.nonzero(m >= 18)[0]; return int(c[0]) if len(c) else None
-def game(name, d, cmd, wait, steps, box, col, y, run, xr=798):
+def game(name, d, cmd, wait, steps, box, col, y, run, xr=798, xl=1):
     if not dosbox.open_box(b): say(name, 'no DOS box'); return
     T = int(wait + sum(x for x in steps if isinstance(x, (int, float))) + 5 * (run + 9) + 30); t0 = time.time(); b.type(f'cd \\{d}\ncls\n\\grun {T} {cmd}\n', 0.03); time.sleep(wait)
     for s in steps:
@@ -23,10 +23,10 @@ def game(name, d, cmd, wait, steps, box, col, y, run, xr=798):
         else: b.key(s, delay=0.4)
     R = []
     for i in range(5):
-        b.move(1, y); time.sleep(6); b.move(400, y); time.sleep(0.6); a = frame(box, col); b.move(xr, y); t = time.time(); time.sleep(run); b.move(400, y); dt = time.time() - t; time.sleep(0.6); z = frame(box, col); R.append((a, z, dt))
+        b.move(xl, y); time.sleep(6); b.move(400, y); time.sleep(0.6); a = frame(box, col); b.move(xr, y); t = time.time(); time.sleep(run); b.move(400, y); dt = time.time() - t; time.sleep(0.6); z = frame(box, col); R.append((a, z, dt))
     say(name, 'from, to, seconds:', '; '.join(f'{a} {z} {t:.2f}' for a, z, t in R)); v = [(z - a) / t for a, z, t in R if a is not None and z is not None]
     say(name, f'speed: {sum(v) / len(v):.1f} pixels of the small map a second' if v else 'no frame found', ' '.join(f'{x:.1f}' for x in v))
     while time.time() - t0 < T + 10: time.sleep(2)
 game('outpost2', 'outpost2', 'outpost2.exe', 18, ['@250,263', 18], (596, 12, 790, 152), (255, 255, 255), 240, 0.8)
-game('caesar3', 'caesar3', 'c3.exe', 27, ['@400,300', 4, '@400,172', 4, 'Enter', 9, '@610,500', 7], (600, 50, 750, 160), (255, 255, 82), 300, 0.8, 806)          # (scrolls to the right only in the last column)
+game('caesar3', 'caesar3', 'c3.exe', 27, ['@400,300', 4, '@400,172', 4, 'Enter', 9, '@610,500', 7], (600, 50, 750, 160), (255, 255, 82), 300, 0.8, 799, 0)          # (scrolls only in the first and in the last column)
 say('done')

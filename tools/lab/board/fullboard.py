@@ -18,7 +18,7 @@ def boot(img, *put):
         if run('start.py', bit, '--image', f'img/{img}.img', '--fresh', *p) == 0: return True
     return False
 GU = labpath.W + '/tools/lab/guest/'; EX = labpath.LAB + '/guest/'              # batch files; programs made by tools/lab/guest/build.py
-# part: image (board/img), files that are copied to D: first, scripts. lab = StarCraft, Red Alert, Diablo, ERA, ERAG, test programs; apps = applications; games_c = the Windows games of wingames.py and newgames.py
+# part: image (board/img), files that are copied to D: first, scripts. lab = StarCraft, Red Alert, ERA, ERAG, test programs; apps = applications, the demo of Diablo; games_c = the Windows games of wingames.py and newgames.py
 P = {
  'check':  ('lab', [(EX + x, x) for x in ('GDICHK.EXE', 'VGAWR.COM') if os.path.exists(EX + x)], [('firstcheck.py', tag)]),
  'colors': ('lab', [], [('colorshd.py', 'hold=3000')]),
@@ -27,7 +27,7 @@ P = {
  'dos':    ('lab', [], [('opendos.py',), ('dosgames.py', tag)]),
  'sc':     ('lab', [], [('scall.py', tag)]),
  'ra':     ('lab', [], [('../t/ra95b.py', tag, '40')]),
- 'diablo': ('lab', [], [('suite.py', tag, 'diablo'), ('gfile.py', 'DIABLO/STDERR.TXT')]),
+ 'diablo': ('apps', [], [('suite.py', tag, 'diablo'), ('gfile.py', 'DIABLO/STDERR.TXT')]),
  'era':    ('lab', [], [('era_run.py', tag, '1500')]),
  'soak':   ('lab', [], [('soak.py', tag, os.environ.get('SOAK', '120'))]),
  'dospix': ('lab', [], [('opendos.py',), ('dospix.py', tag)]),
