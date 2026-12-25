@@ -3,17 +3,19 @@ points to it. Refuses a build whose timing is not met."""
 import hashlib, os, re, shutil, sys
 import labpath
 W = labpath.W; tag = sys.argv[1]; A = sys.argv[2:]; cur = 'current' in A; text = [a for a in A if a != 'current']; B = f'{W}/.build/{tag}'; O = B + '/fpga/out_pc_soc'; R = f'{W}/release/{tag}'
-rt = open(O + '/route_timing.rpt', errors='replace').read(); i = rt.index('Design Timing Summary'); n = next(l for l in rt[i:].split('\n') if re.match(r'\s*-?\d+\.\d+\s+-?\d+\.\d+\s+\d+\s+\d+\s', l)).split()
-wns, tns, bad, tot, whs, ths, hbad = float(n[0]), float(n[1]), int(n[2]), int(n[3]), float(n[4]), float(n[5]), int(n[6])
-if wns < 0 or whs < 0 or bad or hbad: sys.exit(f'timing not met: WNS {wns}, WHS {whs}, {bad} + {hbad} endpoints')
+rt = open(O + '/route_timing.rpt', errors='replace').read(); i = rt.index('Design Timing Summary')
+sys.path.insert(0, W + '/sim'); from test_pins import timing
+try: q = timing(rt)
+except ValueError as e: sys.exit(f'timing not met: {e}')
+wns, whs, wpws, tot = q['wns'], q['whs'], q['wpws'], q['total']
 u = open(O + '/route_util.rpt').read(); use = lambda k: next((l.split('|')[2].strip() + ' (' + l.split('|')[-2].strip() + ' %)' for l in u.split('\n') if re.match(r'\|\s*' + re.escape(k), l)), '?')
 rev = open(B + '/REV.txt').read().split('\n')[0]; log = ''.join(open(f'{B}/{f}', errors='replace').read()[:400000] for f in sorted(os.listdir(B)) if f.startswith('vivado_build')); m = re.search(r'SOC_CLK_DIV_F=([\d.]+), rate=(\d+)', log); mhz = int(m[2]) / 1e6 if m else 0
-k = re.findall(r'>>> .*SoC clock 1500 MHz / ([\d.]+) = (\d+) Hz', ''.join(open(f'{B}/{f}', errors='replace').read() for f in sorted(os.listdir(B)) if f.startswith('vivado_route'))); mhz = int(k[-1][1]) / 1e6 if k else mhz          # (chosen after routing, fpga/soc_clock.tcl)
+k = re.findall(r'>>> .*SoC clock 1500 MHz / ([\d.]+) = (\d+) Hz', ''.join(open(f'{B}/{f}', errors='replace').read() for f in sorted((f for f in os.listdir(B) if f.startswith('vivado_') and f.endswith('.log')), key=lambda f: os.path.getmtime(f'{B}/{f}')))); mhz = int(k[-1][1]) / 1e6 if k else mhz          # (chosen after routing, fpga/soc_clock.tcl)
 os.makedirs(R, exist_ok=True); shutil.copy(O + '/ku5p_x86_pc_soc.bit', R); shutil.copy(O + '/route_util.rpt', R); open(R + '/timing_summary.txt', 'w').write(rt[max(0, rt.find('Timing Summary Report') - 200):i + 9000]); h = hashlib.sha256(open(R + '/ku5p_x86_pc_soc.bit', 'rb').read()).hexdigest()
 open(R + '/README.md', 'w').write(f'''# {tag}：{mhz:.1f} MHz
 
 - 代码：提交 `{rev}`（分支 `claude-perf`）；Vivado 2025.2，器件 xcku5p-ffvb676-2-i。
-- 时序 `[时序报告]`：建立余量 {wns:+.3f} ns，保持余量 {whs:+.3f} ns，{tot} 个端点中失败 0 个。
+- 时序 `[时序报告]`：建立余量 {wns:+.3f} ns，保持余量 {whs:+.3f} ns，脉宽余量 {wpws:+.3f} ns，{tot} 个端点中失败 0 个。
 - 资源：LUT {use('CLB LUTs')}，触发器 {use('CLB Registers')}，块 RAM {use('Block RAM Tile')}，URAM {use('URAM')}，DSP {use('DSPs')}。
 - 位流 SHA-256：`{h}`（文件不在 git 里）。
 ''' + ''.join(f'- {t}\n' for t in text) + f'''- 性能与缺陷修复：[../../docs/RESULTS.md](../../docs/RESULTS.md)。

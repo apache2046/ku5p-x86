@@ -93,6 +93,7 @@ def tasks(tier, py, tb, seed, jobs):
     T.append(('module', 'card', ['make', '-C', ROOT, 'card', f'CARD_SEED={seed}'], 'disk from the microSD card: every kind of card, pulled out, exchanged, damaged; menu, host or card; a written sector is never lost or old again'))
     T.append(('module', 'card_tool', ['make', '-C', ROOT, 'card-tool'], 'the bitstream that writes the card, with its real program over UDP: faults of the card and of the network, the card pulled out'))
     T.append(('module', 'mkcard', [py, '-B', SIM + '/test_mkcard.py', str(seed)], 'image of the card: a FAT16 partition made smaller with random trees, places of the disks, wrong wishes'))
+    T.append(('module', 'pins', [py, '-B', SIM + '/test_pins.py'], 'no register in an I/O block, whose clock limit is lower; the release script refuses setup, hold and pulse width violations'))
     T.append(('module', 'vhid', ['make', '-C', ROOT, 'vhid'], 'virtual keyboard and mouse: every byte, answer, movement and click as a BIOS, a DOS driver and Windows 98 read them; nothing hangs'))
     for m in ('test_win98_std', 'test_sys_m12', 'test_paging_m13', 'test_nt5'):
         for f in functions(m): T.append(('directed', f if m == 'test_win98_std' else m.split('_')[1] + f[4:], me + ['func', m, f], ''))
@@ -190,7 +191,7 @@ def mutants(py, only, jobs, seed):
             if any(n.startswith('caches') for n in m['tests']): r = subprocess.run(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), cwd=D, capture_output=True, text=True)
             if any(n.startswith('muldiv') for n in m['tests']): r = subprocess.run(verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'), cwd=D, capture_output=True, text=True)
             if any(n.startswith('trans_') for n in m['tests']): r = subprocess.run(verilate('trans_wrap', TRANS, 'trans', 'sim/obj_trans', RANDOM), cwd=D, capture_output=True, text=True)
-            if r.returncode == 0 and not all(re.match('caches|muldiv|trans_|win_post|s3_model|vid_scaler|s3_cursor|link|vhid|ut5d_atapi|card|mkcard', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
+            if r.returncode == 0 and not all(re.match('caches|muldiv|trans_|win_post|s3_model|vid_scaler|s3_cursor|link|vhid|ut5d_atapi|card|mkcard|pins', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
             if r.returncode: return m, None, 'build: ' + (r.stdout + r.stderr)[-400:], time.time() - t0
             found = []
             for n in m['tests']:

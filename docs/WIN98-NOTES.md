@@ -702,6 +702,8 @@ s31 停在引导程序（IDENTIFY 里每扇区字节数为 0）。Windows 2000 �
 
 ### 3.7b TF 卡当硬盘（`agent/sd` 分支；用户要求，2026-12-25）
 - **目标**：开机从 TF 卡把所选的一张盘读进 DDR4，之后全部读写都在 DDR4 里，卡只读不写：不怕慢、不怕文件系统损坏、不要网络。卡上最多 16 张盘（每张不超过 1792 MB），开机菜单选择。PC 的位流里没有任何写命令；写卡只用单独的小位流（`fpga/build_ku5_card.tcl` ＋ `tools/ku5_card.py`）。
+- **s34c 到 s34h 的位流超规格，不能发布** `[时序]`（2026-12-26 07:45 发现）：TF 卡引脚上的 7 个触发器带 `IOB = "TRUE"`，被放进 HD 引脚块（HDIOLOGIC），那里时钟周期至少 8 ns，我们给的是 4 ns。Vivado 只在时序总表的**脉宽一栏**（WPWS −4.000 ns，7 个端点）和“Timing constraints are not met”里说，构建脚本和发布脚本只看建立和保持时间，所以之前写的“s34c、s34e 时序达标”不完整。实板读写十几 GB 没有错，但不在规格内。写卡工具 card1 同样（11 个）。修法：源码改 `IOB = "FALSE"`；已布线的设计用 `fpga/eco_sd_pins.tcl` 只搬这几个触发器，其余不动。以后不会再漏：所有脚本的 FINAL 行都打印 WPWS，`mkrelease.py` 用 `sim/test_pins.py` 的 `timing()` 拒绝任何一种违例，植入缺陷 `sd_registers_in_io_blocks`。
+- **s34i ＝ 发布候选，164.38 MHz** `[时序]`：建立 +0.000、保持 +0.001、脉宽 +0.000 ns，0 违例。来历：s34e 的网表（94aa53e），布局 ExtraTimingOpt；布线后三轮收敛 −0.068 → −0.027 → −0.015 → −0.003，脚本到三轮就降频，改用 `closing.tcl`（`SOC_CLK_DIV_F=9.125` 先把时钟调回来）再一轮到 0（s34g），再搬触发器（s34i，8 分钟）。同一网表的 AltSpreadLogic_high（s34e）、Explore（s34f）停在 −0.044、−0.048，只能 162.16 MHz，实测游戏慢 1～4 %。
 - **正式的卡** `[板]`（2026-12-26 05:09，s34c）：8 张盘：1 Windows 98（带图标）、2 Win2000 空位、3 WinXP 空位、4 Linux、5 games_a、6 games_c、7 games_d、8 apps；映像 `.build/lab/sdcard/card2.img`（`t/mkcard2.py` 生成，14184 MB）。板上写入 9933 MB 用 1885 s（5.5 MB/s，全零的 4251 MB 跳过），整卡比对 1479 s 一致，0 错误。能用的 6 张都启动过，画面正确。
 - **PC 从卡启动，实板通过** `[板]`（s34c，2026-12-26）：19 秒到桌面（含 10 秒菜单），0 错误，写入的文件复位后还在、重装位流后消失；细节见 `docs/research/tf-disk.md`。
 - **Linux**（CrunchBang++ 9，自己的内核）`[板]`：13 秒到桌面，见 `docs/research/linux.md`；由它发现第 23 号缺陷（2.3 前面）。

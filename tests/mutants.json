@@ -3494,5 +3494,20 @@
     "!sys_unit_hold_l1d &&"
    ]
   ]
+ },
+ {
+  "name": "sd_registers_in_io_blocks",
+  "bug": "s34c to s34h: registers at the pins of the microSD slot in the I/O blocks of the HD bank: minimum period 8 ns, clock 4 ns",
+  "fixed": "this commit",
+  "tests": [
+   "pins"
+  ],
+  "edits": [
+   [
+    "soc/net/sd_phy.sv",
+    "  (* IOB = \"FALSE\" *) logic       in_cmd;",
+    "  (* IOB = \"TRUE\" *) logic       in_cmd;"
+   ]
+  ]
  }
 ]
