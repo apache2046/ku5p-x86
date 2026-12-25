@@ -1,0 +1,89 @@
+"""resdoc.py <tag>: writes docs/RESULTS.md: the tables of mkresults.py, the new games (res64/<tag>_ng.json, _nga.json), refbench (res64/<tag>_rb.json or the numbers given in docs/results-more.json), timing from release/<tag>, and the fixed parts below.
+Values without a raw file are in docs/results-more.json, each with the place it comes from"""
+import os, labpath; labpath.cd('board')
+import json, re, subprocess, sys
+tag = sys.argv[1]; W = labpath.W; M = json.load(open(W + '/docs/results-more.json')); o = subprocess.run([sys.executable, '-B', 'mkresults.py', tag], capture_output=True, text=True).stdout; T, _, rest = o.partition('\n\n'); G = [l for l in rest.split('\n') if l.startswith('比 ')]; WR = [l for l in rest.split('\n') if l.startswith('算错')]
+rd = open(f'{W}/release/{tag}/README.md').read(); mhz = re.search(r'：([\d.]+) MHz', rd)[1]; rev = re.search(r'提交 `(\w{7})', rd)[1]; res = re.search(r'资源：(.*)', rd)[1]; tim = re.search(r'时序 `\[时序报告\]`：(.*)', rd)[1]
+def table(h, R): return '\n'.join(['| ' + ' | '.join(h) + ' |', '|---' * len(h) + '|'] + ['| ' + ' | '.join('–' if x is None else str(x) for x in r) + ' |' for r in R])
+def pct(a, b, low): return '' if not (isinstance(a, (int, float)) and isinstance(b, (int, float)) and a and b) else f'{100 * ((a / b if low else b / a) - 1):+.0f}%'
+rows = lambda k: [[r['name'], r['v64'], r[tag] if tag in r else r.get('new'), pct(r['v64'], r[tag] if tag in r else r.get('new'), r.get('lower'))] for r in M[k]]
+open(W + '/docs/RESULTS.md', 'w').write(f'''# ku5p-x86-claude：结果总结
+
+表里的数字由 `tools/lab/board/resdoc.py` 从原始结果文件生成（板上测量、Vivado 报告）；没有原始文件的放在 `docs/results-more.json` 并注明出处。细节、过程和坑见 [WIN98-NOTES.md](WIN98-NOTES.md)。
+
+- 基线：原版 `ku5p-x86` v6.4 的位流（160 MHz）。中间版：`s23d`（12 月 24 日凌晨）。
+- 最终版：**`{tag}`**（提交 `{rev}`，**{mhz} MHz**），位流和用法见 `release/{tag}/`。
+
+## 1. 板上性能
+
+同一块板、同一份磁盘镜像、同一套无人值守脚本（`tools/lab/board/fullboard.py`），都从刚启动的 Win98 开始测。用数字之前先核对过画面。单次测量的重复误差约 1%～2%（红警大战约 10%，战况每次不同）。
+
+{T}
+
+{chr(10).join('- ' + g for g in G)}
+
+{chr(10).join(WR)}
+
+说明：
+- 16 倍速回放：跑完同一场回放所用的时间，最能反映处理器快慢。1 倍速时帧率由游戏自己的节拍决定。
+- 英雄无敌 3、凯撒大帝 3、主题医院、Outpost 2、Need for Speed 的帧率由游戏自己的定时器限制，各版接近是正常的（“不同画面数”还会数到只画了一半的画面，慢的机器反而可能略高）。“地图滚动速度”不受这个影响。
+- “SPEC95 类”是同名基准的开源替代程序，不是 SPEC 的官方程序和输入，只用于各版互比。
+
+### 1.1 新增的游戏（{tag} 与原版）
+
+{table(['', '原版 v6.4', tag, '提高'], rows('games'))}
+
+### 1.2 磁盘（Windows 里的文件操作，秒）
+
+{table(['', '原版 v6.4', tag, '提高'], rows('disk'))}
+
+原因有两个：磁盘内容现在整个放在板上 DDR4 里（开机后约 40 秒由千兆网送完，之后读盘不等网络）；补上 PCI IDE 控制器后，Windows 98 用自己的 32 位磁盘驱动，不再经过实模式 BIOS。
+主机端服务程序在写盘中途被杀掉、网线拔掉几秒，数据都不丢，Windows 也不报错。
+
+### 1.3 有公开成绩的参考基准（可以和真机比，见 [research/cpu2000.md](research/cpu2000.md)）
+
+{table(['', '原版 v6.4', tag, '提高'], rows('ref'))}
+
+## 2. 原来卡在哪，做了什么
+
+| 场景 | v6.4 的瓶颈 | 对应的改动 |
+|---|---|---|
+| StarCraft BOTA / LONG 后期大战 | 译好的指令在切换代码段、改写代码页时整个作废；分支猜错后重填慢；装载队列满；Win98 的 16 位转换层频繁换段 | 微指令缓存 4 路 4096 行、按代码上下文区分不再清空；更大的分支预测表；链表式返回栈；装载提前释放队列项；段寄存器重命名 |
+| StarCraft 200 对 200 | 装载延迟、存储逐条占用数据缓存 | 存储合并缓冲、访存冲突预测、流水线化的二级缓存、下一行预取 |
+| 红警大战地图 | DirectDraw 走 16 位显卡驱动：换段、中断、端口写；整屏搬运 | 描述符缓存、系统指令进微指令缓存、显卡寄存器“投递写”、绘图引擎成组处理 |
+| Quake / Quake II / 半条命 / 浮点基准 | x87 装载和除法排队；浮点值每次经过内存要 12 拍；超越函数 200～400 拍 | x87 装载流水化；FPU 直接写存储队列（来回 4 拍）；除法改进；超越函数改用乘法器加表格（42～64 拍，2^63 以内任何自变量都精确） |
+| Tribes | 渲染内循环每约 300 条指令改写一次自己，每次都清空全部译好的指令 | 只作废被改写的几行 |
+| Doom / Heretic / Hexen / Strife（DOS） | 向 A0000h 显存窗口逐字节写，每次都等设备应答 | 窗口写改为投递写，每次 1～2 拍 |
+| Diablo | Win98 虚拟机管理器的系统指令、页表遍历 | 系统指令流水化、更大的 TLB、推测页表遍历 |
+| MMX 程序（Xvid、MPEG-2、Winamp 可视化） | v6.4 没有 MMX | 新增两条流水的 MMX 单元，带等候室的发射队列 |
+| 解释器、编译器（perl、gcc、m88ksim） | 间接跳转反复猜错 | 间接跳转表一次占两项；TAGE 分配改进；微指令缓存的行直接进队列 |
+
+## 3. 新功能
+
+- **光驱**：`./ku5 start --cd 光盘`，运行中 `./ku5 cd 另一张`、`./ku5 eject`；光盘可以是 ISO、BIN/CUE 或本机的一个目录。Windows 98 自带驱动直接识别。
+- **虚拟键盘和滚轮鼠标**：不经过模拟的 PS/2 导线，绝对定位，100 字符/秒打字不丢；画面窗口 KU5View 里可以直接用本机键鼠控制。
+- 4 MB 显存，15/16/24（非压缩 32 位）色，DirectDraw 翻页和视频叠加层，HDMI 24 位逐像素精确输出，1024×768 不撕裂。
+- **快照**：把运行中的 Windows 停在某条指令，128 MB 内存和全部寄存器搬进 RTL 仿真，与板子逐字节一致地继续跑（笔记 6.6）。
+
+## 4. 原版 v6.4 的正确性缺陷（都已修复）
+
+{table(['#', '缺陷', '表现'], [[i + 1, a, b] for i, (a, b) in enumerate(M['bugs'])])}
+
+我自己在过程中也引入过缺陷，都已修复并各有一个回归测试；清单见 WIN98-NOTES.md 2.2。
+
+## 5. 资源与时序
+
+- 原版 v6.4：160 MHz，建立 / 保持余量 0.000 / 0.004 ns；LUT 162,304（74.8%），触发器 76,136，块 RAM 418，URAM 64，DSP 71。
+- {tag}：{mhz} MHz，{tim}资源：{res}
+
+## 6. 已知限制
+
+{chr(10).join('- ' + x for x in M['limits'])}
+
+## 7. 怎么复现
+
+- 快速回归：`make regress`；完整：`make regress-full`；整机：`make regress-soc`；把已知缺陷逐个放回去检验测试：`make regress-mutants`。
+- 位流：`python3 tools/lab/sim/build.py <标签> <虚拟机> 8 prog=SYNTH_AREA`，再 `tools/lab/sim/trials.py <标签> <虚拟机>:3 … route`（Vivado 2025.2；时钟在布线后按实际余量选定）。
+- 整套板测：`python3 tools/lab/board/fullboard.py <位流> <标签>`；这份文档：`tools/lab/board/resdoc.py <标签>`。
+- 板子直连网线的地址设置：`tools/lab/board/netup.py check|on|off`。
+'''); print('docs/RESULTS.md written')

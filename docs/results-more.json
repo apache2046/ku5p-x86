@@ -1,0 +1,245 @@
+{
+ "games": [
+  {
+   "name": "半条命 Uplink，时间演示 ku1（382 帧，秒，4 遍取最好）",
+   "v64": 28.95,
+   "new": null,
+   "lower": true,
+   "source": "res64/v64_cg.txt, 25.12."
+  },
+  {
+   "name": "帝国时代 2 试玩版，1024×768，自带帧率记录的平均（fps）",
+   "v64": 65.2,
+   "new": null,
+   "lower": false,
+   "source": "res64/v64_ng.json; v6.4 只显示上半幅画面"
+  },
+  {
+   "name": "暗黑破坏神 2 试玩版，罗格营地（fps，游戏上限 25）",
+   "v64": 14.3,
+   "new": null,
+   "lower": false,
+   "source": "res64/v64_ng.json"
+  },
+  {
+   "name": "MDK 自带的性能测试（PPro 200＝100）",
+   "v64": 147,
+   "new": null,
+   "lower": false,
+   "source": "res64/v64_ng.json，画面里的数字"
+  },
+  {
+   "name": "古墓丽影 2 试玩版，800×600（fps）",
+   "v64": 11.4,
+   "new": null,
+   "lower": false,
+   "source": "笔记 7.4"
+  },
+  {
+   "name": "Unreal Gold，时间演示（fps，画面里的数字）",
+   "v64": 6.1,
+   "new": null,
+   "lower": false,
+   "source": "笔记 7.4"
+  },
+  {
+   "name": "博德之门演示（fps，游戏自己限速）",
+   "v64": 21.5,
+   "new": null,
+   "lower": false,
+   "source": "res64/v64_ng.json"
+  }
+ ],
+ "disk": [
+  {
+   "name": "读 47.9 MB",
+   "v64": 9.17,
+   "new": null,
+   "lower": true,
+   "source": "笔记 3.5"
+  },
+  {
+   "name": "复制 60 MB",
+   "v64": 43.67,
+   "new": null,
+   "lower": true,
+   "source": "笔记 3.5"
+  },
+  {
+   "name": "xcopy WINDOWS\\HELP（224 个文件）",
+   "v64": 9.89,
+   "new": null,
+   "lower": true,
+   "source": "笔记 3.5"
+  },
+  {
+   "name": "dir c:\\ /s",
+   "v64": 2.69,
+   "new": null,
+   "lower": true,
+   "source": "笔记 3.5"
+  }
+ ],
+ "ref": [
+  {
+   "name": "Dhrystone 1.1（VAX MIPS）",
+   "v64": 442,
+   "new": null,
+   "lower": false,
+   "source": "res64/v64_runl.txt"
+  },
+  {
+   "name": "Dhrystone 2.1（VAX MIPS）",
+   "v64": 299,
+   "new": null,
+   "lower": false,
+   "source": ""
+  },
+  {
+   "name": "Whetstone 单精度（MWIPS）",
+   "v64": 27.3,
+   "new": null,
+   "lower": false,
+   "source": ""
+  },
+  {
+   "name": "Whetstone 双精度（MWIPS）",
+   "v64": 27.1,
+   "new": null,
+   "lower": false,
+   "source": ""
+  },
+  {
+   "name": "Linpack 100×100 双精度，滚动（MFLOPS）",
+   "v64": 52.1,
+   "new": null,
+   "lower": false,
+   "source": ""
+  },
+  {
+   "name": "Livermore 循环，几何平均（MFLOPS）",
+   "v64": 30.6,
+   "new": null,
+   "lower": false,
+   "source": ""
+  },
+  {
+   "name": "读内存，4 KB（MB/s）",
+   "v64": 533,
+   "new": null,
+   "lower": false,
+   "source": ""
+  },
+  {
+   "name": "读内存，512 KB（MB/s）",
+   "v64": 269,
+   "new": null,
+   "lower": false,
+   "source": ""
+  },
+  {
+   "name": "读内存，2 MB（MB/s）",
+   "v64": 167,
+   "new": null,
+   "lower": false,
+   "source": ""
+  }
+ ],
+ "bugs": [
+  [
+   "一级数据缓存：装载缺失的同一拍，命中被换出行的存储丢失",
+   "内存偶发旧值"
+  ],
+  [
+   "x87 倒数缓存把舍入过的结果当精确倒数",
+   "`a/sqrt(x)` 末位错；tomcatv、hydro2d 结果错误，Super PI 512K 报错"
+  ],
+  [
+   "若干 256 色模式缺最右 8 列；1024×768 隔行只显示上半幅",
+   "画面缺列、缺半"
+  ],
+  [
+   "辅助写回队列溢出",
+   "整机卡死"
+  ],
+  [
+   "FBLD/FBSTP 没实现，也不报错",
+   "Borland/Delphi 程序显示的数字错误"
+  ],
+  [
+   "几个未公开指令译码错误",
+   "个别程序结果错误"
+  ],
+  [
+   "设备读遇到中断时执行两次；8 字节设备读最多重复 7 次",
+   "显卡寄存器、FIFO 丢数据"
+  ],
+  [
+   "没有单步陷阱（TF 标志无效）",
+   "DOS 保护模式游戏卡死或崩溃：Shadow Warrior、Destruction Derby"
+  ],
+  [
+   "PREFETCH 等指令报非法指令；x87 标记字恒为 0",
+   "Prime95 40K 以上崩溃，VirtualDub 误报"
+  ],
+  [
+   "绘图引擎画线时多画终点一个像素",
+   "GDI 的 LineTo 每条线多一点"
+  ],
+  [
+   "没有 PCI IDE 控制器",
+   "Windows 98 一直用实模式 BIOS 读写硬盘，慢 2～10 倍"
+  ],
+  [
+   "超越函数和 FPREM 按精度控制位舍入",
+   "`pow(10,2)`＝99.99999999999997；300 个整数次幂里 246 个不准"
+  ],
+  [
+   "FSIN、FCOS、FPTAN 的自变量靠近 π/2 的整数倍时只有部分位正确",
+   "最坏时 64 位里只有 28 位对"
+  ],
+  [
+   "FPREM/FPREM1 部分约简后的商位错误，FPREM1 丢最低位",
+   "依赖商位的三角约简出错"
+  ],
+  [
+   "分几拍的装载遇到更老的跨页存储时，核停住直到下一次中断",
+   "短暂停顿，关中断时死机"
+  ],
+  [
+   "100 Mbit/s 网络上只发出一帧就停",
+   "接百兆交换机时磁盘不可用"
+  ],
+  [
+   "旧的磁盘服务在被杀掉或两个服务同时运行时丢写入",
+   "磁盘内容损坏"
+  ],
+  [
+   "PS/2 控制器的输入忙标志会一直置位；键鼠字节丢失",
+   "打字丢键，鼠标偶尔失灵"
+  ],
+  [
+   "INT1、不可加 LOCK 的指令、超过 15 字节的指令、EM＝1 时的 MMX 没有按手册报异常",
+   "调试器、保护代码行为不同"
+  ],
+  [
+   "4 MB 大页让每条 INVLPG 清空整个 TLB",
+   "Windows NT 类系统变慢"
+  ],
+  [
+   "IDENTIFY 数据里每扇区字节数为 0",
+   "ReactOS、Windows NT 的引导程序找不到硬盘"
+  ],
+  [
+   "尾数相同、符号相反的两个 NaN 相加取了负的",
+   "没有实际影响"
+  ]
+ ],
+ "limits": [
+  "x87 异常标志恒为 0，不触发 #MF；FNSAVE/FNSTENV 里的指令和数据指针为 0；80 位扩展精度的非规格化数在乘加里按 0 处理。",
+  "没有硬件任务切换和 DR0～DR3 断点；ENTER 不检查新的栈顶能不能写。",
+  "跨越内存和设备边界的一次装载，设备部分从内存读（没有遇到这样的程序）。",
+  "显卡：没有 24 位压缩色、叠加层的混合与源色键、多边形和短笔画命令。超过 1024×768 的模式在 HDMI 上只显示左上角。",
+  "主频接近极限：关键路径 70%～80% 是走线，且分散在一百多组路径里。"
+ ]
+}
