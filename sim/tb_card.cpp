@@ -258,9 +258,10 @@ static void t_alien() {
   CHECK(d->card_st[0] >> 13 & 1, "the other card is not noticed"); rd(10); may_wait = true; one(1500, false, 3000); g = G(); d->blk_rd_req = 0; run(10); may_wait = false; out(); run(50); put(&a); one(1500, false); rd(3999); rd(10); CHECK(started(2, 0), "the PC was reset"); for (auto x : b.reads) if (x != 1) BAD("sector %u of the other card was read", x);
   // in the menu another card is welcome
   window(&a, -1); window(&b, -1); power(&a); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); rd(1); uint64_t q = holds; out(); run(300); put(&b); if (!until([&] { return holds > q && started(2, 16) && disk_card == slot; }, 40000)) BAD("the menu of the new card does not come"); rd(1); rd(2);
-  // its identification comes damaged, at the beginning and when it is put in again: it is asked again, and not taken for another card
-  { Card m = four(0x3350000, 6000); m.c.hurt_long = 1; window(&m, -1); power(&m); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu after a damaged identification"); window(&m, 0); menu(0xA0); if (!until([] { return started(2, 0); }, 20000)) BAD("no disk");
-    rd(3); out(); run(50); m.c.hurt_long = 1; put(&m); one(5900, false, 30000); CHECK(!m.c.hurt_long && !(d->card_st[0] >> 13 & 1), "the same card is taken for another one after a damaged identification"); rd(5901); ends(m); }
+  // its identification comes damaged once, at the beginning or when it is put in again (not both: the same damage twice would look like the same card): it is asked again, and not taken for another card.
+  // (a card that works with the first sampling time: with another one the second start would hide the damage)
+  for (int k = 0; k < 2; k++) { Card m = four(0x3350000 + k, 6000); m.c.t_od = 6000; m.c.tx_clk = m.c.tx_cmd = 2200; m.c.rx = 1500; m.c.hurt_long = k == 0; window(&m, -1); power(&m); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu after a damaged identification"); window(&m, 0); menu(0xA0); if (!until([] { return started(2, 0); }, 20000)) BAD("no disk");
+    rd(3); out(); run(50); m.c.hurt_long = k == 1; put(&m); one(5900, false, 30000); CHECK(!m.c.hurt_long && !(d->card_st[0] >> 13 & 1), "the same card is taken for another one after a damaged identification (%s)", k ? "when it was put in again" : "at the beginning"); rd(5901); ends(m); }
   // put in later: found; an empty slot does not hold up the PC
   power(nullptr); run(3000); CHECK(!d->hold && src() == 0, "an empty slot holds the PC"); put(&b); if (!until([] { return started(2, 16); }, 40000)) BAD("a card that is put in later is not found"); rd(2); ends(a); ends(b);
 }
