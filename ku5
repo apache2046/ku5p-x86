@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ku5 - 一条命令使用板子
 
-  ./ku5 start [--bit 位流或版本号] [--image 镜像] [--cd 光盘]
+  ./ku5 start [--bit 位流或版本号] [--image 镜像] [--cd 光盘] [--force]   （Windows 开着时先正常关机；--force 直接复位）
                                                     启动磁盘/键鼠服务，烧写位流，启动 Windows 98，打开画面窗口
   ./ku5 cd 光盘 | ./ku5 eject                       运行中换光盘 / 弹出（光盘 = ISO、BIN、CUE 或一个目录；启动时要带 --cd，空光驱写 --cd -）
   ./ku5 stop                                        正常关闭 Windows，停止服务
@@ -50,7 +50,7 @@ def cd(o=None):
 
 
 def start(a):
-    bit = W + '/release/current/ku5p_x86_pc_soc.bit'; img = IMG; more = []
+    bit = W + '/release/current/ku5p_x86_pc_soc.bit'; img = IMG; more = []; force = '--force' in a; a = [x for x in a if x != '--force']
     while a:
         k = a.pop(0)
         if k == '--bit':
@@ -68,6 +68,7 @@ def start(a):
         src = B + '/img/lab.img'
         if not os.path.exists(src): sys.exit('没有磁盘镜像：' + src)
         subprocess.run(['cp', '-c', src, img], check=True)
+    if any('/img/win98.img' in l or '/img/my_' in l for l in server()) and not force: print('Windows 还开着，先正常关机（跳过：--force）'); stop()
     print('位流', os.path.relpath(os.path.realpath(bit), W), '\n镜像', img)
     r = subprocess.run([PY, '-B', 'start.py', bit, '--image', img, *more], cwd=B)
     if r.returncode: sys.exit('没有启动成功。网线和网口：' + run(PY, '-B', 'netup.py', 'check', cwd=B).stdout.strip()[-300:])

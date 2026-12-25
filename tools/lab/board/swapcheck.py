@@ -1,5 +1,5 @@
 """swapcheck.py <bitstream> [n=3]: another disk while the PC is still writing: Windows on one image copies a file full of marks without end, then start.py starts another image; no sector with a mark may be in the .cow file
-of the new one. Done n times with start.py as it is, and once without the line that holds the old PC in reset (the check has to find that)"""
+of the new one. Done n times with start.py as it is, and once without the line that holds the old PC in reset (on 25 December this did not write into the new disk either, with gap=2 and gap=12: so the check passes with start.py, but does not prove that the reset is needed)"""
 import os, labpath; labpath.cd('board')
 import json, subprocess, sys, time
 sys.path.insert(0, '.')
