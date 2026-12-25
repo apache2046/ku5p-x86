@@ -88,6 +88,7 @@ def tasks(tier, py, tb, seed, jobs):
     T.append(('module', 's3_model', ['make', '-C', ROOT, 's3-model'], 'drawing engine against a software model: line ends, bases, colours'))
     T.append(('module', 'vid_scaler', ['make', '-C', ROOT, 'vid-scaler'], 'HDMI scaler: every kind of source mode, no torn picture, sync positions'))
     T.append(('module', 's3_cursor', ['make', '-C', ROOT, 's3-cursor'], 'hardware cursor in one piece when it is moved while it is displayed'))
+    if os.path.exists(ROOT + '/tools/lab/names.py'): T.append(('module', 'script_names', [py, '-B', ROOT + '/tools/lab/names.py'], 'no script uses a name that is defined nowhere (a forgotten import shows only when the line runs)'))
     T.append(('module', 'link', ['make', '-C', ROOT, 'link'], 'network, disk store, input packets: a host that loses, repeats, damages and overtakes packets, is restarted, brings another disk'))
     T.append(('module', 'vhid', ['make', '-C', ROOT, 'vhid'], 'virtual keyboard and mouse: every byte, answer, movement and click as a BIOS, a DOS driver and Windows 98 read them; nothing hangs'))
     for m in ('test_win98_std', 'test_sys_m12', 'test_paging_m13', 'test_nt5'):
