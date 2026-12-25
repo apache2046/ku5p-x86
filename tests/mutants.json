@@ -2158,5 +2158,65 @@
     "if ((dq_n > 16'(1 << QB)) || "
    ]
   ]
+ },
+ {
+  "name": "fp_room_result_at_the_door",
+  "bug": "rule: a result that arrives while an operation goes from the waiting room into the queue of an FP pipe must be seen",
+  "fixed": "this commit",
+  "tests": [
+   "fp_queue_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "wire [3:0] lf0_fa = {fp_ready[wt0_fa_q], late_fa};",
+    "wire [3:0] lf0_fa = {1'b0, late_fa};"
+   ]
+  ]
+ },
+ {
+  "name": "fp_room_branch_in_the_same_group",
+  "bug": "rule: what goes into the waiting room in the clock of a branch, behind it, has to leave with it",
+  "fixed": "this commit",
+  "tests": [
+   "fp_queue_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "wf0_adj_q <= wf0_push && (cum_iqf0[ckpt_ln] == 2'd0);",
+    "wf0_adj_q <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "movd_overtakes_a_store_conversion",
+  "bug": "before its first bitstream: a MOVD r32, mm took the short way while a slower operation of the same pipe came out next; its number went under the name of the MOVD",
+  "fixed": "this commit",
+  "tests": [
+   "test_w29_.*"
+  ],
+  "edits": [
+   [
+    "rtl/x87_fpu.sv",
+    "(req1_cc[2:0] == 3'd5) && !pk2_valid;",
+    "(req1_cc[2:0] == 3'd5);"
+   ]
+  ]
+ },
+ {
+  "name": "movd_overtakes_a_movd",
+  "bug": "rule: a MOVD r32, mm takes the short way only if no earlier one waits",
+  "fixed": "this commit",
+  "tests": [
+   "test_w29_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "fp1_raw_v && fpo_free && (fpi_cnt == 4'd0) && !fpi_arr;",
+    "fp1_raw_v && fpo_free;"
+   ]
+  ]
  }
 ]

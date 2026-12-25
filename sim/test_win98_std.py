@@ -5778,6 +5778,16 @@ def test_w29_fp_int_writeback_burst():
         for i in range(n): x, m = list(zip(reg, (77, 5, 9)))[i % 3]; L += [f"    movd {G[i % 3]}, mm{i % 3}", f"    imul {x}, {x}, {m}"]; reg[x] = reg[x] * m & 0xFFFFFFFF
         L += [f"    mov edx, {0x2900 + v}"] + [c for x, y in (*reg.items(), ("eax", 0x11111111), ("ecx", 0x22222222), ("ebp", 0x33333333)) for c in (f"    cmp {x}, 0x{y:x}", "    jne fail")] + ["    emms", "    xor ebp, ebp"]
         body.append("\n".join(L))
+    # MOVD next to stores of x87 numbers: these take three stages of the same pipe instead of one, so a MOVD catches up with them. No number may come under the name of another one
+    for v in range(38, 46):
+        rng = random.Random(900 + v); G = {"eax": 0, "ecx": 1, "ebx": 2, "edi": 1}; want = {}
+        L = ["    emms", "    movq mm0, [m0]", "    movq mm1, [m1]", "    movq mm2, [m2]", "    por mm0, [nan]"] + [f"    mov {x}, 0" for x in G]
+        for i in range(60):
+            if rng.random() < 0.5: L.append(f"    {rng.choice(['fst dword', 'fst qword', 'fist dword'])} [0x30100+{8 * rng.randrange(16)}]")
+            for _ in range(rng.choice([1, 1, 2])): x = rng.choice(list(G)); j = rng.randrange(3); L.append(f"    movd {x}, mm{j}"); want[x] = 0x11111111 * (j + 1)
+            if rng.random() < 0.3: L.append(f"    {rng.choice(['paddw mm3, mm4', 'pmullw mm5, mm1', 'imul esi, ebp, 5'])}")
+        L += [f"    mov edx, {0x2900 + v}"] + [c for x, y in want.items() for c in (f"    cmp {x}, 0x{y:x}", "    jne fail")] + ["    emms", "    fninit"]
+        body.append("\n".join(L))
     asm = PM32_PROLOG + r"""
 start:
     ENTER_PM32
@@ -5801,6 +5811,7 @@ align 8
 m0:   dq 0x1234567811111111
 m1:   dq 0x1234567822222222
 m2:   dq 0x1234567833333333
+nan:  dq 0xC000000000000000
 gdt:
     dq 0x0000000000000000
     dq 0x00CF9A000000FFFF
@@ -5814,7 +5825,7 @@ idtr:
 """
     regs, _, out = run_asm("w29_aux_burst", asm, max_cycles=1500000)
     assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0029, f"W29 failed: {regs}\n{out}"
-    print("  PASS  [W29] bursts of FP->integer results (64-bit stores, FCOMI, FNSTSW) and multiplies on one write port")
+    print("  PASS  [W29] bursts of FP->integer results (64-bit stores, FCOMI, FNSTSW) and multiplies on one write port, MOVD next to converting stores")
 
 
 # ============================================================================
