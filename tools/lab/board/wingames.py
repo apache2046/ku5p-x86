@@ -11,14 +11,15 @@ G = {
  'tribes':   ('tribes', 'tribes.exe -host raindance', 50, [], 10, []),
  'heroes3':  ('heroes3', 'h3demo.exe', 22, ['Escape', 9, '@644,74', 50, 'Enter', 4], 9, ['!2,300', 2.5, '!798,300', 2.5, '!2,300', 2.5, '!300,598', 2]),
  'caesar3':  ('caesar3', 'c3.exe', 27, ['@400,300', 4, '@400,172', 4, 'Enter', 9, '@610,500', 7], 9, ['!2,300', 1.5, '!798,300', 1.5, '!2,300', 1.5, '!300,2', 1.5]),
- 'thosp':    ('thosp', 'hosp95.exe', 20, ['Space', 22, '@409,419', 18], 9, ['!1,240', 1.5, '!638,240', 1.5, '!320,1', 1.5, '!320,478', 1.5]),
+ 'thosp':    ('thosp', 'hosp95.exe', 20, ['Space', 22, '@409,419', 8, '@409,419', 12], 9, ['!1,240', 1.5, '!638,240', 1.5, '!320,1', 1.5, '!320,478', 1.5]),
  'outpost2': ('outpost2', 'outpost2.exe', 18, ['@250,263', 18], 9, ['!1,240', 1.5, '!798,240', 1.5, '!320,1', 1.5, '!320,598', 1.5]),
  'uplink':   ('uplink', 'hldemo.exe -nosierra -console -vid_mode 3 +map hldemo3 +timedemo ku1', 65, ['=timedemo ku1\n', 8], 8, []),
  'nfs1':     ('nfs1', 'dos runsb16', 40, ['Enter', 9, 'KeyA', 20, 'KeyA', 'hold:ArrowUp:3'], 9, ['hold:ArrowUp:10']),
  # last: ended by GRUN it keeps the Win16 lock and the GUI is stuck (on v6.4 too): restart the board afterwards
  'mtm':      ('mtm', 'monsterx.exe', 25, ['Enter', 10, 'Enter', 5, 'Enter', 6, '@548,355', 20, 'ControlLeft+Digit3', 0.5, 'KeyK', 2], 8, []),
 }
-what = sys.argv[2].split(',') if len(sys.argv) > 2 else list(G); R = {}; k = 0; cur = ''
+# (Half-Life changes the acceleration of the pointer; ended by GRUN it does not put it back, and clicks go astray afterwards: not in the usual list, cpugames.py measures it)
+what = sys.argv[2].split(',') if len(sys.argv) > 2 else [g for g in G if g != 'uplink']; R = {}; k = 0; cur = ''
 def shot():
     global k
     f = f'frames/wg_{tag}_{cur}_{k}.png'; k += 1; return f, b.snap(f)
