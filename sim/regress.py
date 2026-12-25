@@ -21,6 +21,8 @@ ME = os.path.abspath(__file__)
 SILICON = os.environ.get('SILICON386', '/Volumes/ext_data/github/XCKU5P/x86_graphics_reference_library/verification/80386-silicon/v1_ex_real_mode')      # (20 files; all 941: github.com/SingleStepTests/80386)
 CACHES = ['rtl/l1i_cache.sv', 'rtl/l1d_cache.sv', 'rtl/l2_uram_cache.sv', 'sim/ut/caches_wrap.sv', 'sim/ut/caches.cpp']
 MULDIV = ['rtl/x86_k62_pkg.sv', 'rtl/int_muldiv.sv', 'sim/ut/muldiv_wrap.sv', 'sim/ut/muldiv.cpp']
+TRANS = ['rtl/x87_trans_rom.sv', 'rtl/x87_trans.sv', 'sim/ut/trans_wrap.sv', 'sim/ut/trans.cpp']
+RANDOM = ('--x-assign', 'unique', '--x-initial', 'unique')           # registers without reset start with random values
 
 
 def python():
@@ -78,6 +80,8 @@ def tasks(tier, py, tb, seed, jobs):
     exe = f'{SIM}/obj_caches/caches'
     for s in range(1, (33 if full else 9)): T.append(('module', f'caches_{s}', [exe, '6000000' if full else '1500000', str(seed + s)], 'caches: lost stores, stale instruction lines, hangs'))
     for s in range(1, 3): T.append(('module', f'muldiv_{s}', [f'{SIM}/obj_muldiv/muldiv', '20000000' if full else '1000000', str(seed + s)], 'DIV/IDIV: quotient, remainder, #DE with operands of every size'))
+    for s in range(1, 4 if full else 3): T.append(('module', f'trans_{s}', [f'{SIM}/obj_trans/trans', '1000000' if full else '60000', str(seed + s)], 'sine, cosine, arc tangent, logarithm, 2^x - 1, remainder against exact values: every operand region, pairs, aborts'))
+    if os.path.exists(ROOT + '/tools/x87_trans_gen.py'): T.append(('module', 'x87_trans_rom', [py, '-B', ROOT + '/tools/x87_trans_gen.py', '--compare', '--check', '400' if full else '40', '--seed', str(seed)], 'tables and microprograms are those of the generator'))
     for n in ('int_alu', 'uop_dec', 'x87_expand', 'x87_rem'): T.append(('module', 'eq_' + n, [py, '-B', SIM + '/ut/eq.py', n, '--jobs', '2'], 'function unchanged since the verified version'))
     for f in ('ut0_vivado_synth_safety_lint', 'ut1_len_dec', 'ut2_ddr4_bridge', 'ut2b_l2_ddr4_pipe', 'ut4_hdmi_av', 'ut5_server', 'ut5b_pcf8563_rtc', 'ut5c_ata_ide', 'ut5d_atapi'): T.append(('module', f, me + ['func', 'run_ut_suite', f], ''))
     T.append(('module', 'win_post', ['make', '-C', ROOT, 'win-post'], 'posted writes into the window at A0000h in every mode: order, banks, planes'))
@@ -115,7 +119,7 @@ def tasks(tier, py, tb, seed, jobs):
 def soc_tasks(py):
     me = [py, '-B', ME, '--one']
     T = [('soc', os.path.basename(f)[:-3], me + ['soc', f], '') for f in ('sim/test_soc_m2.py', 'sim/test_pc_chipset_std.py', 'sim/test_ide_win98.py', 'sim/test_cdrom_soc.py', 'sim/test_mouse_soc.py', 'sim/test_vesa_modes.py')]
-    T += [('soc', n, ['make', '-C', ROOT, n], '') for n in ('s3-crtc', 's3-model', 's3-big', 'vid-port', 's3-accel-cmp', 'trans-cmp')]
+    T += [('soc', n, ['make', '-C', ROOT, n], '') for n in ('s3-crtc', 's3-model', 's3-big', 'vid-port', 's3-accel-cmp')]
     T.append(('soc', 'vgawr', [py, '-B', SIM + '/soc_vgawr.py', '--check'], 'clocks for each write into the window at A0000h'))
     T.append(('soc', 'rep_io_soc', [py, '-B', SIM + '/soc_rep_io.py', '--check'], 'clocks for each element of REP INS / OUTS at the port of the disk controller'))
     T.append(('soc', 'gate_s3_accel', [py, '-B', SIM + '/ut/gate.py', 's3_accel'], 'synthesis that changes the function (DSP cascade with a constant -1, bitstream s13)'))
