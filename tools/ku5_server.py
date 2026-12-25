@@ -781,7 +781,7 @@ class Pc:
         t = s.l.st; return (4096, 4096) if s.l.ver == 1 else (t.get('w') or 640, t.get('h') or 480)      # (old bitstreams do not tell it)
 
     def home(s):
-        s.at = s.l.n_view; s.l.put_mouse(-4000, 4000, own=True); s.l.drained(); time.sleep(0.1); s.p = [0.0, 0.0]
+        s.at = s.l.n_view; n = 100 + int(1.25 * max(1024, *s.mode()) / s.scale) if s.l.ver == 2 else 4000; s.l.put_mouse(-n, n, own=True, steps=True); s.l.drained(); time.sleep(0.1); s.p = [0.0, 0.0]
 
     def move(s, dx, dy, dz=0, b=None):
         """by so much: right, up and the wheel away from the user are positive"""

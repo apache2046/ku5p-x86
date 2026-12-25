@@ -870,7 +870,7 @@ def pointer():
         x, y = at.p
         for dx, dy, _, _ in ev(): x, y = max(0, min(799, x + dx)), max(0, min(599, y - dy))
         return x, y
-    at.p = 400, 300; F.input = []; meanwhile(F, web, '/move', {'x': 100, 'y': 200}); F.poll(0.1); assert at() == (100, 200), at(); n = len(ev()); meanwhile(F, web, '/move', {'x': 110, 'y': 190}); F.poll(0.1); assert at() == (110, 190) and len(ev()) == n + 1
+    at.p = 400, 300; F.input = []; meanwhile(F, web, '/move', {'x': 100, 'y': 200}); F.poll(0.1); assert at() == (100, 200), at(); assert max(abs(v) for e in ev() for v in e[:2]) <= 40, 'the way to the corner has steps of that size, too'; n = len(ev()); meanwhile(F, web, '/move', {'x': 110, 'y': 190}); F.poll(0.1); assert at() == (110, 190) and len(ev()) == n + 1
     for path, o in (('/hid', {'t': 'm', 'dx': 50, 'dy': 20}), ('/mouse', {'dx': 30, 'dy': -10})): meanwhile(F, web, path, o); meanwhile(F, web, '/move', {'x': 300, 'y': 310}); F.poll(0.1); assert at() == (300, 310), f'after {path} the pointer goes to {at()}, not to (300, 310)'
     F.input = []; at.p = 5, 5; F.mouse_on = False; F.poll(0.6); F.mouse_on = True; F.poll(0.6); at.p = 400, 300; meanwhile(F, web, '/move', {'x': 20, 'y': 30}); F.poll(0.1); assert at() == (20, 30), f'after a restart of Windows the pointer goes to {at()}, not to (20, 30)'
     # a long way is made of steps no larger than those of a hand, on a straight line, no faster than one step in 5 ms; the button only at the end of it; keys do not wait for it
