@@ -4,7 +4,7 @@ import os, shutil, subprocess, sys, time
 from ku import *
 name, vm, mods, trees = sys.argv[1], sys.argv[2], sys.argv[3].split(','), sys.argv[4:]
 D = f'{W}/.build/ooc_{name}/fpga'; shutil.rmtree(os.path.dirname(D), ignore_errors=True); os.makedirs(D)
-F = {'l2_uram_cache': 'l2_uram_cache', 'l1i_cache': 'l1i_cache', 'x87_fpu': 'x87_divsqrt_rom x87_trans_rom x87_trans mmx_unit x87_fpu', 'ooo_backend': 'int_alu int_muldiv free_ring ooo_backend', 'free_ring': 'free_ring', 'x86_uop_dec': 'x86_uop_dec', 'x86_len_dec': 'x86_len_dec', 'mmx_mul': 'mmx_unit', 'mmx_alu': 'mmx_unit',
+F = {'l2_uram_cache': 'l2_uram_cache', 'l1i_cache': 'l1i_cache', 'x87_fpu': 'x87_divsqrt_rom x87_trans_rom x87_trans mmx_unit x87_fpu', 'x87_trans': 'x87_trans_rom x87_trans', 'ooo_backend': 'int_alu int_muldiv free_ring ooo_backend', 'free_ring': 'free_ring', 'x86_uop_dec': 'x86_uop_dec', 'x86_len_dec': 'x86_len_dec', 'mmx_mul': 'mmx_unit', 'mmx_alu': 'mmx_unit',
      'fetch_decode': 'x86_len_dec x86_uop_dec ucode_seq uop_cache fetch_decode', 'sys_unit': 'sys_unit', 'lsu': 'x87_expand lsu', 'int_muldiv': 'int_muldiv', 'ucode_seq': 'ucode_seq', 'uop_cache': 'uop_cache', 'l1d_cache': 'l1d_cache', 'bpu': 'bpu', 'mmu_tlb': 'mmu_tlb', 's3_accel': None}
 T = ['set_param general.maxThreads 8']
 for i, t in enumerate(trees):

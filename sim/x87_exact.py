@@ -9,8 +9,9 @@ Each case: FNINIT, FLDCW, FLD m80 x 2, the instruction, FNSTSW, one or two resul
 2.3: 80-bit denormals and invalid encodings are zero in sums and products, exception flags read 0) are counted separately; --strict makes them errors.
 C1 ("rounded up") is not compared for arithmetic.
 
-The second part runs the transcendental instructions: special operands against the tables of the manual, and ordinary operands with the three precision controls: the
-precision control only counts for FADD, FSUB, FMUL, FDIV, FSQRT and their forms (Intel SDM volume 1, 8.1.5.2; Bochs cpu/fpu/fpu_trans.cc ORs FPU_PR_80_BITS), so the
+The second part runs the transcendental instructions: special operands against the tables of the manual; operands of every size and in the hard regions (next to
+multiples of pi/2, near 1, tiny ones, edges of the tables) in every rounding mode against values with more than 300 correct bits, the largest error is printed; and
+ordinary operands with the three precision controls: the precision control only counts for FADD, FSUB, FMUL, FDIV, FSQRT and their forms (Intel SDM volume 1, 8.1.5.2; Bochs cpu/fpu/fpu_trans.cc ORs FPU_PR_80_BITS), so the
 bits must be the same; pow(10, 2) and pow(3, 4) as a C run-time library computes them with the control word of Windows programs (027Fh).
 
 OPEN: defects that are known and not repaired yet. They are counted and do not make the exit code 1; take the entry out when the RTL is repaired (or use --open).
@@ -356,13 +357,121 @@ def results(q, n):
     return r
 
 
+# Exact values of the transcendental functions: fixed point with FP fraction bits, integers only (nothing from tools/x87_trans_gen.py, nothing from sim/ut/trans.cpp)
+FP = 420; FONE = 1 << FP
+
+
+def _pi():
+    def at(n):                                                                    # atan(1/n)
+        s = t = (FONE << 32) // n; k, g = 1, -1
+        while t: t //= n * n; k += 2; s += g * (t // k); g = -g
+        return s
+    return 4 * (4 * at(5) - at(239)) >> 32
+
+
+def f_atanh(z):                                                                   # small |z|
+    s = t = z; y = z * z >> FP; k = 1
+    while abs(t) > 1: t = t * y >> FP; k += 2; s += t // k
+    return s
+
+
+def f_ln(m):                                                                      # m near 1 .. 2; five square roots first
+    for _ in range(5): m = math.isqrt(m << FP)
+    return f_atanh((m - FONE << FP) // (m + FONE)) << 6
+
+
+def f_atan(q):                                                                    # 0 <= q <= 1; the argument is halved five times
+    for _ in range(5): q = (q << FP) // (FONE + math.isqrt(FONE * FONE + q * q))
+    s = t = q; y = q * q >> FP; k = 1
+    while abs(t) > 1: t = -(t * y >> FP); k += 2; s += t // k
+    return s << 5
+
+
+def f_sincos(v):                                                                  # v >= 0
+    q = (v + (FPI >> 2)) // (FPI >> 1); x = v - (q * FPI >> 1); y = x * x >> FP; S = []
+    for t, k in ((x, 1), (FONE, 0)):
+        s = t
+        while abs(t) > 1: t = -(t * y >> FP) // ((k + 1) * (k + 2)); k += 2; s += t
+        S.append(s)
+    s, c = S; return ((s, c), (c, -s), (-s, -c), (-c, s))[q & 3]
+
+
+FPI, FLN2 = _pi(), f_ln(FONE * 2)
+fix = lambda M, X: M << FP + X if FP + X >= 0 else M >> -(FP + X)
+
+
+def exact(n, a, b):
+    """exact results of an instruction from the top of the stack, each as (integer N, exponent E): N * 2^E"""
+    (ma, xa), (mb, xb) = val(a), val(b); sa, sb = (-1) ** a[0], (-1) ** b[0]
+    if n in ('fsin', 'fcos', 'fsincos', 'fptan'):
+        s, c = f_sincos(fix(ma, xa)); s *= sa
+        return {'fsin': [(s, -FP)], 'fcos': [(c, -FP)], 'fsincos': [(c, -FP), (s, -FP)], 'fptan': [(1, 0), ((s << FP) // c, -FP)]}[n]
+    if n == 'f2xm1':
+        v = sa * fix(ma, xa) * FLN2 >> FP; s = t = v; k = 1
+        while abs(t) > 1: k += 1; t = (t * v >> FP) // k; s += t
+        return [(s, -FP)]
+    if n == 'fpatan':                                                             # atan(st1 / st0)
+        d = xb - xa; y, x = (mb << d, ma) if d >= 0 else (mb, ma << -d); v = f_atan((min(x, y) << FP) // max(x, y))
+        if y > x: v = (FPI >> 1) - v
+        return [(sb * (v if sa > 0 else FPI - v), -FP)]
+    if n == 'fyl2x': h = ma.bit_length() + xa; v = ma << FP - ma.bit_length()     # 1/2 <= v < 1
+    else: v = FONE + sa * fix(ma, xa); h = v.bit_length() - FP; v = v >> h if h >= 0 else v << -h
+    if v < FONE * 3 // 4: v <<= 1; h -= 1                                         # (3/4 .. 3/2: nothing is lost next to 1)
+    return [(((h * FLN2 + f_ln(v) << FP) // FLN2) * sb * mb, xb - FP)]
+
+
+HARD = [(int(e), int(m, 16)) for e, m in re.findall(r'\{(-?\d+), (0x[0-9a-f]+)ull\}', open(ROOT + '/sim/ut/trans_hard.h').read())]      # closest to multiples of pi/2
+
+
+def argument(n, r):
+    """operands where an implementation can go wrong: next to multiples of pi/4, near 1, tiny ones, edges of tables (multiples of 1/512), all exponents"""
+    s = r.getrandbits(1); m = r.choice([TOPB | r.getrandbits(63)] * 4 + [TOPB, (1 << 64) - 1, TOPB | r.getrandbits(r.randrange(1, 40)), TOPB | r.getrandbits(20) << 43]); k = r.random(); y = (r.getrandbits(1), B + r.randrange(-6, 7), TOPB | r.getrandbits(63))
+    def at(N, X): v = pack(s, N, X, 0, NEAR); return s, v[1], max(TOPB, min((1 << 64) - 1, v[2] + r.randrange(-3, 4)))
+    if n in ('fsin', 'fcos', 'fsincos', 'fptan'):
+        if k < 0.25: e, m = r.choice(HARD); return (s, B + e, m), y
+        if k < 0.5: return at(r.randrange(1, 1 << r.randrange(1, 60)) * FPI, -FP - 2), y
+        return (s, B + r.choice([r.randrange(-39, 63), r.randrange(-8, 6)]), m), y
+    if n == 'f2xm1': return (at(r.randrange(1, 512), -9) if k < 0.3 else (s, B - r.choice([r.randrange(1, 90), r.randrange(1, 12)]), m)), y
+    if n == 'fpatan':
+        if k < 0.4: q = r.randrange(1, 257); v = pack(0, y[2] * q, -8, 0, NEAR); return y, (s, v[1] - 63 + y[1] - B, v[2])      # quotient i/256
+        return (s, B + r.choice([0, r.randrange(-30, 30), r.randrange(-90, 90)]), m), y
+    if n == 'fyl2x':
+        if k < 0.4: return (0, B, TOPB | r.getrandbits(r.randrange(1, 63))) if k < 0.2 else (0, B - 1, (1 << 64) - 1 - r.getrandbits(r.randrange(1, 62))), y
+        return ((0, B + r.randrange(-3, 4), at(512 + r.randrange(512), -9)[2]) if k < 0.6 else (0, r.choice([B + r.randrange(-20, 20), r.randrange(1, 0x7FFF)]), m)), y
+    if k < 0.3: N = r.randrange(-149, 211); s = int(N < 0); return (at(abs(N) or 1, -9)), y                                    # -0.29 .. 0.41, the range of the manual
+    return (s, B - r.choice([r.randrange(3, 90), r.randrange(3, 14)]), m), y
+
+
+# largest error in units of the last place: one rounding for the first ones; y * log2(x) and sin / cos are products and quotients of rounded numbers
+LIMIT = {'fsin': 0.51, 'fcos': 0.51, 'fsincos': 0.51, 'fpatan': 0.51, 'f2xm1': 0.51, 'fyl2x': 1.51, 'fyl2xp1': 1.51, 'fptan': 2.52}
+
+
+def accuracy(a, r, bad, tot, ops):
+    T, W = [], {}
+    for n, c in ops.items():
+        for i in range(max(20, a.n // 20)): x, y = argument(n, r); T.append((n, 0x3F | r.choice([3, 3, 2, 0]) << 8 | r.choice([0, 0, 0, 1, 2, 3]) << 10, x, y, bytes.fromhex(c), [x, y][:2 if n in ('fptan', 'fsincos') else 1], b'', b'', None, 0, False))
+    m = b''.join(execute(a.tb, T[i:i + 1500]) or sys.exit('no clean end') for i in range(0, len(T), 1500))
+    for i, (n, cw, x, y, _, res, *_) in enumerate(T):
+        rc = cw >> 10 & 3; tot[n] += 1
+        for g, (N, E) in zip(results(m[i * SLOT:(i + 1) * SLOT], len(res)), exact(n, x, y)):
+            if N == 0:
+                if g[1:] != (0, 0): bad[n].append(f'{n} cw={cw:04x} st0={show(x)} st1={show(y)}: {show(g)} want zero')
+                continue
+            M, X = val(g); k = min(X, E); d = ((-1) ** g[0] * M << X - k) - (N << E - k); u = N.bit_length() + E - 64 - k; d = max(-1 << 80, min(1 << 80, d << 40 >> u if u >= 0 else d << 40 - u)) / 2 ** 40      # (got - exact) in units of the last place
+            lim = LIMIT[n]; w = max(W.get(n, (0,))[0], abs(d) if rc == NEAR else 0); W[n] = (w,)
+            if lim > 0.6: ok = abs(d) <= lim + (rc != NEAR) * lim
+            else: ok = abs(d) <= lim if rc == NEAR else {DOWN: -1.01 < d < 0.01, UP: -0.01 < d < 1.01, ZERO: -1.01 < (d if N > 0 else -d) < 0.01}[rc]
+            if not ok: bad[n].append(f'{n} cw={cw:04x} st0={show(x)} st1={show(y)}: {show(g)} is {d:.3f} units of the last place from the exact value')
+    print('largest errors to nearest, units of the last place of 64 bits: ' + ', '.join(f'{n} {w[0]:.4f}' for n, w in W.items()))
+
+
 def transcendental(a, r, bad, opened, tot):
     T = [(n, 0x37F, x, y, c, res, b'', b'', 0x400 if c2 else 0, 0x400, False) for n, c, x, y, res, c2 in special_operands()]; m = execute(a.tb, T)
     for i, (n, cw, x, y, c, res, _, _, cc, cm, _) in enumerate(T):
         q = m[i * SLOT:(i + 1) * SLOT]; g = results(q, len(res)); tot[n] += 1; sw = q[36] | q[37] << 8
         if g != res or (sw ^ cc) & cm:
             o = 'push' if cc and n in ('fptan', 'fsincos') else 'tan' if n == 'fptan' else ''; (opened[o] if o and not a.open else bad[n]).append(f'{n} st0={show(x)} st1={show(y)}: {" ".join(map(show, g))}, C2={sw >> 10 & 1}, want {" ".join(map(show, res))}, C2={cc >> 10}')
-    ops = {'fyl2x': 'D9F1', 'fyl2xp1': 'D9F9', 'fpatan': 'D9F3', 'f2xm1': 'D9F0', 'fptan': 'D9F2', 'fsin': 'D9FE', 'fcos': 'D9FF', 'fsincos': 'D9FB'}; T = []
+    ops = {'fyl2x': 'D9F1', 'fyl2xp1': 'D9F9', 'fpatan': 'D9F3', 'f2xm1': 'D9F0', 'fptan': 'D9F2', 'fsin': 'D9FE', 'fcos': 'D9FF', 'fsincos': 'D9FB'}; T = []; accuracy(a, r, bad, tot, ops)
     for n, c in ops.items():
         for i in range(max(8, a.n // 200)):
             x = ex({'fyl2x': r.choice([r.uniform(.01, 3), 10.0, r.uniform(1, 1e6)]), 'fyl2xp1': r.uniform(-.2, .2), 'f2xm1': r.uniform(-1, 1)}.get(n, r.uniform(-20, 20))); y = ex(r.choice([3.0, r.uniform(-9, 9), r.uniform(1, 300)])); x = (x[0], x[1], x[2] | r.getrandbits(11))

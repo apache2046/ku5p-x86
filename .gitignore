@@ -59,8 +59,6 @@ soc/sim/s3_crtc/obj_dir/
 soc/sim/s3_crtc/tb_s3_crtc
 soc/sim/s3_accel_cmp/obj_dir/
 soc/sim/s3_accel_cmp/tb_s3_accel
-sim/trans_cmp/obj_dir/
-sim/trans_cmp/tb_trans
 
 soc/sim/s3_big/obj_dir/
 soc/sim/s3_big/tb_s3_big

@@ -152,6 +152,7 @@ def build(py, tb, jobs, soc=False):
     if tb == SIM + '/tb_k62' and newer(tb, R + [SIM + '/tb_k62.cpp', SIM + '/lfb_card.h', SIM + '/rep_io_port.h']): B.append(['make', 'build'])
     if newer(SIM + '/obj_caches/caches', [ROOT + '/' + f for f in CACHES]): os.makedirs(SIM + '/obj_caches', exist_ok=True); B.append(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'))
     if newer(SIM + '/obj_muldiv/muldiv', [ROOT + '/' + f for f in MULDIV]): os.makedirs(SIM + '/obj_muldiv', exist_ok=True); B.append(verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'))
+    if newer(SIM + '/obj_trans/trans', [ROOT + '/' + f for f in TRANS + ['sim/ut/trans_hard.h']]): os.makedirs(SIM + '/obj_trans', exist_ok=True); B.append(verilate('trans_wrap', TRANS, 'trans', 'sim/obj_trans', RANDOM))
     if soc: B.append(['make', 'soc-build', 'SOC_VFLAGS=-GS3_MB=4'])
     with cf.ThreadPoolExecutor(2) as ex:
         for c, r in zip(B, ex.map(lambda c: subprocess.run(c, cwd=ROOT, capture_output=True, text=True), B)):
@@ -179,7 +180,8 @@ def mutants(py, only, jobs, seed):
             r = subprocess.CompletedProcess([], 0, '', '')
             if any(n.startswith('caches') for n in m['tests']): r = subprocess.run(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), cwd=D, capture_output=True, text=True)
             if any(n.startswith('muldiv') for n in m['tests']): r = subprocess.run(verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'), cwd=D, capture_output=True, text=True)
-            if not all(re.match('caches|muldiv|win_post|s3_model|vid_scaler|s3_cursor|link|vhid|ut5d_atapi', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
+            if any(n.startswith('trans_') for n in m['tests']): r = subprocess.run(verilate('trans_wrap', TRANS, 'trans', 'sim/obj_trans', RANDOM), cwd=D, capture_output=True, text=True)
+            if r.returncode == 0 and not all(re.match('caches|muldiv|trans_|win_post|s3_model|vid_scaler|s3_cursor|link|vhid|ut5d_atapi', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
             if r.returncode: return m, None, 'build: ' + (r.stdout + r.stderr)[-400:], time.time() - t0
             found = []
             for n in m['tests']:

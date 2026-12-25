@@ -336,6 +336,38 @@ def test_pair():
     print(f"[PASS] FSIN/FCOS pairs with other operations between them (max_ulp53={worst})")
 
 
+def test_trig_hard():
+    """The numbers of 64 bits that are closest to a multiple of pi/2 (2^-68 of a quadrant): 2/pi must be known to 64 + 62 + 68 bits and more. Until int32 the unit had 144
+    bits of it, and only the first 28 bits of these cosines were right. All bits of the result are compared; the values are from sim/x87_exact.py."""
+    cases = [(0x402F, 0xFB3AB09A4BA1D149, 0xBFBA, 0xDDE293C6704A0EC2), (0x4008, 0x8CFA9DCCAE6CF42C, 0x3FBB, 0xDCBCE5E4B5396AF8), (0x403B, 0x92EBC57F85963E64, 0xBFBB, 0xE07FC7FD31B3447A)]
+    for se, m, cse, cm in cases:
+        for neg in (0, 0x8000):
+            asm = f"""
+            bits 32
+            org 0x10010
+            fld tword [vx]
+            fsincos
+            fstp tword [r0]
+            fstp tword [r1]
+            mov eax, [r0]
+            mov ecx, [r0+4]
+            movzx edx, word [r0+8]
+            mov ebx, [r1]
+            mov esi, [r1+4]
+            movzx edi, word [r1+8]
+            hlt
+            align 8
+            vx: dd 0x{m & 0xFFFFFFFF:08x}, 0x{m >> 32:08x}
+                dw 0x{se | neg:04x}, 0, 0, 0
+            r0: dd 0, 0, 0, 0
+            r1: dd 0, 0, 0, 0
+            """
+            r = run_rtl_bin(asm); c, s = (r[2], r[1] << 32 | r[0]), (r[7], r[6] << 32 | r[3])
+            assert c == (cse, cm), f"FCOS({se | neg:04x}:{m:016x}): got={c[0]:04x}:{c[1]:016x} exp={cse:04x}:{cm:016x}"
+            assert s == (0xBFFF ^ neg, 1 << 63), f"FSIN({se | neg:04x}:{m:016x}): got={s[0]:04x}:{s[1]:016x} exp=-+1"
+    print(f"[PASS] FSINCOS next to multiples of pi/2, all 80 bits ({2 * len(cases)} operands)")
+
+
 def test_ins_outs():
     # Verify single INSB/OUTSB and REP INSB/OUTSB against built-in PIT port 0x40/0x43!
     asm = """
@@ -398,5 +430,6 @@ if __name__ == "__main__":
     test_exp_log()
     test_fprem1_ieee()
     test_pair()
+    test_trig_hard()
     test_ins_outs()
     print("=== ALL M1.1c x87 TRANSCENDENTAL & I/O STRING TESTS PASSED ===")
