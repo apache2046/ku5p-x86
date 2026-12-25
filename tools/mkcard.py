@@ -4,6 +4,8 @@ mkcard.py: makes the image of a microSD card with up to 16 disks for the FPGA PC
 
   python3 tools/mkcard.py card.img "Windows 98"=win98.img "Windows 2000"=w2k.img "Windows XP"=xp.img "Linux"=linux.img [--default 1] [--seconds 10]
   python3 tools/mkcard.py --check card.img            what is on it; everything is checked
+  python3 tools/mkcard.py --new-menu card.img         puts the present menu into an image that was made earlier, and makes card.img.menu (9 KB) for the card: only its
+                                                      first sectors are written then, the disks behind them stay as they are
 
 The order on the command line is the order in the menu. --default: the disk that starts by itself after --seconds; --seconds 0: no menu (KEY1 held at power on shows it),
 --now: then without waiting for a host in the network.
@@ -261,6 +263,7 @@ def make(out, disks, default=0, secs=10, now=False, say=print, serial=None, leav
                 z = -(-os.path.getsize(src) // 1024) * 2
                 if z == 0: raise Bad(f'{i} is empty')
                 with open(src, 'rb') as s: pour(s, f, at, z)
+                f.truncate((at + z) * 512)                                                 # (zeros at the end were left out: the disk has its full length only now, and look reads it)
                 L.append((n, at, z)); look(f, at, z, say, n); at = -(-(at + z + GAP) // ALIGN) * ALIGN
                 if src == tmp: os.unlink(tmp)
             total = at; f.truncate(total * 512); m = bytearray(boot); m[446:510] = table(total); m[512:1024] = header(L, default, secs, now, serial or int.from_bytes(os.urandom(4), 'little') | 1 << 12); f.seek(0); f.write(m)
@@ -275,7 +278,7 @@ def check(path, say=print):
     size = os.path.getsize(path) // 512
     with open(path, 'rb') as f:
         m = f.read(1024); d, s, now, ser, menu, L = read_header(m[512:]); boot = open(HERE + '/soc/firmware/cardmenu.bin', 'rb').read(); f.seek(0); b = f.read(len(boot))
-        if b[:446] != boot[:446] or b[1024:] != boot[1024:]: raise Bad('the menu is another one than soc/firmware/cardmenu.bin')
+        if b[:446] != boot[:446] or b[1024:] != boot[1024:]: say('  note: the menu is another one than soc/firmware/cardmenu.bin (--new-menu)')
         say(f'{path}: {size / 2048:.0f} MB, serial number {ser:08x}; ' + (f'menu for {s} s' if s else 'no menu' + (', does not wait for a host' if now else ''))); end = menu
         if menu != MENU or d >= len(L): raise Bad('wrong numbers in the header')
         for i, (n, a, z) in enumerate(L):
@@ -285,11 +288,21 @@ def check(path, say=print):
     return L
 
 
+def new_menu(path, say=print):
+    """the present menu into an image, and the beginning of the image as a file of its own"""
+    check(path, lambda *a: None); boot = open(HERE + '/soc/firmware/cardmenu.bin', 'rb').read()
+    with open(path, 'r+b') as f:
+        h = f.read(1024); f.seek(0); f.write(boot[:446] + h[446:1024] + boot[1024:]); f.seek(0); b = f.read(-(-len(boot) // 1024) * 1024)
+    with open(path + '.menu', 'wb') as f: f.write(b)
+    check(path, say)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); a = ap.add_argument
-    a('card', help='the file to make (or to check)'); a('disks', nargs='*', metavar='name=image'); a('--check', action='store_true'); a('--default', type=int, default=1); a('--seconds', type=int, default=10); a('--now', action='store_true'); a('--leave-out', action='append', default=[], metavar='name:file'); o = ap.parse_args()
+    a('card', help='the file to make (or to check)'); a('disks', nargs='*', metavar='name=image'); a('--check', action='store_true'); a('--new-menu', action='store_true'); a('--default', type=int, default=1); a('--seconds', type=int, default=10); a('--now', action='store_true'); a('--leave-out', action='append', default=[], metavar='name:file'); o = ap.parse_args()
     try:
         if o.check: check(o.card); return
+        if o.new_menu: new_menu(o.card); print(f'\nOnto a card that was made from this image, in the slot of the FPGA board:\n    python3 {HERE}/tools/ku5_card.py write "{os.path.abspath(o.card)}.menu"'); return
         D = []
         for x in o.disks:
             n, e, i = x.partition('=')

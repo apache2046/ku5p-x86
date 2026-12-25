@@ -467,7 +467,7 @@ def main():
         else:
             def ask():
                 if o.yes: return True
-                m = c.read(0, 2); print('the card ' + ('begins with zeros' if zero(m) else 'was made by mkcard.py' if disks(bytes(m[512:])) else 'HAS SOMETHING ELSE ON IT') + '. All of it will be lost.')
+                m = c.read(0, 2); print('the card ' + ('begins with zeros' if zero(m) else 'was made by mkcard.py' if disks(bytes(m[512:])) else 'HAS SOMETHING ELSE ON IT') + '. ' + ('All of it' if o.what == 'erase' else f'The first {os.path.getsize(o.args[0]) / 1048576:.2f} MB of it') + ' will be lost.')
                 return input('Erase it? yes/no: ').strip().lower() == 'yes'
             if o.what == 'write': result(write_image(c, o.args[0], not o.no_verify, ask, say), 'written' + ('' if o.no_verify else ' and compared'))
             if not ask(): sys.exit('nothing was changed')

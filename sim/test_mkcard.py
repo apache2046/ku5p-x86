@@ -109,10 +109,14 @@ def main():
         with open(D + 'x.img', 'rb') as f: v = K.Fat16(f, K.MENU + 63); same(v.tree(), {y: d for y, d in R.items() if y != x and not y.startswith(x + b'/')}, nm); assert v.lost == 0, v.lost
     e = refuse(K.make, D + 'x.img', [('A', p, None)], say=quiet, leave=[('A', 'NOTHING.X')]); assert 'there is no' in e, e; refuse(K.make, D + 'x.img', [('A', p, None)], say=quiet, leave=[('B', nm)])
     f = disk(D + 'ntfs.img', 120000, [(7, 63, 119937, 1)]); f.close(); e = refuse(K.make, D + 'x.img', [('XP', D + 'ntfs.img', None)], say=quiet); assert 'type 07' in e, e
-    f = disk(p := D + 'big.img', 131072, [(14, 63, 20417, 1), (14, 20480, 110592, 0)]); fat16(f, 63, 20417, rnd, 0.3, spc=1); fat16(f, 20480, 110592, rnd, 0.3); f.close()
+    while True:                                                                            # (drawn again until there is a file with two clusters or more, and another one)
+        f = disk(p := D + 'big.img', 131072, [(14, 63, 20417, 1), (14, 20480, 110592, 0)]); fat16(f, 63, 20417, rnd, 0.3, spc=1); fat16(f, 20480, 110592, rnd, 0.3); f.close()
+        with open(p, 'rb') as f: v = K.Fat16(f, 20480)
+        two = [c for c in range(2, v.n + 2) if 2 <= v.fat[c] <= v.n + 1 and v.fat[v.fat[c]] >= 0xFFF8]; end = [c for c in range(2, v.n + 2) if v.fat[c] >= 0xFFF8 and two and c != v.fat[two[0]]]
+        if two and end: break
     f = disk(D + 'free.img', 120000, [(7, 63, 60000, 1)]); f.close(); out = []; K.make(D + 'x.img', [('XP', D + 'free.img', None)], say=out.append)                 # (nothing is used behind the new end)
     with open(D + 'big.img', 'r+b') as f:                                                  # two files with the same cluster
-        v = K.Fat16(f, 20480); c = next(c for c in range(2, v.n) if 2 <= v.fat[c] < 0xFFF0 and v.fat[v.fat[c]] >= 0xFFF8); o = next(c2 for c2 in range(2, v.n) if v.fat[c2] >= 0xFFF8 and c2 != v.fat[c]); v.fat[o] = v.fat[c]; v.put(v.rs, v.fat.tobytes())
+        v = K.Fat16(f, 20480); v.fat[end[0]] = v.fat[two[0]]; v.put(v.rs, v.fat.tobytes())
     refuse(K.make, D + 'x.img', [('A', D + 'big.img', None)], say=quiet)
     # four disks, the full size of the board; sectors the PC has written; what is on the card is what was in the images
     K.MOST = FULL; I = []; D4 = [('Windows 98', 40000), ('Windows 2000', FULL), ('Windows XP', 30001), ('Linux', 65536)]
@@ -134,11 +138,21 @@ def main():
                     if l == 0 and 5 not in w: y[5 * 512:6 * 512] = bytes(512)
                 assert x == y, (n, l)
     assert os.stat(D + 'four.img').st_blocks < total * 0.7, ('the zeros take room on the disk', os.stat(D + 'four.img').st_blocks, total)
+    # the last file of the last disk lies in the last cluster and is nothing but zeros (they are left out of the image: it must not end before the disk does)
+    f = disk(p := D + 'end.img', 120000, [(14, 63, 119937, 1)]); fat16(f, 63, 119937, rnd, 0.3, top=3000); f.close()
+    with open(p, 'r+b') as f:
+        v = K.Fat16(f, 63); c = v.n + 1; P, d = v.folder(0); e = next(e for e in range(0, len(d), 32) if d[e] == 0); d[e:e + 32] = struct.pack('<11sB14xHI', b'LAST    DAT', 32, c, 1000); v.fat[c] = 0xFFFF; v.put(v.root, d); v.put(v.rs, v.fat.tobytes()); v.put(v.rs + v.fz, v.fat.tobytes())
+    L1, n1 = K.make(D + 'x.img', [('A', p, None)], say=quiet); K.check(D + 'x.img', quiet); assert os.path.getsize(D + 'x.img') == n1 * 512 >= (L1[0][1] + L1[0][2]) * 512
     # wrong wishes; a damaged card
+    whole = sha(D + 'four.img')
     ok = [('A', I[0], None)]
     for a, k in (([('A' * 17, I[0], None)], {}), ([('', I[0], None)], {}), ([('Ä', I[0], None)], {}), (ok, dict(default=1)), (ok, dict(secs=100)), ([], {}), (ok * 17, {}), ([('A', '/dev/null', None)], {}), ([('A', D + 'nothing.img', None)], {}), ([('A', D + 'four.img', None)], {}), ([('A', I[1], None), ('B', D + 'ntfs2.img', None)], {})): refuse(K.make, D + 'four.img', a, say=quiet, **k)
     refuse(K.make, '/dev/null', ok, say=quiet); K.check(D + 'four.img', quiet)
-    for o, d in ((512 + 40, b'\xff'), (600, b'\1'), (3000, b'\1'), (512, b'X')):
+    # an older menu: a note, and only the menu changes
+    h = open(D + 'four.img', 'rb').read(1 << 20)
+    with open(D + 'four.img', 'r+b') as f: f.seek(20); f.write(b'old'); f.seek(3000); f.write(b'older')
+    s = sha(D + 'four.img'); out = []; K.check(D + 'four.img', out.append); assert any('another one' in x for x in out) and s == sha(D + 'four.img'), out; K.new_menu(D + 'four.img', out.append); assert open(D + 'four.img', 'rb').read(1 << 20) == h and sha(D + 'four.img') == whole; m = open(D + 'four.img.menu', 'rb').read(); assert m == h[:9216] and len(m) % 1024 == 0
+    for o, d in ((512 + 40, b'\xff'), (600, b'\1'), (512, b'X')):
         with open(D + 'four.img', 'r+b') as f: f.seek(o); s = f.read(1); f.seek(o); f.write(bytes([s[0] ^ 1])); f.flush(); refuse(K.check, D + 'four.img', quiet); f.seek(o); f.write(s)
     K.check(D + 'four.img', quiet); print(f'test_mkcard: PASS (seed {seed}; {done} files and folders the same after the partition was made smaller)')
 
