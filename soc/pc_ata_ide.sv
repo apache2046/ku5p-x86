@@ -197,7 +197,7 @@ module pc_ata_ide (
     if (cd)
       case (widx)
         8'd0:  return 16'h85C0;        // Packet device, CD-ROM, removable, DRQ within 50 us, 12 bytes
-        8'd1, 8'd3, 8'd6, 8'd47, 8'd53, 8'd54, 8'd55, 8'd56, 8'd57, 8'd58, 8'd59, 8'd60, 8'd61: return 16'h0000;
+        8'd1, 8'd3, 8'd4, 8'd5, 8'd6, 8'd47, 8'd53, 8'd54, 8'd55, 8'd56, 8'd57, 8'd58, 8'd59, 8'd60, 8'd61: return 16'h0000;
         8'd31: return " C"; 8'd32: return "D-"; 8'd33: return "RO"; 8'd34: return "M ";
         8'd35: return "DR"; 8'd36: return "IV"; 8'd37: return "E "; 8'd38: return "  ";
         default: ;
@@ -206,6 +206,8 @@ module pc_ata_ide (
       8'd0:  return 16'h0040;          // Fixed hard disk
       8'd1:  return cyls;              // Logical cylinders
       8'd3:  return 16'd16;            // Logical heads
+      8'd4:  return 16'h7E00;          // Bytes per track and per sector (obsolete, but our BIOS hands word 5 on as the size of a sector: INT 13h, AH = 48h.
+      8'd5:  return 16'h0200;          //  With 0 the loaders of ReactOS and Windows NT do not find the disk)
       8'd6:  return 16'd63;            // Sectors per track
       // Serial: "KU5PX86-UDP-SSD-0001"
       8'd10: return "KU"; 8'd11: return "5P"; 8'd12: return "X8"; 8'd13: return "6-";
