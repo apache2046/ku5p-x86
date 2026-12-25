@@ -13,10 +13,14 @@ def rec(g):
     n = 'dr_' + g; t0 = time.time(); img = f'{L}/games_vm/{n}.img'; print(g, run(*Q, 'new', n, L + '/board/img/lab.img')[-200:], flush=True); c = img + '@@32256'; f = f'{L}/games_vm/{n}.msdos'
     run('mattrib', '-r', '-h', '-s', '-i', c, '::/MSDOS.SYS'); run('mcopy', '-n', '-i', c, '::/MSDOS.SYS', f); t = open(f, newline='', encoding='latin1').read(); t = re.sub(r'(?im)^(BootGUI|BootMenu|BootDelay|Logo)=.*\r?\n', '', t).replace('[Options]\r\n', '[Options]\r\nBootGUI=0\r\nBootDelay=0\r\nLogo=0\r\n'); assert 'BootGUI=0' in t, t[:300]
     open(f, 'w', newline='', encoding='latin1').write(t); e = run('mcopy', '-D', 'o', '-i', c, f, '::/MSDOS.SYS'); assert not e, e; print(g, run(*Q, 'start', n)[-200:], flush=True)
+    b = qbd.B(n)
     try:
-        b = qbd.B(n); time.sleep(40); b.still(10, 200, 2); b.type(f'c:\\windows\\smartdrv 16384\nd:\ncd \\erag\\{g}\n', 0.05); time.sleep(3); b.snap(f'{L}/vid/ref/{g}_prompt.png'); b.type(C[g] + '\n', 0.05)
-        r = run('nice', '-n', '10', PY, '-B', L + '/vid/qstep.py', f'{L}/games_vm/{n}.qmp2', f'{L}/vid/ref/{g}1.npy', '3', '5400', '2', '2'); return g, r[-500:], round(time.time() - t0)
-    finally: run(*Q, 'quit', n); [os.path.exists(x) and os.remove(x) for x in (img, f, f'{L}/games_vm/{n}.log')]
+        time.sleep(40); b.still(10, 200, 2); b.type(f'c:\\windows\\smartdrv 16384\nd:\ncd \\erag\\{g}\n', 0.05); time.sleep(3); b.snap(f'{L}/vid/ref/{g}_prompt.png'); b.type(C[g] + '\n', 0.05)
+        r = run('nice', '-n', '10', PY, '-B', L + '/vid/qstep.py', f'{L}/games_vm/{n}.qmp2', f'{L}/vid/ref/{g}1.npy', '3', '5400', '2', '2', '640x400'); return g, r[-500:], round(time.time() - t0)
+    finally:
+        try: b.q('quit')                                             # (the control socket takes one client: this program)
+        except Exception: pass
+        time.sleep(2); [os.path.exists(x) and os.remove(x) for x in (img, f, *(f'{L}/games_vm/{n}.{e}' for e in ('log', 'pid', 'qmp', 'qmp2', 'tmp1.ppm')))]
 W = sys.argv[1].split(',') if len(sys.argv) > 1 else list(C)
 with ThreadPoolExecutor(4) as ex:
     for r in ex.map(rec, W): print(*r, flush=True)

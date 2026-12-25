@@ -8,6 +8,7 @@ def q(c,**a):
     while True:
         r=json.loads(f.readline())
         if 'return' in r or 'error' in r: return r
+want=tuple(map(int,sys.argv[7].split('x')))[::-1] if len(sys.argv)>7 else None          # WxH: only pictures of this size (Hexen shows a loading screen of 640x480 first)
 q('qmp_capabilities'); P=out+'.ppm'; seen=set(); L=[]; t0=time.time(); size=None; gone=0; steps=0
 def ppm(p):
     d=open(p,'rb').read(); h=d.split(b'\n',3); w,hh=map(int,h[1].split()); return np.frombuffer(h[3],np.uint8,w*hh*3).reshape(hh,w,3)
@@ -16,7 +17,7 @@ try:
     while time.time()-t0<mx:
         q('cont'); time.sleep(sl); q('stop'); q('screendump',filename=P); a=ppm(P); steps+=1
         if size is None:
-            if a.shape[1]!=720 and (a.shape[0]==400 or a.shape[0]==200 or a.shape[0]==240 or a.shape[0]==480): size=a.shape          # (720x400 is the DOS prompt)
+            if a.shape[:2]==want or want is None and a.shape[1]!=720 and (a.shape[0]==400 or a.shape[0]==200 or a.shape[0]==240 or a.shape[0]==480): size=a.shape          # (720x400 is the DOS prompt)
             else: continue
         if a.shape!=size:
             gone+=1
