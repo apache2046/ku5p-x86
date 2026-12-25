@@ -11,7 +11,7 @@ Q = [('checksums', [start('lab.img', '--put', G + 'X87SUM.COM', 'X87SUM.COM'), (
      ('CD-ROM', [('cdcheck.py', bit)]),
      ('second part', [('fullboard.py', bit, tag + 'b', 'dos,ra,era,kern,kern2,diablo,scroll,copy,apps')]),
      ('disk', [('diskab.py', bit, I + 'lab.img')]),
-     ('mouse', [('mousechk.py', '200')]),
+     ('mouse', [start('lab.img'), ('mousechk.py', '200')]),                                 # (the test of the disk shuts Windows down)
      ('newer games', [start('games_c.img'), ('newgames.py', tag, 'aoe2,d2demo,mdk,bgdemo')]),
      ('newer games, second image', [start('games_a.img'), ('newgames.py', tag + 'a', 'tr2,tr2b,worms2,smac')]),
      ('Unreal', [start('games_a.img'), ('unreal.py', tag)]),
