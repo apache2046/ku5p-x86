@@ -138,6 +138,11 @@ def main():
                     if l == 0 and 5 not in w: y[5 * 512:6 * 512] = bytes(512)
                 assert x == y, (n, l)
     assert os.stat(D + 'four.img').st_blocks < total * 0.7, ('the zeros take room on the disk', os.stat(D + 'four.img').st_blocks, total)
+    # the last file of the last disk lies in the last cluster and is nothing but zeros (they are left out of the image: it must not end before the disk does)
+    f = disk(p := D + 'end.img', 120000, [(14, 63, 119937, 1)]); fat16(f, 63, 119937, rnd, 0.3, top=3000); f.close()
+    with open(p, 'r+b') as f:
+        v = K.Fat16(f, 63); c = v.n + 1; P, d = v.folder(0); e = next(e for e in range(0, len(d), 32) if d[e] == 0); d[e:e + 32] = struct.pack('<11sB14xHI', b'LAST    DAT', 32, c, 1000); v.fat[c] = 0xFFFF; v.put(v.root, d); v.put(v.rs, v.fat.tobytes()); v.put(v.rs + v.fz, v.fat.tobytes())
+    L1, n1 = K.make(D + 'x.img', [('A', p, None)], say=quiet); K.check(D + 'x.img', quiet); assert os.path.getsize(D + 'x.img') == n1 * 512 >= (L1[0][1] + L1[0][2]) * 512
     # wrong wishes; a damaged card
     whole = sha(D + 'four.img')
     ok = [('A', I[0], None)]

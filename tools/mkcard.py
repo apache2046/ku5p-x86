@@ -263,6 +263,7 @@ def make(out, disks, default=0, secs=10, now=False, say=print, serial=None, leav
                 z = -(-os.path.getsize(src) // 1024) * 2
                 if z == 0: raise Bad(f'{i} is empty')
                 with open(src, 'rb') as s: pour(s, f, at, z)
+                f.truncate((at + z) * 512)                                                 # (zeros at the end were left out: the disk has its full length only now, and look reads it)
                 L.append((n, at, z)); look(f, at, z, say, n); at = -(-(at + z + GAP) // ALIGN) * ALIGN
                 if src == tmp: os.unlink(tmp)
             total = at; f.truncate(total * 512); m = bytearray(boot); m[446:510] = table(total); m[512:1024] = header(L, default, secs, now, serial or int.from_bytes(os.urandom(4), 'little') | 1 << 12); f.seek(0); f.write(m)

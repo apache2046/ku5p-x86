@@ -3193,6 +3193,21 @@
   ]
  },
  {
+  "name": "mkcard_short_file",
+  "bug": "51968c3 and before: the file system of the last disk was read before the image had its full length; zeros at its very end led to a wrong refusal",
+  "fixed": "",
+  "tests": [
+   "mkcard"
+  ],
+  "edits": [
+   [
+    "tools/mkcard.py",
+    "                f.truncate((at + z) * 512) ",
+    "                pass "
+   ]
+  ]
+ },
+ {
   "name": "mkcard_folders_not_moved",
   "bug": "planted: the entries of folders keep the old clusters when a partition is made smaller",
   "fixed": "",
