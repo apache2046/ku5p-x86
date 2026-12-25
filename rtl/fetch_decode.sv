@@ -538,21 +538,94 @@ module fetch_decode #(
   // Hardware D2a 4x-Unrolled REP MOVS/STOS Micro-Loop Engine & Multi-Beat uCode Sequencer
   logic [1:0]  rep_st_q;
   logic        rep_single_q;
-  // v6.4: 16-entry PC-indexed REP Trip-Count Predictor (0-flush exit + 0-flush 4x->1x tail, compact 16-entry!)
-  logic [15:0] rp_v;
-  logic        rt_v_q;               // training, one clock later, with the index ready
-  logic [3:0]  rt_i_q;
+  // How often a REP MOVS/STOS runs, by its address: no flush at its end, nor between the 4x part and the rest. 256 places (they were 16: the copy routines of one display driver
+  // have some thirty of them with fixed counts, Diablo II predicted 233 of 1,281 right, now 1,119). Distributed RAM without a reset: a wrong count only costs a flush.
+  // The entry for an instruction is read while it is in D1 and stands in rp_e_q beside it in D2. Training (or the end of the trust in an entry, after a count that was too small):
+  // a clock after the event, reading and writing in one clock through the second port.
+  typedef struct packed { logic [15:0] tag; logic [8:0] cnt; logic [1:0] conf; } rp_ent_t;
+  (* ram_style = "distributed" *) rp_ent_t rp_mem_d [0:255];
+  (* ram_style = "distributed" *) rp_ent_t rp_mem_t [0:255];
+`ifdef SIMULATION
+  initial for (int i = 0; i < 256; i++) begin rp_mem_d[i] = '0; rp_mem_t[i] = '0; end
+`endif
+  function automatic logic [7:0] rp_ix(input logic [31:0] a); return a[9:2] ^ a[17:10]; endfunction
+  rp_ent_t     rp_e_q;
+  logic        rt_v_q, rt_no_q;      // training; the entry has said too little: no trust any more
+  logic [7:0]  rt_i_q;
   logic [15:0] rt_tag_q;
   logic [8:0]  rt_cnt_q;
   always_ff @(posedge clk) begin
-    rt_v_q   <= rep_train_v && !rst;
-    rt_i_q   <= rep_train_pc[5:2] ^ rep_train_pc[9:6];
-    rt_tag_q <= rep_train_pc[21:6];
+    rt_v_q   <= (rep_train_v || (redirect_valid && redirect_rep_bypass)) && !rst;
+    rt_no_q  <= redirect_valid && redirect_rep_bypass;
+    rt_i_q   <= rp_ix((redirect_valid && redirect_rep_bypass) ? redirect_pc : rep_train_pc);
+    rt_tag_q <= (redirect_valid && redirect_rep_bypass) ? redirect_pc[21:6] : rep_train_pc[21:6];
     rt_cnt_q <= rep_train_cnt;
   end
-  logic [15:0] rp_tag  [0:15];
-  logic [8:0]  rp_cnt  [0:15];
-  logic [1:0]  rp_conf [0:15];
+  wire rp_ent_t rt_old  = rp_mem_t[rt_i_q];
+  wire          rt_same = (rt_old.tag == rt_tag_q);
+  rp_ent_t      rt_new;
+  logic         rt_we;
+  always_comb begin
+    rt_new = rt_old;
+    rt_we  = rt_v_q;
+    if (rt_no_q) begin
+      rt_we       = rt_v_q && rt_same;
+      rt_new.conf = 2'd0;
+    end else if (rt_same) begin
+      if (rt_cnt_q == 9'h1FF)          begin rt_new.cnt = 9'h1FF; rt_new.conf = 2'd0; end
+      else if (rt_old.cnt == rt_cnt_q) rt_new.conf = (rt_old.conf == 2'd3) ? 2'd3 : rt_old.conf + 2'd1;
+      else if (rt_old.conf == 2'd0)    begin rt_new.cnt = rt_cnt_q; rt_new.conf = 2'd1; end
+      else                             rt_new.conf = 2'd0;
+    end else begin
+      rt_we  = rt_v_q && (rt_cnt_q != 9'h1FF);
+      rt_new = '{tag: rt_tag_q, cnt: rt_cnt_q, conf: 2'd1};
+    end
+  end
+  always_ff @(posedge clk) if (rt_we) begin rp_mem_d[rt_i_q] <= rt_new; rp_mem_t[rt_i_q] <= rt_new; end
+
+  // The second table: by the address and the last four counts (5 bits each). Tiles and sprites are drawn row by row with one instruction and counts like 16 14 14 12 12 10 10 ...
+  // which the first table never learns. ha_q: the counts of the retired instructions; hs_q: these and the predicted ones that are on their way. After a flush hs_q follows ha_q until
+  // the next repeated instruction is decoded: by then the older ones have nearly always retired. (If not, or if a prediction was missing: another entry, at worst a flush.)
+  (* ram_style = "distributed" *) rp_ent_t rh_mem_d [0:255];
+  (* ram_style = "distributed" *) rp_ent_t rh_mem_t [0:255];
+`ifdef SIMULATION
+  initial for (int i = 0; i < 256; i++) begin rh_mem_d[i] = '0; rh_mem_t[i] = '0; end
+`endif
+  logic [19:0] ha_q, hs_q;
+  logic        hs_ok_q;
+  wire  [19:0] hs_now = hs_ok_q ? hs_q : ha_q;
+  function automatic logic [7:0]  rh_ix (input logic [31:0] a, input logic [19:0] h); return a[9:2] ^ a[17:10] ^ h[7:0] ^ {h[11:8], h[15:12]} ^ {4'd0, h[19:16]}; endfunction
+  function automatic logic [15:0] rh_tag(input logic [31:0] a, input logic [19:0] h); return a[17:2] ^ h[15:0] ^ {h[19:16], 12'd0}; endfunction
+  rp_ent_t     rh_e_q;
+  logic [15:0] rh_tag_q;             // the tag the entry has to have for the instruction in D2
+  logic        ru_v_q;
+  logic [7:0]  ru_i_q;
+  logic [15:0] ru_tag_q;
+  always_ff @(posedge clk) begin
+    ru_v_q   <= rep_train_v && !rst;
+    ru_i_q   <= rh_ix(rep_train_pc, ha_q);
+    ru_tag_q <= rh_tag(rep_train_pc, ha_q);
+    if (rst)              ha_q <= 20'd0;
+    else if (rep_train_v) ha_q <= {ha_q[14:0], (rep_train_cnt > 9'd31) ? 5'd31 : rep_train_cnt[4:0]};
+  end
+  wire rp_ent_t ru_old = rh_mem_t[ru_i_q];
+  rp_ent_t      ru_new;
+  always_comb begin
+    ru_new = ru_old;
+    if (ru_old.tag == ru_tag_q) begin
+      if (ru_old.cnt == rt_cnt_q)   ru_new.conf = (ru_old.conf == 2'd3) ? 2'd3 : ru_old.conf + 2'd1;
+      else if (ru_old.conf == 2'd0) begin ru_new.cnt = rt_cnt_q; ru_new.conf = 2'd1; end
+      else                          ru_new.conf = 2'd0;
+    end else if (ru_old.conf == 2'd3) ru_new.conf = 2'd2;                       // (one that works stays for one more turn)
+    else ru_new = '{tag: ru_tag_q, cnt: rt_cnt_q, conf: 2'd1};
+  end
+  always_ff @(posedge clk) if (ru_v_q) begin rh_mem_d[ru_i_q] <= ru_new; rh_mem_t[ru_i_q] <= ru_new; end
+`ifdef REP_TRACE
+  always @(posedge clk) begin                  // (measurement: which counts come, what was predicted)
+    if (rep_train_v && !rst) $display("REPT %0t %08x %0d", $time, rep_train_pc, rep_train_cnt);
+    if (d2_is_rep && !d3_stall && !rep_active_q && !redirect_valid) $display("REPD %0t %08x %0d %0d %0d", $time, d2_p0.pc, eff_rep_pred, eff_rep_rem, rep_rinit_v_q);
+  end
+`endif
   logic        rep_active_q, rep_pred_en_q, rep_pred_bypass_q;
   logic [8:0]  rep_rem_q;
   logic        rep_rinit_v_q;            // the backend told the exact remaining iteration count
@@ -807,11 +880,18 @@ module fetch_decode #(
   wire width_t rep_w   = !d2_p0.op[0] ? W8 : (rep_op32 ? W32 : W16);
   wire width_t rep_aw  = rep_addr32 ? W32 : W16;
   wire [2:0]   rep_sseg= (d2_p0.seg_ovr != 3'd7) ? d2_p0.seg_ovr : SEG_DS;
-  wire [3:0]   rp_rd_idx    = d2_p0.pc[5:2] ^ d2_p0.pc[9:6];
-  wire         rp_rd_hit    = rp_v[rp_rd_idx] && (rp_tag[rp_rd_idx] == d2_p0.pc[21:6]) &&
-                              (rp_conf[rp_rd_idx] >= 2'd2) && (rp_cnt[rp_rd_idx] != 9'h1FF);
+  wire         rh_hit       = (rh_e_q.tag == rh_tag_q) && rh_e_q.conf[1] && (rh_e_q.cnt != 9'h1FF);
+  wire         rp_rd_hit    = rh_hit || ((rp_e_q.tag == d2_p0.pc[21:6]) && rp_e_q.conf[1] && (rp_e_q.cnt != 9'h1FF));
+  wire [8:0]   rp_rd_cnt    = rh_hit ? rh_e_q.cnt : rp_e_q.cnt;
+  always_ff @(posedge clk) begin
+    if (rst || redirect_valid) hs_ok_q <= 1'b0;
+    else if (d2_is_rep && !d3_stall && !rep_active_q) begin
+      hs_ok_q <= eff_rep_pred && !rep_rinit_v_q;                                // without a prediction a flush will come
+      hs_q    <= {hs_now[14:0], (rp_rd_cnt > 9'd31) ? 5'd31 : rp_rd_cnt[4:0]};
+    end
+  end
   wire         eff_rep_pred = rep_active_q ? rep_pred_en_q : (rep_rinit_v_q || (rp_rd_hit && !rep_pred_bypass_q));
-  wire [8:0]   eff_rep_rem  = rep_active_q ? rep_rem_q     : rep_rinit_v_q ? {7'd0, rep_rinit_q} : rp_cnt[rp_rd_idx];
+  wire [8:0]   eff_rep_rem  = rep_active_q ? rep_rem_q     : rep_rinit_v_q ? {7'd0, rep_rinit_q} : rp_rd_cnt;
   wire         rep_exit_emit = d2_is_rep && eff_rep_pred && (eff_rep_rem == 9'd0) && (rep_st_q == 2'd0);
   wire         rep_use_4x   = (rep_w == W32) && rep_addr32 && !rep_single_q && !tf_q &&
                               (!eff_rep_pred || (eff_rep_rem >= 9'd4));
@@ -1813,12 +1893,6 @@ module fetch_decode #(
       rep_single_q         <= 1'b0;
       rep_rinit_v_q        <= 1'b0;
       rep_rinit_q          <= 2'd0;
-      rp_v                 <= 16'd0;
-      for (int i = 0; i < 16; i++) begin
-        rp_tag[i]  <= 16'd0;
-        rp_cnt[i]  <= 9'd0;
-        rp_conf[i] <= 2'd0;
-      end
       rep_active_q         <= 1'b0;
       rep_pred_en_q        <= 1'b0;
       rep_pred_bypass_q    <= 1'b0;
@@ -2186,6 +2260,9 @@ module fetch_decode #(
         d2_lock_q          <= (d1_pfx_acc_q.active && d1_lock_q) || ib_pf0[0] || (ibuf_pa[0] && ib_pf0[1]);
         d2_pk_q            <= d1_pfx_acc_q.active ? d1_pk_q : 3'd0;
         d2_p0.pc           <= d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc;
+        rp_e_q             <= rp_mem_d[rp_ix(dec_pre_pc)];
+        rh_e_q             <= rh_mem_d[rh_ix(dec_pre_pc, hs_now)];
+        rh_tag_q           <= rh_tag(dec_pre_pc, hs_now);
         d2_p0.next_pc      <= d1_pc0_next;
         d2_p0.pfx_66       <= s0_p66;
         d2_p0.pfx_67       <= s0_p67;
@@ -2402,35 +2479,6 @@ module fetch_decode #(
     end
     // Dedicated flat 0-CE payload updates (f1_pc, f1_set_q and ibuf_pc: at the top)
     if (!rst) begin
-      // v6.4: Compact single-port 16-entry REP trip-count predictor update (0-livelock on under-predict!)
-      if (redirect_valid && redirect_rep_bypass) begin
-        logic [3:0] rbi;
-        rbi = redirect_pc[5:2] ^ redirect_pc[9:6];
-        rp_conf[rbi] <= 2'd0;
-      end else if (rt_v_q) begin
-        logic [3:0]  ti;
-        logic [15:0] tt;
-        ti = rt_i_q;
-        tt = rt_tag_q;
-        if (rp_v[ti] && (rp_tag[ti] == tt)) begin
-          if (rt_cnt_q == 9'h1FF) begin
-            rp_cnt[ti]  <= 9'h1FF;
-            rp_conf[ti] <= 2'd0;
-          end else if (rp_cnt[ti] == rt_cnt_q) begin
-            if (rp_conf[ti] != 2'd3) rp_conf[ti] <= rp_conf[ti] + 2'd1;
-          end else if (rp_conf[ti] == 2'd0) begin
-            rp_cnt[ti]  <= rt_cnt_q;
-            rp_conf[ti] <= 2'd1;
-          end else begin
-            rp_conf[ti] <= 2'd0;
-          end
-        end else if (rt_cnt_q != 9'h1FF) begin
-          rp_v[ti]    <= 1'b1;
-          rp_tag[ti]  <= tt;
-          rp_cnt[ti]  <= rt_cnt_q;
-          rp_conf[ti] <= 2'd1;
-        end
-      end
       f2_meta_pc          <= eff_f1_pc;
       f2_meta_len         <= f1_chunk_len;
       f2_meta_pred_taken  <= f1_use_ftb;
