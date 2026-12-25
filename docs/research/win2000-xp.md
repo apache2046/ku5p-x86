@@ -124,7 +124,7 @@ ReactOS 用本项目的 BIOS 在 QEMU 里能启动到桌面。下文改动过的
 | INT3、INT 2A–2Eh | 好 | `[码]` 门类型和 DPL 检查 `rtl/sys_unit.sv:3408-3425`；`[仿]` 3000 次 INT 2Eh | — | 已有 |
 | 单步（TF、DR6.BS） | 好 | `[码]` W38、W39 | — | 已有 |
 | 硬件断点 DR0–DR3 | 缺 | `[码]` DR 只能读写（`rtl/sys_unit.sv:1201`、`:1214`），没有比较 | M～L | 新的定向测试 |
-| `F1`（ICEBP）→ #DB | 缺 | `[码]` 没列出的单字节操作码都当空操作（`rtl/x86_uop_dec.sv:3002`） | S | 新的定向测试 |
+| `F1`（ICEBP）→ #DB | 好（写这份调查时还缺） | 0f1c0b9，s30 起的位流都有 | — | 已有 |
 | 任务门（#DF、NMI） | 缺 | `[码]` 只收类型 6/7/E/F（`rtl/sys_unit.sv:3408`），于是 #GP → 三重故障 → 停机（`:3327-3330`）；`[仿]` 确认无声停住。`[摘]` 32 位 Windows 只在 NMI 和 #DF 用硬件任务切换。NMI 引脚接 0（`soc/pc_soc_top.sv:370`），不会来 | M | `nt_probe.py df_task_gate`；kvm-unit-tests 的 `taskswitch`[R8] |
 | V86 里调显卡 BIOS（INT 10h） | 好 | `[码]` W1、T8；`[仿]` 退出用的 `C4 C4` 报 #UD。`[源]` HAL 用 IOPL 3 进 V86（`bios.c`、`v86.S:29-32`） | — | ReactOS 启动时就会用 |
 | VME（NTVDM） | 不确定 | CPUID 没报。`[摘]` 但有网友说 Win2000 认为 586 以上都有 VME。本核 CR4.VME 写得进去但不起作用（`rtl/sys_unit.sv:1167`），V86 下 IOPL＜3 的 CLI/STI/PUSHF 总是 #GP，VIF/VIP 从不改变（`:744-782`） | 测 S，做 M | 装好后开 `command.com`；`[摘]` 注册表 `DisableVme` 可关 |
