@@ -33,7 +33,7 @@ def capture_help():
     print('采集驱动没有运行。请在另一个终端里执行（一直开着，Ctrl+C 结束）：\n  sudo ' + UVC + ' serve')
 
 
-def server(): return [l for l in run('pgrep', '-fl', 'ku5_server.py --disk').stdout.strip().split('\n') if l]
+def server(): return [l for l in run('pgrep', '-fl', 'ku5_server.py --(no-)?disk').stdout.strip().split('\n') if l and '--fpga-ip 127.' not in l]          # （测试程序自己开的服务不算）
 
 
 def view():
@@ -99,7 +99,7 @@ def stop():
 
 
 def status():
-    s = server(); print('磁盘/键鼠服务：', '运行中，镜像 ' + s[0].split('--disk ')[1].split(' --')[0] if s else '没有运行'); print('采集驱动：', run(UVC, 'state').stdout.strip() if capture_on() else '没有运行')
+    s = server(); print('磁盘/键鼠服务：', '没有运行' if not s else '运行中，盘在 TF 卡上' if '--no-disk' in s[0] else '运行中，镜像 ' + s[0].split('--disk ')[1].split(' --')[0]); print('采集驱动：', run(UVC, 'state').stdout.strip() if capture_on() else '没有运行')
     print('画面窗口：', '开着' if run('pgrep', '-f', 'KU5View.app/Contents/MacOS/ku5view').stdout else '没有打开'); o = run('python3', '-B', W + '/tools/ku5_jtag_probe.py', '--fps', '2').stdout; print('板子：', next((l.strip('= ') for l in o.split('\n') if 'SUMMARY' in l), '没有应答'))
 
 

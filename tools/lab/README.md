@@ -146,6 +146,7 @@
 | `scrollspd.py` | scrollspd.py <tag>: how fast the map scrolls in the 2D games whose frame rate is set by their timer: Outpost 2 (GDI) and Caesar III. From the left border the mouse stays at the right edge for a fixed time; the way of the frame in the small map is measured in i … |
 | `scsnap.py` | scsnap.py <name> [count] [seconds between]: snapshots of the BOTA battle for the RTL simulator (SNAP.EXE must be resident, StarCraft's replay list or the finished replay on the screen, as after scall.py <tag> fight): fast forward to 68 % of the replay, 1x, cam … |
 | `scstart.py` | start StarCraft from the desktop and go to the list of saved games and replays (import and call go(), or run it) |
+| `sdboot.py` | sdboot.py <bitstream> [net]: the PC starts from the card in the slot (docs/research/tf-disk.md, section 9), pictures from the HDMI capture (frames/sd_*.png, one sheet sdboot.png): 1 no server: load the bitstream, menu, the default disk after the countdown, des … |
 | `setbpp.py` | setbpp.py <bits>: the desktop of Windows with 8, 16 or 32 bits for a dot (SETBPP.EXE has to be on D:). The figures of the Windows games since December 23 are those of a desktop with 256 colours; Outpost 2 and Monster Truck Madness are slower with more |
 | `sheet.py` | sheet.py <out.png> <png>...: contact sheet, 3 per row |
 | `slow.py` | slow.py <seconds>: histogram of program counters and code segment bases, interrupts per second, photographs before and after |
