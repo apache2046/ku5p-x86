@@ -26,7 +26,7 @@ class Fpga:
 
     def __init__(s, port):
         s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.k.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20); s.k.bind(('127.0.0.1', port + 1)); s.k.setblocking(False); s.host = ('127.0.0.1', port)
-        s.loss = s.slow = 0.0; s.ram = None; s.n_look = 0; s.away = s.still = False; s.first = None; s.known = -9; s.deaf = 0; s.reset()                                  # away: the cable is out; still: no reports of the state; ram: what the DDR4 has; slow: seconds for one look into it
+        s.loss = s.slow = s.line = s.t_line = 0.0; s.ram = None; s.n_look = 0; s.away = s.still = False; s.first = None; s.known = -9; s.deaf = 0; s.reset()                                  # away: the cable is out; still: no reports of the state; ram: what the DDR4 has; slow: seconds for one look into it
 
     def reset(s):                                                                          # configured: everything is forgotten
         s.id = s.size = 0; s.clear(); s.piece = s.miss = s.waits = s.drop = s.short = s.n_rd = s.n_wr = 0; s.in_no = 0; s.input = []; s.rd_no = 0; s.mouse_on = True; s.cd_on = s.cmd = s.ans = None; s.cd_no = s.med = s.twice = s.cd_waits = 0
@@ -63,6 +63,9 @@ class Fpga:
             s.size = lba; s.cd_on = sub & 1
             if fl != s.id: s.id = fl; s.clear()
         elif ty == 6:
+            if s.line:                                                                     # (a line that needs so many seconds for a piece; what comes meanwhile waits in the queue of the port)
+                s.t_line = max(s.t_line, time.monotonic()) + s.line
+                while time.monotonic() < s.t_line: pass
             if len(d) != 1024: s.short += 1; return                                        # (no other length is taken)
             s.piece += 1; cd = lba >> 27; b = (lba >> 7, fl & 0xFFFF) if cd else lba >> 7; o = s.own.get(s.place(b), b)
             if not cd: s.known = max(s.known, c16(fl - s.head))                            # (how many writes more than there are the host pretends to have)
@@ -102,7 +105,7 @@ class Fpga:
         while True:
             s.work()
             if select.select([s.k], [], [], max(0, min(e - time.monotonic(), 0.004)))[0]:
-                for _ in range(256):
+                for _ in range(1 if s.line else 256):
                     try: d, a = s.k.recvfrom(2048)
                     except BlockingIOError: break
                     if not s.away and R.random() >= s.loss: s.host = a[0], s.host[1]; s.hear(d)           # (the host is whoever sent the last packet; its port is always the same)
@@ -115,7 +118,7 @@ class Fpga:
         while k not in mem():
             now = time.monotonic(); assert now < e, f'sector {lba} never came'
             if now >= ask and s.id and not s.used(b): ask = now + s.AGAIN; s.miss += 1; s.rd_no += 1; s.tx(1, 2, s.rd_no, lba, (s.id & 0xFFFF) << 16 | s.med if cd else s.fl())
-            s.poll(0.0005)
+            s.poll(0 if s.line else 0.0005)                                                # (with a slow line: looks after every piece)
         s.n_rd += 1; return mem()[k]
 
     def cd(s, *p, t=5.0, work=None):
@@ -938,7 +941,22 @@ def chaos():
     f.close(); F.k.close(); print('PASS everything in any order: ' + ', '.join(f'{v} {k}' for k, v in sorted(count.items())))
 
 
-PARTS = [basic, cdrom, discs, displaced, slow, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, asking, looks, aside, sticks, strangers, page, pointer, owner, older, chaos]
+def onward():
+    """a PC that reads one sector after the other faster than the line brings them (found on the board: 3 MB/s in the first 40 s after a start, 95 % of the pieces were copies): nothing that is on its way is sent again, the PC
+    waits for the line only; two such files at once; a piece that got lost on the way is there again long before the FPGA repeats its question"""
+    a = T + '/on.img'; img, _ = image(a, 48, 5); sec = lambda l: img[512 * l:512 * l + 512]; F = Fpga(P); p = start(a, '--no-preload'); linked(F); F.poll(0.3); F.line = 60e-6
+    def go(starts, n):
+        c, t = F.piece, time.monotonic()
+        for l in range(n):
+            for b in starts: assert F.read(b + l) == sec(b + l), b + l
+        t = time.monotonic() - t; F.poll(0.2); return (F.piece - c) * 2 / (n * len(starts)), t
+    A = go([4096], 8192); assert A[0] < 1.4, f'{A[0]:.2f} pieces sent for each one that was read'                                     # (and up to 1 MB more behind the end)
+    B = go([20480, 40961], 6144); assert B[0] < 1.6, f'two files: {B[0]:.2f} pieces sent for each one'
+    m = F.miss; F.loss = 0.02; C = go([60000], 4096); F.loss = 0.0; assert C[0] < 2.4, f'2 % loss: {C[0]:.2f}'
+    print(f'PASS reading on and on over a slow line: {A[0]:.2f} pieces sent for each one read, {4 / A[1]:.1f} of {1e-3 / F.line:.1f} MB/s; two files {B[0]:.2f}; 2 % loss {C[0]:.2f}, {2 / C[1]:.1f} MB/s'); stop(p)
+
+
+PARTS = [basic, cdrom, discs, displaced, slow, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, onward, asking, looks, aside, sticks, strangers, page, pointer, owner, older, chaos]
 
 
 def together():

@@ -940,6 +940,10 @@ module pc_soc_top #(
     .interrupt_done   (cpu_inta)
   );
 
+  // The clock rate for the timers and the sound: in flip-flops, so that it can be changed in the finished design together with the clock (fpga/soc_clock.tcl)
+  wire [27:0] clock_rate;
+  konst #(28, CLOCK_RATE_HZ) u_k_rate (.clk, .q(clock_rate));
+
   logic speaker_out;
   pit u_pit (
     .clk          (clk),
@@ -951,7 +955,7 @@ module pc_soc_top #(
     .io_write     (isa_wr_pulse_q & pit_cs),
     .io_writedata (isa_wbyte),
     .speaker_out  (speaker_out),
-    .clock_rate   (CLOCK_RATE_HZ)
+    .clock_rate   (clock_rate)
   );
 
   rtc #(
@@ -970,7 +974,7 @@ module pc_soc_top #(
     .mgmt_address   (cmos_init_addr),
     .mgmt_write     (cmos_init_we),
     .mgmt_writedata (cmos_init_data),
-    .clock_rate     (CLOCK_RATE_HZ)
+    .clock_rate     (clock_rate)
   );
 
   // ---- 8237 Dual DMA <-> u_cpu Coherent DMA Snoop Port ----
@@ -1149,13 +1153,13 @@ module pc_soc_top #(
     .sample_sb_r   (sample_sb_r),
     .sample_opl_l  (sample_opl_l),
     .sample_opl_r  (sample_opl_r),
-    .clock_rate    (CLOCK_RATE_HZ)
+    .clock_rate    (clock_rate)
   );
 
   pc_audio_mixer u_mixer (
     .clk          (clk),
     .rst          (rst),
-    .clock_rate   (CLOCK_RATE_HZ),
+    .clock_rate   (clock_rate),
     .sample_sb_l  (sample_sb_l),
     .sample_sb_r  (sample_sb_r),
     .sample_opl_l (sample_opl_l),

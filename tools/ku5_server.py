@@ -365,7 +365,7 @@ class Look:
 
 
 class Link:
-    AHEAD = 64                                                                             # KB sent behind a sector that was wanted
+    AHEAD, MOST = 64, 1024                                                                 # KB sent behind a sector that was wanted; the most for a PC that reads on and on
 
     def __init__(s, disk, bind, fpga, port=PORT, ahead=AHEAD, preload=True, hot=None, trace=None, fpga_port=None, wait=20):
         s.disk, s.peer, s.ahead, s.hot_f = disk, (socket.gethostbyname(fpga), fpga_port or port), ahead * 2, hot; s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -378,6 +378,7 @@ class Link:
         # what the FPGA has been sent: a byte for each KB; pieces sent and pieces it has counted, those since the last moment when none was missing; what the PC waits for and what follows it; what has to be sent again
         s.there = bytearray(disk.size // 2 + 64); s.own = {}; s.back = None; s.n_sent = 0; s.n_seen = None; s.t_prog = 0.0; s.t_want = 0.0; s.l_want = -1; s.preload = preload; s.jobs = None; s.done = False; s.t_link = None
         s.fly = collections.deque(maxlen=8192); s.soon = collections.deque(); s.redo = collections.deque(); s.t_ask = 0.0; s.most = 2000
+        s.when = array.array('d', bytes(8 * len(s.there))); s.num = array.array('I', bytes(4 * len(s.there))); s.runs = []; s.stream = collections.deque(); s.watch = None          # when each KB was sent, as the how many-th piece; what the PC reads in turn: [first KB, end of what is planned, end of the last repair]; the pieces for that; when the question is asked again
         s.mark = 0x8000; s.marked = s.based = False; s.n_mark = None; s.t_mark = 0.0; s.tries = 0
         s.hot = array.array('I'); s.hot_new = []; s.hot_set = set()
         try: b = open(hot, 'rb').read(4 << 20) if hot else b''; s.hot.frombytes(b[:len(b) & ~3]); s.hot_set = set(s.hot)
@@ -400,7 +401,7 @@ class Link:
     def leave(s, p):
         """the place p is not the disk's any more"""
         o = s.own.pop(p, None)
-        if o is not None and o * 64 < len(s.there): s.there[o * 64:o * 64 + 64] = bytes(64)
+        if o is not None and o * 64 < len(s.there): s.there[o * 64:o * 64 + 64] = bytes(64); s.when[o * 64:o * 64 + 64] = array.array('d', bytes(512))
 
     # ---- sending ----
     def send(s, *h, data=b''): return s.raw(HDR.pack(MAGIC, *h) + data)
@@ -417,11 +418,11 @@ class Link:
 
     def pieces(s, lba, n, rep, force=False):
         """sends the KBs of n sectors from lba on that the FPGA has not got; False if the network queue is full. force: what the PC waits for is sent in any case, zeros behind the end of the disk"""
-        e = lba + n + 1 & ~1; lba &= ~1; e = e if force else min(e, s.disk.size + 1 & ~1); d = None; fl = s.tag(); ok = False
+        e = lba + n + 1 & ~1; lba &= ~1; e = e if force else min(e, s.disk.size + 1 & ~1); d = None; fl = s.tag(); ok = False; now = time.monotonic()
         for i in range(0, e - lba, 2):
             p = lba + i >> 1
             if i == 0 or p & 63 == 0: ok = s.claim(p >> 6, rep)
-            if not ok or not force and s.there[p]: continue
+            if not ok or not force and (s.there[p] or s.coming(p, now)): continue
             if d is None: d = memoryview(s.disk.read(lba, e - lba))
             try: s.k.sendto(HDR.pack(MAGIC, PIECE, rep, 0, lba + i, fl) + d[512 * i:512 * i + 1024], s.peer)
             except OSError as e:
@@ -429,7 +430,7 @@ class Link:
                 return False
             if s.n_sent == s.n_seen: s.t_prog = time.monotonic()
             s.n_sent += 1; s.n_piece += 1
-            if p < len(s.there): s.there[p] = 1; s.fly.append(p)
+            if p < len(s.there): s.there[p] = 1; s.when[p] = now; s.num[p] = s.n_sent & 0xFFFFFFFF; s.fly.append(p)
         return True
 
     def foreign(s, p):
@@ -456,13 +457,31 @@ class Link:
         elif ty == WANT: s.foreign(HDR.pack(MAGIC, PIECE, 1, 0, lba & ~1, fl) + bytes(1024))
 
     def wanted(s, lba, seq):
-        now = time.monotonic()
-        if lba == s.l_want and now - s.t_want < 0.0003: return                             # (the same question several times, from the time while this program was kept from running. Not longer: the CD may have taken the place of this sector since the answer)
-        s.n_want += 1; s.t_want = now; s.l_want = lba; b = lba >> 3; p = b << 2; q = min(len(s.there), p + 4 + (s.ahead >> 1))
+        now = time.monotonic(); again = lba == s.l_want
+        if again and now - s.t_want < 0.0003: return                                       # (the same question several times, from the time while this program was kept from running. Not longer: the CD may have taken the place of this sector since the answer)
+        s.n_want += 1; s.t_want = now; s.l_want = lba; s.watch = None; b = lba >> 3; k = lba >> 1; p = b << 2; top = len(s.there)
         if b not in s.hot_set: s.hot_set.add(b); s.hot_new.append(b)
-        if p < q and s.there[lba >> 1]: s.there[p:q] = bytes(q - p)                        # it was sent, but has not come, or was refused: what follows it may be missing, too
-        s.soon.clear(); s.soon += [(lba, 1, True), (b << 3, 8, False), ((b + 1) << 3, s.ahead, False)]         # this KB, however often it was sent; the others of the 4 KB; what comes next
-        while len(s.soon) > 1 and s.urgent() == 0: pass
+        r = next((r for r in s.runs if r[0] <= k <= r[1] + 4), None); a = s.ahead >> 1; first = p + 4 + a
+        if r: s.runs.remove(r)                                                             # the PC goes on where it was read ahead: this time as far ahead as it has read already
+        else: r = [k, 0, k]; del s.runs[3:]
+        s.runs.insert(0, r); far = max(a, min(k - r[0], s.MOST))
+        if k < top and s.coming(k, now) and not again: s.watch = now + 0.0015                    # on its way: only the PC is faster than the line. To send all this again would keep what follows waiting (see watched)
+        else:
+            x = a if k <= r[2] + 4 else min(a, 12); q = min(top, p + 4 + x); r[2] = q      # (in the middle of what was read ahead: only a little of it once more; much, if the next one behind that is missing, too)
+            if p < q and s.there[k]: s.there[p:q] = bytes(q - p)                           # it was sent, but has not come, or was refused: what follows it may be missing, too
+            s.soon.clear(); s.soon += [(lba, 1, True), (b << 3, 8, False), ((b + 1) << 3, 2 * x, False)]       # this KB, however often it was sent; the others of the 4 KB; what comes next
+            while len(s.soon) > 1 and s.urgent() == 0: pass
+        e = min(top, k + far); x = max(first, min(r[1], e))                               # (the first 64 KB are on their way now; the rest goes in front of the image, a little at a time: another question must not wait behind it)
+        if a and e > x: s.stream.extendleft((2 * i, min(16, 2 * (e - i)), 1) for i in reversed(range(x, e, 8)))
+        r[1] = max(r[1], first, e)
+
+    def coming(s, p, now):
+        """is KB p on its way? It was sent a moment ago, or the FPGA has not counted as many pieces yet (when some got lost, that is never the case for the last ones: not longer than 50 ms)"""
+        d = now - s.when[p]; return d < 0.001 or d < 0.05 and s.num[p] > (s.n_seen or 0)
+
+    def watched(s, now):
+        """the piece the PC waits for was on its way. If there is no new question by now, it may have been lost or refused: this one again (it costs nothing, and the FPGA would only ask again after 16 ms)"""
+        if now >= s.watch: s.watch = None; s.soon.appendleft((s.l_want, 1, True))
 
     def urgent(s):
         """16 KB of what the PC waits for or will want next (the next question is not kept waiting), again until it is on its way: the time until the next step"""
@@ -483,7 +502,7 @@ class Link:
         """not all pieces have come: all since the last time when none was missing are sent again"""
         L = []
         for p in sorted(set(s.fly)):
-            s.there[p] = 0
+            s.there[p] = 0; s.when[p] = 0.0
             if L and L[-1][0] + L[-1][1] == 2 * p and L[-1][1] < 32: L[-1][1] += 2
             else: L.append([2 * p, 2])
         if s.preload: s.redo += L; s.done = False
@@ -491,7 +510,7 @@ class Link:
 
     def again(s):
         """the FPGA has started again, or has another disk now: its memory is empty, its numbers begin anywhere"""
-        s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = s.n_seen = s.n_mark = s.next = s.tail = None; s.l_want = -1; s.done = s.based = False; s.fly.clear(); s.redo.clear(); s.soon.clear()
+        s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = s.n_seen = s.n_mark = s.next = s.tail = None; s.l_want = -1; s.done = s.based = False; s.fly.clear(); s.redo.clear(); s.soon.clear(); s.stream.clear(); s.runs.clear(); s.watch = None
 
     def packet(s, d, a):
         m, ty, sub, seq, lba, fl = HDR.unpack_from(d)
@@ -544,7 +563,7 @@ class Link:
             if n['piece'] != s.n_seen: s.t_prog = now
             s.n_seen = n['piece']
             if o and n['drop'] != o['drop']:                                               # (refused: too old, or the place is in use. It is not there, but will only be sent when it is wanted)
-                for p in s.fly: s.there[p] = 0
+                for p in s.fly: s.there[p] = 0; s.when[p] = 0.0
             if s.marked and s.n_mark == s.n_sent:                                          # nothing is on its way
                 if s.n_seen != s.n_sent: s.missing()
                 elif len(s.fly) >= s.most: s.most = min(2000, s.most * 2)
@@ -560,20 +579,28 @@ class Link:
     def fill(s):
         """one step: 8 KB; the time until the next one"""
         now = time.monotonic()
-        if s.n_seen is None or s.done or not s.preload: return 0.05
+        more = s.preload and not s.done
+        if s.n_seen is None or not more and not s.stream: return 0.05
         if now - s.st_t > 0.1: return 0.02                                                 # nobody answers: the cable is out, or the FPGA is being configured
         full = s.n_sent - s.n_seen >= (48 if now - s.t_want < 0.03 else 96)                         # (96 KB are 0.8 ms on the line, which is always busy then: 0.3 ms there and back)
         if len(s.fly) >= s.most or not s.based or full and now - s.t_prog > 0.004: return s.settle_up(now)                   # (every 2000 pieces, more often after a loss; and at the beginning)
         if full: s.count(now, 0.002); return 0.0005
-        if s.jobs is None: s.jobs = s.todo()
+        if s.jobs is None and more: s.jobs = s.todo()
         t = s.n_piece; e = now + 0.0003
         while s.n_piece - t < 8 and time.monotonic() < e:
-            j, s.back = s.back or (s.redo.popleft() if s.redo else next(s.jobs, None)), None
+            q = s.stream or s.redo if s.stream or not s.back else None                     # what the PC reads in turn, what was left over, what got lost, the image
+            if q: j = q.popleft()
+            elif s.back: j, s.back = s.back, None
+            else: j = next(s.jobs, None) if more else None
             if j is None:
                 if s.fly: return s.settle_up(now)
+                if not more: return 0.05
                 s.done = True; say(f'[DISK] everything is in the memory of the FPGA: {s.n_piece >> 10} MB sent, {now - s.t_link:.1f} s after the link was up'); return 0.05
-            r = s.pieces(j[0], j[1], 0)
-            if not r: s.back = j; s.count(now, 0.002); return 0.0005 if r is False else 0.05
+            r = s.pieces(j[0], j[1], len(j) > 2)
+            if not r:
+                if len(j) > 2: s.stream.appendleft(j)
+                else: s.back = j
+                s.count(now, 0.002); return 0.0005 if r is False else 0.05
         s.count(now, 0.0002); return 0
 
     def count(s, now, gap):
@@ -674,9 +701,11 @@ class Link:
                         else: s.packet(d, a)
                 if s.look.new: s.look.tell()
             if s.ack and s.disk.flush(): s.ack = s.send(WRITTEN, 0, s.next, 0, s.tag()) is False
+            if s.watch: s.watched(now)
             s.pump(now); wait = s.deliver() if s.cd and s.cd.out else s.urgent() if s.soon else 0.002 if s.look.busy else s.fill()             # (the FPGA's queue for packets is short)
             if now - t_info >= 0.25: t_info = now; s.send(INFO, int(s.cd is not None), 0, s.disk.size, s.disk.id); s.send(ASK, 0, 0, 0, 0)
             if s.air: wait = min(wait, 0.004)
+            if s.watch: wait = min(wait, max(0.0001, s.watch - now))
             if s.ver == 1 and (s.keys or s.mouse): wait = min(wait, max(0.0005, s.t_v1 - now))
             if now - t_stat >= 5:
                 x = (s.st['rd'], s.st['wr']) if s.ver == 2 and s.st else (8 * s.n_want, s.n_write)

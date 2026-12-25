@@ -73,7 +73,7 @@ s3-accel-cmp:
 # Posted writes into the window at A0000h (all modes, banks, registers) against the same card with a handshake for every access
 win-post:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module top -Mdir soc/sim/win_post/obj_dir -o ../tb_win_post \
-		soc/sim/win_post/top.sv soc/vendor/s3/ega.sv soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_overlay.sv soc/vendor/s3/s3_trio64.sv soc/pc_piix_ide.sv soc/pc_s3_pci_bridge.sv soc/sim/win_post/tb.cpp > /dev/null
+		soc/sim/win_post/top.sv soc/konst.sv soc/vendor/s3/ega.sv soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_overlay.sv soc/vendor/s3/s3_trio64.sv soc/pc_piix_ide.sv soc/pc_s3_pci_bridge.sv soc/sim/win_post/tb.cpp > /dev/null
 	for s in 1 2 3 4; do soc/sim/win_post/tb_win_post 60 $$s & p="$$p $$!"; done; for q in $$p; do wait $$q || exit 1; done
 
 # The S3 with 4 MB (memory port, DDR4 bridge) against the 1 MB version (every clock of the raster) and an ideal drawing engine
@@ -82,7 +82,7 @@ s3-big:
 	$(MAKE) -j9 s3-big-modes-0 s3-big-modes-1 s3-big-modes-2 s3-big-modes-3 s3-big-dd-0 s3-big-dd-1 s3-big-dd-2 s3-big-dd-3 s3-big-engine
 s3-big-build:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O3" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module top -Mdir soc/sim/s3_big/obj_dir -o ../tb_s3_big \
-		soc/sim/s3_big/top.sv soc/vendor/s3/ega.sv soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_overlay.sv soc/vendor/s3/s3_trio64.sv \
+		soc/sim/s3_big/top.sv soc/konst.sv soc/vendor/s3/ega.sv soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_overlay.sv soc/vendor/s3/s3_trio64.sv \
 		soc/vid_mem_port.sv soc/ku5p_ddr4_bridge.sv soc/sim/s3_big/tb.cpp > /dev/null
 s3-big-modes-%:
 	soc/sim/s3_big/tb_s3_big raster soc/sim/s3_crtc/modes.txt $* 4
@@ -169,7 +169,7 @@ vhid-3:
 # Displayed columns of every Win98 S3 driver mode
 s3-crtc:
 	verilator --cc --exe --build -j 4 -O3 -Wno-fatal -Wno-lint --timescale-override 1ns/1ps --top-module top \
-		-Mdir soc/sim/s3_crtc/obj_dir -o ../tb_s3_crtc soc/sim/s3_crtc/top.sv soc/vendor/s3/ega.sv \
+		-Mdir soc/sim/s3_crtc/obj_dir -o ../tb_s3_crtc soc/sim/s3_crtc/top.sv soc/konst.sv soc/vendor/s3/ega.sv \
 		soc/vendor/s3/s3_accel.sv soc/vendor/s3/s3_overlay.sv soc/vendor/s3/s3_trio64.sv soc/sim/s3_crtc/tb.cpp > /dev/null
 	soc/sim/s3_crtc/tb_s3_crtc soc/sim/s3_crtc/modes.txt
 
