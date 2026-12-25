@@ -392,7 +392,6 @@ module x86_k62_top #(
   logic               sys_vm_out, sys_cs_d_out, sys_ss_b_out;
   logic [2:0]         sys_fp_ridx;
   logic [79:0]        arch_fp_rdata;
-  logic               arch_fp_quiet;
 `ifdef SIMULATION
   logic [79:0]        arch_fp_rdata_c;
 `endif
@@ -973,7 +972,7 @@ module x86_k62_top #(
     .arch_fpcw(arch_fpcw),
     .arch_fpcc(arch_fpcc),
     .arch_fp_top(arch_fp_top),
-    .arch_fp_rdata(arch_fp_rdata), .arch_fp_quiet(arch_fp_quiet),
+    .arch_fp_rdata(arch_fp_rdata),
 `ifdef SIMULATION
     .arch_fp_rdata_c(arch_fp_rdata_c),
 `endif
@@ -1497,7 +1496,7 @@ module x86_k62_top #(
     .arch_fpcc(arch_fpcc),
     .arch_fp_top(arch_fp_top),
     .sys_fp_ridx(sys_fp_ridx),
-    .arch_fp_rdata(arch_fp_rdata), .arch_fp_quiet(arch_fp_quiet),
+    .arch_fp_rdata(arch_fp_rdata),
 `ifdef SIMULATION
     .arch_fp_rdata_c(arch_fp_rdata_c),
 `endif

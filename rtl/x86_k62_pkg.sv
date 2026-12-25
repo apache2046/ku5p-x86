@@ -415,6 +415,7 @@ package x86_k62_pkg;
     logic       is_ckpt;
     logic       is_seg;    // segment load: last uop of its dispatch group
     logic       is_cpy;    // UOP_FP_CPY
+    logic       takes_fp;  // takes a free FP register: every FP result, but not a copy
   } uq_meta_t;
 
   function automatic uq_meta_t calc_uq_meta(input dec_uop_t u);
@@ -427,6 +428,7 @@ package x86_k62_pkg;
     m.is_ckpt  = u.is_branch || (u.op inside {UOP_CLD, UOP_STD});
     m.is_seg   = (u.op == UOP_SEGLD);
     m.is_cpy   = (u.op == UOP_FP_CPY);
+    m.takes_fp = u.fp_dst_en && (u.op != UOP_FP_CPY);
     is_nop_l   = (u.op == UOP_NOP) || (u.op == UOP_FP_CPY) || (u.fu == FU_SYS);
     is_fp_p1   = (u.op inside {UOP_FP_MUL, UOP_FP_DIV, UOP_FP_SQRT, UOP_FP_PACK, UOP_MMX_M}) ||
                  ((u.op == UOP_FP_MISC) && (u.cc[3] || !u.cc[2]));

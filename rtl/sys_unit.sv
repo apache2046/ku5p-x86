@@ -63,7 +63,6 @@ module sys_unit #(
   input  logic [3:0]            arch_fpcc,
   input  logic [2:0]            arch_fp_top,
   input  logic [79:0]           arch_fp_rdata,   // the register at arch_fp_top + fp_ridx of a clock ago
-  input  logic                  arch_fp_quiet,   // no result of the FP pipes is on its way: registers may be written
 `ifdef SIMULATION
   input  logic [79:0]           arch_fp_rdata_c, // the register at arch_fp_top + fp_ridx (for a check)
 `endif
@@ -1824,7 +1823,7 @@ module sys_unit #(
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
                   last_fvec_q <= EXC_NM; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
-                end else if (arch_fp_quiet || !(op_q inside {SYS_FRSTOR, SYS_FBLD, SYS_MMX_CPY})) begin
+                end else begin
                   seq_step_q <= (op_q == SYS_MMX_CPY) ? 5'd13 : 5'd0;
                   freg_idx_q <= (op_q == SYS_MMX_CPY) ? (aux_sel_q - arch_fp_top) : 3'd0;
                   st_q       <= (op_q inside {SYS_FBLD, SYS_FBSTP, SYS_MMX_CPY}) ? S_FBCD : S_FENV_SEQ;
