@@ -12,10 +12,10 @@ from play import Img
 PY = labpath.LAB + '/venv/bin/python'; PIX = labpath.LAB + '/desktop'; os.makedirs(PIX, exist_ok=True); E = dict(os.environ, MTOOLS_SKIP_CHECK='1'); WAIT = 'start /m d:\\grun %d -'
 # name (also of the icon's picture), title on the desktop, directory on D:, program that has to be there, how it starts: a Windows program with arguments, or 'dos <command>'; seconds until something is to be seen; registry file
 T = [('starcraft', 'StarCraft Brood War', 'BW', 'BWSTART.EXE', '\\bwstart.exe', 22, ''), ('redalert', 'Red Alert', 'RA95', 'RA95.EXE', 'ra95.exe', 25, ''), ('diablo', 'Diablo', 'DIABLO', 'DEVILU~1.EXE', 'devilu~1.exe', 22, ''),
-     ('warcraft', 'WarCraft', 'WAR1', 'WAR.EXE', 'dos war.exe', 20, ''), ('warcraft2', 'WarCraft II', 'WAR2', 'RUN.BAT', 'dos run.bat', 25, ''),
+     ('warcraft', 'WarCraft', 'WAR1', 'WAR.EXE', 'dos war.exe', 20, ''), ('war2', 'WarCraft II', 'WAR2', 'RUN.BAT', 'dos run.bat', 25, ''),
      ('aoe1', 'Age of Empires', 'AOE1', 'EMPIRES.EXE', 'empires.exe nostartup', 22, 'AOE1'), ('aoe2', 'Age of Empires II', 'AOE2', 'EMPIRES2.EXE', 'empires2.exe nostartup', 25, 'AOE2'), ('diablo2', 'Diablo II', 'D2DEMO', 'DIABLO~1.EXE', 'diablo~1.exe', 30, 'D2DEMO'),
      ('worms2', 'Worms 2', 'WORMS2', 'WORMS2~1.EXE', 'worms2~1.exe', 25, 'WORMS2'), ('alpha', 'Alpha Centauri', 'SMAC', 'TERRAN.EXE', 'terran.exe', 25, ''), ('unreal', 'Unreal', 'UNREAL\\SYSTEM', 'UNREAL.EXE', 'unreal.exe', 40, ''),
-     ('fallout', 'Fallout', 'FALLOUT', 'FALLDEMO.EXE', 'falldemo.exe', 25, ''), ('tombraider', 'Tomb Raider II', 'TR2', 'TOMB2.EXE', 'tomb2.exe -setup', 15, ''), ('tombraider2', 'Tomb Raider II Venice', 'TR2B', 'TOMB2.EXE', 'tomb2.exe -setup', 15, ''),
+     ('fallout', 'Fallout', 'FALLOUT', 'FALLDEMO.EXE', 'falldemo.exe', 25, ''), ('tombraider', 'Tomb Raider II', 'TR2', 'TOMB2.EXE', 'tomb2.exe', 25, ''), ('tombraider2', 'Tomb Raider II Venice', 'TR2B', 'TOMB2.EXE', 'tomb2.exe', 25, ''),
      ('tiberian', 'Tiberian Sun Demo', 'TSDEMO', 'SUN.EXE', 'sun.exe', 30, ''), ('tsfull', 'Tiberian Sun', 'TS', 'GAME.EXE', 'game.exe', 35, 'TSFULL'), ('ut', 'Unreal Tournament', 'UT\\SYSTEM', 'UNREAL~1.EXE', 'unreal~1.exe', 45, 'UT'),
      ('mdk', 'MDK', 'MDK', 'MDKDEM95.EXE', 'mdkdem95.exe', 22, ''), ('baldur', "Baldur's Gate", 'BGDEMO', 'BALDUR.EXE', 'baldur.exe', 25, ''), ('tribes', 'Starsiege Tribes', 'TRIBES', 'TRIBES.EXE', 'tribes.exe -host raindance', 55, ''),
      ('heroes3', 'Heroes III', 'HEROES3', 'H3DEMO.EXE', 'h3demo.exe', 30, ''), ('caesar3', 'Caesar III', 'CAESAR3', 'C3.EXE', 'c3.exe', 30, ''), ('hospital', 'Theme Hospital', 'THOSP', 'HOSP95.EXE', 'hosp95.exe', 25, ''), ('outpost2', 'Outpost 2', 'OUTPOST2', 'OUTPOST2.EXE', 'outpost2.exe', 22, ''),
@@ -23,7 +23,8 @@ T = [('starcraft', 'StarCraft Brood War', 'BW', 'BWSTART.EXE', '\\bwstart.exe', 
      ('gta', 'GTA', 'GTA', 'GTADEMO.BAT', 'dos gtademo.bat', 25, ''), ('duke3d', 'Duke Nukem 3D', 'DUKE3D', 'DUKE640.BAT', 'dos duke640.bat', 25, ''), ('shadow', 'Shadow Warrior', 'SWSW', 'SW640.BAT', 'dos sw640.bat', 25, ''), ('derby', 'Destruction Derby', 'DDEMO', 'DEMO.EXE', 'dos demo.exe', 25, ''),
      ('doom', 'Doom', 'ERAG\\DOOM', 'DOOM.EXE', 'dos doom.exe', 18, ''), ('heretic', 'Heretic', 'ERAG\\HERETIC', 'HERETIC.EXE', 'dos heretic.exe', 18, ''), ('hexen', 'Hexen', 'ERAG\\HEXEN', 'HEXEN.EXE', 'dos hexen.exe', 22, ''),
      ('strife', 'Strife', 'ERAG\\STRIFE', 'STRIFE.EXE', 'dos strife.exe', 20, ''), ('quake', 'Quake', 'ERAG\\QUAKE', 'QUAKE.EXE', 'dos quake.exe', 20, ''), ('quake2', 'Quake II', 'ERAG\\QUAKE2', 'QUAKE2.EXE', 'quake2.exe', 25, ''), ('zsnes', 'ZSNES', 'ZSNES', 'GAME.BAT', 'dos game.bat', 18, ''),
-     ('winamp', 'Winamp', 'WINAMP', 'WINAMP.EXE', 'winamp.exe', 12, ''), ('vdub', 'VirtualDub', 'VDUB', 'VIRTDUB.EXE', 'virtdub.exe', 10, ''), ('second', 'Second Reality', 'SECOND', 'SECOND.EXE', 'dos second.exe', 25, '')]
+     ('winamp', 'Winamp', 'WINAMP', 'WINAMP.EXE', 'winamp.exe', 12, ''), ('vdub', 'VirtualDub', 'VDUB', 'VIRTDUB.EXE', 'virtdub.exe', 10, '')]
+SETUP = {'tombraider': 'd:\\tr2\\tomb2.exe -setup', 'tombraider2': 'd:\\tr2b\\tomb2.exe -setup'}          # these ask for their settings at the first start, or fail with those of the other one: make opens the window once and says OK (Enter), the last window is closed, too
 OUT = {('games_a', 'aoe2')}                                                    # DirectPlay is not on that image: the game does not start there
 
 
@@ -80,6 +81,8 @@ def make(bit, im):
     open('ICONS.LST', 'w', newline='').write('\r\n'.join(L) + '\r\n'); c = lambda *a: subprocess.run(a, env=E, capture_output=True, text=True); c('mmd', '-i', tmp + '@@314572800', '::/ICONS')
     for f in ['ICONS.LST', labpath.LAB + '/guest/MKLNK.EXE', labpath.LAB + '/guest/RUNDOS.EXE'] + [f'{PIX}/{i}.ICO' for i in I]: r = c('mcopy', '-D', 'o', '-i', tmp + '@@314572800', f, '::/ICONS/' + os.path.basename(f)); assert r.returncode == 0, r.stderr
     b = start(bit, tmp); run.start('d:\\icons\\mklnk.exe', b); time.sleep(12); b.key('Escape', delay=0.5)
+    for g in games(im):
+        if g[0] in SETUP: run.start(SETUP[g[0]], b); time.sleep(10); b.key('Enter'); time.sleep(6); b.key('Enter'); time.sleep(4); print('   settings of', g[1])
     r = subprocess.run([PY, '-B', 'down.py', 'noexit'], capture_output=True, text=True).stdout; assert 'safe to turn off' in r, r
     subprocess.run([PY, '-B', labpath.W + '/tools/ku5_jtag_probe.py', '--ctrl', '1'], capture_output=True); time.sleep(1)
     for l in subprocess.run(['pgrep', '-f', 'ku5_server.py --disk ' + os.path.abspath(tmp)], capture_output=True, text=True).stdout.split(): subprocess.run(['kill', l])
