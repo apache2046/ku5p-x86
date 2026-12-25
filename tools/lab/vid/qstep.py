@@ -16,7 +16,7 @@ try:
     while time.time()-t0<mx:
         q('cont'); time.sleep(sl); q('stop'); q('screendump',filename=P); a=ppm(P); steps+=1
         if size is None:
-            if a.shape[0]==400 or a.shape[0]==200 or a.shape[0]==240 or a.shape[0]==480: size=a.shape
+            if a.shape[1]!=720 and (a.shape[0]==400 or a.shape[0]==200 or a.shape[0]==240 or a.shape[0]==480): size=a.shape          # (720x400 is the DOS prompt)
             else: continue
         if a.shape!=size:
             gone+=1

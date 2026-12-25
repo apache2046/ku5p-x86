@@ -134,7 +134,7 @@ def start(name, snap=False, vga='cirrus', cdrom=None, cpu='pentium2,-apic'):
     # -nodefaults: no CD-ROM and no floppy drive, as on the board
     c = ['nice', '-n', '19', '/opt/homebrew/bin/qemu-system-i386', '-nodefaults', '-name', name, '-cpu', cpu, '-m', '128',
          '-drive', f'file={V}/{name}.img,format=raw,if=ide,index=0,cache=unsafe', *(['-snapshot'] if snap else []), *(['-cdrom', cdrom] if cdrom else []),
-         '-vga', vga, '-audiodev', 'none,id=snd0', '-device', 'sb16,audiodev=snd0,irq=5,dma=1,dma16=5,iobase=0x220', '-device', 'adlib,audiodev=snd0,iobase=0x220', '-nic', 'none', '-rtc', 'base=localtime', '-display', 'none', '-qmp', f'unix:{k},server=on,wait=off', '-qmp', f'unix:{k}2,server=on,wait=off', '-pidfile', f'{V}/{name}.pid']
+         '-vga', vga, '-audiodev', 'none,id=snd0', '-device', 'sb16,audiodev=snd0,irq=5,dma=1,dma16=5,iobase=0x220', '-device', 'adlib,audiodev=snd0,iobase=0x220', '-nic', 'none', '-rtc', 'base=localtime', '-display', 'none', '-qmp', f'unix:{k},server=on,wait=off', '-qmp', f'unix:{k}2,server=on,wait=off', '-pidfile', f'{V}/{name}.pid', *os.environ.get('QEMU_MORE', '').split()]          # (QEMU_MORE: further options)
     subprocess.Popen(c, stdin=subprocess.DEVNULL, stdout=open(f'{V}/{name}.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)
     for _ in range(100):
         time.sleep(0.2)
