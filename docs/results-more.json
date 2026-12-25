@@ -3,7 +3,7 @@
   {
    "name": "帝国时代 2 试玩版，1024×768，自带帧率记录的平均（fps）",
    "v64": 65.2,
-   "new": 119.2,
+   "new": 119.3,
    "lower": false,
    "source": "res64/v64_ng.json; v6.4 只显示上半幅画面",
    "tag": "s33"
@@ -26,10 +26,18 @@
   },
   {
    "name": "古墓丽影 2 试玩版，800×600（fps）",
-   "v64": 11.4,
+   "v64": 12.3,
    "new": 20.99,
    "lower": false,
-   "source": "笔记 7.4",
+   "source": "res64/v64a_ng.json、s33a_ng.json",
+   "tag": "s33"
+  },
+  {
+   "name": "古墓丽影 2 试玩版二，威尼斯关，800×600（fps）",
+   "v64": 18.0,
+   "new": 26.09,
+   "lower": false,
+   "source": "res64/v64a_ng.json、s33w_ng.json",
    "tag": "s33"
   },
   {
@@ -43,25 +51,17 @@
   {
    "name": "博德之门演示（fps，游戏自己限速）",
    "v64": 21.5,
-   "new": 0.02,
+   "new": 22.41,
    "lower": false,
    "source": "res64/v64_ng.json",
    "tag": "s33"
   },
   {
-   "name": "百战天虫 2 试玩版，自动对战（fps）",
-   "v64": null,
-   "new": 48.81,
+   "name": "百战天虫 2 试玩版（不同画面/秒，见下）",
+   "v64": 59.4,
+   "new": 50.1,
    "lower": false,
-   "source": "res64/v64a_ng.json",
-   "tag": "s33"
-  },
-  {
-   "name": "半人马座阿尔法星 试玩版，地图滚动（fps）",
-   "v64": null,
-   "new": 12.5,
-   "lower": false,
-   "source": "res64/v64a_ng.json",
+   "source": "res64/v64w_ng.json、s33w_ng.json，HDMI 录像",
    "tag": "s33"
   }
  ],

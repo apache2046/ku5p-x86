@@ -79,7 +79,9 @@ def play(game):
     if not desk(): r['stopped'] = 'the desktop is not there'; return
     old = own() if own is cycles else None; run.start(f'command /c d:\\{bat}.bat {most}', b); time.sleep(2)          # (command /c: started directly, every batch file leaves a DOS window "Finished" on the desktop)
     try:
-        go(game, steps); r['size'], r['likeness'] = shot(game, ref); p = subprocess.Popen(['python3', '-B', PROBE, '--fps', str(sec)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True); go(game, during); o = p.communicate()[0]
+        go(game, steps); r['size'], r['likeness'] = shot(game, ref); p = subprocess.Popen(['python3', '-B', PROBE, '--fps', str(sec)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        z = (640, 480) if r['size'] and int(r['size'][0]) <= 640 else (800, 600); rec = subprocess.Popen([labpath.W + '/.build/bin/uvcrgb', 'rec', f'{labpath.LAB}/hdmi/ng_{tag}_{game}.rgb', os.environ['NG_REC'], *map(str, ((1280 - z[0]) // 2, (720 - z[1]) // 2, *z))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if os.environ.get('NG_REC') else None          # (NG_REC=<seconds>: HDMI is recorded meanwhile, for tools/hdmicap/tears.py)
+        go(game, during); o = p.communicate()[0]; rec and rec.wait(); open(f'res64/{tag}_{game}_probe.txt', 'w').write(o)          # (all counters)
         for k, e in (('fps', r'avg_uniq_fps=([\d.]+)'), ('ipc', r'IPC=([\d.]+)'), ('mips', r'avg_mips=([\d.]+)')): m = re.search(e, o); r[k] = float(m[1]) if m else None
         shot(game)
     except Stop as e: r['stopped'] = str(e); shot(game)

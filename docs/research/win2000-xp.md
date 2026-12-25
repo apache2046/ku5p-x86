@@ -349,6 +349,7 @@ python3 -B rosstage.py server_run.log --wait 180
 - `rosstage.py` 不带参数时列出 18 个阶段、每个阶段的信息和它说明什么；QEMU 里从加载器到桌面约 36 秒，板上 11 秒。
 - COM1 只能发送，对 ReactOS 够用：它的环回检测通不过，但接着检测 scratch 寄存器，能通过（`ns16550.c` 的 `ComPortTest2`）`[源]`。微软的内核只做环回检测，见 2.7。
 - 参考图在 `.build/lab/ros/ref/`。普通 VGA 的桌面上，任务栏右端的黑白竖条在 QEMU 里也有，不是我们的错。
+- s33 上用过一遍 `[板]`（`tools/lab/board/rosshot.py`，图 `.build/lab/board/ros_1.png`～`ros_5.png`）：桌面、开始菜单、`winver`（NT 5.2，127 MB 内存）、命令行 `ver` 和 `dir c:\` 都正常，虚拟键盘可用。没有长时间跑，也没有装别的程序。
 - 关机：Win+R，`shutdown /s /t 0`，等到“It is now safe to turn off your computer”。
 
 ### 9.4 整机仿真（已被 9.3 的板上结果取代，留作记录）

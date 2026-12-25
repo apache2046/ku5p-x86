@@ -4,7 +4,8 @@ import os, labpath; labpath.cd('board')
 import json, re, subprocess, sys
 tag = sys.argv[1]; W = labpath.W; M = json.load(open(W + '/docs/results-more.json')); o = subprocess.run([sys.executable, '-B', 'mkresults.py', tag], capture_output=True, text=True).stdout; T, _, rest = o.partition('\n\n'); G = [l for l in rest.split('\n') if l.startswith('比 ')]; WR = [l for l in rest.split('\n') if l.startswith('算错')]
 rd = open(f'{W}/release/{tag}/README.md').read(); mhz = re.search(r'：([\d.]+) MHz', rd)[1]; rev = re.search(r'提交 `(\w{7})', rd)[1]; res = re.search(r'资源：(.*)', rd)[1]; tim = re.search(r'时序 `\[时序报告\]`：(.*)', rd)[1]
-def table(h, R): return '\n'.join(['| ' + ' | '.join(h) + ' |', '|---' * len(h) + '|'] + ['| ' + ' | '.join('–' if x is None else str(x) for x in r) + ' |' for r in R])
+sh = lambda x: f'{x:.0f}' if isinstance(x, float) and x >= 100 else f'{x:.2f}'.rstrip('0').rstrip('.') if isinstance(x, float) and x < 10 else f'{x:.1f}' if isinstance(x, float) else str(x)
+def table(h, R): return '\n'.join(['| ' + ' | '.join(h) + ' |', '|---' * len(h) + '|'] + ['| ' + ' | '.join('–' if x is None else sh(x) for x in r) + ' |' for r in R])
 def pct(a, b, low): return '' if not (isinstance(a, (int, float)) and isinstance(b, (int, float)) and a and b) else f'{100 * ((a / b if low else b / a) - 1):+.0f}%'
 rows = lambda k: [[r['name'], r['v64'], r[tag] if tag in r else r.get('new'), pct(r['v64'], r[tag] if tag in r else r.get('new'), r.get('lower'))] for r in M[k]]
 open(W + '/docs/RESULTS.md', 'w').write(f'''# ku5p-x86-claude：结果总结
@@ -16,7 +17,7 @@ open(W + '/docs/RESULTS.md', 'w').write(f'''# ku5p-x86-claude：结果总结
 
 ## 1. 板上性能
 
-同一块板、同一份磁盘镜像、同一套无人值守脚本（`tools/lab/board/fullboard.py`），都从刚启动的 Win98 开始测。用数字之前先核对过画面。单次测量的重复误差约 1%～2%（红警大战约 10%，战况每次不同）。
+同一块板、同一套无人值守脚本（`tools/lab/board/fullboard.py`），都从刚启动的 Win98 开始测。v6.4 和 s23d 的多数数字是 12 月 23～24 日测的；磁盘映像在 24 日主机重启后按同样内容重建过，s33 用的是重建的这份（s23d 的 200 对 200 用它重测，结果一致：31.4 对 31.7 fps）。用数字之前先核对过画面。单次测量的重复误差约 1%～2%（红警大战约 10%，战况每次不同）。
 
 {T}
 
@@ -25,6 +26,8 @@ open(W + '/docs/RESULTS.md', 'w').write(f'''# ku5p-x86-claude：结果总结
 {chr(10).join(WR)}
 
 说明：
+- 200 对 200：用同一映像、同一脚本又各测三遍，前 20 秒 s33 平均 31.4 fps、s23d 31.4 fps，两版没有差别；表里 −2%～−5% 是单次波动。
+- Windows 游戏那一组用 12 月 25 日重做的磁盘映像（原来的在主机重启时丢失，部分游戏的显示设置不同），原版 v6.4 也用新映像重测过；s23d 没有重测，所以留空。
 - 16 倍速回放：跑完同一场回放所用的时间，最能反映处理器快慢。1 倍速时帧率由游戏自己的节拍决定。
 - 英雄无敌 3、凯撒大帝 3、主题医院、Outpost 2、Need for Speed 的帧率由游戏自己的定时器限制，各版接近是正常的（“不同画面数”还会数到只画了一半的画面，慢的机器反而可能略高）。“地图滚动速度”不受这个影响。
 - “SPEC95 类”是同名基准的开源替代程序，不是 SPEC 的官方程序和输入，只用于各版互比。
@@ -33,12 +36,14 @@ open(W + '/docs/RESULTS.md', 'w').write(f'''# ku5p-x86-claude：结果总结
 
 {table(['', '原版 v6.4', tag, '提高'], rows('games'))}
 
+百战天虫 2：s33 以严格的 50 帧/秒出画面，是游戏自己的定时器在限速；原版每次刷新都有新画面，但水波只有约 30 次/秒，原因没有查清。这一行不能当速度比较。
+
 ### 1.2 磁盘（Windows 里的文件操作，秒）
 
 {table(['', '原版 v6.4', tag, '提高'], rows('disk'))}
 
-原因有两个：磁盘内容现在整个放在板上 DDR4 里（开机后约 40 秒由千兆网送完，之后读盘不等网络）；补上 PCI IDE 控制器后，Windows 98 用自己的 32 位磁盘驱动，不再经过实模式 BIOS。
-主机端服务程序在写盘中途被杀掉、网线拔掉几秒，数据都不丢，Windows 也不报错。
+（v6.4 和 s33 都是千兆直连。）原因有两个：磁盘内容现在整个放在板上 DDR4 里（开机后约 40 秒由千兆网送完，之后读盘不等网络）；补上 PCI IDE 控制器后，Windows 98 用自己的 32 位磁盘驱动，不再经过实模式 BIOS。
+主机端服务程序在写盘中途被杀掉再启动，数据不丢，Windows 不报错（板上做过 3 轮，逐字节核对）。
 
 ### 1.3 有公开成绩的参考基准（可以和真机比，见 [research/cpu2000.md](research/cpu2000.md)）
 

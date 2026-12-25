@@ -29,7 +29,8 @@ int main(int argc, char **argv) {
     printf("%s: %s after %lu ms\n", cmd, i == WAIT_TIMEOUT ? "stopped" : "ended", GetTickCount() - t0);
     if (i != WAIT_TIMEOUT) while (GetTickCount() - t0 < (DWORD)sec * 1000) {       /* a launcher that ends at once: its child is the game */
         n = list(now, NULL, 256); for (i = j = 0; i < n; i++) { int o; for (o = 0; o < nold && old[o] != now[i]; o++); if (o == nold) j++; }
-        if (!j) break; Sleep(500);
+        if (!j) return 0;                                                          /* nothing left of it: what comes now was started by somebody else (the next game), leave it alone */
+        Sleep(500);
     }
     for (round = 0; round < 4; round++) {
         n = list(now, nm, 256);

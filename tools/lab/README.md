@@ -287,6 +287,8 @@
 
 | File | What it does |
 |---|---|
+| `bands.py` | bands.py <board.npy> <window> <ref.npy>...: for the pictures explain.py leaves over in a game that draws into the visible memory: pixels in no neighbouring picture of ANY of the recordings (each recording misses other pictures), and how they lie: a picture mis … |
+| `dosref.py` | dosref.py [doom,heretic,hexen,strife] [step=3] [shift=5]: the reference pictures for board/dospix.py: every distinct picture of the first demo of the DOS games in QEMU (a clone of lab.img for each game that stops at the DOS prompt: BootGUI=0; all at the same t … |
 | `dots.py` | dots.py <ref.npy> <recording.npy>...: all frames of a recording that differ from a picture of the reference by 1..60 pixels only: where, which values, and is the value the one of a pixel beside it / of the same pixel in an earlier picture? |
 | `exact2.py` | exact2.py <board.npy> <ref.npy> [<ref.npy> ...]: distinct board frames that are identical to a frame of any reference recording |
 | `explain.py` | explain.py <board.npy> <window> <ref.npy> [<ref.npy> ...]: every distinct board frame of a game that draws directly into the visible memory: identical to a reference frame / rows of neighbouring reference frames (tearing) / pixels of neighbouring frames / the  … |
