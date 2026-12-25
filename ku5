@@ -3,6 +3,8 @@
 
   ./ku5 start [--bit 位流或版本号] [--image 镜像] [--cd 光盘] [--fresh] [--force]   （Windows 开着时先正常关机；--force 直接复位）
                                                     启动磁盘/键鼠服务，烧写位流，启动 Windows 98，打开画面窗口
+  ./ku5 card [编号] [--bit 位流或版本号]            烧写位流，从板上卡槽里的 TF 卡启动（菜单等 10 秒，然后进第 1 张盘；编号 = 直接启动第几张），
+                                                    键鼠和画面窗口照常可用。写入只留在板子的内存里，重新烧写或断电后就没有了，卡不会被改
   ./ku5 cd 光盘 | ./ku5 eject                       运行中换光盘 / 弹出（光盘 = ISO、BIN、CUE 或一个目录；启动时要带 --cd，空光驱写 --cd -）
   ./ku5 stop                                        正常关闭 Windows，停止服务
   ./ku5 view                                        只打开画面窗口（⌘K 键鼠控制板子，⌘G 游戏模式）
@@ -12,10 +14,11 @@
 
 默认位流是 release/current；默认镜像是 .build/lab/board/img/win98.img（第一次从 lab.img 克隆），
 对它的修改保存在旁边的 win98.cow 里，下次启动还在。
---image 也可以只写名字：lab（星际、红警、暗黑、Quake…）、games_a、games_c（两批游戏试玩版）、apps（应用程序），
+--image 也可以只写名字：lab（星际、红警、暗黑、Quake…）、games_a、games_c（两批游戏试玩版）、
+games_d（泰伯利亚之日、虚幻竞技场）、apps（应用程序），
 第一次用时克隆一份 my_<名字>.img 给你，不动原来的。桌面上每个能跑的游戏有一个图标，双击启动。
 --fresh：重新克隆一份干净的盘（例如旧的盘还没有图标）；你原来的那份改名为 *_old，不删除。"""
-import json, os, subprocess, sys, urllib.error, urllib.request
+import json, os, subprocess, sys, time, urllib.error, urllib.request
 W = os.path.dirname(os.path.realpath(__file__)); sys.path.insert(0, W + '/tools/lab')
 from labpath import LAB, PY
 B = LAB + '/board'; IMG = B + '/img/win98.img'; UVC = W + '/.build/bin/uvcrgb'; APP = W + '/.build/KU5View.app'; PORT = 8652
@@ -64,13 +67,36 @@ def clone(name, img, fresh):
     elif os.path.basename(src).startswith('desk_') and os.path.getmtime(img) < os.path.getmtime(src): print('提示：这份盘是图标做好之前克隆的，桌面上可能没有游戏图标；要新的一份：./ku5 start --fresh')
 
 
+def bitfile(v):
+    c = [v, f'{W}/release/{v}/ku5p_x86_pc_soc.bit', f'{W}/.build/{v}/fpga/out_pc_soc/ku5p_x86_pc_soc.bit']; bit = next((x for x in c if os.path.isfile(x)), None)
+    return os.path.abspath(bit) if bit else sys.exit('找不到位流 ' + v)
+
+
+def card(a):
+    bit = bitfile('current'); n = ''; force = '--force' in a; a = [x for x in a if x != '--force']; probe = ('python3', '-B', W + '/tools/ku5_jtag_probe.py', '--card')
+    while a:
+        k = a.pop(0)
+        if k == '--bit' and a: bit = bitfile(a.pop(0))
+        elif k.isdigit() and 1 <= int(k) <= 16: n = k
+        else: sys.exit('不认识的参数 ' + k)
+    if any('--no-disk' not in l for l in server()) and not force: print('Windows 还开着，先正常关机（跳过：--force）'); stop()
+    for l in server(): subprocess.run(['kill', l.split()[0]])
+    print('位流', os.path.relpath(os.path.realpath(bit), W))
+    for i in range(5):
+        r = run('openFPGALoader', '-c', 'digilent_hs2', bit)
+        if 'done 1' in r.stdout + r.stderr: break
+        time.sleep(3)
+    else: sys.exit('位流没有烧写成功：' + (r.stdout + r.stderr)[-300:])
+    sys.path.insert(0, W + '/tools/lab/board'); from hostip import hostip
+    c = [sys.executable, '-B', '-u', 'tools/ku5_server.py', '--no-disk', '--bind', hostip()]; subprocess.Popen(c, cwd=W, stdout=open(B + '/server_run.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)
+    time.sleep(6); r = run(*probe, *([n] if n else [])); print((r.stdout + r.stderr).strip()); view()
+
+
 def start(a):
     bit = W + '/release/current/ku5p_x86_pc_soc.bit'; img = IMG; more = []; force = '--force' in a; fresh = '--fresh' in a; name = ''; a = [x for x in a if x not in ('--force', '--fresh')]
     while a:
         k = a.pop(0)
-        if k == '--bit':
-            v = a.pop(0); c = [v, f'{W}/release/{v}/ku5p_x86_pc_soc.bit', f'{W}/.build/{v}/fpga/out_pc_soc/ku5p_x86_pc_soc.bit']; bit = next((x for x in c if os.path.isfile(x)), None)
-            if not bit: sys.exit('找不到位流 ' + v)
+        if k == '--bit': bit = bitfile(a.pop(0))
         elif k == '--image':
             v = a.pop(0); img = os.path.abspath(v)
             if not os.path.exists(img) and '/' not in v and os.path.exists(f'{B}/img/{v}.img'): name = v; img = f'{B}/img/my_{v}.img'
@@ -105,6 +131,7 @@ def status():
 
 a = sys.argv[1:]; c = a.pop(0) if a else ''
 if c == 'start': start(a)
+elif c == 'card': card(a)
 elif c == 'stop': stop()
 elif c == 'view': view()
 elif c == 'cd': cd({'insert': os.path.abspath(a[0])} if a else None)
