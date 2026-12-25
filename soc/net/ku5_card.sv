@@ -165,7 +165,7 @@ module ku5_card #(
   logic         stop_pc, early;                      // early: the PC has not started yet since power on, and it is not known what the card has
   logic         pick, wrong, claim_0; logic [4:0] pick_n; logic [30:0] t_cl;
   logic [31:0]  start, my_cid, my_ser; logic [6:0] gen; logic [3:0] k;
-  logic         want_v, exc, near, dup, skipping; logic [27:0] want, d_w; logic [27:0] fill; logic [2:0] chk; logic [9:0] left; logic [3:0] nf;
+  logic         want_v, exc, near, dup; logic [27:0] want, d_w; logic [27:0] fill; logic [2:0] chk; logic [9:0] left; logic [3:0] nf;
   logic         full; logic [15:0] n_skip, n_want; logic [27:0] beat;
   wire [27:0]   even = {pos[27:1], 1'b0};
   wire          same = (r_cid == my_cid) && (h_ser == my_ser);

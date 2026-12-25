@@ -189,6 +189,10 @@ card-6:
 	sim/tb_card wide $(CARD_SEED) 40
 CARD_SEED ?= 1
 
+# The whole FPGA with a card in the slot (10 minutes)
+card-soc:
+	python3 -B sim/test_card_soc.py --build
+
 # The card tool (a bitstream of its own that writes the microSD card): its RTL with a model of a card, driven by the real program tools/ku5_card.py over UDP
 card-tool-build:
 	verilator --cc --exe --build -j 4 -O3 --x-assign unique --x-initial unique -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module card_core -Mdir sim/obj_card_tool -o ../tb_card_tool \

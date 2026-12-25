@@ -86,8 +86,10 @@ module ku5_link #(
 
   // --------------------------------------------------------------------------
   // Sectors for the IDE controller: request with a level, 16 lines of 32 bytes in a buffer for each direction. A request the controller has given up
-  // (reset, the other device selected) is finished without an answer, also when it asks for the same sector again in the meantime. Reading is withdrawn then:
-  // nobody may ever answer (a sector of the CD-ROM drive, and the cable is out), and the disk must not wait for that. B_QUIT: until no old answer can come any more.
+  // (reset, the other device selected) is finished without an answer, also when it asks for the same sector again in the meantime. Reading is withdrawn as soon
+  // as the controller wants another sector (or this one of another disc): nobody may ever answer (a sector of the CD-ROM drive, and the cable is out), and the
+  // disk must not wait for that. Not earlier: a driver that looks at the disk again and again while it waits for the CD would ask the host for this sector every
+  // few microseconds, faster than the answers fit through the cable. B_QUIT: until no old answer can come any more.
   // --------------------------------------------------------------------------
   (* ram_style = "distributed" *) logic [255:0] rb [0:15];
   always_ff @(posedge ui_clk) if (rb_we) rb[rb_a] <= rb_d;
@@ -101,13 +103,15 @@ module ku5_link #(
   logic [7:0]   bn;
   logic         gone;                                // the controller has given this request up
   wire          same = !gone && blk_lba == b_lba && (b_wr ? blk_wr_req : blk_rd_req);
+  logic         other;                               // it wants something else now
+  (* ASYNC_REG = "TRUE" *) logic [1:0] med_s;        // the disc is another one
   (* ASYNC_REG = "TRUE" *) logic [2:0] back_s;
   wire  [255:0] rb_q = rb[bn[6:3]];
   assign blk_buf_raddr = bn[6:0];
   always_ff @(posedge soc_clk) begin
     blk_done <= 1'b0; blk_buf_we <= 1'b0; back_s <= {back_s[1:0], b_ack};
     blk_buf_waddr <= bn[6:0]; blk_buf_wdata <= rb_q[32*bn[2:0] +: 32];
-    gone <= (bst != B_IDLE) && !same;
+    gone <= (bst != B_IDLE) && !same; med_s <= {med_s[0], b_med != ncd_med}; other <= blk_wr_req || (blk_rd_req && (blk_lba != b_lba || med_s[1]));
     case (bst)
       B_IDLE: begin
         bn <= '0; blk_err <= 1'b0;
@@ -119,7 +123,7 @@ module ku5_link #(
       B_WAIT: begin
         bn <= '0;
         if (back_s[2]) begin bst <= (b_wr || b_err) ? B_END : B_COPY; blk_done <= b_wr && same; blk_err <= b_err; end       // (b_err stands as long as b_ack)
-        else if (gone && !b_wr) begin b_req <= 1'b0; bst <= B_QUIT; end
+        else if (gone && other && !b_wr) begin b_req <= 1'b0; bst <= B_QUIT; end
       end
       B_COPY: begin
         blk_buf_we <= same; bn <= bn + 8'd1;

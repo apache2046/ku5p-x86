@@ -6,7 +6,9 @@
 //              Nothing in the slot, or something goes wrong: again from the beginning every T_POLL clocks, so a card is found whenever it is put in.
 //   Reading    go with a sector: CMD18, sectors come until stop: CMD12. A sector is good when the CRC16 of all four lines is right (s_ok). Without room for
 //              the next sector the clock of the card stops in the CRC of this one. After an error the stream ends (fail); the user begins again where it wants.
-//   Errors     Three in a row: the next way of the list, from the beginning: 50 MHz with the sampling time 6, 5, 7 (clocks of 4 ns), then 25 MHz. tap_v forces one.
+//   Errors     Three in a row: the next way of the list, from the beginning: 50 MHz with the sampling time 5, 6, 7 (clocks of 4 ns), then 25 MHz. tap_v forces one.
+//              5 (20 ns after the edge) is never too late, as the card's next change comes after its next edge; it can only be too early, and then 6 and 7 follow.
+//              Measured on the board with a 64 GB SDXC card: the lines change 8 .. 12 ns after the edge, so 5 has 8 .. 12 ns on both sides.
 // ============================================================================
 module sd_reader #(
   parameter int SLOW   = 640,                        // clocks a period at the beginning (390 kHz at 250 MHz)
@@ -29,7 +31,7 @@ module sd_reader #(
 
   // ---- state ----
   input  logic        only25, tap_v, input logic [3:0] tap_n,
-  output logic        ready, tried, hs, hc,          // the card can be read; the first attempt is over; 50 MHz; block addresses (more than 2 GB)
+  output logic        ready, tried, hs, hc,          // the card can be read; nobody answers, or four attempts have failed (who waits for the card need not wait longer); 50 MHz; block addresses (more than 2 GB)
   output logic [31:0] cid,                           // which card: a sum of its identification
   output logic [1:0]  way,
   output logic [7:0]  why, output logic [15:0] n_err // the last error: step, kind; how many
@@ -48,7 +50,7 @@ module sd_reader #(
   sd_command u_sd_command (.clk, .rst(rst || !en), .fall, .sv, .q_cmd, .q_d0(q_dat[0]), .go(c_go), .idx(cmd_of(q)), .arg, .kind((q == Q_IDLE) ? 2'd0 : (q == Q_CID) ? 2'd2 : (q == Q_OP) ? 2'd3 : 2'd1), .busy(q == Q_SEL),
     .cmd_o(sd_cmd_o), .cmd_t(sd_cmd_t), .idle(), .sent(c_sent), .done(c_done), .late(c_late), .bad(c_bad), .r_idx(), .r_arg, .r_v, .r_n, .r_b);
   always_ff @(posedge clk) begin
-    tap <= tap_v ? tap_n : (speed != 2'd2) ? 4'd8 : (way == 2'd1) ? 4'd5 : (way == 2'd2) ? 4'd7 : 4'd6;
+    tap <= tap_v ? tap_n : (speed != 2'd2) ? 4'd8 : (way == 2'd1) ? 4'd6 : (way == 2'd2) ? 4'd7 : 4'd5;
     if (r_v) begin if (r_n == 8'd7) cid_n <= '1; else if (r_n[7] == 1'b0 && r_n[6:0] > 7'd7) cid_n <= {cid_n[30:0], 1'b0} ^ ((cid_n[31] ^ r_b) ? 32'h04C1_1DB7 : 32'd0); end          // (bits 8 .. 127)
     case (q)
       Q_IF:                  arg <= 32'h0000_01AA;
@@ -106,6 +108,8 @@ module sd_reader #(
     if (rst) begin cd_q <= 1'b0; cd_t <= '0; end
   end
   assign idle  = (m == M_READY);
+  logic at_once;                                     // another sampling time: no pause before the new start
+  logic [1:0] n_st;                                  // attempts that have failed. A card that only needs another sampling time is not one that does not answer
   wire   r_err = (r_arg[31:29] != 3'd0) || (r_arg[21:19] != 3'd0);   // status: out of range, address, block length, ECC, controller, general error (22 and 23 are about the command before)
 
   always_ff @(posedge clk) begin
@@ -153,8 +157,8 @@ module sd_reader #(
       M_CALM:  begin ones <= '0; tm <= 29'(T_DAT); over <= 1'b0; d_off <= 1'b1; m <= M_HIGH; end
       M_HIGH:                                        // the data lines are quiet; then (at the beginning) the fast clock
         if (&ones) begin
-          speed <= hs ? 2'd2 : 2'd1; ready <= 1'b1; tried <= 1'b1; fail <= bad; bad <= 1'b0; m <= M_READY;
-          if (bad) begin row <= row + 2'd1; if (row == 2'd2) begin way <= way + 2'd1; m <= M_AGAIN; end end
+          speed <= hs ? 2'd2 : 2'd1; ready <= 1'b1; fail <= bad; bad <= 1'b0; m <= M_READY;
+          if (bad) begin row <= row + 2'd1; if (row == 2'd2) begin way <= way + 2'd1; at_once <= 1'b1; m <= M_AGAIN; end end
         end else if (over) begin why <= {q, 4'd8}; n_err <= n_err + 16'd1; fail <= bad; m <= M_AGAIN; end
       M_READY: if (go) begin sec_q <= sec; q <= Q_READ; stop_q <= 1'b0; m <= M_SEND; end
       M_READ: begin
@@ -162,12 +166,14 @@ module sd_reader #(
         if (d_bad || over) begin why <= {q, 2'd2, over, d_bad}; n_err <= n_err + 16'd1; bad <= 1'b1; end
         if (d_bad || over || stop_q) begin d_off <= 1'b1; q <= Q_STOP; m <= M_SEND; end
       end
-      default: begin ready <= 1'b0; tried <= 1'b1; bad <= 1'b0; row <= '0; tm <= 29'(T_POLL); over <= 1'b0; m <= M_POLL; end                     // M_AGAIN: from the beginning
+      default: begin
+        if (((q == Q_APP || q == Q_OP) && !why[0]) || (&n_st)) tried <= 1'b1; else n_st <= n_st + 2'd1;
+        ready <= 1'b0; bad <= 1'b0; row <= '0; tm <= at_once ? 29'd0 : 29'(T_POLL); over <= at_once; at_once <= 1'b0; m <= M_POLL; end                     // M_AGAIN: from the beginning
     endcase
-    if (cd_new) begin way <= '0; m <= M_AGAIN; end
+    if (cd_new) begin way <= '0; n_st <= '0; at_once <= 1'b0; m <= M_AGAIN; end
     if (rst || !en) begin
       m <= M_POLL; tm <= '0; over <= 1'b1; ready <= 1'b0; stop_q <= 1'b0; bad <= 1'b0; row <= '0; speed <= 2'd0; want <= 1'b0; q <= Q_IDLE; hs <= 1'b0; ones <= '0; wk <= '0; sp_ok <= 1'b0; c_go <= 1'b0; fail <= 1'b0;
     end
-    if (rst) begin tried <= 1'b0; way <= '0; why <= '0; n_err <= '0; hc <= 1'b0; cid <= '0; end
+    if (rst) begin tried <= 1'b0; at_once <= 1'b0; n_st <= '0; way <= '0; why <= '0; n_err <= '0; hc <= 1'b0; cid <= '0; end
   end
 endmodule

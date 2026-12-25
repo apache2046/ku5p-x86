@@ -254,23 +254,24 @@ static void t_alien() {
 }
 // when everything is in the memory the card is not needed any more
 static void t_fill() {
-  Card c = four(0x4440000, 3000); window(&c, -1); power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); window(&c, 1); menu(0xA1); if (!until([] { return started(2, 1); }, 20000)) BAD("no disk"); rd(2900); wr(17); uint64_t t0 = t;
-  if (!until([] { return d->card_st[0] >> 14 & 1; }, 200000)) BAD("the memory is never full"); double v = 2936 * 512 / ((t - t0) / 1e6); run(200); std::printf("  1.5 MB filled with %.1f MB/s; clock of the card %s afterwards\n", v, c.c.hv[0] ? "high" : "low"); CHECK(v > 17, "filling is slow"); uint64_t k = c.c.clocks; run(300); CHECK(k == c.c.clocks, "the clock of the card goes on when there is nothing to do");
-  for (uint32_t i = 0; i < 2936; i++) if (!c.reads.count(c.disks[1].start + i)) { BAD("sector %u was never read", i); break; } out(); for (int i = 0; i < 400; i++) { uint32_t l = rnd() % 3000; one_in(4) ? wr(l) : rd(l); } ends(c);
+  Card c = four(0x4440000, 2000); window(&c, -1); power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); window(&c, 1); menu(0xA1); if (!until([] { return started(2, 1); }, 20000)) BAD("no disk"); rd(1900); wr(17); uint64_t t0 = t;
+  if (!until([] { return d->card_st[0] >> 14 & 1; }, 200000)) BAD("the memory is never full"); double v = 1936 * 512 / ((t - t0) / 1e6); run(200); std::printf("  1 MB filled with %.1f MB/s; clock of the card %s afterwards\n", v, c.c.hv[0] ? "high" : "low"); CHECK(v > 17, "filling is slow"); uint64_t k = c.c.clocks; run(300); CHECK(k == c.c.clocks, "the clock of the card goes on when there is nothing to do");
+  for (uint32_t i = 0; i < 1936; i++) if (!c.reads.count(c.disks[1].start + i)) { BAD("sector %u was never read", i); break; } out(); for (int i = 0; i < 400; i++) { uint32_t l = rnd() % 2000; one_in(4) ? wr(l) : rd(l); } ends(c);
 }
 // sectors that cannot be read: an error for the PC, everything else goes on
 static void t_bad() {
-  Card c = four(0x5550000, 3000); c.c.unreadable = [&](uint32_t l) { return l == c.disks[0].start + 700 || l == c.disks[0].start + 1501; }; window(&c, -1); power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); window(&c, 0); menu(0xA0); if (!until([] { return started(2, 0); }, 20000)) BAD("no disk");
-  may_fail = true; one(1501, false, 200000); CHECK(last_err, "no error for a sector that cannot be read"); rd(1400); CHECK(!last_err, "x"); one(1501, false, 200000); CHECK(last_err, "no second error"); wr(1501); one(1501, false); CHECK(!last_err, "a sector that was written is read from the card"); rd(1502); rd(2500); one(700, false, 200000); CHECK(last_err, "no error for the other one"); may_fail = false;
-  if (!until([] { return d->card_st[0] >> 14 & 1; }, 400000)) BAD("the rest is never filled in"); rd(702); rd(699); rd(2999); ends(c); std::printf("  %llu errors for the PC, %u of the card, %u left out\n", (unsigned long long)c_err, d->card_st[1] & 0xFFFF, d->card_st[1] >> 16);
+  Card c = four(0x5550000, 1600); c.c.unreadable = [&](uint32_t l) { return l == c.disks[0].start + 700 || l == c.disks[0].start + 1501; }; window(&c, -1); power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); window(&c, 0); menu(0xA0); if (!until([] { return started(2, 0); }, 20000)) BAD("no disk");
+  may_fail = true; one(1501, false, 200000); CHECK(last_err, "no error for a sector that cannot be read"); rd(1400); CHECK(!last_err, "x"); one(1501, false, 200000); CHECK(last_err, "no second error"); wr(1501); one(1501, false); CHECK(!last_err, "a sector that was written is read from the card"); rd(1502); rd(1550); one(700, false, 200000); CHECK(last_err, "no error for the other one"); may_fail = false;
+  if (!until([] { return d->card_st[0] >> 14 & 1; }, 400000)) BAD("the rest is never filled in"); rd(702); rd(699); rd(1599); ends(c); std::printf("  %llu errors for the PC, %u of the card, %u left out\n", (unsigned long long)c_err, d->card_st[1] & 0xFFFF, d->card_st[1] >> 16);
 }
 // all kinds of cards, the slowest and the fastest I/O blocks, the time at the beginning as on the board (SLOW = 640 in tb_card_640)
 static void t_kinds() {
-  for (int k = 0; k < 9; k++) {
+  for (int k = 0; k < 10; k++) {
     Card c = four(0x6660000 + k, 3000); SdCard& s = c.c; if (k == 0) { s.v2 = s.hc = s.cmd6 = s.can_hs = false; s.sectors = 1984 * 512; } if (k == 1) { s.hc = false; s.sectors = 3911680; } if (k == 2) s.sectors = 249737216; if (k == 3) s.can_hs = false;
-    if (k == 4) { s.t_od = 14000; s.tx_clk = s.tx_cmd = 4800; s.rx = 4000; } if (k == 5) { s.t_od = 14000; s.tx_clk = s.tx_cmd = 2200; s.rx = 1500; } if (k == 6) { s.ncr = 60; s.gap_ns = 3000; } if (k == 7) { s.tx_clk = 6500; s.tx_cmd = 7000; s.rx = 5000; } if (k == 8) { s.long_one = 6; s.t_long = 4000000000ull; }
+    if (k == 4) { s.t_od = 14000; s.tx_clk = s.tx_cmd = 4800; s.rx = 4000; } if (k == 5) { s.t_od = 14000; s.tx_clk = s.tx_cmd = 2200; s.rx = 1500; } if (k == 6) { s.ncr = 60; s.gap_ns = 3000; } if (k == 7) { s.tx_clk = 6500; s.tx_cmd = 7000; s.rx = 5000; } if (k == 8) { s.long_one = 6; s.t_long = 4000000000ull; } if (k == 9) { s.t_od = 6000; s.tx_clk = s.tx_cmd = 2200; s.rx = 1500; }          // 9: as the card on the board
     window(&c, -1); power(&c); if (!until([] { return started(2, 16); }, 120000)) { BAD("no menu, card %d: last error %02x", k, d->card_st[0] >> 24); continue; } window(&c, 2); menu(0xA2); if (!until([] { return started(2, 2); }, 60000)) BAD("no disk, card %d", k); for (int i = 0; i < 12; i++) rd(rnd() % 1500);
-    double mhz = s.hs ? 50 : 25; CHECK(k == 7 || s.hs == !(k == 0 || k == 3), "card %d: %s speed", k, s.hs ? "high" : "default"); std::printf("  card %d: %.0f MHz, way %d, %u errors\n", k, mhz, d->card_st[0] >> 20 & 3, d->card_st[1] & 0xFFFF); ends(c);
+    double mhz = s.hs ? 50 : 25; CHECK(k == 7 || s.hs == !(k == 0 || k == 3), "card %d: %s speed", k, s.hs ? "high" : "default"); std::printf("  card %d: %.0f MHz, way %d, %u errors\n", k, mhz, d->card_st[0] >> 20 & 3, d->card_st[1] & 0xFFFF); 
+    if (s.hs) { uint64_t c1 = s.tx_clk + s.t_od + s.rx; unsigned w = c1 < 20000 ? 0 : c1 < 24000 ? 1 : 2, e = d->card_st[1] & 0xFFFF; CHECK((d->card_st[0] >> 20 & 3) == w && (w || !e), "card %d: data %.1f ns after the edge, way %d instead of %u, %u errors", k, c1 / 1e3, d->card_st[0] >> 20 & 3, w, e); } ends(c);
   }
 }
 // no two parts of a disk of 1792 MB have the same place in the memory
