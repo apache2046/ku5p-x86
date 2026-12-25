@@ -33,6 +33,8 @@ def serve(img):
     L = [l.split(None, 1) for l in run('pgrep', '-fl', f'ku5_(udp_)?server.py --disk {os.getcwd()}/img/').stdout.strip().split('\n') if l]
     for p, c in L: subprocess.run(['kill', p])
     time.sleep(1.5); log = open('server_run.log', 'w'); c = ['/opt/homebrew/bin/python3', '-B', '-u', 'tools/ku5_server.py', '--disk', img, '--cow', img[:-4] + '.cow', '--bind', hostip()] + more; json.dump(c, open('server_args.json', 'w')); subprocess.Popen(c, cwd=W, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+# The PC that still runs is stopped before the disk is changed under it: what its Windows had not written yet went into the new image otherwise (directories and registry of another disk: a start with 640 x 480 and a password prompt)
+r = run('python3', '-B', PROBE, '--ctrl', '1')
 if img: serve(img); time.sleep(2)
 for i in range(4):
     r = run('openFPGALoader', '-c', 'digilent_hs2', bit); print('configured' if 'done 1' in r.stdout + r.stderr else (r.stdout + r.stderr)[-300:]); t0 = time.time(); ok = False
