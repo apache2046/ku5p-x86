@@ -16,9 +16,10 @@ o = ['# tools/lab：实验和板测用的脚本', '', '`python3 tools/lab/setup.
      '常用的几个：`board/qualify.py`（新位流的整套验收）、`board/fullboard.py`（其中的游戏和基准）、`board/start.py`（启动 Windows）、`sim/build.py` → `sim/trials.py … route` → `sim/mkrelease.py`（从源码到正式版位流）。', '',
      '这份清单由 `mkindex.py` 从各脚本的第一行说明生成。', '']
 for d, t, n in P:
+    B = {'APPS.BAT': 'all applications one after the other (apps2.py)', 'RUNN.BAT': 'nbench, Super PI, 7-Zip (rung.py)', 'RUNS.BAT': 'WinQuake and Quake II (rung.py)'}
     F = sorted(f for f in glob.glob(f'{D}/{d}/*') if os.path.isfile(f) and not f.endswith(('.pyc', '.new'))); o += [f'## `{d}/`：{t}' + (f'（{n}）' if n else ''), '', '| File | What it does |', '|---|---|']
     for f in F:
         if os.path.basename(f) == 'labpath.py': continue
-        x = first(f); x = re.sub(r'^' + re.escape(os.path.basename(f)) + r'\s*[:—-]?\s*', '', x) if x.startswith(os.path.basename(f) + ':') else x; o.append(f'| `{os.path.basename(f)}` | {x} |')
+        x = B.get(os.path.basename(f)) or first(f); x = re.sub(r'^' + re.escape(os.path.basename(f)) + r'\s*[:—-]?\s*', '', x) if x.startswith(os.path.basename(f) + ':') else x; o.append(f'| `{os.path.basename(f)}` | {x} |')
     o.append('')
 open(D + '/README.md', 'w').write('\n'.join(o)); print('README.md:', sum(l.startswith('| `') for l in o), 'scripts,', sum(l.endswith('|  |') for l in o), 'without a description')

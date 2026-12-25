@@ -14,7 +14,7 @@
 |---|---|
 | `after.py` | after.py <fullboard arguments>...: waits until no other fullboard.py runs, then starts it (the board can do one thing at a time) |
 | `alive.py` | alive.py [n]: is the CPU of the board going on? retired instructions, clocks, flushes and program counters over n seconds (JTAG) |
-| `ana.py` |  |
+| `ana.py` | ana.py <res_*.json>...: a StarCraft replay (screplay.py): seconds at every tenth of it, mean frame rate and IPC, frame rate over the progress |
 | `apps2.py` | apps2.py <tag>: runs D:\APPS.BAT (Winamp, MPlayer, mpeg2dec, LAME, Xvid, Crafty, Prime95, MMX speed test, VirtualDub), waits for its log, reads the result files from the guest's disk and compares every checksum with the reference from QEMU (apps/<name>/ref/mmx … |
 | `appsrun.py` | open a DOS box and start all applications that write checksums, one after another |
 | `audlvl.py` | audlvl.py <seconds> [label]: level of the samples that go to HDMI (peak of one picture's time, about every 60 ms): time course in dBFS |
@@ -82,7 +82,7 @@
 | `kbirq.py` | kbirq.py <n>: press Escape n times; which interrupts does the CPU take meanwhile? (JTAG bank with the last four vectors, polled) |
 | `keepimg.py` | keepimg.py <new image>: Windows is shut down: stop my server and write the running clone with all its changes to a new image (the clone stays as it is) |
 | `kk.py` | kk.py <png> <key+key> ...: press key combinations (a number = pause in seconds), then photograph the screen |
-| `ku2.py` |  |
+| `ku2.py` | helpers of the first board scripts (paths, python interpreter) |
 | `linkwatch.py` | linkwatch.py <seconds>: state of the USB network port, of the start script and of the server, once a second when it changes |
 | `look.py` | look.py <n> <interval s>: a few pictures of the running program on one sheet |
 | `mass.py` | mass.py <tag> [windows] [--nav \| --restart]: 200v200 battle, FPS/PMU in 5 s windows from the first battle frame. --nav: from the episode screen; --restart: from inside the running battle (F10, End Mission, Restart); default: map already selected |
@@ -325,9 +325,9 @@
 
 | File | What it does |
 |---|---|
-| `APPS.BAT` |  |
-| `RUNN.BAT` |  |
-| `RUNS.BAT` |  |
+| `APPS.BAT` | all applications one after the other (apps2.py) |
+| `RUNN.BAT` | nbench, Super PI, 7-Zip (rung.py) |
+| `RUNS.BAT` | WinQuake and Quake II (rung.py) |
 | `build.py` | build.py [name...]: compiles the test programs of this directory for Windows 98 into .build/lab/guest/<NAME>.EXE and lists imports that Windows 98 does not have |
 | `colors.c` | colors.c - pictures with every level of every colour, to compare the monitor's signal bit by bit: 8 bits a pixel: a palette with all 64 levels of red, green, blue and grey (a VGA DAC has 6 bits); 16 and 32 bits a pixel: all levels in patterns of x and y. usage … |
 | `crt98.c` | crt98.c - start-up code for test programs on Windows 98: only MSVCRT.DLL and KERNEL32.DLL, nothing of the mingw-w64 start-up files (they import functions that Windows 98 has not) |
@@ -360,7 +360,8 @@
 | `ffs.py` | ffs.py <tag> [min bits] [instance substring]: arrays of flip-flops (names with an index before the bit index), with the LUTs that drive or carry the same name. Candidates for RAM. |
 | `governor.py` | governor.py <seconds> <worktree>[,<worktree>...]: simulations started below .build/wt/<worktree> run on the efficiency cores (taskpolicy -b), so that the Vivado machines get the others. Only processes of my own sub-agents, found by the path in their command li … |
 | `iq3.py` | builds the two queue experiments (one after the other: the computer is busy), then compares them with the same source without the change (clk7a) in scenes of every kind |
-| `mk.py` |  |
+| `mk.py` | mk.py <source tree> [out binary]: build the core test bench of a tree (sim/tb_k62); the old binary is removed first, errors are shown |
+| `mk_tomcatv.py` | the grid sweep of the tomcatv-like program as a program without an operating system, any number of columns (hunt for the wrong reciprocal of v6.4) |
 | `mkra.py` | mkra.py <out.ini> [seed]: a Red Alert mission file made from scratch: two large armies attack each other around the start view (own data, no game files used) |
 | `noram.py` | noram.py <build log>: arrays that Vivado did not make a RAM although asked to, or dissolved into registers; and the RAMs of the final report with their size |
 | `opt_afifo_eq.py` | opt_afifo_eq.py [workdir] - check of a proposed change of vid_afifo (soc/vid_mem_port.sv; nothing in soc/ is changed): the free entry is written in every clock while the FIFO is not full, only the pointers wait for 'we'. Two unrelated clocks, random writes and … |

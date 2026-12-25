@@ -1,8 +1,12 @@
-import re
-E='/tmp/ku5/era/src/port/tomcat/'
-t=open(E+'gridgen.f').read()
-t=t.replace("subroutine gsweep(n, rx, ry)","subroutine gsweep(n, m, rx, ry)").replace("integer n, i, j\n      double precision rx","integer n, m, i, j\n      double precision rx")
-a,b=t.split("      subroutine gsweep",1); b,c=b.split("      subroutine gresult",1)
-b=b.replace("do 20 j = 2, n-1","do 20 j = 2, m-1").replace("do 40 j = 2, n-1","do 40 j = 2, m-1").replace("do 70 j = 3, n-1","do 70 j = 3, m-1").replace("qx(i,n-1) = qx(i,n-1)*di(i,n-1)","qx(i,m-1) = qx(i,m-1)*di(i,m-1)").replace("qy(i,n-1) = qy(i,n-1)*di(i,n-1)","qy(i,m-1) = qy(i,m-1)*di(i,m-1)").replace("do 100 j = n-2, 2, -1","do 100 j = m-2, 2, -1").replace("do 120 j = 2, n-1","do 120 j = 2, m-1")
-open('gs.f','w').write("      subroutine gsweep"+b)
-open('grid.inc','w').write(open(E+'grid.inc').read().replace("nd = 513)","nd = 513, md = @M@)").replace("(nd,nd)","(nd,md)"))
+"""mk.py <source tree> [out binary]: build the core test bench of a tree (sim/tb_k62); the old binary is removed first, errors are shown"""
+import sys, os, shutil, re
+from ku import *
+R = sys.argv[1]; out = sys.argv[2] if len(sys.argv) > 2 else None
+b = R + '/sim/tb_k62'
+if os.path.exists(b): os.unlink(b)
+t = sh('make', 'build', cwd=R, timeout=1800)
+if not os.path.exists(b):
+    L = [l for l in t.split('\n') if re.search(r'%Error|%Warning|error:|Error', l)]
+    print('BUILD FAILED'); print('\n'.join(x[:260] for x in L[:25]) or t[-3000:]); sys.exit(1)
+print('built', b)
+if out: shutil.copy2(b, out); print('copied to', out)
