@@ -135,10 +135,15 @@ def main():
                 assert x == y, (n, l)
     assert os.stat(D + 'four.img').st_blocks < total * 0.7, ('the zeros take room on the disk', os.stat(D + 'four.img').st_blocks, total)
     # wrong wishes; a damaged card
+    whole = sha(D + 'four.img')
     ok = [('A', I[0], None)]
     for a, k in (([('A' * 17, I[0], None)], {}), ([('', I[0], None)], {}), ([('Ä', I[0], None)], {}), (ok, dict(default=1)), (ok, dict(secs=100)), ([], {}), (ok * 17, {}), ([('A', '/dev/null', None)], {}), ([('A', D + 'nothing.img', None)], {}), ([('A', D + 'four.img', None)], {}), ([('A', I[1], None), ('B', D + 'ntfs2.img', None)], {})): refuse(K.make, D + 'four.img', a, say=quiet, **k)
     refuse(K.make, '/dev/null', ok, say=quiet); K.check(D + 'four.img', quiet)
-    for o, d in ((512 + 40, b'\xff'), (600, b'\1'), (3000, b'\1'), (512, b'X')):
+    # an older menu: a note, and only the menu changes
+    h = open(D + 'four.img', 'rb').read(1 << 20)
+    with open(D + 'four.img', 'r+b') as f: f.seek(20); f.write(b'old'); f.seek(3000); f.write(b'older')
+    s = sha(D + 'four.img'); out = []; K.check(D + 'four.img', out.append); assert any('another one' in x for x in out) and s == sha(D + 'four.img'), out; K.new_menu(D + 'four.img', out.append); assert open(D + 'four.img', 'rb').read(1 << 20) == h and sha(D + 'four.img') == whole; m = open(D + 'four.img.menu', 'rb').read(); assert m == h[:9216] and len(m) % 1024 == 0
+    for o, d in ((512 + 40, b'\xff'), (600, b'\1'), (512, b'X')):
         with open(D + 'four.img', 'r+b') as f: f.seek(o); s = f.read(1); f.seek(o); f.write(bytes([s[0] ^ 1])); f.flush(); refuse(K.check, D + 'four.img', quiet); f.seek(o); f.write(s)
     K.check(D + 'four.img', quiet); print(f'test_mkcard: PASS (seed {seed}; {done} files and folders the same after the partition was made smaller)')
 
