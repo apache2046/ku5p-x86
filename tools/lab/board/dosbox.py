@@ -1,6 +1,7 @@
 """dosbox.py: start programs on the board with a check on the picture (keys sent to a desktop that is not ready are lost), and marks that tell a new result file from an old one
 open_box(b): a DOS box with the prompt D:\\>; start_prog(b, cmd): Start / Run, until the desktop is gone; mark(b, dir) / marked(dir, token): KUMARK.TXT written by this run"""
 import labpath
+import run
 import os, time
 import numpy as np
 from PIL import Image
@@ -16,12 +17,12 @@ def open_box(b, tries=6, new=False):
         if is_box(a) and not (new and i == 0):
             if a.shape[:2] == (600, 800) and i == 0: b.click(400, 300); time.sleep(0.4)          # (after a game the window has no focus: keys would be lost; one that was just opened has it)
             b.key('Escape', delay=0.2); b.type('\nd:\ncd \\\ncls\n', 0.03); time.sleep(0.6); return i + 1
-        b.key('Escape', delay=0.4); b.key('MetaLeft', 'KeyR', delay=1.2); b.type('command\n', 0.03); time.sleep(3)
+        run.start('command', b); time.sleep(3)
     return 0
 def start_prog(b, cmd, tries=4, wait=25):
     """Start / Run cmd; True when the desktop has gone (another mode, or a window over most of it)"""
     for i in range(tries):
-        b.key('Escape', delay=0.4); b.key('MetaLeft', 'KeyR', delay=1.2); b.type(cmd + '\n', 0.02); t = time.time()
+        run.start(cmd, b); t = time.time()
         while time.time() - t < wait:
             time.sleep(1)
             if not desktop(pic(b)): return i + 1

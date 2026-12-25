@@ -31,6 +31,7 @@ V1_DATA, V1_ACK, V1_KEYS, V1_MOUSE = 2, 4, 0x10, 0x11
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NOTHING = bytes(516)
 CD = 1 << 27                                                                               # sectors from here on belong to the CD-ROM drive
+STEP, PACE = 40, 0.005                                                                     # a movement to a place: counts in one step, seconds from step to step (the mouse of the PC reports every 5 ms). Theme Hospital loses part of reports of more than about 100 counts; no hand is that fast
 NOROUTE = (errno.EADDRNOTAVAIL, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EHOSTDOWN, errno.ENETDOWN)
 
 
@@ -384,8 +385,8 @@ class Link:
         try: b = open(hot, 'rb').read(4 << 20) if hot else b''; s.hot.frombytes(b[:len(b) & ~3]); s.hot_set = set(s.hot)
         except FileNotFoundError: pass
         except OSError as e: say(f'[DISK] {hot}: {e.strerror}')
-        # input: key bytes, mouse events [dx, dy, dz, buttons, may be added to]; the packet on its way (number, data, time)
-        s.keys = bytearray(); s.mouse = collections.deque(); s.air = None; s.in_no = None; s.btn = 0; s.in_ev = threading.Condition(s.lock); s.look = Look(s)
+        # input: key bytes, mouse events [dx, dy, dz, buttons, may be added to, in steps]; the packet on its way (number, data, time); when the next step of a movement is due
+        s.keys = bytearray(); s.mouse = collections.deque(); s.t_step = 0.0; s.air = None; s.in_no = None; s.btn = 0; s.in_ev = threading.Condition(s.lock); s.look = Look(s)
         s.cd = None                                                                        # the CD-ROM drive, if the PC has one
         s.n_view = 0; s.t_v1 = 0.0                                                         # changes when the pointer of the PC may be somewhere else: another picture size, the mouse driver begins or ends, a new start
 
@@ -618,13 +619,13 @@ class Link:
         with s.lock: s.keys += b
         s.wake()
 
-    def put_mouse(s, dx=0, dy=0, dz=0, b=None, own=False):
-        """movement (right and up are positive), wheel, buttons (1 left, 2 right, 4 middle); own: a report of its own"""
+    def put_mouse(s, dx=0, dy=0, dz=0, b=None, own=False, steps=False):
+        """movement (right and up are positive), wheel, buttons (1 left, 2 right, 4 middle); own: a report of its own; steps: a movement to a place, at the speed of a hand (see STEP)"""
         dx, dy, dz, b = int(num(dx, -20000, 20000)), int(num(dy, -20000, 20000)), int(num(dz, -127, 127)), b if b is None else int(b) & 7
         with s.lock:
             b = s.btn if b is None else b; m = s.mouse; s.btn = b
-            if m and not own and m[-1][4] and m[-1][3] == b: m[-1][0] += dx; m[-1][1] += dy; m[-1][2] += dz
-            else: m.append([dx, dy, dz, b, not own])
+            if m and not own and m[-1][4] and m[-1][3] == b: m[-1][0] += dx; m[-1][1] += dy; m[-1][2] += dz; m[-1][5] |= steps
+            else: m.append([dx, dy, dz, b, not own, steps])
         s.wake()
 
     def drained(s, t=2.0):
@@ -642,7 +643,7 @@ class Link:
                 s.t_v1 = now + 0.01
                 if s.keys: s.send(V1_KEYS, min(8, len(s.keys)), 0, 0, 0, data=bytes(s.keys[:8])); del s.keys[:8]
                 if s.mouse:
-                    x, y, z, b, _ = m = s.mouse[0]; a, c = max(-127, min(127, x)), max(-127, min(127, y)); s.send(V1_MOUSE, 3, 0, 0, 0, data=bytes((8 | b | (a < 0) << 4 | (c < 0) << 5, a & 255, c & 255)))
+                    x, y, z, b, *_ = m = s.mouse[0]; a, c = max(-127, min(127, x)), max(-127, min(127, y)); s.send(V1_MOUSE, 3, 0, 0, 0, data=bytes((8 | b | (a < 0) << 4 | (c < 0) << 5, a & 255, c & 255)))
                     m[0] -= a; m[1] -= c; m[2] = 0
                     if not m[0] and not m[1]: s.mouse.popleft()
                 s.in_ev.notify_all(); return
@@ -650,10 +651,16 @@ class Link:
             if s.air:
                 if now - s.air[2] > 0.004: s.air[2] = now; s.send(INPUT, 0, s.air[0], 0, 0, data=s.air[1])
                 return
-            if s.keys or s.mouse:
+            go = s.mouse and now >= s.t_step
+            if s.keys or go:
                 k = bytes(s.keys[:16]); del s.keys[:16]; c = lambda v, m: max(-m, min(m, int(v))); x = y = z = b = 0; f = 0
-                if s.mouse:
-                    m = s.mouse[0]; x, y, z, b = c(m[0], 32000), c(m[1], 32000), c(m[2], 127), m[3] & 7; m[0] -= x; m[1] -= y; m[2] -= z; f = 0x80; m[4] = False
+                if go:
+                    m = s.mouse[0]; x, y, z, b = c(m[0], 32000), c(m[1], 32000), c(m[2], 127), m[3] & 7
+                    if m[5]:
+                        r = max(abs(x), abs(y))
+                        if r > STEP: x, y = round(x * STEP / r), round(y * STEP / r); r = STEP
+                        s.t_step = now + PACE * r / STEP
+                    m[0] -= x; m[1] -= y; m[2] -= z; f = 0x80; m[4] = False
                     if not m[0] and not m[1] and not m[2]: s.mouse.popleft()
                 s.air = [s.in_no + 1 & 0xFFFF, struct.pack('<hhbBBB', x, y, z, b | f, len(k), 0) + k.ljust(16, b'\0'), now]; s.send(INPUT, 0, s.air[0], 0, 0, data=s.air[1])
 
@@ -705,6 +712,7 @@ class Link:
             s.pump(now); wait = s.deliver() if s.cd and s.cd.out else s.urgent() if s.soon else 0.002 if s.look.busy else s.fill()             # (the FPGA's queue for packets is short)
             if now - t_info >= 0.25: t_info = now; s.send(INFO, int(s.cd is not None), 0, s.disk.size, s.disk.id); s.send(ASK, 0, 0, 0, 0)
             if s.air: wait = min(wait, 0.004)
+            elif s.mouse and s.ver == 2: wait = min(wait, max(0.0002, s.t_step - now))
             if s.watch: wait = min(wait, max(0.0001, s.watch - now))
             if s.ver == 1 and (s.keys or s.mouse): wait = min(wait, max(0.0005, s.t_v1 - now))
             if now - t_stat >= 5:
@@ -786,7 +794,7 @@ class Pc:
             x, y, b = num(x, -1e6, 1e6), num(y, -1e6, 1e6), 0 if s.over else b; w, h = s.mode()
             if s.l.ver == 2 and not s.l.st.get('fl', 2) & 2: s.l.put_mouse(b=b); return    # (nobody in the PC listens to the mouse: movement would be lost)
             if s.p is None or s.at != s.l.n_view: s.home()
-            x, y = max(0, min(w - 1, x)), max(0, min(h - 1, y)); cx, cy = round((x - s.p[0]) / s.scale), round((y - s.p[1]) / s.scale); s.p = [s.p[0] + cx * s.scale, s.p[1] + cy * s.scale]; s.l.put_mouse(cx, -cy, 0, b)
+            x, y = max(0, min(w - 1, x)), max(0, min(h - 1, y)); cx, cy = round((x - s.p[0]) / s.scale), round((y - s.p[1]) / s.scale); s.p = [s.p[0] + cx * s.scale, s.p[1] + cy * s.scale]; s.l.put_mouse(cx, -cy, 0, b, steps=True)
 
     def click(s, b=1, double=False):
         for i in range(0 if s.over else 2 if double else 1):

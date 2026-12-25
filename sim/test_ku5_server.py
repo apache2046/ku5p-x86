@@ -873,6 +873,13 @@ def pointer():
     at.p = 400, 300; F.input = []; meanwhile(F, web, '/move', {'x': 100, 'y': 200}); F.poll(0.1); assert at() == (100, 200), at(); n = len(ev()); meanwhile(F, web, '/move', {'x': 110, 'y': 190}); F.poll(0.1); assert at() == (110, 190) and len(ev()) == n + 1
     for path, o in (('/hid', {'t': 'm', 'dx': 50, 'dy': 20}), ('/mouse', {'dx': 30, 'dy': -10})): meanwhile(F, web, path, o); meanwhile(F, web, '/move', {'x': 300, 'y': 310}); F.poll(0.1); assert at() == (300, 310), f'after {path} the pointer goes to {at()}, not to (300, 310)'
     F.input = []; at.p = 5, 5; F.mouse_on = False; F.poll(0.6); F.mouse_on = True; F.poll(0.6); at.p = 400, 300; meanwhile(F, web, '/move', {'x': 20, 'y': 30}); F.poll(0.1); assert at() == (20, 30), f'after a restart of Windows the pointer goes to {at()}, not to (20, 30)'
+    # a long way is made of steps no larger than those of a hand, on a straight line, no faster than one step in 5 ms; the button only at the end of it; keys do not wait for it
+    n = len(ev()); T0 = time.monotonic(); meanwhile(F, web, '/move', {'x': 780, 'y': 510}); dt = time.monotonic() - T0; F.poll(0.1); q = ev()[n:]; x = y = 0; assert at() == (780, 510), at()
+    for dx, dy, _, _ in q: x += dx; y -= dy; assert max(abs(dx), abs(dy)) <= 40 and abs(y - x * 480 / 760) < 4, (dx, dy, x, y)
+    assert len(q) >= 19 and 0.08 < dt < 0.6, (len(q), dt); n = len(F.input); meanwhile(F, web, '/click', {'x': 10, 'y': 20}); F.poll(0.1); x, y = 780, 510
+    for d in F.input[n:]:
+        dx, dy, _, f = struct.unpack('<hhbB', d[:6]); x += dx; y -= dy; assert not f & 7 or (x, y) == (10, 20), f'the button goes down at {x}, {y}'
+    assert [e[3] & 7 for e in ev()][-2:] == [1, 0]; n = len(F.input); view(v, x=790, y=20, b=0); time.sleep(0.02); view(v, k='KeyQ', d=1); view(v, k='KeyQ', d=0); F.poll(0.6); k = [i for i, d in enumerate(F.input[n:]) if d[6]]; assert k and k[0] < len(F.input) - n - 5, (k, len(F.input) - n)
     F.input = []; view(v, dx=0, dy=0, dz=1, b=0); F.poll(0.1); meanwhile(F, web, '/hid', {'t': 'm', 'dz': 1, 'b': 0}); F.poll(0.1); assert [e[2] for e in ev()] == [-1, -1], f'wheel away from the user: {ev()} (-1: the IntelliMouse says so for up)'
     F.input = []; X = 0
     for i in range(300): d = R.randrange(-9000, 9000); X += d; view(v, dx=d, dy=-d, b=0)
