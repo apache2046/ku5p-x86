@@ -180,21 +180,6 @@
   ]
  },
  {
-  "name": "fprem1_loses_a_bit",
-  "bug": "v6.4 to s28: FPREM1 of a dividend between half and one divisor lost its lowest bit",
-  "fixed": "this commit",
-  "tests": [
-   "x87_exact"
-  ],
-  "edits": [
-   [
-    "rtl/x87_trans.sv",
-    "            addA_b_c   = {20'd0, ma_q};\n            addA_sub_c = 1'b1;\n          end\n          2'b10",
-    "            addA_b_c   = {20'd0, ma_q[63:1], 1'b0};\n            addA_sub_c = 1'b1;\n          end\n          2'b10"
-   ]
-  ]
- },
- {
   "name": "l1i_invalidation_lost",
   "bug": "an invalidation that compared its tags in the clock of a refill was lost: old instructions stayed",
   "fixed": "fde90d4",
@@ -1942,37 +1927,18 @@
   ]
  },
  {
-  "name": "fprem_partial_step_leaves_quotient_bits",
-  "bug": "v6.4: a partial step of FPREM took 63 off the difference of the exponents; with a rest of 1 or 2 the three quotient bits of the last step were wrong (argument reduction of old run-time libraries)",
-  "fixed": "int32",
-  "tests": [
-   "x87_exact"
-  ],
-  "edits": [
-   [
-    "rtl/x87_trans.sv",
-    "div_cnt_q     <= {2'b01, ed[4:0]} + 7'd1;",
-    "div_cnt_q     <= 7'd64;"
-   ],
-   [
-    "rtl/x87_trans.sv",
-    "rem_exp_q     <= ea_q - $signed({12'd0, 1'b1, ed[4:0]});",
-    "rem_exp_q     <= ea_q - 18'sd63;"
-   ]
-  ]
- },
- {
   "name": "sincos_pair_not_cleared",
   "bug": "planted: another operation between FSIN and FCOS of the same operand overwrites the registers of the pair, and the second one still uses them",
   "fixed": "never there",
   "tests": [
+   "trans_1",
    "test_x87_trans"
   ],
   "edits": [
    [
     "rtl/x87_trans.sv",
-    "            pair_v_q <= pair_hit_c;             // (every",
-    "            if (pair_hit_c) pair_v_q <= 1'b1;             // (every"
+    "(its program overwrites the shift count)\n          pair_v_q <= 1'b0;",
+    "(its program overwrites the shift count)"
    ]
   ]
  },
@@ -1981,13 +1947,267 @@
   "bug": "planted: the second instruction of a sine and cosine pair takes the result of another operand",
   "fixed": "never there",
   "tests": [
+   "trans_1",
    "test_x87_trans"
   ],
   "edits": [
    [
     "rtl/x87_trans.sv",
-    "&& (fa_q == pair_fa_q);",
+    "(pair_q == {xa_q[14:0], rem_q[63:0]})",
+    "(pair_q[63] == rem_q[63])"
+   ]
+  ]
+ },
+ {
+  "name": "sincos_pair_before_ready",
+  "bug": "planted: the second instruction of a sine and cosine pair reads the register before the first run has written it",
+  "fixed": "never there",
+  "tests": [
+   "trans_1"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "S_WAIT: begin pc_ld_c = pair_v_q; pc_new = U_PAIR; end",
+    "S_WAIT: begin pc_ld_c = 1'b1; pc_new = U_PAIR; end"
+   ],
+   [
+    "rtl/x87_trans.sv",
+    "if ((st_q == S_WAIT) && pair_v_q) begin",
+    "if (st_q == S_WAIT) begin"
+   ]
+  ]
+ },
+ {
+  "name": "sincos_abort_keeps_pair_pending",
+  "bug": "planted: after an aborted sine the next one of the same operand waits for a result that never comes, and only then for its own run",
+  "fixed": "never there",
+  "tests": [
+   "trans_1"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "        fr3_q    <= 1'b0;\n        pair_r_q <= 1'b0;\n",
+    "        fr3_q    <= 1'b0;\n"
+   ]
+  ]
+ },
+ {
+  "name": "trig_reduction_without_second_pass",
+  "bug": "v6.4 to int32: too few bits of 2/pi next to a multiple of pi/2 (only 28 of 64 bits right at the worst operands); here: no second product with the window moved by the leading zeros",
+  "fixed": "the unit with tables and multiplier",
+  "tests": [
+   "trans_1",
+   "x87_exact",
+   "test_x87_trans"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "ixa_q <= {2'd0, x_e40 + {1'b0, shift_c}};",
+    "ixa_q <= {2'd0, x_e40};"
+   ]
+  ]
+ },
+ {
+  "name": "trig_c2_one_exponent_late",
+  "bug": "planted: FSIN and FCOS compute with operands of 2^63 and more instead of C2 = 1",
+  "fixed": "never there",
+  "tests": [
+   "trans_1",
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "(xa_q >= BIAS + 17'sd63)",
+    "(xa_q >= BIAS + 17'sd64)"
+   ]
+  ]
+ },
+ {
+  "name": "trig_tiny_argument_is_the_result",
+  "bug": "planted: sin(x) = x already for x below 2^-31",
+  "fixed": "never there",
+  "tests": [
+   "trans_1"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "(xa_q <= BIAS - 17'sd40)",
+    "(xa_q <= BIAS - 17'sd31)"
+   ]
+  ]
+ },
+ {
+  "name": "trans_never_inexact",
+  "bug": "planted: results whose last computed bits happen to be zero count as exact (directed rounding)",
+  "fixed": "never there",
+  "tests": [
+   "trans_1"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "wire               finex_c = !op_prem && !(zf_q && (op_log || (op_l1p && (xa_q < BIAS + 17'sd64))));",
+    "wire               finex_c = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "log2_of_power_of_two_inexact",
+  "bug": "planted: log2 of a power of two is rounded although it is exact",
+  "fixed": "never there",
+  "tests": [
+   "trans_1"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "zf_q <= (lead_c == 7'd86);",
+    "zf_q <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "log2_below_1_loses_precision",
+  "bug": "planted: just below 1 the logarithm goes through the table and loses its relative precision",
+  "fixed": "never there",
+  "tests": [
+   "trans_1"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "|| (ixb_q[8] && (ex_q == -17'sd1));",
     ";"
+   ]
+  ]
+ },
+ {
+  "name": "fpatan_quotient_above_1",
+  "bug": "planted: equal exponents, divisor and dividend are not exchanged",
+  "fixed": "never there",
+  "tests": [
+   "trans_1",
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "swap_q <= dab_c[16] || ((dab_c == 17'sd0) && mgt_c);",
+    "swap_q <= dab_c[16];"
+   ]
+  ]
+ },
+ {
+  "name": "trans_product_constant",
+  "bug": "planted: one bit of the sign constant of the wide multiplier",
+  "fixed": "never there",
+  "tests": [
+   "trans_1",
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "45'h1ff",
+    "45'h1fe"
+   ]
+  ]
+ },
+ {
+  "name": "trans_leading_zeros_group",
+  "bug": "planted: the zero counter skips the last four bits of each group",
+  "fixed": "never there",
+  "tests": [
+   "trans_1"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "k = !z[3] ? 2'd0 : !z[2] ? 2'd1 : !z[1] ? 2'd2 : 2'd3;",
+    "k = !z[3] ? 2'd0 : !z[2] ? 2'd1 : 2'd2;"
+   ]
+  ]
+ },
+ {
+  "name": "trans_denormal_result_sticky",
+  "bug": "planted: a denormal result forgets bits that are shifted out",
+  "fixed": "never there",
+  "tests": [
+   "trans_1"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "rnd_grs_out[1] || rnd_grs_out[0]};",
+    "rnd_grs_out[1]};"
+   ]
+  ]
+ },
+ {
+  "name": "trans_unnormal_is_a_number",
+  "bug": "v6.4 to int32: an exponent without leading one was computed as a number instead of an invalid operation",
+  "fixed": "the unit with tables and multiplier",
+  "tests": [
+   "trans_1"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "a_bad  = !a_e0 && !rem_q[63],",
+    "a_bad  = a_max && !rem_q[63],"
+   ]
+  ]
+ },
+ {
+  "name": "fprem1_loses_a_bit",
+  "bug": "v6.4 to s28: FPREM1 of a dividend between half and one divisor lost its lowest bit",
+  "fixed": "this commit",
+  "tests": [
+   "trans_1",
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "2'd2:    opa_q <= {1'b0, rem_q[63:0], 14'd0};",
+    "2'd2:    opa_q <= {1'b0, rem_q[63:1], 15'd0};"
+   ]
+  ]
+ },
+ {
+  "name": "fprem1_tie_always_up",
+  "bug": "planted: FPREM1 rounds a tie up instead of to even",
+  "fixed": "never there",
+  "tests": [
+   "trans_1",
+   "test_x87_trans"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "&& rq_q[0]));",
+    "));"
+   ]
+  ]
+ },
+ {
+  "name": "fprem_partial_step_leaves_quotient_bits",
+  "bug": "v6.4: a partial step of FPREM took 63 off the difference of the exponents; with a rest of 1 or 2 the three quotient bits of the last step were wrong (argument reduction of old run-time libraries)",
+  "fixed": "int32",
+  "tests": [
+   "trans_1",
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_trans.sv",
+    "{2'b01, dab_c[4:0]}",
+    "7'd63"
    ]
   ]
  }

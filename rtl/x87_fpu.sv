@@ -650,7 +650,7 @@ module x87_fpu (
   wire                   is_p1_misc_req  = req1_valid && (req1_op == UOP_FP_MISC) && !req1_cc[3] && !req1_cc[2];
   wire                   is_p1_trans_req = req1_valid && (req1_op == UOP_FP_MISC) && req1_cc[3];
 
-  // Shared Full x87 Remainder & Transcendental Sub-Engine (0 DSPs, <=0.5 ULP64!)
+  // Remainder and transcendental instructions (x87_trans.sv: 15 DSP blocks, 12 block RAMs; less than 0.51 units in the last place of 64 bits after the rounding)
   // v6.4: shares DS_ROUND round_ext80() with FDIV/FSQRT (-450 LUTs!)
   logic        trans_done, trans_need_rnd, trans_rnd_sgn;
   logic [79:0] trans_res;

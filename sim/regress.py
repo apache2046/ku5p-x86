@@ -21,6 +21,8 @@ ME = os.path.abspath(__file__)
 SILICON = os.environ.get('SILICON386', '/Volumes/ext_data/github/XCKU5P/x86_graphics_reference_library/verification/80386-silicon/v1_ex_real_mode')      # (20 files; all 941: github.com/SingleStepTests/80386)
 CACHES = ['rtl/l1i_cache.sv', 'rtl/l1d_cache.sv', 'rtl/l2_uram_cache.sv', 'sim/ut/caches_wrap.sv', 'sim/ut/caches.cpp']
 MULDIV = ['rtl/x86_k62_pkg.sv', 'rtl/int_muldiv.sv', 'sim/ut/muldiv_wrap.sv', 'sim/ut/muldiv.cpp']
+TRANS = ['rtl/x87_trans_rom.sv', 'rtl/x87_trans.sv', 'sim/ut/trans_wrap.sv', 'sim/ut/trans.cpp']
+RANDOM = ('--x-assign', 'unique', '--x-initial', 'unique')           # registers without reset start with random values
 
 
 def python():
@@ -78,6 +80,8 @@ def tasks(tier, py, tb, seed, jobs):
     exe = f'{SIM}/obj_caches/caches'
     for s in range(1, (33 if full else 9)): T.append(('module', f'caches_{s}', [exe, '6000000' if full else '1500000', str(seed + s)], 'caches: lost stores, stale instruction lines, hangs'))
     for s in range(1, 3): T.append(('module', f'muldiv_{s}', [f'{SIM}/obj_muldiv/muldiv', '20000000' if full else '1000000', str(seed + s)], 'DIV/IDIV: quotient, remainder, #DE with operands of every size'))
+    for s in range(1, 4 if full else 3): T.append(('module', f'trans_{s}', [f'{SIM}/obj_trans/trans', '1000000' if full else '60000', str(seed + s)], 'sine, cosine, arc tangent, logarithm, 2^x - 1, remainder against exact values: every operand region, pairs, aborts'))
+    if os.path.exists(ROOT + '/tools/x87_trans_gen.py'): T.append(('module', 'x87_trans_rom', [py, '-B', ROOT + '/tools/x87_trans_gen.py', '--compare', '--check', '400' if full else '40', '--seed', str(seed)], 'tables and microprograms are those of the generator'))
     for n in ('int_alu', 'uop_dec', 'x87_expand', 'x87_rem'): T.append(('module', 'eq_' + n, [py, '-B', SIM + '/ut/eq.py', n, '--jobs', '2'], 'function unchanged since the verified version'))
     for f in ('ut0_vivado_synth_safety_lint', 'ut1_len_dec', 'ut2_ddr4_bridge', 'ut2b_l2_ddr4_pipe', 'ut4_hdmi_av', 'ut5_server', 'ut5b_pcf8563_rtc', 'ut5c_ata_ide', 'ut5d_atapi'): T.append(('module', f, me + ['func', 'run_ut_suite', f], ''))
     T.append(('module', 'win_post', ['make', '-C', ROOT, 'win-post'], 'posted writes into the window at A0000h in every mode: order, banks, planes'))
@@ -115,7 +119,7 @@ def tasks(tier, py, tb, seed, jobs):
 def soc_tasks(py):
     me = [py, '-B', ME, '--one']
     T = [('soc', os.path.basename(f)[:-3], me + ['soc', f], '') for f in ('sim/test_soc_m2.py', 'sim/test_pc_chipset_std.py', 'sim/test_ide_win98.py', 'sim/test_cdrom_soc.py', 'sim/test_vesa_modes.py')]
-    T += [('soc', n, ['make', '-C', ROOT, n], '') for n in ('s3-crtc', 's3-model', 's3-big', 'vid-port', 's3-accel-cmp', 'trans-cmp')]
+    T += [('soc', n, ['make', '-C', ROOT, n], '') for n in ('s3-crtc', 's3-model', 's3-big', 'vid-port', 's3-accel-cmp')]
     T.append(('soc', 'vgawr', [py, '-B', SIM + '/soc_vgawr.py', '--check'], 'clocks for each write into the window at A0000h'))
     T.append(('soc', 'rep_io_soc', [py, '-B', SIM + '/soc_rep_io.py', '--check'], 'clocks for each element of REP INS / OUTS at the port of the disk controller'))
     T.append(('soc', 'gate_s3_accel', [py, '-B', SIM + '/ut/gate.py', 's3_accel'], 'synthesis that changes the function (DSP cascade with a constant -1, bitstream s13)'))
@@ -152,6 +156,7 @@ def build(py, tb, jobs, soc=False):
     if tb == SIM + '/tb_k62' and newer(tb, R + [SIM + '/tb_k62.cpp', SIM + '/lfb_card.h', SIM + '/rep_io_port.h']): B.append(['make', 'build'])
     if newer(SIM + '/obj_caches/caches', [ROOT + '/' + f for f in CACHES]): os.makedirs(SIM + '/obj_caches', exist_ok=True); B.append(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'))
     if newer(SIM + '/obj_muldiv/muldiv', [ROOT + '/' + f for f in MULDIV]): os.makedirs(SIM + '/obj_muldiv', exist_ok=True); B.append(verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'))
+    if newer(SIM + '/obj_trans/trans', [ROOT + '/' + f for f in TRANS + ['sim/ut/trans_hard.h']]): os.makedirs(SIM + '/obj_trans', exist_ok=True); B.append(verilate('trans_wrap', TRANS, 'trans', 'sim/obj_trans', RANDOM))
     if soc: B.append(['make', 'soc-build', 'SOC_VFLAGS=-GS3_MB=4'])
     with cf.ThreadPoolExecutor(2) as ex:
         for c, r in zip(B, ex.map(lambda c: subprocess.run(c, cwd=ROOT, capture_output=True, text=True), B)):
@@ -179,7 +184,8 @@ def mutants(py, only, jobs, seed):
             r = subprocess.CompletedProcess([], 0, '', '')
             if any(n.startswith('caches') for n in m['tests']): r = subprocess.run(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), cwd=D, capture_output=True, text=True)
             if any(n.startswith('muldiv') for n in m['tests']): r = subprocess.run(verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'), cwd=D, capture_output=True, text=True)
-            if not all(re.match('caches|muldiv|win_post|s3_model|vid_scaler|s3_cursor|link|vhid|ut5d_atapi', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
+            if any(n.startswith('trans_') for n in m['tests']): r = subprocess.run(verilate('trans_wrap', TRANS, 'trans', 'sim/obj_trans', RANDOM), cwd=D, capture_output=True, text=True)
+            if r.returncode == 0 and not all(re.match('caches|muldiv|trans_|win_post|s3_model|vid_scaler|s3_cursor|link|vhid|ut5d_atapi', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
             if r.returncode: return m, None, 'build: ' + (r.stdout + r.stderr)[-400:], time.time() - t0
             found = []
             for n in m['tests']:
