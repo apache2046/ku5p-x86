@@ -7,8 +7,10 @@
 //              Header, words of 32 bits, little-endian: 0, 1 "KU5CARD1"  2 [15:0] version 1, [31:16] number of disks (1 .. 16)  3 [7:0] disk that starts by itself,
 //              [15:8] seconds the menu waits (0: no menu), [16] do not wait for a host  4 serial number  5 menu_len  8 + 7n .. 14 + 7n: disk n: name (16 bytes), first
 //              sector, sectors, 0  127: makes the sum of all words 0. A disk has an even number of sectors, 1792 MB at most (see keep in ku5_store.sv).
-//   Source     A host that has a disk wins as long as nobody has used a disk of the card: neither chosen one in the menu nor read a sector of it. Without a menu the
-//              card waits CLAIM clocks for the host. Packets of a host for its own disk are dropped while the card is in use; keyboard, mouse, console, CD-ROM drive go on.
+//   Source     A host that has a disk wins as long as no person has chosen (a key in the menu, JTAG): while the menu is there, and when a disk of the card has started by
+//              itself, for TAKE clocks from the beginning (the network needs about 13 s after the FPGA has been loaded, the menu does not wait that long). Then the PC is
+//              reset. Later the card keeps the PC. Without a menu the card waits CLAIM clocks for the host. Packets of a host for its own disk are dropped while the card
+//              is in use; keyboard, mouse, console, CD-ROM drive go on.
 //   Menu       The first sectors of the card are a disk, too: the PC starts from it and runs the program there. It says which disk it wants (pick, port EAh of the PC,
 //              which exists only as long as the menu is the disk), the PC is reset (hold) and starts from that disk. To the menu again: reset key of the board.
 //   Card out   The PC goes on with the sectors it has, for others it waits. Only the same card (identification, serial number) is taken again.
@@ -18,6 +20,7 @@ module ku5_card #(
   parameter int SLOW = 640, T_PWR = 300_000, T_OCR = 300_000_000, T_DAT = 62_500_000, T_POLL = 100_000_000, T_CD = 4_000_000,             // sd_reader
   parameter int CLAIM = 1_500_000_000,               // 6 s
   parameter int ALIVE = 1_000_000_000,               // 4 s without a word from the host: it is gone
+  parameter logic [33:0] TAKE = 34'd7_500_000_000,   // 30 s: so long a host can take over from a disk that has started by itself
   parameter int AHEAD = 512,                         // KB read behind a sector that was wanted
   parameter int TRIES = 12
 ) (
@@ -41,7 +44,7 @@ module ku5_card #(
   output logic         menu_on, refused, output logic [3:0] show,                                   // the menu is its disk; the last choice was no good; the disk that is marked
   output logic         cd_on,                        // there is a CD-ROM drive
   input  logic         pc_rst_a, key_a,              // levels: the PC is in reset; the key for the menu is pressed
-  input  logic         bm_tog, input logic [7:0] bm_d,                                              // what the menu says: Axh start disk x, 0xh disk x is marked
+  input  logic         bm_tog, input logic [7:0] bm_d,                                              // what the menu says: Axh start disk x, 0xh disk x is marked, C0h somebody has pressed a key
   input  logic         ct_tog, input logic [15:0] ct_d,                                             // JTAG: [3:0] disk [4] start it [5] the menu again [6] no disks of a host [7] no card
                                                                                                     //   [8] 25 MHz at most [9] sampling time [13:10] this one
   output logic [127:0] st
@@ -50,7 +53,8 @@ module ku5_card #(
   localparam logic [4:0]  MENU = 5'd16;
   typedef enum logic [1:0] { NONE, NET, CARD } src_t;
   src_t         src;
-  logic         used;                                // the card's disk has been chosen or read: no host can take over
+  logic         used;                                // the card's disk has been chosen or read
+  logic         person, young; logic [33:0] t_tk;    // somebody has chosen: no host can take over; TAKE is not over
   logic [4:0]   sel;
   assign keep = (src == CARD);
   assign menu_on = (src == CARD) && (sel == MENU) && !stop_pc;
@@ -126,7 +130,7 @@ module ku5_card #(
   assign cd_on  = (src == CARD) ? net_cd : s_cd_on;
   wire          mine = (s_tx_kind == 2'd0) && !s_tx_lba[27] && keep;
   assign n_tx_push = s_tx_push && !mine;
-  wire          may_take = !ct[6] && !pick && (src == NONE || (src == CARD && (!used || ct[7])));
+  wire          may_take = !ct[6] && !pick && (src == NONE || (src == CARD && (ct[7] || (!person && (!used || young)))));
 
   always_ff @(posedge clk) begin
     n_rx_pop <= 1'b0; take <= 1'b0; n_zero <= (n_rx_lba == 28'd0);
@@ -174,6 +178,7 @@ module ku5_card #(
   always_ff @(posedge clk) begin
     r_go <= 1'b0; r_stop <= 1'b0; w_bad <= 1'b0; k <= (k == 4'd0) ? 4'd0 : k - 4'd1;
     claim_0 <= (t_cl == 31'd0); if (t_cl != 31'd0) t_cl <= t_cl - 31'd1;
+    young <= (t_tk != 34'd0); if (t_tk != 34'd0) t_tk <= t_tk - 34'd1;
     full <= (fill >= len); dn_ra <= (c == C_STREAM) ? pos[21:7] : fill[21:7]; dn_we <= 1'b0;
     if (!dn_clr[15]) begin dn_we <= 1'b1; dn_d <= 1'b0; dn_wa <= dn_clr[14:0]; dn_clr <= dn_clr + 16'd1; end
     // what the store wants
@@ -196,9 +201,12 @@ module ku5_card #(
     if (bm_new && menu_on) begin
       if (bm_d[7:4] == 4'hA) begin pick <= 1'b1; pick_n <= {1'b0, bm_d[3:0]}; refused <= 1'b0; end
       if (bm_d[7:4] == 4'h0) show <= bm_d[3:0];
+      if (bm_d[7:4] == 4'hC) person <= 1'b1;
     end
-    if (ct_new && (ct[4] || ct[5])) begin pick <= 1'b1; pick_n <= ct[5] ? MENU : {1'b0, ct[3:0]}; refused <= 1'b0; if (src == NET) begin src <= NONE; c <= C_OFF; end end
+    if (ct_new && (ct[4] || ct[5])) begin person <= 1'b1; pick <= 1'b1; pick_n <= ct[5] ? MENU : {1'b0, ct[3:0]}; refused <= 1'b0; if (src == NET) begin src <= NONE; c <= C_OFF; end end
     if (src == CARD && sel != MENU && !stop_pc && s_req) used <= 1'b1;
+
+    if (ct[7]) pick <= 1'b0;                         // (the card is forbidden: a choice would wait for it for ever, and no host could take over)
 
     if (w_v && h_on && first && w_a == 7'd3) tsel <= (w_d[15:8] != 8'd0 || ky_s[2]) ? MENU : {1'b0, w_d[3:0]};
     beat <= beat + 28'd1;
@@ -257,18 +265,18 @@ module ku5_card #(
     if (!r_ready && (c == C_HEAD || c == C_HEAD2 || c == C_CHECK || c == C_WAIT || c == C_ALIEN || c == C_RUN || c == C_GO || c == C_STREAM || c == C_STOP)) c <= C_OFF;      // the card is out, or begins again
     if (take) begin                                  // the host has the disk from now on
       if (src == CARD) begin stop_pc <= 1'b1; k <= 4'd15; c <= C_READY; end else c <= C_NET;
-      src <= NET; pv <= '0; wp <= 1'b0; rp <= 1'b0; inf_v <= 1'b0; want_v <= 1'b0; pick <= 1'b0; used <= 1'b0;
+      src <= NET; pv <= '0; wp <= 1'b0; rp <= 1'b0; inf_v <= 1'b0; want_v <= 1'b0; pick <= 1'b0; used <= 1'b0; person <= 1'b0;
     end
     if (src == NET && a == A_NET && c == C_READY) k <= 4'd15;        // (its announcement is still on the way to the store)
     if (src != NONE || (r_tried && !r_ready) || c == C_ALIEN || ct[7]) early <= 1'b0;
     if (rst) begin
       src <= NONE; c <= C_OFF; stop_pc <= 1'b0; early <= 1'b1; pick <= 1'b0; wrong <= 1'b0; refused <= 1'b0; used <= 1'b0; sel <= MENU; tsel <= MENU; show <= '0; pv <= '0; wp <= 1'b0; rp <= 1'b0; inf_v <= 1'b0; want_v <= 1'b0; h_on <= 1'b0; first <= 1'b1;
-      t_cl <= 31'(CLAIM); gen <= '0; k <= '0; beat <= '0; want <= '0; dn_clr <= 16'h8000; clean <= 1'b0; pos <= '0; fill <= '0; len <= '0; nf <= '0; exc <= 1'b0; left <= '0; chk <= '0; n_skip <= '0; n_want <= '0; my_cid <= '0; my_ser <= '0; r_go <= 1'b0; id <= '0; start <= '0;
+      t_cl <= 31'(CLAIM); t_tk <= TAKE; young <= 1'b1; person <= 1'b0; gen <= '0; k <= '0; beat <= '0; want <= '0; dn_clr <= 16'h8000; clean <= 1'b0; pos <= '0; fill <= '0; len <= '0; nf <= '0; exc <= 1'b0; left <= '0; chk <= '0; n_skip <= '0; n_want <= '0; my_cid <= '0; my_ser <= '0; r_go <= 1'b0; id <= '0; start <= '0;
     end
   end
   always_ff @(posedge clk) begin hold <= rst || early || stop_pc; up <= (src == CARD) && !stop_pc && !rst; end
 
   // word 0: [1:0] source (0 none, 1 host, 2 card) [2] used [7:3] disk (16: menu) [11:8] step [12] refused [13] another card [14] everything is in the memory [15] waits for a sector
-  //         [16] card ready [17] tried [18] 50 MHz [19] block addresses [21:20] way [22] switch says: a card [31:24] last error; 1 errors, sectors left out; 2 sectors in turn that are there; 3 wanted, serial number
-  assign st = {h_ser[15:0], n_want, 4'd0, fill, n_skip, r_err, r_why, 1'b0, !sd_cd_n, r_way, r_hc, r_hs, r_tried, r_ready, want_v, full, wrong, refused, c, sel, used, src};
+  //         [16] card ready [17] tried [18] 50 MHz [19] block addresses [21:20] way [22] switch says: a card [23] a person has chosen [31:24] last error; 1 errors, sectors left out; 2 sectors in turn that are there; 3 wanted, serial number
+  assign st = {h_ser[15:0], n_want, 4'd0, fill, n_skip, r_err, r_why, person, !sd_cd_n, r_way, r_hc, r_hs, r_tried, r_ready, want_v, full, wrong, refused, c, sel, used, src};
 endmodule

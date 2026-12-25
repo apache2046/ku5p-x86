@@ -619,6 +619,7 @@ def decode_card(st: list[int]) -> str:
     s = f"The disk comes from {src}"
     if a & 3 == 2:
         s += ": the menu" if disk == 16 else f": disk {disk + 1}" + ("" if bit(2) else " (not used yet)")
+        s += ", chosen by a person" if bit(23) else ", nobody has pressed a key: a host with a disk can take over in the menu, and for 30 s after power on"
     s += "\nCard: " + ("none" if not bit(22) and not bit(16) else "in the slot")
     if bit(16):
         s += f", ready, {'50' if bit(18) else '25'} MHz, sampling choice {a >> 20 & 3}, {'SDHC/SDXC' if bit(19) else 'SDSC'}, serial number of the image ..{d >> 16:04x}"

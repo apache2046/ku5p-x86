@@ -38,6 +38,7 @@ r = run('python3', '-B', PROBE, '--ctrl', '1')
 if img: serve(img); time.sleep(2)
 for i in range(4):
     r = run('openFPGALoader', '-c', 'digilent_hs2', bit); print('configured' if 'done 1' in r.stdout + r.stderr else (r.stdout + r.stderr)[-300:]); t0 = time.time(); ok = False
+    run('python3', '-B', PROBE, '--card', 'nocard')     # (a card in the slot of the board is not the disk here; before the next line, as this one ends the reset. Older bitstreams do not know it)
     run('python3', '-B', PROBE, '--ctrl', '1')          # the PC stays in reset until the disk is there. (It used to be reset once more then: if Windows had already begun to load, the next start was one in safe mode, about one in ten)
     time.sleep(3)                      # (the interface notices the loss a little later)
     while time.time() - t0 < 30:
