@@ -11,4 +11,5 @@ while time.time() - t0 < mx:
         a = np.asarray(Image.open('dw.png').convert('RGB')).astype(int)
         if (np.abs(a - [0, 128, 128]).max(2) < 10).mean() > 0.35: time.sleep(5); b.snap('dw.png'); print(f'desktop after {time.time() - t0:.0f} s'); break
     time.sleep(2)
-else: print('no desktop, last screen', s); sys.exit(1)
+else:
+    f = time.strftime('frames/nodesk_%d%H%M%S.png'); os.makedirs('frames', exist_ok=True); b.snap(f); print('no desktop, last screen', s, f); sys.exit(1)          # (the picture stays: a start that failed must be explained)

@@ -1,5 +1,5 @@
 """start.py <bitstream> [--image <img>] [--put <src> <dst on D:>]...: configure the board and boot Windows (it must be shut down, or its disk state is given up).
-With the direct cable the link goes down when the FPGA is configured: wait until it is back with 1000 Mbit/s (configure again otherwise), then reset only the PC.
+With the direct cable the link goes down when the FPGA is configured: the PC waits in reset until it is back with 1000 Mbit/s (configure again otherwise).
 --image: my server serves another image (with a new overlay); --put: files are copied into the image first (a new clone is made of it);
 --fresh: a new clone without earlier changes even without --put; --cd <image, folder or ->: a CD-ROM drive (bitstreams from s31 on);
 --no-desktop: another system than Windows 98: end after the reset (waiting for the teal desktop would configure the FPGA again after 60 s)"""
@@ -36,6 +36,7 @@ def serve(img):
 if img: serve(img); time.sleep(2)
 for i in range(4):
     r = run('openFPGALoader', '-c', 'digilent_hs2', bit); print('configured' if 'done 1' in r.stdout + r.stderr else (r.stdout + r.stderr)[-300:]); t0 = time.time(); ok = False
+    run('python3', '-B', PROBE, '--ctrl', '1')          # the PC stays in reset until the disk is there. (It used to be reset once more then: if Windows had already begun to load, the next start was one in safe mode, about one in ten)
     time.sleep(3)                      # (the interface notices the loss a little later)
     while time.time() - t0 < 30:
         o = run('ifconfig', 'en13').stdout
@@ -45,7 +46,7 @@ for i in range(4):
     print(f'link {"1000 Mbit/s" if ok else o.split("media:")[-1].split(chr(10))[0]} after {time.time() - t0:.0f} s')
     if not ok: continue
     time.sleep(1)
-    print(run('python3', '-B', PROBE, '--soft-reset').stdout.strip()[-80:]); run('python3', '-B', PROBE, '--set-rtc', 'now')
+    run('python3', '-B', PROBE, '--set-rtc', 'now'); run('python3', '-B', PROBE, '--ctrl', '0'); print('the PC starts')
     if not desk: print('reset; its messages are in server_run.log'); break
     r = run('../venv/bin/python', '-B', 'deskwait.py', '60'); print(r.stdout.strip()[-200:])
     if r.returncode == 0: break
