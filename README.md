@@ -14,7 +14,19 @@
 ./ku5 start                   # 启动磁盘和键鼠服务，烧写当前正式版，启动 Windows 98，打开画面窗口
 ./ku5 stop                    # 正常关闭 Windows，停止服务
 ./ku5 start --cd 游戏.iso      # 带一张光盘；运行中 ./ku5 cd 另一张.iso，./ku5 eject
+./ku5 start --image games_c   # 换一张磁盘：lab（默认）、games_a、games_c、apps
 ```
+
+进了 Windows 按 Win+R，输入 `d:\play` 列出这张盘上的游戏，`d:\play 名字` 启动：
+
+| 磁盘 | 上面有什么（`d:\play` 用的名字） |
+|---|---|
+| `lab` | starcraft、redalert、diablo、warcraft、warcraft2、pal、doom、heretic、hexen、strife、quake、quake2 |
+| `games_a` | aoe1、diablo2、worms2、alpha（半人马座阿尔法星）、unreal、fallout、tombraider、tombraider2、tiberian、mdk、baldur |
+| `games_c` | aoe2、diablo2、mdk、baldur、tribes、heroes3、caesar3、hospital、outpost2、halflife、nfs、trucks、gta、duke3d、shadow、derby、war2demo、zsnes，和 `lab` 里除星际以外的 |
+| `apps` | winamp、vdub、second（Second Reality），另有 MPlayer、LAME、Xvid、Crafty、Prime95 等测试程序 |
+
+每张盘第一次用时克隆一份给你（`my_<名字>.img`），改动都在自己的那份里；测试用的原件不变。
 
 `./ku5` 不带参数列出全部命令。画面窗口（KU5View）里 ⌘K 开始或结束用本机键鼠控制板子，⌘G 是游戏模式（锁定指针）。
 位流只写进 FPGA 的 SRAM，断电就没有了；板上闪存从不改动。
