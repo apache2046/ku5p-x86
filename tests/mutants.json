@@ -2726,5 +2726,20 @@
     "      8'd5:  return 16'h0000; "
    ]
   ]
+ },
+ {
+  "name": "x87_two_equal_nans_take_the_first",
+  "bug": "v6.4 to s33: of two NaNs with equal significands and different signs ST(0) was taken, not the positive one",
+  "fixed": "",
+  "tests": [
+   "x87_two_nans_of_equal_size"
+  ],
+  "edits": [
+   [
+    "rtl/x87_fpu.sv",
+    "    return qa[79] ? qb : qa;\n",
+    "    return pref_b ? qb : qa;\n"
+   ]
+  ]
  }
 ]
