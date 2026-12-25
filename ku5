@@ -119,6 +119,9 @@ def start(a):
 def stop():
     if not server(): print('服务没有在运行'); return
     o = run(PY, '-B', 'down.py', 'noexit', cwd=B).stdout.strip(); print(o)
+    if 'safe to turn off' not in o and all('--no-disk' in l for l in server()):
+        for l in server(): subprocess.run(['kill', l.split()[0]])
+        print('盘在 TF 卡上，写入的内容本来就不保留：服务已停止，板子上的系统还开着，可以直接断电'); return
     if 'safe to turn off' not in o: sys.exit('Windows 没有关机（可能有程序开着，或者正在全屏游戏里）。请先退出程序再试；服务保持运行。')
     for l in server(): subprocess.run(['kill', l.split()[0]])
     print('Windows 已关闭，服务已停止')
