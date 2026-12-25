@@ -1,0 +1,478 @@
+[
+ {
+  "group": "StarCraft 1.16.1",
+  "name": "BOTA 大战回放，16 倍速播完（秒）",
+  "v64": 170.1,
+  "s23d": 117.9,
+  "lower": true
+ },
+ {
+  "group": "StarCraft 1.16.1",
+  "name": "LONG 后期回放，16 倍速播完（秒）",
+  "v64": 188.9,
+  "s23d": 137.0,
+  "lower": true
+ },
+ {
+  "group": "StarCraft 1.16.1",
+  "name": "200 对 200 开战前 5 秒（fps，3 次平均）",
+  "v64": 21.3,
+  "s23d": 30.8,
+  "lower": false
+ },
+ {
+  "group": "StarCraft 1.16.1",
+  "name": "200 对 200 前 20 秒（fps，3 次平均）",
+  "v64": 28.3,
+  "s23d": 31.7,
+  "lower": false
+ },
+ {
+  "group": "红警",
+  "name": "大战地图（fps）",
+  "v64": 26.1,
+  "s23d": 35.4,
+  "lower": false
+ },
+ {
+  "group": "Diablo（DevilutionX）",
+  "name": "演示 4,853 帧（秒）",
+  "v64": 576.9,
+  "s23d": 363.4,
+  "lower": true
+ },
+ {
+  "group": "Windows 游戏",
+  "name": "半条命 Uplink 演示，4 遍取最好（秒）",
+  "v64": 26.6,
+  "s23d": 17.8,
+  "lower": true
+ },
+ {
+  "group": "Windows 游戏",
+  "name": "Tribes，3 个窗口平均（fps）",
+  "v64": 12.2,
+  "s23d": 17.7,
+  "lower": false
+ },
+ {
+  "group": "Windows 游戏",
+  "name": "英雄无敌 3（不同画面/秒）",
+  "v64": 20.3,
+  "s23d": 21.8,
+  "lower": false
+ },
+ {
+  "group": "Windows 游戏",
+  "name": "凯撒大帝 3（不同画面/秒）",
+  "v64": 22.8,
+  "s23d": 23.4,
+  "lower": false
+ },
+ {
+  "group": "Windows 游戏",
+  "name": "主题医院（不同画面/秒）",
+  "v64": 31.3,
+  "s23d": 33.5,
+  "lower": false
+ },
+ {
+  "group": "Windows 游戏",
+  "name": "Outpost 2（不同画面/秒）",
+  "v64": 35.2,
+  "s23d": 32.5,
+  "lower": false
+ },
+ {
+  "group": "Windows 游戏",
+  "name": "Need for Speed（不同画面/秒）",
+  "v64": 46.2,
+  "s23d": 47.0,
+  "lower": false
+ },
+ {
+  "group": "Windows 游戏",
+  "name": "怪物卡车 MTM（fps）",
+  "v64": 29.4,
+  "s23d": 39.7,
+  "lower": false
+ },
+ {
+  "group": "Windows 游戏",
+  "name": "Outpost 2 地图滚动速度（小地图像素/秒）",
+  "v64": null,
+  "s23d": 47.1,
+  "lower": false
+ },
+ {
+  "group": "Windows 游戏",
+  "name": "凯撒大帝 3 地图滚动速度（小地图像素/秒）",
+  "v64": null,
+  "s23d": 11.3,
+  "lower": false
+ },
+ {
+  "group": "DOS 游戏",
+  "name": "Doom demo1, fps",
+  "v64": 141.6,
+  "s23d": 210.4,
+  "lower": false
+ },
+ {
+  "group": "DOS 游戏",
+  "name": "Doom demo2, fps",
+  "v64": 143.1,
+  "s23d": 217.6,
+  "lower": false
+ },
+ {
+  "group": "DOS 游戏",
+  "name": "Doom demo3, fps",
+  "v64": 137.6,
+  "s23d": 204.6,
+  "lower": false
+ },
+ {
+  "group": "DOS 游戏",
+  "name": "Heretic demo1, fps",
+  "v64": 176.2,
+  "s23d": 285.3,
+  "lower": false
+ },
+ {
+  "group": "DOS 游戏",
+  "name": "Heretic demo2, fps",
+  "v64": 117.1,
+  "s23d": 182.7,
+  "lower": false
+ },
+ {
+  "group": "DOS 游戏",
+  "name": "Heretic demo3, fps",
+  "v64": 141.5,
+  "s23d": 233.9,
+  "lower": false
+ },
+ {
+  "group": "DOS 游戏",
+  "name": "Hexen demo1, fps",
+  "v64": 190.6,
+  "s23d": 302.1,
+  "lower": false
+ },
+ {
+  "group": "DOS 游戏",
+  "name": "Hexen demo2, fps",
+  "v64": 140.6,
+  "s23d": 223.4,
+  "lower": false
+ },
+ {
+  "group": "DOS 游戏",
+  "name": "Hexen demo3, fps",
+  "v64": 172.7,
+  "s23d": 272.7,
+  "lower": false
+ },
+ {
+  "group": "DOS 游戏",
+  "name": "Strife demo1, fps",
+  "v64": 146.2,
+  "s23d": 210.8,
+  "lower": false
+ },
+ {
+  "group": "DOS 游戏",
+  "name": "Quake demo1, fps",
+  "v64": 58.6,
+  "s23d": 79.4,
+  "lower": false
+ },
+ {
+  "group": "DOS 游戏",
+  "name": "Quake demo2, fps",
+  "v64": 59.7,
+  "s23d": 79.8,
+  "lower": false
+ },
+ {
+  "group": "DOS 游戏",
+  "name": "Quake demo3, fps",
+  "v64": 55.5,
+  "s23d": 74.8,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "WinQuake 320x200 run1, fps",
+  "v64": 64.9,
+  "s23d": 88.6,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "WinQuake 320x200 run2, fps",
+  "v64": 67.8,
+  "s23d": 91.7,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "WinQuake 320x200 run3, fps",
+  "v64": 61.2,
+  "s23d": 82.6,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "WinQuake 640×480 窗口 run1, fps",
+  "v64": 21.9,
+  "s23d": 28.6,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "WinQuake 640×480 窗口 run2, fps",
+  "v64": 25.0,
+  "s23d": 32.3,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "WinQuake 640×480 窗口 run3, fps",
+  "v64": 21.4,
+  "s23d": 27.8,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "Quake II 320x240 run1, fps",
+  "v64": 29.9,
+  "s23d": 41.5,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "Quake II 320x240 run2, fps",
+  "v64": 30.0,
+  "s23d": 41.7,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "Quake II 640x480 run1, fps",
+  "v64": 15.8,
+  "s23d": 21.1,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "Quake II 640x480 run2, fps",
+  "v64": 15.8,
+  "s23d": 21.2,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "7-Zip, MIPS",
+  "v64": 170.0,
+  "s23d": 214.0,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "nbench 整数（旧指数）",
+  "v64": 6.8,
+  "s23d": 8.6,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "nbench 浮点（旧指数）",
+  "v64": 1.4,
+  "s23d": 2.9,
+  "lower": false
+ },
+ {
+  "group": "Windows 程序",
+  "name": "Super PI 16K, s",
+  "v64": 7.9,
+  "s23d": 3.6,
+  "lower": true
+ },
+ {
+  "group": "Windows 程序",
+  "name": "Super PI 128K, s",
+  "v64": 84.3,
+  "s23d": 37.5,
+  "lower": true
+ },
+ {
+  "group": "Windows 程序",
+  "name": "Super PI 512K, s",
+  "v64": "**报错**",
+  "s23d": 204.9,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "compress, s",
+  "v64": 15.3,
+  "s23d": 10.6,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "gcc, s",
+  "v64": 27.8,
+  "s23d": 17.0,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "li, s",
+  "v64": 24.5,
+  "s23d": 17.8,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "ijpeg, s",
+  "v64": 19.1,
+  "s23d": 15.1,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "perl, s",
+  "v64": 18.6,
+  "s23d": 12.0,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "go, s",
+  "v64": 30.2,
+  "s23d": 22.7,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "vortexdb, s",
+  "v64": 41.6,
+  "s23d": 31.8,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "m88ksim, s",
+  "v64": 19.5,
+  "s23d": 16.0,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "swim, s",
+  "v64": 27.2,
+  "s23d": 14.4,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "mgrid, s",
+  "v64": 14.5,
+  "s23d": 11.0,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "applu, s",
+  "v64": 15.4,
+  "s23d": 11.5,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "turb3dft, s",
+  "v64": 20.4,
+  "s23d": 13.7,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "hydro2d, s",
+  "v64": 72.8,
+  "s23d": 45.3,
+  "lower": true
+ },
+ {
+  "group": "SPEC95 类（开源替代，秒）",
+  "name": "tomcatv, s",
+  "v64": 35.5,
+  "s23d": 21.8,
+  "lower": true
+ },
+ {
+  "group": "应用程序",
+  "name": "MPlayer 三项基准（秒）（10 秒一档）",
+  "v64": 100.0,
+  "s23d": 50.0,
+  "lower": true
+ },
+ {
+  "group": "应用程序",
+  "name": "MPlayer 六次解码并校验（秒）（10 秒一档）",
+  "v64": 331.0,
+  "s23d": 231.0,
+  "lower": true
+ },
+ {
+  "group": "应用程序",
+  "name": "Xvid 全部测试（秒）（10 秒一档）",
+  "v64": 271.0,
+  "s23d": 200.0,
+  "lower": true
+ },
+ {
+  "group": "应用程序",
+  "name": "mpeg2dec 三次解码（秒）",
+  "v64": 49.3,
+  "s23d": 29.2,
+  "lower": true
+ },
+ {
+  "group": "应用程序",
+  "name": "LAME 两次编码、一次解码（秒）",
+  "v64": 86.4,
+  "s23d": 49.7,
+  "lower": true
+ },
+ {
+  "group": "应用程序",
+  "name": "Crafty 国际象棋基准（秒）",
+  "v64": 673.6,
+  "s23d": 395.4,
+  "lower": true
+ },
+ {
+  "group": "应用程序",
+  "name": "Winamp 解码 120 秒 MP3（秒）",
+  "v64": 29.0,
+  "s23d": 21.2,
+  "lower": true
+ },
+ {
+  "group": "应用程序",
+  "name": "Prime95 自检和 4 个 LL 测试（秒）（10 秒一档）",
+  "v64": null,
+  "s23d": 391.0,
+  "lower": true
+ },
+ {
+  "group": "应用程序",
+  "name": "VirtualDub 三条滤镜链（秒）（10 秒一档）",
+  "v64": null,
+  "s23d": 60.0,
+  "lower": true
+ }
+]

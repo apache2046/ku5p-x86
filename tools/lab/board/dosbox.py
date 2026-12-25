@@ -9,11 +9,12 @@ def pic(b, f='dosbox_w.png'):
     b.snap(HERE + f); return np.asarray(Image.open(HERE + f).convert('RGB')).astype(int)
 def desktop(a): return a.shape[:2] == (600, 800) and (np.abs(a - np.array([0, 128, 128])).max(axis=2) < 6).mean() > 0.35
 def is_box(a): return a.shape[:2] == (400, 720) or (a.shape[:2] == (600, 800) and 0.15 < (a.sum(axis=2) == 0).mean() < 0.62)
-def open_box(b, tries=6):
+def open_box(b, tries=6, new=False):
+    """new: another box although one is there: after a game that one often has no focus, and keys are lost"""
     for i in range(tries):
         a = pic(b)
-        if is_box(a):
-            if a.shape[:2] == (600, 800): b.click(400, 300); time.sleep(0.4)          # (after a game the window has no focus: keys would be lost)
+        if is_box(a) and not (new and i == 0):
+            if a.shape[:2] == (600, 800) and i == 0: b.click(400, 300); time.sleep(0.4)          # (after a game the window has no focus: keys would be lost; one that was just opened has it)
             b.key('Escape', delay=0.2); b.type('\nd:\ncd \\\ncls\n', 0.03); time.sleep(0.6); return i + 1
         b.key('Escape', delay=0.4); b.key('MetaLeft', 'KeyR', delay=1.2); b.type('command\n', 0.03); time.sleep(3)
     return 0

@@ -1,5 +1,5 @@
 """x87sum.py [n=10000] [tb=<tb_k62>] [board]: checksums over n operations of each kind (tests/dos/x87sum.asm) in the RTL simulator, written to LAB/x87sum_<n>.txt; with 'board' the same program runs in a DOS box
-of Windows on the board, and the sums are compared: a difference is a unit that the synthesis changed, or one that misses its timing"""
+of Windows on the board, and the sums are compared: a difference is a unit that the synthesis changed, or one that misses its timing (start.py <bit> --image img/lab.img --put ../guest/X87SUM.COM X87SUM.COM)"""
 import os, re, struct, subprocess, sys, tempfile, time
 import labpath
 O = dict(a.split('=', 1) for a in sys.argv[1:] if '=' in a); n = int(O.get('n', 10000)); W, L = labpath.W, labpath.LAB; tb = O.get('tb', W + '/.build/wt/int/sim/tb_k62'); ref = f'{L}/x87sum_{n}.txt'; src = W + '/tests/dos/x87sum.asm'
@@ -17,6 +17,7 @@ if 'board' in sys.argv:
     from bd import B
     from gfile import Guest
     b = B(); assert dosbox.open_box(b), 'no DOS box'
+    assert any(x[0] == 'X87SUM.COM' for x in Guest().ls('/')), 'put it on the disk first: start.py ... --put LAB/guest/X87SUM.COM X87SUM.COM'
     b.type('cd \\\ndel x87sum.txt\nx87sum > x87sum.txt\necho end>> x87sum.txt\n', 0.03); t0 = time.time(); t = ''
     while time.time() - t0 < 60 + n // 200:
         time.sleep(2)

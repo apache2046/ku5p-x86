@@ -44,7 +44,7 @@ def load(t):
     for m in re.finditer(r'ERA name=(\w+) ok=(\d) ms=(\d+) crc=(\w+)', rd(f'res64/{t}_era.txt')):
         put('SPEC95-like', f'{m[1]}, s', float(m[3]) / 1000, False)
         if m[2] != '1' or m[4] not in REF.get(m[1], m[4]): WRONG.append(f'{t}: {m[1]} ok={m[2]} checksum {m[4]}, right is {REF[m[1]]}')
-    x = rd(f'res64/{t}_cg.txt'); m = re.findall(r'33[45] frames ([\d.]+) seconds', x)
+    x = rd(f'res64/{t}_cg.txt'); m = re.findall(r'38[23] frames ([\d.]+) seconds', x)
     if m: put('Windows games', 'Half-Life Uplink timedemo (best of 4), s', min(map(float, m)), False)
     m = re.findall(r'tribes window \d: ([\d.]+) fps', x)
     if m: put('Windows games', 'Tribes (mean of 3), fps', sum(map(float, m)) / len(m))
