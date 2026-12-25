@@ -1419,6 +1419,60 @@ def gen_fp_queue(rng, blocks=5):
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Category 18: copies of MMX registers (MOVQ mm, mm), which the renaming does: several registers of the program stand in one physical register, and that comes free with the last of
+# them. Chains and trees of copies, copies onto themselves, of a number that is still on its way, of x87 numbers (done by the system unit), on both sides of branches that nobody can
+# predict; the original or the copy changed at once; more results than there are free registers behind a division. With --sys the interrupt handler also uses the registers itself
+# (FNSAVE, x87 and MMX instructions, FRSTOR). The upper 16 bits of the registers are compared by W47 of test_win98_std.py: Unicorn does not have them.
+# ---------------------------------------------------------------------------
+def gen_mmx_copy(rng, blocks=14):
+    S = SCRATCH_BASE; far = 0x100000; img = S + 0x800; lab = [0]; r = lambda: rng.randrange(8)
+    lines = emit_header(rng) + [f"movq mm{i}, [0x{S + 8 * i:x}]" for i in range(8)]
+    lines += [f"mov dword [0x{S + 0x300:x}], 0x3F800000", "mov esi, 0", f"mov ebx, 0x{rng.getrandbits(32) | 1:08x}", f"mov dword [0x21f00], {rng.randint(6, 14)}", ".loop:"]
+    def cp(a, b): lines.append(f"movq mm{a}, mm{b}" if rng.random() < 0.6 else f"db 0x0f, 0x7f, 0x{0xC0 | b << 3 | a:02x}")
+    def alu(d=None): d = r() if d is None else d; lines.append(rng.choice([f"{rng.choice(MMX_OPS)} mm{d}, mm{r()}"] * 5 + [f"{rng.choice(MMX_OPS)} mm{d}, [0x{S + 8 * rng.randrange(32):x}]", f"{rng.choice(MMX_SH)} mm{d}, {rng.randrange(20)}"]))
+    def copies():
+        k = rng.random(); a = r()
+        if k < 0.35: [cp(r(), r()) for _ in range(rng.randint(1, 4))]
+        elif k < 0.50:
+            for b in rng.sample(range(8), rng.randint(2, 8)): cp(b, a); a = b
+        elif k < 0.65: [cp(b, a) for b in rng.sample(range(8), rng.randint(2, 8))]
+        elif k < 0.70: cp(a, a)
+        elif k < 0.80: b, c = rng.sample(range(8), 2); cp(a, b); cp(b, c); cp(c, a)
+        else: b = r(); cp(b, a); alu(rng.choice([a, b])); alu()
+    def late():
+        if rng.random() < 0.5: lines.extend([f"mov eax, [esi+0x{far:x}]", "add eax, ebx", "add esi, 0x1040", "and esi, 0xFFFFC"])
+        else: lines.extend(["mov eax, ebx"] + ["imul eax, eax, 0x01000193"] * rng.randint(1, 10))
+        a = r(); lines.append(f"movd mm{a}, eax")
+        for b in rng.sample(range(8), rng.randint(1, 5)): cp(b, a); a = rng.choice([a, b])
+        alu(a)
+    def full():
+        lines.extend(["mov eax, ebx", "xor edx, edx", "mov ecx, 3", "div ecx", "xor edx, edx", "div ecx"])
+        for _ in range(rng.randint(56, 80)): cp(r(), r()) if rng.random() < 0.2 else alu()
+    def x87():
+        a, b = rng.sample(range(5, 8), 2)
+        lines.extend([rng.choice(["emms", "fninit"]), "fninit", f"fld dword [0x{S + 0x300:x}]", "fldpi", "fldl2e", rng.choice(["fxch st1", "fxch st2", "fmul st0, st1", "fdiv st1, st0", "fadd st0, st0"])])
+        [cp(rng.randrange(8), rng.choice([a, b])) for _ in range(rng.randint(0, 2))]
+    def other():
+        k = rng.random()
+        if k < 0.35: lines.append(f"movq [0x{S + 0x200 + 8 * rng.randrange(16):x}], mm{r()}")
+        elif k < 0.60: lines.append(f"movq mm{r()}, [0x{S + 8 * rng.randrange(32):x}]")
+        elif k < 0.75: lines.append(f"movd edi, mm{r()}")
+        elif k < 0.90: lines.append(f"movd mm{r()}, {rng.choice(['ebx', 'edi'])}")
+        else: a = r(); lines.append(f"{rng.choice(['pxor', 'pcmpeqd'])} mm{a}, mm{a}")
+    def save(): lines.append(f"%ifdef SYSM\n    fnsave [0x{img:x}]\n    frstor [0x{img:x}]\n%endif")
+    def ops(n): [rng.choices([copies, alu, other, late, x87, full, save], weights=[45, 22, 14, 6, 2, 0.5, 0.7])[0]() for _ in range(n)]
+    for _ in range(blocks):
+        ops(rng.randint(1, 6))
+        if rng.random() < 0.7:
+            l = f".b{lab[0]}"; lab[0] += 1
+            if rng.random() < 0.3: lines += [f"movd eax, mm{r()}", f"test al, {1 << rng.randrange(8)}"]
+            else: lines += ["mov edx, ebx", "shl edx, 13", "xor ebx, edx", "mov edx, ebx", "shr edx, 17", "xor ebx, edx", "mov edx, ebx", "shl edx, 5", "xor ebx, edx", f"test ebx, 0x{1 << rng.randrange(32):x}"]
+            lines.append(f"{rng.choice(['jz', 'jnz'])} near {l}"); ops(rng.randint(1, 5)); lines.append(l + ":")
+    lines += ["dec dword [0x21f00]", "jnz near .loop"] + [f"movq [0x{S + 0x280 + 8 * i:x}], mm{i}" for i in range(8)] + ["emms", "mov eax, 1", "xor ecx, ecx", "xor edx, edx", "xor ebp, ebp"]
+    return "\n".join(lines + emit_epilogue_hash(0xB0))
+
+
 CATEGORIES = {
     "int_alu":         (gen_int_alu,         45),
     "mul_div":         (gen_muldiv,          35),
@@ -1437,6 +1491,7 @@ CATEGORIES = {
     "smc_hot":         (gen_smc_hot,         60),
     "fp_sq_fwd":       (gen_fp_sq_fwd,       200),
     "fp_queue":        (gen_fp_queue,        120),
+    "mmx_copy":        (gen_mmx_copy,        120),
 }
 
 # ---------------------------------------------------------------------------
@@ -1574,6 +1629,18 @@ a_evict:                        ; more pages than the D-TLB has entries; they st
     dec ecx
     jnz .t
 a_none:
+%ifdef FPCTX
+    fnsave [fpctx]
+    fldpi
+    fld1
+    movq mm3, mm7
+    movq mm2, mm3
+    paddd mm1, mm2
+    movq mm5, mm1
+    emms
+    fldpi
+    frstor [fpctx]
+%endif
     mov eax, [rnd]
     shr eax, 24
     or  al, DMIN
@@ -1589,6 +1656,10 @@ align 8
 act: dd a_none, a_evict, a_evict, a_cr3, a_inv, a_evict, a_none, a_evict
 rnd: dd RSEED
 cnt: dd 0
+%ifdef FPCTX
+fpctx: times 112 db 0
+align 8
+%endif
 gdt: dq 0
     dq 0x00CF9A000000FFFF
     dq 0x00CF92000000FFFF
@@ -1602,9 +1673,10 @@ PT  equ 0x701000
 remap:
 """
 
-def sys_shim(seed, irq=True, tf=False):
+def sys_shim(seed, irq=True, tf=False, fp=False):
+    """fp: the interrupt handler uses the x87 / MMX registers itself, between FNSAVE and FRSTOR"""
     rng = random.Random(seed ^ 0x5A5A)
-    head = f"%define RSEED 0x{rng.getrandbits(32) | 1:08x}\n%define DMIN {rng.choice([4, 8, 16, 32, 64]) | (0xC0 if tf else 0)}\n%define IFLAGS {(0x202 if irq else 2) | (0x100 if tf else 0)}\n"
+    head = ("%define FPCTX\n" if fp else "") + f"%define RSEED 0x{rng.getrandbits(32) | 1:08x}\n%define DMIN {rng.choice([4, 8, 16, 32, 64]) | (0xC0 if tf else 0)}\n%define IFLAGS {(0x202 if irq else 2) | (0x100 if tf else 0)}\n"
     m = []
     if rng.random() < 0.75:                                   # scratch and stack pages anywhere in physical memory
         phys = rng.sample(range(0x900, 0x1000), 18)
@@ -1651,7 +1723,7 @@ def run_one(cat, seed, asm_text, ddr_lat=5, verbose_fail=True, sysmode=False, sh
         if sysmode:
             shim_f, prog_f = os.path.join(td, "shim"), os.path.join(td, "prog")
             assert asm_text.rstrip().endswith("hlt")
-            for f, s in ((shim_f, shell or sys_shim(seed, cat != "tlb_ways" or seed % 2 == 0, tf=sysmode == 'tf')), (prog_f, asm_text.rstrip()[:-3] + "cli\nout 0xF4, al\nhlt\n")):
+            for f, s in ((shim_f, shell or sys_shim(seed, cat != "tlb_ways" or seed % 2 == 0, tf=sysmode == 'tf', fp=cat == "mmx_copy" and seed % 3 != 0)), (prog_f, asm_text.rstrip()[:-3] + "cli\nout 0xF4, al\nhlt\n")):
                 open(f + ".asm", "w").write(s)
                 p = subprocess.run(["nasm", "-f", "bin", f + ".asm", "-o", f + ".bin"], capture_output=True, text=True)
                 if p.returncode != 0:
