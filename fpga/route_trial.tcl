@@ -6,6 +6,9 @@ source closing_lib.tcl
 puts ">>> [clock format [clock seconds]] route_design (Explore) of $::env(IN_DCP), WNS=[wns_now]..."
 route_design -directive Explore
 write_checkpoint -force "${outdir}/post_route.dcp"
-set r [close_timing 6]
+# Designs with soc/konst.sv (s33 on): a few rounds, then the clock follows the result (soc_clock.tcl); older ones have to meet the clock they were made for
+set konst [llength [get_cells -quiet -hier -filter {NAME =~ *u_k_rate}]]
+set r [close_timing [expr {$konst ? 3 : 6}]]
 write_checkpoint -force "${outdir}/post_route.dcp"
+if {$konst} { source soc_clock.tcl; best_soc_clock; write_checkpoint -force "${outdir}/post_route.dcp" }
 source finish.tcl
