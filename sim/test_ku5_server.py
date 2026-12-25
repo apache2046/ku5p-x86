@@ -143,7 +143,7 @@ class Fpga:
 
 
 def start(img, *a, wait=True, logo=False, program=None, **k):
-    p = subprocess.Popen([sys.executable, '-B', program or SERVER, '--disk', img, '--bind', '127.0.0.1', '--port', str(P), '--fpga-ip', '127.0.0.1', '--fpga-port', str(P + 1), '--web-port', str(W), '--view-port', str(V), *([] if logo else ['--logo']), *a],
+    p = subprocess.Popen([sys.executable, '-B', program or SERVER, *(['--disk', img] if img else ['--no-disk']), '--bind', '127.0.0.1', '--port', str(P), '--fpga-ip', '127.0.0.1', '--fpga-port', str(P + 1), '--web-port', str(W), '--view-port', str(V), *([] if logo else ['--logo']), *a],
                          **{**dict(stdout=subprocess.DEVNULL, stderr=open(T + '/log', 'a')), **k}); L.append(p); e = time.monotonic() + 15
     while wait and p.poll() is None and time.monotonic() < e:
         try: web('/stat'); break
@@ -358,6 +358,35 @@ def cdrom():
     with open(T + '/big.img', 'wb') as f: f.truncate(65 << 30)
     for x in ([a, '--cd', T + '/none.iso'], [T + '/big.img', '--cd', '-']): p = start(*x, wait=False); assert p.wait(5), x; L.remove(p)
     F.k.close(); print('PASS CD-ROM drive: there or not, disc in and out by hand and by the PC, state, log, wrong and foreign requests, 250 random commands, a folder')
+
+
+class Slot(Fpga):
+    """the FPGA with a card in its slot (soc/net/ku5_card.sv): the disk is the card's, a host without a disk does not change that. No writes go to the host"""
+    def reset(s): super().reset(); s.id, s.size = 0x20261224, 3670016; s.told = []; s.strange = 0
+
+    def hear(s, d):
+        m, ty, sub, seq, lba, fl = H.unpack_from(d)
+        if ty == 5: s.told.append((lba, fl)); s.cd_on = sub & 1; return
+        s.strange += ty == 7 or ty == 6 and lba < CD; super().hear(d)
+
+
+def without():
+    """--no-disk: the PC has its disk from the card. The server says 0 sectors, number 0, sends no sector of a disk and confirms nothing; keys, mouse, texts, state and CD-ROM drive as always; also when the FPGA has no disk at all.
+    A server with a disk says it when the PC runs from the card"""
+    A = disc('w.iso', 700, 5); before = set(os.listdir(T))
+    for K in (Slot, Fpga):
+        F = K(P); p = start(None, '--cd', A, cwd=T); F.poll(0.6); assert p.poll() is None; told = F.told if type(F) is Slot else [(F.size, F.id)]; assert told and set(told) == {(0, 0)} and F.cd_on == 1, told
+        F.input = []; meanwhile(F, web, '/type', {'text': 'Hello', 'delay': 0.002}); view(k := socket.socket(socket.AF_INET, socket.SOCK_DGRAM), dx=3, dy=0, b=1); view(k, dx=0, dy=0, b=0); F.poll(0.3); k.close(); assert typed(keys(F)) == ('Hello', set()) and 1 in buttons(F) and buttons(F)[-1] == 0, (typed(keys(F)), buttons(F))
+        if type(F) is Slot:                                                                # (without any disk the FPGA does not show the PC a CD-ROM drive either)
+            ready(F)
+            for b, n in ((20, 8), (400, 32), (690, 10)): q, d = F.cd(*READ(b, n)); assert q[0] == 0 and d == blocks(5, b, n), (b, q)
+        assert json.loads(meanwhile(F, web, '/state'))['cd']['disc'] == A; assert meanwhile(F, web, '/disk?lba=0&n=2') == bytes(1024); t = time.monotonic(); stop(p); assert time.monotonic() - t < 3, 'the server waits for writes that never come'
+        assert type(F) is Fpga or F.strange == 0, f'{F.strange} packets about a disk'; F.k.close()
+    a = T + '/w.img'; image(a, 8, 22); n = os.path.getsize(T + '/log'); F = Slot(P); p = start(a); F.poll(1.5); log = lambda: open(T + '/log').read()[n:]; assert 'from the card' not in log(); F.poll(2.5); assert log().count('The PC runs from the card') == 1; F.poll(1.0); assert log().count('from the card') == 1 and F.told[-1] == (16384, F.told[-1][1]) and F.strange == 0; stop(p); F.k.close()
+    for x in ('w.img', 'w.cow', 'w.cow.id', 'ku5.hot'): os.path.exists(T + '/' + x) and os.unlink(T + '/' + x)
+    assert set(os.listdir(T)) - before <= {'log'}, set(os.listdir(T)) - before
+    for x in ([], ['--disk', A, '--no-disk']): assert subprocess.run([sys.executable, '-B', SERVER, *x], capture_output=True).returncode == 2, x
+    print('PASS --no-disk: the disk stays the card\'s; keys, mouse, state, CD-ROM drive')
 
 
 def discs():
@@ -963,7 +992,7 @@ def onward():
     print(f'PASS reading on and on over a slow line: {A[0]:.2f} pieces sent for each one read, {4 / A[1]:.1f} of {1e-3 / F.line:.1f} MB/s; two files {B[0]:.2f}; 2 % loss {C[0]:.2f}, {2 / C[1]:.1f} MB/s'); stop(p)
 
 
-PARTS = [basic, cdrom, discs, displaced, slow, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, onward, asking, looks, aside, sticks, strangers, page, pointer, owner, older, chaos]
+PARTS = [basic, cdrom, without, discs, displaced, slow, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, onward, asking, looks, aside, sticks, strangers, page, pointer, owner, older, chaos]
 
 
 def together():

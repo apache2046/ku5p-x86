@@ -8,6 +8,9 @@ Disk      The image file is only read. Sectors the PC writes go into the .cow fi
           was not confirmed comes. The FPGA keeps 1.75 GB of sectors in its memory; this program decides what is there: the sector the PC waits for
           first, then what follows it (--ahead), then everything that was wanted in earlier runs (the .hot file), then all files of the image, boot
           partition first. After that the PC never waits for the network. Written sectors are confirmed in the background.
+          --no-disk instead of --disk: the PC has its disk from the microSD card in the slot of the board (soc/net/ku5_card.sv, tools/mkcard.py);
+          keyboard, mouse, console, CD-ROM drive and everything below work as always. A server with --disk that runs when the PC is switched on takes
+          the place of the card.
 Input     Key bytes and mouse movement in numbered packets, sent again until the FPGA has taken them: nothing is lost, nothing comes twice.
 CD-ROM    With --cd the PC has a CD-ROM drive (what its commands mean: ku5_atapi.py): ISO, BIN, CUE, or a folder of this computer. The disc is changed at
           any time:  curl -d '{"insert":"/path/of/game.iso"}' http://127.0.0.1:8652/cd   or  '{"eject":true}'; without -d: what is in it. The PC looks for
@@ -129,6 +132,16 @@ def alone(path):
         if x.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK): say(f'[DISK] {path}: no locks here, take care that there is only one server'); return f
         os.close(f); raise
     return f
+
+
+class NoDisk:
+    """the PC has its disk from somewhere else. The FPGA is told 0 sectors with the number 0; it never asks for one then"""
+    size = id = n = 0; log = path = cow = None
+    def read(s, lba, n): return bytes(512 * n)
+    def write(s, lba, d): pass
+    def flush(s): return True
+    def files(s): return iter(())
+    def close(s): pass
 
 
 class Disk:
@@ -388,6 +401,7 @@ class Link:
         # input: key bytes, mouse events [dx, dy, dz, buttons, may be added to, in steps]; the packet on its way (number, data, time); when the next step of a movement is due
         s.keys = bytearray(); s.mouse = collections.deque(); s.t_step = 0.0; s.air = None; s.in_no = None; s.btn = 0; s.in_ev = threading.Condition(s.lock); s.look = Look(s)
         s.cd = None                                                                        # the CD-ROM drive, if the PC has one
+        s.t_card = None                                                                    # since when the PC has its disk from the card in the slot, although this program has one
         s.n_view = 0; s.t_v1 = 0.0                                                         # changes when the pointer of the PC may be somewhere else: another picture size, the mouse driver begins or ends, a new start
 
     def claim(s, b, rep):
@@ -558,6 +572,9 @@ class Link:
         new = bool(o) and (any(n[k] < o[k] for k in ('piece', 'rd', 'wr', 'miss')) or c16(seq - o['seq']) < 0)               # configured again
         if new or o and n['id'] != o['id']: s.again()
         if new or o and any(n[k] != o[k] for k in ('w', 'h')) or o and (n['fl'] ^ o['fl']) & 2: s.n_view += 1
+        if not s.disk.id or not n['id'] or n['id'] & 1: s.t_card = None                    # (the numbers of the card's disks are even, those of a host odd)
+        elif s.t_card is None: s.t_card = now
+        elif 3 < now - s.t_card < 1e9: s.t_card = -1e10; say('[DISK] The PC runs from the card in the slot of the board, not from this disk. To change that: python3 tools/ku5_jtag_probe.py --card nocard (what the PC has written is gone then)')
         if n['id'] == s.disk.id:
             if s.next is None: s.next = s.tail = n['tail']                                  # (its numbers begin anywhere)
             if s.n_seen is None: s.n_sent = n['piece']; s.t_link = now
@@ -980,7 +997,7 @@ def web(pc, port, wait=20):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); a = ap.add_argument
-    a('--disk', required=True, help='raw image of the disk (never written)'); a('--cow', help='file for the changed sectors (default: image name with .cow)'); a('--bind', default='0.0.0.0'); a('--fpga-ip', default='10.10.23.246'); a('--port', type=int, default=PORT); a('--fpga-port', type=int)
+    x = ap.add_mutually_exclusive_group(required=True); x.add_argument('--disk', help='raw image of the disk (never written)'); x.add_argument('--no-disk', action='store_true', help='the PC has its disk from the card in the slot of the board'); a('--cow', help='file for the changed sectors (default: image name with .cow)'); a('--bind', default='0.0.0.0'); a('--fpga-ip', default='10.10.23.246'); a('--port', type=int, default=PORT); a('--fpga-port', type=int)
     a('--web-port', type=int, default=8652); a('--view-port', type=int, default=8653); a('--ahead', type=int, default=Link.AHEAD, help='KB sent behind a wanted sector'); a('--no-preload', action='store_true', help='send only what is wanted, and --ahead')
     a('--hot', help='file with the sectors wanted in earlier runs (default: ku5.hot next to the image)'); a('--trace', help='write every request of the FPGA to this file: "<dBI" seconds, 1 wanted / 2 written, sector'); a('--logo', action='store_true', help='leave MSDOS.SYS as it is')
     a('--wait', type=float, default=20, help='seconds to wait for the end of another server that has the same file or port'); a('--keep-cow', action='store_true', help='use the .cow file although the image has been changed after it was made')
@@ -989,11 +1006,11 @@ def main():
     if cd not in (None, '-'):
         cd = os.path.abspath(os.path.expanduser(cd))
         if within(1, os.path.exists, cd) is False: sys.exit(f'[CD] there is no {cd}')      # (a disk that sleeps: the PC must not wait for it)
-    d = Disk(o.disk, o.cow or os.path.splitext(o.disk)[0] + '.cow', o.wait, o.keep_cow)
+    d = NoDisk() if o.no_disk else Disk(o.disk, o.cow or os.path.splitext(o.disk)[0] + '.cow', o.wait, o.keep_cow)
     if cd is not None and d.size > CD: sys.exit('[CD] with a CD-ROM drive the disk may have 64 GB at most')
-    l = Link(d, o.bind, o.fpga_ip, o.port, o.ahead, not o.no_preload, o.hot or os.path.join(os.path.dirname(os.path.abspath(o.disk)), 'ku5.hot'), o.trace, o.fpga_port, o.wait); pc = Pc(l)
+    l = Link(d, o.bind, o.fpga_ip, o.port, o.ahead, not o.no_preload and not o.no_disk, None if o.no_disk else o.hot or os.path.join(os.path.dirname(os.path.abspath(o.disk)), 'ku5.hot'), o.trace, o.fpga_port, o.wait); pc = Pc(l)
     k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); patient(lambda: k.bind(('127.0.0.1', o.view_port)), f'port {o.view_port}', o.wait); w = web(pc, o.web_port, o.wait)          # (first all that may be in use, then the first word to the FPGA)
-    if not o.logo: d.quick_boot(); d.flush()
+    if not o.logo and not o.no_disk: d.quick_boot(); d.flush()
     if cd is not None:
         l.cd = Cdrom(l)
         if cd != '-': within(0.2, l.cd.first, cd)                                          # (usually it is in the drive then. A folder needs longer: it comes in while the PC is on)

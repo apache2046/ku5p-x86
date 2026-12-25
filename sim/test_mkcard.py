@@ -66,8 +66,28 @@ def refuse(f, *a, **k):
     raise AssertionError(('not refused', a))
 
 
+def probe():
+    """ku5_jtag_probe.py --card without a cable: the words of soc/net/ku5_card.sv (ct_d), and st where soc/ku5p_pc_top.sv has it in Bank 7"""
+    import ku5_jtag_probe as J
+    for w, v in ((['3'], 0x52), (['menu'], 0x60), (['16', 'slow'], 0x15F), (['nohost', 'tap=5'], 0x1640), (['nocard'], 0x80), (['normal'], 0)): assert J.card_word(w) == v, (w, hex(J.card_word(w)))
+    for w in (['0'], ['17'], ['tap=16'], ['tap=x'], ['menu', '2'], ['x'], ['']):
+        try: J.card_word(w)
+        except ValueError: continue
+        raise AssertionError(('not refused', w))
+
+    class Cable(J.FtdiJtag):
+        def __init__(s, st, magic=0x55A75344): s.log = []; s.r = magic << 224 | sum(x << (96 + 32 * k) for k, x in enumerate(st)) | 0xFFFFFFFF
+        def reset_to_idle(s): pass
+        def shift_ir(s, i): pass
+        def shift_dr(s, v, n): s.log.append(v); return s.r
+        def close(s): pass
+    st = [2 | 1 << 2 | 1 << 3 | 10 << 8 | 0xD << 16 | 1 << 22, 5 | 2 << 16, 3670016, 777 | 0x1225 << 16]; f = Cable(st); assert f.card(0x52) == st and f.log[0] == 0xA55D0000 | 0x52 << 32 and Cable(st, 0x55A70000).card() is None
+    t = J.decode_card(st); assert all(x in t for x in ('the card: disk 2', '50 MHz', 'SDHC', '..1225', '1792.0 MB', 'Wanted sectors 777, errors 5', 'cannot be read 2')) and 'ANOTHER' not in t, t; assert 'ANOTHER CARD' in J.decode_card([st[0] | 1 << 13, *st[1:]])
+
+
 def main():
     seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1; rnd = random.Random(seed); T = tempfile.TemporaryDirectory(prefix='mkcard_'); D = T.name + '/'; done = 0
+    probe()
     # the menu in the repository is the one of the source
     r = subprocess.run(['nasm', '-f', 'bin', HERE + '/../soc/firmware/cardmenu.asm', '-o', D + 'm.bin'], capture_output=True, text=True); assert r.returncode == 0, r.stderr; assert open(D + 'm.bin', 'rb').read() == open(HERE + '/../soc/firmware/cardmenu.bin', 'rb').read(), 'soc/firmware/cardmenu.bin is not made from cardmenu.asm'
     # cutting, small: 40 MB instead of 1792
