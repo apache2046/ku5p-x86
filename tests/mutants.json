@@ -2741,5 +2741,264 @@
     "    return pref_b ? qb : qa;\n"
    ]
   ]
+ },
+ {
+  "name": "mmx_copy_shared_register_comes_free",
+  "bug": "planted: a register that two registers of the program share is given back when the first of them gets another one",
+  "fixed": "",
+  "tests": [
+   "test_w47_.*",
+   "mmx_copy_(plain|sys)_0"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "    fr_v   <= rst ? 3'd0 : (v_q & ~named);",
+    "    fr_v   <= rst ? 3'd0 : v_q;"
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_register_comes_free_twice",
+  "bug": "planted: two micro-ops that retire together replace the two registers that share one: it is given back twice",
+  "fixed": "",
+  "tests": [
+   "test_w47_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "    v_q[1] <= !rst && v[1] && !(v[0] && (old[0] == old[1]));",
+    "    v_q[1] <= !rst && v[1];"
+   ],
+   [
+    "rtl/ooo_backend.sv",
+    "    v_q[2] <= !rst && v[2] && !(v[0] && (old[0] == old[2])) && !(v[1] && (old[1] == old[2]));",
+    "    v_q[2] <= !rst && v[2];"
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_of_the_lane_before",
+  "bug": "planted: the copy of a register that the micro-op before it in the same dispatch group writes",
+  "fixed": "",
+  "tests": [
+   "test_w47_.*",
+   "mmx_copy_(plain|sys)_0"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "                  (p_fpdst[0] && !uq_in[0].fp_dst_tmp && (uq_in[0].fp_dst_st == uq_in[1].fp_src2_st)) ? new_fprd[0] : fp_rat",
+    "                  fp_rat"
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_of_the_wrong_lane",
+  "bug": "planted: two micro-ops before the copy in its dispatch group write its source: the later one counts",
+  "fixed": "",
+  "tests": [
+   "test_w47_.*",
+   "mmx_copy_(plain|sys)_0"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "                  (p_fpdst[1] && !uq_in[1].fp_dst_tmp && (uq_in[1].fp_dst_st == uq_in[2].fp_src2_st)) ? new_fprd[1] :\n",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_of_an_x87_number",
+  "bug": "planted: bits 79..64 of the copy of an x87 number are ones, not those of the source",
+  "fixed": "",
+  "tests": [
+   "test_w30_.*",
+   "test_w47_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "      cpy_slow[k] = p_cpy[k] && mmx && !c[uq_in[k].fp_src2_st];",
+    "      cpy_slow[k] = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_fxch_forgotten",
+  "bug": "planted: FXCH brings an x87 number into a register that MMX code had written",
+  "fixed": "",
+  "tests": [
+   "test_w47_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "      if (uq_in[k].fp_xchg || (uq_in[k].fp_dst_en && !uq_in[k].fp_dst_tmp && !mmx)) c = 8'd0;",
+    "      if (uq_in[k].fp_dst_en && !uq_in[k].fp_dst_tmp && !mmx) c = 8'd0;"
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_marks_of_the_wrong_path",
+  "bug": "planted: which registers hold MMX numbers must be taken back with a mispredicted branch",
+  "fixed": "",
+  "tests": [
+   "test_w30_.*",
+   "test_w47_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "          mmxr_q   <= flush_ckpt_rd.mmxr;\n",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_marks_after_an_interrupt",
+  "bug": "planted: which registers hold MMX numbers must be taken back when everything is flushed",
+  "fixed": "",
+  "tests": [
+   "test_w47_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "          mmxr_q   <= aret_mmxr;\n",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_frstor_marks_everything",
+  "bug": "planted: FRSTOR brings back x87 numbers, too",
+  "fixed": "",
+  "tests": [
+   "test_w30_.*",
+   "test_w47_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "c[sys_wb_fp_idx] = &sys_wb_fp_data[79:64];",
+    "c[sys_wb_fp_idx] = 1'b1;"
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_free_list_after_a_flush",
+  "bug": "planted: the number of free registers behind the retired micro-ops is not constant any more",
+  "fixed": "",
+  "tests": [
+   "test_w47_.*",
+   "mmx_copy_sys_0"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "          fp_fl_head   <= fp_fl_chead;",
+    "          fp_fl_head   <= fp_fl_tail - (FPRF_BITS+1)'(FPRF_SIZE - ARCH_FPREGS);"
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_system_unit_takes_a_used_register",
+  "bug": "planted: the system unit must write into the first register behind those of the retired micro-ops",
+  "fixed": "",
+  "tests": [
+   "test_w46_.*",
+   "test_w47_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "      if (sys_fpw_q) fp_fl_head <= fp_fl_chead; ",
+    "      "
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_late_load_over_frstor",
+  "bug": "planted: a younger load that hits while the system unit waits for a miss writes into the register that the system unit has just filled",
+  "fixed": "",
+  "tests": [
+   "test_w47_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "      if (sys_fpw_q) begin\n        if (sys_wb_fp_we) begin\n",
+    "      if (sys_wb_fp_we) begin\n        if (sys_wb_fp_we) begin\n"
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_late_result_over_frstor",
+  "bug": "planted: a younger result of the FP pipes comes behind the write of the system unit into the same register",
+  "fixed": "",
+  "tests": [
+   "test_w46_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "            if (!sys_fpw_q) fp_prf_lvt[fp_wb0.fprd]",
+    "            fp_prf_lvt[fp_wb0.fprd]"
+   ],
+   [
+    "rtl/ooo_backend.sv",
+    "            if (!sys_fpw_q) fp_prf_lvt[fp_wb1.fprd]",
+    "            fp_prf_lvt[fp_wb1.fprd]"
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_takes_a_register",
+  "bug": "planted: a copy must not take a free register: it would never come back",
+  "fixed": "",
+  "tests": [
+   "test_w47_.*",
+   "mmx_copy_(plain|sys)_0"
+  ],
+  "edits": [
+   [
+    "rtl/x86_k62_pkg.sv",
+    "    m.takes_fp = u.fp_dst_en && (u.op != UOP_FP_CPY);",
+    "    m.takes_fp = u.fp_dst_en;"
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_by_the_system_unit_with_top",
+  "bug": "planted: the system unit copies the register with the absolute number, whatever TOP is",
+  "fixed": "",
+  "tests": [
+   "test_w47_.*"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "freg_idx_q <= (op_q == SYS_MMX_CPY) ? (aux_sel_q - arch_fp_top) : 3'd0;",
+    "freg_idx_q <= (op_q == SYS_MMX_CPY) ? aux_sel_q : 3'd0;"
+   ]
+  ]
+ },
+ {
+  "name": "mmx_copy_not_eliminated",
+  "bug": "planted: a copy that takes a clock in an FP pipe as before: right, but slow",
+  "fixed": "",
+  "tests": [
+   "probes"
+  ],
+  "edits": [
+   [
+    "rtl/x86_uop_dec.sv",
+    "              u[0].op           = UOP_FP_CPY; u[0].fu = FU_FP;\n",
+    "              u[0]              = mk_uop(UOP_MMX_A, FU_FP); u[0].cc = MXA_MOV;\n"
+   ]
+  ]
  }
 ]

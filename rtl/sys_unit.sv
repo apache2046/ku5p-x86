@@ -604,7 +604,7 @@ module sys_unit #(
   wire  [79:0] fpr_q = arch_fp_rdata;
 `ifdef SIMULATION
   always_ff @(posedge clk)
-    if (!rst && (((st_q == S_FREG_SEQ) && (op_q == SYS_FSAVE) && !freg_done_q) || ((st_q == S_FBCD) && (op_q == SYS_FBSTP) && (seq_step_q == 5'd0) && seg_chk_done_q)) && (fpr_q != arch_fp_rdata_c))
+    if (!rst && (((st_q == S_FREG_SEQ) && (op_q == SYS_FSAVE) && !freg_done_q) || ((st_q == S_FBCD) && (((op_q == SYS_FBSTP) && (seq_step_q == 5'd0) && seg_chk_done_q) || (seq_step_q == 5'd14)))) && (fpr_q != arch_fp_rdata_c))
       $fatal(1, "sys_unit: floating point register read too early");
 `endif
   logic [15:0] ftagw_q;               // tag word: 00 = valid, 01 = zero, 10 = denormal, infinity, NaN, MMX, 11 = empty
@@ -1816,17 +1816,17 @@ module sys_unit #(
                 end
               end
 
-              // ---- FSTENV / FLDENV / FSAVE / FRSTOR (Win98 VMM lazy x87 context!) ----
-              SYS_FSTENV, SYS_FLDENV, SYS_FSAVE, SYS_FRSTOR, SYS_FBLD, SYS_FBSTP: begin
+              // ---- FSTENV / FLDENV / FSAVE / FRSTOR (Win98 VMM lazy x87 context!), FBLD / FBSTP, MOVQ mm, mm from a register that holds an x87 number ----
+              SYS_FSTENV, SYS_FLDENV, SYS_FSAVE, SYS_FRSTOR, SYS_FBLD, SYS_FBSTP, SYS_MMX_CPY: begin
                 if (cr0_q[3] || cr0_q[2]) begin
                   vec_num_q <= {3'd0, EXC_NM}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
                   last_fvec_q <= EXC_NM; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
-                  seq_step_q <= 5'd0;
-                  freg_idx_q <= 3'd0;
-                  st_q       <= (op_q inside {SYS_FBLD, SYS_FBSTP}) ? S_FBCD : S_FENV_SEQ;
+                  seq_step_q <= (op_q == SYS_MMX_CPY) ? 5'd13 : 5'd0;
+                  freg_idx_q <= (op_q == SYS_MMX_CPY) ? (aux_sel_q - arch_fp_top) : 3'd0;
+                  st_q       <= (op_q inside {SYS_FBLD, SYS_FBSTP, SYS_MMX_CPY}) ? S_FBCD : S_FENV_SEQ;
                 end
               end
 
@@ -4095,8 +4095,23 @@ module sys_unit #(
                   seq_step_q <= 5'd12;
                 end
               end
+              5'd13: seq_step_q <= 5'd14;                  // copy of an MMX register: the source is read
+              5'd14: begin
+                freg_buf_q <= fpr_q[63:0];
+                seq_step_q <= 5'd12;
+              end
               default: begin // FBLD: normalise and push
-                if (!freg_buf_q[63] && (freg_buf_q != 64'd0)) begin
+                if (op_q == SYS_MMX_CPY) begin
+                  wb_fp_we    <= 1'b1;
+                  wb_fp_idx   <= treg_q;
+                  wb_fp_data  <= {16'hFFFF, freg_buf_q};
+                  wb_fp_st_we <= 1'b1;
+                  wb_fp_tag_we <= 1'b1;
+                  wb_fp_tag   <= 8'hFF;
+                  wb_fp_top   <= 3'd0;
+                  wb_fp_cc    <= arch_fpcc;
+                  st_q        <= S_FINISH;
+                end else if (!freg_buf_q[63] && (freg_buf_q != 64'd0)) begin
                   freg_buf_q <= {freg_buf_q[62:0], 1'b0};
                   bexp_q     <= bexp_q - 15'd1;
                 end else begin

@@ -5934,6 +5934,125 @@ start:
     fstp dword [0x30040]
     cmp dword [0x30040], 0x3F800000
     jne fail
+    ; ---- bits 79..64: ones in every register that an MMX instruction writes, also in the copy of an x87 number, whose source keeps its own
+%macro REG 5                                 ; image, register, significand (upper, lower half), bits 79..64
+    cmp dword [%1+28+10*%2], %4
+    jne fail
+    cmp dword [%1+28+10*%2+4], %3
+    jne fail
+    cmp word [%1+28+10*%2+8], %5
+    jne fail
+%endmacro
+    fninit
+    fld1
+    fldpi
+    fldz                                     ; R7 = 1.0, R6 = pi, R5 = 0.0
+    movq mm0, mm7
+    movq mm1, mm0
+    db 0x0F, 0x7F, 0xF2                      ; movq mm2, mm6 (store form)
+    movq mm3, mm5
+    fnsave [0x30100]                         ; (TOP = 0: ST(i) = R(i))
+    mov edx, 0x3011
+    REG 0x30100, 0, 0x80000000, 0, 0xFFFF
+    REG 0x30100, 1, 0x80000000, 0, 0xFFFF
+    REG 0x30100, 2, 0xC90FDAA2, 0x2168C235, 0xFFFF
+    REG 0x30100, 3, 0, 0, 0xFFFF
+    REG 0x30100, 5, 0, 0, 0
+    REG 0x30100, 6, 0xC90FDAA2, 0x2168C235, 0x4000
+    REG 0x30100, 7, 0x80000000, 0, 0x3FFF
+    frstor [0x30100]                         ; R0..R3 come back as MMX numbers, R5..R7 as x87 numbers
+    movq mm4, mm1
+    movq mm5, mm6
+    movq mm6, mm4
+    fnsave [0x30180]
+    mov edx, 0x3012
+    REG 0x30180, 0, 0x80000000, 0, 0xFFFF
+    REG 0x30180, 2, 0xC90FDAA2, 0x2168C235, 0xFFFF
+    REG 0x30180, 4, 0x80000000, 0, 0xFFFF
+    REG 0x30180, 5, 0xC90FDAA2, 0x2168C235, 0xFFFF
+    REG 0x30180, 6, 0x80000000, 0, 0xFFFF
+    REG 0x30180, 7, 0x80000000, 0, 0x3FFF
+    frstor [0x30180]
+    emms
+    fld1
+    fldpi
+    fxch                                     ; R6 = 1.0, R7 = pi
+    movq mm0, mm7
+    movq mm1, mm6
+    movq mm2, mm4                            ; MMX number, but x87 instructions have written since
+    fnsave [0x30100]
+    mov edx, 0x3013
+    REG 0x30100, 0, 0xC90FDAA2, 0x2168C235, 0xFFFF
+    REG 0x30100, 1, 0x80000000, 0, 0xFFFF
+    REG 0x30100, 2, 0x80000000, 0, 0xFFFF
+    REG 0x30100, 6, 0x80000000, 0, 0x3FFF
+    REG 0x30100, 7, 0xC90FDAA2, 0x2168C235, 0x4000
+    ; all kinds of writers, each on top of an x87 number
+    frstor [0x30100]
+    emms
+    fld1
+    fldpi
+    fldpi
+    fldpi
+    fldpi
+    fldpi
+    fldpi
+    fldpi
+    mov ecx, 0x00030005
+    movq mm0, [0x30000]
+    movd mm1, [0x30000]
+    movd mm2, ecx
+    movq mm3, mm0
+    pmullw mm3, mm2
+    psrlq mm4, 3
+    pxor mm5, mm5
+    packuswb mm6, mm2
+    paddd mm7, [0x30000]
+    fnsave [0x30180]
+    mov edx, 0x3014
+    REG 0x30180, 0, 0x89ABCDEF, 0x01234567, 0xFFFF
+    REG 0x30180, 1, 0, 0x01234567, 0xFFFF
+    REG 0x30180, 2, 0, 0x00030005, 0xFFFF
+    REG 0x30180, 3, 0, 0x03695B03, 0xFFFF
+    REG 0x30180, 4, 0x1921FB54, 0x442D1846, 0xFFFF
+    REG 0x30180, 5, 0, 0, 0xFFFF
+    REG 0x30180, 6, 0x00000305, 0x0000FF00, 0xFFFF
+    REG 0x30180, 7, 0x09ABCDEF, 0x01234567, 0xFFFF
+    ; a mispredicted path writes a register with an MMX instruction: when it is taken back, the x87 number is there again, and its copy needs new upper bits
+    mov ecx, 40
+    mov esi, 0x2545F491
+.mp:
+    fninit
+    fld1                                     ; R7 = 1.0
+    mov eax, esi
+    shl eax, 13
+    xor esi, eax
+    mov eax, esi
+    shr eax, 17
+    xor esi, eax
+    mov eax, esi
+    shl eax, 5
+    xor esi, eax
+    imul eax, esi, 0x01000193
+    imul eax, eax, 0x01000193
+    test eax, 0x10000                        ; known late, nobody can predict it
+    jz .mp_copy
+    paddd mm7, mm7                           ; 1.0 + 1.0 as MMX numbers: 0
+    movq mm1, mm7
+    movq mm2, mm1
+    jmp .mp_next
+.mp_copy:
+    movq mm1, mm7
+    movq mm2, mm1
+    fnsave [0x30100]
+    mov edx, 0x3015
+    REG 0x30100, 1, 0x80000000, 0, 0xFFFF
+    REG 0x30100, 2, 0x80000000, 0, 0xFFFF
+    REG 0x30100, 7, 0x80000000, 0, 0x3FFF
+.mp_next:
+    dec ecx
+    jnz .mp
+    fninit
     ; ---- 16-bit addressing, segment override, base + index store
     mov ebx, 0x3000
     mov esi, 0x10
@@ -5992,7 +6111,7 @@ idtr:
 """
     regs, _, out = run_asm("w30_mmx", asm, max_cycles=1500000)
     assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0030, f"W30 failed: {regs}\n{out}"
-    print("  PASS  [W30] MMX architecture: CPUID, #NM / #UD, x87 aliasing, FNSAVE / FRSTOR, addressing forms")
+    print("  PASS  [W30] MMX architecture: CPUID, #NM / #UD, x87 aliasing, FNSAVE / FRSTOR, upper bits of copies, addressing forms")
 
 
 # ============================================================================
@@ -8299,13 +8418,281 @@ V: dq 1234.0
     print(f"  PASS  [W45] {n} x FBSTP / FNSAVE with younger x87 results on their way: right memory images")
 
 
+
+# ============================================================================
+# [W46] The system unit writes FP registers (MOVQ mm, mm from an x87 number, FRSTOR) while younger FP operations are in the pipes. The physical register that it takes for
+# its result is the destination of one of them: their results must not come after it. A chain of multiplications in front of the instruction gives the younger operations
+# a start of 0 to 70 clocks.
+# ============================================================================
+def test_w46_fp_registers_written_before_younger_results():
+    body = []
+    for n in range(24):
+        pre = "\n".join(["    mov eax, 3"] + ["    imul eax, eax, 7"] * n); op = ["fdiv st0, st6", "fsqrt", "fsin"][n % 3]
+        body.append(f"""
+    fninit
+""" + "    fldpi\n" * 8 + pre + f"""
+    movq mm1, mm6
+    {op}
+    fadd st0, st5
+    fmul st0, st5
+    movq [0x30050], mm1
+    movq [0x30058], mm6
+    mov edx, {0x4600 + n}
+    cmp dword [0x30054], 0xC90FDAA2
+    jne fail
+    cmp dword [0x30050], 0x2168C235
+    jne fail
+    cmp dword [0x3005C], 0xC90FDAA2
+    jne fail
+    fninit
+    fldl2e
+    fldpi
+    fild dword [num]
+    fldln2
+    fsin
+    fst qword [0x30070]
+    fstp st0
+    fldln2
+    fnsave [0x30100]
+    fldpi
+    fldpi
+{pre}
+    frstor [0x30100]
+    fsin
+    fstp qword [0x30078]
+    fistp dword [0x30080]
+    mov edx, {0x4640 + n}
+    mov eax, [0x30070]
+    cmp eax, [0x30078]
+    jne fail
+    mov eax, [0x30074]
+    cmp eax, [0x3007C]
+    jne fail
+    cmp dword [0x30080], 12345678
+    jne fail
+""")
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    mov dword [0x32000], 2                   ; the second time out of the micro-op cache
+.again:
+""" + "\n".join(body) + r"""
+    dec dword [0x32000]
+    jnz .again
+    xor edx, edx
+    mov eax, 0xCAFE0046
+    EXIT_OK
+fail:
+    mov eax, 0xDEAD0046
+    EXIT_OK
+align 8
+num:  dd 12345678
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw 23
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    regs, _, out = run_asm("w46_fp_sys", asm, max_cycles=1500000)
+    assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0046, f"W46 failed: {regs}\n{out}"
+    print("  PASS  [W46] MOVQ from an x87 number and FRSTOR with younger x87 results on their way: right registers")
+
+
+# ============================================================================
+# [W47] MOVQ mm, mm is done by the renaming: afterwards two registers stand in one physical register. Random programs against a model with all 80 bits of R0..R7 (Unicorn leaves
+# bits 79..64 alone, so the class mmx_copy of fuzz_unicorn.py cannot compare them): trees and chains of copies, copies onto themselves, of a number that is not there yet, of x87 numbers
+# (the system unit does those), after FXCH, FLD ST(i), FST ST(i), FBLD, FRSTOR, on both sides of branches that nobody can predict; more results than there are free registers behind a
+# division; in half of the programs an interrupt handler that saves the registers, uses them and brings them back. Compared are FNSAVE images and stored registers.
+# ============================================================================
+def w47_program(seed):
+    """-> program, bytes that one pass writes, [(offset, what is expected there: number of 64 or 80 bits, or the tags that are empty and TOP)], passes"""
+    rng = random.Random(seed); M64 = (1 << 64) - 1; ONES = 0xFFFF << 64; irq = seed % 2 == 0; NP = 3
+    num = [(rng.randrange(2) << 15 | rng.randrange(0x3F80, 0x4080)) << 64 | 1 << 63 | rng.getrandbits(63) for _ in range(16)]; quad = [rng.getrandbits(64) for _ in range(16)]; bcd = [rng.randrange(10 ** rng.randint(1, 18)) for _ in range(4)]
+    ctx = [[rng.choice(num) if rng.random() < 0.4 else ONES | rng.getrandbits(64) for _ in range(8)] for _ in range(3)]
+    class S: pass
+    s = S(); s.r, s.top, s.v, s.b = ctx[0][:], 0, [True] * 8, rng.getrandbits(32) | 1; o, want, end = [], [], [0]; lab = [0]
+    def copy(): c = S(); c.r, c.top, c.v, c.b = s.r[:], s.top, s.v[:], s.b; return c
+    def back(c): s.r, s.top, s.v, s.b = c.r, c.top, c.v, c.b
+    def slot(n): a = end[0]; end[0] += n; return a
+    st = lambda i: (s.top + i) & 7
+    def mm(d, x): s.r[d] = ONES | x & M64; touch()
+    def touch(): s.top = 0; s.v = [True] * 8
+    q = lambda i: s.r[i] & M64
+    two = lambda a, b, f: f(a & 0xFFFFFFFF, b & 0xFFFFFFFF) & 0xFFFFFFFF | (f(a >> 32, b >> 32) & 0xFFFFFFFF) << 32
+    ALU = {"paddd": lambda a, b: two(a, b, lambda x, y: x + y), "psubd": lambda a, b: two(a, b, lambda x, y: x - y), "pxor": lambda a, b: a ^ b, "por": lambda a, b: a | b, "pandn": lambda a, b: ~a & b & M64, "punpckldq": lambda a, b: a & 0xFFFFFFFF | (b & 0xFFFFFFFF) << 32}
+    def cp(a, b): o.append(f"movq mm{a}, mm{b}" if rng.random() < 0.5 else f"db 0x0F, 0x7F, 0x{0xC0 | b << 3 | a:02X}"); mm(a, q(b))
+    def step():
+        o.extend(["mov eax, ebx", "shl eax, 13", "xor ebx, eax", "mov eax, ebx", "shr eax, 17", "xor ebx, eax", "mov eax, ebx", "shl eax, 5", "xor ebx, eax"])
+        s.b ^= s.b << 13 & 0xFFFFFFFF; s.b ^= s.b >> 17; s.b ^= s.b << 5 & 0xFFFFFFFF
+    def copies():
+        k = rng.random(); a = rng.randrange(8)
+        if k < 0.40: [cp(rng.randrange(8), rng.randrange(8)) for _ in range(rng.randint(1, 4))]
+        elif k < 0.55:                                                                       # chain
+            for b in rng.sample(range(8), rng.randint(2, 8)): cp(b, a); a = b
+        elif k < 0.70: [cp(b, a) for b in rng.sample(range(8), rng.randint(2, 8))]           # one register everywhere
+        elif k < 0.78: cp(a, a)
+        elif k < 0.90: b, c = rng.sample(range(8), 2); cp(a, b); cp(b, c); cp(c, a)          # exchange
+        else:                                                                                # copy, then the original gets a new value at once
+            b = rng.randrange(8); cp(b, a); alu(a)
+    def alu(d=None):
+        d = rng.randrange(8) if d is None else d; n = rng.choice(list(ALU))
+        if rng.random() < 0.2: i = rng.randrange(16); o.append(f"{n} mm{d}, [quad+{8 * i}]"); mm(d, ALU[n](q(d), quad[i]))
+        elif rng.random() < 0.15: k = rng.randrange(1, 40); o.append(f"psrlq mm{d}, {k}"); mm(d, q(d) >> k)
+        else: i = rng.randrange(8); o.append(f"{n} mm{d}, mm{i}"); mm(d, ALU[n](q(d), q(i)))
+    def late():                                                                              # a number that comes late, and copies of it
+        n, k = rng.randint(1, 12), 0x01000193; d = rng.randrange(8); o.append("mov ecx, ebx"); x = s.b
+        for _ in range(n): o.append(f"imul ecx, ecx, {k}"); x = x * k & 0xFFFFFFFF
+        o.append(f"movd mm{d}, ecx"); mm(d, x); a = d
+        for b in rng.sample(range(8), rng.randint(1, 4)): cp(b, a); a = rng.choice([a, b])
+        if rng.random() < 0.5: alu(a)
+    def full():                                                                              # more results than free registers behind a division
+        o.extend(["mov eax, ebx", "xor edx, edx", "mov ecx, 3", "div ecx", "xor edx, edx", "div ecx"])
+        for _ in range(rng.randint(56, 72)): cp(rng.randrange(8), rng.randrange(8)) if rng.random() < 0.15 else alu()
+    def load(): d, i = rng.randrange(8), rng.randrange(16); o.append(f"movq mm{d}, [quad+{8 * i}]"); mm(d, quad[i])
+    def store(): i = rng.randrange(8); a = slot(8); o.append(f"movq [edi+{a}], mm{i}"); want.append((a, 64, q(i))); touch()
+    def push(x, t): s.top = (s.top - 1) & 7; s.v[s.top] = True; s.r[s.top] = x; o.append(t)
+    def pop(): s.v[s.top] = False; s.top = (s.top + 1) & 7
+    def x87():
+        if rng.random() < 0.7: o.append(rng.choice(["emms", "fninit"])); s.top = 0 if o[-1] == "fninit" else s.top; s.v = [False] * 8; s.top = 0
+        for _ in range(rng.randint(1, 8)):
+            k = rng.random(); r = [i for i in range(8) if s.v[st(i)]]; good = [i for i in r if s.r[st(i)] >> 64 != 0xFFFF]; room = not s.v[st(7)]
+            if k < 0.40 and room: i = rng.randrange(16); push(num[i], f"fld tword [num+{16 * i}]")
+            elif k < 0.46 and room: push(*rng.choice([(0x3FFF << 64 | 1 << 63, "fld1"), (0x4000C90FDAA22168C235, "fldpi"), (0, "fldz")]))
+            elif k < 0.50 and room: i = rng.randrange(4); x = bcd[i]; n = x.bit_length(); push((16382 + n) << 64 | x << (64 - n) if x else 0, f"fbld [bcd+{16 * i}]")
+            elif k < 0.56 and room and good: i = rng.choice(good); push(s.r[st(i)], f"fld st{i}")
+            elif k < 0.76 and len(r) > 1 and 0 in r: i = rng.choice(r); a, b = st(0), st(i); s.r[a], s.r[b] = s.r[b], s.r[a]; o.append(f"fxch st{i}")
+            elif k < 0.84 and 0 in good: i = rng.choice(r); s.r[st(i)] = s.r[st(0)]; o.append(f"fst st{i}")
+            elif k < 0.90 and 0 in good: i = rng.choice(r); s.r[st(i)] = s.r[st(0)]; o.append(f"fstp st{i}"); pop()
+            elif k < 0.95 and 0 in good and s.r[st(0)]: o.append(rng.choice(["fdiv dword [one]", "fmul dword [one]"]))      # the same number, later
+            elif 0 in good: o.append("fchs"); s.r[st(0)] ^= 1 << 79
+    def image(a): return (a, 80, [s.r[st(i)] for i in range(8)], s.top, s.v[:])
+    def save():
+        a = slot(112); o.append(f"fnsave [edi+{a}]"); want.append(image(a)); s.v = [False] * 8; k = rng.random(); keep = want[-1]; s.top = 0
+        if k < 0.6: o.append(f"frstor [edi+{a}]"); s.top, s.v = keep[3], keep[4][:]
+        elif k < 0.85: i = rng.randrange(3); o.append(f"frstor [ctx{i}]"); s.r, s.top, s.v = ctx[i][:], 0, [True] * 8
+    def ops(n):
+        for _ in range(n): rng.choices([copies, alu, load, store, late, x87, save, full, lambda: (step(), o.append("movd mm5, ebx"), mm(5, s.b))], weights=[40, 22, 6, 6, 7, 9, 2.5, 0.8, 4])[0]()
+    def branch():
+        step(); b = rng.randrange(32); x = s.b; l = f".l{lab[0]}"; lab[0] += 1
+        if rng.random() < 0.6:
+            o.append("mov ecx, ebx")
+            for _ in range(rng.randint(1, 8)): o.append("imul ecx, ecx, 0x10003"); x = x * 0x10003 & 0xFFFFFFFF
+            o.append(f"test ecx, 0x{1 << b:x}")
+        else: o.append(f"test ebx, 0x{1 << b:x}")
+        jz = rng.random() < 0.5; skip = bool(x >> b & 1) != jz; o.append(f"{'jz' if jz else 'jnz'} near {l}"); c, w = copy(), len(want); ops(rng.randint(1, 5))
+        if skip: back(c); del want[w:]
+        o.append(l + ":")
+    b0 = s.b
+    for _ in range(rng.randint(14, 24)): ops(rng.randint(1, 5)); branch() if rng.random() < 0.8 else None
+    a = slot(112); o.append(f"fnsave [edi+{a}]"); want.append(image(a)); size = end[0] + 127 & ~127
+    x80 = lambda x: f"dq 0x{x & M64:016x}\n    dw 0x{x >> 64:04x}"
+    asm = PM32_PROLOG + f"""
+start:
+    ENTER_PM32
+    SET_IDT 0x40, isr
+    mov edi, 0x30000
+    mov dword [passes], {NP}
+    {'mov al, 90' if irq else 'mov al, 0'}
+    out 0xF3, al
+    {'mov al, 0x40' if irq else 'nop'}
+    {'out 0xF0, al' if irq else 'nop'}
+    {'sti' if irq else 'nop'}
+.again:
+    mov ebx, 0x{b0:x}
+    frstor [ctx0]
+    """ + "\n    ".join(o) + f"""
+    add edi, {size}
+    dec dword [passes]
+    jnz near .again
+    cli
+    mov eax, 0xCAFE0047
+    EXIT_OK
+isr:                                         ; another program uses the registers
+    push eax
+    fnsave [other]
+    fldpi
+    fld1
+    movq mm3, mm7
+    movq mm2, mm3
+    paddd mm1, mm2
+    movq mm5, mm1
+    emms
+    fldpi
+    fxch st0
+    frstor [other]
+    mov eax, [rnd]
+    imul eax, eax, 1664525
+    add eax, 1013904223
+    mov [rnd], eax
+    shr eax, 24
+    or al, 0x10
+    out 0xF3, al
+    mov al, 0x40
+    out 0xF0, al
+    pop eax
+    iretd
+align 16
+num:
+""" + "\n".join(f"    {x80(x)}\n    dw 0, 0, 0" for x in num) + "\nbcd:\n" + "\n".join("    db " + ", ".join(f"0x{x // 10 ** (2 * i) % 100:02d}" for i in range(9)) + "\n    db 0, 0, 0, 0, 0, 0, 0" for x in bcd) + "\nquad:\n" + "\n".join(f"    dq 0x{x:x}" for x in quad) + "\n" + "\n".join(
+        f"ctx{k}:\n    dd 0xFFFF037F, 0xFFFF0000, 0xFFFF0000, 0, 0, 0, 0\n    " + "\n    ".join(x80(x) for x in c) + "\nalign 16" for k, c in enumerate(ctx)) + """
+one:    dd 1.0
+passes: dd 0
+rnd:    dd 12345
+other:  times 112 db 0
+align 8
+gdt:
+    dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    return asm, size, want, NP
+
+
+def w47_check(seed):
+    """-> what is wrong, copies and images in the program"""
+    asm, size, want, np = w47_program(seed)
+    regs, _, out = run_asm(f"w47_{seed}", asm, max_cycles=3000000, extra_args=["--dump-mem", f"30000:{size * np}"])
+    m = bytes.fromhex(re.search(r"MEM\s+\w+:\s*([0-9a-f ]*)", out)[1]); assert regs["EAX"] == 0xCAFE0047 and len(m) == size * np; bad = []
+    for p in range(np):
+        for w in want:
+            a = p * size + w[0]
+            if w[1] == 64:
+                x = int.from_bytes(m[a:a + 8], "little")
+                if x != w[2]: bad.append(f"pass {p} stored register at {w[0]}: {x:016x} instead of {w[2]:016x}")
+                continue
+            for i, y in enumerate(w[2]):
+                x = int.from_bytes(m[a + 28 + 10 * i:a + 38 + 10 * i], "little")
+                if x != y: bad.append(f"pass {p} image at {w[0]}, ST({i}): {x:020x} instead of {y:020x}")
+            tw = int.from_bytes(m[a + 8:a + 10], "little"); top = m[a + 5] >> 3 & 7
+            if top != w[3] or [tw >> 2 * i & 3 != 3 for i in range(8)] != w[4]: bad.append(f"pass {p} image at {w[0]}: TOP {top} tags {tw:04x} instead of {w[3]}, {w[4]}")
+    return bad, asm.count("movq mm") + asm.count("db 0x0F, 0x7F"), len(want)
+
+
+def test_w47_copies_of_mmx_registers():
+    nc = ni = 0
+    for seed in range(4700, 4724):
+        bad, c, i = w47_check(seed); nc += c; ni += i
+        assert not bad, f"W47: program {seed}: {len(bad)} wrong, first: " + "; ".join(bad[:3])
+    assert nc > 2000 and ni > 400
+    print(f"  PASS  [W47] 24 random programs with {nc} copies of MMX registers, x87 numbers and FXCH, FNSAVE / FRSTOR, interrupts between: {3 * ni} images and stored registers are right")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W45) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W47) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -8353,7 +8740,9 @@ def main():
     test_w44_rep_io_progress()
     test_w43_parts_give_way()
     test_w45_fbstp_fnsave_before_younger_results()
-    print("=== ALL 46/46 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w46_fp_registers_written_before_younger_results()
+    test_w47_copies_of_mmx_registers()
+    print("=== ALL 47/47 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

@@ -55,7 +55,7 @@ def gen(rng):
             i = rng.randrange(8); st["top"] = 0; st["tag"] = [True] * 8; st["known"][i] = False
             e = rng.random() < 0.6
             if e: st["tag"] = [False] * 8
-            return [rng.choice([f"movd mm{i}, ebx", f"movq mm{i}, [0x{T:x}]", f"paddb mm{i}, mm{rng.randrange(8)}", f"psrlq mm{i}, 7"])] + (["emms"] if e else [])
+            return [rng.choice([f"movd mm{i}, ebx", f"movq mm{i}, [0x{T:x}]", f"paddb mm{i}, mm{rng.randrange(8)}", f"psrlq mm{i}, 7", f"movq mm{i}, mm{rng.randrange(8)}"])] + (["emms"] if e else [])
         nb[0] = (nb[0] + 1) % 4; a = B + 0x80 * nb[0]; wide = rng.random() < 0.7; p = "" if wide else "o16 "
         if k < 0.90: return [f"{p}fnstenv [0x{a:x}]"] + look(a, wide)
         if k < 0.96:
