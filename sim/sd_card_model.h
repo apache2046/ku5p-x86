@@ -28,6 +28,8 @@ struct SdCard {
   uint32_t ncr = 2;                                                                       // clocks to an answer, at least 2 (random up to this)
   int long_one = 0; uint64_t t_long = 0;                                                  // one access (or busy time) in so many takes this long
   // ---- faults ----
+  bool deaf = false;                                                                      // it has not heard a CMD12 and goes on sending, whatever the host wants
+  int hurt_long = 0;                                                                      // so many answers of 136 bits (CID, CSD) come damaged from now on
   int flip_data = 0, flip_cmd = 0, drop_cmd = 0, refuse = 0;                              // one in so many blocks read, answers, commands, blocks written
   std::function<bool(uint32_t)> unreadable;                                               // sectors that always come damaged
   // ---- contents ----
@@ -100,6 +102,7 @@ struct SdCard {
   void send(V b, bool crc = true) {
     if (crc) b.push_back(crc7(b.data() + (b.size() > 6 ? 1 : 0), b.size() - (b.size() > 6 ? 1 : 0)) << 1 | 1);
     ans.clear(); for (auto x : b) for (int k = 7; k >= 0; k--) ans.push_back(x >> k & 1); ans_wait = 2 + (ncr > 2 ? rnd() % (ncr - 1) : 0);
+    if (b.size() > 6 && hurt_long > 0) { ans[8 + 40] ^= 1; hurt_long--; n_flip++; }
     if (one_in(flip_cmd)) { ans[8 + rnd() % (ans.size() - 9)] ^= 1; n_flip++; }
   }
   void r1(int c) { uint32_t s = status(); send({(uint8_t)c, (uint8_t)(s >> 24), (uint8_t)(s >> 16), (uint8_t)(s >> 8), (uint8_t)s}); }
@@ -117,7 +120,8 @@ struct SdCard {
     if (hot) { if (c || (crc7(b, 5) << 1 | 1) != b[5] || clocks < 74 + 48) return; hot = fresh = false; }          // (it does not listen to anything before a whole CMD0)
     if (fresh && clocks < 74 + 48) bad("the first command after %llu clocks", (unsigned long long)clocks - 48); fresh = false;
     if ((crc7(b, 5) << 1 | 1) != b[5]) { bad("CRC7 of CMD%d", c); crc_err = true; return; }
-    if (one_in(drop_cmd)) { n_flip++; return; }
+    if (one_in(drop_cmd)) { n_flip++; if (c == 12) deaf = true; return; }
+    if (c == 12 || c == 0) deaf = false;
     bool app = acmd; acmd = false; (app ? n_acmd : n_cmd)[c]++; if (trace) std::printf("[%s] %.1f us %sCMD%d %08x state %d\n", name, now / 1e6, app ? "A" : "", c, a, st);
     uint32_t lba = hc ? a : a >> 9; if (!ans.empty()) bad("CMD%d during the answer before", c);
     if (st == PRG && c != 13 && c != 0) bad("CMD%d while the card is busy", c);

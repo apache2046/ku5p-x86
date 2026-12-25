@@ -38,7 +38,7 @@ struct Card {
   Card(uint32_t s, std::vector<Dsk> l) : serial(s), disks(l) {
     c.serial = s; c.t_ocr = 300000000; c.acc_min = 20000000; c.acc_max = 120000000; c.gap_ns = 100; c.f_ident = 7;
     c.image = [this](uint32_t l) { return l == 1 ? head() : hash(serial, l); };
-    c.on_read = [this](uint32_t l) { reads.insert(l); if (l != 1 && !(l >= wa && l < we)) BAD("sector %u of the card was read, the disk is %u .. %u", l, wa, we - 1); };
+    c.on_read = [this](uint32_t l) { reads.insert(l); if (l != 1 && !(l >= wa && l < we) && !this->c.deaf) BAD("sector %u of the card was read, the disk is %u .. %u", l, wa, we - 1); };
   }
   uint32_t wa = 1, we = 2; std::unordered_set<uint32_t> reads;                              // the window that may be read
   Sec head() {
@@ -195,7 +195,7 @@ static bool one(uint32_t l, bool wr, double us = 60000) { g = G(); g.lba = l; g.
 static void rd(uint32_t l) { if (!one(l, false)) BAD("no answer for sector %x; state %08x %08x %08x %08x, misses %u", l, d->card_st[0], d->card_st[1], d->card_st[2], d->card_st[3], d->n_miss); }
 static void wr(uint32_t l) { if (!one(l, true)) BAD("writing sector %x does not end", l); }
 static void ends(Card& c) {                                                                // what the card has seen
-  static const int ok[] = {0, 2, 3, 6, 7, 8, 12, 16, 18, 55}; for (int i = 0; i < 64; i++) { if (c.c.n_cmd[i] && !std::count(ok, ok + 10, i)) BAD("the card got CMD%d", i); if (c.c.n_acmd[i] && i && i != 6 && i != 41) BAD("the card got ACMD%d", i); }
+  static const int ok[] = {0, 2, 3, 6, 7, 8, 12, 16, 18, 55}; for (int i = 0; i < 64; i++) { if (c.c.n_cmd[i] && !std::count(ok, ok + 10, i)) BAD("the card got CMD%d", i); if (c.c.n_acmd[i] && i && i != 6 && i != 41 && !(i == 8 && c.c.drop_cmd)) BAD("the card got ACMD%d", i); }          // (8: a CMD0 after CMD55 got lost, on purpose)
   errors += c.c.errors; c.c.errors = 0; if (c.c.n_wr || !c.c.mem.empty()) BAD("the card was written");
 }
 static Card four(uint32_t serial, uint32_t len) { return Card(serial, {{2048, len}, {2048 + len + 2048, len - 64}, {2 * (len + 2048) + 2048, len / 2 & ~1u}, {3 * (len + 2048) + 2048, len}}); }
@@ -258,6 +258,9 @@ static void t_alien() {
   CHECK(d->card_st[0] >> 13 & 1, "the other card is not noticed"); rd(10); may_wait = true; one(1500, false, 3000); g = G(); d->blk_rd_req = 0; run(10); may_wait = false; out(); run(50); put(&a); one(1500, false); rd(3999); rd(10); CHECK(started(2, 0), "the PC was reset"); for (auto x : b.reads) if (x != 1) BAD("sector %u of the other card was read", x);
   // in the menu another card is welcome
   window(&a, -1); window(&b, -1); power(&a); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); rd(1); uint64_t q = holds; out(); run(300); put(&b); if (!until([&] { return holds > q && started(2, 16) && disk_card == slot; }, 40000)) BAD("the menu of the new card does not come"); rd(1); rd(2);
+  // its identification comes damaged, at the beginning and when it is put in again: it is asked again, and not taken for another card
+  { Card m = four(0x3350000, 6000); m.c.hurt_long = 1; window(&m, -1); power(&m); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu after a damaged identification"); window(&m, 0); menu(0xA0); if (!until([] { return started(2, 0); }, 20000)) BAD("no disk");
+    rd(3); out(); run(50); m.c.hurt_long = 1; put(&m); one(5900, false, 30000); CHECK(!m.c.hurt_long && !(d->card_st[0] >> 13 & 1), "the same card is taken for another one after a damaged identification"); rd(5901); ends(m); }
   // put in later: found; an empty slot does not hold up the PC
   power(nullptr); run(3000); CHECK(!d->hold && src() == 0, "an empty slot holds the PC"); put(&b); if (!until([] { return started(2, 16); }, 40000)) BAD("a card that is put in later is not found"); rd(2); ends(a); ends(b);
 }
