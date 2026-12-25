@@ -8751,13 +8751,68 @@ idtr:
     print(f"  PASS  [W48] {2 * n} copies of an x87 number, each with a load behind it that hits under a miss while the system unit works: right registers")
 
 
+# [W49] HLT with a DMA master beside it (the sound card): the system unit is 'busy' as long as the processor sleeps, and the DMA waited for it. Linux and Windows NT sleep whenever they
+# have nothing to do: 2 s of sound took 56 s on the board (the DMA only got through in the timer interrupts). Defect of v6.4, found with Linux on 26 December 2026.
+def test_w49_dma_while_halted():
+    asm = PM32_PROLOG + r"""
+start:
+    ENTER_PM32
+    mov eax, isr
+    mov [0x20100], ax
+    mov dword [0x20102], 0x8E000008
+    shr eax, 16
+    mov [0x20106], ax
+    mov dword [0x30004], 0
+    mov ebp, 400
+.l:
+    mov al, 255
+    out 0xF3, al
+    mov al, 0x20
+    out 0xF0, al
+    mov ecx, esp
+    sti
+    hlt
+    cli
+    cmp ecx, esp
+    jne fail
+    dec ebp
+    jnz .l
+    mov ebx, [0x30004]
+    mov eax, 0xCAFE0049
+    EXIT_OK
+fail:
+    mov eax, 0xBAD00049
+    EXIT_OK
+isr:
+    inc dword [0x30004]
+    iretd
+align 8
+gdt:
+    dq 0x0000000000000000
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+gdtr:
+    dw 23
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+"""
+    for mean, least in ((5, 6000), (12, 5000)):                                             # (the old circuit: 1,900)
+        regs, _, out = run_asm(f"w49_dma_halt_{mean}", asm, max_cycles=900000, extra_args=["--dma", str(mean)])
+        assert regs["EAX"] == 0xCAFE0049 and regs["EBX"] == 400, f"W49: {regs}"
+        n, bad, w = [int(x) for x in re.search(r"DMA n=(\d+) bad=(\d+) maxwait=(\d+)", out).groups()]
+        assert bad == 0 and w < 1200 and n > least, f"W49: DMA beside a sleeping processor: {n} accesses, {bad} wrong, one waited {w} clocks"
+        print(f"  PASS  [W49] DMA beside HLT, one access in {mean} clocks: {n} accesses, all right")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W48) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W49) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -8808,7 +8863,8 @@ def main():
     test_w46_fp_registers_written_before_younger_results()
     test_w47_copies_of_mmx_registers()
     test_w48_load_behind_a_copy_of_the_system_unit()
-    print("=== ALL 48/48 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w49_dma_while_halted()
+    print("=== ALL 49/49 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

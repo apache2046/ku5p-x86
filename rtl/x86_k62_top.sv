@@ -430,7 +430,7 @@ module x86_k62_top #(
   logic               lsu_mmio_req, lsu_mmio_wr, lsu_mmio_busy;
   logic [31:0]        lsu_mmio_addr, lsu_mmio_wdata;
   logic [3:0]         lsu_mmio_be;
-  logic               dma_grant_q;
+  logic               dma_grant_q, sys_sleeping;
   seg_desc_t          sys_seg_out [0:5], sys_ldtr_out, sys_tr_out;
   seg_desc_t          init_segs_arr [0:5], init_ldtr_s, init_tr_s;
   logic [31:0]        init_gpr_arr [0:7];
@@ -635,7 +635,8 @@ module x86_k62_top #(
     end else begin
       if (!dma_grant_q) begin
         // Require sq_empty so 8237 DMA (SB16) always sees all committed SQ stores in L1D!
-        if (dma_req && sq_empty && !sys_unit_hold_l1d && !mmu_hold_l1d && !l1d_quiet_busy &&
+        // (HLT: the system unit is busy until the interrupt comes, the DMA has to go on: 2 s of sound took 56 s in Linux. Its first access after waking up waits for the end of the DMA's)
+        if (dma_req && sq_empty && (!sys_unit_hold_l1d || sys_sleeping) && !mmu_hold_l1d && !l1d_quiet_busy &&
             !mmio_rob_head_v && !lsu_l1d_ld_req && !lsu_l1d_st_req && (sm_st_q == SM_IDLE))
           dma_grant_q <= 1'b1;
       end else if (dma_ack || !dma_req) begin
@@ -1039,7 +1040,7 @@ module x86_k62_top #(
     .wb_fp_st_we(sys_wb_fp_st_we),
     .wb_fp_top(sys_wb_fp_top), .wb_fp_tag_we(sys_wb_fp_tag_we), .wb_fp_tag(sys_wb_fp_tag), .arch_fp_tag(arch_fp_tag),
     .wb_fp_cc(sys_wb_fp_cc),
-    .busy(sys_unit_busy),
+    .busy(sys_unit_busy), .sleeping(sys_sleeping),
     .done(sys_unit_done),
     .done_redirect(sys_done_redirect),
     .done_rep_1x(sys_done_rep_1x),

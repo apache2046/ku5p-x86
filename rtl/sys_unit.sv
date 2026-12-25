@@ -146,6 +146,7 @@ module sys_unit #(
 
   // Completion & Control Outputs
   output logic                  busy,
+  output logic                  sleeping,       // HLT, waiting for an interrupt: busy, but nothing is read or written
   output logic                  done,           // 1-cycle completion pulse
   output logic                  done_redirect,  // 1 -> redirect fetch to done_eip
   output logic [31:0]           done_eip,
@@ -211,6 +212,7 @@ module sys_unit #(
   logic [1:0]  int_shadow_q;
   logic        nmi_latched_q, nmi_prev_q;
   logic        hlt_sleep_q;
+  assign sleeping = hlt_sleep_q;
 
   seg_desc_t   seg_q [0:5];
   seg_desc_t   ldtr_q, tr_q;

@@ -3479,5 +3479,20 @@
     "                if not a & 16: struct.pack_into('<H', d, o + 26, g(k))\n"
    ]
   ]
+ },
+ {
+  "name": "dma_waits_for_hlt",
+  "bug": "v6.4 to s34c: no DMA while the processor sleeps in HLT: sound in Linux 28 times too slow",
+  "fixed": "this commit",
+  "tests": [
+   "test_w49_dma_while_halted"
+  ],
+  "edits": [
+   [
+    "rtl/x86_k62_top.sv",
+    "(!sys_unit_hold_l1d || sys_sleeping) &&",
+    "!sys_unit_hold_l1d &&"
+   ]
+  ]
  }
 ]
