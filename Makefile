@@ -125,9 +125,9 @@ vid-port-5:
 # The link to the host: network, disk store in the DDR4, input packets (tb_link: seed, milliseconds, packets lost of 1000)
 link-build:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module link_wrap -Mdir sim/obj_link -o ../tb_link \
-		soc/ku5p_ddr4_bridge.sv soc/net/ku5_net.sv soc/net/ku5_store.sv soc/net/ku5_link.sv sim/link_wrap.sv sim/tb_link.cpp > /dev/null
+		soc/ku5p_ddr4_bridge.sv soc/net/ku5_net.sv soc/net/ku5_store.sv soc/net/sd_phy.sv soc/net/sd_reader.sv soc/net/ku5_card.sv soc/net/ku5_link.sv sim/link_wrap.sv sim/tb_link.cpp > /dev/null
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module link_wrap -Mdir sim/obj_link_rev -o ../tb_link_rev \
-		soc/ku5p_ddr4_bridge.sv soc/net/ku5_net.sv soc/net/ku5_store.sv soc/net/ku5_link.sv sim/link_wrap.sv sim/tb_link_rev.cpp > /dev/null
+		soc/ku5p_ddr4_bridge.sv soc/net/ku5_net.sv soc/net/ku5_store.sv soc/net/sd_phy.sv soc/net/sd_reader.sv soc/net/ku5_card.sv soc/net/ku5_link.sv sim/link_wrap.sv sim/tb_link_rev.cpp > /dev/null
 	verilator --cc --exe --build -j 4 -O2 --x-assign fast -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module link_phy_wrap -Mdir sim/obj_link_phy -o ../tb_link_phy \
 		soc/net/rgmii_phy_ku5p.sv soc/net/ku5_net.sv sim/link_phy_wrap.sv sim/tb_link_phy.cpp > /dev/null
 link: link-build
@@ -160,6 +160,38 @@ vhid-2:
 	sim/tb_vhid_real bios dos
 vhid-3:
 	sim/tb_vhid_real win98 fast random
+
+# The PC's disk from the microSD card: reader, local host, store, with a model of a card and of a host that comes and goes (tb_card: test, seed, milliseconds);
+# the second build has the slow clock of the board at the beginning
+CARD_SRC := soc/ku5p_ddr4_bridge.sv soc/net/ku5_net.sv soc/net/ku5_store.sv soc/net/sd_phy.sv soc/net/sd_reader.sv soc/net/ku5_card.sv soc/net/ku5_link.sv sim/card_wrap.sv sim/tb_card.cpp
+CARD := verilator --cc --exe --build -j 4 -O3 --x-assign unique --x-initial unique -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module card_wrap
+card-build:
+	$(CARD) -Mdir sim/obj_card -o ../tb_card $(CARD_SRC) > /dev/null
+	$(CARD) -GSLOW=640 -Mdir sim/obj_card_640 -o ../tb_card_640 $(CARD_SRC) > /dev/null
+card: card-build
+	$(MAKE) -j 4 card-1 card-2 card-3 card-4 card-5 card-6
+card-1:
+	sim/tb_card places
+	sim/tb_card boot
+	sim/tb_card claim
+	sim/tb_card cable
+card-2:
+	sim/tb_card alien
+card-3:
+	sim/tb_card kinds
+	sim/tb_card_640 boot
+card-4:
+	sim/tb_card bad
+card-5:
+	sim/tb_card mix $(CARD_SEED) 40
+	sim/tb_card fill
+card-6:
+	sim/tb_card wide $(CARD_SEED) 40
+CARD_SEED ?= 1
+
+# The whole FPGA with a card in the slot (10 minutes)
+card-soc:
+	python3 -B sim/test_card_soc.py --build
 
 # The card tool (a bitstream of its own that writes the microSD card): its RTL with a model of a card, driven by the real program tools/ku5_card.py over UDP
 card-tool-build:

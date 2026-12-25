@@ -8,6 +8,7 @@
 //   - 100 MHz diff clock (J23) + 2 GB 32-bit DDR4 (ddr4_0 MIG -> 128 MiB RAM)
 //   - HDMI OUT (J7, Bank 65 1.8V LVDS, jumper J5 1-2): 1280x720p60 + 48kHz PCM
 //   - YT8531 Gigabit Ethernet RGMII (Bank 87 LVCMOS33): Pure-RTL UDP Disk & HID
+//   - microSD slot J12 (3.3 V, 4 data lines, read only): the disk without any host, chosen in a menu (soc/net/ku5_card.sv)
 //   - J16 Physical PS/2 Open-Drain Dual-Mux (J11/J10 KBD, J9/H9 MSE, LVCMOS33)
 //   - CH340E USB UART TX (F15, 115200 8N1) mirroring Bochs 0xE9 / COM1 console
 //   - Status LEDs (G26/G25) + Quiet 25 kHz / 30% Fan PWM (AE18)
@@ -44,6 +45,12 @@ module ku5p_pc_top #(
   // ---- Onboard Battery-Backed PCF8563 Hardware RTC I2C (Bank 84 LVCMOS33) ----
   inout  wire         iic_scl,
   inout  wire         iic_sda,
+
+  // ---- microSD slot J12 (Bank 84 LVCMOS33): the data lines are inputs, nothing here can write a card ----
+  output logic        sd_clk,
+  inout  wire         sd_cmd,
+  input  logic [3:0]  sd_dat,
+  input  logic        sd_cd_n,
 
   // ---- YT8531 Gigabit Ethernet RGMII (Bank 87 LVCMOS33) ----
   input  logic        eth_rxc,
@@ -201,6 +208,10 @@ module ku5p_pc_top #(
   (* ASYNC_REG = "TRUE" *) logic [1:0] key1_sync     = 2'b11;
   (* ASYNC_REG = "TRUE" *) logic [1:0] net_link_sync = 2'b00;
   logic        net_link_seen, net_disk_busy;
+  // the card in the slot: the PC has to wait while the disk is chosen or changed; the card is its disk; the menu runs (then KEY0 is a key of the menu, not the reset)
+  logic        card_hold, card_up, card_menu, card_refused;
+  (* ASYNC_REG = "TRUE" *) logic [2:0] card_hold_s = 3'b111;
+  (* ASYNC_REG = "TRUE" *) logic [2:0] card_up_s = 3'b000, card_menu_s = 3'b000, card_ref_s = 3'b000;
 
   logic [6:0]  soc_rst_cnt     = 7'd0;
   logic [29:0] cold_net_wait_q = 30'd0;
@@ -218,17 +229,23 @@ module ku5p_pc_top #(
     jtag_igk0_sync <= {jtag_igk0_sync[0], jtag_ctrl_q[2]};
     jtag_txci_sync <= {jtag_txci_sync[0], jtag_ctrl_q[1]};
 
+    card_hold_s    <= {card_hold_s[1:0], card_hold};
+    card_up_s      <= {card_up_s[1:0],   card_up};
+    card_menu_s    <= {card_menu_s[1:0], card_menu};
+    card_ref_s     <= {card_ref_s[1:0],  card_refused};
+
     // On cold power-on / FPGA config, hold soc_rst until Gigabit UDP server link is seen
     // (or 6s fallback timeout) so BIOS boots immediately on cold flash with 0 retries!
-    if (!uirst_sync[2] && calib_sync[2] && slock_sync[2] && !cold_net_done_q) begin
-      if (net_link_sync[1] || (cold_net_wait_q >= 30'd737_000_000))
+    // A card in the slot is looked at first (ku5_card: hold); with a disk of the card nobody has to be waited for.
+    if (!uirst_sync[2] && calib_sync[2] && slock_sync[2] && !cold_net_done_q && !card_hold_s[2]) begin
+      if (card_up_s[2] || net_link_sync[1] || (cold_net_wait_q >= 30'd737_000_000))
         cold_net_done_q <= 1'b1;
       else
         cold_net_wait_q <= cold_net_wait_q + 30'd1;
     end
 
-    if (uirst_sync[2] || !calib_sync[2] || !slock_sync[2] || !cold_net_done_q ||
-        (!key0_sync[1] && !jtag_igk0_sync[1]) || jtag_rst_sync[1]) begin
+    if (uirst_sync[2] || !calib_sync[2] || !slock_sync[2] || !cold_net_done_q || card_hold_s[2] ||
+        (!key0_sync[1] && !jtag_igk0_sync[1] && !card_menu_s[2]) || jtag_rst_sync[1]) begin
       soc_rst_cnt <= 7'd0;
       soc_rst     <= 1'b1;
     end else if (soc_rst_cnt != 7'd127) begin
@@ -432,6 +449,21 @@ module ku5p_pc_top #(
   end
 
   // ==========================================================================
+  // 6a. microSD slot J12, and what the menu of the card has: port EAh. Read: 01b, 0, 0, 0, last choice refused, KEY1, KEY0 (1: pressed); FFh when the menu
+  //     is not the disk. Written: Axh start disk x, 0xh disk x is marked (soc/net/ku5_card.sv)
+  // ==========================================================================
+  logic         sd_cmd_i, sd_cmd_o, sd_cmd_t;
+  IOBUF u_sd_cmd_pad (.I(sd_cmd_o), .O(sd_cmd_i), .T(sd_cmd_t), .IO(sd_cmd));
+  logic         bm_we, bm_tog_q = 1'b0;
+  logic [7:0]   bm_d, bm_d_q = 8'd0;
+  logic [3:0]   card_show;
+  logic [127:0] card_st;
+  wire  [7:0]   bm_q = card_menu_s[2] ? {5'b01000, card_ref_s[2], !key1_sync[1], !key0_sync[1]} : 8'hFF;
+  always_ff @(posedge clk_soc) if (bm_we && card_menu_s[2]) begin bm_d_q <= bm_d; bm_tog_q <= !bm_tog_q; end
+  logic [15:0]  jtag_card_q = 16'd0;                 // command word A55Dh (see ct_d in ku5_card.sv)
+  logic         jtag_card_tog_q = 1'b0;
+
+  // ==========================================================================
   // 6b. Onboard Battery-Backed PCF8563 Hardware RTC I2C Bridge (clk_50m)
   // ==========================================================================
   logic        iic_scl_in, iic_sda_in, iic_scl_oe_n, iic_sda_oe_n;
@@ -577,8 +609,9 @@ module ku5p_pc_top #(
     .phys_ps2_mouseclk_oe_n (ps2_oe_n[2]),
     .phys_ps2_mousedat_oe_n (ps2_oe_n[3]),
     // Hold KEY1 low to suppress virtual auto-responder when using physical-only J16 PS/2
-    .phys_ps2_kbd_present   (!key1_sync[1]),
-    .phys_ps2_mouse_present (!key1_sync[1]),
+    // (in the menu of the card KEY1 goes to the next disk)
+    .phys_ps2_kbd_present   (!key1_sync[1] && !card_menu_s[2]),
+    .phys_ps2_mouse_present (!key1_sync[1] && !card_menu_s[2]),
     .vid_ce                 (vid_ce),
     .vid_hs                 (vid_hs),
     .vid_vs                 (vid_vs),
@@ -596,6 +629,7 @@ module ku5p_pc_top #(
     .ext_rtc_valid          (rtc_valid_soc_s[1]),
     .ext_rtc_sync           (ext_rtc_sync_soc),
     .ext_rtc_bcd_time       (rtc_rd_bcd_50m),
+    .bm_q, .bm_we, .bm_d,
     .dbg_char_we            (dbg_char_we),
     .dbg_char_data          (dbg_char_data),
     .dbg_post_code          (dbg_post_code),
@@ -742,9 +776,18 @@ module ku5p_pc_top #(
     busy_sync_50m <= {busy_sync_50m[0], net_disk_busy};
   end
 
+  // The menu of the card: LED1 flashes as many times as the number of the marked disk, then there is a pause
+  (* ASYNC_REG = "TRUE" *) logic [1:0] menu_sync_50m = 2'b00;
+  logic [5:0] flash_q = 6'd0;
+  always_ff @(posedge clk_50m) begin
+    menu_sync_50m <= {menu_sync_50m[0], card_menu};
+    if (hb_cnt[22:0] == 23'd0) flash_q <= (flash_q >= {1'b0, card_show, 1'b0} + 6'd8) ? 6'd0 : flash_q + 6'd1;       // (0.17 s; card_show stands still for a long time)
+  end
+  wire flash_on = !flash_q[0] && (flash_q < {1'b0, card_show, 1'b0} + 6'd2);
+
   // LED0: DDR4 calib heartbeat; LED1: solid when Mac UDP host linked, blinks on disk I/O
   assign led[0] = calib_done ? hb_cnt[25] : 1'b0;
-  assign led[1] = link_sync_50m[1] ^ busy_sync_50m[1];
+  assign led[1] = menu_sync_50m[1] ? flash_on : (link_sync_50m[1] ^ busy_sync_50m[1]);
 
   // ==========================================================================
   // 11. Live JTAG BSCANE2 (USER4) 4-Bank x 256-bit X-Ray Telemetry & Control
@@ -939,12 +982,14 @@ module ku5p_pc_top #(
   ku5_link #(.FPGA_IP(FPGA_IP)) u_link (
     .soc_clk(clk_soc), .soc_rst, .disk_sectors,
     .blk_rd_req, .blk_wr_req, .blk_lba, .blk_buf_we, .blk_buf_waddr, .blk_buf_wdata, .blk_buf_raddr, .blk_buf_rdata, .blk_done,
+    .blk_err,
     .cd_on, .cd_req, .cd_c, .cd_busy, .cd_ans, .cd_a, .in_req, .in_d, .in_ack, .con_we(dbg_char_we), .con_data(dbg_char_data), .pc_state,
+    .sd_clk, .sd_cmd_o, .sd_cmd_t, .sd_cmd_i, .sd_dat_i(sd_dat), .sd_cd_n, .key_a(!key[1]), .bm_tog(bm_tog_q), .bm_d(bm_d_q), .ct_tog(jtag_card_tog_q), .ct_d(jtag_card_q),
+    .hold(card_hold), .up(card_up), .menu_on(card_menu), .refused(card_refused), .show(card_show), .card_st,
     .ui_clk, .ui_rst, .mem_ready(calib_done), .k_valid, .k_wr, .k_addr, .k_data, .k_ready, .kd_valid, .kd_data,
     .gmii_clk, .gmii_rst, .gmii_rx_dv, .gmii_rx_valid, .gmii_rx_er, .gmii_rxd, .gmii_tx_step, .gmii_tx_en, .gmii_txd,
     .link(net_link_seen), .busy(net_disk_busy),
     .n_ok(udp_rx_ok_cnt), .n_tx(udp_tx_cnt), .n_again8(udp_retry_cnt), .n_crc8(udp_crc_err_cnt), .n_drop8(udp_bad_seq_cnt));
-  assign blk_err = 1'b0;
 
   // Bank 0: Live SoC/CPU/DDR4/ETH/Video (magic 0x55AA)
   wire [31:0] jtag_w0 = {
@@ -1035,10 +1080,11 @@ module ku5p_pc_top #(
   };
 
   // Bank 7 (magic 0x55A7): CRC-32 of the source pixels of the last HDMI frame (compare with a screenshot); a sample for the profiler
-  // (ku5_jtag_probe.py --profile): address of the instruction at the head of the ROB, entries, CPL, its operation, halted / waiting for a device
+  // (ku5_jtag_probe.py --profile): address of the instruction at the head of the ROB, entries, CPL, its operation, halted / waiting for a device;
+  // the state of the card in the slot (st in ku5_card.sv, ku5_jtag_probe.py --card)
   wire [255:0] jtag_bank7 = {
-    {16'h55A7, 16'd0},
-    128'd0,
+    {16'h55A7, 16'h5344},                            // ("SD": this bitstream has the card)
+    card_st,
     {dbg_rob_cnt, dbg_cpl, dbg_rob_head_op, 13'd0, dbg_io_pending, dbg_mmio_pending, dbg_cpu_halted},
     dbg_rob_head_pc,
     hdmi_frame_crc
@@ -1089,6 +1135,9 @@ module ku5p_pc_top #(
           jtag_rtc_wr_q    <= bscan_sr_q[87:32];
           jtag_rtc_is_wr_q <= bscan_sr_q[88];
           jtag_rtc_tog_q   <= ~jtag_rtc_tog_q;
+        end else if (bscan_sr_q[31:16] == 16'hA55D) begin
+          jtag_card_q      <= bscan_sr_q[47:32];
+          jtag_card_tog_q  <= ~jtag_card_tog_q;
         end
       end
     end

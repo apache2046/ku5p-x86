@@ -21,7 +21,8 @@ set_output_delay -clock sd_clk -max  6.5 [get_ports sd_cmd]
 set_output_delay -clock sd_clk -min -2.5 [get_ports sd_cmd]
 set_multicycle_path -setup -start 3 -to [get_clocks sd_clk]
 set_multicycle_path -hold  -start 4 -to [get_clocks sd_clk]
-# from the card: 2.5 .. 14 ns after its clock, 1 ns for the board both ways; taken at 6 T (sampling time 6 of sd_reader and ku5_card.py)
+# from the card: 2.5 .. 14 ns after its clock, 1 ns for the board both ways; taken at 6 T: that is enough for the slowest card (the
+# designs begin with 5 T, which fits the card measured on the board better, and go on to 6 and 7 T after errors; the registers in the pads are the same)
 set_input_delay -clock sd_clk -max 15.0 [get_ports {sd_cmd sd_dat[*]}]
 set_input_delay -clock sd_clk -min  2.5 [get_ports {sd_cmd sd_dat[*]}]
 set_multicycle_path -setup -end 6 -from [get_clocks sd_clk]

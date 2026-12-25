@@ -118,6 +118,10 @@ module pc_soc_top #(
   input  logic [55:0] ext_rtc_bcd_time = 56'd0, // {yr, c_mon, dow(0..6), day, hr, min, sec}
 
   // Debug Console (Bochs 0xE9/0x402 + COM1 0x3F8 TX) & POST/CPU Observability
+  // Port EAh: the menu of the card (soc/net/ku5_card.sv, soc/firmware/cardmenu.asm). Without the menu nobody is there: FFh
+  input  logic [7:0]  bm_q = 8'hFF,
+  output logic        bm_we,
+  output logic [7:0]  bm_d,
   output logic        dbg_char_we,
   output logic [7:0]  dbg_char_data,
   output logic [7:0]  dbg_post_code,
@@ -770,6 +774,7 @@ module pc_soc_top #(
     else if (com1_cs)                                    isa_mux_byte = com1_rdata_c;
     else if (elcr_cs)                                    isa_mux_byte = isa_port[0] ? elcr1_q : elcr0_q;
     else if (bochs_dbg_cs)                               isa_mux_byte = 8'hE9;
+    else if (isa_port == 16'h00EA)                       isa_mux_byte = bm_q;
     else if (ide2_cs)                                    isa_mux_byte = 8'h00;
     else                                                 isa_mux_byte = 8'hFF;
   end
@@ -780,6 +785,8 @@ module pc_soc_top #(
     isa_wr_pulse_q <= 1'b0;
     dbg_char_we    <= 1'b0;
     dbg_post_we    <= 1'b0;
+    bm_we          <= isa_wr_pulse_q && (isa_port == 16'h00EA) && !rst;
+    if (isa_wr_pulse_q) bm_d <= isa_wbyte;
 
     if (rst) begin
       isa_st_q        <= ISA_IDLE;

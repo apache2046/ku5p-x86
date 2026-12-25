@@ -78,6 +78,9 @@ if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
   read_verilog -sv "${repo}/soc/net/rgmii_phy_ku5p.sv"
   read_verilog -sv "${repo}/soc/net/ku5_net.sv"
   read_verilog -sv "${repo}/soc/net/ku5_store.sv"
+  read_verilog -sv "${repo}/soc/net/sd_phy.sv"
+  read_verilog -sv "${repo}/soc/net/sd_reader.sv"
+  read_verilog -sv "${repo}/soc/net/ku5_card.sv"
   read_verilog -sv "${repo}/soc/net/ku5_link.sv"
   read_verilog -sv "${repo}/soc/pcf8563_rtc_bridge.sv"
   read_verilog -sv "${repo}/soc/ku5p_ddr4_bridge.sv"
@@ -94,6 +97,7 @@ if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
   }
 
   read_xdc "${repo}/fpga/atk_ku5_pc.xdc"
+  read_xdc "${repo}/fpga/sd_card.xdc"
 
   # v6.4: Compact -no_timing_driven synthesis (AreaOptimized_high cuts ~4-8K LUTs to keep KU5P <80% and prevent Route 35-447!)
   set synth_dir [expr {[info exists ::env(SYNTH_DIR)] && $::env(SYNTH_DIR) ne "" ? $::env(SYNTH_DIR) :

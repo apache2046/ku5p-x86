@@ -3000,5 +3000,440 @@
     "              u[0]              = mk_uop(UOP_MMX_A, FU_FP); u[0].cc = MXA_MOV;\n"
    ]
   ]
+ },
+ {
+  "name": "card_cd_takes_places",
+  "bug": "rule: with the card nothing may take the place of a written sector; sectors of the CD-ROM drive did",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "(keep && c_lba[27]) ? {5'b11100, c_lba[16:7]} : ",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "card_behind_the_end",
+  "bug": "rule: a sector behind the end of the disk has the place of another one: writing there must not reach it",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "if (keep && job == J_IDE && !c_lba[27] && c_lba[26:0] >= sectors[26:0]) begin",
+    "if (1'b0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "card_queue_grows",
+  "bug": "planted: written sectors go into the queue for a host that is not there",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "dq_we <= !keep;",
+    "dq_we <= 1'b1;"
+   ]
+  ]
+ },
+ {
+  "name": "card_waits_for_network",
+  "bug": "planted: a sector of the card is only asked for when the queue for the network has room (cable out: never)",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "(!tx_full || (keep && !c_lba[27]))",
+    "!tx_full"
+   ]
+  ]
+ },
+ {
+  "name": "card_abandoned_read_blocks",
+  "bug": "before its first bitstream: a sector of the CD-ROM drive nobody answers for stayed the request of the store for ever, the disk stood still",
+  "fixed": "this commit",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_link.sv",
+    "else if (gone && other && !b_wr) begin",
+    "else if (1'b0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "card_too_large",
+  "bug": "rule: a disk of more than 1792 MB has two sectors for one place and must be refused",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_card.sv",
+    "(e_n <= MAXS) && (e_a",
+    "(e_a"
+   ]
+  ]
+ },
+ {
+  "name": "card_other_card_taken",
+  "bug": "rule: another card in the slot must not be read into the disk that is in use",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_card.sv",
+    "wire          same = (r_cid == my_cid) && (h_ser == my_ser);",
+    "wire          same = 1'b1;"
+   ]
+  ]
+ },
+ {
+  "name": "card_header_sum",
+  "bug": "planted: the sum of the header is not looked at",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_card.sv",
+    "(h_sum == 32'd0) && ",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "card_host_takes_used_disk",
+  "bug": "rule: a host may take over only until the disk of the card is used",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_card.sv",
+    "(!used || ct[7])",
+    "1'b1"
+   ]
+  ]
+ },
+ {
+  "name": "card_reads_over_the_end",
+  "bug": "planted: reading ahead does not stop at the end of the disk",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_card.sv",
+    "else if (page && (pos + 28'd1 == len)) begin",
+    "else if (1'b0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "card_old_page",
+  "bug": "rule: what is left of the disk before must be gone when another one begins",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_card.sv",
+    "if (pv == 2'd0 && a == A_IDLE && k == 4'd0) begin",
+    "if (k == 4'd0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "card_marks_stay",
+  "bug": "planted: the marks of complete 64 KB are not cleared for another disk",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_card.sv",
+    "gen <= gen + 7'd1; dn_clr <= '0;",
+    "gen <= gen + 7'd1;"
+   ]
+  ]
+ },
+ {
+  "name": "card_mark_too_early",
+  "bug": "planted: 64 KB count as complete although they were not read from their beginning",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_card.sv",
+    "C_GO: begin clean <= 1'b0;",
+    "C_GO: begin clean <= 1'b1;"
+   ]
+  ]
+ },
+ {
+  "name": "card_no_error_for_the_pc",
+  "bug": "planted: a sector that cannot be read is tried for ever",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_card.sv",
+    "begin want_v <= 1'b0; w_bad <= 1'b1; end",
+    "begin want_v <= 1'b0; end"
+   ]
+  ]
+ },
+ {
+  "name": "card_crc_not_checked",
+  "bug": "planted: the CRC of a sector is not looked at",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/sd_reader.sv",
+    "d_ok <= c_z && (&q_dat);",
+    "d_ok <= &q_dat;"
+   ]
+  ]
+ },
+ {
+  "name": "card_clock_does_not_stop",
+  "bug": "planted: the card goes on without room for the next sector",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/sd_reader.sv",
+    "wire         halt = (dt == D_CRC) && !room;",
+    "wire         halt = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "card_one_way_only",
+  "bug": "planted: after errors always the same sampling time",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/sd_reader.sv",
+    "way <= way + 2'd1; at_once <= 1'b1;",
+    "at_once <= 1'b1;"
+   ]
+  ]
+ },
+ {
+  "name": "card_sampled_early",
+  "bug": "planted: the first sampling time at 50 MHz is 4 ns too early; only the other ways of the list would hide it",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/sd_reader.sv",
+    "(way == 2'd2) ? 4'd7 : 4'd5;",
+    "(way == 2'd2) ? 4'd7 : 4'd4;"
+   ]
+  ]
+ },
+ {
+  "name": "card_let_go_too_early",
+  "bug": "before its first bitstream: the PC was started without its disk when a card needed another sampling time at the beginning",
+  "fixed": "this commit",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/sd_reader.sv",
+    "if (((q == Q_APP || q == Q_OP) && !why[0]) || (&n_st)) tried <= 1'b1;",
+    "if (1'b1) tried <= 1'b1;"
+   ]
+  ]
+ },
+ {
+  "name": "cd_asked_without_end",
+  "bug": "before its first bitstream: every look at the disk while the PC waited for a sector of the CD withdrew the request and asked again, faster than the answers fit through the cable: the drive stood still",
+  "fixed": "this commit",
+  "tests": [
+   "ut5d_atapi"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_link.sv",
+    "else if (gone && other && !b_wr) begin",
+    "else if (gone && !b_wr) begin"
+   ]
+  ]
+ },
+ {
+  "name": "tool_speed_crashes",
+  "bug": "5f96ba9: the command \"speed\" used the name of the connection for a number and ended with an error",
+  "fixed": "",
+  "tests": [
+   "card_tool"
+  ],
+  "edits": [
+   [
+    "tools/ku5_card.py",
+    "if e: d = (u - e) % T; print(",
+    "if e: d = b = (u - e) % T; print("
+   ]
+  ]
+ },
+ {
+  "name": "card_command_crc",
+  "bug": "planted: a damaged answer is taken for a good one",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/sd_phy.sv",
+    "bad <= !q_cmd || (kind != 2'd3 && c7 != 7'd0) ||",
+    "bad <= !q_cmd ||"
+   ]
+  ]
+ },
+ {
+  "name": "tool_block_not_confirmed",
+  "bug": "planted: the card tool does not look whether the card took a block",
+  "fixed": "",
+  "tests": [
+   "card_tool"
+  ],
+  "edits": [
+   [
+    "soc/cardtool/sd_remote.sv",
+    "if (sr == 3'b010) d <= D_BUSY;",
+    "if (1'b1) d <= D_BUSY;"
+   ]
+  ]
+ },
+ {
+  "name": "tool_busy_ignored",
+  "bug": "planted: the card tool sends the next block while the card is busy",
+  "fixed": "",
+  "tests": [
+   "card_tool"
+  ],
+  "edits": [
+   [
+    "soc/cardtool/sd_remote.sv",
+    "sk <= q_dat[0] ? sk + 3'd1 : 3'd0;\n          if (sk == 3'd3 && q_dat[0]) begin",
+    "sk <= sk + 3'd1;\n          if (sk == 3'd3) begin"
+   ]
+  ]
+ },
+ {
+  "name": "tool_ring_runs_empty",
+  "bug": "6620d05 (card tool, version 1): with an empty ring the FPGA wrote its old contents, with a right CRC, and went on without a limit. Found on the board: the card had other contents than the file",
+  "fixed": "",
+  "tests": [
+   "card_tool"
+  ],
+  "edits": [
+   [
+    "soc/cardtool/sd_remote.sv",
+    "room <= (d == D_ROOM) && (pos < lim);",
+    "room <= (pos != lim);"
+   ]
+  ]
+ },
+ {
+  "name": "tool_reads_over_the_limit",
+  "bug": "planted: the clock of the card does not stop when the ring is full of blocks nobody has fetched",
+  "fixed": "",
+  "tests": [
+   "card_tool"
+  ],
+  "edits": [
+   [
+    "soc/cardtool/sd_remote.sv",
+    "next <= (pos + 32'd1 != lim) || fin || sink;",
+    "next <= 1'b1;"
+   ]
+  ]
+ },
+ {
+  "name": "tool_trusts_version_1",
+  "bug": "rule: with a bitstream of version 1 all blocks of a command have to be in the ring before it begins",
+  "fixed": "",
+  "tests": [
+   "card_tool"
+  ],
+  "edits": [
+   [
+    "tools/ku5_card.py",
+    "if s.b.st['version'] < 2: c = min(c, RING)",
+    "if False: c = min(c, RING)"
+   ]
+  ]
+ },
+ {
+  "name": "tool_lost_packets",
+  "bug": "planted: the card tool does not count whether all packets came",
+  "fixed": "",
+  "tests": [
+   "card_tool"
+  ],
+  "edits": [
+   [
+    "tools/ku5_card.py",
+    "if (s.ask(STATE)['kb'] - a) & 0xFFFFFFFF == c: break",
+    "s.ask(STATE); break"
+   ]
+  ]
+ },
+ {
+  "name": "mkcard_folders_not_moved",
+  "bug": "planted: the entries of folders keep the old clusters when a partition is made smaller",
+  "fixed": "",
+  "tests": [
+   "mkcard"
+  ],
+  "edits": [
+   [
+    "tools/mkcard.py",
+    "                struct.pack_into('<H', d, o + 26, g(k))\n",
+    "                if not a & 16: struct.pack_into('<H', d, o + 26, g(k))\n"
+   ]
+  ]
  }
 ]
