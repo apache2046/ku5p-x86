@@ -18,7 +18,7 @@ def boot(img, *put):
         if run('start.py', bit, '--image', f'img/{img}.img', '--fresh', *p) == 0: return True
     return False
 GU = labpath.W + '/tools/lab/guest/'; EX = labpath.LAB + '/guest/'              # batch files; programs made by tools/lab/guest/build.py
-# part: image (board/img), files that are copied to D: first, scripts. lab = StarCraft, Red Alert, Diablo, ERA, ERAG, test programs; apps = applications; games_b = the Windows games of wingames.py
+# part: image (board/img), files that are copied to D: first, scripts. lab = StarCraft, Red Alert, Diablo, ERA, ERAG, test programs; apps = applications; games_c = the Windows games of wingames.py and newgames.py
 P = {
  'check':  ('lab', [(EX + x, x) for x in ('GDICHK.EXE', 'VGAWR.COM') if os.path.exists(EX + x)], [('firstcheck.py', tag)]),
  'colors': ('lab', [], [('colorshd.py',)]),
@@ -33,9 +33,9 @@ P = {
  'dospix': ('lab', [], [('opendos.py',), ('dospix.py', tag)]),
  'copy':   ('lab', [], [('copycheck.py', '2')]),
  'apps':   ('apps', [(GU + 'APPS.BAT', 'APPS.BAT')], [('apps2.py', tag)]),
- 'cpu':    ('games_b', [], [('cpugames.py', tag)]),
- 'win':    ('games_b', [], [('wingames.py', tag)]),
- 'scroll': ('games_b', [], [('scrollspd.py', tag)]),
+ 'cpu':    ('games_c', [], [('cpugames.py', tag)]),
+ 'win':    ('games_c', [], [('wingames.py', tag)]),
+ 'scroll': ('games_c', [], [('scrollspd.py', tag)]),
 }
 if 'dos' in want and 'dospix' not in want: want.insert(want.index('dos') + 1, 'dospix')
 out(f'##### {tag} {bit} {time.strftime("%d.%m. %H:%M")} parts {want}')
