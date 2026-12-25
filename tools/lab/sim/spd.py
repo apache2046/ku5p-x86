@@ -7,6 +7,8 @@ from ku import *
 N, J = sys.argv[1], int(sys.argv[2]); sets = sys.argv[3].split(','); B = sys.argv[4:]; C = S + '/ck'; sc = []
 for x in sets:
     d, _, p = x.partition('/'); sc += [(d, os.path.basename(f)[:-4]) for f in sorted(glob.glob(f'{C}/{d}/{p or "*"}.ram')) if os.path.exists(f[:-4] + '.regs')]
+gone = [f'{d}/{os.path.basename(f)[:-4]}' for x in sets for d, _, q in [x.partition('/')] for f in glob.glob(f'{C}/{d}/{q or "*"}.ram') if not (os.path.exists(f) and os.path.exists(f[:-4] + '.regs'))]
+if gone: sys.exit(f'{len(gone)} scenes have no contents (dead links or no .regs): {" ".join(sorted(gone)[:6])} ...: make them again or name the scenes one by one')
 if not sc or len(B) < 2: sys.exit(f'nothing to compare: {len(sc)} scenes for {sets}, builds {B} (sets are separated by commas)')
 def run(b, d, s):
     h = f'{C}/h/spd_{b}_{s}.txt'; g = f'{C}/h/spd_{b}_{s}.bin'
