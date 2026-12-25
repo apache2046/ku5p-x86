@@ -90,6 +90,9 @@ def tasks(tier, py, tb, seed, jobs):
     T.append(('module', 's3_cursor', ['make', '-C', ROOT, 's3-cursor'], 'hardware cursor in one piece when it is moved while it is displayed'))
     if os.path.exists(ROOT + '/tools/lab/names.py'): T.append(('module', 'script_names', [py, '-B', ROOT + '/tools/lab/names.py'], 'no script uses a name that is defined nowhere (a forgotten import shows only when the line runs)'))
     T.append(('module', 'link', ['make', '-C', ROOT, 'link'], 'network, disk store, input packets: a host that loses, repeats, damages and overtakes packets, is restarted, brings another disk'))
+    T.append(('module', 'card', ['make', '-C', ROOT, 'card', f'CARD_SEED={seed}'], 'disk from the microSD card: every kind of card, pulled out, exchanged, damaged; menu, host or card; a written sector is never lost or old again'))
+    T.append(('module', 'card_tool', ['make', '-C', ROOT, 'card-tool'], 'the bitstream that writes the card, with its real program over UDP: faults of the card and of the network, the card pulled out'))
+    T.append(('module', 'mkcard', [py, '-B', SIM + '/test_mkcard.py', str(seed)], 'image of the card: a FAT16 partition made smaller with random trees, places of the disks, wrong wishes'))
     T.append(('module', 'vhid', ['make', '-C', ROOT, 'vhid'], 'virtual keyboard and mouse: every byte, answer, movement and click as a BIOS, a DOS driver and Windows 98 read them; nothing hangs'))
     for m in ('test_win98_std', 'test_sys_m12', 'test_paging_m13', 'test_nt5'):
         for f in functions(m): T.append(('directed', f if m == 'test_win98_std' else m.split('_')[1] + f[4:], me + ['func', m, f], ''))
@@ -120,6 +123,7 @@ def tasks(tier, py, tb, seed, jobs):
 def soc_tasks(py):
     me = [py, '-B', ME, '--one']
     T = [('soc', os.path.basename(f)[:-3], me + ['soc', f], '') for f in ('sim/test_soc_m2.py', 'sim/test_pc_chipset_std.py', 'sim/test_ide_win98.py', 'sim/test_cdrom_soc.py', 'sim/test_mouse_soc.py', 'sim/test_vesa_modes.py')]
+    T.append(('soc', 'card_soc', [py, '-B', SIM + '/test_card_soc.py', '--build'], 'the whole FPGA with a card in the slot: BIOS, menu, keys, reset, the disk that was chosen'))
     T += [('soc', n, ['make', '-C', ROOT, n], '') for n in ('s3-crtc', 's3-model', 's3-big', 'vid-port', 's3-accel-cmp')]
     T.append(('soc', 'vgawr', [py, '-B', SIM + '/soc_vgawr.py', '--check'], 'clocks for each write into the window at A0000h'))
     T.append(('soc', 'rep_io_soc', [py, '-B', SIM + '/soc_rep_io.py', '--check'], 'clocks for each element of REP INS / OUTS at the port of the disk controller'))
@@ -174,9 +178,9 @@ def mutants(py, only, jobs, seed):
         t0 = time.time(); D = tempfile.mkdtemp(prefix='mut_' + m['name'][:20] + '_')
         try:
             for d in ('rtl', 'sim', 'tests'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'out', '__pycache__', 'tb_*[!p]'), symlinks=True)
-            for d in ('soc/vendor', 'soc/firmware', 'soc/net', 'soc/sim/win_post', 'soc/sim/s3_accel_cmp', 'soc/sim/s3_big', 'soc/sim/s3_crtc'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'tb_win_post', 'tb_s3_accel', 'tb_s3_big', 'tb_s3_crtc'))
+            for d in ('soc/vendor', 'soc/firmware', 'soc/net', 'soc/cardtool', 'soc/sim/win_post', 'soc/sim/s3_accel_cmp', 'soc/sim/s3_big', 'soc/sim/s3_crtc'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'tb_win_post', 'tb_s3_accel', 'tb_s3_big', 'tb_s3_crtc'))
             for f in glob.glob(ROOT + '/soc/*.sv'): shutil.copy(f, D + '/soc/')
-            shutil.copy(ROOT + '/Makefile', D); os.makedirs(D + '/tools', exist_ok=True); shutil.copy(ROOT + '/tools/ku5_atapi.py', D + '/tools/')
+            shutil.copy(ROOT + '/Makefile', D); os.makedirs(D + '/tools', exist_ok=True); [shutil.copy(ROOT + '/tools/' + x, D + '/tools/') for x in ('ku5_atapi.py', 'ku5_card.py', 'mkcard.py', 'ku5_jtag_probe.py')]
             for f in glob.glob(SIM + '/tb_*.cpp'): shutil.copy(f, D + '/sim/')
             for f, x, y in m['edits']:
                 t = open(f'{D}/{f}').read()
@@ -186,7 +190,7 @@ def mutants(py, only, jobs, seed):
             if any(n.startswith('caches') for n in m['tests']): r = subprocess.run(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), cwd=D, capture_output=True, text=True)
             if any(n.startswith('muldiv') for n in m['tests']): r = subprocess.run(verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'), cwd=D, capture_output=True, text=True)
             if any(n.startswith('trans_') for n in m['tests']): r = subprocess.run(verilate('trans_wrap', TRANS, 'trans', 'sim/obj_trans', RANDOM), cwd=D, capture_output=True, text=True)
-            if r.returncode == 0 and not all(re.match('caches|muldiv|trans_|win_post|s3_model|vid_scaler|s3_cursor|link|vhid|ut5d_atapi', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
+            if r.returncode == 0 and not all(re.match('caches|muldiv|trans_|win_post|s3_model|vid_scaler|s3_cursor|link|vhid|ut5d_atapi|card|mkcard', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
             if r.returncode: return m, None, 'build: ' + (r.stdout + r.stderr)[-400:], time.time() - t0
             found = []
             for n in m['tests']:

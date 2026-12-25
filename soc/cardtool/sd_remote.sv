@@ -57,7 +57,9 @@ module sd_remote #(parameter int SLOW = 640) (
     go_s <= {go_s[1:0], go_tog}; lim_s <= {lim_s[1:0], lim_tog}; cd_s <= {cd_s[1:0], sd_cd_n};
     c_go <= 1'b0; m_we <= 1'b0;
     if (lim_s[2] != lim_s[1]) lim <= lim_d;
-    room <= (pos != lim); next <= (pos + 32'd1 != lim) || fin || sink; fin <= (pos + 32'd1 == n);
+    // (room only counts in D_ROOM, from the second clock on: in the first one it would still be about the block before. That was the defect of version 1: with an empty
+    // ring it sent old contents, with a right CRC, and went on without a limit)
+    room <= (d == D_ROOM) && (pos < lim); next <= (pos + 32'd1 != lim) || fin || sink; fin <= (pos + 32'd1 == n);
     tm_0 <= (tm == 32'd1); if (tm != 32'd0) tm <= tm - 32'd1;
     if (s == S_CMD || s == S_DATA) t <= t + 40'd1;
     if (r_v && r_n >= 8'd8) ans <= {ans[126:0], r_b};
@@ -149,5 +151,5 @@ module sd_remote #(parameter int SLOW = 640) (
       idx <= '0; kind <= '0; dir <= '0; busy <= 1'b0; b8 <= 1'b0; b64 <= 1'b0; t <= '0; bmax <= '0; tm <= '0; tm_0 <= 1'b0; go_s <= '0; lim_s <= '0; pend <= 1'b0; no_cmd <= 1'b0;
     end
   end
-  assign st = {lim, bmax, 24'd0, t, ans, pos, 8'd1, q_dat, 2'd0, q_cmd, cd_s[2], err, 1'b0, c_bad, c_late, s != S_IDLE, tag_done};
+  assign st = {lim, bmax, 24'd0, t, ans, pos, 8'd2, q_dat, 2'd0, q_cmd, cd_s[2], err, 1'b0, c_bad, c_late, s != S_IDLE, tag_done};
 endmodule

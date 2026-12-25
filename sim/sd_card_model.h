@@ -22,11 +22,14 @@ struct SdCard {
   // ---- what kind of card ----
   bool v2 = true, hc = true, xc = false, can_hs = true, cmd6 = true; uint32_t sectors = 62333952; uint32_t serial = 0x12345678; uint8_t au_erased = 0x00;      // 32 GB
   // ---- times ----
-  uint64_t tx_clk = 4800, tx_cmd = 4800, rx = 3000, t_oh = 2500, t_od = 14000;            // ps
+  uint64_t tx_clk = 4800, tx_cmd = 4800, rx = 3000, t_oh = 2500, t_od = 14000, t_od_id = 50000;           // ps (t_od_id: before the card has its address)
+  double f_ident = 0.401;                                                                 // MHz, the same time (more only to shorten a simulation)
   uint64_t t_ocr = 2000000000ull, acc_min = 100000000, acc_max = 400000000, gap_ns = 200, busy_min = 5000000, busy_max = 40000000, t_erase = 3000000000ull; // ps (gap: ns)
   uint32_t ncr = 2;                                                                       // clocks to an answer, at least 2 (random up to this)
   int long_one = 0; uint64_t t_long = 0;                                                  // one access (or busy time) in so many takes this long
   // ---- faults ----
+  bool deaf = false;                                                                      // it has not heard a CMD12 and goes on sending, whatever the host wants
+  int hurt_long = 0;                                                                      // so many answers of 136 bits (CID, CSD) come damaged from now on
   int flip_data = 0, flip_cmd = 0, drop_cmd = 0, refuse = 0;                              // one in so many blocks read, answers, commands, blocks written
   std::function<bool(uint32_t)> unreadable;                                               // sectors that always come damaged
   // ---- contents ----
@@ -69,20 +72,21 @@ struct SdCard {
     L l = hl.front(); for (auto& x : hl) if (x.t <= t) l = x;
     c = l.c >= 0 ? l.c : in && o.cd ? (wild ? noise() & 1 : o.c) : 1; d = l.d >= 0 ? l.d : in && o.dd ? (wild ? noise() : o.d) : 15;
   }
-  void put(uint64_t edge) { nxt.t0 = edge + t_oh; nxt.t1 = edge + t_od; oq.push_back(nxt); while (oq.size() > 6) { cur = oq.front(); oq.pop_front(); } }
+  void put(uint64_t edge) { nxt.t0 = edge + t_oh; nxt.t1 = edge + (st < STBY ? t_od_id : t_od); oq.push_back(nxt); while (oq.size() > 6) { cur = oq.front(); oq.pop_front(); } }
 
   // ---- clock ----
+  bool hot = false;                                                                       // put in while the host was at work: what it sees first may be half a command, with the clock of the card before
   uint64_t clocks = 0; bool fresh = true; int hs_in = -1;
   void fall() {
     if (!in) return; if (t_fall > t_rise) return;
-    uint64_t w = now - t_rise; if (had_rise && w < (hs ? 7000u : 10000u)) bad("the clock is high for only %.1f ns", w / 1e3);
+    uint64_t w = now - t_rise; if (!hot && had_rise && w < (hs ? 7000u : 10000u)) bad("the clock is high for only %.1f ns", w / 1e3);
     t_fall = now; if (!hs) put(now);
   }
   void rise() {
     if (!in) return;
     if (had_rise) {
-      uint64_t p = now - t_rise, lo = now - t_fall; mhz = 1e6 / p; double lim = st < STBY ? 0.401 : hs ? 50.01 : 25.01;
-      if (mhz > lim) bad("%.2f MHz in state %d (%s speed), %.2f allowed", mhz, st, hs ? "high" : "default", lim); if (lo < (hs ? 7000u : 10000u)) bad("the clock is low for only %.1f ns", lo / 1e3);
+      uint64_t p = now - t_rise, lo = now - t_fall; mhz = 1e6 / p; double lim = st < STBY ? f_ident : hs ? 50.01 : 25.01;
+      if (!hot) { if (mhz > lim) bad("%.2f MHz in state %d (%s speed), %.2f allowed", mhz, st, hs ? "high" : "default", lim); if (lo < (hs ? 7000u : 10000u)) bad("the clock is low for only %.1f ns", lo / 1e3); }
     }
     for (int i = 1; i < 5; i++) if (now - chg[i] < (hs ? 6000u : 5000u) && (i < 3 || !hv[4]) && chg[i]) { bad("setup time: line %d changed %.1f ns before the clock", i, (now - chg[i]) / 1e3); chg[i] = 0; }
     t_rise = now; had_rise = true; clocks++;
@@ -98,6 +102,7 @@ struct SdCard {
   void send(V b, bool crc = true) {
     if (crc) b.push_back(crc7(b.data() + (b.size() > 6 ? 1 : 0), b.size() - (b.size() > 6 ? 1 : 0)) << 1 | 1);
     ans.clear(); for (auto x : b) for (int k = 7; k >= 0; k--) ans.push_back(x >> k & 1); ans_wait = 2 + (ncr > 2 ? rnd() % (ncr - 1) : 0);
+    if (b.size() > 6 && hurt_long > 0) { ans[8 + 40] ^= 1; hurt_long--; n_flip++; }
     if (one_in(flip_cmd)) { ans[8 + rnd() % (ans.size() - 9)] ^= 1; n_flip++; }
   }
   void r1(int c) { uint32_t s = status(); send({(uint8_t)c, (uint8_t)(s >> 24), (uint8_t)(s >> 16), (uint8_t)(s >> 8), (uint8_t)s}); }
@@ -112,9 +117,11 @@ struct SdCard {
   uint32_t er_a = 0, er_b = 0; bool er_1 = false, er_2 = false;
   void command() {
     uint8_t b[6]; for (int i = 0; i < 6; i++) b[i] = sh >> 8 * (5 - i); int c = b[0] & 63; uint32_t a = b[1] << 24 | b[2] << 16 | b[3] << 8 | b[4];
+    if (hot) { if (c || (crc7(b, 5) << 1 | 1) != b[5] || clocks < 74 + 48) return; hot = fresh = false; }          // (it does not listen to anything before a whole CMD0)
     if (fresh && clocks < 74 + 48) bad("the first command after %llu clocks", (unsigned long long)clocks - 48); fresh = false;
     if ((crc7(b, 5) << 1 | 1) != b[5]) { bad("CRC7 of CMD%d", c); crc_err = true; return; }
-    if (one_in(drop_cmd)) { n_flip++; return; }
+    if (one_in(drop_cmd)) { n_flip++; if (c == 12) deaf = true; return; }
+    if (c == 12 || c == 0) deaf = false;
     bool app = acmd; acmd = false; (app ? n_acmd : n_cmd)[c]++; if (trace) std::printf("[%s] %.1f us %sCMD%d %08x state %d\n", name, now / 1e6, app ? "A" : "", c, a, st);
     uint32_t lba = hc ? a : a >> 9; if (!ans.empty()) bad("CMD%d during the answer before", c);
     if (st == PRG && c != 13 && c != 0) bad("CMD%d while the card is busy", c);

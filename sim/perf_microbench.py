@@ -592,6 +592,25 @@ PROBES = [
         jnz .tile
         mov ebx, edi
     """),
+    ("u_mmx_copy", 2000, "cyc/copy", """
+        ; chain copy, add, copy, add: the copies are done by the renaming and take no time
+        movq mm7, [0x20000]
+        movq mm0, [0x20008]
+        mov ecx, 500
+    .lp:
+        movq mm1, mm0
+        paddw mm1, mm7
+        movq mm2, mm1
+        paddw mm2, mm7
+        movq mm3, mm2
+        paddw mm3, mm7
+        movq mm0, mm3
+        paddw mm0, mm7
+        dec ecx
+        jnz .lp
+        movd ebx, mm0
+        emms
+    """),
     ("u_rep_movsd_4k", 1024, "cyc/dword", """
         ; Streaming 4 KiB (1024-dword) REP MOVSD inside L1D!
         cld

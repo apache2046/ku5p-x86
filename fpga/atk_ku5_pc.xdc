@@ -174,6 +174,10 @@ set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_l
 set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_link/u_con/wg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_link/u_con/wg1_reg*}] 3.000
 set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_link/u_con/rg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_link/u_con/rg1_reg*}] 7.000
 
+# ── microSD slot J12: pins and times are in sd_card.xdc ──
+# (the switch of the slot shares a byte group with the DDR4 controller, as the reset key does; nothing depends on it during calibration)
+set_property UNAVAILABLE_DURING_CALIBRATION TRUE [get_ports sd_cd_n]
+
 # ── Place HDMI MMCM & 5x/2.5x BUFGCE_DIV right inside Bank 65 (Clock Region X0Y1) ──
 # Eliminates inter-region clock skew on OSERDESE3 CLK (5x) vs CLKDIV (2.5x) (UG949).
 set_property LOC MMCM_X0Y1       [get_cells u_hdmi_mmcm]

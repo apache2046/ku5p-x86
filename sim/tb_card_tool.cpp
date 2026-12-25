@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
     bool any = from_host(); for (int i = 0; i < 400; i++) step(); if (!any && q.empty() && !d->busy && cur.empty() && !d->gmii_tx_en && d->sd_clk == 0 && k % 8 == 0) usleep(50);
     ssize_t r = 0; if (k % 64 == 0) while ((r = read(0, &c, 1)) == 1) {
       if (c != '\n') { in += c; continue; }
-      if (in == "quit") goto out; else if (in == "remove") { card.remove(); d->sd_cd_n = 1; } else if (in == "insert") { card.insert(); d->sd_cd_n = 0; }
+      if (in == "quit") goto out; else if (in == "remove") { card.remove(); d->sd_cd_n = 1; } else if (in == "insert") { card.insert(); card.hot = true; d->sd_cd_n = 0; }
       else if (in.rfind("set ", 0) == 0) { if (!set(in.substr(4))) std::printf("what? "); }
       else if (in.rfind("fill ", 0) == 0) { uint64_t sd = atoi(in.c_str() + 5); card.image = [sd](uint32_t lba) { SdCard::Sec s; uint64_t x = (lba + 1) * 0x9E3779B97F4A7C15ull ^ sd; for (auto& b : s) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b = x >> 20; } return s; }; }
       else if (in.rfind("get ", 0) == 0) { unsigned s, n; std::sscanf(in.c_str() + 4, "%u %u", &s, &n); for (unsigned i = 0; i < n; i++) for (auto b : card.get(s + i)) std::printf("%02x", b); }

@@ -300,6 +300,17 @@ class FtdiJtag:
         self.shift_dr(0xA55A0000, 256)
         return out
 
+    def card(self, word: int | None = None) -> list[int] | None:
+        """State of the card in the slot (Bank 7, soc/net/ku5_card.sv st), after a command word for it. None: this bitstream has no card."""
+        self.reset_to_idle()
+        self.shift_ir(IR_USER4)
+        if word is not None:
+            self.shift_dr(0xA55D0000 | (word << 32), 256)
+            time.sleep(0.3)
+        self.shift_dr(0xA55A0070, 256)
+        r = self.shift_dr(0xA55A0000, 256)
+        return [(r >> (96 + 32 * i)) & 0xFFFFFFFF for i in range(4)] if r >> 224 == 0x55A75344 else None
+
     def write_rtc(self, dt: datetime.datetime) -> list[int]:
         """Write datetime into onboard battery-backed PCF8563 + live u_rtc, then read back."""
         def _bcd(v: int) -> int:
@@ -580,6 +591,49 @@ def fmt_flush_breakdown(fa: dict | None, fb: dict | None, d_cyc: int, d_ins: int
     return f"=== FLUSH 7-WAY (tot={tot:,}, {100.0*tot/c:.2f}%cyc, {mpki:.2f}/1kI): {parts} ==="
 
 
+def card_word(words: list[str]) -> int:
+    """What --card is followed by -> command word (ct_d in soc/net/ku5_card.sv). Everything that is not named is as after power on."""
+    w = 0
+    for x in words:
+        if x.isdigit() and 1 <= int(x) <= 16:
+            w |= 0x50 | (int(x) - 1)                 # (bit 6: a host with a disk does not take it away again)
+        elif x == "menu":
+            w |= 0x60
+        elif x in ("nohost", "nocard", "slow", "normal"):
+            w |= {"nohost": 0x40, "nocard": 0x80, "slow": 0x100, "normal": 0}[x]
+        elif x.startswith("tap=") and x[4:].isdigit() and int(x[4:]) < 16:
+            w |= 0x200 | int(x[4:]) << 10
+        else:
+            raise ValueError(f"--card {x}: 1..16, menu, nohost, nocard, slow, tap=0..15 or normal")
+    if w & 0x30 == 0x30:
+        raise ValueError("--card: a disk or the menu, not both")
+    return w
+
+
+def decode_card(st: list[int]) -> str:
+    """The four words of st in soc/net/ku5_card.sv as text."""
+    a, b, c, d = st
+    bit = lambda n: bool(a >> n & 1)
+    disk = a >> 3 & 31
+    src = ("nobody", "a host in the network", "the card", "?")[a & 3]
+    s = f"The disk comes from {src}"
+    if a & 3 == 2:
+        s += ": the menu" if disk == 16 else f": disk {disk + 1}" + ("" if bit(2) else " (not used yet)")
+        s += ", chosen by a person" if bit(23) else ", nobody has pressed a key: a host with a disk can take over in the menu, and for 30 s after power on"
+    s += "\nCard: " + ("none" if not bit(22) and not bit(16) else "in the slot")
+    if bit(16):
+        s += f", ready, {'50' if bit(18) else '25'} MHz, sampling choice {a >> 20 & 3}, {'SDHC/SDXC' if bit(19) else 'SDSC'}, serial number of the image ..{d >> 16:04x}"
+    elif bit(17):
+        s += ", does not answer" if bit(22) else ""
+    if bit(13):
+        s += "\n  THIS IS ANOTHER CARD than the one the PC has started from: put that one back"
+    if bit(12):
+        s += "\n  the last choice was refused: no such disk, or it is larger than 1792 MB"
+    s += f"\nIn the memory: {(c & 0xFFFFFFF) / 2048:.1f} MB from the beginning on" + (" (all of the disk)" if bit(14) else "")
+    s += f"\nWanted sectors {d & 0xFFFF}, errors {b & 0xFFFF} (the last one: {a >> 24:02x}), sectors that cannot be read {b >> 16}, step {a >> 8 & 15}"
+    return s + (", the PC waits for a sector" if bit(15) else "")
+
+
 def main():
     ap = argparse.ArgumentParser(description="KU5P-X86 JTAG Live Telemetry Probe (libftdi1)")
     ap.add_argument("--idcode", action="store_true", help="Read XCKU5P JTAG IDCODE")
@@ -595,14 +649,21 @@ def main():
     ap.add_argument("--soft-reset", action="store_true", help="Pulse JTAG soft-reset on u_pc_soc")
     ap.add_argument("--hdmi", nargs="?", const="", default=None, metavar="PICTURE",
                     help="CRC-32 of the picture on the HDMI connector; with a screenshot of a still picture: compare them")
+    ap.add_argument("--card", nargs="*", default=None, metavar="WORD",
+                    help="State of the card in the slot (soc/net/ku5_card.sv). With words first: 1..16 start this disk (the PC is reset, what it has written is gone), menu, "
+                         "nohost (a host with a disk is ignored), nocard, slow (25 MHz), tap=N (sampling time), normal")
     ap.add_argument("--ctrl", default=None, help="Write 16-bit hex control word (magic 0xA55A_xxxx)")
     args = ap.parse_args()
+    try:
+        word = card_word(args.card) if args.card else None
+    except ValueError as e:
+        ap.error(str(e))
 
     jtag = FtdiJtag()
     try:
         if args.idcode or (not args.dump and not args.xray and not args.read_rtc and args.fps == 0 and args.pmu == 0
                            and args.set_rtc is None and not args.watch and not args.soft_reset and args.ctrl is None
-                           and args.hdmi is None and args.profile == 0):
+                           and args.hdmi is None and args.profile == 0 and args.card is None):
             idcode = jtag.read_idcode()
             print(f"JTAG IDCODE = 0x{idcode:08X} (PID=0x{jtag.pid:04X})")
         if args.set_rtc is not None:
@@ -615,6 +676,9 @@ def main():
             decode_rtc(b4)
         if args.read_rtc:
             decode_rtc(jtag.read_rtc_bank(trigger_i2c_read=True))
+        if args.card is not None:
+            st = jtag.card(word)
+            print(decode_card(st) if st else "This bitstream knows no card")
         if args.profile > 0:
             report_profile(jtag.profile(args.profile), args.profile)
         if args.pmu > 0:

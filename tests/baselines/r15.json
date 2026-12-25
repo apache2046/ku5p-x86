@@ -147,6 +147,14 @@
       "val": 22.12,
       "unit": "cyc/copy48"
     },
+    "u_mmx_copy": {
+      "kcyc": 4284,
+      "kinsns": 5017,
+      "ipc": 1.1711,
+      "misp": 0.2,
+      "val": 2.142,
+      "unit": "cyc/copy"
+    },
     "u_rep_movsd_4k": {
       "kcyc": 3565,
       "kinsns": 1043,

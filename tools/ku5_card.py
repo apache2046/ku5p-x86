@@ -13,7 +13,7 @@ FPGA; the server of the PC (ku5_server.py) must not run. This program never open
 
   --ip 10.10.23.246   --speed 25|50 (default: 50 if the card can do it)   --tap N (time of sampling)   --no-verify   --yes (no question before a card with contents is erased)
 """
-import argparse, os, select, socket, struct, sys, time
+import argparse, os, random, select, socket, struct, sys, time
 
 HDR = struct.Struct('<4sBBHII'); MAGIC = b'KU5C'; PORT = 8650
 STATE, WRITE, REQUEST, READ, LIMIT = 0x51, 0x52, 0x53, 0x54, 0x55
@@ -29,6 +29,10 @@ class CardError(Exception): pass
 
 class Gone(CardError):
     """no answer from the card"""
+
+
+class Early(CardError):
+    """not a word can be read at 50 MHz with this sampling time"""
 
 
 def bits(b, hi, lo):
@@ -127,7 +131,7 @@ class Board:
 class Card:
     """what the commands of the card mean (SD Physical Layer Simplified Specification)"""
     def __init__(s, board, say=lambda *a: None):
-        s.b = board; s.say = say; s.tag = 0; s.speed = SLOW; s.tap = 8; s.rca = 0; s.hc = False; s.taps = {SLOW: 8, MHZ25: 8, MHZ50: 6}; s.retries = 0; s.up = False; s.most = MHZ50
+        s.b = board; s.say = say; s.tag = 0; s.speed = SLOW; s.tap = 8; s.rca = 0; s.hc = False; s.taps = {SLOW: 8, MHZ25: 8, MHZ50: 5}; s.forced = False; s.order = [5, 6, 7]; s.retries = 0; s.up = False; s.most = MHZ50
 
     def go(s, idx, arg=0, kind=R48, busy=False, data=0, n=0, size=512, lim=0, base=0, sink=False, keep=False, setup=False, pat=1.0):
         """gives the FPGA a request; it is carried out from now on"""
@@ -161,8 +165,15 @@ class Card:
         s.cmd(idx, arg, data=1, n=1, size=size, lim=RING); return bytes(s.b.fetch(0, 1)[:size])
 
     def start(s, most=None):
-        """from the beginning until the card can be read; most: the highest speed"""
+        """from the beginning until the card can be read; most: the highest speed. At 50 MHz with the first sampling time that works; after a failure from the beginning, slowly (it may be another card by now)"""
         if most is not None: s.most = most
+        for _ in s.order:
+            try: return s.begin()
+            except Early as e: s.say(f'[CARD] sampling time {s.order[0]}: {e}'); s.order.append(s.order.pop(0))
+            except CardError: s.order = [5, 6, 7]; raise
+        raise CardError('the card cannot be read at 50 MHz (--speed 25 may work)')
+
+    def begin(s):
         s.up = False; s.b.ask(STATE); s.tag = s.b.st['done']; s.speed, s.tap, s.rca = SLOW, 8, 0; s.go(0, setup=True, keep=True); s.done(); time.sleep(0.001)                # (100 clocks)
         for i in range(3):
             s.cmd(0, kind=NONE, keep=True); r = s.cmd(8, 0x1AA, need=False)
@@ -184,6 +195,11 @@ class Card:
             if s.can50 and s.most == MHZ50:
                 if s.register(6, 0x80FFFFF1, 64)[16] & 15 != 1: raise CardError('the card does not change to high speed')
                 s.speed, s.tap = MHZ50, s.taps[MHZ50]
+                if not s.forced:                                                           # (5 is never too late, only too early for a slow card: soc/net/sd_reader.sv)
+                    s.tap = s.order[0]
+                    try: [s.register(6, 0x00FFFFFF, 64) for _ in range(3)]
+                    except CardError as e: raise Early(e)
+                    s.taps[MHZ50] = s.tap
         s.sectors = s.size(); s.up = True; return s
 
     def size(s):
@@ -252,15 +268,16 @@ class Card:
 
     # ---- writing ----
     def write(s, lba, data):
-        """an even number of sectors"""
-        n = len(data) // 512; m = memoryview(data); p = 0; fails = 0
+        """an even number of sectors, in pieces of 4 MB; one command each. After an error the whole piece again: blocks the card has accepted may still be in its buffer only, and the new start empties that"""
+        n = len(data) // 512; m = memoryview(data); p = fails = 0; c = CHUNK // 512
         while p < n:
             try:
                 if not s.up: s.start()
-                s.pos = 0; s.part_out(lba + p, m[p * 512:min(n, p + CHUNK // 512) * 512]); p = min(n, p + CHUNK // 512); fails = 0
-            except CardError as e:                                                         # (from the last block the card has certainly taken; an even number)
-                k = max(0, s.pos - 2) & ~1; s.pos = 0; p += k; fails = 0 if k else fails + 1; s.retries += 1; s.say(f'[CARD] writing, sector {lba + p}: {e}; again'); s.up = False
-                if fails >= 6: raise
+                if s.b.st['version'] < 2: c = min(c, RING)                                 # (this bitstream sends old contents of its ring when that runs empty: everything has to be there before the command begins)
+                k = min(c, n - p); s.part_out(lba + p, m[p * 512:(p + k) * 512]); p += k; fails = 0; c = CHUNK // 512
+            except CardError as e:
+                c = max(128, c // 2); fails += 1; s.retries += 1; s.say(f'[CARD] writing, piece from sector {lba + p} on: {e}; again'); s.up = False
+                if fails >= 12: raise
                 time.sleep(0.05 * s.b.slow * fails)
 
     def part_out(s, lba, m):
@@ -269,14 +286,16 @@ class Card:
             if st['done'] == s.tag and not st['run']: break
             p = st['pos'] if st['run'] and st['pos'] >= last else last
             if p != last: last = p; e = time.monotonic() + 2 * s.b.slow + 1
-            s.pos = p; f = min(96, RING - (have - p), n - have) & ~1
+            if p > have: raise CardError('the FPGA has written blocks it did not have')
+            f = min(96, RING - (have - p), n - have) & ~1
             if f >= min(32, n - have) and f > 0: s.b.fill(have >> 1, m[have * 512:(have + f) * 512]); have += f; st = s.b.ask(LIMIT, data=struct.pack('<8I', 0, 0, 0, 0, 0, have, 0, 0))
             else: st = s.b.ask(STATE)
             if time.monotonic() > e: raise CardError('the card takes no more blocks')
-        s.pos = st['pos']; bad = st['late'] or st['bad'] or st['err'] or st['ans'] & 0xE0380000
+        bad = st['late'] or st['bad'] or st['err'] or st['ans'] & 0xE0380000
         r = s.stop()
         if bad: s.check(st)
         if r is None: raise Gone('no answer at the end of writing')
+        if st['pos'] != n: raise CardError(f'{st["pos"]} of {n} blocks were written')
         for _ in range(1000):                                                              # the card says that everything is stored
             r = s.cmd(13, s.rca << 16)
             if r >> 9 & 15 == 4 and r >> 8 & 1: return
@@ -351,17 +370,18 @@ def disks(head):
 
 
 class Show:
-    """progress on one line"""
-    def __init__(s, what, total): s.w, s.n, s.t0, s.t = what, total, time.monotonic(), 0.0
+    """progress on one line; in a log file a line every 10 s"""
+    def __init__(s, what, total): s.w, s.n, s.t0, s.t = what, total, time.monotonic(), 0.0; s.tty = sys.stderr.isatty()
 
     def __call__(s, k, more=''):
         now = time.monotonic()
-        if now - s.t < 0.5 and k < s.n: return
-        s.t = now; e = max(now - s.t0, 1e-3); v = k / e; print(f'\r{s.w} {k / 1048576:.0f} of {s.n / 1048576:.0f} MB, {v / 1e6:.1f} MB/s, {(s.n - k) / max(v, 1):.0f} s left {more}   ', end='' if k < s.n else '\n', file=sys.stderr, flush=True)
+        if now - s.t < (0.5 if s.tty else 10) and k < s.n: return
+        s.t = now; e = max(now - s.t0, 1e-3); v = k / e; print(('\r' if s.tty else '') + f'{s.w} {k / 1048576:.0f} of {s.n / 1048576:.0f} MB, {v / 1e6:.1f} MB/s, {(s.n - k) / max(v, 1):.0f} s left {more}   ', end='' if s.tty and k < s.n else '\n', file=sys.stderr, flush=True)
 
 
 def write_image(c, path, verify=True, ask=None, out=print, step=1 << 18):
-    """erases what the file needs, writes everything that is not zero, reads it back. The return value: False if the card has something else"""
+    """erases what the file needs, writes everything that is not zero, reads it back. The return value: False if the card has something else. After every piece its last sectors and some others are
+    compared at once: a fault that nobody reports shows after seconds, not after the whole card (version 1 of the bitstream had one)"""
     size = os.path.getsize(path)
     if size % 1024: raise SystemExit(f'{path}: {size} bytes, not a multiple of 1024')
     n = size // 512
@@ -375,7 +395,11 @@ def write_image(c, path, verify=True, ask=None, out=print, step=1 << 18):
 
         def flush():
             nonlocal w
-            if run: c.write(at, run); w += len(run); run.clear()
+            if not run: return
+            c.write(at, run); n = len(run) // 512
+            for i in {n - 2, *(random.randrange(n // 2) * 2 for _ in range(2))}:
+                if c.read(at + i, 2) != run[i * 512:i * 512 + 1024]: raise CardError(f'sector {at + i} has something else than what was just written there, and nobody has reported an error: stopped after {(w + len(run)) >> 20} MB. The card is not usable like this')
+            w += len(run); run.clear()
         for p in range(0, size, step):
             d = f.read(min(step, size - p))
             if blank and zero(d): flush(); skip += len(d)
@@ -390,14 +414,21 @@ def write_image(c, path, verify=True, ask=None, out=print, step=1 << 18):
 
 
 def verify_image(c, path, out=print):
-    size = os.path.getsize(path); t = time.monotonic(); show = Show('comparing', size); bad = 0
+    size = os.path.getsize(path); t = time.monotonic(); show = Show('comparing', size); bad = more = 0
     with open(path, 'rb') as f:
         for p in range(0, size, CHUNK):
             d = f.read(CHUNK); r = c.read(p // 512, len(d) // 512)
             if d != r:
-                i = next(i for i in range(len(d)) if d[i] != r[i]); k = sum(d[j:j + 512] != r[j:j + 512] for j in range(0, len(d), 512)); bad += k; out(f'\nDIFFERENT: {k} sectors from sector {(p + i) // 512} on (byte {i % 512}: {r[i]:02x}, in the file {d[i]:02x})')
+                i = next(i for i in range(len(d)) if d[i] != r[i]); k = sum(d[j:j + 512] != r[j:j + 512] for j in range(0, len(d), 512)); more += 1; bad += k; more > 20 or out(f'\nDIFFERENT: {k} sectors from sector {(p + i) // 512} on (byte {i % 512}: {r[i]:02x}, in the file {d[i]:02x})')
             show(p + len(d))
+    if more > 20: out(f'... and {more - 20} more places')
     e = time.monotonic() - t; out(f'{"DIFFERENT: " + str(bad) + " sectors" if bad else "the card has exactly what is in the file"}: {size / 1048576:.0f} MB compared in {e:.1f} s ({size / 1e6 / max(e, 1e-3):.1f} MB/s)'); return not bad
+
+
+def result(ok, what):
+    """the last line, on both outputs, so that no log can miss it; the exit code"""
+    t = f'RESULT: {what}: ' + ('all right' if ok else 'FAILED, the card does not have what is in the file')
+    print(t, flush=True); print(t, file=sys.stderr, flush=True); sys.exit(0 if ok else 1)
 
 
 def main():
@@ -408,7 +439,8 @@ def main():
     if len(o.args) != need: ap.error(f'{o.what} needs {need} arguments')
     if o.what in ('write', 'verify') and (o.args[0].startswith('/dev/') or not os.path.isfile(o.args[0])): ap.error(f'{o.args[0]} is not an image file')
     b = Board(o.ip, o.port, o.slow); c = Card(b, (lambda *x: print(*x, file=sys.stderr)) if o.v else lambda *x: None); most = MHZ50 if o.speed == 50 else MHZ25
-    if o.tap is not None: c.taps[most] = o.tap
+    say = lambda *x: print(*x, flush=True)
+    if o.tap is not None: c.taps[most] = o.tap; c.forced = True
     try:
         st = b.first(20.0, lambda *x: print(*x, file=sys.stderr)); print(f'FPGA: card tool, version {st["version"]}; the switch of the slot says: {"no card" if st["empty"] else "a card is in"}')
         try: c.start(most)
@@ -422,7 +454,7 @@ def main():
                 w = c.window(sp); c.again(lambda: c.start(sp)); f = 250e6 / (10 if sp == MHZ25 else 5) / 1e6; g = around(w, c.taps[sp])
                 print(f'{f:.0f} MHz: ' + (f'without errors at sampling times {g[0]}..{g[-1]} ({4 * g[0]}..{4 * g[-1]} ns after the edge), used: {c.taps[sp]}' if g else f'ERRORS at the sampling time that is used ({c.taps[sp]})') + '; of 30 tries: ' + ' '.join(f'{t}:{k}' for t, k in w.items()))
                 e, T = eye(c, sp); u = c.taps[sp]
-                if e: b = (u - e) % T; print(f'{f:.0f} MHz: the card changes its lines {4 * e - 4}..{4 * e} ns after the edge, and {4 * T} ns later again; the time that is used ({4 * u} ns) is {4 * b}..{4 * b + 4} ns behind a change and {4 * (T - b) - 4}..{4 * (T - b)} ns before the next one')
+                if e: d = (u - e) % T; print(f'{f:.0f} MHz: the card changes its lines {4 * e - 4}..{4 * e} ns after the edge, and {4 * T} ns later again; the time that is used ({4 * u} ns) is {4 * d}..{4 * d + 4} ns behind a change and {4 * (T - d) - 4}..{4 * (T - d)} ns before the next one')
                 t = c.burst(0, n); print(f'{f:.0f} MHz: {n / 2048:.0f} MB in one piece: {n * 512 / t / 1e6:.2f} MB/s')
                 L = [c.burst((c.sectors // 211 * k + 8 * k) & ~7, 8) for k in range(1, 201)]; L.sort(); print(f'{f:.0f} MHz: 4 KB anywhere, 200 times: {sum(L) / 200 * 1e6:.0f} us on average, {L[100] * 1e6:.0f} us median, {L[-1] * 1e6:.0f} us the longest')
         elif o.what == 'list':
@@ -431,16 +463,16 @@ def main():
             for k, (nm, f, l) in enumerate(h[2]): print(f'{k + 1}  {nm:16s} from sector {f}, {l / 2048:.0f} MB' + ('   (starts by itself)' if k == h[0] else ''))
         elif o.what == 'read':
             f, n = int(o.args[0]), int(o.args[1]); d = c.read(f & ~1, (n + (f & 1) + 1) & ~1); open(o.args[2], 'wb').write(d[(f & 1) * 512:][:n * 512])
-        elif o.what == 'verify': sys.exit(0 if verify_image(c, o.args[0]) else 1)
+        elif o.what == 'verify': result(verify_image(c, o.args[0], say), 'compared')
         else:
             def ask():
                 if o.yes: return True
-                m = c.read(0, 2); print('the card ' + ('begins with zeros' if zero(m) else 'was made by mkcard.py' if disks(bytes(m[512:])) else 'HAS SOMETHING ELSE ON IT') + '. All of it will be lost.')
+                m = c.read(0, 2); print('the card ' + ('begins with zeros' if zero(m) else 'was made by mkcard.py' if disks(bytes(m[512:])) else 'HAS SOMETHING ELSE ON IT') + '. ' + ('All of it' if o.what == 'erase' else f'The first {os.path.getsize(o.args[0]) / 1048576:.2f} MB of it') + ' will be lost.')
                 return input('Erase it? yes/no: ').strip().lower() == 'yes'
-            if o.what == 'write': sys.exit(0 if write_image(c, o.args[0], not o.no_verify, ask) else 1)
+            if o.what == 'write': result(write_image(c, o.args[0], not o.no_verify, ask, say), 'written' + ('' if o.no_verify else ' and compared'))
             if not ask(): sys.exit('nothing was changed')
             t = time.monotonic(); c.erase(0, c.sectors); print(f'erased: {time.monotonic() - t:.1f} s')
-    except CardError as e: sys.exit(f'{e}')
+    except CardError as e: print(f'RESULT: FAILED: {e}', flush=True); sys.exit(f'RESULT: FAILED: {e}')
     finally: b.close()
 
 

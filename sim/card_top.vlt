@@ -1,0 +1,6 @@
+`verilator_config
+public_flat_rd -module "ku5p_pc_top" -var "dbg_char_we"
+public_flat_rd -module "ku5p_pc_top" -var "dbg_char_data"
+public_flat_rd -module "ku5p_pc_top" -var "soc_rst"
+public_flat_rd -module "ku5p_pc_top" -var "dbg_post_code"
+public_flat_rd -module "ku5p_pc_top" -var "card_st"
