@@ -2177,13 +2177,11 @@ module ooo_backend #(
   wire                eff_is_tlb_walk = (eff_exc_code == 2'd3);
   wire sys_h0_srdy   = (!rob_h0.prs1_en || int_ready[rob_h0.prs1]) &&
                        (!rob_h0.prs2_en || int_ready[rob_h0.prs2]);
-  wire sys_h0_is_u_sys = (rob_h0.op == UOP_SYS_OP) ||
+  wire sys_h0_is_u_sys = (rob_h0.op == UOP_SYS_OP) || (rob_h0.op == UOP_FP_CPY) ||          // (a copy that the renaming has done is done)
                          (sys_mode && (rob_h0.op inside {UOP_FAULT, UOP_HLT, UOP_IN, UOP_OUT}));
   // Segment load for the system unit: it failed in the pipeline, or a cached descriptor has been overwritten since it was looked up
   wire seg_stale       = seg_stale_q || seg_kill;
   wire rob_h0_seg_slow = (rob_h0.op == UOP_SEGLD) && (rob_h0_done ? seg_stale : rob_sys_v[rob_head[ROB_BITS-1:0]]);
-  // Copy of an MMX register for the system unit: the source holds an x87 number
-  wire rob_h0_slow     = rob_h0_seg_slow || ((rob_h0.op == UOP_FP_CPY) && !rob_h0_done);
   wire sys_h0_committed_se = (rob_cnt != '0) && rob_h0_valid && rob_h0_done &&
                              rob_sys_v[rob_head[ROB_BITS-1:0]];
   // Pure-FF quiesce stage: freeze all 7 IQs + dispatch via sys_quiesce_q BEFORE launching u_sys/u_mmu!
@@ -2196,7 +2194,7 @@ module ooo_backend #(
                             ((sys_mode && intr_rdy && !begun_insn && !in_atomic_ret_q && !sys_h0_committed_se) ||
                              (sys_mode && (rob_h0_exc || scan_exc_q) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) ||
                              (sys_mode && !rob_h0_done && (rob_h0.op == UOP_FAULT) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) ||
-                             (((rob_h0.is_sys && !rob_h0_done && sys_h0_is_u_sys) || rob_h0_slow) && sys_h0_srdy && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))));
+                             (((rob_h0.is_sys && !rob_h0_done && sys_h0_is_u_sys) || rob_h0_seg_slow) && sys_h0_srdy && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))));
   // v6.3: Deferred mem_viol — check if at least 1 complete x86 instruction is strictly older than mem_viol_rob_q!
   logic mv_has_older_insn;
   always_comb begin
@@ -2243,7 +2241,7 @@ module ooo_backend #(
                             !(dbg_step_mode && (rob_h0.pc != init_entry_pc));
   wire sys_u_launch_op    = sys_drain_rdy && !sys_u_launch_intr && !mmu_dw_launch && !sys_u_launch_exc && !sys_u_launch_fault &&
                             (rob_cnt != '0) && rob_h0_valid &&
-                            ((rob_h0.is_sys && !rob_h0_done && sys_h0_is_u_sys) || rob_h0_slow) && sys_h0_srdy &&
+                            ((rob_h0.is_sys && !rob_h0_done && sys_h0_is_u_sys) || rob_h0_seg_slow) && sys_h0_srdy &&
                             !(dbg_step_mode && (rob_h0.pc != init_entry_pc));
   wire sys_u_launch_any   = sys_u_launch_intr || sys_u_launch_exc || sys_u_launch_fault || sys_u_launch_op;
   wire pipe_freeze_sys    = sys_quiesce_q || sys_u_in_flight || mmu_dw_req_q || mmu_dw_busy || mmu_dw_done;
@@ -3606,7 +3604,7 @@ module ooo_backend #(
         is_last_uop: du.is_last_uop, is_fused: (du.is_fused || du.is_pred),
         is_ld: (du.fu == FU_LD), is_st: (du.fu == FU_ST) && (du.cc != 4'd15),
         is_branch: du.is_branch, br_tag: du.pred_br_tag, has_ckpt: p_ckpt[k], ckpt_id: ru.ckpt_id,
-        is_sys: (du.fu == FU_SYS), op: du.op, width: du.width,
+        is_sys: (du.fu == FU_SYS) || p_cpy[k], op: du.op, width: du.width,
         arch_rd: du.rd, prd: ru.prd, old_prd: disp_old_prd[k], prd_en: ru.prd_en,
         pflg_dst: ru.pflg_dst, old_pflg: disp_old_pflg[k], writes_flags: ru.writes_flags,
         pcf_dst: ru.pcf_dst, old_pcf: disp_old_pcf[k], writes_cf: ru.writes_cf,

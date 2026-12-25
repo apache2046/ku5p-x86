@@ -12,7 +12,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 REF = {'int_alu': '5b61700', 'uop_dec': '1c25a9c', 'x87_expand': '5b61700', 'x87_rem': '5b61700'}
 # Repairs that change the function on purpose: (text in REF, text now, how often). They are made in the reference before the comparison, so that everything else is
 # still compared; empty the list when REF moves on.
-REPAIRS = {}
+REPAIRS = {'uop_dec': [
+    # MOVQ mm, mm is done by the renaming (UOP_FP_CPY)
+    ('''            end else if ((op == 8'h6E) || (op == 8'h6F)) begin // MOVD mm, r/m32 / MOVQ mm, mm/m64
+''', '''            end else if (((op == 8'h6F) || (op == 8'h7F)) && !is_mem) begin // MOVQ mm, mm (load and store form)
+              u[0]              = mk_sys(SYS_MMX_CPY, op[4] ? rm : reg_f, op[4] ? reg_f : rm, 1'b0, 16'd0);
+              u[0].op           = UOP_FP_CPY; u[0].fu = FU_FP;
+              u[0].fp_src2_en   = 1'b1; u[0].fp_src2_st = op[4] ? reg_f : rm;
+              u[0].fp_dst_en    = 1'b1; u[0].fp_dst_st  = op[4] ? rm : reg_f; u[0].fp_pop = 2'd3;
+              u_cnt             = 3'd1;
+            end else if ((op == 8'h6E) || (op == 8'h6F)) begin // MOVD mm, r/m32 / MOVQ mm, m64
+''', 1)]}
 FILE = {'int_alu': 'rtl/int_alu.sv', 'uop_dec': 'rtl/x86_uop_dec.sv', 'x87_expand': 'rtl/x87_expand.sv', 'x87_rem': 'rtl/x87_fpu.sv'}
 CPP = '''#include "Vtop.h"
 #include "verilated.h"

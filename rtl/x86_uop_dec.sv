@@ -1066,7 +1066,7 @@ module x86_uop_dec #(
               end else begin
                 u[0]            = mk_uop(UOP_MMX_A, FU_FP);
                 u[0].cc         = MXA_MOVD;
-                u[0].rs1        = {1'b0, rm};
+                u[0].rs1        = {1'b0, rm}; u[0].fp_src2_st = rm;
               end
               u[0].fp_dst_en    = 1'b1; u[0].fp_dst_st = reg_f; u[0].fp_pop = 2'd3;
               u_cnt             = 3'd1;
