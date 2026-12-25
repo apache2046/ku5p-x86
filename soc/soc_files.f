@@ -74,6 +74,7 @@ soc/vendor/pc_chipset/sound/sound_dsp.v
 soc/vendor/pc_chipset/sound/sound.v
 
 // Vendor S3 Trio64V+ GPU (1 MiB URAM288 VRAM + 2D Accelerator)
+soc/konst.sv
 soc/vendor/s3/ega.sv
 soc/vendor/s3/s3_accel.sv
 soc/vendor/s3/s3_overlay.sv

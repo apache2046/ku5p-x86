@@ -527,6 +527,14 @@ module ku5p_pc_top #(
   logic               pmu_tlb_walk_busy, pmu_uc_hit_cyc, pmu_flush_cyc;
   logic [6:0]         pmu_flush_vec;
 
+  // The clock rate for the link and for JTAG (soc/konst.sv, fpga/soc_clock.tcl: it is chosen after routing)
+  wire  [27:0] k_rate;
+  wire  [15:0] k_mhz;
+  logic [27:0] k_rate_m1_q;
+  konst #(28, 28'(SOC_CLK_RATE)) u_k_rate (.clk(clk_soc), .q(k_rate));
+  konst #(16, 16'(SOC_CLK_RATE / 100_000)) u_k_mhz (.clk(clk_soc), .q(k_mhz));
+  always_ff @(posedge clk_soc) k_rate_m1_q <= k_rate - 28'd1;
+
   pc_soc_top #(
     .CLK_HZ        (real'(SOC_CLK_RATE)),
     .CLOCK_RATE_HZ (28'(SOC_CLK_RATE)),
@@ -861,7 +869,7 @@ module ku5p_pc_top #(
         logic vs_rise, uniq_hit, sec_tick;
         vs_rise  = vid_ce && vid_vs && !vid_vs_prev_q;
         uniq_hit = vs_rise && (vid_hash_q != vid_prev_hash_q);
-        sec_tick = (vid_sec_cyc_q == 28'(SOC_CLK_RATE - 1));
+        sec_tick = (vid_sec_cyc_q == k_rate_m1_q);
         if (vid_ce) begin
           vid_vs_prev_q <= vid_vs;
           if (vs_rise) begin
@@ -925,7 +933,7 @@ module ku5p_pc_top #(
   // 10 row of the hardware cursor (signed), 12 cursor on, interlaced, processor halted, 13 POST code, 14 CD-ROM drive: there, interrupt, a command waits
   // for the host, its answer is here, 15 number of the last command, 16 different pictures, 20 pictures, 24 clock
   wire [223:0] pc_state = {
-    32'(SOC_CLK_RATE), 14'd0, vid_vs_total_q, vid_uniq_total_q, cd_c[119:112], 4'd0, cd_ans, cd_req, cd_irq, cd_on, dbg_post_code, 5'd0, dbg_cpu_halted, vid_ilace, cur_pos[24],
+    {4'd0, k_rate}, 14'd0, vid_vs_total_q, vid_uniq_total_q, cd_c[119:112], 4'd0, cd_ans, cd_req, cd_irq, cd_on, dbg_post_code, 5'd0, dbg_cpu_halted, vid_ilace, cur_pos[24],
     {4{cur_pos[11]}}, cur_pos[11:0], {4{cur_pos[23]}}, cur_pos[23:12], 6'd0, hdmi_scaler_info[52:43], 5'd0, hdmi_scaler_info[63:53], hid_state};
 
   ku5_link #(.FPGA_IP(FPGA_IP)) u_link (
@@ -1004,7 +1012,7 @@ module ku5p_pc_top #(
 
   // Bank 5: Live Hardware PMU Counters (magic 0x55A5, low 16b = SoC MHz x 10)
   wire [255:0] jtag_bank5 = {
-    {16'h55A5, 16'(SOC_CLK_RATE / 100_000)},
+    {16'h55A5, k_mhz},
     pmu_flush_q,
     pmu_uc_hit_q,
     pmu_tlb_walk_q,

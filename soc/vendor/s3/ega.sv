@@ -845,6 +845,10 @@ module ega #(
     endfunction
     localparam logic [31:0] ET_INC [0:7] = '{et_inc(0), et_inc(1), et_inc(2), et_inc(3),
                                              et_inc(4), et_inc(5), et_inc(6), et_inc(7)};
+    // The numbers the S3's dot clocks need, in flip-flops that can be given other values in the finished design (soc/konst.sv, fpga/soc_clock.tcl)
+    wire  [31:0] k_et0, k_et1;
+    konst #(32, et_inc(0)) u_k_et0 (.clk, .q(k_et0));
+    konst #(32, et_inc(1)) u_k_et1 (.clk, .q(k_et1));
     logic [31:0] et_phase, et_step;
     logic        et_dce;
     always_ff @(posedge clk) begin
@@ -857,6 +861,8 @@ module ega #(
     // a clock), divided whenever SR12/SR13 change; halved in 15- and 16-bit
     // colour (two DCLKs a dot)
     localparam logic [37:0] S3_REF = 38'(longint'(14.31818e6 / CLK_HZ * 4294967296.0));
+    wire  [37:0] k_ref;
+    konst #(38, S3_REF) u_k_ref (.clk, .q(k_ref));
     logic [37:0] s3_num, s3_rem;
     logic [37:0] s3_den;
     logic  [5:0] s3_div_n;              // the divider's steps left
@@ -869,7 +875,7 @@ module ega #(
         if (rst) begin
             s3_div_n <= 0;
             s3_pll_regs <= 16'hffff;
-            s3_pll_step <= ET_INC[0];
+            s3_pll_step <= k_et0;
         end else if (s3_div_n != 0) begin
             // A restoring division, a bit a clock
             logic [37:0] r;
@@ -886,7 +892,7 @@ module ega #(
         end else if (s3_pll_regs != s3_pll_now) begin
             // (the result of the last division in s3_quo)
             s3_pll_regs <= s3_pll_now;
-            s3_num <= S3_REF * 38'(s3_sr[19][6:0] + 8'd2);
+            s3_num <= k_ref * 38'(s3_sr[19][6:0] + 8'd2);
             s3_den <= 38'(s3_sr[18][4:0] + 6'd2) << s3_sr[18][6:5];
             s3_rem <= 0;
             s3_quo <= 0;
@@ -898,7 +904,7 @@ module ega #(
     always_ff @(posedge clk) begin
         logic [31:0] st;
         // (SR15 bit 4: the PLL's clock by two, the driver's modes below 640 x 480; not with SR18 bit 7)
-        st = misc[3:2] == 2'd0 ? ET_INC[0] : misc[3:2] == 2'd1 ? ET_INC[1] : misc[3:2] == 2'd3 && s3_sr[21][4] && !s3_sr[24][7] ? s3_pll_step >> 1 : s3_pll_step;
+        st = misc[3:2] == 2'd0 ? k_et0 : misc[3:2] == 2'd1 ? k_et1 : misc[3:2] == 2'd3 && s3_sr[21][4] && !s3_sr[24][7] ? s3_pll_step >> 1 : s3_pll_step;
         // S3 Trio64V+ integrated 16-bit RAMDAC runs at 1x DCLK (800x600x16 -> 60.68 Hz!)
         s3_step <= st;
         {s3_dce, s3_phase} <= {1'b0, s3_phase} + {1'b0, s3_step};
