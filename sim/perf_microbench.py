@@ -424,6 +424,174 @@ PROBES = [
         jnz .lp
         mov ebx, [0x21100]
     """),
+    ("u_rep_many", 1280, "cyc/copy", """
+        ; 32 copies with fixed counts at 32 places (display drivers): every one can be known in advance
+        cld
+        mov ebp, 40
+        mov esi, 0x20000
+        mov edi, 0x30000
+    .lp:
+        mov ecx, 3
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 10
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 17
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 24
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 31
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 8
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 15
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 22
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 29
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 6
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 13
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 20
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 27
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 4
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 11
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 18
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 25
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 32
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 9
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 16
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 23
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 30
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 7
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 14
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 21
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 28
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 5
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 12
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 19
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 26
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 3
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        mov ecx, 10
+        rep movsd
+        and esi, 0x2FFFF
+        and edi, 0x3FFFF
+        dec ebp
+        jnz near .lp
+        mov ebx, edi
+    """),
+    ("u_rep_rows", 1440, "cyc/copy", """
+        ; one copy, counts of the rows of a tile: 16 16 14 14 12 12 ... 2 2 0 0 (Diablo): known from the counts before
+        cld
+        mov ebp, 80
+        mov edi, 0x30000
+    .tile:
+        mov edx, 17
+    .row:
+        mov ecx, edx
+        and ecx, -2
+        mov esi, 0x20000
+        rep movsb
+        add edi, 32
+        mov eax, [edi]
+        imul eax, eax, 13
+        imul eax, eax, 11
+        imul eax, eax, 7
+        imul eax, eax, 5
+        imul eax, eax, 3
+        imul eax, eax, 13
+        and eax, 0
+        add edx, eax
+        dec edx
+        jns .row
+        and edi, 0x3FFFF
+        dec ebp
+        jnz .tile
+        mov ebx, edi
+    """),
     ("u_rep_movsd_4k", 1024, "cyc/dword", """
         ; Streaming 4 KiB (1024-dword) REP MOVSD inside L1D!
         cld

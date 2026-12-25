@@ -3048,6 +3048,21 @@ module ooo_backend #(
   end
 `endif
 
+`ifdef OP_HIST
+  int oph [0:255], opw [0:255]; int ophc, oph_full, oph_div;      // (measurement: operations issued by queue 1, kinds of the oldest entry while nothing is issued although something is ready)
+  always @(posedge clk) if (!rst) begin
+    ophc++;
+    if (&vv_alu1) oph_full++;
+    if (muldiv_div_busy) oph_div++;
+    if (sel1_ok) oph[8'(iq_alu1[sel1_i].u.op)]++;
+    else for (int i = 0; i < 8; i++) if (vv_alu1[i] && alu1_blk_q[i]) begin opw[8'(iq_alu1[i].u.op)]++; break; end
+  end
+  final begin
+    $display("OPH clocks %0d queue 1 full %0d divider busy %0d", ophc, oph_full, oph_div);
+    for (int i = 0; i < 256; i++) if (oph[i] + opw[i] > 0) begin automatic uop_op_t o = uop_op_t'(i); $display("OPH %s issued %0d first waiting %0d", o.name(), oph[i], opw[i]); end
+  end
+`endif
+
   // Compact clamped free counts — C6: ROB & all 6 FL counts are PURE FFs!
   wire [2:0] rob_cap    = rob_cap_q;
   wire [2:0] ifl_cap    = ifl_cap_q;
