@@ -8,6 +8,7 @@ wns, tns, bad, tot, whs, ths, hbad = float(n[0]), float(n[1]), int(n[2]), int(n[
 if wns < 0 or whs < 0 or bad or hbad: sys.exit(f'timing not met: WNS {wns}, WHS {whs}, {bad} + {hbad} endpoints')
 u = open(O + '/route_util.rpt').read(); use = lambda k: next((l.split('|')[2].strip() + ' (' + l.split('|')[-2].strip() + ' %)' for l in u.split('\n') if re.match(r'\|\s*' + re.escape(k), l)), '?')
 rev = open(B + '/REV.txt').read().split('\n')[0]; log = ''.join(open(f'{B}/{f}', errors='replace').read()[:400000] for f in sorted(os.listdir(B)) if f.startswith('vivado_build')); m = re.search(r'SOC_CLK_DIV_F=([\d.]+), rate=(\d+)', log); mhz = int(m[2]) / 1e6 if m else 0
+k = re.findall(r'>>> .*SoC clock 1500 MHz / ([\d.]+) = (\d+) Hz', ''.join(open(f'{B}/{f}', errors='replace').read() for f in sorted(os.listdir(B)) if f.startswith('vivado_route'))); mhz = int(k[-1][1]) / 1e6 if k else mhz          # (chosen after routing, fpga/soc_clock.tcl)
 os.makedirs(R, exist_ok=True); shutil.copy(O + '/ku5p_x86_pc_soc.bit', R); shutil.copy(O + '/route_util.rpt', R); open(R + '/timing_summary.txt', 'w').write(rt[max(0, rt.find('Timing Summary Report') - 200):i + 9000]); h = hashlib.sha256(open(R + '/ku5p_x86_pc_soc.bit', 'rb').read()).hexdigest()
 open(R + '/README.md', 'w').write(f'''# {tag}：{mhz:.1f} MHz
 
