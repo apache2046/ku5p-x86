@@ -277,6 +277,7 @@
 | `tdfull.py` | tdfull.py <build with PERF_PROBE> <insns> <scene>...: the complete report of the probes for some scenes |
 | `tdsum.py` | tdsum.py <build with PERF_PROBE> <insns> <jobs> <scene pattern>...: one line for each scene: share of the dispatch slots in %, head-of-ROB waits, misses |
 | `tg1.py` | experiment: TAGE tables with 2^(12+x) entries -> v/tg<x>, ck/tg<x>; the extra index bits come from bits that the other index bits fold together |
+| `timeproof.py` | timeproof.py <set> <commit> <commit> [insns]: spd.py says BYTES DIFFER for two versions of the core: is it only because the program reads the time (RDTSC)? Both versions are built with an RDTSC that always gives the same number (not a count of RDTSC: instructi … |
 | `trials.py` | trials.py <tag> <vm>[:<runs side by side>][,<vm>...] <directive>[,<directive>...] [over=0.08] [threads=4] [route] [stop=<ns>]: several placements of one netlist (.build/<tag>/fpga/out_pc_soc/post_opt.dcp, which may still be on its way), then the list of their  … |
 | `trlat.py` | trlat.py [tb_k62]: latency of the slow x87 instructions in clocks (dependent chains), and of the integer conversions of old C libraries; the values of a Pentium II (Fog's tables, from memory: check before quoting) |
 | `tscan.py` | tscan.py <regex> [max]: Bash commands of this session's transcript that match (own notes on how something was run) |
