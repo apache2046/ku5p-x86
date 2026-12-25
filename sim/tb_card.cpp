@@ -221,13 +221,22 @@ static void t_claim() {
   window(&c, -1); power(&c); h.mode = 1; if (!until([] { return started(1, 0); }, 40000)) BAD("the host does not get the disk"); rd(0); wr(5); rd(5); run(5000); CHECK(src() == 1, "the card takes over from the host"); until([] { return h.cow.size() == 1; }, 2000); CHECK(h.cow.size() == 1, "the host does not get what is written");
   // it comes while the menu is there
   power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); rd(0); run(500); uint64_t a = holds; h.mode = 1; if (!until([&] { return holds > a && started(1, 0); }, 5000)) BAD("the host does not take over in the menu"); rd(0); rd(9); wr(9); rd(9);
+  // a disk has started by itself (nobody has pressed a key), the PC reads and writes: the host still takes over, gets nothing of what was written, and the PC sees only the host's disk
+  power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); window(&c, 1); menu(0xA1); if (!until([] { return started(2, 1); }, 20000)) BAD("disk 1 does not start by itself"); rd(1); wr(5); wr(700); pick = [] { return rnd() % 2900; }; guest_on = true; run(200); guest_on = false; a = holds; h.mode = 1;
+  if (!until([&] { return holds > a && started(1, 0); }, 5000)) BAD("the host does not take over from a disk that has started by itself"); for (uint32_t l : {5u, 700u, 1u, 0u}) rd(l); run(500); CHECK(h.cow.empty(), "the host got %zu sectors that were written to the card's disk", h.cow.size()); wr(5); rd(5);
+  // but not later than TAKE (10 ms here) from the beginning: somebody may be at work by then
+  power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); window(&c, 1); menu(0xA1); if (!until([] { return started(2, 1); }, 20000)) BAD("disk 1 does not start by itself"); wr(5); until([] { return t > t_power + 10100000000ull; }, 20000); h.mode = 1; run(1500); CHECK(started(2, 1), "the host has taken the disk away after a long time"); rd(5);
+  // a key was pressed in the menu: the menu stays
+  power(&c); window(&c, -1); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); menu(0xC0); run(5); h.mode = 1; run(1500); CHECK(started(2, 16), "the host has taken the menu away from somebody who uses it"); rd(3);
+  // the card is forbidden while the menu is there, and the menu chooses: that must not keep the host out
+  power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); jtag(0x80); run(20); menu(0xA1); run(300); h.mode = 1; if (!until([] { return started(1, 0); }, 5000)) BAD("a choice in the menu keeps the host out although the card is forbidden"); rd(0);
   // it comes after the choice: too late; its CD-ROM drive is there all the same
-  power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); window(&c, 2); menu(0xA2); if (!until([] { return started(2, 2); }, 20000)) BAD("disk 2 does not start"); h.mode = 1; h.cd = true; run(1500); CHECK(started(2, 2), "the host has taken the disk away"); CHECK(d->cd_on, "no CD-ROM drive"); wr(1); rd(1); rd(1u << 27 | 77); rd(0); h.cd = false;
+  power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); window(&c, 2); menu(0xC0); run(2); menu(0xA2); if (!until([] { return started(2, 2); }, 20000)) BAD("disk 2 does not start"); h.mode = 1; h.cd = true; run(1500); CHECK(started(2, 2), "the host has taken the disk away"); CHECK(d->cd_on, "no CD-ROM drive"); wr(1); rd(1); rd(1u << 27 | 77); rd(0); h.cd = false;
   // no menu: the card waits for the host
   Card e = four(0xABC1250, 3000); e.def = 3; e.secs = 0; window(&e, 3); power(&e); uint64_t t0 = t; run(2500); CHECK(d->hold && src() == 0, "the card does not wait for the host"); if (!until([] { return started(2, 3); }, 9000)) BAD("disk 3 does not start by itself"); CHECK((t - t0) / 1e6 > 3900, "it has not waited");
   h.mode = 1; if (!until([] { return started(1, 0); }, 5000)) BAD("the host may take over until the disk is used"); rd(3);
   power(&e); h.mode = 1; if (!until([] { return started(1, 0); }, 40000)) BAD("the host does not get the disk (no menu)"); rd(0);
-  power(&e); if (!until([] { return started(2, 3); }, 40000)) BAD("disk 3 does not start by itself"); rd(0); h.mode = 1; run(1500); CHECK(started(2, 3), "the host has taken a disk that is in use"); rd(1); wr(2); rd(2);
+  power(&e); if (!until([] { return started(2, 3); }, 40000)) BAD("disk 3 does not start by itself"); rd(0); until([] { return t > t_power + 10100000000ull; }, 20000); h.mode = 1; run(1500); CHECK(started(2, 3), "the host has taken a disk that is in use"); rd(1); wr(2); rd(2);
   e.now = true; power(&e); t0 = t; if (!until([] { return started(2, 3); }, 40000)) BAD("disk 3 does not start (at once)"); CHECK((t - t0) / 1e6 < 3000, "it has waited"); rd(0); e.now = false;
   // the key at power on: the menu, also when the card says none
   d->key_a = 1; window(&e, -1); power(&e); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu with the key"); d->key_a = 0; rd(0);
@@ -291,7 +300,7 @@ static void t_cable() {
 static void t_mix(double ms, bool wide) {
   uint32_t len = wide ? 3670016 : 2000 + rnd() % 3000 * 2; Card c = wide ? Card(0x8880000 + (rnd() << 12), {{2048, len}}) : four(0x8880000 + (rnd() << 12), len); Card other = four(0x9990000, 3000); other.wa = other.we = 1; if (wide) c.c.sectors = 1u << 28 >> 4;
   SdCard& s = c.c; if (!wide) { s.flip_data = one_in(2) ? 0 : 200; s.flip_cmd = one_in(2) ? 0 : 150; s.drop_cmd = one_in(2) ? 0 : 150; s.can_hs = !one_in(4); s.t_od = 6000 + rnd() % 8000; } s.long_one = one_in(3) ? 60 : 0; s.t_long = 2000000000ull; bool net = one_in(2) || wide;
-  window(&c, -1); power(&c); h.mode = net ? 2 : 0; h.cd = net; h.flood = net ? wide ? 2 : 1 : 0; if (!until([] { return started(2, 16); }, 300000)) { BAD("no menu"); return; } int n = wide ? 0 : rnd() % 4; window(&c, n); menu(0xA0 | n); if (!until([&] { return started(2, n); }, 300000)) { BAD("no disk"); return; }
+  window(&c, -1); power(&c); h.mode = net ? 2 : 0; h.cd = net; h.flood = net ? wide ? 2 : 1 : 0; if (!until([] { return started(2, 16); }, 300000)) { BAD("no menu"); return; } int n = wide ? 0 : rnd() % 4; window(&c, n); menu(0xC0); run(2); menu(0xA0 | n); if (!until([&] { return started(2, n); }, 300000)) { BAD("no disk"); return; }
   uint32_t L = disk.len; pick = [L, wide]() -> uint32_t {
     if (d->cd_on && one_in(8)) return 1u << 27 | (one_in(3) ? rnd() % (1u << 26) : rnd() % 4000); if (one_in(60)) return L + rnd() % 1000 + (one_in(2) ? (7u << 19) : 0);
     if (wide) { static std::vector<uint32_t> old; if (!old.empty() && one_in(2)) return old[rnd() % old.size()]; uint32_t l = (rnd() % 7) << 19 | rnd() % (one_in(2) ? 1u << 19 : 3000); l = std::min(l, L - 1); old.push_back(l); return l; }

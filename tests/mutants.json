@@ -3123,7 +3123,7 @@
  },
  {
   "name": "card_host_takes_used_disk",
-  "bug": "rule: a host may take over only until the disk of the card is used",
+  "bug": "rule: from a disk that has started by itself a host may take over for 30 s only: later somebody may be at work",
   "fixed": "",
   "tests": [
    "card"
@@ -3131,8 +3131,53 @@
   "edits": [
    [
     "soc/net/ku5_card.sv",
-    "(!used || ct[7])",
+    "(!used || young)",
     "1'b1"
+   ]
+  ]
+ },
+ {
+  "name": "card_host_takes_from_a_person",
+  "bug": "rule: a host may not take the PC away from somebody who has pressed a key in the menu",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_card.sv",
+    "(!person && (!used || young))",
+    "(!used || young)"
+   ]
+  ]
+ },
+ {
+  "name": "card_host_too_late",
+  "bug": "rule: who is faster, the countdown of the menu or the network, must not decide whose disk the PC has",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_card.sv",
+    "(!used || young)",
+    "!used"
+   ]
+  ]
+ },
+ {
+  "name": "card_forbidden_card_blocks_host",
+  "bug": "before its first bitstream: JTAG forbids the card while the menu is there, then the menu chooses: the choice waited for the card for ever and no host could take over",
+  "fixed": "this commit",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_card.sv",
+    "if (ct[7]) pick <= 1'b0;",
+    ""
    ]
   ]
  },

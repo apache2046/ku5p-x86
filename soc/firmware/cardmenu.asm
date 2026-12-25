@@ -2,7 +2,8 @@
 ; cardmenu.asm - the menu of a card made by tools/mkcard.py: boot sector (sector 0), header (sector 1, made by mkcard.py), this program (from sector 2 on).
 ; The FPGA gives these sectors to the PC as its disk (soc/net/ku5_card.sv); the BIOS starts them as it starts any disk. The list of the disks comes from the header.
 ; The choice goes to port EAh: the PC is reset and starts from the disk that was chosen. The port exists only as long as the menu is the disk.
-;   Port EAh  read: 01000rnk  r last choice refused, n KEY1 pressed, k KEY0 pressed    written: A0h + number: start this disk, 0 + number: it is marked (LED1 flashes)
+;   Port EAh  read: 01000rnk  r last choice refused, n KEY1 pressed, k KEY0 pressed    written: A0h + number: start this disk, 0 + number: it is marked (LED1 flashes),
+;             C0h: somebody has pressed a key (from then on no host with a disk takes the PC over)
 ;   Keys      KEY1 or arrow keys: next one; KEY0 or Enter: start; 1 .. 9: start this one. Nothing for some seconds: the marked one starts
 ; nasm -f bin cardmenu.asm -o cardmenu.bin     (sim/test_mkcard.py compares the binary in the repository with this source)
 ; ============================================================================
@@ -112,10 +113,12 @@ loop1:  in      al, PORT                ; the keys of the board: they count when
         not     ah
         and     ah, bl                  ; new ones
         mov     [held], bl
+        test    ah, 3
+        jz      .keys
+        call    person
         test    ah, 1
         jnz     go
-        test    ah, 2
-        jnz     next
+        jmp     next
 .keys:  mov     ah, 1
         int     0x16
         jnz     keyboard
@@ -171,6 +174,7 @@ set:    mov     [mark], al
 keyboard:
         xor     ah, ah
         int     0x16
+        call    person
         cmp     ah, 0x50                ; down
         je      next
         cmp     ah, 0x48                ; up
@@ -204,6 +208,12 @@ tell:   mov     dx, 0x0504
 .stop:  hlt
         jmp     .stop
 
+; ---- tells the FPGA that somebody is here
+person: push    ax
+        mov     al, 0xC0
+        out     PORT, al
+        pop     ax
+        ret
 ; ---- ax: the timer's counter. It falls by 2 every 838 ns (as the BIOS sets it; by 1 in the other mode: then the keys need 20 ms)
 timer:  cli
         xor     al, al

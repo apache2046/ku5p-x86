@@ -13,7 +13,8 @@ module ku5_link #(
   parameter int          RETRY   = 4_000_000,
   parameter int          CD_AGAIN = 18,
   parameter int          QB      = 14,
-  parameter int          SD_SLOW = 640, SD_PWR = 300_000, SD_OCR = 300_000_000, SD_DAT = 62_500_000, SD_POLL = 100_000_000, SD_CD = 4_000_000, CLAIM = 1_500_000_000, ALIVE = 1_000_000_000, AHEAD = 512       // ku5_card
+  parameter int          SD_SLOW = 640, SD_PWR = 300_000, SD_OCR = 300_000_000, SD_DAT = 62_500_000, SD_POLL = 100_000_000, SD_CD = 4_000_000, CLAIM = 1_500_000_000, ALIVE = 1_000_000_000, AHEAD = 512,      // ku5_card
+  parameter logic [33:0] TAKE = 34'd7_500_000_000
 ) (
   // ---- the PC (soc_clk) ----
   input  logic         soc_clk, soc_rst,
@@ -64,7 +65,7 @@ module ku5_link #(
     .cd_req_a(cd_req), .cd_c, .cd_busy(ncd_busy), .cd_ans(ncd_ans), .cd_a, .cd_med(ncd_med), .con_v, .con_d(con_c), .con_pop,
     .link, .n_ok, .n_tx, .n_crc, .n_full);
 
-  ku5_card #(.SLOW(SD_SLOW), .T_PWR(SD_PWR), .T_OCR(SD_OCR), .T_DAT(SD_DAT), .T_POLL(SD_POLL), .T_CD(SD_CD), .CLAIM(CLAIM), .ALIVE(ALIVE), .AHEAD(AHEAD)) u_card (
+  ku5_card #(.SLOW(SD_SLOW), .T_PWR(SD_PWR), .T_OCR(SD_OCR), .T_DAT(SD_DAT), .T_POLL(SD_POLL), .T_CD(SD_CD), .CLAIM(CLAIM), .ALIVE(ALIVE), .TAKE(TAKE), .AHEAD(AHEAD)) u_card (
     .clk(ui_clk), .rst(ui_rst), .sd_clk, .sd_cmd_o, .sd_cmd_t, .sd_cmd_i, .sd_dat_i, .sd_cd_n,
     .n_rx_v(rx_v), .n_rx_kind(rx_kind), .n_rx_rep(rx_rep), .n_rx_lba(rx_lba), .n_rx_seq(rx_seq), .n_rx_fl(rx_fl), .n_rx_pop(rx_pop), .n_rx_q(rx_q),
     .s_rx_v(c_v), .s_rx_kind(c_kind), .s_rx_rep(c_rep), .s_rx_lba(c_lba), .s_rx_seq(c_seq), .s_rx_fl(c_fl), .s_rx_pop(c_pop), .rx_ln, .s_rx_q(c_q),
