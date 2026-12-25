@@ -71,6 +71,16 @@ class Board:
                     clocks=w[6] | (w[7] & 255) << 32, busy=w[8], lim=w[9], kb=w[11], crc=w[12] & 0xFFFF, full=w[12] >> 16)
         return s.st
 
+    def first(s, t=20.0, say=lambda *a: None):
+        """until the FPGA answers for the first time: after a bitstream has been loaded the network port needs up to 15 s"""
+        e = time.monotonic() + t; told = False
+        while True:
+            try: return s.ask(STATE, tries=5)
+            except CardError:
+                if time.monotonic() > e: raise
+                if not told: told = True; say(f'no answer yet (after loading the bitstream the network needs up to 15 s): waiting, {t:.0f} s at most')
+                time.sleep(0.2)
+
     def ask(s, ty, addr=0, cnt=0, data=b'', tries=60):
         """one packet, its answer (the state)"""
         for i in range(tries):
@@ -306,6 +316,22 @@ class Card:
         s.tap = good; return r
 
 
+def eye(c, speed, tries=12):
+    """when the card changes its lines. That a sampling time gives no errors says little: behind the change every bit is simply taken a period later, and the start bit is found all the same. But the number of clocks
+    from a command to the end of its answer tells in which period the first bit was seen (sd_remote.sv: clocks = T * (m + 56) + 1, the sample was taken at T * m + time of sampling). Seen first at the smallest of these
+    times: the change is less than one step (4 ns) before it. Returns (n, T): the change is between n - 1 and n steps after the edge of the clock, the next one T later"""
+    c.again(lambda: c.start(speed)); T, q, h = (10, 5, 5) if speed == MHZ25 else (5, 0, 2); good = c.taps[speed]; a = {}
+    for t in range(1, 15):
+        for _ in range(tries):
+            c.tap = t
+            try: c.cmd(13, c.rca << 16); n = c.b.st['clocks']
+            except CardError:
+                c.tap = good; c.again(lambda: c.start(speed)); continue
+            if (n - 1) % T: continue
+            m = (n - 1) // T - 56; k = -(-(q + t + 5 - h) // T); a[t] = min(a.get(t, 1 << 30), t + T * (m - k - 48))
+    c.tap = good; return ((min(a.values()) - 1) % T + 1, T) if a else (None, T)
+
+
 def around(w, t):
     """the sampling times without an error around t (they come again a period of the clock later)"""
     n = max(w.values()); a = b = t
@@ -384,7 +410,7 @@ def main():
     b = Board(o.ip, o.port, o.slow); c = Card(b, (lambda *x: print(*x, file=sys.stderr)) if o.v else lambda *x: None); most = MHZ50 if o.speed == 50 else MHZ25
     if o.tap is not None: c.taps[most] = o.tap
     try:
-        st = b.ask(STATE); print(f'FPGA: card tool, version {st["version"]}; the switch of the slot says: {"no card" if st["empty"] else "a card is in"}')
+        st = b.first(20.0, lambda *x: print(*x, file=sys.stderr)); print(f'FPGA: card tool, version {st["version"]}; the switch of the slot says: {"no card" if st["empty"] else "a card is in"}')
         try: c.start(most)
         except Gone as e: sys.exit(f'no card answers ({e})')
         i = c.about(); print(f'{i["kind"]} "{i["name"]}" (maker {i["maker"]:02x} {i["oem"]}, revision {i["revision"]}, serial {i["serial"]}, made {i["made"]}): {i["sectors"]} sectors, {i["gb"]} GB; SD version {i["sd_version"]}, class {i["speed_class"]}, '
@@ -395,6 +421,8 @@ def main():
             for sp in [MHZ25] + [MHZ50] * i['high_speed']:
                 w = c.window(sp); c.again(lambda: c.start(sp)); f = 250e6 / (10 if sp == MHZ25 else 5) / 1e6; g = around(w, c.taps[sp])
                 print(f'{f:.0f} MHz: ' + (f'without errors at sampling times {g[0]}..{g[-1]} ({4 * g[0]}..{4 * g[-1]} ns after the edge), used: {c.taps[sp]}' if g else f'ERRORS at the sampling time that is used ({c.taps[sp]})') + '; of 30 tries: ' + ' '.join(f'{t}:{k}' for t, k in w.items()))
+                e, T = eye(c, sp); u = c.taps[sp]
+                if e: b = (u - e) % T; print(f'{f:.0f} MHz: the card changes its lines {4 * e - 4}..{4 * e} ns after the edge, and {4 * T} ns later again; the time that is used ({4 * u} ns) is {4 * b}..{4 * b + 4} ns behind a change and {4 * (T - b) - 4}..{4 * (T - b)} ns before the next one')
                 t = c.burst(0, n); print(f'{f:.0f} MHz: {n / 2048:.0f} MB in one piece: {n * 512 / t / 1e6:.2f} MB/s')
                 L = [c.burst((c.sectors // 211 * k + 8 * k) & ~7, 8) for k in range(1, 201)]; L.sort(); print(f'{f:.0f} MHz: 4 KB anywhere, 200 times: {sum(L) / 200 * 1e6:.0f} us on average, {L[100] * 1e6:.0f} us median, {L[-1] * 1e6:.0f} us the longest')
         elif o.what == 'list':
