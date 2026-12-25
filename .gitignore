@@ -77,3 +77,6 @@ sim/obj_link/
 sim/obj_vhid/
 sim/tb_vhid_real
 sim/obj_vhid_real/
+sim/tb_card_tool
+sim/tb_sd_reader
+sim/tb_card

@@ -161,6 +161,13 @@ vhid-2:
 vhid-3:
 	sim/tb_vhid_real win98 fast random
 
+# The card tool (a bitstream of its own that writes the microSD card): its RTL with a model of a card, driven by the real program tools/ku5_card.py over UDP
+card-tool-build:
+	verilator --cc --exe --build -j 4 -O3 --x-assign unique --x-initial unique -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module card_core -Mdir sim/obj_card_tool -o ../tb_card_tool \
+		soc/net/sd_phy.sv soc/cardtool/sd_remote.sv soc/cardtool/card_net.sv soc/cardtool/card_core.sv sim/tb_card_tool.cpp > /dev/null
+card-tool: card-tool-build
+	python3 -B sim/test_ku5_card.py
+
 # Displayed columns of every Win98 S3 driver mode
 s3-crtc:
 	verilator --cc --exe --build -j 4 -O3 -Wno-fatal -Wno-lint --timescale-override 1ns/1ps --top-module top \
