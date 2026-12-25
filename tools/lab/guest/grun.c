@@ -16,6 +16,7 @@ static int list(DWORD *p, char n[][64], int max) {
     if (ffirst(s, &e)) do { char *b = strrchr(e.szExeFile, '\\'); if (k < max) { p[k] = e.th32ProcessID; if (n) { strncpy(n[k], b ? b + 1 : e.szExeFile, 63); n[k][63] = 0; } k++; } } while (fnext(s, &e));
     CloseHandle(s); return k;
 }
+static int stays(char *n) { return !stricmp(n, "DDHELP.EXE") || !stricmp(n, "RPCSS.EXE"); }      /* these clean up behind a DirectDraw program and stay */
 static BOOL CALLBACK closew(HWND h, LPARAM l) { DWORD p = 0; GetWindowThreadProcessId(h, &p); if (p == (DWORD)l) PostMessage(h, WM_CLOSE, 0, 0); return TRUE; }
 int main(int argc, char **argv) {
     STARTUPINFO si; PROCESS_INFORMATION pi; char cmd[1000]; int sec, i, j, n, round, nmine; DWORD now[256], mine[256]; static char nm[256][64]; HMODULE k = GetModuleHandle("KERNEL32.DLL"); DWORD t0;
@@ -30,7 +31,7 @@ int main(int argc, char **argv) {
     t0 = GetTickCount(); i = WaitForSingleObject(pi.hProcess, sec * 1000);
     printf("%s: %s after %lu ms\n", cmd, i == WAIT_TIMEOUT ? "stopped" : "ended", GetTickCount() - t0);
     if (i != WAIT_TIMEOUT) while (GetTickCount() - t0 < (DWORD)sec * 1000) {       /* a launcher that ends at once: its child is the game */
-        n = list(now, NULL, 256); for (i = j = 0; i < n; i++) { int o; for (o = 0; o < nold && old[o] != now[i]; o++); if (o == nold) j++; }
+        n = list(now, nm, 256); for (i = j = 0; i < n; i++) { int o; for (o = 0; o < nold && old[o] != now[i]; o++); if (o == nold && !stays(nm[i])) j++; }
         if (!j) return 0;                                                          /* nothing left of it: what comes now was started by somebody else (the next game), leave it alone */
         Sleep(500);
     }
@@ -43,7 +44,7 @@ over:
             if (j < nold || now[i] == GetCurrentProcessId()) continue;
             for (j = 0; j < nmine && mine[j] != now[i]; j++);
             if (j == nmine) continue;
-            if (!stricmp(nm[i], "DDHELP.EXE") || !stricmp(nm[i], "RPCSS.EXE")) continue;      /* these clean up behind a DirectDraw program */
+            if (stays(nm[i])) continue;
             if (round == 0) { EnumWindows(closew, (LPARAM)now[i]); if (!stricmp(nm[i], "WINOA386.MOD")) continue; }
             h = OpenProcess(PROCESS_TERMINATE, FALSE, now[i]); printf("  end %s: %s\n", nm[i], h && TerminateProcess(h, 99) ? "ok" : "no"); if (h) CloseHandle(h);
         }
