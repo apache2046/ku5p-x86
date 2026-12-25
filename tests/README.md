@@ -17,7 +17,7 @@ python3 sim/regress.py quick --only 'w3[0-9]|caches'     # 只跑名字匹配的
 | 组 | 内容 | 能抓什么 |
 | :--- | :--- | :--- |
 | module | `sim/ut/caches.cpp`：L1I＋L1D＋L2 按顶层方式连接，随机装载/存储/取指/DMA 对参考内存；`sim/ut/eq.py`：改动过的模块（整数 ALU、微指令译码器、x87 展开、余数修正）与最后一次验证过的版本逐拍对拍；`run_ut_suite.py` 的外设模块 | 丢存储、旧指令残留、死等；面积/时序改写时悄悄改变功能 |
-| directed | `test_win98_std.py` W1～W44、`test_sys_m12.py`、`test_paging_m13.py`、`func_conformance.py`、`diff_unicorn.py` 等 | 每个修过的缺陷都有一个会在旧模型上失败的定向测试 |
+| directed | `test_win98_std.py` W1～W48、`test_sys_m12.py`、`test_paging_m13.py`、`func_conformance.py`、`diff_unicorn.py` 等 | 每个修过的缺陷都有一个会在旧模型上失败的定向测试 |
 | module | `sim/ut/caches.cpp`：L1I＋L1D＋L2 按顶层方式连接，随机装载/存储/取指/DMA 对参考内存；`sim/ut/trans.cpp`：超越函数和 FPREM 对自带的 320 位精确值（每个表项、靠近 π/2 倍数的自变量、四种舍入、成对的正弦余弦、任意时刻中止；表和微程序由 `tools/x87_trans_gen.py` 生成，`x87_trans_rom` 核对）；`sim/ut/eq.py`：改动过的模块（整数 ALU、微指令译码器、x87 展开、余数修正）与最后一次验证过的版本逐拍对拍；`run_ut_suite.py` 的外设模块 | 丢存储、旧指令残留、死等；面积/时序改写时悄悄改变功能 |
 | directed | `test_win98_std.py` W1～W41、`test_sys_m12.py`、`test_paging_m13.py`、`func_conformance.py`、`diff_unicorn.py` 等 | 每个修过的缺陷都有一个会在旧模型上失败的定向测试 |
 | corpus | `tests/corpus/*.asm`（同名 `.shell` 是外层的分页/中断代码） | 随机测试中真正失败过的程序，原样保存；时序窗口很窄，所以外壳也要一起存 |
