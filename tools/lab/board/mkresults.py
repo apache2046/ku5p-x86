@@ -39,7 +39,7 @@ def key(r):
         if r['name'].startswith(a): return next((k for k in N if k[1].startswith(b)), None)
 # the Windows games were installed again on 25 December (the image of the 23rd was lost, the settings of some games differ): only measurements with the new image are compared: v64n, s23dn (and v64n2, s23dn2: repeated games)
 for c, T in (('v64', ('v64n', 'v64n2')), ('s23d', ('s23dn', 's23dn2'))):
-    X = merged(*T)
+    X = merged(*T); X.pop(('Windows games', 'caesar3, fps'), None) if c == 'v64' else None          # (looked at the picture: the map had reached its corner and stood still)
     for r in R:
         if r['group'] == 'Windows 游戏': q = X.get(key(r)); r[c] = q[0] if q and q[0] else None
 f = lambda v: '–' if v is None else v if isinstance(v, str) else f'{v:.1f}'; G = {}; last = None
