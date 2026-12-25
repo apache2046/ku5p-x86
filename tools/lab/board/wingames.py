@@ -23,6 +23,11 @@ what = sys.argv[2].split(',') if len(sys.argv) > 2 else [g for g in G if g != 'u
 def shot():
     global k
     f = f'frames/wg_{tag}_{cur}_{k}.png'; k += 1; return f, b.snap(f)
+def snaps(tag, game):
+    """NG_SNAP=<n>: snapshots of the scene for the simulator (SNAP.EXE resident), and all counters"""
+    for i in range(int(os.environ.get('NG_SNAP', 0))):
+        if not i: open(f'res64/{tag}_{game}_pmu.txt', 'w').write(subprocess.run(['python3', '-B', PROBE, '--pmu', '5'], capture_output=True, text=True).stdout)
+        b.snap(f'frames/{tag}_{game}{i + 1}.png'); q = subprocess.run([sys.executable, '-B', 'snap.py', 'take', f'{tag}_{game}{i + 1}', '--key'], capture_output=True, text=True); print('  ', (q.stdout + q.stderr).strip().split('\n')[-1][:150], flush=True); time.sleep(2)
 def act(A):
     for a in A:
         if isinstance(a, (int, float)): time.sleep(a)
@@ -42,10 +47,10 @@ def box():
     return False
 for cur in what:
     d, cmd, wait, steps, sec, during = G[cur]; k = 0; t0 = time.time(); sl = float(os.environ.get('SLOW', '1'))
-    st = [x * sl if isinstance(x, (int, float)) and x >= 3 else x for x in steps]; busy = int(wait * sl + sum(x for x in st if isinstance(x, (int, float))) + 0.6 * sum(isinstance(x, str) for x in st) + sum(float(x.split(':')[2]) for x in st + during if isinstance(x, str) and x.startswith('hold:')) + sec + 16)
+    st = [x * sl if isinstance(x, (int, float)) and x >= 3 else x for x in steps]; busy = int(wait * sl + sum(x for x in st if isinstance(x, (int, float))) + 0.6 * sum(isinstance(x, str) for x in st) + sum(float(x.split(':')[2]) for x in st + during if isinstance(x, str) and x.startswith('hold:')) + sec + 16) + 35 * int(os.environ.get('NG_SNAP', 0))
     if not box(): print(cur, 'no DOS box', b.snap('wg.png')); break
     late = open('server_run.log').read().count('[LATE]'); sl = float(os.environ.get('SLOW', '1')); b.type('cd \\' + d + '\n', 0.03); t1 = time.time(); b.type((f'{cmd[4:]}\n' if cmd.startswith('dos ') else f'\\grun {busy} {cmd}\n'), 0.03); time.sleep(wait * sl); shot(); act(st); shot()
-    p = subprocess.Popen(['python3', '-B', PROBE, '--fps', str(sec)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True); act(during); o = p.communicate()[0]; f, sz = shot(); L = [l for l in o.split('\n') if 'SUMMARY' in l or 'PMU' in l or 'FLUSH' in l]
+    p = subprocess.Popen(['python3', '-B', PROBE, '--fps', str(sec)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True); act(during); o = p.communicate()[0]; f, sz = shot(); snaps(tag, cur); L = [l for l in o.split('\n') if 'SUMMARY' in l or 'PMU' in l or 'FLUSH' in l]
     fps = re.search(r'avg_uniq_fps=([\d.]+)', o); ipc = re.search(r'IPC=([\d.]+)', o); R[cur] = {'fps': float(fps[1]) if fps else None, 'ipc': float(ipc[1]) if ipc else None, 'size': sz, 'late': open('server_run.log').read().count('[LATE]') - late, 'log': L}
     print(f"{cur:9} {R[cur]['fps']} fps  ipc {R[cur]['ipc']}  {sz}  late {R[cur]['late']}  ({time.time() - t0:.0f} s)", flush=True); act(['Escape', 2, 'Escape', 2, 'Escape', 2, 'Escape', 4]) if cmd.startswith('dos ') else time.sleep(max(0, t1 + busy + 9 - time.time())); shot()
     json.dump(R, open(f'res64/{tag}_wg.json', 'w'), indent=1)

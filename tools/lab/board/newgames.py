@@ -20,6 +20,10 @@ def aoe2():
     """Age of Empires II, LOGFPS: a line every 2 s or so in C:\\FPS.TXT, first column the clock in ms, tenth column the mean rate; here the mean and the lowest of the last 40 s before the game was left (the menus are in there, too, but come first)"""
     L = [[float(x) for x in l.split(',')[:10]] for l in Guest(part=32256).read('FPS.TXT').decode('latin1').replace('\r', '').split('\n') if l.count(',') > 20]; Z = [l[9] for l in L if l[0] > L[-1][0] - 40000 and l[9] > 0]; return f'mean {sum(Z) / len(Z):.1f}, lowest {min(Z):.0f} ({len(Z)} lines)'
 
+def ut():
+    """Unreal Tournament: the last time demo: from the log (complete only when the game has ended by itself) frames, seconds, lowest, highest and mean rate; before that FPS.TXT, which is written when the recorded fight is over"""
+    g = Guest(); L = re.findall(r'(\d+) frames rendered in ([\d.]+) seconds\. Min ([\d.]+) Max ([\d.]+) Avg ([\d.]+)', g.read('UT/SYSTEM/UNREALTOURNAMENT.LOG').decode('latin1')); return '%s frames in %s s, lowest %s, highest %s, mean %s fps' % L[-1] if L else g.read('UT/SYSTEM/FPS.TXT').decode('latin1').split()
+
 
 # batch file, longest time in s (GRUN ends the game then), steps to the busy scene, reference picture of the scene, seconds measured, actions meanwhile, steps to leave the game, own number (read after the game has ended)
 G = {
@@ -32,7 +36,7 @@ G = {
  'worms2': ('worms2', 300, ['see:title:60', 2, '@320,240', 'try:game:110', 1], 'game', 10, [], ['Escape', 2, '@169,184', 2, 'click', 9, 'Escape', 5], None),                    # hot seat: after a minute it is the other player's turn and the view moves on
  'tr2':    ('tr2', 150, [9, '@464,459', 'see:lara:60', 2], 'lara', 12, ['hold:ArrowUp:3', 'hold:ArrowLeft:1.5', 'hold:ArrowUp:3', 'hold:ArrowRight:1.5'], ['AltLeft+F4', 4, '@400,478', 4], None),
  'tr2b':   ('tr2b', 150, [9, '@464,459', 'see:venice:60', 2], 'venice', 12, ['hold:ArrowUp:3', 'hold:ArrowLeft:1.5', 'hold:ArrowUp:3', 'hold:ArrowRight:1.5'], ['AltLeft+F4', 4, '@400,478', 4], None),
- 'fallout': ('fallout', 260, [9, '@480,388', 3, '@490,336', 12, 'Escape', 2.5, 'Escape', 'see:menu:30', '@438,98', 5, '@89,330', 4, 'Enter', 'see:junktown:60', 2], 'junktown', 12, ['!2,200', 2.5, '!638,200', 2.5, '!320,2', 2.5, '!320,200', 1], ['F10', 1.5, 'KeyY', 6, '@438,221', 4] + ['click', 3] * 4, None),
+ 'fallout': ('fallout', 260, ['try:register:40:160,186,640,414', '@480,388', 'try:forfeit:20:160,240,640,361', '@490,336', 4, '@20,460', 4, '@20,460', 4, '@20,460', 'see:menu:60', '@438,98', 5, '@89,330', 4, 'Enter', 'see:junktown:60', 2], 'junktown', 12, ['!2,200', 2.5, '!638,200', 2.5, '!320,2', 2.5, '!320,200', 1], ['F10', 1.5, 'KeyY', 6, '@438,221', 4] + ['click', 3] * 4, None),          # the films are skipped by clicks at an empty place: an Escape too many would leave the menu again
  'smac':   ('smac', 200, [10, 'Enter', 'see:menu:60', '@608,195', 15, 'Enter', 3, 'Enter', 3, 'Enter', 3], None, 10, ['hold:ArrowRight:2', 'hold:ArrowDown:2', 'hold:ArrowLeft:2'], [], None),                                  # another map every time
  'unreal': ('unreal', 330, [35, 'Tab', 0.6, '=timedemo 1 1 2\n', 40], None, 10, [150], [], cycles),
 }
@@ -46,11 +50,15 @@ def like(f, game, name, box=None):
 class Stop(Exception): pass
 
 
-def go(game, A):
+def go(game, A, own=None, old=None):
+    """the actions; 'own:<seconds>': waits until the game has written a new result of its own"""
     last = seen = None
     for a in A:
         if isinstance(a, (int, float)): time.sleep(a * SL if a >= 3 else a)
         elif a == 'click': b.mouse(0, 0, click=True)                 # where the pointer is
+        elif a[:4] == 'own:':
+            t = time.time()
+            while value(own) in (None, old) and time.time() - t < float(a[4:]) * SL: time.sleep(3)
         elif a[:4] in ('see:', 'try:'):
             _, name, most, *box = a.split(':'); box = tuple(map(int, box[0].split(','))) if box else None; most = float(most) * SL; t = tc = time.time(); c = best = -1
             while c <= 0.9 and time.time() - t < most:
@@ -68,6 +76,9 @@ def go(game, A):
         else: b.key(*a.split('+'), delay=0.4)
 
 
+def value(own):
+    try: return own()
+    except Exception: return None
 def shot(game, ref=None):
     n = sum(p[0] == game for p in P); f = f'frames/ng_{tag}_{game}_{n}.png'; s = b.snap(f); c = like(f, game, ref) if ref else None; P.append((game, f, ref, c, s)); return s, c
 def desk(): return dosbox.desktop(dosbox.pic(b))
@@ -77,11 +88,14 @@ def play(game):
     bat, most, steps, ref, sec, during, leave, own = G[game]; t0 = time.time(); r = R[game] = {}; most = int(most * SL)
     if not desk(): b.key('Escape', delay=1)
     if not desk(): r['stopped'] = 'the desktop is not there'; return
-    old = own() if own is cycles else None; run.start(f'command /c d:\\{bat}.bat {most}', b); time.sleep(2)          # (command /c: started directly, every batch file leaves a DOS window "Finished" on the desktop)
+    old = value(own) if own in (cycles, ut) else None; run.start(f'command /c d:\\{bat}.bat {most}', b); time.sleep(2)          # (command /c: started directly, every batch file leaves a DOS window "Finished" on the desktop)
     try:
         go(game, steps); r['size'], r['likeness'] = shot(game, ref); p = subprocess.Popen(['python3', '-B', PROBE, '--fps', str(sec)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         z = (640, 480) if r['size'] and int(r['size'][0]) <= 640 else (800, 600); rec = subprocess.Popen([labpath.W + '/.build/bin/uvcrgb', 'rec', f'{labpath.LAB}/hdmi/ng_{tag}_{game}.rgb', os.environ['NG_REC'], *map(str, ((1280 - z[0]) // 2, (720 - z[1]) // 2, *z))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if os.environ.get('NG_REC') else None          # (NG_REC=<seconds>: HDMI is recorded meanwhile, for tools/hdmicap/tears.py)
-        go(game, during); o = p.communicate()[0]; rec and rec.wait(); open(f'res64/{tag}_{game}_probe.txt', 'w').write(o)          # (all counters)
+        go(game, during, own, old); o = p.communicate()[0]; rec and rec.wait(); open(f'res64/{tag}_{game}_probe.txt', 'w').write(o)          # (all counters)
+        for i in range(int(os.environ.get('NG_SNAP', 0))):          # (NG_SNAP=<n>: snapshots of the scene for the simulator, SNAP.EXE has to be resident: lab/ck/<tag>_<game><n>)
+            if not i: open(f'res64/{tag}_{game}_pmu.txt', 'w').write(subprocess.run(['python3', '-B', PROBE, '--pmu', '5'], capture_output=True, text=True).stdout)
+            b.snap(f'frames/{tag}_{game}{i + 1}.png'); q = subprocess.run([sys.executable, '-B', 'snap.py', 'take', f'{tag}_{game}{i + 1}', '--key'], capture_output=True, text=True); print('  ', (q.stdout + q.stderr).strip().split('\n')[-1][:150], flush=True); time.sleep(2.5)
         for k, e in (('fps', r'avg_uniq_fps=([\d.]+)'), ('ipc', r'IPC=([\d.]+)'), ('mips', r'avg_mips=([\d.]+)')): m = re.search(e, o); r[k] = float(m[1]) if m else None
         shot(game)
     except Stop as e: r['stopped'] = str(e); shot(game)
@@ -93,7 +107,7 @@ def play(game):
     if own:
         try: r['own'] = own()
         except Exception as e: r['own'] = f'no log ({e})'
-        if own is cycles and r['own'] == old: r['own'] = f'old log {old}'
+        if own in (cycles, ut) and r['own'] == old: r['own'] = f'old log {old}'
     r['seconds'] = round(time.time() - t0)
 
 

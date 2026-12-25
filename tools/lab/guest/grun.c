@@ -17,7 +17,7 @@ static int list(DWORD *p, char n[][64], int max) {
 }
 static BOOL CALLBACK closew(HWND h, LPARAM l) { DWORD p = 0; GetWindowThreadProcessId(h, &p); if (p == (DWORD)l) PostMessage(h, WM_CLOSE, 0, 0); return TRUE; }
 int main(int argc, char **argv) {
-    STARTUPINFO si; PROCESS_INFORMATION pi; char cmd[1000]; int sec, i, j, n, round; DWORD now[256]; static char nm[256][64]; HMODULE k = GetModuleHandle("KERNEL32.DLL"); DWORD t0;
+    STARTUPINFO si; PROCESS_INFORMATION pi; char cmd[1000]; int sec, i, j, n, round, nmine; DWORD now[256], mine[256]; static char nm[256][64]; HMODULE k = GetModuleHandle("KERNEL32.DLL"); DWORD t0;
     if (argc < 3) { printf("GRUN <seconds> <program> [arguments]\n"); return 1; }
     fsnap = (SNAP)GetProcAddress(k, "CreateToolhelp32Snapshot"); ffirst = (P32)GetProcAddress(k, "Process32First"); fnext = (P32)GetProcAddress(k, "Process32Next");
     if (!fsnap) { printf("no Toolhelp32\n"); return 1; }
@@ -32,11 +32,14 @@ int main(int argc, char **argv) {
         if (!j) return 0;                                                          /* nothing left of it: what comes now was started by somebody else (the next game), leave it alone */
         Sleep(500);
     }
+    nmine = list(mine, NULL, 256);          /* only these: a game that is started while this is still at work belongs to somebody else */
     for (round = 0; round < 4; round++) {
         n = list(now, nm, 256);
         for (i = 0; i < n; i++) {
             HANDLE h; for (j = 0; j < nold && old[j] != now[i]; j++);
             if (j < nold || now[i] == GetCurrentProcessId()) continue;
+            for (j = 0; j < nmine && mine[j] != now[i]; j++);
+            if (j == nmine) continue;
             if (!stricmp(nm[i], "DDHELP.EXE") || !stricmp(nm[i], "RPCSS.EXE")) continue;      /* these clean up behind a DirectDraw program */
             if (round == 0) { EnumWindows(closew, (LPARAM)now[i]); if (!stricmp(nm[i], "WINOA386.MOD")) continue; }
             h = OpenProcess(PROCESS_TERMINATE, FALSE, now[i]); printf("  end %s: %s\n", nm[i], h && TerminateProcess(h, 99) ? "ok" : "no"); if (h) CloseHandle(h);
