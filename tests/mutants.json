@@ -2713,5 +2713,20 @@
     "fp1_raw_v && fpo_free;"
    ]
   ]
+ },
+ {
+  "name": "ide_identify_without_sector_size",
+  "bug": "until s32: IDENTIFY word 5 (bytes per sector) was 0; the BIOS hands it on in INT 13h, AH = 48h, and the loaders of ReactOS and Windows NT did not find the disk",
+  "fixed": "ca9d49d",
+  "tests": [
+   "ut5c_ata_ide"
+  ],
+  "edits": [
+   [
+    "soc/pc_ata_ide.sv",
+    "      8'd5:  return 16'h0200; ",
+    "      8'd5:  return 16'h0000; "
+   ]
+  ]
  }
 ]

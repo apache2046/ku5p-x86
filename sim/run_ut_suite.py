@@ -230,7 +230,9 @@ def ut5d_atapi():
         r = subprocess.run(["git", "show", "54b67a3:soc/pc_ata_ide.sv"], cwd=ROOT, capture_output=True, text=True, check=True)
         ref = os.path.join(SIM, "obj_atapi", "ref.sv")
         os.makedirs(os.path.dirname(ref), exist_ok=True)
-        open(ref, "w").write(r.stdout.replace("module pc_ata_ide (", "module pc_ata_ide_ref (", 1))
+        old, words = "8'd3:  return 16'd16;", "8'd4: return 16'h7E00; 8'd5: return 16'h0200; "          # (IDENTIFY has the size of a sector since then)
+        assert r.stdout.count(old) == 1
+        open(ref, "w").write(r.stdout.replace("module pc_ata_ide (", "module pc_ata_ide_ref (", 1).replace(old, words + old))
         run_cmd([
             "verilator", "--cc", "--exe", "--build", "-j", "3", "-O3", "--x-assign", "unique", "--x-initial", "unique",
             "-CFLAGS", "-O2 -std=c++17", "-Wno-fatal", "-Wno-lint", "-DSIMULATION", "--timescale-override", "1ns/1ps",

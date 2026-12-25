@@ -300,7 +300,10 @@ int main(int argc, char** argv) {
     assert(h.dut.irq == 1 && h.irq_rises == 2 && "Immediate cmd while irq_q==1 missed 0->1 re-arm edge!");
     uint8_t st = h.io_in(0x1F7, 0) & 0xFF;
     assert((st & 0x08) != 0);
-    for (int w = 0; w < 256; w++) (void)h.io_in(0x1F0, 1);
+    uint16_t id[256]; for (int w = 0; w < 256; w++) id[w] = h.io_in(0x1F0, 1) & 0xFFFF;
+    // what a BIOS and the loaders of Windows NT and ReactOS take from it: geometry, bytes per track and sector, capability LBA, all sectors
+    assert(id[0] == 0x40 && id[3] == 16 && id[4] == 63 * 512 && id[5] == 512 && id[6] == 63 && (id[49] & 0x200) && id[55] == 16 && id[56] == 63 && "IDENTIFY");
+    assert((uint32_t)id[1] * 16 * 63 <= (id[60] | (uint32_t)id[61] << 16) && (id[57] | (uint32_t)id[58] << 16) == (uint32_t)id[54] * 16 * 63 && "IDENTIFY: capacity");
     std::printf("PASS [A4] Immediate command (0xEC) while IRQ14=1 generates clean 0->1 re-arm edge\n");
   }
 
