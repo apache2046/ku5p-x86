@@ -1329,6 +1329,85 @@ def gen_fp_sq_fwd(rng, n_ops=110):
     lines += emit_epilogue_hash(max(1, (res[0] - R) // 4), R)
     return "\n".join(lines)
 
+# ---------------------------------------------------------------------------
+# Category 17: the issue queues of the two FP pipes and the waiting rooms in front of them. A slow number (a load that misses the caches, a division) holds up long chains of
+# MMX or x87 operations until queues and waiting rooms are full; between them operations that are ready at once, integer registers, condition codes and control words as operands, and
+# branches that nobody can predict, known early or late: they cut the waiting rooms off in the middle, or behind what has already gone into the queue
+# ---------------------------------------------------------------------------
+def gen_fp_queue(rng, blocks=5):
+    S = SCRATCH_BASE; F = S + 0x300; W = S + 0x200; far = 0x100000
+    mmx = rng.random() < 0.55
+    lines = emit_header(rng)
+    lines += [f"mov dword [0x{F + 4 * i:x}], 0x{0x3F000000 | rng.randrange(1 << 24):08x}" for i in range(16)]                       # fp32 between 0.5 and 2
+    lines += [f"mov word [0x{F + 0x40 + 2 * i:x}], 0x{w:x}" for i, w in enumerate((0x37F, 0x27F, 0xF7F, 0x77F))]
+    lines += [f"mov dword [0x{F + 0x50 + 4 * i:x}], {rng.randrange(1, 9)}" for i in range(4)]
+    lines += ["mov esi, 0", f"mov ebx, 0x{rng.getrandbits(32) | 1:08x}", f"mov dword [0x21f00], {rng.randint(8, 16)}"]
+    if mmx: lines += [f"movq mm{i}, [0x{S + 8 * rng.randrange(32):x}]" for i in range(8)]
+    lines += [".loop:"]
+    lab = [0]; late_flags = rng.random() < 0.4
+
+    def step(): lines.extend(["mov edx, ebx", "shl edx, 13", "xor ebx, edx", "mov edx, ebx", "shr edx, 17", "xor ebx, edx", "mov edx, ebx", "shl edx, 5", "xor ebx, edx"])
+
+    def slow_int():                                                                             # EAX: late
+        if rng.random() < 0.6: lines.extend([f"mov eax, [esi+0x{far:x}]", "add eax, ebx", "add esi, 0x1040", "and esi, 0xFFFFC"])
+        else: lines.extend(["mov eax, ebx", "xor edx, edx", f"mov ecx, {rng.choice([3, 7, 10, 1000])}", "div ecx"])
+
+    def branch(body, kind):
+        l = f".b{lab[0]}"; lab[0] += 1
+        if kind == "late": lines.extend((["movd eax, mm0"] if mmx else ["fcomi st0, st1", "setb al"]) + [f"test al, {1 << (rng.randrange(8) if mmx else 0)}"])
+        else:
+            if rng.random() < 0.5: step()
+            lines.append(f"test ebx, 0x{1 << rng.randrange(32):x}")
+        lines.append(f"{rng.choice(['jz', 'jnz'])} {l}"); body(); lines.append(l + ":")
+
+    def mx(p):
+        """an MMX operation; with probability p on the late register mm0 or what has been made of it (mm0..mm3)"""
+        r = lambda: f"mm{rng.randrange(4) if rng.random() < p else rng.randrange(4, 8)}"
+        k = rng.random()
+        if k < 0.50: lines.append(f"{rng.choice(MMX_OPS)} {r()}, {r()}")
+        elif k < 0.60: lines.append(f"{rng.choice(MMX_OPS)} {r()}, [0x{S + 8 * rng.randrange(32):x}]")
+        elif k < 0.70: lines.append(f"{rng.choice(MMX_SH)} {r()}, {rng.randrange(20)}")
+        elif k < 0.80: lines.append(f"movq {r()}, {r()}")
+        elif k < 0.87: lines.append(f"{rng.choice(['movq', 'movd'])} [0x{W + 8 * rng.randrange(16):x}], {r()}")
+        elif k < 0.91: lines.append(f"movd {rng.choice(['ecx', 'edx', 'edi'])}, {r()}")
+        elif k < 0.95: lines.append(f"movd {r()}, {rng.choice(['eax', 'ebx', 'ecx', 'edi'])}")
+        elif k < 0.97: a = r(); lines.append(f"{rng.choice(['pxor', 'pcmpeqd'])} {a}, {a}")
+        else: lines.append(f"{rng.choice(['add', 'xor'])} edi, {rng.choice(['ebx', 'ecx'])}")
+
+    def fx(p):
+        """an x87 operation that leaves the depth of the stack (5) as it is; the late number is in ST(0) in the beginning"""
+        i = rng.randrange(1, 5); m = f"dword [0x{F + 4 * rng.randrange(16):x}]"; k = rng.random()
+        if k < 0.30: lines.append(f"{rng.choice(['fadd', 'fsub', 'fsubr'])} st0, st{i}" if rng.random() < 0.5 else f"{rng.choice(['fadd', 'fsub', 'fsubr'])} st{i}, st0")
+        elif k < 0.42: lines.append(f"{rng.choice(['fmul', 'fadd'])} {m}")
+        elif k < 0.60: lines.append(f"fxch st{i}")
+        elif k < 0.70: lines.extend([f"fld {m}", f"{rng.choice(['fadd', 'fmul'])} st0, st{i}", f"fstp st{i}"])
+        elif k < 0.76: lines.extend([f"fld st{i}", f"{rng.choice(['faddp', 'fsubp'])} st{rng.randrange(1, 5)}, st0"])
+        elif k < 0.84: lines.append(f"fst {rng.choice(['dword', 'qword'])} [0x{W + 8 * rng.randrange(16):x}]")
+        elif k < 0.88: lines.extend([f"fild dword [0x{F + 0x50 + 4 * rng.randrange(4):x}]", "fmulp st1, st0" if rng.random() < 0.3 else f"faddp st{i}, st0"])
+        elif k < 0.91: lines.append(rng.choice(["fchs", "fabs"]))
+        elif k < 0.95: lines.extend([f"fcom st{i}", "fnstsw ax", "and eax, 0x4500", "add edi, eax"])
+        elif k < 0.98: lines.append(f"fldcw [0x{F + 0x40 + 2 * rng.randrange(4):x}]")
+        else: lines.append(f"fdiv {m}")
+
+    op = mx if mmx else fx
+    for _ in range(blocks):
+        if mmx:
+            slow_int(); lines += ["movd mm0, eax", f"{rng.choice(['paddw', 'punpckldq', 'pmullw'])} mm0, mm{rng.randrange(4, 8)}"]
+        else:
+            lines += ["fninit"] + [f"fld dword [0x{F + 4 * rng.randrange(16):x}]" for _ in range(5)]
+            if rng.random() < 0.5: lines.append(f"fdiv st0, st{rng.randrange(1, 5)}")
+            else: slow_int(); lines += ["and eax, 0xFF", f"mov [0x{F + 0x60:x}], eax", f"fild dword [0x{F + 0x60:x}]", "faddp st1, st0"]
+        p = rng.choice([0.4, 0.7, 0.9, 1.0])
+        for _ in range(rng.randint(2, 6)):
+            for _ in range(rng.choice([1, 3, 6, 10, 20])): op(p)
+            if rng.random() < 0.8: branch(lambda: [op(p) for _ in range(rng.choice([1, 2, 5, 12, 25]))], "late" if late_flags and rng.random() < 0.4 else "early")
+        if not mmx: lines += [f"fstp qword [0x{S + 8 * rng.randrange(32):x}]" for _ in range(5)] + ["fninit"]
+    lines += ["dec dword [0x21f00]", "jnz near .loop"]
+    if mmx: lines += [f"movq [0x{W + 0x80 + 8 * i:x}], mm{i}" for i in range(8)] + ["emms"]
+    lines += ["mov eax, 1", "xor ecx, ecx", "xor edx, edx", "xor ebp, ebp"]
+    lines += emit_epilogue_hash(0xB0)
+    return "\n".join(lines)
+
 
 CATEGORIES = {
     "int_alu":         (gen_int_alu,         45),
@@ -1347,6 +1426,7 @@ CATEGORIES = {
     "smc_storm":       (gen_smc_storm,       80),
     "smc_hot":         (gen_smc_hot,         60),
     "fp_sq_fwd":       (gen_fp_sq_fwd,       200),
+    "fp_queue":        (gen_fp_queue,        120),
 }
 
 # ---------------------------------------------------------------------------

@@ -462,6 +462,8 @@ module x86_k62_top #(
   logic               fpu1_req_use_imm, fpu0_req_use_imm, fpu0_req_fnx, fpu1_req_fnx;
   logic [7:0]         fpu0_req_imm8;
   fp_cdb_t            fp_int1;
+  logic               fp1_raw_v;
+  logic [31:0]        fp1_raw32;
   logic               fp_wake1m_v;
   logic [FPRF_BITS-1:0] fp_wake1m_fprd;
   logic               fpu_fp0_int_pend;
@@ -1430,7 +1432,7 @@ module x86_k62_top #(
     .fp_s1_will_wb1(fp_s1_will_wb1),
     .fp_s1_fprd1(fp_s1_fprd1),
     .fp_wb0(fp_wb0),
-    .fp_int1(fp_int1),
+    .fp_int1(fp_int1), .fp1_raw_v(fp1_raw_v), .fp1_raw32(fp1_raw32),
     .fp_wb1(fp_wb1),
     .io_rd(be_io_rd),
     .io_wr(be_io_wr),
@@ -1771,7 +1773,7 @@ module x86_k62_top #(
     .fp_s1_will_wb1(fp_s1_will_wb1),
     .fp_s1_fprd1(fp_s1_fprd1),
     .fp_wb0(fp_wb0),
-    .fp_int1(fp_int1),
+    .fp_int1(fp_int1), .fp1_raw_v(fp1_raw_v), .fp1_raw32(fp1_raw32),
     .fps_v(fps_v), .fps_rob(fps_rob), .fps_idx(fps_idx), .fps_w64(fps_w64), .fps_data(fps_data), .fps_ev_v(fps_ev_v), .fps_ev_idx(fps_ev_idx),
     .fp_wb1(fp_wb1)
   );

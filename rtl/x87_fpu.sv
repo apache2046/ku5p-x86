@@ -88,6 +88,8 @@ module x87_fpu (
   output x86_k62_pkg::fp_cdb_t             fp_wb0,
   output x86_k62_pkg::fp_cdb_t             fp_wb1,
   output x86_k62_pkg::fp_cdb_t             fp_int1,        // integer results of pipe 1 (MOVD r32, mm)
+  output logic                             fp1_raw_v,      // a MOVD is in the first stage, and fp_int1 will be its result in the next clock
+  output logic [31:0]                      fp1_raw32,      // ... its number
   // Data for the store queue (FST, FIST, MOVD, MOVQ to memory), straight from a register; fps_ev: this store will have it in the clock after the next one
   output logic                             fps_v,
   output logic [x86_k62_pkg::ROB_BITS-1:0] fps_rob,
@@ -1536,6 +1538,9 @@ module x87_fpu (
     fp_int1.prd_en  = 1'b1;
     fp_int1.idata   = pko_data[31:0];
   end
+  // (not if an operation that takes three stages is in the last one: that comes out next)
+  assign fp1_raw_v    = is_pack_req && req1_prd_en && (req1_cc[2:0] == 3'd5) && !pk2_valid;
+  assign fp1_raw32    = f1_fa[31:0];
   assign fps_v        = pko_v && !pko_int;
   assign fps_rob      = pko_rob;
   assign fps_idx      = pko_sq;

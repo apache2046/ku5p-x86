@@ -23,6 +23,10 @@ L = [('paddw mm0,mm7', 'paddw mm0, mm7', 8, 1, '1'), ('pmullw mm0,mm7', 'pmullw 
  ('emms; fld; fstp; movq (change of the state)', 'emms\n    fld qword [edi]\n    fstp qword [esi]\n    movq mm0, [edi]', 8, 1, 'P5/P6 ~6-12 for emms')]
 print(f'{"operation":62s} {"clocks":>7s}  {"IPC":>5s}   Pentium MMX / II')
 for n, s, rep, div, ref in L:
-    it = 60; body = f'\n    {A}\n    xor ebx, ebx\n    xor eax, eax\n    mov ecx, {it}\n  .lp:\n' + f'    {s}\n' * rep + '    dec ecx\n    jnz .lp\n    emms\n    mov ebx, 1\n'
-    try: r = p.run_probe('m' + str(L.index((n, s, rep, div, ref))), rep * it * div, 'c', body); print(f'{n:62s} {r["val"]:7.2f}  {r["ipc"]:5.2f}   {ref}', flush=True)
-    except Exception as e: print(n, str(e)[:160])
+    # the difference of a long and a short run: the preparation (some 570 clocks) made 2.0 clocks look like 3.2
+    R = []
+    for it in (60, 260):
+        body = f'\n    {A}\n    xor ebx, ebx\n    xor eax, eax\n    mov ecx, {it}\n  .lp:\n' + f'    {s}\n' * rep + '    dec ecx\n    jnz .lp\n    emms\n    mov ebx, 1\n'
+        try: R.append(p.run_probe('m' + str(L.index((n, s, rep, div, ref))), rep * it * div, 'c', body))
+        except Exception as e: print(n, str(e)[:160]); break
+    if len(R) == 2: c = R[1]['kcyc'] - R[0]['kcyc']; print(f'{n:62s} {c / (200 * rep * div):7.2f}  {(R[1]["kinsns"] - R[0]["kinsns"]) / c:5.2f}   {ref}', flush=True)
