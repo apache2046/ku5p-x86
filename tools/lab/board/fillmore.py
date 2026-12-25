@@ -16,8 +16,8 @@ def values(t):
         m = re.search(rf'^\s*\d+\s+{kb}\s+\d+\s+1\s+1\s+4\s+0\s+[\d.]+\s+[\d.]+\s+(\d+)', x, re.M)
         if m: V['读内存，' + a] = float(m[1])
     G = {}
-    for s in ('', 'a'):
-        if rd(f'{t}{s}_ng.json'): G.update(json.loads(rd(f'{t}{s}_ng.json'))['games'])
+    for s in ('', 'a', 'd', 'g', 'h'):                                               # (a: games_a.img; the others: games repeated later)
+        if rd(f'{t}{s}_ng.json'): G.update({g: r for g, r in json.loads(rd(f'{t}{s}_ng.json'))['games'].items() if g not in G or (r.get('fps') or 0) > 1})
     for g, name in (('d2demo', '暗黑破坏神 2'), ('tr2', '古墓丽影 2'), ('bgdemo', '博德之门'), ('worms2', '百战天虫 2'), ('smac', '半人马座')):
         if G.get(g, {}).get('fps'): V[name] = G[g]['fps']
     m = re.search(r'mean ([\d.]+)', str(G.get('aoe2', {}).get('own')))

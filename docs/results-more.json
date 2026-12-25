@@ -3,153 +3,174 @@
   {
    "name": "帝国时代 2 试玩版，1024×768，自带帧率记录的平均（fps）",
    "v64": 65.2,
-   "new": null,
+   "new": 119.2,
    "lower": false,
-   "source": "res64/v64_ng.json; v6.4 只显示上半幅画面"
+   "source": "res64/v64_ng.json; v6.4 只显示上半幅画面",
+   "tag": "s33"
   },
   {
    "name": "暗黑破坏神 2 试玩版，罗格营地（fps，游戏上限 25）",
    "v64": 14.3,
-   "new": null,
+   "new": 25.06,
    "lower": false,
-   "source": "res64/v64_ng.json"
+   "source": "res64/v64_ng.json",
+   "tag": "s33"
   },
   {
    "name": "MDK 自带的性能测试（PPro 200＝100）",
    "v64": 147,
-   "new": null,
+   "new": 217.0,
    "lower": false,
-   "source": "res64/v64_ng.json，画面里的数字"
+   "source": "res64/v64_ng.json，画面里的数字",
+   "tag": "s33"
   },
   {
    "name": "古墓丽影 2 试玩版，800×600（fps）",
    "v64": 11.4,
-   "new": null,
+   "new": 20.99,
    "lower": false,
-   "source": "笔记 7.4"
+   "source": "笔记 7.4",
+   "tag": "s33"
   },
   {
    "name": "Unreal Gold，时间演示（fps，画面里的数字）",
    "v64": 6.1,
-   "new": null,
+   "new": 10.103056,
    "lower": false,
-   "source": "笔记 7.4"
+   "source": "笔记 7.4",
+   "tag": "s33"
   },
   {
    "name": "博德之门演示（fps，游戏自己限速）",
    "v64": 21.5,
-   "new": null,
+   "new": 0.02,
    "lower": false,
-   "source": "res64/v64_ng.json"
+   "source": "res64/v64_ng.json",
+   "tag": "s33"
   },
   {
    "name": "百战天虫 2 试玩版，自动对战（fps）",
    "v64": null,
-   "new": null,
+   "new": 48.81,
    "lower": false,
-   "source": "res64/v64a_ng.json"
+   "source": "res64/v64a_ng.json",
+   "tag": "s33"
   },
   {
    "name": "半人马座阿尔法星 试玩版，地图滚动（fps）",
    "v64": null,
-   "new": null,
+   "new": 12.5,
    "lower": false,
-   "source": "res64/v64a_ng.json"
+   "source": "res64/v64a_ng.json",
+   "tag": "s33"
   }
  ],
  "disk": [
   {
    "name": "读 47.9 MB",
    "v64": 9.17,
-   "new": null,
+   "new": 1.26,
    "lower": true,
-   "source": "笔记 3.5"
+   "source": "笔记 3.5",
+   "tag": "s33"
   },
   {
    "name": "复制 60 MB",
    "v64": 43.67,
-   "new": null,
+   "new": 5.06,
    "lower": true,
-   "source": "笔记 3.5"
+   "source": "笔记 3.5",
+   "tag": "s33"
   },
   {
    "name": "xcopy WINDOWS\\HELP（224 个文件）",
    "v64": 9.89,
-   "new": null,
+   "new": 1.97,
    "lower": true,
-   "source": "笔记 3.5"
+   "source": "笔记 3.5",
+   "tag": "s33"
   },
   {
    "name": "dir c:\\ /s",
    "v64": 2.69,
-   "new": null,
+   "new": 0.94,
    "lower": true,
-   "source": "笔记 3.5"
+   "source": "笔记 3.5",
+   "tag": "s33"
   }
  ],
  "ref": [
   {
    "name": "Dhrystone 1.1（VAX MIPS）",
    "v64": 442,
-   "new": null,
+   "new": 538.84,
    "lower": false,
-   "source": "res64/v64_runl.txt"
+   "source": "res64/v64_runl.txt",
+   "tag": "s33"
   },
   {
    "name": "Dhrystone 2.1（VAX MIPS）",
    "v64": 299,
-   "new": null,
+   "new": 473.68,
    "lower": false,
-   "source": ""
+   "source": "",
+   "tag": "s33"
   },
   {
    "name": "Whetstone 单精度（MWIPS）",
    "v64": 27.3,
-   "new": null,
+   "new": 229.435,
    "lower": false,
-   "source": ""
+   "source": "",
+   "tag": "s33"
   },
   {
    "name": "Whetstone 双精度（MWIPS）",
    "v64": 27.1,
-   "new": null,
+   "new": 227.119,
    "lower": false,
-   "source": ""
+   "source": "",
+   "tag": "s33"
   },
   {
    "name": "Linpack 100×100 双精度，滚动（MFLOPS）",
    "v64": 52.1,
-   "new": null,
+   "new": 69.52,
    "lower": false,
-   "source": ""
+   "source": "",
+   "tag": "s33"
   },
   {
    "name": "Livermore 循环，全部的几何平均（MFLOPS）",
    "v64": 29.7,
-   "new": null,
+   "new": 57.01,
    "lower": false,
-   "source": ""
+   "source": "",
+   "tag": "s33"
   },
   {
    "name": "读内存，4 KB（MB/s）",
    "v64": 533,
-   "new": null,
+   "new": 654.0,
    "lower": false,
-   "source": ""
+   "source": "",
+   "tag": "s33"
   },
   {
    "name": "读内存，512 KB（MB/s）",
    "v64": 269,
-   "new": null,
+   "new": 438.0,
    "lower": false,
-   "source": ""
+   "source": "",
+   "tag": "s33"
   },
   {
    "name": "读内存，2 MB（MB/s）",
    "v64": 167,
-   "new": null,
+   "new": 484.0,
    "lower": false,
-   "source": ""
+   "source": "",
+   "tag": "s33"
   }
  ],
  "bugs": [
