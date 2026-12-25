@@ -2143,5 +2143,265 @@
     "if ((dq_n > 16'(1 << QB)) || "
    ]
   ]
+ },
+ {
+  "name": "fpq_load_takes_old_data",
+  "bug": "a load that hits a store whose data is still in the FPU takes what is in the entry",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "      s1_blk_c[s] = en_s && s1_sq_any_q[s] && !sq[s].d_ok;",
+    "      s1_blk_c[s] = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "fpq_odd_address_not_turned",
+  "bug": "data that came before an address that is no multiple of 4 leaves the store queue in the wrong lanes",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "sq_h_r & {2{sq[sq_h].d_raw}});",
+    "2'd0);"
+   ]
+  ]
+ },
+ {
+  "name": "fpq_forwarded_not_turned",
+  "bug": "... or is forwarded from the wrong lanes",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "if (sq[viol_chk_sq_q].d_raw && (viol_chk_addr_q[1:0] == 2'd0)) sq",
+    "if (sq[viol_chk_sq_q].d_raw) sq"
+   ]
+  ]
+ },
+ {
+  "name": "fpq_entry_not_free",
+  "bug": "a PACK is dispatched while the entry of its store still belongs to an older store",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "need_st[k] = pre_st[k] + {1'b0, p_st[k] || p_fpst[k]};",
+    "need_st[k] = pre_st[k] + {1'b0, p_st[k]};"
+   ]
+  ]
+ },
+ {
+  "name": "fpq_announcement_missed",
+  "bug": "a load begins to wait in the clock after the announcement of the data: it waits for ever",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "s1_park_c = s1_blk_c & ~fps_ev_c & ~fps_ev_q;",
+    "s1_park_c = s1_blk_c & ~fps_ev_c;"
+   ]
+  ]
+ },
+ {
+  "name": "fpq_flush_leaves_data",
+  "bug": "data for a store that was flushed stays in the free entry",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "            if (!sq[i].valid || (!sq[i].committed && rob_fl(flush_rng, sq[i].rob_idx))) begin",
+    "            if (1'b0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "fpq_parts_block_the_way",
+  "bug": "a load of several parts that waits for data keeps the load port; the data depends on an older load that needs it",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "          mb_active            <= 1'b0;\n          lq[s1_lq_idx].issued <= 1'b0;\n          if (|s1_park_c)",
+    "          if (|s1_park_c)"
+   ]
+  ]
+ },
+ {
+  "name": "fpq_violation_range",
+  "bug": "a load that ran ahead of a 64-bit store and read only its first bytes is not repeated",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "lo_max   = (viol_chk_w64_q ? 4'd6 : 4'd2) + lsz;",
+    "lo_max   = 4'd2 + lsz;"
+   ]
+  ]
+ },
+ {
+  "name": "fpq_third_doubleword_lost",
+  "bug": "the last bytes of a 64-bit store at an odd address are lost",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "sq_h_be2  = sq_h_w64 ? ~sq_h_rbe[3:0] : 4'd0;",
+    "sq_h_be2  = 4'd0;"
+   ]
+  ]
+ },
+ {
+  "name": "fpq_second_page",
+  "bug": "the part of a 64-bit store in the next page goes to the page behind the first one",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_sys_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "hp = sq[sq_h].page_cross ? sq[sq_h].pfn1 : sq[sq_h].addr_px[31:12];",
+    "hp = sq[sq_h].addr_px[31:12];"
+   ]
+  ]
+ },
+ {
+  "name": "fpq_collision_lost",
+  "bug": "a result of the short way is lost when one of the long way comes out of the FPU in the same clock",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/x87_fpu.sv",
+    "pk1_valid    <= is_pack_req && !(pf_ok && !pk2_valid) &&",
+    "pk1_valid    <= is_pack_req && !pf_ok &&"
+   ]
+  ]
+ },
+ {
+  "name": "fpq_turned_at_the_end",
+  "bug": "data that came after an odd address is not turned into its lanes",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "sq[fps_idx].addr[1:0] & {2{fps_known}});",
+    "2'd0);"
+   ]
+  ]
+ },
+ {
+  "name": "fpl_early_wake_not_cancelled",
+  "bug": "an operation woken early by a load that misses, or whose number takes the long way, uses what is on the bus",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "((iq_fp0[i].spec_fa || iq_fp0[i].spec_fb) && !ld_fpw_ok);",
+    "1'b0;"
+   ],
+   [
+    "rtl/ooo_backend.sv",
+    "((iq_fp1[i].spec_fa || iq_fp1[i].spec_fb) && !ld_fpw_ok);",
+    "1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "fpq_turned_not_announced",
+  "bug": "a load that waits for a store whose data lies in the wrong lanes is not released when the store has left",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "fp_sq_fwd_plain_.*"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "dw_all_q         <= sq_drain_fin && sq[sq_h].d_raw && (sq_h_r != 2'd0);",
+    "dw_all_q         <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "store_second_page_device",
+  "bug": "the part of a store in the next page goes to RAM or to the device bus like the first part (int31 and before)",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "frame_buffer"
+  ],
+  "edits": [
+   [
+    "rtl/lsu.sv",
+    "sq_h_is_mmio    = st_pg2_q ? sq[sq_h].is_mmio1 : sq[sq_h].is_mmio;",
+    "sq_h_is_mmio    = sq[sq_h].is_mmio;"
+   ]
+  ]
+ },
+ {
+  "name": "pack_short_way_range",
+  "bug": "the short way of the PACK also takes numbers that become subnormal or too large",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_fpu.sv",
+    "fd ? (zero || ((x[13:10] == {4{!x[14]}}) && (x[9:0] != {10{x[14]}}))) :",
+    "fd ? (zero || (x[13:10] == {4{!x[14]}})) :"
+   ]
+  ]
+ },
+ {
+  "name": "pack_short_way_rounding",
+  "bug": "the short way of the PACK rounds half up instead of to even",
+  "fixed": "fpst (planted, never in a bitstream)",
+  "tests": [
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_fpu.sv",
+    "(g && (st || (fd ? m[11] : m[40])))",
+    "g"
+   ]
+  ]
  }
 ]
