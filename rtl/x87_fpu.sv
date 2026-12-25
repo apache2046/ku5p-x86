@@ -152,7 +152,7 @@ module x87_fpu (
   function automatic logic is_zero(input logic [79:0] v);
     return (v[78:0] == 79'd0);
   endfunction
-  // Intel x87 SDM Vol 1 Table 4-7 two-NaN tie-breaker: larger significand wins; equal -> ST(0)
+  // Two NaNs: the one with the larger significand; when these are equal, the positive one (as SoftFloat, Bochs and QEMU have it from the real processors)
   function automatic logic [79:0] pick_nan(input logic [79:0] a, input logic [79:0] b, input logic pref_b);
     logic [79:0] qa, qb;
     qa = a | 80'h0000_4000_0000_0000_0000;
@@ -161,7 +161,7 @@ module x87_fpu (
     if (!is_nan(b)) return qa;
     if (a[62:0] > b[62:0]) return qa;
     if (b[62:0] > a[62:0]) return qb;
-    return pref_b ? qb : qa;
+    return qa[79] ? qb : qa;
   endfunction
 
   // Exact ext80 rounding helper (parallel pre-incrementer + 1-LUT2 mux -> cuts -1.10 ns off ds/add/mul_wb!)
