@@ -1314,7 +1314,7 @@ module ooo_backend #(
   // FP registers that the commit map gets: from the retiring micro-ops, and in lane 0 from the system unit (FRSTOR, FBLD, a copy it has to do; no micro-op retires then).
   // A register may stand for two, so the system unit does not write into it but takes a new one like everybody else. All that is younger than its instruction will be
   // flushed: when it starts, the head of the ring goes back to where the retired micro-ops have left it, and the next free register is fp_sys_p_q. Perhaps a younger
-  // micro-op has it as its destination and is still in an FP pipe or in the load queue (loads that hit go on while the system unit waits for a miss): until the flush no
+  // micro-op has it as its destination and is still in an FP pipe or in the load queue (when a load misses just as the system unit starts, others may hit under this miss): until the flush no
   // result but that of the system unit gets into the registers
   logic                 sys_fpw_q;       // the system unit works on an operation that writes FP registers (up to the flush behind it)
   logic [FPRF_BITS-1:0] fp_sys_p_q;

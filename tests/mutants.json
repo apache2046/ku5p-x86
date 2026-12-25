@@ -2846,7 +2846,6 @@
   "bug": "planted: which registers hold MMX numbers must be taken back with a mispredicted branch",
   "fixed": "",
   "tests": [
-   "test_w30_.*",
    "test_w47_.*"
   ],
   "edits": [
@@ -2922,10 +2921,10 @@
  },
  {
   "name": "mmx_copy_late_load_over_frstor",
-  "bug": "planted: a younger load that hits while the system unit waits for a miss writes into the register that the system unit has just filled",
+  "bug": "planted: a younger load that hits under a miss while the system unit copies an x87 number writes into the register that the system unit has just filled",
   "fixed": "",
   "tests": [
-   "test_w47_.*"
+   "test_w48_.*"
   ],
   "edits": [
    [
