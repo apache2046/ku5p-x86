@@ -4,9 +4,13 @@
 // Initial SST-1 FBI implementation.  All software-visible storage remains in
 // external memory; this block emits byte-masked 128-bit requests so the board
 // shell can connect it to a combining cache or directly to AXI during bring-up.
-module sst1_fbi #(
-    parameter integer FB_READ_PREFETCH_LINES = 0
-) (
+//
+// (ku5p-x86) Triangles follow each other without a gap when only their parameters differ (command_follow_*): while the last row of one is walked the rows of
+// the next are looked for, and its pixels go into the same pipeline. A pixel must not read what an earlier triangle has still to write there:
+//   key        eight bits of the place (a group of eight pixels); tables count the pixels under way for each key and know the last triangle that came
+//   held back  a pixel whose key belongs to pixels of another triangle in the pipeline, in the write combiners or on the way into the read caches
+// Within one triangle no place is visited twice. Everything is decided from registers one clock before it is needed.
+module sst1_fbi (
     input  logic                            clk,
     input  logic                            reset_n,
     input  logic                            memory_enable,
@@ -16,6 +20,8 @@ module sst1_fbi #(
     input  logic                            command_valid,
     output logic                            command_ready,
     input  sst1_pkg::sst1_render_command_t  command,
+    input  logic                            command_follow_valid,    // a triangle with the state of the last one waits; stays until taken either way
+    output logic                            command_follow_ready,
     input  logic                            lfb_valid,
     output logic                            lfb_ready,
     input  sst1_pkg::sst1_lfb_command_t     lfb,
@@ -61,8 +67,8 @@ module sst1_fbi #(
         ST_LFB_READ_RSP,
         ST_LFB_PIPE_SETUP,
         ST_FILL,
-        ST_TRI_SETUP,
-        ST_UNUSED,
+        ST_UNUSED1,
+        ST_UNUSED2,
         ST_TRI_PREFETCH,
         ST_TRI_EVALUATE,
         ST_TRI_PIPE_WAIT,
@@ -97,8 +103,14 @@ module sst1_fbi #(
 
     logic signed [16:0] ax, ay;
     logic signed [16:0] raster_x, raster_y;
-    logic triangle_negative;
-    // (ku5p-x86) The rows of the triangle come from sst1_spans, the walker only meets pixels inside
+    // Triangles in a row: which one is walked, which one is in the issue stage, and whether the rows that come belong to the next one already
+    logic [5:0] triangle_id, stream_id, follow_count;
+    logic rows_own, next_started, follow_go, accept_follow, accept_triangle;
+    logic [7:0] walk_key, stream_key;
+    logic signed [31:0] stream_dsdx, stream_dtdx, stream_dsdy, stream_dtdy;
+    logic signed [63:0] stream_dwdx, stream_dwdy;
+    logic last_step;
+    // The rows of the triangle come from sst1_spans, the walker only meets pixels inside
     logic spans_valid, spans_ready, spans_busy, walk_valid;
     logic signed [16:0] spans_y, spans_first, spans_last, walk_last;
     logic [15:0] destination_color;
@@ -182,9 +194,8 @@ module sst1_fbi #(
     logic fb_color_cache_idle, fb_aux_cache_idle;
     sst1_cache_perf_events_t fb_color_cache_perf, fb_aux_cache_perf;
     sst1_mem_req_t fb_color_cache_mem_req, fb_aux_cache_mem_req;
-    logic fb_color_invalidate_valid, fb_aux_invalidate_valid;
     logic fb_invalidate_all;
-    logic [23:0] fb_color_invalidate_address, fb_aux_invalidate_address;
+    logic [12:0] layout_seen;                                    // fbiInit1, fbiInit2 as the caches know them
 
     typedef enum logic [2:0] {
         MEM_ARB_COLOR_WRITE,
@@ -246,6 +257,79 @@ module sst1_fbi #(
     logic [23:0] stream_join_address [0:STREAM_FIFO_DEPTH-1];
     logic [23:0] stream_join_aux_address [0:STREAM_FIFO_DEPTH-1];
     logic stream_texture_push, stream_texture_pop;
+    logic [7:0] stream_join_key [0:STREAM_FIFO_DEPTH-1], stream_key_pipe [0:5], stream_fifo_key [0:STREAM_FIFO_DEPTH-1];
+    logic [5:0] stream_join_id [0:STREAM_FIFO_DEPTH-1], stream_id_pipe [0:5], stream_fifo_id [0:STREAM_FIFO_DEPTH-1];
+
+    // ---- which places are under way (see above) ----
+    (* ram_style = "distributed" *) logic [6:0] entered_a [0:255], entered_b [0:255], left_a [0:255], left_b [0:255], left_c [0:255];
+    (* ram_style = "distributed" *) logic [5:0] owner_a [0:255], owner_b [0:255];
+    logic [8:0] table_sweep;                                     // [8]: done
+    logic held_back, held_walk, held_issue, flush_color, flush_aux, stream_moves;
+    logic [7:0] retire_key;
+    logic [7:0] color_active_key, color_drain_key, aux_active_key, aux_drain_key;
+    logic [5:0] color_active_id, color_drain_id, aux_active_id, aux_drain_id;
+    logic color_active_pending, color_drain_pending, aux_active_pending, aux_drain_pending;
+    logic color_drain_hold, aux_drain_hold, color_fetching, aux_fetching;
+    logic [23:4] color_drain_place, aux_drain_place;
+    // a line that has just got its place in the memory queue, on its way into the read cache
+    logic color_new_valid, color_new_ready, aux_new_valid, aux_new_ready;
+    logic [23:4] color_new_line, aux_new_line;
+    logic [127:0] color_new_data, aux_new_data;
+    logic [15:0] color_new_strobe, aux_new_strobe;
+    logic [7:0] color_new_key, aux_new_key;
+    logic [5:0] color_new_id, aux_new_id;
+
+    function automatic logic other(input logic pending, input logic [7:0] key_a, key_b, input logic [5:0] id_a, id_b);
+        return pending && key_a == key_b && id_a != id_b;
+    endfunction
+    assign walk_key   = {raster_y[3:0], raster_x[6:3]};
+    assign retire_key = stream_fifo_key[stream_fifo_head];
+    always_comb begin
+        // for the pixel that the walker stands on (it enters the issue stage), and for the one that stays there
+        held_walk  = (entered_a[walk_key] != left_a[walk_key] && owner_a[walk_key] != triangle_id) ||
+                     (stream_issue_valid && stream_key == walk_key && stream_id != triangle_id) ||
+                     other(color_active_pending, color_active_key, walk_key, color_active_id, triangle_id) || other(color_drain_pending, color_drain_key, walk_key, color_drain_id, triangle_id) ||
+                     other(aux_active_pending, aux_active_key, walk_key, aux_active_id, triangle_id) || other(aux_drain_pending, aux_drain_key, walk_key, aux_drain_id, triangle_id) ||
+                     other(color_new_valid, color_new_key, walk_key, color_new_id, triangle_id) || other(aux_new_valid, aux_new_key, walk_key, aux_new_id, triangle_id);
+        held_issue = (entered_b[stream_key] != left_b[stream_key] && owner_b[stream_key] != stream_id) ||
+                     other(color_active_pending, color_active_key, stream_key, color_active_id, stream_id) || other(color_drain_pending, color_drain_key, stream_key, color_drain_id, stream_id) ||
+                     other(aux_active_pending, aux_active_key, stream_key, aux_active_id, stream_id) || other(aux_drain_pending, aux_drain_key, stream_key, aux_drain_id, stream_id) ||
+                     other(color_new_valid, color_new_key, stream_key, color_new_id, stream_id) || other(aux_new_valid, aux_new_key, stream_key, aux_new_id, stream_id);
+    end
+    always_ff @(posedge clk) begin
+        if (!table_sweep[8]) begin
+            entered_a[table_sweep[7:0]] <= '0; entered_b[table_sweep[7:0]] <= '0;
+            left_a[table_sweep[7:0]] <= '0; left_b[table_sweep[7:0]] <= '0; left_c[table_sweep[7:0]] <= '0;
+        end else begin
+            if (stream_texture_push) begin
+                entered_a[stream_key] <= entered_b[stream_key] + 7'd1; entered_b[stream_key] <= entered_b[stream_key] + 7'd1;
+                owner_a[stream_key] <= stream_id; owner_b[stream_key] <= stream_id;
+            end
+            if (stream_retire_fire && stream_needs_join) begin
+                left_a[retire_key] <= left_c[retire_key] + 7'd1; left_b[retire_key] <= left_c[retire_key] + 7'd1; left_c[retire_key] <= left_c[retire_key] + 7'd1;
+            end
+        end
+        held_back   <= (need_color_read || need_aux_read) && (stream_moves ? held_walk : held_issue);
+        // the line in the way may have to be pushed out: nobody else would write into it
+        flush_color <= held_back && stream_issue_valid && color_active_pending && color_active_key == stream_key;
+        flush_aux   <= held_back && stream_issue_valid && aux_active_pending && aux_active_key == stream_key;
+        if (color_mem_req_valid && color_mem_req_ready) begin
+            color_new_line <= color_mem_req.addr[23:4]; color_new_data <= color_mem_req.wdata; color_new_strobe <= color_mem_req.wstrb; color_new_key <= color_drain_key; color_new_id <= color_drain_id;
+        end
+        if (aux_mem_req_valid && aux_mem_req_ready) begin
+            aux_new_line <= aux_mem_req.addr[23:4]; aux_new_data <= aux_mem_req.wdata; aux_new_strobe <= aux_mem_req.wstrb; aux_new_key <= aux_drain_key; aux_new_id <= aux_drain_id;
+        end
+        if (!reset_n) begin
+            table_sweep <= '0; held_back <= 1'b0; flush_color <= 1'b0; flush_aux <= 1'b0; color_new_valid <= 1'b0; aux_new_valid <= 1'b0;
+        end else begin
+            if (!table_sweep[8]) table_sweep <= table_sweep + 9'd1;
+            color_new_valid <= (color_mem_req_valid && color_mem_req_ready) || (color_new_valid && !color_new_ready);
+            aux_new_valid   <= (aux_mem_req_valid && aux_mem_req_ready) || (aux_new_valid && !aux_new_ready);
+        end
+    end
+    // a line waits while the cache fetches the same one (that would be the old value) and while the one before it is still on its way into the cache
+    assign color_drain_hold = color_fetching || (color_new_valid && !color_new_ready);
+    assign aux_drain_hold   = aux_fetching || (aux_new_valid && !aux_new_ready);
 
     logic [9:0] pipeline_pixel_x, pipeline_pixel_y;
     logic pipeline_stipple;
@@ -261,64 +345,36 @@ module sst1_fbi #(
     assign current_stipple_generation = observed_stipple_generation;
 
     sst1_spans spans (
-        .clk, .reset_n, .start(state == ST_TRI_SETUP),
-        .ax(work.triangle_parameters[0][15:0]), .ay(work.triangle_parameters[1][15:0]),
-        .bx(work.triangle_parameters[2][15:0]), .by(work.triangle_parameters[3][15:0]),
-        .cx(work.triangle_parameters[4][15:0]), .cy(work.triangle_parameters[5][15:0]),
-        .negative(triangle_negative), .clip_enable(work.fbz_mode[0]),
-        .clip_left(work.clip_left_right[25:16]), .clip_right(work.clip_left_right[9:0]),
-        .clip_low(work.clip_low_y_high_y[25:16]), .clip_high(work.clip_low_y_high_y[9:0]),
+        .clk, .reset_n, .start(accept_triangle || follow_go),
+        .ax(command.state.triangle_parameters[0][15:0]), .ay(command.state.triangle_parameters[1][15:0]),
+        .bx(command.state.triangle_parameters[2][15:0]), .by(command.state.triangle_parameters[3][15:0]),
+        .cx(command.state.triangle_parameters[4][15:0]), .cy(command.state.triangle_parameters[5][15:0]),
+        .negative(command.command_data[31]), .clip_enable(command.state.fbz_mode[0]),
+        .clip_left(command.state.clip_left_right[25:16]), .clip_right(command.state.clip_left_right[9:0]),
+        .clip_low(command.state.clip_low_y_high_y[25:16]), .clip_high(command.state.clip_low_y_high_y[9:0]),
         .row_valid(spans_valid), .row_ready(spans_ready), .row_y(spans_y), .row_first(spans_first), .row_last(spans_last),
         .busy(spans_busy)
     );
 
-    sst1_fb_read_cache #(
-        .MSHR_COUNT(8), .PREFETCH_LINES(FB_READ_PREFETCH_LINES),
-        .TAG_PREFIX(4'h4),
-        .MEMORY_SOURCE(SST1_MEM_FB_COLOR)
-    ) color_read_cache (
+    sst1_fb_cache #(.TAG_PREFIX(4'h4), .MEMORY_SOURCE(SST1_MEM_FB_COLOR)) color_read_cache (
         .clk, .reset_n, .memory_enable, .memory_base, .memory_size,
-        .lookup_valid(fb_color_lookup_valid),
-        .lookup_ready(fb_color_lookup_ready),
-        .lookup_address(stream_color_address),
-        .lookup_id({2'd0, stream_join_tail}),
-        .response_valid(fb_color_response_valid),
-        .response_ready(fb_color_response_ready),
-        .response_data(fb_color_response_data),
-        .response_id(), .response_error(),
-        .invalidate_valid(fb_color_invalidate_valid),
-        .invalidate_address(fb_color_invalidate_address),
-        .invalidate_all(fb_invalidate_all),
-        .mem_req_valid(fb_color_cache_mem_req_valid),
-        .mem_req_ready(fb_color_cache_mem_req_ready),
-        .mem_req(fb_color_cache_mem_req),
-        .mem_rsp_valid(fb_color_cache_mem_rsp_valid),
-        .mem_rsp_ready(fb_color_cache_mem_rsp_ready), .mem_rsp,
+        .lookup_valid(fb_color_lookup_valid), .lookup_ready(fb_color_lookup_ready), .lookup_address(stream_color_address),
+        .response_valid(fb_color_response_valid), .response_ready(fb_color_response_ready), .response_data(fb_color_response_data),
+        .update_valid(color_new_valid), .update_ready(color_new_ready), .update_line(color_new_line), .update_data(color_new_data), .update_strobe(color_new_strobe),
+        .check_line(color_drain_place), .check_busy(color_fetching), .invalidate_all(fb_invalidate_all),
+        .mem_req_valid(fb_color_cache_mem_req_valid), .mem_req_ready(fb_color_cache_mem_req_ready), .mem_req(fb_color_cache_mem_req),
+        .mem_rsp_valid(fb_color_cache_mem_rsp_valid), .mem_rsp_ready(fb_color_cache_mem_rsp_ready), .mem_rsp,
         .idle(fb_color_cache_idle), .perf_events(fb_color_cache_perf)
     );
 
-    sst1_fb_read_cache #(
-        .MSHR_COUNT(8), .PREFETCH_LINES(FB_READ_PREFETCH_LINES),
-        .TAG_PREFIX(4'h5),
-        .MEMORY_SOURCE(SST1_MEM_FB_AUX)
-    ) aux_read_cache (
+    sst1_fb_cache #(.TAG_PREFIX(4'h5), .MEMORY_SOURCE(SST1_MEM_FB_AUX)) aux_read_cache (
         .clk, .reset_n, .memory_enable, .memory_base, .memory_size,
-        .lookup_valid(fb_aux_lookup_valid),
-        .lookup_ready(fb_aux_lookup_ready),
-        .lookup_address(stream_aux_address),
-        .lookup_id({2'd0, stream_join_tail}),
-        .response_valid(fb_aux_response_valid),
-        .response_ready(fb_aux_response_ready),
-        .response_data(fb_aux_response_data),
-        .response_id(), .response_error(),
-        .invalidate_valid(fb_aux_invalidate_valid),
-        .invalidate_address(fb_aux_invalidate_address),
-        .invalidate_all(fb_invalidate_all),
-        .mem_req_valid(fb_aux_cache_mem_req_valid),
-        .mem_req_ready(fb_aux_cache_mem_req_ready),
-        .mem_req(fb_aux_cache_mem_req),
-        .mem_rsp_valid(fb_aux_cache_mem_rsp_valid),
-        .mem_rsp_ready(fb_aux_cache_mem_rsp_ready), .mem_rsp,
+        .lookup_valid(fb_aux_lookup_valid), .lookup_ready(fb_aux_lookup_ready), .lookup_address(stream_aux_address),
+        .response_valid(fb_aux_response_valid), .response_ready(fb_aux_response_ready), .response_data(fb_aux_response_data),
+        .update_valid(aux_new_valid), .update_ready(aux_new_ready), .update_line(aux_new_line), .update_data(aux_new_data), .update_strobe(aux_new_strobe),
+        .check_line(aux_drain_place), .check_busy(aux_fetching), .invalidate_all(fb_invalidate_all),
+        .mem_req_valid(fb_aux_cache_mem_req_valid), .mem_req_ready(fb_aux_cache_mem_req_ready), .mem_req(fb_aux_cache_mem_req),
+        .mem_rsp_valid(fb_aux_cache_mem_rsp_valid), .mem_rsp_ready(fb_aux_cache_mem_rsp_ready), .mem_rsp,
         .idle(fb_aux_cache_idle), .perf_events(fb_aux_cache_perf)
     );
 
@@ -364,7 +420,10 @@ module sst1_fbi #(
         .update_address(color_combiner_update_address),
         .update_data(color_combiner_update_data), .update_enable(2'b11),
         .update_source(SST1_MEM_FB_COLOR),
-        .flush_valid(write_flush_valid), .flush_ready(),
+        .update_id(stream_output ? stream_fifo_id[stream_fifo_head] : 6'd0), .update_key(retire_key),
+        .active_key(color_active_key), .drain_key(color_drain_key), .active_id(color_active_id), .drain_id(color_drain_id),
+        .active_pending(color_active_pending), .drain_pending(color_drain_pending), .drain_hold(color_drain_hold), .drain_place(color_drain_place),
+        .flush_valid(write_flush_valid || flush_color), .flush_ready(),
         .probe_address(color_probe_address), .probe_hit(color_probe_hit),
         .probe_data(color_probe_data), .memory_base,
         .mem_req_valid(color_mem_req_valid),
@@ -379,7 +438,10 @@ module sst1_fbi #(
         .update_address(aux_combiner_update_address),
         .update_data(aux_combiner_update_data), .update_enable(2'b11),
         .update_source(SST1_MEM_FB_AUX),
-        .flush_valid(write_flush_valid), .flush_ready(),
+        .update_id(stream_output ? stream_fifo_id[stream_fifo_head] : 6'd0), .update_key(retire_key),
+        .active_key(aux_active_key), .drain_key(aux_drain_key), .active_id(aux_active_id), .drain_id(aux_drain_id),
+        .active_pending(aux_active_pending), .drain_pending(aux_drain_pending), .drain_hold(aux_drain_hold), .drain_place(aux_drain_place),
+        .flush_valid(write_flush_valid || flush_aux), .flush_ready(),
         .probe_address(aux_probe_address), .probe_hit(aux_probe_hit),
         .probe_data(aux_probe_data),
         .memory_base, .mem_req_valid(aux_mem_req_valid),
@@ -468,7 +530,7 @@ module sst1_fbi #(
         stream_needs_join = stream_textured || need_color_read || need_aux_read;
         stream_output = state == ST_TRI_STREAM ||
                         state == ST_TRI_STREAM_DRAIN;
-        stream_dispatch = stream_output && stream_issue_valid &&
+        stream_dispatch = stream_output && stream_issue_valid && !held_back &&
             (!stream_textured || texture_sample_ready) &&
             (!need_color_read || fb_color_lookup_ready) &&
             (!need_aux_read || fb_aux_lookup_ready);
@@ -477,8 +539,16 @@ module sst1_fbi #(
         stream_step = state == ST_TRI_STREAM && walk_valid && stream_issue_slot_ready &&
                       stream_pending_count < STREAM_FIFO_DEPTH;
         stream_issue = stream_step;
-        spans_ready = state == ST_TRI_STREAM &&
-                      (!walk_valid || (stream_step && raster_x == walk_last));
+        last_step = stream_step && raster_x == walk_last;
+        stream_moves = stream_issue_slot_ready;
+        // The next triangle: its rows are looked for as soon as the last row of this one has been taken; it begins when that row has been walked
+        accept_triangle = command_valid && command_ready && !(lfb_valid && lfb_ready) &&
+                          command.kind inside {SST1_COMMAND_TRIANGLE_FIXED, SST1_COMMAND_TRIANGLE_FLOAT};
+        follow_go = command_follow_valid && !next_started && rows_own && !spans_busy && follow_count != 6'd60 &&
+                    (state == ST_TRI_STREAM || state == ST_TRI_STREAM_DRAIN);
+        accept_follow = next_started && !walk_valid && (state == ST_TRI_STREAM || state == ST_TRI_STREAM_DRAIN);
+        command_follow_ready = accept_follow;
+        spans_ready = state == ST_TRI_STREAM && (rows_own || accept_follow) && (!walk_valid || last_step);
         stream_texture_push = stream_dispatch && stream_needs_join;
         stream_texture_pop = stream_output && stream_needs_join &&
             stream_join_count != 0 && pixel_input_ready &&
@@ -537,11 +607,11 @@ module sst1_fbi #(
         else
             stipple_candidate = stipple_value[31];
 
-        write_combiner_idle = color_write_idle && aux_write_idle &&
+        write_combiner_idle = color_write_idle && aux_write_idle && !color_new_valid && !aux_new_valid &&
                               fb_color_cache_idle && fb_aux_cache_idle;
         command_ready = state == ST_IDLE && memory_enable &&
-                        write_combiner_idle;
-        lfb_ready = state == ST_IDLE && memory_enable && write_combiner_idle;
+                        write_combiner_idle && table_sweep[8];
+        lfb_ready = state == ST_IDLE && memory_enable && write_combiner_idle && table_sweep[8];
         idle = state == ST_IDLE && write_combiner_idle;
         lfb_read_rsp_valid = state == ST_LFB_READ_RSP;
         legacy_mem_rsp_ready = state == ST_LFB_READ_WAIT ||
@@ -556,7 +626,7 @@ module sst1_fbi #(
                             fb_color_cache_mem_rsp_ready :
                         mem_rsp.tag[7:4] == 4'h5 ?
                             fb_aux_cache_mem_rsp_ready : legacy_mem_rsp_ready;
-        texture_sample_valid = stream_output && stream_textured && stream_issue_valid &&
+        texture_sample_valid = stream_output && stream_textured && stream_issue_valid && !held_back &&
                                    (!need_color_read || fb_color_lookup_ready) &&
                                    (!need_aux_read || fb_aux_lookup_ready);
         texture_sample = '0;
@@ -565,19 +635,21 @@ module sst1_fbi #(
         texture_sample.s_over_w = stream_iter_s;
         texture_sample.t_over_w = stream_iter_t;
         texture_sample.one_over_w = stream_iter_tw;
-        texture_sample.dsdx = work.triangle_parameters[19];
-        texture_sample.dtdx = work.triangle_parameters[20];
-        texture_sample.dsdy = work.triangle_parameters[27];
-        texture_sample.dtdy = work.triangle_parameters[28];
+        texture_sample.dsdx = stream_dsdx;
+        texture_sample.dtdx = stream_dtdx;
+        texture_sample.dsdy = stream_dsdy;
+        texture_sample.dtdy = stream_dtdy;
+        texture_sample.dwdx = stream_dwdx;
+        texture_sample.dwdy = stream_dwdy;
         texture_sample.state = work;
         texture_result_ready = stream_output && stream_textured &&
                                stream_join_count != 0 && pixel_input_ready &&
                                    (!need_color_read || fb_color_response_valid) &&
                                    (!need_aux_read || fb_aux_response_valid);
-        fb_color_lookup_valid = stream_output && need_color_read &&
+        fb_color_lookup_valid = stream_output && need_color_read && !held_back &&
             stream_issue_valid && (!stream_textured || texture_sample_ready) &&
             (!need_aux_read || fb_aux_lookup_ready);
-        fb_aux_lookup_valid = stream_output && need_aux_read &&
+        fb_aux_lookup_valid = stream_output && need_aux_read && !held_back &&
             stream_issue_valid && (!stream_textured || texture_sample_ready) &&
             (!need_color_read || fb_color_lookup_ready);
         fb_color_response_ready = stream_output && need_color_read &&
@@ -647,17 +719,6 @@ module sst1_fbi #(
             stream_fifo_color_value[stream_fifo_head] : active_write_data;
         aux_combiner_update_data = stream_output ?
             stream_fifo_aux_value[stream_fifo_head] : active_write_data;
-        // A triangle visits a pixel only once. Keep its fetched 16-byte lines
-        // resident while adjacent pixels consume the other lanes; both read
-        // caches are cleared before accepting the next render command.
-        fb_color_invalidate_valid = !stream_output && write_update_fire &&
-                                    !active_write_aux;
-        fb_aux_invalidate_valid = !stream_output && write_update_fire &&
-                                  active_write_aux;
-        fb_color_invalidate_address = stream_output ?
-            stream_fifo_address[stream_fifo_head] : active_write_address;
-        fb_aux_invalidate_address = stream_output ?
-            stream_fifo_aux_address[stream_fifo_head] : active_write_address;
         write_flush_valid = state == ST_WRITE_DRAIN;
         color_probe_address = stream_output && stream_needs_join ?
                               stream_join_address[stream_join_head] :
@@ -914,6 +975,11 @@ module sst1_fbi #(
             stream_join_tail <= '0;
             stream_join_count <= '0;
             fb_invalidate_all <= 1'b0;
+            layout_seen <= '0;
+            triangle_id <= '0;
+            follow_count <= '0;
+            rows_own <= 1'b1;
+            next_started <= 1'b0;
             for (stream_index = 0; stream_index < 6;
                  stream_index = stream_index + 1)
                 stream_address_pipe[stream_index] <= '0;
@@ -921,11 +987,48 @@ module sst1_fbi #(
                  stream_index = stream_index + 1)
                 stream_aux_address_pipe[stream_index] <= '0;
         end else begin
-            // A newly accepted render command cannot issue framebuffer reads
-            // until after setup.  Register the command-boundary invalidation
-            // so the cache-valid array is not driven through the complete FBI
-            // idle/ready path in a single 100 MHz cycle.
-            fb_invalidate_all <= command_valid && command_ready;
+            // (ku5p-x86) The read caches follow the writes of triangles and of the host. Only a fast fill passes them, and a new layout of the buffers
+            // could show one place to both of them.
+            fb_invalidate_all <= command_valid && command_ready && !(lfb_valid && lfb_ready) &&
+                                 (command.kind == SST1_COMMAND_FASTFILL ||
+                                  {command.state.fbi_init1[7:4], command.state.fbi_init2[19:11]} != layout_seen);
+            if (command_valid && command_ready)
+                layout_seen <= {command.state.fbi_init1[7:4], command.state.fbi_init2[19:11]};
+            if (follow_go) begin next_started <= 1'b1; rows_own <= 1'b0; end
+            if (accept_follow) begin next_started <= 1'b0; rows_own <= 1'b1; end
+            if (accept_triangle) begin rows_own <= 1'b1; next_started <= 1'b0; follow_count <= '0; end
+            else if (accept_follow) follow_count <= follow_count + 6'd1;
+            if (accept_triangle || accept_follow) begin
+                work <= command.state;
+                triangle_id <= triangle_id + 6'd1;
+                ax <= $signed(command.state.triangle_parameters[0][15:0]);
+                ay <= $signed(command.state.triangle_parameters[1][15:0]);
+                pixel_source_lfb <= 1'b0;
+            end
+            if (stream_step) begin
+                stream_id <= triangle_id;
+                stream_key <= walk_key;
+                stream_dsdx <= work.triangle_parameters[19];
+                stream_dtdx <= work.triangle_parameters[20];
+                stream_dsdy <= work.triangle_parameters[27];
+                stream_dtdy <= work.triangle_parameters[28];
+                stream_dwdx <= tmu_w_parameter(work, 1);
+                stream_dwdy <= tmu_w_parameter(work, 2);
+            end
+            stream_key_pipe[0] <= stream_join_key[stream_join_head];
+            stream_id_pipe[0] <= stream_needs_join ? stream_join_id[stream_join_head] : stream_id;
+            for (stream_index = 1; stream_index < 6; stream_index = stream_index + 1) begin
+                stream_key_pipe[stream_index] <= stream_key_pipe[stream_index - 1];
+                stream_id_pipe[stream_index] <= stream_id_pipe[stream_index - 1];
+            end
+            if (stream_texture_push) begin
+                stream_join_key[stream_join_tail] <= stream_key;
+                stream_join_id[stream_join_tail] <= stream_id;
+            end
+            if (stream_output && pixel_output_valid) begin
+                stream_fifo_key[stream_fifo_tail] <= stream_key_pipe[5];
+                stream_fifo_id[stream_fifo_tail] <= stream_id_pipe[5];
+            end
             if (stream_issue_slot_ready)
                 stream_issue_valid <= stream_issue;
             stream_address_valid <= {stream_address_valid[4:0],
@@ -1213,9 +1316,8 @@ module sst1_fbi #(
                             state <= ST_FILL;
                         end else if (command.kind inside {SST1_COMMAND_TRIANGLE_FIXED,
                                                          SST1_COMMAND_TRIANGLE_FLOAT}) begin
-                            triangle_negative <= command.command_data[31];
-                            pixel_source_lfb <= 1'b0;
-                            state <= ST_TRI_SETUP;
+                            walk_valid <= 1'b0;
+                            state <= ST_TRI_STREAM;
                         end else if (command.kind == SST1_COMMAND_NOP &&
                                      command.command_data[0]) begin
                             pixels_in <= '0;
@@ -1289,22 +1391,6 @@ module sst1_fbi #(
                     end
                 end
 
-                ST_TRI_SETUP: begin
-                    ax <= $signed(work.triangle_parameters[0][15:0]);
-                    ay <= $signed(work.triangle_parameters[1][15:0]);
-                    stream_fifo_head <= '0;
-                    stream_fifo_tail <= '0;
-                    stream_fifo_count <= '0;
-                    stream_pending_count <= '0;
-                    stream_issue_valid <= 1'b0;
-                    walk_valid <= 1'b0;
-                    stream_address_valid <= '0;
-                    stream_join_head <= '0;
-                    stream_join_tail <= '0;
-                    stream_join_count <= '0;
-                    state <= ST_TRI_STREAM;
-                end
-
                 ST_TRI_STREAM: begin
                     if (stream_step) begin
                         if (stream_issue) begin
@@ -1366,18 +1452,20 @@ module sst1_fbi #(
                         end
                         raster_x <= raster_x + 1'b1;
                     end
-                    if (spans_ready) begin
-                        walk_valid <= spans_valid;
+                    if (!walk_valid || last_step) begin
+                        walk_valid <= spans_valid && (rows_own || accept_follow);
                         raster_x <= spans_first;
                         raster_y <= spans_y;
                         walk_last <= spans_last;
-                        if (!spans_valid && !spans_busy)
+                        if (!walk_valid && rows_own && !spans_busy)
                             state <= ST_TRI_STREAM_DRAIN;
                     end
                 end
 
                 ST_TRI_STREAM_DRAIN: begin
-                    if (stream_pending_count == 0 &&
+                    if (accept_follow)
+                        state <= ST_TRI_STREAM;
+                    else if (stream_pending_count == 0 && !next_started && !follow_go &&
                         stream_fifo_count == 0 && !stream_issue_valid &&
                         stream_join_count == 0 && stream_address_valid == 0)
                         state <= ST_WRITE_DRAIN;

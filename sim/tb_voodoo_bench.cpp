@@ -27,14 +27,15 @@ struct W { uint32_t a, v; uint8_t be; }; static std::deque<W> q;
 static void wr(uint32_t a, uint32_t v, uint8_t be = 15) { q.push_back({a, v, be}); }
 // ---- what the engine does ----
 static const char* SN[] = {"idle", "lfb_write", "lfb_read_req", "lfb_read_wait", "lfb_read_rsp", "lfb_pipe", "fill", "tri_setup", "test", "prefetch", "evaluate", "pipe_wait", "write_color", "write_aux", "finish", "stream", "drain", "write_drain"};
-struct Stat { uint64_t st[32] = {}, pix = 0, out = 0, tri = 0, retire = 0, pass = 0, full = 0, s_tex = 0, s_col = 0, s_aux = 0, s_pipe = 0, w_tex = 0, w_col = 0, w_aux = 0, idle_cmd = 0, idle_empty = 0, idle_tex = 0, idle_swap = 0, clocks = 0, rd = 0, wrn = 0; } S;
-static int last_state = 0; static FILE* texlog = nullptr;                                                     // VDTEX=<file>: every texture sample, 8 words of 16 bits: base (2), x0, x1, y0, y1, width, format
+struct Stat { uint64_t st[32] = {}, held = 0, pix = 0, out = 0, tri = 0, retire = 0, pass = 0, full = 0, s_tex = 0, s_col = 0, s_aux = 0, s_pipe = 0, w_tex = 0, w_col = 0, w_aux = 0, idle_cmd = 0, idle_empty = 0, idle_tex = 0, idle_swap = 0, clocks = 0, rd = 0, wrn = 0; } S;
+static FILE* texlog = nullptr;                                                     // VDTEX=<file>: every texture sample, 8 words of 16 bits: base (2), x0, x1, y0, y1, width, format
 static void probe() {
   if (texlog && d->p_tx) { uint16_t w[8] = {(uint16_t)d->p_tx_base, (uint16_t)(d->p_tx_base >> 16), d->p_tx_x0, d->p_tx_x1, d->p_tx_y0, d->p_tx_y1, d->p_tx_w, d->p_tx_f}; fwrite(w, 2, 8, texlog); }
-  S.clocks++; int s = d->p_state; S.st[s]++; if (s == 7 && last_state != 7) S.tri++; last_state = s; S.retire += d->p_retire; S.pass += d->p_pass;
+  S.clocks++; int s = d->p_state; S.st[s]++; S.tri += d->p_tri; S.retire += d->p_retire; S.pass += d->p_pass;
   if (s == 0) { if (d->p_swap) S.idle_swap++; else if (d->p_cmd) S.idle_cmd++; else if (d->p_tcmd) S.idle_tex++; else if (d->p_fifo_e) S.idle_empty++; }
   if (s == 15) {
     if (d->p_norow) S.out++; else if (d->p_step) S.pix++;
+    else if (d->p_issue_v && !d->p_disp && d->p_held) S.held++;
     else if (d->p_issue_v && !d->p_disp && (d->p_tex_v || d->p_col_n || d->p_aux_n)) { if (d->p_tex_v && !d->p_tex_r) S.s_tex++; else if (d->p_col_n && !d->p_col_r) S.s_col++; else if (d->p_aux_n && !d->p_aux_r) S.s_aux++; else S.s_pipe++; }
     else S.full++;
   }
@@ -43,7 +44,7 @@ static void probe() {
 static void report(const char* n) {
   uint64_t c = S.clocks ? S.clocks : 1; printf("%s: %llu clocks = %.3f ms, %llu triangles, %llu pixels (%llu passed), %.3f pixels a clock, %.1f clocks a triangle beyond its pixels\n", n, (unsigned long long)c, c * 1e-5, (unsigned long long)S.tri, (unsigned long long)S.pix, (unsigned long long)S.pass, (double)S.pix / c, S.tri ? (double)(c - S.pix) / S.tri : 0.0);
   auto P = [&](const char* k, uint64_t v) { if (v * 1000 > c) printf("   %-34s %9llu  %5.1f %%\n", k, (unsigned long long)v, 100.0 * v / c); };
-  P("pixel issued", S.pix); P("no pixel: outside, or no row yet", S.out); P("stream: texture unit not ready", S.s_tex); P("stream: colour cache not ready", S.s_col); P("stream: depth cache not ready", S.s_aux); P("stream: pixel pipeline not ready", S.s_pipe); P("stream: 64 pixels under way", S.full);
+  P("pixel issued", S.pix); P("no pixel: outside, or no row yet", S.out); P("stream: texture unit not ready", S.s_tex); P("stream: colour cache not ready", S.s_col); P("stream: depth cache not ready", S.s_aux); P("stream: pixel pipeline not ready", S.s_pipe); P("stream: 64 pixels under way", S.full); P("stream: place of a triangle before", S.held);
   for (int i = 1; i < 18; i++) if (i != 15) P(SN[i], S.st[i]); P("idle, a triangle waits", S.idle_cmd); P("idle, texture writes", S.idle_tex); P("idle, a swap waits", S.idle_swap); P("idle, nothing to do", S.idle_empty); P("idle, registers", S.st[0] - S.idle_cmd - S.idle_tex - S.idle_swap - S.idle_empty);
   P("(oldest pixel waits for its texture)", S.w_tex); P("(.. for the colour behind it)", S.w_col); P("(.. for the depth behind it)", S.w_aux); printf("   lines read %llu, written %llu\n", (unsigned long long)S.rd, (unsigned long long)S.wrn);
 }
@@ -109,24 +110,34 @@ static int32_t rr(int32_t a, int32_t b) { return a + (int32_t)(rnd() % (uint32_t
 static bool step_by_step = false; static int stop_at = -1; static const char* argdump = "";               // to find the first difference: random <seed> <n> step [<operation> <file for the memory>]
 static void random_ops(uint64_t seed, int n) {
   rs = seed * 0x9E3779B97F4A7C15ull + 1; for (int i = 0; i < 20; i++) rnd(); for (auto& b : mem) b = (uint8_t)rnd(); wr(0x140, rnd()); wr(0x12c, rnd()); wr(0x130, rnd()); wr(0x134, rnd()); wr(0x144, rnd()); wr(0x148, rnd()); for (int i = 0; i < 32; i++) wr(0x160 + 4 * i, rnd()); for (int i = 0; i < 24; i++) wr(0x324 + 4 * i, rnd() & (i % 12 >= 4 ? 0x7FFFFFF : ~0u));
-  bool clip = false; uint32_t cl = 0, cr = 640, ct = 0, cb = 480;
+  static const int fm[] = {0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14}; uint32_t last_sign = 0, tl = 0; bool clip = false; uint32_t cl = 0, cr = 640, ct = 0, cb = 480;
   auto state = [&]() {
     uint32_t z = rnd(), m = z & 0x1FFFF7; if (rnd() % 4) m |= 0x200; if (rnd() % 3) m &= ~2u; if (rnd() % 3) m &= ~4u; if (rnd() % 2) m &= ~0x2000u; m = (m & ~0xC000u) | (rnd() % 2 ? 0x4000 : 0); clip = m & 1; wr(0x110, m);
     cl = rnd() % 600; cr = cl + 1 + rnd() % (640 - cl); ct = rnd() % 440; cb = ct + 1 + rnd() % (480 - ct); wr(0x118, cl << 16 | cr); wr(0x11c, ct << 16 | cb);
     uint32_t a = rnd(); if (rnd() % 2) a &= ~1u; if (rnd() % 2) a &= ~0x10u; wr(0x10c, a); wr(0x108, rnd() % 3 ? 0 : rnd() & 0x3F); wr(0x104, rnd() % 4 ? 0x08000000 | (rnd() & 0x7FFFFFF) : rnd() & 0x7FFFFFF);
-    static const int fm[] = {0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14}; wr(0x300, (rnd() & 0x3FFFF0DF) | (uint32_t)fm[rnd() % 13] << 8); uint32_t lo = rnd() % 33, hi = lo + rnd() % (33 - lo); wr(0x304, lo | hi << 6 | (rnd() % 64) << 12 | (rnd() % 4 ? 0 : (rnd() & 7) << 20)); wr(0x308, rnd() & 0x3FFFF); wr(0x30c, rnd() & 0x3FFFF);
+    wr(0x300, (rnd() & 0x3FFFF0DF) | (uint32_t)fm[rnd() % 13] << 8); uint32_t lo = rnd() % 33, hi = lo + rnd() % (33 - lo); tl = lo; wr(0x304, lo | hi << 6 | (rnd() % 64) << 12 | (rnd() % 4 ? 0 : (rnd() & 7) << 20)); wr(0x308, rnd() & 0x3FFFF); wr(0x30c, rnd() & 0x3FFFF);
   };
   for (int i = 0; i < n; i++) {
     uint32_t k = rnd() % 100; if (i == 0 || k < 30) state();
     if (k < 90) {
       int X0 = clip ? -200 : 0, X1 = clip ? 900 : 639, Y0 = clip ? -200 : 0, Y1 = clip ? 700 : 479, s = rnd() % 5, w = s == 0 ? 600 : s == 1 ? 6 : s == 2 ? 40 : s == 3 ? 150 : 20; int32_t x[3], y[3];
+      const int run = rnd() % 2 ? 1 : 2 + rnd() % 20, how = rnd() % 5; if (run > 1) w = 2 + rnd() % 30;                 // several in a row with one state, over each other: a strip, the same one again, one a little beside,
+                                                                                                                       // or here and 32 k rows away in turns (they push each other out of the read caches)
+      for (int t = 0; t < run; t++) {
+      if (t && rnd() % 6 == 0) { static const int one[] = {0x12c, 0x130, 0x134, 0x144, 0x148, 0x108, 0x10c, 0x300, 0x304, 0x308, 0x30c, 0x104, 0x160, 0x334}; int o = one[rnd() % 14]; uint32_t v = rnd(); if (o == 0x300) v = (v & 0x3FFFF0DF) | (uint32_t)fm[rnd() % 13] << 8; if (o == 0x304) { v = tl = 32 << 6 | rnd() % 24; } if (o == 0x30c) v &= 0x3FFFF; if (o == 0x104) v = 0x08000000 | (v & 0x7FFFFFF); wr(o, v); }   // one register of the state between two triangles
+      if (t && how == 0) { int j = t % 3; x[j] = x[(j + 1) % 3] + rr(-w * 16, w * 16); y[j] = y[(j + 2) % 3] + rr(-w * 16, w * 16); }
+      else if (t && how == 1) { }
+      else if (t && how == 4) { int f = (t & 1 ? 1 : -1) * 512 * (1 + rnd() % 3), e = rnd() % 3 ? 0 : rr(-100, 100); for (int j = 0; j < 3; j++) { x[j] += e; y[j] += f; } }
+      else if (t && how == 2) { int e = rr(-40, 40), f = rr(-40, 40); for (int j = 0; j < 3; j++) { x[j] += e; y[j] += f; } }
+      else {
       x[0] = rr(X0 * 16, X1 * 16); y[0] = rr(Y0 * 16, Y1 * 16); for (int j = 1; j < 3; j++) { x[j] = x[0] + rr(-w * 16, w * 16); y[j] = y[0] + rr(-w * 16, w * 16); }
-      if (rnd() % 12 == 0) { x[1] = x[0]; y[1] = y[0]; } if (rnd() % 12 == 0) { x[2] = x[1] + (x[1] - x[0]); y[2] = y[1] + (y[1] - y[0]); } if (rnd() % 8 == 0) y[1] = y[0]; if (rnd() % 8 == 0) x[2] = x[0];
+      if (rnd() % 12 == 0) { x[1] = x[0]; y[1] = y[0]; } if (rnd() % 12 == 0) { x[2] = x[1] + (x[1] - x[0]); y[2] = y[1] + (y[1] - y[0]); } if (rnd() % 8 == 0) y[1] = y[0]; if (rnd() % 8 == 0) x[2] = x[0]; }
       for (int j = 0; j < 3; j++) { x[j] = x[j] < X0 * 16 ? X0 * 16 : x[j] > X1 * 16 ? X1 * 16 : x[j]; y[j] = y[j] < Y0 * 16 ? Y0 * 16 : y[j] > Y1 * 16 ? Y1 * 16 : y[j]; wr(0x08 + 8 * j, x[j] & 0xFFFF); wr(0x0c + 8 * j, y[j] & 0xFFFF); }
-      for (int j = 0; j < 24; j++) if (i == 0 || rnd() % 3) { int g = j >= 8; uint32_t v; switch (j % 8) { case 0: case 1: case 2: case 4: v = g ? rr(-3000, 3000) : rnd() & 0xFFFFF; break; case 3: v = g ? rr(-60000, 60000) : rnd() & 0xFFFFFFF; break; case 7: v = g ? rr(-400000, 400000) : 0x1000000 + rnd() % 0x3F000000; break; default: v = g ? rr(-600000, 600000) : rr(-60000000, 60000000); } wr(0x20 + 4 * j, v); }
-      int64_t ar = (int64_t)(x[1] - x[0]) * (y[2] - y[0]) - (int64_t)(x[2] - x[0]) * (y[1] - y[0]); uint32_t sg = ar < 0 ? 0x80000000u : 0; if (rnd() % 16 == 0) sg ^= 0x80000000u; wr(0x80, sg);
-    } else if (k < 92) wr(0x124, 0);
+      for (int j = 0; j < 24; j++) if (i == 0 || (t == 0 ? rnd() % 3 : rnd() % 12 == 0)) { int g = j >= 8; uint32_t v; switch (j % 8) { case 0: case 1: case 2: case 4: v = g ? rr(-3000, 3000) : rnd() & 0xFFFFF; break; case 3: v = g ? rr(-60000, 60000) : rnd() & 0xFFFFFFF; break; case 7: v = g ? rr(-400000, 400000) : 0x1000000 + rnd() % 0x3F000000; break; default: v = g ? rr(-600000, 600000) : rr(-60000000, 60000000); } wr(0x20 + 4 * j, v); }
+      int64_t ar = (int64_t)(x[1] - x[0]) * (y[2] - y[0]) - (int64_t)(x[2] - x[0]) * (y[1] - y[0]); uint32_t sg = ar < 0 ? 0x80000000u : 0; if (rnd() % 16 == 0) sg ^= 0x80000000u; wr(0x80, sg); last_sign = sg; }
+    } else if (k < 92) { if (rnd() % 2) { wr(0x118, 0u << 16 | 640); wr(0x11c, 480); } wr(0x124, 0); if (rnd() % 4) { wr(0x118, cl << 16 | cr); wr(0x11c, ct << 16 | cb); wr(0x80, last_sign); } }           // (the last triangle again on what was filled)
     else if (k < 95) { static const int lf[] = {0, 1, 2, 4, 5, 12, 13, 14, 15}; uint32_t lm = lf[rnd() % 9] | (rnd() & 0x3FF0 & ~0x20u); if (rnd() % 3 == 0) wr(0x114, lm); for (int j = 0; j < 12; j++) wr(0x400000 | (rnd() % 480) << 11 | (rnd() % 320) << 2, rnd(), rnd() % 4 ? 15 : rnd() % 2 ? 3 : 12); }
+    else if (k < 98 && rnd() % 2) { uint32_t L = (tl & 63) >> 2, t0 = rnd() % 256; for (int j = 0; j < 64; j++) wr(0x800000 | L << 17 | ((t0 + j / 4) & 255) << 9 | (rnd() % 32) << 2, rnd()); wr(0x80, last_sign); }                          // into the texture that has just been used, and the last triangle again
     else if (k < 98) { uint32_t b = rnd() % 2 ? rnd() & 0x1FF000 : rnd() & 0x1FFFFC; for (int j = 0; j < 40; j++) wr(0x800000 | b | (uint32_t)j << 2, rnd()); }
     else if (k < 99) wr(0x128, 0); else wr(0x120, 0);
     if (step_by_step) { std::string o; for (auto& w : q) { char b[40]; snprintf(b, 40, " %x=%x", w.a, w.v); o += b; } drain(); printf("op %d kind %u %08x %08x %08x %08x", i, k, crc(0, 0x96000), crc(0x96000, 0x96000), crc(0x12C000, 0x96000), crc(0x1C2000, SIZE - 0x1C2000)); printf("%s\n", o.c_str()); if (i == stop_at) { FILE* o = fopen(argdump, "wb"); fwrite(&mem[0], 1, SIZE, o); fclose(o); exit(0); } }
