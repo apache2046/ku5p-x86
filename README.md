@@ -14,19 +14,23 @@
 ./ku5 start                   # 启动磁盘和键鼠服务，烧写当前正式版，启动 Windows 98，打开画面窗口
 ./ku5 stop                    # 正常关闭 Windows，停止服务
 ./ku5 start --cd 游戏.iso      # 带一张光盘；运行中 ./ku5 cd 另一张.iso，./ku5 eject
-./ku5 start --image games_c   # 换一张磁盘：lab（默认）、games_a、games_c、apps
+./ku5 start --image games_c   # 换一张磁盘：lab（默认）、games_a、games_c、games_d、apps
+./ku5 card                    # 从板上卡槽里的 TF 卡启动（开机菜单；./ku5 card 4 直接进第 4 张盘）
 ```
 
-进了 Windows 按 Win+R，输入 `d:\play` 列出这张盘上的游戏，`d:\play 名字` 启动：
+桌面上每个能跑的游戏有一个图标，双击启动。也可以按 Win+R，输入 `d:\play` 列出这张盘上的游戏，`d:\play 名字` 启动：
 
 | 磁盘 | 上面有什么（`d:\play` 用的名字） |
 |---|---|
 | `lab` | starcraft、redalert、diablo、warcraft、warcraft2、pal、doom、heretic、hexen、strife、quake、quake2 |
 | `games_a` | aoe1、diablo2、worms2、alpha（半人马座阿尔法星）、unreal、fallout、tombraider、tombraider2、tiberian、mdk、baldur |
 | `games_c` | aoe2、diablo2、mdk、baldur、tribes、heroes3、caesar3、hospital、outpost2、halflife、nfs、trucks、gta、duke3d、shadow、derby、war2demo、zsnes，和 `lab` 里除星际以外的 |
+| `games_d` | 泰伯利亚之日完整版（带烈焰风暴）、虚幻竞技场：用桌面图标 |
 | `apps` | winamp、vdub、second（Second Reality），另有 MPlayer、LAME、Xvid、Crafty、Prime95 等测试程序 |
 
 每张盘第一次用时克隆一份给你（`my_<名字>.img`），改动都在自己的那份里；测试用的原件不变。
+
+TF 卡：开机后菜单等 10 秒，然后启动第 1 张盘；没有电脑也能从卡启动，但位流仍要先由电脑烧写。整张盘读进板上内存，之后的写入只留在内存里，断电或重新烧写就恢复原样，卡本身从不被写。现在的卡：1 Windows 98、2 和 3 留给 Windows 2000 和 XP（空）、4 Linux（用户名和密码都是 ku5）、5 games_a、6 games_c、7 games_d、8 apps。换卡的内容见 `tools/mkcard.py` 和 `tools/ku5_card.py`。
 
 `./ku5` 不带参数列出全部命令。画面窗口（KU5View）里 ⌘K 开始或结束用本机键鼠控制板子，⌘G 是游戏模式（锁定指针）。
 位流只写进 FPGA 的 SRAM，断电就没有了；板上闪存从不改动。
