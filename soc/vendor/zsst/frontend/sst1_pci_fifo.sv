@@ -75,69 +75,35 @@ module sst1_pci_fifo #(
         end
     end
 `else
-    // The externally visible head is prefetched into a register.  Everything
-    // behind it is a synchronous tail RAM, which removes the old wide
-    // asynchronous 64:1 read mux while retaining a zero-latency ready/valid
-    // head and one push plus one pop per cycle.
-    (* ram_style = "block" *)
-    logic [ENTRY_WIDTH-1:0] storage [0:DEPTH-1];
-    logic [ENTRY_WIDTH-1:0] head_entry;
-    logic head_valid;
-    logic [COUNT_WIDTH-1:0] tail_count;
-    logic [POINTER_WIDTH-1:0] read_pointer;
-    logic [POINTER_WIDTH-1:0] write_pointer;
-    logic push_fire;
-    logic pop_fire;
+    // (ku5p-x86) Block RAM behind a register for its output and the register that is seen; an entry that finds the queue empty goes there directly. After an
+    // almost empty queue pop_valid may be 0 for two clocks although occupancy is not, as with the XPM queue above.
+    (* ram_style = "block" *) logic [ENTRY_WIDTH-1:0] storage [0:DEPTH-1];
+    logic [ENTRY_WIDTH-1:0]   next_entry, head_entry;
+    logic                     next_valid, head_valid;
+    logic [POINTER_WIDTH:0]   read_pointer, write_pointer;
+    wire                      push_fire = push_valid && push_ready;
+    wire                      pop_fire  = pop_valid && pop_ready;
+    wire                      head_free = !head_valid || pop_fire;
+    wire                      behind    = read_pointer != write_pointer;
+    wire                      direct    = push_fire && head_free && !next_valid && !behind;
+    wire                      read      = behind && (!next_valid || head_free);
 
-    assign occupancy = head_valid ? tail_count + 1'b1 : '0;
-    assign push_ready = !head_valid || tail_count != DEPTH_COUNT - 1'b1 ||
-                        (pop_valid && pop_ready);
+    assign push_ready = occupancy != DEPTH_COUNT || pop_fire;
     assign pop_valid  = head_valid;
-    assign pop_entry  = head_entry;
-    assign push_fire  = push_valid && push_ready;
-    assign pop_fire   = pop_valid && pop_ready;
+    assign pop_entry  = sst1_pkg::sst1_fifo_entry_t'(head_entry);
 
     always_ff @(posedge clk) begin
+        if (push_fire && !direct) storage[write_pointer[POINTER_WIDTH-1:0]] <= push_entry;
+        if (read) next_entry <= storage[read_pointer[POINTER_WIDTH-1:0]];
+        if (head_free) head_entry <= next_valid ? next_entry : push_entry;
         if (!reset_n) begin
-            read_pointer  <= '0;
-            write_pointer <= '0;
-            head_entry    <= '0;
-            head_valid    <= 1'b0;
-            tail_count    <= '0;
+            read_pointer <= '0; write_pointer <= '0; next_valid <= 1'b0; head_valid <= 1'b0; occupancy <= '0;
         end else begin
-            case ({push_fire, pop_fire})
-                2'b10: begin
-                    if (!head_valid) begin
-                        head_entry <= push_entry;
-                        head_valid <= 1'b1;
-                    end else begin
-                        storage[write_pointer] <= push_entry;
-                        write_pointer <= write_pointer + 1'b1;
-                        tail_count <= tail_count + 1'b1;
-                    end
-                end
-                2'b01: begin
-                    if (tail_count != 0) begin
-                        head_entry <= storage[read_pointer];
-                        read_pointer <= read_pointer + 1'b1;
-                        tail_count <= tail_count - 1'b1;
-                    end else begin
-                        head_valid <= 1'b0;
-                    end
-                end
-                2'b11: begin
-                    if (tail_count == 0) begin
-                        // Replace a lone consumed head directly; no RAM cycle.
-                        head_entry <= push_entry;
-                    end else begin
-                        head_entry <= storage[read_pointer];
-                        read_pointer <= read_pointer + 1'b1;
-                        storage[write_pointer] <= push_entry;
-                        write_pointer <= write_pointer + 1'b1;
-                    end
-                end
-                default: begin end
-            endcase
+            if (push_fire && !direct) write_pointer <= write_pointer + 1'b1;
+            if (read) read_pointer <= read_pointer + 1'b1;
+            if (read) next_valid <= 1'b1; else if (head_free) next_valid <= 1'b0;
+            if (head_free) head_valid <= next_valid || direct;
+            occupancy <= occupancy + COUNT_WIDTH'(push_fire) - COUNT_WIDTH'(pop_fire);
         end
     end
 `endif
