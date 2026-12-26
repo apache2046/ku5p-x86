@@ -451,7 +451,12 @@ module ku5p_pc_top #(
   logic [7:0]         vd_cfg_a, vd_cfg_wd, vd_cfg_q;
   logic [31:0]        vd_addr, vd_wdata, vd_rdata;
   logic [3:0]         vd_be;
-  voodoo_card u_voodoo (.clk(clk_soc), .rst(soc_rst), .gclk(clk_vd), .cfg_wr(vd_cfg_wr), .cfg_a(vd_cfg_a), .cfg_wdata(vd_cfg_wd), .cfg_q(vd_cfg_q),
+  logic               vp_en, vp_rdy, vp_v;
+  logic [7:0]         vp_tag;
+  logic [23:2]        vp_addr;
+  logic [31:0]        vp_wdata;
+  logic [3:0]         vp_be;
+  voodoo_card u_voodoo (.post_en(vp_en), .post_tag(vp_tag), .post_rdy(vp_rdy), .post_v(vp_v), .post_addr(vp_addr), .post_wdata(vp_wdata), .post_be(vp_be), .clk(clk_soc), .rst(soc_rst), .gclk(clk_vd), .cfg_wr(vd_cfg_wr), .cfg_a(vd_cfg_a), .cfg_wdata(vd_cfg_wd), .cfg_q(vd_cfg_q),
     .mem_addr(vd_addr), .mem_hit(vd_hit), .req(vd_req), .we(vd_we), .be(vd_be), .wdata(vd_wdata), .done(vd_done), .rdata(vd_rdata),
     .video_active(vdv_on), .ce(vdv_ce), .hs(vdv_hs), .vs(vdv_vs), .blank(vdv_blank), .rgb(vdv_rgb),
     .ui_clk, .ui_rst, .g_valid, .g_wr, .g_addr, .g_data, .g_be, .g_ready, .gd_valid, .gd_data);
@@ -645,6 +650,7 @@ module ku5p_pc_top #(
     .vid_rgb                (s3v_rgb),
     .vid_ilace(s3v_ilace), .vid_field(s3v_field),
     .vd_cfg_wr, .vd_cfg_a, .vd_cfg_wd, .vd_cfg_q, .vd_addr, .vd_wdata, .vd_req, .vd_we, .vd_be, .vd_hit, .vd_done, .vd_rdata,
+    .vp_en, .vp_tag, .vp_rdy, .vp_v, .vp_addr, .vp_wdata, .vp_be,
     .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
     .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
     .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats), .sc_bank(sc_bank),

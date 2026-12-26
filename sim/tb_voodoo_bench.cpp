@@ -57,8 +57,13 @@ static void ui_edge() {
   d->eval(); d->g_ready = d->g_valid && !busy && ref >= 90; d->gd_valid = 0; if (!rq.empty() && n_ui >= rq.front().at) { d->gd_valid = 1; memcpy(&d->gd_data[0], rq.front().b, 32); rq.pop_front(); } d->eval();
 }
 // ---- bus: writes of the queue one after the other; a read when asked ----
-static bool rd_on = false, rd_done = false; static uint32_t rd_a, rd_v; static uint64_t n_bus = 0; static int gap = 0, think = 0;
+static bool can_post = false; static bool rd_on = false, rd_done = false; static uint32_t rd_a, rd_v; static uint64_t n_bus = 0; static int gap = 0, think = 0;
+static bool pv = false; static int pgap = 0;                                                                  // (the CPU's store queue: a write a clock while there is room)
 static void clk_edge() {
+  if (can_post) { bool rdy = d->post_rdy; d->clk = 1; d->eval(); n_c++; d->post_v = 0; bool dn = d->done && d->req; if (dn) { d->req = 0; rd_done = true; rd_v = d->rdata; }
+    if (pgap) pgap--; else if (!q.empty()) { if (rdy) { d->post_v = 1; d->post_addr = (q.front().a & 0xFFFFFC) >> 2; d->post_wdata = q.front().v; d->post_be = q.front().be; q.pop_front(); n_bus++; pgap = think; } }
+    else if (rd_on && !rd_done && !d->req) { d->req = 1; d->we = 0; d->be = 15; d->mem_addr = 0xE4000000u + rd_a; }
+    d->eval(); return; }
   bool dn = d->done && d->req; uint32_t v = d->rdata; d->clk = 1; d->eval(); n_c++;
   if (dn) { d->req = 0; if (d->we) { q.pop_front(); n_bus++; } else { rd_done = true; rd_v = v; } gap = 1 + think; }
   else if (!d->req) { if (gap) gap--; else if (rd_on && !rd_done && q.empty()) { d->req = 1; d->we = 0; d->be = 15; d->mem_addr = 0xE4000000u + rd_a; } else if (!q.empty()) { d->req = 1; d->we = 1; d->mem_addr = 0xE4000000u + (q.front().a & 0xFFFFFC); d->wdata = q.front().v; d->be = q.front().be; } }
@@ -78,7 +83,7 @@ static uint32_t crc(uint32_t a, uint32_t n) { uint32_t c = 0x811C9DC5; for (uint
 static void ppm(const std::string& f, uint32_t base, int w, int h, int stride) { FILE* o = fopen(f.c_str(), "wb"); fprintf(o, "P6\n%d %d\n255\n", w, h); for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { uint16_t p; memcpy(&p, &mem[base + y * stride + x * 2], 2); fputc((p >> 11) * 255 / 31, o); fputc((p >> 5 & 63) * 255 / 63, o); fputc((p & 31) * 255 / 31, o); } fclose(o); }
 static void cfg(int a, int v) { while (d->clk) step(); d->cfg_a = a; d->cfg_wdata = v; d->cfg_wr = 1; run_c(1); while (d->clk) step(); d->cfg_wr = 0; run_c(1); }
 static void begin() {
-  d = new D; for (auto& b : mem) b = 0; d->rst = 1; d->ui_rst = 1; d->eval(); run_c(60); d->ui_rst = 0; run_c(40); d->rst = 0; run_c(400); cfg(0x13, 0xE4); cfg(0x04, 2); cfg(0x40, 1); run_c(100);
+  d = new D; for (auto& b : mem) b = 0; d->rst = 1; d->ui_rst = 1; d->eval(); run_c(60); d->ui_rst = 0; run_c(40); d->rst = 0; run_c(400); cfg(0x13, 0xE4); cfg(0x04, 2); cfg(0x40, 1); run_c(100); can_post = d->post_rdy && !getenv("VDNOPOST");
   wr(0x20c, (480u << 16) | 639); wr(0x214, 0x0a0); wr(0x218, 150u << 11); wr(0x118, 640); wr(0x11c, 480); drain();
 }
 // ---- scenes ----

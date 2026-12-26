@@ -22,6 +22,13 @@ module voodoo_card (
   input  logic [3:0]   be,
   input  logic [31:0]  wdata,
   output logic         done,
+  // Posted writes of the CPU (from its store queue, no answer): while post_en, into the 16 MB at post_tag; post_rdy = room for more than 4
+  output logic         post_en, post_rdy,
+  output logic [7:0]   post_tag,
+  input  logic         post_v,
+  input  logic [23:2]  post_addr,
+  input  logic [31:0]  post_wdata,
+  input  logic [3:0]   post_be,
   output logic [31:0]  rdata,
 
   output logic         video_active, ce, hs, vs, blank,
@@ -84,8 +91,10 @@ module voodoo_card (
   logic         m_read, h_full, h_empty, h_pop, a_full, a_empty, a_push;
   logic [58:0]  h_q;
   logic [31:0]  a_q, a_d;
-  wire          m_take = !m_read && req && !done && be != 4'd0 && !h_full;
-  vid_afifo #(.W(59), .LD(5)) u_hq (.wclk(clk), .wrst(mrst), .we(m_take), .wd({mem_addr[23:2], wdata, be, we}), .full(h_full), .wcnt(), .rclk(gclk), .rrst(grst), .re(h_pop), .rd(h_q), .empty(h_empty));
+  logic [5:0]   h_cnt;
+  wire          m_take = !m_read && req && !done && be != 4'd0 && !h_full && !post_v;
+  always_ff @(posedge clk) begin post_en <= cmd[1] && bar != 8'd0 && !rst; post_tag <= bar; post_rdy <= h_cnt <= 6'd22 && !mrst; end
+  vid_afifo #(.W(59), .LD(5)) u_hq (.wclk(clk), .wrst(mrst), .we(m_take || post_v), .wd(post_v ? {post_addr, post_wdata, post_be, 1'b1} : {mem_addr[23:2], wdata, be, we}), .full(h_full), .wcnt(h_cnt), .rclk(gclk), .rrst(grst), .re(h_pop), .rd(h_q), .empty(h_empty));
   vid_afifo #(.W(32), .LD(2)) u_ans (.wclk(gclk), .wrst(grst), .we(a_push), .wd(a_d), .full(a_full), .wcnt(), .rclk(clk), .rrst(mrst), .re(!a_empty), .rd(a_q), .empty(a_empty));
   always_ff @(posedge clk) begin
     done <= 1'b0;

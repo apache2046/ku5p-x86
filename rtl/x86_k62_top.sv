@@ -67,6 +67,12 @@ module x86_k62_top #(
   // ... and writes to the registers of the card's drawing engine (ext_lfb_tag's 64 MB + 16 MB, 64 KB; address bits 15-2) while ext_eng_en
   input  logic         ext_eng_en = 1'b0,
   output logic         ext_lfb_eng,
+  // ... and writes into the 16 MB at ext_vd_tag (Voodoo) while ext_vd_en: ext_vd_v instead of ext_lfb_v, address bits 23-2 (22 and 23 in ext_vd_addr_hi); ext_vd_rdy = room for at least 4 more
+  input  logic         ext_vd_en = 1'b0,
+  input  logic [7:0]   ext_vd_tag = 8'd0,
+  input  logic         ext_vd_rdy = 1'b0,
+  output logic         ext_vd_v,
+  output logic [23:22] ext_vd_addr_hi,
   // Line reads of the LFB window (lfb_rbuf): a pulse after the posted writes before it, then 4 rows of 8 bytes, beginning with ext_lfb_rrow
   input  logic         ext_lfb_rd_en = 1'b0,
   output logic         ext_lfb_rreq,
@@ -566,9 +572,11 @@ module x86_k62_top #(
   wire [31:0] a20_mask = {11'h7FF, ~ext_a20m, 20'hFFFFF};
 
   // Mux LSU & sys_unit onto External MMIO Bus (mutually exclusive: sys_unit only runs when LSU drained!)
-  logic lsu_lfb_post_v, lsu_lfb_post_win, lsu_lfb_post_eng;
+  logic lsu_lfb_post_v, lsu_lfb_post_win, lsu_lfb_post_eng, lsu_lfb_post_vd;
   always_ff @(posedge clk) begin
-    ext_lfb_v     <= lsu_lfb_post_v && !rst;
+    ext_lfb_v     <= lsu_lfb_post_v && !lsu_lfb_post_vd && !rst;
+    ext_vd_v      <= lsu_lfb_post_v && lsu_lfb_post_vd && !rst;
+    ext_vd_addr_hi <= lsu_mmio_addr[23:22];
     ext_lfb_addr  <= lsu_mmio_addr[21:2];
     ext_lfb_wdata <= lsu_mmio_wdata;
     ext_lfb_be    <= lsu_mmio_be;
@@ -1660,7 +1668,7 @@ module x86_k62_top #(
     .win_en(ext_win_en),
     .lfb_post_win(lsu_lfb_post_win),
     .eng_en(ext_eng_en),
-    .lfb_post_eng(lsu_lfb_post_eng),
+    .lfb_post_eng(lsu_lfb_post_eng), .vd_en(ext_vd_en), .vd_tag(ext_vd_tag), .vd_rdy(ext_vd_rdy), .lfb_post_vd(lsu_lfb_post_vd),
     .lfb_rd_en(ext_lfb_rd_en),
     .lfb_rd_req(lfb_rd_req),
     .lfb_rd_hit(lfb_rd_hit),

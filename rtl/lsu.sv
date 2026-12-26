@@ -150,6 +150,11 @@ module lsu (
   // Writes to the registers of the drawing engine (lfb_tag's 64 MB + 16 MB; not the ports of the VGA and the streams processor there): while eng_en
   input  logic                             eng_en,
   output logic                             lfb_post_eng,
+  // Writes to a card that takes everything in order (16 MB at vd_tag, the Voodoo): posted while vd_en; they have a queue of their own (vd_rdy: room for 3 more)
+  input  logic                             vd_en = 1'b0,
+  input  logic [7:0]                       vd_tag = 8'd0,
+  input  logic                             vd_rdy = 1'b0,
+  output logic                             lfb_post_vd,
   input  logic [31:0]                      mmio_rdata,
   // Reads of the LFB window (lfb_rbuf; one clock, answered by a hit or not): these need not wait for the commit, only for the older
   // accesses of other device addresses (rob_has_sys: an instruction for the system unit is in the ROB) and older stores to their bytes
@@ -256,6 +261,7 @@ module lsu (
     logic                 is_lfb;   // 1 -> MMIO store inside the LFB window (from the registered address; stable long before commit)
     logic                 is_win;   // 1 -> ... inside the window at A0000-BFFFF
     logic                 is_eng;   // 1 -> ... a register of the drawing engine
+    logic                 is_vd;    // 1 -> ... the Voodoo
     logic [7:0]           pc_hash;  // store PC hash (Store-Set Wait Table match)
   } sq_entry_t;
 
@@ -443,15 +449,17 @@ module lsu (
                                        (st_beat_q != 2'd0) || (sq_h_eol ? (sq_h_last_dw == 2'd0) : !sq_h_last_dw[1]);
   wire               sq_h_win        = sq[sq_h].is_win && win_en && !st_pg2_q;
   wire               sq_h_eng        = sq[sq_h].is_eng && eng_en && !st_pg2_q;
-  wire               sq_h_post       = (sq[sq_h].is_lfb && lfb_en && !st_pg2_q) || sq_h_win || sq_h_eng;      // leaves without waiting for an answer
+  wire               sq_h_vd         = sq[sq_h].is_vd && vd_en && !st_pg2_q;
+  wire               sq_h_post       = (sq[sq_h].is_lfb && lfb_en && !st_pg2_q) || sq_h_win || sq_h_eng || sq_h_vd;      // leaves without waiting for an answer
   assign             lfb_post_win    = sq_h_win;
   assign             lfb_post_eng    = sq_h_eng;
+  assign             lfb_post_vd     = sq_h_vd;
   // A device write keeps its request until the answer. Early frame buffer reads use the same bus; one that has begun before the address of the write was
   // known (it will be repeated) still sends its later doublewords. So the write first holds them back (dev_st_q), then starts: nothing interrupts it.
   logic              dev_st_q;
   wire               dev_st_c        = sq_h_req && sq_h_is_mmio && !sq_h_post;
   wire               mmio_st_go      = sq_h_req && sq_h_is_mmio && !mmio_ld_busy_q && (sq_h_post || dev_st_q);
-  wire               lfb_post_ok     = lfb_rdy && !lfb_rd_busy;
+  wire               lfb_post_ok     = (sq_h_vd ? vd_rdy : lfb_rdy) && !lfb_rd_busy;
   assign             lfb_post_v      = mmio_st_go && sq_h_post && lfb_post_ok;
   wire               sq_drain_step   = sq_h_is_mmio ? (mmio_st_go && (sq_h_post ? lfb_post_ok : mmio_ack))
                                                     : (l1d_st_req && l1d_st_ack);
@@ -1408,6 +1416,7 @@ module lsu (
         sq[viol_chk_sq_q].is_win <= !viol_chk_xpf_q && (viol_chk_addr_q[31:17] == 15'h0005);
         sq[viol_chk_sq_q].is_eng <= !viol_chk_xpf_q && (viol_chk_addr_q[31:26] == lfb_tag[11:6]) && (viol_chk_addr_q[25:16] == 10'h100) &&
                                     (viol_chk_addr_q[15:8] != 8'h83) && (viol_chk_addr_q[15:7] != 9'h103);
+        sq[viol_chk_sq_q].is_vd  <= !viol_chk_xpf_q && (viol_chk_addr_q[31:24] == vd_tag);
         sq[viol_chk_sq_q].is_lfb <= !viol_chk_xpf_q && (viol_chk_addr_q[31:22] == lfb_tag[11:2]) && (lfb_4m || (viol_chk_addr_q[21:20] == lfb_tag[1:0]));
         sq[viol_chk_sq_q].is_mmio1 <= ext_mmio_en && ((viol_hi_pg_c[31:17] == 15'h0005) || (viol_hi_pg_c[31:30] == 2'b11));
         // The data was here before the address, and it lies in its lanes. (In time for the first load that sees the address: it compares in this clock.)

@@ -1,6 +1,7 @@
 // The Voodoo card on its three clocks (soc/voodoo): bus 164.4 MHz, chip 100 MHz, memory controller 250 MHz with lines of 32 bytes, random waits, answers in order.
 // After sim/voodoo/tb_voodoo_card.sv of kr260-pc (GPL-3.0-or-later). 1 configuration, a register; 2 a burst of writes, then a read; 3 a reset with a read outstanding; 4 linear frame buffer: random dots written, read back,
 // also as they lie in the memory; 5 a reset with slow answers of the memory under way: the next read gets its own; 6 a fast fill, the picture: number and colour of the dots of a frame; 7 48 lines with a pattern. Mistakes of the interface (request changed before g_ready) are errors, too.
+// Half of the writes take the way of the CPU's store queue (post_*: no answer, one a clock while there is room), in any mixture with the others. After a reset the card is on at E4000000h.
 `timescale 1ns/1ps
 module voodoo_card_tb;
   logic clk = 0, gclk = 0, ui_clk = 0, rst = 1, ui_rst = 1;
@@ -9,6 +10,7 @@ module voodoo_card_tb;
   logic [31:0] mem_addr = 0, wdata = 0, rdata; logic mem_hit, req = 0, we = 0, done; logic [3:0] be = 4'hf;
   logic video_active, ce, hs, vs, blank; logic [23:0] rgb;
   logic g_valid, g_wr, g_ready, gd_valid = 0; logic [25:0] g_addr; logic [255:0] g_data, gd_data = 0; logic [31:0] g_be;
+  logic post_en, post_rdy, post_v = 0; logic [7:0] post_tag; logic [23:2] post_addr = 0; logic [31:0] post_wdata = 0; logic [3:0] post_be = 0; int n_post = 0, n_ack = 0;
   voodoo_card dut (.*);
 
   // the memory controller: a command after some clocks, data of reads 20 clocks later, in order
@@ -32,7 +34,11 @@ module voodoo_card_tb;
 
   task automatic check(input string what, input logic [31:0] got, input logic [31:0] want); if (got != want) begin errors = errors + 1; $display("%s: %h instead of %h", what, got, want); end endtask
   task automatic cfg(input logic [7:0] a, input logic [7:0] d); @(posedge clk); #1 cfg_a = a; cfg_wdata = d; cfg_wr = 1; @(posedge clk); #1 cfg_wr = 0; endtask
-  task automatic cycle(input logic wr, input logic [31:0] a, input logic [31:0] d, input logic [3:0] b = 4'hf); #1 mem_addr = a; wdata = d; be = b; we = wr; req = 1; do @(posedge clk); while (!done); #1 req = 0; @(posedge clk); endtask
+  task automatic cycle(input logic wr, input logic [31:0] a, input logic [31:0] d, input logic [3:0] b = 4'hf);
+    if (wr && $urandom_range(1) == 0) begin while (!(post_en && post_rdy)) @(posedge clk) #1; if (post_tag != a[31:24]) begin errors = errors + 1; $display("the card says it is at %h", post_tag); end
+      #1 post_v = 1; post_addr = a[23:2]; post_wdata = d; post_be = b; @(posedge clk); #1 post_v = 0; n_post = n_post + 1; return; end
+    if (wr) n_ack = n_ack + 1;
+    #1 mem_addr = a; wdata = d; be = b; we = wr; req = 1; do @(posedge clk); while (!done); #1 req = 0; @(posedge clk); endtask
   task automatic setup(); cfg(8'h13, 8'hfd); cfg(8'h04, 8'h02); cfg(8'h40, 8'h01); repeat (30) @(posedge clk); endtask
   localparam logic [31:0] BAR = 32'hfd00_0000;
   int dots = 0, bad = 0; always_ff @(posedge clk) if (ce && !blank) begin dots <= dots + 1; if (rgb[7:0] < 8'hf0 || rgb[23:8] != 0) bad <= bad + 1; end
@@ -49,7 +55,7 @@ module voodoo_card_tb;
   end
   logic [31:0] pix [0:255]; int px [0:255], py [0:255];
   initial begin
-    repeat (40) @(posedge clk); ui_rst = 0; repeat (40) @(posedge clk); #1 rst = 0; repeat (60) @(posedge clk); setup();
+    repeat (40) @(posedge clk); ui_rst = 0; repeat (40) @(posedge clk); #1 rst = 0; repeat (60) @(posedge clk); mem_addr = 32'hE400_0214; #1 check("on after the reset, at E4000000h", 32'(mem_hit), 1); setup();
     cfg_a = 0; #1 check("vendor", 32'(cfg_q), 32'h1a); #1 mem_addr = BAR + 32'h214; #1 check("decode", 32'(mem_hit), 1); mem_addr = 32'hfc00_0214; #1 check("decode of another", 32'(mem_hit), 0);
     cycle(1, BAR + 32'h214, 32'h0a0); cycle(0, BAR + 32'h214, 0); check("fbiInit1", rdata, 32'h0a0);
     for (int i = 0; i < 600; i++) cycle(1, BAR + 32'h148, 32'(i));
@@ -75,7 +81,7 @@ module voodoo_card_tb;
     @(posedge vs); @(negedge vs); @(posedge vs); dots = 0; bad = 0; @(negedge vs); @(posedge vs); check("dots of a frame", 32'(dots), 32'(640 * 480)); check("dots not blue", 32'(bad), 0);
     cycle(1, BAR + 32'h110, 32'h0); for (int y = 100; y < 148; y++) for (int x = 0; x < 640; x += 2) cycle(1, BAR + 32'h400000 + 32'(y * 2048 + x * 2), {pat(x + 1, y), pat(x, y)});
     repeat (3000) @(posedge gclk); @(posedge vs); #1 chk = 1; @(negedge vs); @(posedge vs); chk = 0; check("dots of the pattern", 32'(n_p), 32'(640 * 48)); check("wrong dots of the pattern", 32'(bad_p), 0);
-    $display("%s: %0d errors, %0d lines read, %0d writes", errors == 0 ? "PASS" : "FAIL", errors, n_rd, n_wr); $finish;
+    if (n_post < 1000 || n_ack < 1000) errors = errors + 1; $display("%s: %0d errors, %0d lines read, %0d writes; %0d writes of the host posted, %0d answered", errors == 0 ? "PASS" : "FAIL", errors, n_rd, n_wr, n_post, n_ack); $finish;
   end
   initial begin #60ms; $display("FAIL: timed out"); $finish; end
 endmodule

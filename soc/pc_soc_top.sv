@@ -91,6 +91,14 @@ module pc_soc_top #(
   input  logic        vd_hit    = 1'b0,
   input  logic        vd_done   = 1'b0,
   input  logic [31:0] vd_rdata  = 32'hFFFF_FFFF,
+  // ... its posted writes: while vp_en, into the 16 MB at vp_tag; vp_rdy = room for at least 4 more
+  input  logic        vp_en     = 1'b0,
+  input  logic [7:0]  vp_tag    = 8'd0,
+  input  logic        vp_rdy    = 1'b0,
+  output logic        vp_v,
+  output logic [23:2] vp_addr,
+  output logic [31:0] vp_wdata,
+  output logic [3:0]  vp_be,
 
   // Video memory past the first megabyte and the display lines (S3_MB = 4: vid_mem_port; S3_MB = 1: leave open)
   output logic        vm_go,
@@ -429,6 +437,7 @@ module pc_soc_top #(
     .ext_lfb_win     (cpu_lfb_win),
     .ext_eng_en      (cpu_eng_en),
     .ext_lfb_eng     (cpu_lfb_eng),
+    .ext_vd_en(vp_en), .ext_vd_tag(vp_tag), .ext_vd_rdy(vp_rdy), .ext_vd_v(vp_v), .ext_vd_addr_hi(vp_addr[23:22]),
     .ext_lfb_addr    (cpu_lfb_addr),
     .ext_lfb_wdata   (cpu_lfb_wdata),
     .ext_lfb_be      (cpu_lfb_be),
@@ -713,6 +722,9 @@ module pc_soc_top #(
     .s3_irq   (s3_irq_w)
   );
 
+  assign vp_addr[21:2] = cpu_lfb_addr;
+  assign vp_wdata      = cpu_lfb_wdata;
+  assign vp_be         = cpu_lfb_be;
   assign cpu_mmio_ack   = mmio_is_bios_hi ? mmio_bios_ack_q : (!s3_sel_io && s3_ack_w);
   assign cpu_mmio_rdata = mmio_is_bios_hi ? bios_rom_q[32*mmio_bios_dw_q +: 32] : s3_rdata_w;
 
