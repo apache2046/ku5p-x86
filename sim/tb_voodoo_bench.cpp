@@ -4,7 +4,8 @@
 //   tb_voodoo_bench quad <w> <h> <n> [flags]     n cells of w x h dots, 2 triangles each; flags: t textured, m mip-mapped, z depth, b a second pass that multiplies (light map), s small state change per cell
 //   tb_voodoo_bench fill                         one fast fill of 640 x 480, colour and depth
 //   tb_voodoo_bench random <seed> <n>             n random operations: states, triangles of all kinds, fills, writes of the frame buffer and of textures; only checksums (two versions must agree)
-//   tb_voodoo_bench trace <file.vdt> [out]       a recorded command stream (tools: gtrace); frame buffers at every swap: <out>_<n>.ppm, checksums
+//   tb_voodoo_bench trace <file.vdt> <textures> <out | -> [think] [frames]   a recorded command stream of a game (.build/lab/voodoo/trace): each frame <out>_<n>.ppm and .raw, checksums;
+//                                                think 0: the chip alone, idle between the frames; think > 0: the CPU needs that many clocks of the bus between two writes, the frames follow each other as in the game
 // Printed: clocks of the chip by what its engine did. The checksum of the frame buffer has to stay the same when only the speed changes.
 // ============================================================================
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <vector>
 #include "Vvoodoo_bench.h"
 #include "verilated.h"
+#include "vdt.h"
 typedef Vvoodoo_bench D; static D* d; static const uint32_t BASE = 0x08400000, SIZE = 12u << 20, FB = 0, TX = 4u << 20;
 static std::vector<uint8_t> mem(SIZE); static uint64_t t = 0, n_ui = 0, n_g = 0, n_c = 0, rs = 88172645463325252ull;
 static uint32_t rnd() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (uint32_t)(rs >> 16); }
@@ -25,8 +27,9 @@ static void wr(uint32_t a, uint32_t v, uint8_t be = 15) { q.push_back({a, v, be}
 // ---- what the engine does ----
 static const char* SN[] = {"idle", "lfb_write", "lfb_read_req", "lfb_read_wait", "lfb_read_rsp", "lfb_pipe", "fill", "tri_setup", "test", "prefetch", "evaluate", "pipe_wait", "write_color", "write_aux", "finish", "stream", "drain", "write_drain"};
 struct Stat { uint64_t st[32] = {}, pix = 0, out = 0, tri = 0, retire = 0, pass = 0, full = 0, s_tex = 0, s_col = 0, s_aux = 0, s_pipe = 0, w_tex = 0, w_col = 0, w_aux = 0, idle_cmd = 0, idle_empty = 0, idle_tex = 0, idle_swap = 0, clocks = 0, rd = 0, wrn = 0; } S;
-static int last_state = 0;
+static int last_state = 0; static FILE* texlog = nullptr;                                                     // VDTEX=<file>: every texture sample, 8 words of 16 bits: base (2), x0, x1, y0, y1, width, format
 static void probe() {
+  if (texlog && d->p_tx) { uint16_t w[8] = {(uint16_t)d->p_tx_base, (uint16_t)(d->p_tx_base >> 16), d->p_tx_x0, d->p_tx_x1, d->p_tx_y0, d->p_tx_y1, d->p_tx_w, d->p_tx_f}; fwrite(w, 2, 8, texlog); }
   S.clocks++; int s = d->p_state; S.st[s]++; if (s == 7 && last_state != 7) S.tri++; last_state = s; S.retire += d->p_retire; S.pass += d->p_pass;
   if (s == 0) { if (d->p_swap) S.idle_swap++; else if (d->p_cmd) S.idle_cmd++; else if (d->p_tcmd) S.idle_tex++; else if (d->p_fifo_e) S.idle_empty++; }
   if (s == 15) {
@@ -126,10 +129,29 @@ static void random_ops(uint64_t seed, int n) {
   }
   drain(); printf("\ncounters"); for (int a = 0x14c; a <= 0x15c; a += 4) printf(" %08x", rd(a)); printf("\nall memory %08x, %llu triangles, %llu pixels\n", crc(0, SIZE), (unsigned long long)S.tri, (unsigned long long)S.pix);
 }
+static void trace(const char* file, const char* tex, const std::string& out, int cpu, int most) {
+  vdt_t v; if (!vdt_open(&v, file)) { printf("cannot read %s\n", file); exit(1); } uint32_t i = 0;
+  for (; i < v.init; i++) {                                                                                       // start-up, as Glide does it: idle before the init registers
+    uint32_t a = vdt_addr(&v, i), x = vdt_data(&v, i); if (vdt_kind(&v, i) == VDT_CFG) { drain(); for (int b = 0; b < 4; b++) if (vdt_be(&v, i) >> b & 1 && a >= 0x40) cfg(a + b, x >> (8 * b) & 255); continue; }
+    if (vdt_kind(&v, i) != VDT_MEM) continue; if (a >= 0x200 && a < 0x230) drain(); wr(a, x, vdt_be(&v, i)); if (a >= 0x200 && a < 0x230) drain();
+  }
+  FILE* h = fopen(tex, "rb"); bool have = h && fread(&mem[TX], 1, 4 << 20, h) == 4 << 20; if (h) fclose(h);
+  for (; i < v.init + v.state; i++) if (vdt_kind(&v, i) == VDT_MEM && !(have && vdt_addr(&v, i) >= 0x800000)) { wr(vdt_addr(&v, i), vdt_data(&v, i), vdt_be(&v, i)); if (q.size() > 4000) while (q.size() > 100) step(); }
+  drain(); printf("textures %s: %08x\n", have ? "loaded" : "written", crc(TX, 4 << 20)); S = Stat(); think = cpu; if (getenv("VDTEX")) texlog = fopen(getenv("VDTEX"), "wb"); uint64_t t0 = n_g, first = n_g; uint32_t n = 0;
+  auto shot = [&](uint32_t k) { uint32_t b = k & 1 ? 0 : 0x96000; printf("frame %u: colour %08x, depth %08x, ", k, crc(b, 0x96000), crc(0x12C000, 0x96000)); if (out != "-") { std::string o = out + "_" + std::to_string(k); ppm(o + ".ppm", b, 640, 480, 1280); FILE* w = fopen((o + ".raw").c_str(), "wb"); fwrite(&mem[b], 1, 0x96000, w); fwrite(&mem[0x12C000], 1, 0x96000, w); fclose(w); } };
+  for (; i < v.n && (int)n < most; i++) {
+    if (vdt_kind(&v, i) != VDT_MEM) continue; bool sw = vdt_is_swap(&v, i);
+    if (sw && !cpu) { drain(); shot(n); char m[40]; snprintf(m, 40, "%s %u", v.w ? (const char*)(v.w + VDT_H_NAME) : "", n); report(m); S = Stat(); wr(vdt_addr(&v, i), vdt_data(&v, i), vdt_be(&v, i)); drain(); n++; continue; }
+    wr(vdt_addr(&v, i), vdt_data(&v, i), vdt_be(&v, i)); while (q.size() > 60) step(); if (sw) { printf("   the CPU is done with frame %u after %.2f ms\n", n, (n_g - t0) * 1e-5); t0 = n_g; n++; }
+  }
+  if (texlog) { fclose(texlog); texlog = nullptr; }
+  if (cpu) { uint32_t w = v.n - v.init - v.state; double alone = w * (double)(cpu + 12) * 3.042e-6 * most / v.nframes / n; drain(); printf("%u frames, %.2f ms a frame (the CPU alone: about %.2f ms)\n", n, (n_g - first) * 1e-5 / n, alone); report("all frames"); }
+}
 int main(int argc, char** argv) {
   std::string m = argc > 1 ? argv[1] : "", F = argc > 5 ? argv[5] : "tz"; if (m == "") { printf("see the head of tb_voodoo_bench.cpp\n"); return 2; } begin();
   if (m == "fill") { wr(0x110, 0x600 | 0x4000); wr(0x130, 0x1234); wr(0x148, 0x00FF00); S = Stat(); wr(0x124, 0); drain(); report("fast fill"); }
   else if (m == "quad") { scene(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), F); drain(); char n[80]; snprintf(n, 80, "quads %sx%s, %s of them, %s", argv[2], argv[3], argv[4], F.c_str()); report(n); if (argc > 6) ppm(argv[6], 0x96000, 640, 480, 1280); }
+  else if (m == "trace") { trace(argv[2], argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 0, argc > 6 ? atoi(argv[6]) : 99); return 0; }
   else if (m == "random") step_by_step = argc > 4, stop_at = argc > 6 ? atoi(argv[5]) : -1, argdump = argc > 6 ? argv[6] : "", random_ops(strtoull(argv[2], 0, 0), atoi(argv[3]));
   else return 2;
   printf("frame buffer %08x %08x, depth %08x\n", crc(0, 0x96000), crc(0x96000, 0x96000), crc(0x12C000, 0x96000)); return 0;

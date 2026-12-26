@@ -30,8 +30,12 @@ endmodule
 // lookup that misses is parked in a replay queue while independent resident
 // lookups continue.  Unique 64-byte lines are allocated to tagged MSHRs and
 // may complete out of request order; lookup results retain their caller ID.
+// (ku5p-x86) 32 KB instead of 8, and the set is the line number folded once: a texture lies row after row, so with the plain number a walk along T met only
+// every fourth set or fewer and read each line again for each pixel (measured in frames of Unreal and Unreal Tournament: 6 .. 18 bytes read for a sample, now
+// 0.8 .. 1.8). At most two of the four lines of a bilinear sample share a set: tried for every base, width, height and texel size.
+// The tag of a line that is replaced is cleared at once, so nothing has to look at the fills under way to know what is resident.
 module sst1_texture_cache #(
-    parameter integer INDEX_BITS = 6,
+    parameter integer INDEX_BITS = 8,
     parameter integer LINE_BITS = 6,
     parameter integer MSHR_COUNT = 8,
     parameter integer WAIT_COUNT = 64,
@@ -82,7 +86,7 @@ module sst1_texture_cache #(
     localparam integer TAG_PREFETCH_LINE = 12;
     localparam integer TAG_LOOKUP_COUNT = 13;
 
-    logic [WAY_BITS-1:0] replacement_way [0:LINE_COUNT-1];
+    (* ram_style = "distributed" *) logic [WAY_BITS-1:0] replacement_way [0:LINE_COUNT-1];
     logic [INDEX_BITS-1:0] tag_lookup_address [0:TAG_LOOKUP_COUNT-1];
     logic [TAG_BITS:0] tag_lookup_data [0:TAG_LOOKUP_COUNT-1]
                                           [0:WAY_COUNT-1];
@@ -130,7 +134,8 @@ module sst1_texture_cache #(
     logic [21:0] mshr_line [0:MSHR_COUNT-1];
     logic [BEAT_BITS-1:0] mshr_beat [0:MSHR_COUNT-1];
     logic [WAY_BITS-1:0] mshr_way [0:MSHR_COUNT-1];
-    logic [LINE_COUNT-1:0] mshr_busy_way [0:WAY_COUNT-1];
+    logic [INDEX_BITS-1:0] mshr_set [0:MSHR_COUNT-1];
+    logic allocate, tag_port_free, fill_ends;
 
     logic [3:0] live_hit;
     logic [WAY_BITS-1:0] live_way [0:3];
@@ -179,7 +184,7 @@ module sst1_texture_cache #(
     logic [4:0] mshr_occupancy;
 
     integer comb_port, comb_mshr, busy_mshr, busy_way;
-    integer seq_port, reset_line, reset_mshr, reset_way, tag_comb_way;
+    integer seq_port, reset_mshr, reset_way, tag_comb_way;
 
     initial begin
         if ((MSHR_COUNT & (MSHR_COUNT - 1)) != 0 || MSHR_COUNT > 16)
@@ -187,6 +192,10 @@ module sst1_texture_cache #(
         if ((WAIT_COUNT & (WAIT_COUNT - 1)) != 0)
             $error("WAIT_COUNT must be a power of two");
     end
+
+    function automatic logic [INDEX_BITS-1:0] set_of(input logic [21:0] address);
+        return address[LINE_BITS +: INDEX_BITS] ^ INDEX_BITS'(address[21 -: TAG_BITS]);
+    endfunction
 
     // Return the resident indication and way from one tag-array lookup.  Keep
     // these together: separate hit and way helpers duplicate every tag compare
@@ -196,26 +205,19 @@ module sst1_texture_cache #(
         input logic [TAG_BITS:0] way1_entry,
         input logic [21:0] address
     );
-        logic [INDEX_BITS-1:0] index;
         logic [TAG_BITS-1:0] address_tag;
         logic [TAG_BITS:0] active_entry;
-        logic way_filling;
         integer active_way;
         begin
-            index = address[LINE_BITS +: INDEX_BITS];
             address_tag = address[21 -: TAG_BITS];
             address_lookup = '0;
             for (active_way = 0; active_way < WAY_COUNT;
                  active_way = active_way + 1) begin
                 active_entry = active_way == 0 ? way0_entry : way1_entry;
-                // Suppress only the way being overwritten by an active fill.
-                // The other way remains available for hit-under-miss service.
-                way_filling = mshr_busy_way[active_way][index];
                 if (active_entry[TAG_BITS] &&
                     active_entry[TAG_BITS-1:0] == address_tag) begin
                     address_lookup[WAY_BITS-1:0] = WAY_BITS'(active_way);
-                    if (!way_filling)
-                        address_lookup[WAY_BITS] = 1'b1;
+                    address_lookup[WAY_BITS] = 1'b1;
                 end
             end
         end
@@ -256,33 +258,21 @@ module sst1_texture_cache #(
         for (tag_request_port = 0; tag_request_port < 4;
              tag_request_port = tag_request_port + 1) begin : g_tag_address
             assign tag_lookup_address[TAG_LIVE_BASE + tag_request_port] =
-                lookup_address[tag_request_port][LINE_BITS +: INDEX_BITS];
+                set_of(lookup_address[tag_request_port]);
             assign tag_lookup_address[TAG_HEAD_BASE + tag_request_port] =
-                wait_front_address[tag_request_port]
-                                  [LINE_BITS +: INDEX_BITS];
+                set_of(wait_front_address[tag_request_port]);
             assign tag_lookup_address[TAG_WAIT_PREFETCH_BASE +
                                       tag_request_port] =
-                wait_prefetch_address[tag_request_port]
-                                     [LINE_BITS +: INDEX_BITS];
+                set_of(wait_prefetch_address[tag_request_port]);
         end
     endgenerate
 
     assign tag_lookup_address[TAG_PREFETCH_LINE] =
-        prefetch_line[LINE_BITS +: INDEX_BITS];
+        set_of(prefetch_line);
 
-    // Decode the small MSHR bank once. Previously every tag lookup repeated
-    // all MSHR index/way comparisons, multiplying the same logic across 13
-    // ports and making the MSHR state a high-fanout routing source.
-    always_comb begin
-        for (busy_way = 0; busy_way < WAY_COUNT; busy_way = busy_way + 1)
-            mshr_busy_way[busy_way] = '0;
-        for (busy_mshr = 0; busy_mshr < MSHR_COUNT;
-             busy_mshr = busy_mshr + 1)
-            if (mshr_valid[busy_mshr])
-                mshr_busy_way[mshr_way[busy_mshr]]
-                              [mshr_line[busy_mshr]
-                                  [LINE_BITS +: INDEX_BITS]] = 1'b1;
-    end
+    always_comb
+        for (busy_mshr = 0; busy_mshr < MSHR_COUNT; busy_mshr = busy_mshr + 1)
+            mshr_set[busy_mshr] = set_of(mshr_line[busy_mshr]);
 
     assign wait_front_id = wait_front_payload[7:0];
     assign wait_front_mask = wait_front_payload[11:8];
@@ -419,9 +409,7 @@ module sst1_texture_cache #(
                     if (mshr_valid[comb_mshr] &&
                         (mshr_line[comb_mshr][21:LINE_BITS] ==
                          wait_front_address[comb_port][21:LINE_BITS] ||
-                         mshr_line[comb_mshr][LINE_BITS +: INDEX_BITS] ==
-                         wait_front_address[comb_port]
-                             [LINE_BITS +: INDEX_BITS]))
+                         mshr_set[comb_mshr] == set_of(wait_front_address[comb_port])))
                         allocation_line_active = 1'b1;
                 if (!allocation_line_active) begin
                     demand_allocation_found = 1'b1;
@@ -449,9 +437,7 @@ module sst1_texture_cache #(
                     if (mshr_valid[comb_mshr] &&
                         (mshr_line[comb_mshr][21:LINE_BITS] ==
                          lookup_address[comb_port][21:LINE_BITS] ||
-                         mshr_line[comb_mshr][LINE_BITS +: INDEX_BITS] ==
-                         lookup_address[comb_port]
-                             [LINE_BITS +: INDEX_BITS]))
+                         mshr_set[comb_mshr] == set_of(lookup_address[comb_port])))
                         live_line_active = 1'b1;
                 if (!live_line_active) begin
                     live_allocation_found = 1'b1;
@@ -472,8 +458,7 @@ module sst1_texture_cache #(
                 prefetch_line[21:LINE_BITS])
                 prefetch_active = 1'b1;
             if (mshr_valid[comb_mshr] &&
-                mshr_line[comb_mshr][LINE_BITS +: INDEX_BITS] ==
-                prefetch_line[LINE_BITS +: INDEX_BITS])
+                mshr_set[comb_mshr] == set_of(prefetch_line))
                 prefetch_index_busy = 1'b1;
         end
         prefetch_in_range =
@@ -550,7 +535,7 @@ module sst1_texture_cache #(
         for (comb_port = 0; comb_port < 4; comb_port = comb_port + 1) begin
             cache_read_address[comb_port] =
                 {scheduled_way[comb_port],
-                 scheduled_address[comb_port][LINE_BITS +: INDEX_BITS],
+                 set_of(scheduled_address[comb_port]),
                  scheduled_address[comb_port][LINE_BITS-1:4]};
             shifted_read_data[comb_port] = cache_read_data[comb_port] >>
                                            (response_byte_offset[comb_port] * 8);
@@ -576,7 +561,7 @@ module sst1_texture_cache #(
         cache_write_enable = mem_rsp_valid && mem_rsp_ready && !mem_rsp.error;
         cache_write_address =
             {mshr_way[response_mshr],
-             mshr_line[response_mshr][LINE_BITS +: INDEX_BITS],
+             mshr_set[response_mshr],
              mshr_beat[response_mshr]};
 
         response_valid = response_valid_reg;
@@ -590,7 +575,7 @@ module sst1_texture_cache #(
         allocation_line = demand_allocation_found ? demand_allocation_line :
                           live_allocation_found ? live_allocation_line :
                                                   prefetch_line;
-        allocation_index = allocation_line[LINE_BITS +: INDEX_BITS];
+        allocation_index = set_of(allocation_line);
     end
 
     always_comb begin
@@ -618,23 +603,26 @@ module sst1_texture_cache #(
                 tag_write_enable[tag_comb_way] = 1'b1;
         end else if (invalidate_valid) begin
             tag_write_address =
-                invalidate_address[LINE_BITS +: INDEX_BITS];
+                set_of(invalidate_address);
             for (tag_comb_way = 0; tag_comb_way < WAY_COUNT;
                  tag_comb_way = tag_comb_way + 1)
                 tag_write_enable[tag_comb_way] = 1'b1;
-        end else if (mem_rsp_valid && mem_rsp_ready &&
-                     (mem_rsp.last ||
-                      mshr_beat[response_mshr] ==
-                          BEAT_BITS'(BEATS_PER_LINE-1))) begin
-            tag_write_address =
-                mshr_line[response_mshr][LINE_BITS +: INDEX_BITS];
+        end else if (fill_ends) begin
+            tag_write_address = mshr_set[response_mshr];
             tag_write_enable[mshr_way[response_mshr]] = 1'b1;
             tag_write_data[mshr_way[response_mshr]] = {
                 !mshr_error[response_mshr] && !mem_rsp.error,
                 mshr_line[response_mshr][21 -: TAG_BITS]
             };
+        end else if (allocate) begin
+            tag_write_address = allocation_index;
+            tag_write_enable[allocation_way] = 1'b1;
         end
     end
+    assign fill_ends = mem_rsp_valid && mem_rsp_ready &&
+                       (mem_rsp.last || mshr_beat[response_mshr] == BEAT_BITS'(BEATS_PER_LINE-1));
+    assign tag_port_free = !cache_initializing && !invalidate_valid && !fill_ends;
+    assign allocate = allocation_found && free_mshr_found && tag_port_free;
 
     // Keep instrumentation out of the request-selection cone. In particular,
     // invalidate_valid is derived from an accepted upload request; placing it
@@ -646,12 +634,8 @@ module sst1_texture_cache #(
         perf_events.hit = perf_events.lookup && live_all_hit;
         perf_events.miss = perf_events.lookup && !live_all_hit;
         perf_events.replay = schedule_replay;
-        perf_events.demand_allocation = allocation_found &&
-                                        free_mshr_found &&
-                                        !allocation_prefetch;
-        perf_events.prefetch_allocation = allocation_found &&
-                                          free_mshr_found &&
-                                          allocation_prefetch;
+        perf_events.demand_allocation = allocate && !allocation_prefetch;
+        perf_events.prefetch_allocation = allocate && allocation_prefetch;
         perf_events.fill_request = mem_req_valid && mem_req_ready;
         perf_events.fill_beat = mem_rsp_valid && mem_rsp_ready;
         perf_events.fill_error = perf_events.fill_beat && mem_rsp.error;
@@ -660,6 +644,10 @@ module sst1_texture_cache #(
         perf_events.mshr_occupancy = mshr_occupancy;
     end
 
+    always_ff @(posedge clk)
+        if (cache_initializing) replacement_way[cache_init_index] <= '0;
+        else if (allocate)      replacement_way[allocation_index] <= allocation_way + 1'b1;
+
     always_ff @(posedge clk) begin
         if (!reset_n) begin
             cache_initializing <= 1'b1;
@@ -667,10 +655,6 @@ module sst1_texture_cache #(
             response_valid_reg <= 1'b0;
             response_error_reg <= 1'b0;
             response_id_reg <= '0;
-            for (reset_line = 0; reset_line < LINE_COUNT;
-                 reset_line = reset_line + 1) begin
-                replacement_way[reset_line] <= '0;
-            end
             wait_front_payload <= '0;
             wait_prefetch_payload <= '0;
             wait_front_served <= 1'b0;
@@ -763,7 +747,7 @@ module sst1_texture_cache #(
                 (prefetch_resident || prefetch_active || !prefetch_in_range))
                 prefetch_valid <= 1'b0;
 
-            if (allocation_found && free_mshr_found) begin
+            if (allocate) begin
                 mshr_valid[free_mshr] <= 1'b1;
                 mshr_issued[free_mshr] <= 1'b0;
                 mshr_error[free_mshr] <= 1'b0;
@@ -771,7 +755,6 @@ module sst1_texture_cache #(
                 mshr_line[free_mshr] <=
                     {allocation_line[21:LINE_BITS], {LINE_BITS{1'b0}}};
                 mshr_way[free_mshr] <= allocation_way;
-                replacement_way[allocation_index] <= allocation_way + 1'b1;
                 if (allocation_prefetch)
                     prefetch_valid <= 1'b0;
                 else begin

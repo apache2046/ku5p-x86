@@ -458,7 +458,10 @@ module sst1_fbi #(
         back_base = displayed_buffer[0] ? 24'd0 : buffer_size;
         aux_base = buffer_size << 1;
         draw_base = work.fbz_mode[15:14] == 2'd1 ? back_base : front_base;
-        need_color_read = work.alpha_mode[4];
+        // (ku5p-x86) Not for a blend that does not look at it: destination factor 0 and a source factor that is not the destination's colour. Unreal draws
+        // its first pass that way (one, zero).
+        need_color_read = work.alpha_mode[4] &&
+                          !(work.alpha_mode[15:12] == 4'd0 && !(work.alpha_mode[11:8] inside {4'd2, 4'd6}));
         need_aux_read = work.fbz_mode[4] ||
                         (work.alpha_mode[4] && work.fbz_mode[18]);
         stream_textured = work.fbz_color_path[27];
