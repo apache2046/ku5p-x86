@@ -120,12 +120,14 @@ static void random_ops(uint64_t seed, int n) {
   // a large texture in large steps, nothing but the texture is drawn: its lines push each other out of the cache; texels are changed between two triangles
   auto storm = [&]() {
     uint32_t L = rnd() % 3 ? 0 : rnd() % 4, dim = 256 >> L; wr(0x110, 0x200 | (rnd() % 2 ? 0x4000 : 0)); wr(0x10c, 0); wr(0x108, 0); wr(0x104, 0x08000001);
-    wr(0x300, (rnd() % 3 ? 10u : 0u) << 8 | (rnd() & 6) | 1u << 12 | 1u << 18 | 1u << 21 | 1u << 27); wr(0x304, L * 4 | L * 4 << 6); wr(0x30c, rnd() & 0x3FFF);
-    for (int t = 0, m = 2 + rnd() % 5; t < m; t++) {
-      if (t == 0 || rnd() % 2) { int g = rnd() % 2 ? 40 : 3; wr(0x34, rnd() & 0x3FFFFFF); wr(0x38, rnd() & 0x3FFFFFF); for (int a : {0x54, 0x58, 0x74, 0x78}) wr(a, rr(-g, g) * 262144 + rr(-100000, 100000)); }
-      if (t == 0 || rnd() % 2) { int X = rnd() % 400, Y = rnd() % 300; wr(0x08, X * 16); wr(0x0c, Y * 16); wr(0x10, (X + 40 + rnd() % 190) * 16); wr(0x14, (Y + rnd() % 20) * 16); wr(0x18, (X + rnd() % 40) * 16); wr(0x1c, (Y + 30 + rnd() % 140) * 16); }
+    wr(0x300, (rnd() % 3 ? 10u : 0u) << 8 | (rnd() & 6) | 1u << 12 | 1u << 18 | 1u << 21 | 1u << 27); bool mip = rnd() % 2; int X1 = 8 + rnd() % 580, Y1 = 8 + rnd() % 430; if (mip && rnd() % 4) wr(0x10c, 0x4110 | (rnd() % 2 ? 0x400 : 0)); wr(0x304, L * 4 | (mip ? 32 : L * 4) << 6); wr(0x30c, rnd() & 0x3FFF);            // (mip: the gradients choose the size)
+    for (int t = 0, m = mip ? 4 + rnd() % 12 : 2 + rnd() % 5; t < m; t++) {
+      if (t == 0 || mip || rnd() % 2) { int g = 1 << rnd() % 6; wr(0x34, rnd() & 0x3FFFFFF); wr(0x38, rnd() & 0x3FFFFFF); for (int a : {0x54, 0x58, 0x74, 0x78}) wr(a, rr(-g, g) * 262144 + rr(-100000, 100000)); }
+      if (mip) { int X = X1 + rr(-4, 4), Y = Y1 + rr(-4, 4);                                        // (over each other and blended: the last pixel of one waits while the next one begins)
+        wr(0x08, X * 16); wr(0x0c, Y * 16); wr(0x10, (X + 2 + rnd() % 12) * 16); wr(0x14, (Y + rnd() % 3) * 16); wr(0x18, (X + rnd() % 3) * 16); wr(0x1c, (Y + 2 + rnd() % 20) * 16); }
+      else if (t == 0 || rnd() % 2) { int X = rnd() % 400, Y = rnd() % 300; wr(0x08, X * 16); wr(0x0c, Y * 16); wr(0x10, (X + 40 + rnd() % 190) * 16); wr(0x14, (Y + rnd() % 20) * 16); wr(0x18, (X + rnd() % 40) * 16); wr(0x1c, (Y + 30 + rnd() % 140) * 16); }
       wr(0x80, 0);
-      if (rnd() % 2) { uint32_t t0 = rnd() % dim, words = dim / 4; for (int j = 0; j < 96; j++) wr(0x800000 | L << 17 | ((t0 + j / 8) % dim) << 9 | (rnd() % words) << 2, rnd()); wr(0x80, 0); }
+      if (rnd() % (mip ? 12 : 2) == 0) { uint32_t t0 = rnd() % dim, words = dim / 4; for (int j = 0; j < 96; j++) wr(0x800000 | L << 17 | ((t0 + j / 8) % dim) << 9 | (rnd() % words) << 2, rnd()); wr(0x80, 0); }
     }
   };
   for (int i = 0; i < n; i++) {

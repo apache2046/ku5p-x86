@@ -3627,6 +3627,31 @@
     "soc/vendor/zsst/fbi/sst1_fbi.sv",
     "        texture_sample.dsdx = stream_dsdx;",
     "        texture_sample.dsdx = work.triangle_parameters[19];"
+   ],
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "        texture_sample.dtdx = stream_dtdx;",
+    "        texture_sample.dtdx = work.triangle_parameters[20];"
+   ],
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "        texture_sample.dsdy = stream_dsdy;",
+    "        texture_sample.dsdy = work.triangle_parameters[27];"
+   ],
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "        texture_sample.dtdy = stream_dtdy;",
+    "        texture_sample.dtdy = work.triangle_parameters[28];"
+   ],
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "        texture_sample.dwdx = stream_dwdx;",
+    "        texture_sample.dwdx = tmu_w_parameter(work, 1);"
+   ],
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "        texture_sample.dwdy = stream_dwdy;",
+    "        texture_sample.dwdy = tmu_w_parameter(work, 2);"
    ]
   ]
  },
