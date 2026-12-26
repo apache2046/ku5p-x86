@@ -18,7 +18,7 @@
 games_d（泰伯利亚之日、虚幻竞技场）、apps（应用程序），
 第一次用时克隆一份 my_<名字>.img 给你，不动原来的。桌面上每个能跑的游戏有一个图标，双击启动。
 --fresh：重新克隆一份干净的盘（例如旧的盘还没有图标）；你原来的那份改名为 *_old，不删除。"""
-import json, os, subprocess, sys, time, urllib.error, urllib.request
+import json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
 W = os.path.dirname(os.path.realpath(__file__)); sys.path.insert(0, W + '/tools/lab')
 from labpath import LAB, PY
 B = LAB + '/board'; IMG = B + '/img/win98.img'; UVC = W + '/.build/bin/uvcrgb'; APP = W + '/.build/KU5View.app'; PORT = 8652
@@ -53,6 +53,12 @@ def cd(o=None):
     except OSError: sys.exit('服务没有在运行（先 ./ku5 start --cd …）')
 
 
+def icons(img):
+    """number of shortcuts on the desktop of Windows in this image (the file as it was cloned, without what was changed later)"""
+    r = subprocess.run(['mdir', '-b', '-i', img + '@@32256', '::/WINDOWS/Desktop'], capture_output=True, text=True, env=dict(os.environ, MTOOLS_SKIP_CHECK='1')) if shutil.which('mdir') else None
+    return sum(l.lower().endswith('.lnk') for l in r.stdout.split('\n')) if r else 0
+
+
 def clone(name, img, fresh):
     """img = your own copy of the disk <name>, with the icons on the desktop if that version is there"""
     src = next((x for x in (f'{B}/img/desk_{name}.img', f'{B}/img/{name}.img') if os.path.exists(x)), None)
@@ -64,7 +70,7 @@ def clone(name, img, fresh):
             if os.path.exists(img[:-4] + e): os.rename(img[:-4] + e, f'{img[:-4]}_old{n}{e}')
         print(f'原来的盘改名为 {img[:-4]}_old{n}.img')
     if not os.path.exists(img): subprocess.run(['cp', '-c', src, img], check=True)
-    elif os.path.basename(src).startswith('desk_') and os.path.getmtime(img) < os.path.getmtime(src): print('提示：这份盘是图标做好之前克隆的，桌面上可能没有游戏图标；要新的一份：./ku5 start --fresh')
+    elif os.path.basename(src).startswith('desk_') and icons(img) < icons(src): print('提示：这份盘是图标做好之前克隆的，桌面上可能没有游戏图标；要新的一份：./ku5 start --fresh')
 
 
 def bitfile(v):
