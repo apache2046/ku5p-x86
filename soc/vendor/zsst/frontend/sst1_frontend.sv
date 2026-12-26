@@ -274,10 +274,13 @@ module sst1_frontend (
                              zsst1_reg_chip_mask(fifo_pop_entry.register_address)) != 0);
     assign pop_allowed = !fifo_pop_entry.sync_required ||
                          (pipeline_idle && !render_cmd_valid);
+    // (ku5p-x86) Pixels of the host, texels and tables do not overtake a command that the engine has not taken yet: both would be seen at the moment it gets
+    // idle, and the triangle was lost, or drawn with the new texel. (zSST kept most of them back by chance: it looked up the lower address bits of these
+    // writes in the table of the registers that wait.)
     assign fifo_pop_ready = fifo_pop_valid && pop_allowed &&
                             (!popped_command || !render_cmd_valid || render_cmd_ready) &&
-                            (!popped_lfb || lfb_cmd_ready) &&
-                            (!(popped_texture || popped_texture_table) || texture_cmd_ready);
+                            (!popped_lfb || (lfb_cmd_ready && !render_cmd_valid)) &&
+                            (!(popped_texture || popped_texture_table) || (texture_cmd_ready && !render_cmd_valid));
     assign pop_fire = fifo_pop_valid && fifo_pop_ready;
     assign render_capture = pop_fire && popped_command && selected_chip;
     assign render_capture_enable = {RENDER_STATE_CHUNKS+1{render_capture}};
@@ -358,7 +361,7 @@ module sst1_frontend (
     assign lfb_read_rsp_ready = !host_rsp_valid || host_rsp_ready;
 
     always_comb begin
-        lfb_cmd_valid = (fifo_pop_valid && popped_lfb && pop_allowed) ||
+        lfb_cmd_valid = (fifo_pop_valid && popped_lfb && pop_allowed && !render_cmd_valid) ||
                         lfb_read_request;
         lfb_cmd = '0;
         lfb_cmd.transaction_id = lfb_read_request ? transaction_id :
@@ -373,7 +376,7 @@ module sst1_frontend (
     end
 
     always_comb begin
-        texture_cmd_valid = fifo_pop_valid && pop_allowed &&
+        texture_cmd_valid = fifo_pop_valid && pop_allowed && !render_cmd_valid &&
                             (popped_texture || (popped_texture_table && selected_chip));
         texture_cmd = '0;
         texture_cmd.transaction_id = fifo_pop_entry.transaction_id;

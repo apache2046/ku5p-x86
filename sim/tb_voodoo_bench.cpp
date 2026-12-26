@@ -3,6 +3,7 @@
 // 250 MHz) and a model of the DDR4: a read command every 2 clocks of ui_clk, a write every 3, data after 30 .. 36 clocks in order, refresh.
 //   tb_voodoo_bench quad <w> <h> <n> [flags]     n cells of w x h dots, 2 triangles each; flags: t textured, m mip-mapped, z depth, b a second pass that multiplies (light map), s small state change per cell
 //   tb_voodoo_bench fill                         one fast fill of 640 x 480, colour and depth
+//   tb_voodoo_bench order                        a triangle and something directly behind it that must not overtake it
 //   tb_voodoo_bench random <seed> <n>             n random operations: states, triangles of all kinds, fills, writes of the frame buffer and of textures; only checksums (two versions must agree)
 //   tb_voodoo_bench trace <file.vdt> <textures> <out | -> [think] [frames]   a recorded command stream of a game (.build/lab/voodoo/trace): each frame <out>_<n>.ppm and .raw, checksums;
 //                                                think 0: the chip alone, idle between the frames; think > 0: the CPU needs that many clocks of the bus between two writes, the frames follow each other as in the game
@@ -125,8 +126,8 @@ static void random_ops(uint64_t seed, int n) {
       for (int j = 0; j < 24; j++) if (i == 0 || rnd() % 3) { int g = j >= 8; uint32_t v; switch (j % 8) { case 0: case 1: case 2: case 4: v = g ? rr(-3000, 3000) : rnd() & 0xFFFFF; break; case 3: v = g ? rr(-60000, 60000) : rnd() & 0xFFFFFFF; break; case 7: v = g ? rr(-400000, 400000) : 0x1000000 + rnd() % 0x3F000000; break; default: v = g ? rr(-600000, 600000) : rr(-60000000, 60000000); } wr(0x20 + 4 * j, v); }
       int64_t ar = (int64_t)(x[1] - x[0]) * (y[2] - y[0]) - (int64_t)(x[2] - x[0]) * (y[1] - y[0]); uint32_t sg = ar < 0 ? 0x80000000u : 0; if (rnd() % 16 == 0) sg ^= 0x80000000u; wr(0x80, sg);
     } else if (k < 92) wr(0x124, 0);
-    else if (k < 95) { static const int lf[] = {0, 1, 2, 4, 5, 12, 13, 14, 15}; wr(0x114, lf[rnd() % 9] | (rnd() & 0x3FF0 & ~0x20u)); for (int j = 0; j < 12; j++) wr(0x400000 | (rnd() % 480) << 11 | (rnd() % 320) << 2, rnd(), rnd() % 4 ? 15 : rnd() % 2 ? 3 : 12); }
-    else if (k < 98) { uint32_t b = rnd() & 0x1FF000; for (int j = 0; j < 40; j++) wr(0x800000 | b | (uint32_t)j << 2, rnd()); }
+    else if (k < 95) { static const int lf[] = {0, 1, 2, 4, 5, 12, 13, 14, 15}; uint32_t lm = lf[rnd() % 9] | (rnd() & 0x3FF0 & ~0x20u); if (rnd() % 3 == 0) wr(0x114, lm); for (int j = 0; j < 12; j++) wr(0x400000 | (rnd() % 480) << 11 | (rnd() % 320) << 2, rnd(), rnd() % 4 ? 15 : rnd() % 2 ? 3 : 12); }
+    else if (k < 98) { uint32_t b = rnd() % 2 ? rnd() & 0x1FF000 : rnd() & 0x1FFFFC; for (int j = 0; j < 40; j++) wr(0x800000 | b | (uint32_t)j << 2, rnd()); }
     else if (k < 99) wr(0x128, 0); else wr(0x120, 0);
     if (step_by_step) { std::string o; for (auto& w : q) { char b[40]; snprintf(b, 40, " %x=%x", w.a, w.v); o += b; } drain(); printf("op %d kind %u %08x %08x %08x %08x", i, k, crc(0, 0x96000), crc(0x96000, 0x96000), crc(0x12C000, 0x96000), crc(0x1C2000, SIZE - 0x1C2000)); printf("%s\n", o.c_str()); if (i == stop_at) { FILE* o = fopen(argdump, "wb"); fwrite(&mem[0], 1, SIZE, o); fclose(o); exit(0); } }
     if (q.size() > 3000) while (q.size() > 200) step();
@@ -152,8 +153,24 @@ static void trace(const char* file, const char* tex, const std::string& out, int
   if (texlog) { fclose(texlog); texlog = nullptr; }
   if (cpu) { uint32_t w = v.n - v.init - v.state; double alone = w * (double)(cpu + 12) * 3.042e-6 * most / v.nframes / n; drain(); printf("%u frames, %.2f ms a frame (the CPU alone: about %.2f ms)\n", n, (n_g - first) * 1e-5 / n, alone); report("all frames"); }
 }
+// a triangle and, directly behind it, something else that must not overtake it: a write of the frame buffer by the host, a texel, a palette entry, a register
+static int order() {
+  int bad = 0; auto px = [&](int x, int y) { uint16_t p; memcpy(&p, &mem[0x96000 + y * 1280 + x * 2], 2); return p; };
+  for (int k = 0; k < 40; k++) {
+    int kind = k % 5, y = 8 + k * 11, gap = k / 5 % 4; const char* N[] = {"write of the frame buffer", "texel", "palette entry", "colour register", "fast fill below"}; const uint32_t tb = (uint32_t)(k + 1) * 0x10000; for (int i = 0; i < 65536; i += 2) { uint16_t t = kind == 2 ? 0x0505 : 0x07E0; memcpy(&mem[TX + tb + i], &t, 2); }
+    wr(0x11c, 480); wr(0x110, 0x4200); wr(0x10c, 0); wr(0x300, (kind == 2 ? 5u : 10u) << 8 | 1 << 12 | 1 << 18 | 1 << 21 | 1 << 27); wr(0x304, 0); wr(0x30c, tb >> 3); wr(0x104, kind >= 3 ? 2 : 0x08000005); wr(0x148, 0x00FF00); wr(0x114, 0x10);
+    if (kind == 2) for (int i = 0; i < 256; i++) wr(0x334 + 4 * (i & 1), 0x80000000u | (uint32_t)(i >> 1) << 24 | 0x00FF00);
+    drain(); par(100, y, 180, y, 100, y + 8, 0, 0, 0, 0);
+    for (int g = 0; g < gap; g++) wr(0x134, g);
+    switch (kind) { case 0: wr(0x400000 | (uint32_t)y << 11 | 300 << 1, 0xF800F800); break; case 1: wr(0x800000, 0xF800F800); break; case 2: wr(0x334 + 4 * (5 & 1), 0x80000000u | (uint32_t)(5 >> 1) << 24 | 0xFF0000); break; case 3: wr(0x148, 0xFF0000); break; default: wr(0x11c, (uint32_t)(y + 9) << 16 | (y + 10)); wr(0x148, 0xFF0000); wr(0x124, 0); }
+    drain(); int n = 0, wrong = 0; for (int j = 0; j < 8; j++) for (int x = 100; x < 180; x++) { uint16_t p = px(x, y + j); if (p == 0x07E0) n++; else if (p) wrong++; }
+    if (n < 280 || wrong) { bad++; printf("a triangle, %d registers, then a %s: %d pixels right, %d wrong (%04x)\n", gap, N[kind], n, wrong, px(102, y + 2)); }
+  }
+  printf("%s: %d of 40 cases in the wrong order\n", bad ? "FAIL" : "PASS", bad); return bad != 0;
+}
 int main(int argc, char** argv) {
   std::string m = argc > 1 ? argv[1] : "", F = argc > 5 ? argv[5] : "tz"; if (m == "") { printf("see the head of tb_voodoo_bench.cpp\n"); return 2; } begin();
+  if (m == "order") return order();
   if (m == "fill") { wr(0x110, 0x600 | 0x4000); wr(0x130, 0x1234); wr(0x148, 0x00FF00); S = Stat(); wr(0x124, 0); drain(); report("fast fill"); }
   else if (m == "quad") { scene(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), F); drain(); char n[80]; snprintf(n, 80, "quads %sx%s, %s of them, %s", argv[2], argv[3], argv[4], F.c_str()); report(n); if (argc > 6) ppm(argv[6], 0x96000, 640, 480, 1280); }
   else if (m == "trace") { trace(argv[2], argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 0, argc > 6 ? atoi(argv[6]) : 99); return 0; }

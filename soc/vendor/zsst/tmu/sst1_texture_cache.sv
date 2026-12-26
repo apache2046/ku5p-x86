@@ -33,13 +33,13 @@ endmodule
 // (ku5p-x86) 32 KB instead of 8, and the set is the line number folded once: a texture lies row after row, so with the plain number a walk along T met only
 // every fourth set or fewer and read each line again for each pixel (measured in frames of Unreal and Unreal Tournament: 6 .. 18 bytes read for a sample, now
 // 0.8 .. 1.8). At most two of the four lines of a bilinear sample share a set: tried for every base, width, height and texel size.
+// Without the prefetch of zSST and without its second look at the waiting lookups: neither made any of the recorded frames faster, both cost tag ports.
 // The tag of a line that is replaced is cleared at once, so nothing has to look at the fills under way to know what is resident.
 module sst1_texture_cache #(
     parameter integer INDEX_BITS = 8,
     parameter integer LINE_BITS = 6,
     parameter integer MSHR_COUNT = 8,
-    parameter integer WAIT_COUNT = 64,
-    parameter integer PREFETCH_DISTANCE_LINES = 2
+    parameter integer WAIT_COUNT = 64
 ) (
     input  logic                    clk,
     input  logic                    reset_n,
@@ -82,9 +82,7 @@ module sst1_texture_cache #(
     localparam integer WAY_BITS = $clog2(WAY_COUNT);
     localparam integer TAG_LIVE_BASE = 0;
     localparam integer TAG_HEAD_BASE = 4;
-    localparam integer TAG_WAIT_PREFETCH_BASE = 8;
-    localparam integer TAG_PREFETCH_LINE = 12;
-    localparam integer TAG_LOOKUP_COUNT = 13;
+    localparam integer TAG_LOOKUP_COUNT = 8;
 
     (* ram_style = "distributed" *) logic [WAY_BITS-1:0] replacement_way [0:LINE_COUNT-1];
     logic [INDEX_BITS-1:0] tag_lookup_address [0:TAG_LOOKUP_COUNT-1];
@@ -110,23 +108,13 @@ module sst1_texture_cache #(
     logic [3:0] wait_front_mask;
     logic [21:0] wait_front_address [0:3];
     logic [7:0] wait_front_id;
-    logic wait_front_served;
-    logic wait_prefetch_error;
-    logic [3:0] wait_prefetch_mask;
-    logic [21:0] wait_prefetch_address [0:3];
-    logic [7:0] wait_prefetch_id;
-    logic wait_prefetch_served;
     logic [WAIT_BITS-1:0] wait_head, wait_tail;
     logic [WAIT_BITS:0] wait_count;
     logic [3:0] head_hit;
     logic [WAY_BITS-1:0] head_way [0:3];
     logic [WAY_BITS:0] head_lookup [0:3];
     logic head_all_hit, head_line_error;
-    logic [3:0] prefetch_hit;
-    logic [WAY_BITS-1:0] prefetch_way [0:3];
-    logic [WAY_BITS:0] wait_prefetch_lookup [0:3];
-    logic prefetch_all_hit, prefetch_line_error;
-    logic wait_push, wait_pop, wait_drop_served;
+    logic wait_push, wait_pop;
 
     logic mshr_valid [0:MSHR_COUNT-1];
     logic mshr_issued [0:MSHR_COUNT-1];
@@ -148,20 +136,13 @@ module sst1_texture_cache #(
     logic allocation_found;
     logic [21:0] allocation_line;
     logic allocation_line_active;
-    logic allocation_prefetch;
     logic demand_allocation_found;
     logic [21:0] demand_allocation_line;
     logic live_allocation_found;
     logic [21:0] live_allocation_line;
     logic live_line_active;
-    logic prefetch_valid;
-    logic [21:0] prefetch_line;
-    logic [WAY_BITS:0] prefetch_line_lookup;
-    logic prefetch_resident, prefetch_active, prefetch_index_busy;
-    logic prefetch_in_range;
     logic response_slot_ready;
-    logic schedule_live, schedule_replay, schedule_replay_head;
-    logic schedule_replay_prefetch;
+    logic schedule_live, schedule_replay;
     logic scheduled_error;
     logic [7:0] scheduled_id;
     logic [21:0] scheduled_address [0:3];
@@ -261,14 +242,8 @@ module sst1_texture_cache #(
                 set_of(lookup_address[tag_request_port]);
             assign tag_lookup_address[TAG_HEAD_BASE + tag_request_port] =
                 set_of(wait_front_address[tag_request_port]);
-            assign tag_lookup_address[TAG_WAIT_PREFETCH_BASE +
-                                      tag_request_port] =
-                set_of(wait_prefetch_address[tag_request_port]);
         end
     endgenerate
-
-    assign tag_lookup_address[TAG_PREFETCH_LINE] =
-        set_of(prefetch_line);
 
     always_comb
         for (busy_mshr = 0; busy_mshr < MSHR_COUNT; busy_mshr = busy_mshr + 1)
@@ -281,13 +256,6 @@ module sst1_texture_cache #(
     assign wait_front_address[2] = wait_front_payload[77:56];
     assign wait_front_address[3] = wait_front_payload[99:78];
     assign wait_front_error = wait_front_payload[100];
-    assign wait_prefetch_id = wait_prefetch_payload[7:0];
-    assign wait_prefetch_mask = wait_prefetch_payload[11:8];
-    assign wait_prefetch_address[0] = wait_prefetch_payload[33:12];
-    assign wait_prefetch_address[1] = wait_prefetch_payload[55:34];
-    assign wait_prefetch_address[2] = wait_prefetch_payload[77:56];
-    assign wait_prefetch_address[3] = wait_prefetch_payload[99:78];
-    assign wait_prefetch_error = wait_prefetch_payload[100];
 
     generate
         genvar ram_port;
@@ -327,8 +295,6 @@ module sst1_texture_cache #(
         any_wait = wait_count != 0;
         head_all_hit = 1'b1;
         head_line_error = 1'b0;
-        prefetch_all_hit = wait_count >= 2;
-        prefetch_line_error = 1'b0;
         for (comb_port = 0; comb_port < 4; comb_port = comb_port + 1) begin
             head_lookup[comb_port] =
                 address_lookup(
@@ -349,26 +315,6 @@ module sst1_texture_cache #(
                     mshr_line[comb_mshr][21:LINE_BITS] ==
                     wait_front_address[comb_port][21:LINE_BITS])
                     head_line_error = 1'b1;
-            wait_prefetch_lookup[comb_port] =
-                address_lookup(
-                    tag_lookup_data[TAG_WAIT_PREFETCH_BASE + comb_port][0],
-                    tag_lookup_data[TAG_WAIT_PREFETCH_BASE + comb_port][1],
-                    wait_prefetch_address[comb_port]);
-            prefetch_hit[comb_port] =
-                wait_count >= 2 &&
-                (!wait_prefetch_mask[comb_port] ||
-                 wait_prefetch_lookup[comb_port][WAY_BITS]);
-            prefetch_way[comb_port] =
-                wait_prefetch_lookup[comb_port][WAY_BITS-1:0];
-            prefetch_all_hit = prefetch_all_hit && prefetch_hit[comb_port];
-            for (comb_mshr = 0; comb_mshr < MSHR_COUNT;
-                 comb_mshr = comb_mshr + 1)
-                if (wait_count >= 2 && mshr_valid[comb_mshr] &&
-                    mshr_error[comb_mshr] &&
-                    wait_prefetch_mask[comb_port] &&
-                    mshr_line[comb_mshr][21:LINE_BITS] ==
-                    wait_prefetch_address[comb_port][21:LINE_BITS])
-                    prefetch_line_error = 1'b1;
         end
 
         free_mshr_found = 1'b0;
@@ -446,54 +392,10 @@ module sst1_texture_cache #(
             end
         end
 
-        prefetch_line_lookup = address_lookup(
-            tag_lookup_data[TAG_PREFETCH_LINE][0],
-            tag_lookup_data[TAG_PREFETCH_LINE][1], prefetch_line);
-        prefetch_resident = prefetch_line_lookup[WAY_BITS];
-        prefetch_active = 1'b0;
-        prefetch_index_busy = 1'b0;
-        for (comb_mshr = 0; comb_mshr < MSHR_COUNT; comb_mshr = comb_mshr + 1) begin
-            if (mshr_valid[comb_mshr] &&
-                mshr_line[comb_mshr][21:LINE_BITS] ==
-                prefetch_line[21:LINE_BITS])
-                prefetch_active = 1'b1;
-            if (mshr_valid[comb_mshr] &&
-                mshr_set[comb_mshr] == set_of(prefetch_line))
-                prefetch_index_busy = 1'b1;
-        end
-        prefetch_in_range =
-            ({2'd0, prefetch_line[21:LINE_BITS], {LINE_BITS{1'b0}}} +
-             LINE_BYTES <= memory_size);
-
-        // A demand allocation seeds a one-line lookahead. Prefer that
-        // lookahead on the following cycle, then return to demand work. This
-        // converts coherent scanlines from demand/replay traffic to resident
-        // hits without changing the visible result order.
-        allocation_prefetch = !demand_allocation_found &&
-                              !live_allocation_found &&
-                              PREFETCH_DISTANCE_LINES != 0 &&
-                              prefetch_valid && !prefetch_resident &&
-                              !prefetch_active && !prefetch_index_busy &&
-                              prefetch_in_range;
-        allocation_found = demand_allocation_found || live_allocation_found ||
-                           allocation_prefetch;
+        allocation_found = demand_allocation_found || live_allocation_found;
         response_slot_ready = !response_valid_reg || response_ready;
-        schedule_replay_head = !cache_initializing && response_slot_ready && any_wait &&
-                               !wait_front_served &&
-                               (wait_front_error || head_line_error ||
-                                head_all_hit);
-        // The second parked lookup may bypass a blocked head. Result IDs are
-        // retired in order by the TMU ROB, so this small ready window removes
-        // common line-boundary head-of-line stalls without an associative
-        // 64-entry payload mux on the cache critical path.
-        schedule_replay_prefetch = response_slot_ready && !schedule_replay_head &&
-                                   !wait_front_served &&
-                                   wait_count >= 2 &&
-                                   !wait_prefetch_served &&
-                                   (wait_prefetch_error ||
-                                    prefetch_line_error ||
-                                    prefetch_all_hit);
-        schedule_replay = schedule_replay_head || schedule_replay_prefetch;
+        schedule_replay = !cache_initializing && response_slot_ready && any_wait &&
+                          (wait_front_error || head_line_error || head_all_hit);
         schedule_live = !cache_initializing && response_slot_ready && !schedule_replay &&
                         lookup_valid && live_all_hit;
         lookup_ready = !cache_initializing &&
@@ -501,12 +403,7 @@ module sst1_texture_cache #(
                             (response_slot_ready && !schedule_replay) :
                             wait_count < WAIT_COUNT);
         wait_push = lookup_valid && lookup_ready && !live_all_hit;
-        // A ready second entry may complete before the blocked head.  Mark it
-        // served in place and discard it when it naturally reaches the head;
-        // the backing store consequently remains a conventional one-read,
-        // one-write FIFO that Vivado can map to distributed RAM.
-        wait_drop_served = any_wait && wait_front_served;
-        wait_pop = schedule_replay_head || wait_drop_served;
+        wait_pop = schedule_replay;
 
         scheduled_error = 1'b0;
         scheduled_id = lookup_id;
@@ -514,20 +411,12 @@ module sst1_texture_cache #(
             scheduled_address[comb_port] = lookup_address[comb_port];
             scheduled_way[comb_port] = live_way[comb_port];
         end
-        if (schedule_replay_head) begin
+        if (schedule_replay) begin
             scheduled_error = wait_front_error || head_line_error;
             scheduled_id = wait_front_id;
             for (comb_port = 0; comb_port < 4; comb_port = comb_port + 1) begin
                 scheduled_address[comb_port] = wait_front_address[comb_port];
                 scheduled_way[comb_port] = head_way[comb_port];
-            end
-        end else if (schedule_replay_prefetch) begin
-            scheduled_error = wait_prefetch_error || prefetch_line_error;
-            scheduled_id = wait_prefetch_id;
-            for (comb_port = 0; comb_port < 4; comb_port = comb_port + 1) begin
-                scheduled_address[comb_port] =
-                    wait_prefetch_address[comb_port];
-                scheduled_way[comb_port] = prefetch_way[comb_port];
             end
         end
 
@@ -572,9 +461,7 @@ module sst1_texture_cache #(
     end
 
     always_comb begin
-        allocation_line = demand_allocation_found ? demand_allocation_line :
-                          live_allocation_found ? live_allocation_line :
-                                                  prefetch_line;
+        allocation_line = demand_allocation_found ? demand_allocation_line : live_allocation_line;
         allocation_index = set_of(allocation_line);
     end
 
@@ -634,8 +521,7 @@ module sst1_texture_cache #(
         perf_events.hit = perf_events.lookup && live_all_hit;
         perf_events.miss = perf_events.lookup && !live_all_hit;
         perf_events.replay = schedule_replay;
-        perf_events.demand_allocation = allocate && !allocation_prefetch;
-        perf_events.prefetch_allocation = allocate && allocation_prefetch;
+        perf_events.demand_allocation = allocate;
         perf_events.fill_request = mem_req_valid && mem_req_ready;
         perf_events.fill_beat = mem_rsp_valid && mem_rsp_ready;
         perf_events.fill_error = perf_events.fill_beat && mem_rsp.error;
@@ -657,8 +543,6 @@ module sst1_texture_cache #(
             response_id_reg <= '0;
             wait_front_payload <= '0;
             wait_prefetch_payload <= '0;
-            wait_front_served <= 1'b0;
-            wait_prefetch_served <= 1'b0;
             wait_head <= '0;
             wait_tail <= '0;
             wait_count <= '0;
@@ -669,8 +553,6 @@ module sst1_texture_cache #(
                 mshr_beat[reset_mshr] <= '0;
                 mshr_way[reset_mshr] <= '0;
             end
-            prefetch_valid <= 1'b0;
-            prefetch_line <= '0;
         end else begin
             if (cache_initializing) begin
                 if (cache_init_index == INDEX_BITS'(LINE_COUNT-1))
@@ -690,51 +572,36 @@ module sst1_texture_cache #(
                     response_byte_offset[seq_port] <= scheduled_address[seq_port][3:0];
             end
 
-            if (schedule_replay_prefetch)
-                wait_prefetch_served <= 1'b1;
-
             case ({wait_push, wait_pop})
                 2'b10: begin
                     wait_count <= wait_count + 1'b1;
-                    if (wait_count == 0) begin
+                    if (wait_count == 0)
                         wait_front_payload <= wait_push_payload;
-                        wait_front_served <= 1'b0;
-                    end else if (wait_count == 1) begin
+                    else if (wait_count == 1)
                         wait_prefetch_payload <= wait_push_payload;
-                        wait_prefetch_served <= 1'b0;
-                    end else begin
+                    else begin
                         wait_memory[wait_tail] <= wait_push_payload;
                         wait_tail <= wait_tail + 1'b1;
                     end
                 end
                 2'b01: begin
                     wait_count <= wait_count - 1'b1;
-                    if (wait_count >= 2) begin
+                    if (wait_count >= 2)
                         wait_front_payload <= wait_prefetch_payload;
-                        wait_front_served <= wait_prefetch_served;
-                    end else
-                        wait_front_served <= 1'b0;
                     if (wait_count >= 3) begin
                         wait_prefetch_payload <= wait_memory[wait_head];
-                        wait_prefetch_served <= 1'b0;
                         wait_head <= wait_head + 1'b1;
-                    end else
-                        wait_prefetch_served <= 1'b0;
+                    end
                 end
                 2'b11: begin
-                    if (wait_count == 1) begin
+                    if (wait_count == 1)
                         wait_front_payload <= wait_push_payload;
-                        wait_front_served <= 1'b0;
-                    end else if (wait_count == 2) begin
+                    else if (wait_count == 2) begin
                         wait_front_payload <= wait_prefetch_payload;
-                        wait_front_served <= wait_prefetch_served;
                         wait_prefetch_payload <= wait_push_payload;
-                        wait_prefetch_served <= 1'b0;
                     end else begin
                         wait_front_payload <= wait_prefetch_payload;
-                        wait_front_served <= wait_prefetch_served;
                         wait_prefetch_payload <= wait_memory[wait_head];
-                        wait_prefetch_served <= 1'b0;
                         wait_memory[wait_tail] <= wait_push_payload;
                         wait_head <= wait_head + 1'b1;
                         wait_tail <= wait_tail + 1'b1;
@@ -742,10 +609,6 @@ module sst1_texture_cache #(
                 end
                 default: begin end
             endcase
-
-            if (prefetch_valid &&
-                (prefetch_resident || prefetch_active || !prefetch_in_range))
-                prefetch_valid <= 1'b0;
 
             if (allocate) begin
                 mshr_valid[free_mshr] <= 1'b1;
@@ -755,15 +618,6 @@ module sst1_texture_cache #(
                 mshr_line[free_mshr] <=
                     {allocation_line[21:LINE_BITS], {LINE_BITS{1'b0}}};
                 mshr_way[free_mshr] <= allocation_way;
-                if (allocation_prefetch)
-                    prefetch_valid <= 1'b0;
-                else begin
-                    prefetch_valid <= PREFETCH_DISTANCE_LINES != 0;
-                    prefetch_line <=
-                        {allocation_line[21:LINE_BITS],
-                         {LINE_BITS{1'b0}}} +
-                        (PREFETCH_DISTANCE_LINES * LINE_BYTES);
-                end
             end
 
             if (mem_req_valid && mem_req_ready)

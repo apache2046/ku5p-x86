@@ -6,8 +6,7 @@
 // Cache requests and responses carry that entry ID, allowing resident hits to
 // run at one sample per clock while delayed misses remain correctly ordered.
 module sst1_tmu #(
-    parameter integer ROB_DEPTH = 64,
-    parameter integer CACHE_PREFETCH_DISTANCE_LINES = 2
+    parameter integer ROB_DEPTH = 64
 ) (
     input  logic                             clk,
     input  logic                             reset_n,
@@ -220,9 +219,7 @@ module sst1_tmu #(
                         !rob_address_error[issue_pointer] &&
                         cache_lookup_ready;
 
-    sst1_texture_cache #(
-        .PREFETCH_DISTANCE_LINES(CACHE_PREFETCH_DISTANCE_LINES)
-    ) cache (
+    sst1_texture_cache cache (
         .clk, .reset_n, .memory_enable, .memory_base, .memory_size,
         .lookup_valid(rob_valid[issue_pointer] &&
                       rob_front_ready[issue_pointer] &&
