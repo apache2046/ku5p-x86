@@ -117,11 +117,23 @@ static void random_ops(uint64_t seed, int n) {
     uint32_t a = rnd(); if (rnd() % 2) a &= ~1u; if (rnd() % 2) a &= ~0x10u; wr(0x10c, a); wr(0x108, rnd() % 3 ? 0 : rnd() & 0x3F); wr(0x104, rnd() % 4 ? 0x08000000 | (rnd() & 0x7FFFFFF) : rnd() & 0x7FFFFFF);
     wr(0x300, (rnd() & 0x3FFFF0DF) | (uint32_t)fm[rnd() % 13] << 8); uint32_t lo = rnd() % 33, hi = lo + rnd() % (33 - lo); tl = lo; wr(0x304, lo | hi << 6 | (rnd() % 64) << 12 | (rnd() % 4 ? 0 : (rnd() & 7) << 20)); wr(0x308, rnd() & 0x3FFFF); wr(0x30c, rnd() & 0x3FFFF);
   };
+  // a large texture in large steps, nothing but the texture is drawn: its lines push each other out of the cache; texels are changed between two triangles
+  auto storm = [&]() {
+    uint32_t L = rnd() % 3 ? 0 : rnd() % 4, dim = 256 >> L; wr(0x110, 0x200 | (rnd() % 2 ? 0x4000 : 0)); wr(0x10c, 0); wr(0x108, 0); wr(0x104, 0x08000001);
+    wr(0x300, (rnd() % 3 ? 10u : 0u) << 8 | (rnd() & 6) | 1u << 12 | 1u << 18 | 1u << 21 | 1u << 27); wr(0x304, L * 4 | L * 4 << 6); wr(0x30c, rnd() & 0x3FFF);
+    for (int t = 0, m = 2 + rnd() % 5; t < m; t++) {
+      if (t == 0 || rnd() % 2) { int g = rnd() % 2 ? 40 : 3; wr(0x34, rnd() & 0x3FFFFFF); wr(0x38, rnd() & 0x3FFFFFF); for (int a : {0x54, 0x58, 0x74, 0x78}) wr(a, rr(-g, g) * 262144 + rr(-100000, 100000)); }
+      if (t == 0 || rnd() % 2) { int X = rnd() % 400, Y = rnd() % 300; wr(0x08, X * 16); wr(0x0c, Y * 16); wr(0x10, (X + 40 + rnd() % 190) * 16); wr(0x14, (Y + rnd() % 20) * 16); wr(0x18, (X + rnd() % 40) * 16); wr(0x1c, (Y + 30 + rnd() % 140) * 16); }
+      wr(0x80, 0);
+      if (rnd() % 2) { uint32_t t0 = rnd() % dim, words = dim / 4; for (int j = 0; j < 96; j++) wr(0x800000 | L << 17 | ((t0 + j / 8) % dim) << 9 | (rnd() % words) << 2, rnd()); wr(0x80, 0); }
+    }
+  };
   for (int i = 0; i < n; i++) {
+    if (i && rnd() % 16 == 0) { storm(); state(); continue; }
     uint32_t k = rnd() % 100; if (i == 0 || k < 30) state();
     if (k < 90) {
       int X0 = clip ? -200 : 0, X1 = clip ? 900 : 639, Y0 = clip ? -200 : 0, Y1 = clip ? 700 : 479, s = rnd() % 5, w = s == 0 ? 600 : s == 1 ? 6 : s == 2 ? 40 : s == 3 ? 150 : 20; int32_t x[3], y[3];
-      const int run = rnd() % 2 ? 1 : 2 + rnd() % 20, how = rnd() % 8; if (run > 1) w = rnd() % 3 ? 2 + rnd() % 30 : 1 + rnd() % 3; int32_t x0[3], y0[3];                 // several in a row with one state, over each other: a strip, the same one again, one a little beside,
+      const int run = rnd() % 2 ? 1 : 2 + rnd() % 20, how = "01124567"[rnd() % 8] - 48, often = rnd() % 2 ? 12 : 3; if (run > 1) w = rnd() % 2 ? 2 + rnd() % 30 : 1 + rnd() % 3; int32_t x0[3], y0[3];                 // several in a row with one state, over each other: a strip, the same one again, one a little beside,
                                                                                                                        // or here and 32 k rows away in turns (they push each other out of the read caches)
       for (int t = 0; t < run; t++) {
       if (t && rnd() % 6 == 0) { static const int one[] = {0x12c, 0x130, 0x134, 0x144, 0x148, 0x108, 0x10c, 0x300, 0x304, 0x308, 0x30c, 0x104, 0x160, 0x334}; int o = one[rnd() % 14]; uint32_t v = rnd(); if (o == 0x300) v = (v & 0x3FFFF0DF) | (uint32_t)fm[rnd() % 13] << 8; if (o == 0x304) { v = tl = 32 << 6 | rnd() % 24; } if (o == 0x30c) v &= 0x3FFFF; if (o == 0x104) v = 0x08000000 | (v & 0x7FFFFFF); wr(o, v); }   // one register of the state between two triangles
@@ -136,11 +148,11 @@ static void random_ops(uint64_t seed, int n) {
       if (rnd() % 12 == 0) { x[1] = x[0]; y[1] = y[0]; } if (rnd() % 12 == 0) { x[2] = x[1] + (x[1] - x[0]); y[2] = y[1] + (y[1] - y[0]); } if (rnd() % 8 == 0) y[1] = y[0]; if (rnd() % 8 == 0) x[2] = x[0]; for (int j = 0; j < 3; j++) { x0[j] = x[j]; y0[j] = y[j]; } }
       if (!t && run > 1 && how >= 6) { int h = 16 * (3 + rnd() % 16); y[0] = rr(Y0 * 16, Y1 * 16 - h); x[1] = x[0] + 16 + rnd() % 64; x[2] = x[0] + rnd() % 16; y[1] = y[0] + h / 2; y[2] = y[0] + h; }
       for (int j = 0; j < 3; j++) { x[j] = x[j] < X0 * 16 ? X0 * 16 : x[j] > X1 * 16 ? X1 * 16 : x[j]; y[j] = y[j] < Y0 * 16 ? Y0 * 16 : y[j] > Y1 * 16 ? Y1 * 16 : y[j]; wr(0x08 + 8 * j, x[j] & 0xFFFF); wr(0x0c + 8 * j, y[j] & 0xFFFF); }
-      for (int j = 0; j < 24; j++) if (i == 0 || (t == 0 ? rnd() % 3 : rnd() % 12 == 0)) { int g = j >= 8; uint32_t v; switch (j % 8) { case 0: case 1: case 2: case 4: v = g ? rr(-3000, 3000) : rnd() & 0xFFFFF; break; case 3: v = g ? rr(-60000, 60000) : rnd() & 0xFFFFFFF; break; case 7: v = g ? rr(-400000, 400000) : 0x1000000 + rnd() % 0x3F000000; break; default: v = g ? rr(-600000, 600000) : rr(-60000000, 60000000); } wr(0x20 + 4 * j, v); }
+      for (int j = 0; j < 24; j++) if (i == 0 || (t == 0 ? rnd() % 3 : rnd() % often == 0)) { int g = j >= 8; uint32_t v; switch (j % 8) { case 0: case 1: case 2: case 4: v = g ? rr(-3000, 3000) : rnd() & 0xFFFFF; break; case 3: v = g ? rr(-60000, 60000) : rnd() & 0xFFFFFFF; break; case 7: v = g ? rr(-400000, 400000) : 0x1000000 + rnd() % 0x3F000000; break; default: v = g ? rr(-600000, 600000) : rr(-60000000, 60000000); } wr(0x20 + 4 * j, v); }
       int64_t ar = (int64_t)(x[1] - x[0]) * (y[2] - y[0]) - (int64_t)(x[2] - x[0]) * (y[1] - y[0]); uint32_t sg = ar < 0 ? 0x80000000u : 0; if (rnd() % 16 == 0) sg ^= 0x80000000u; wr(0x80, sg); last_sign = sg; }
     } else if (k < 92) { if (rnd() % 2) { wr(0x118, 0u << 16 | 640); wr(0x11c, 480); } wr(0x124, 0); if (rnd() % 4) { wr(0x118, cl << 16 | cr); wr(0x11c, ct << 16 | cb); wr(0x80, last_sign); } }           // (the last triangle again on what was filled)
     else if (k < 95) { static const int lf[] = {0, 1, 2, 4, 5, 12, 13, 14, 15}; uint32_t lm = lf[rnd() % 9] | (rnd() & 0x3FF0 & ~0x20u); if (rnd() % 3 == 0) wr(0x114, lm); for (int j = 0; j < 12; j++) wr(0x400000 | (rnd() % 480) << 11 | (rnd() % 320) << 2, rnd(), rnd() % 4 ? 15 : rnd() % 2 ? 3 : 12); }
-    else if (k < 98 && rnd() % 2) { uint32_t L = (tl & 63) >> 2, t0 = rnd() % 256; for (int j = 0; j < 64; j++) wr(0x800000 | L << 17 | ((t0 + j / 4) & 255) << 9 | (rnd() % 32) << 2, rnd()); wr(0x80, last_sign); }                          // into the texture that has just been used, and the last triangle again
+    else if (k < 98 && rnd() % 2) { uint32_t L = std::min((tl & 63u) >> 2, 7u), dim = 256 >> L, t0 = rnd() % dim; for (int j = 0; j < 64; j++) wr(0x800000 | L << 17 | ((t0 + j / 4) % dim) << 9 | (rnd() % std::max(1u, dim / 4)) << 2, rnd()); wr(0x80, last_sign); }                          // into the texture that has just been used, and the last triangle again
     else if (k < 98) { uint32_t b = rnd() % 2 ? rnd() & 0x1FF000 : rnd() & 0x1FFFFC; for (int j = 0; j < 40; j++) wr(0x800000 | b | (uint32_t)j << 2, rnd()); }
     else if (k < 99) wr(0x128, 0); else wr(0x120, 0);
     if (step_by_step) { std::string o; for (auto& w : q) { char b[40]; snprintf(b, 40, " %x=%x", w.a, w.v); o += b; } drain(); printf("op %d kind %u %08x %08x %08x %08x", i, k, crc(0, 0x96000), crc(0x96000, 0x96000), crc(0x12C000, 0x96000), crc(0x1C2000, SIZE - 0x1C2000)); printf("%s\n", o.c_str()); if (i == stop_at) { FILE* o = fopen(argdump, "wb"); fwrite(&mem[0], 1, SIZE, o); fclose(o); exit(0); } }
