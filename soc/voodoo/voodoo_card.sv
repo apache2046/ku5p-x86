@@ -78,8 +78,10 @@ module voodoo_card (
   // ---- resets and what crosses to gclk (all of it is set long before it matters) ----
   logic [3:0] por = '0, por_m = '0;
   wire        grst = !(&por), mrst = !(&por_m);
-  always_ff @(posedge gclk) if (grst) por <= por + 4'd1;
-  always_ff @(posedge clk) if (mrst) por_m <= por_m + 4'd1;
+  // (ui_rst: after configuration, and when the reset key of the board starts the memory controller again. It stops both clocks, too, so it has to act without them;
+  //  all five queues below then begin at zero on both sides)
+  always_ff @(posedge gclk or posedge ui_rst) if (ui_rst) por <= '0; else if (grst) por <= por + 4'd1;
+  always_ff @(posedge clk or posedge ui_rst) if (ui_rst) por_m <= '0; else if (mrst) por_m <= por_m + 4'd1;
   (* ASYNC_REG = "TRUE" *) logic [1:0] s_rst = 2'b11, s_mem, s_i0, s_i2;
   always_ff @(posedge gclk) begin s_rst <= {s_rst[0], rst}; s_mem <= {s_mem[0], cmd[1]}; s_i0 <= {s_i0[0], init_enable[0]}; s_i2 <= {s_i2[0], init_enable[2]}; end
   wire        g_rst = s_rst[1];

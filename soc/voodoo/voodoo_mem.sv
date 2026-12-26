@@ -10,7 +10,7 @@
 module voodoo_mem #(
   parameter logic [25:0] BASE = 26'h0420000              // line of the first byte: 132 MB, behind the S3's 4 MB
 ) (
-  input  logic                     gclk, grst,           // grst: only after configuration
+  input  logic                     gclk, grst,           // grst: after configuration, and with ui_rst
   input  logic                     req_valid,
   output logic                     req_ready,
   input  sst1_pkg::sst1_mem_req_t  req,

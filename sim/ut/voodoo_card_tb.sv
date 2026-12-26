@@ -75,6 +75,10 @@ module voodoo_card_tb;
     do begin cycle(1, BAR + 32'h214, 32'h0a0); cycle(0, BAR + 32'h214, 0); end while (rdata != 32'h0a0);
     cycle(1, BAR + 32'h20c, (32'd480 << 16) + 32'd639); cycle(1, BAR + 32'h218, 32'd150 << 11); cycle(1, BAR + 32'h118, 32'd640); cycle(1, BAR + 32'h11c, 32'd480); cycle(1, BAR + 32'h114, 32'h0); cycle(1, BAR + 32'h110, 32'h0);
     cycle(0, BAR + 32'h400000 + 32'(py[90] * 2048 + px[90] * 2), 0); check("after a reset with answers under way", rdata, pix[90]); lat = 20;
+    // the reset key of the board: the memory controller starts again, too; the queues have to begin anew on both sides
+    repeat (600) @(posedge clk); #1 rst = 1; ui_rst = 1; repeat (10) @(posedge clk); #1 ui_rst = 0; repeat (60) @(posedge clk); #1 rst = 0; repeat (60) @(posedge clk); setup();
+    cycle(1, BAR + 32'h214, 32'h0a0); cycle(1, BAR + 32'h20c, (32'd480 << 16) + 32'd639); cycle(1, BAR + 32'h218, 32'd150 << 11); cycle(1, BAR + 32'h118, 32'd640); cycle(1, BAR + 32'h11c, 32'd480); cycle(1, BAR + 32'h114, 32'h0); cycle(1, BAR + 32'h110, 32'h0);
+    for (int i = 91; i < 99; i++) begin cycle(0, BAR + 32'h400000 + 32'(py[i] * 2048 + px[i] * 2), 0); check("after the reset key", rdata, pix[i]); end
     // picture
     cycle(1, BAR + 32'h110, 32'h201); cycle(1, BAR + 32'h148, 32'h0000_00ff); cycle(1, BAR + 32'h124, 0); cycle(1, BAR + 32'h210, 32'd1); repeat (3000) @(posedge gclk);
     check("video on", 32'(video_active), 1); do cycle(0, BAR, 0); while (rdata[7]);
