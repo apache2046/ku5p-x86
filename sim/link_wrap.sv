@@ -25,7 +25,7 @@ module link_wrap #(parameter int RETRY = 25000, parameter int QB = 9) (
   // (an empty slot: the reader gives up after some microseconds here, and looks again now and then)
   ku5_link #(.RETRY(RETRY), .QB(QB), .SD_SLOW(20), .SD_PWR(200), .SD_POLL(200000)) u_link (.*, .mem_ready(init_calib_complete), .blk_err(), .sd_clk(), .sd_cmd_o(), .sd_cmd_t(), .sd_cmd_i(1'b1), .sd_dat_i(4'hF), .sd_cd_n(1'b1),
     .key_a(1'b0), .bm_tog(1'b0), .bm_d(8'd0), .ct_tog(1'b0), .ct_d(16'd0), .hold(), .up(), .menu_on(), .refused(), .show(), .card_st());
-  ku5p_ddr4_bridge u_br (.*, .ram_pipe_en(1'b1), .vw_valid(1'b0), .vw_addr(20'd0), .vw_data(256'd0), .vw_be(32'd0), .vq_valid(1'b0), .vq_addr(20'd0));
+  ku5p_ddr4_bridge u_br (.*, .g_valid(1'b0), .g_wr(1'b0), .g_addr(26'd0), .g_data(256'd0), .g_be(32'd0), .g_ready(), .gd_valid(), .gd_data(), .ram_pipe_en(1'b1), .vw_valid(1'b0), .vw_addr(20'd0), .vw_data(256'd0), .vw_be(32'd0), .vq_valid(1'b0), .vq_addr(20'd0));
   assign q_tail = u_link.u_store.q_tail;
   assign q_head = u_link.u_store.q_head;
   assign n_drop = u_link.u_store.n_drop;

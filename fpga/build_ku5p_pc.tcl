@@ -86,10 +86,32 @@ if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
   read_verilog -sv "${repo}/soc/ku5p_ddr4_bridge.sv"
   read_verilog -sv "${repo}/soc/vid_mem_port.sv"
   # Voodoo Graphics (zSST)
-  set z "${repo}/soc/vendor/zsst"
-  read_verilog -sv [list $z/sst1_pkg.sv $z/generated/sst1_regs_pkg.sv $z/generated/sst1_tmu_tables_pkg.sv]
-  foreach f [concat [glob $z/*.sv] [glob $z/frontend/*.sv] [glob $z/fbi/*.sv] [glob $z/tmu/*.sv] [glob $z/video/*.sv]] { if {![string match *_pkg.sv $f]} { read_verilog -sv $f } }
-  read_verilog -sv [list "${repo}/soc/voodoo/voodoo_mem.sv" "${repo}/soc/voodoo/voodoo_card.sv"]
+  read_verilog -sv "${repo}/soc/vendor/zsst/sst1_pkg.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/generated/sst1_regs_pkg.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/generated/sst1_tmu_tables_pkg.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/sst1_core.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/sst1_device.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/sst1_perf_counters.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/frontend/sst1_addr_decode.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/frontend/sst1_float_to_fixed.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/frontend/sst1_frontend.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/frontend/sst1_pci_fifo.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/frontend/sst1_regfile.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/fbi/sst1_fb_read_cache.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/fbi/sst1_fb_write_combine.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/fbi/sst1_fbi.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/fbi/sst1_pixel_pipeline.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/tmu/sst1_texel_decode.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/tmu/sst1_texture_address.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/tmu/sst1_texture_cache.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/tmu/sst1_texture_cache_ram.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/tmu/sst1_texture_combine.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/tmu/sst1_texture_layout.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/tmu/sst1_tmu.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/tmu/sst1_tmu_front_staged.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/video/sst1_video_control.sv"
+  read_verilog -sv "${repo}/soc/voodoo/voodoo_mem.sv"
+  read_verilog -sv "${repo}/soc/voodoo/voodoo_card.sv"
   read_verilog -sv "${repo}/soc/ku5p_pc_top.sv"
 
   # Vivado 2025.2-regenerated ATK-KU5 DDR4 MIG OOC checkpoint + official MIG XDC
