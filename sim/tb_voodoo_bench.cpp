@@ -128,7 +128,7 @@ static void random_ops(uint64_t seed, int n) {
       if (t && how == 0) { int j = t % 3; x[j] = x[(j + 1) % 3] + rr(-w * 16, w * 16); y[j] = y[(j + 2) % 3] + rr(-w * 16, w * 16); }
       else if (t && how == 1) { }
       else if (t && how == 4) { int f = (t & 1 ? 1 : -1) * 512 * (1 + rnd() % 3), e = rnd() % 3 ? 0 : rr(-100, 100); for (int j = 0; j < 3; j++) { x[j] += e; y[j] += f; } }
-      else if (t && how >= 6) { int e = (rnd() % 4 ? 128 : 16 * rr(0, 20)) * (t & 1 ? 1 : -1), f = rnd() % 3 ? 0 : 16 * rr(-4, 4); for (int j = 0; j < 3; j++) { x[j] += e; y[j] += f; } }                 // narrow and high ones, beside each other in one line of the read cache
+      else if (t && how >= 6) { int e = (rnd() % 4 ? 128 : 16 * rr(0, 20)) * (t & 1 ? 1 : -1), f = rnd() % 3 ? 0 : 16 * rr(-4, 4); for (int j = 0; j < 3; j++) { x[j] += e; y[j] += f; } int h = 16 * (rnd() % 2 ? 1 + rnd() % 3 : 5 + rnd() % 14); y[1] = y[0] + h / 2; y[2] = y[0] + h; }                 // narrow ones, high and low, beside each other in one line of the read cache: a high one pushes its own first line out again
       else if (t && how == 5) { int e = t & 1 ? rr(-3000, 3000) : 0, f = t & 1 ? rr(-3000, 3000) : 0; for (int j = 0; j < 3; j++) { x[j] = x0[j] + e; y[j] = y0[j] + f; } }                                          // the same place again and again, new ones in between
       else if (t && how == 2) { int e = rr(-40, 40), f = rr(-40, 40); for (int j = 0; j < 3; j++) { x[j] += e; y[j] += f; } }
       else {

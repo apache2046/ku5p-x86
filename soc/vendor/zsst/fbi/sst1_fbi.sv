@@ -1583,6 +1583,15 @@ module sst1_fbi (
                 $stable(lfb_read_rsp_error);
     endproperty
     assert property (p_lfb_response_stable);
+    // no pixel may read a place whose newer value is still in the combiner or on its way into the read cache (held_back sees to that)
+    always_ff @(posedge clk) if (reset_n) begin
+        if (fb_color_lookup_valid && fb_color_lookup_ready && ((color_write_combiner.active_valid && color_write_combiner.active_line == stream_color_address[23:4] && color_write_combiner.active_strobe[stream_color_address[3:0]]) ||
+            (color_write_combiner.drain_valid && color_write_combiner.drain_line == stream_color_address[23:4] && color_write_combiner.drain_strobe[stream_color_address[3:0]]) || (color_new_valid && color_new_line == stream_color_address[23:4] && color_new_strobe[stream_color_address[3:0]])))
+            $fatal(1, "sst1_fbi: color at %h is read while a newer value is on its way", stream_color_address);
+        if (fb_aux_lookup_valid && fb_aux_lookup_ready && ((aux_write_combiner.active_valid && aux_write_combiner.active_line == stream_aux_address[23:4] && aux_write_combiner.active_strobe[stream_aux_address[3:0]]) ||
+            (aux_write_combiner.drain_valid && aux_write_combiner.drain_line == stream_aux_address[23:4] && aux_write_combiner.drain_strobe[stream_aux_address[3:0]]) || (aux_new_valid && aux_new_line == stream_aux_address[23:4] && aux_new_strobe[stream_aux_address[3:0]])))
+            $fatal(1, "sst1_fbi: aux at %h is read while a newer value is on its way", stream_aux_address);
+    end
 `endif
 
 endmodule
