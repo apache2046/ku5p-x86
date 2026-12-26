@@ -1,0 +1,110 @@
+diff --git a/sim/tb_ckpt.cpp b/sim/tb_ckpt.cpp
+index dfd3b1d..285a513 100644
+--- a/sim/tb_ckpt.cpp
++++ b/sim/tb_ckpt.cpp
+@@ -237,6 +237,7 @@ int main(int argc, char** argv) {
+   std::string ram_f, regs_f, br_f, pc_f, hash_f, prof_f, vram_f, dump_f;
+   uint64_t n_insns = 10'000'000, n_warm = 2'000'000, max_cyc = ~0ULL;
+   uint32_t ddr_lat = 25; double irq0_us = 0; bool quiet = false; uint32_t io_lat = 4, mmio_wlat = 1, mmio_rlat = 8, line_lat = 6; bool lfb_post = true, lfb_line = true; // write: 2 cycles per dword = 304 MB/s as measured on the board (S3BENCH LFB write)
++  bool vd_on = false, vd_fast = false; FILE* vdf = nullptr; int vq = 0; double vfrac = 0; bool vrdy = true; uint64_t vd_w = 0, vd_reg = 0, vd_tex = 0, vd_lfb = 0, vd_r = 0, vd_full = 0, vd_hash = 1469598103934665603ULL; struct Sw { uint64_t c, i, w, r; }; std::vector<Sw> sw;
+   uint64_t pc_n = 0, st_from = 0; FILE* stf = nullptr; FILE* mmf = nullptr;
+   for (int i = 1; i < argc; ++i) {
+     std::string a = argv[i];
+@@ -268,6 +269,7 @@ int main(int argc, char** argv) {
+     else if (a == "--line-lat") line_lat = std::atoi(nx().c_str());
+     else if (a == "--mmio-wlat") mmio_wlat = std::atoi(nx().c_str());
+     else if (a == "--mmio-rlat") mmio_rlat = std::atoi(nx().c_str());
++    else if (a == "--vd") vd_on = true; else if (a == "--vd-fast") { vd_on = true; vd_fast = true; } else if (a == "--vd-log") vdf = std::fopen(nx().c_str(), "wb");
+     else if (a == "--mmio-log") mmf = std::fopen(nx().c_str(), "wb");                  // every device read: cycle, PC, address, byte enables (4 x u32)
+     else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
+   }
+@@ -293,6 +295,7 @@ int main(int argc, char** argv) {
+   dut->ext_win_en = lfb_post; dut->ext_lfb_en = lfb_post; dut->ext_lfb_tag = lfb_at >> 20; dut->ext_lfb_4m = lfb_sz > (1u << 20); dut->ext_lfb_rdy = 1;
+   dut->ext_lfb_rv = 0; int ln_cnt = -1; uint32_t ln_line = 0, ln_row = 0; uint64_t ln_t = 0, ln_n = 0;   // line reads: the first row <line_lat> cycles after the pulse
+ #endif
++  dut->ext_vd_en = vd_on; dut->ext_vd_tag = 0xE4; dut->ext_vd_rdy = 1;
+   dut->cfg_es_base = dut->cfg_cs_base = dut->cfg_ss_base = dut->cfg_ds_base = dut->cfg_fs_base = dut->cfg_gs_base = 0;
+   dut->entry_pc = r1("eip"); dut->init_gpr_en = 1;
+   dut->init_eax = r1("eax"); dut->init_ecx = r1("ecx"); dut->init_edx = r1("edx"); dut->init_ebx = r1("ebx");
+@@ -344,7 +347,7 @@ int main(int argc, char** argv) {
+   std::vector<uint64_t> pc_hashes, st_hashes, st_cycs; uint64_t st_hash = 1469598103934665603ULL;
+   std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> prof;   // pc -> {cycles at the ROB head, retired insns}
+   FILE* pcf = pc_f.empty() ? nullptr : std::fopen(pc_f.c_str(), "wb");
+-  uint64_t end_ins = n_warm + n_insns; const char* status = "OK";
++  uint64_t last_user = 0; uint64_t end_ins = n_warm + n_insns; const char* status = "OK";
+ 
+   while (cyc < max_cyc) {
+     // ---- drive inputs ----
+@@ -355,6 +358,7 @@ int main(int argc, char** argv) {
+     dut->ext_lfb_rv = 0;
+     if (ln_cnt >= 0 && cyc >= ln_t) { uint32_t ix = (ln_line & ((lfb_sz >> 5) - 1)) * 8 + ((ln_row + ln_cnt) & 3) * 2; dut->ext_lfb_rv = 1; dut->ext_lfb_rdata = (uint64_t)lfb[ix + 1] << 32 | lfb[ix]; if (++ln_cnt == 4) ln_cnt = -1; }
+ #endif
++    dut->ext_vd_rdy = vd_on && vrdy;
+     dut->ext_io_ack = io_ack_q; dut->ext_io_rdata = io_rd_q; dut->ext_mmio_ack = mm_ack_q; dut->ext_mmio_rdata = mm_rd_q;
+     if (irq_enable && cyc >= pit_next_cyc) { raise_irq(0); pit_next_cyc = cyc + (irq_cyc ? irq_cyc : (uint64_t)(pit_reload / pit_ticks_per_cyc())); }
+     int vec = intr_vec(); dut->ext_intr = vec >= 0; if (vec >= 0) dut->ext_intr_vec = (uint8_t)vec;
+@@ -398,6 +402,17 @@ int main(int argc, char** argv) {
+         }
+       }
+     }
++    // ---- the 3D card ----
++    auto vd_write = [&](uint32_t o, uint32_t d, uint32_t be) {
++      ++vd_w; if (o >= 0x800000) ++vd_tex; else if (o >= 0x400000) ++vd_lfb; else ++vd_reg;
++      auto f = [&](uint32_t v) { vd_hash = (vd_hash ^ v) * 1099511628211ULL; }; uint32_t m = 0; for (int b = 0; b < 4; ++b) if (be & (1u << b)) m |= 0xFFu << (8 * b); f(o); f(d & m); f(be);
++      if (vdf) { uint32_t w[4] = {(uint32_t)cyc, o, d & m, be}; std::fwrite(w, 4, 4, vdf); }
++      if (o < 0x400000 && (o & 0x3FC) == 0x128) sw.push_back({cyc, insns, vd_w, vd_r}); };
++    if (vd_on) {
++      vrdy = vd_fast || vq <= 22; if (measuring && !vrdy) ++vd_full;
++      if (dut->ext_vd_v) { vd_write((uint32_t)dut->ext_vd_addr_hi << 22 | (uint32_t)dut->ext_lfb_addr << 2, dut->ext_lfb_wdata, dut->ext_lfb_be); if (!vd_fast) ++vq; if (vq > 32) { std::printf("card queue overflow\n"); return 1; } }
++      vfrac += 100.0 / 164.384; if (vfrac >= 1) { vfrac -= 1; if (vq > 0) --vq; }
++    }
+     // ---- MMIO / linear framebuffer ----
+ #ifndef NO_LFB_POST   // RTL before the posted LFB write port
+     if (dut->ext_lfb_v) { uint32_t m = 0, be = dut->ext_lfb_be; for (int b = 0; b < 4; ++b) if (be & (1 << b)) m |= 0xFFu << (8 * b);
+@@ -407,6 +422,11 @@ int main(int argc, char** argv) {
+     if (dut->ext_lfb_rreq) { if (ln_cnt >= 0) { std::printf("second line read\n"); return 1; } ln_cnt = 0; ln_line = dut->ext_lfb_rline; ln_row = dut->ext_lfb_rrow; ln_t = cyc + line_lat; ++ln_n; }
+ #endif
+     if (mm_ack_q) mm_ack_q = false;
++    else if (mreq && vd_on && (ma >> 24) == 0xE4) {
++      if (mwr) { mm_cnt = 0; mm_ack_q = true; vd_write(ma & 0xFFFFFC, md, mbe); }
++      else if (vq > 0) mm_cnt = 0;
++      else if (++mm_cnt >= 16) { mm_cnt = 0; mm_ack_q = true; ++vd_r; ++mmio_rds; mm_rd_q = (ma & 0xFFFFFF) < 0x400000 && !(ma & 0x3FC) ? 0x0FFFF03F : 0; }
++    }
+     else if (mreq) {
+       if (++mm_cnt >= (mwr ? mmio_wlat : mmio_rlat)) {
+         mm_cnt = 0; mm_ack_q = true; uint32_t ix = (ma & 0x3FFFFF) >> 2;
+@@ -425,7 +445,7 @@ int main(int argc, char** argv) {
+     if (dut->dbg_ret_insn_v) {
+       uint32_t pcs[3] = {dut->dbg_ret_insn_pc0, dut->dbg_ret_insn_pc1, dut->dbg_ret_insn_pc2};
+       for (int k = 0; k < 3; ++k) if (dut->dbg_ret_insn_v & (1 << k)) {
+-        ++insns; last_pc = pcs[k]; if (insns <= end_ins) hash = (hash ^ pcs[k]) * 1099511628211ULL; if (dut->arch_cpl == 3) ++user_ins;
++        ++insns; last_pc = pcs[k]; if (insns <= end_ins) hash = (hash ^ pcs[k]) * 1099511628211ULL; if (dut->arch_cpl == 3) { ++user_ins; last_user = cyc; }
+         if (insns % 20000 == 0) pc_hashes.push_back(hash);
+         if (!prof_f.empty() && measuring) prof[pcs[k]].second++;
+         if (pcf && insns > n_warm && pc_n) { std::fwrite(&pcs[k], 4, 1, pcf); --pc_n; }
+@@ -448,6 +468,7 @@ int main(int argc, char** argv) {
+     if (!measuring && insns >= n_warm) { measuring = true; pp_on = 1; base_cyc = cyc; c0 = c; c0_user = user_ins; c0_halt = halt_cyc; }
+     if (e9_ready && !dump_f.empty()) { std::ofstream f(dump_f, std::ios::binary); f.write((char*)mem.data(), (std::streamsize)mem.size()); std::printf("memory written after %llu instructions, %llu cycles\n", (unsigned long long)insns, (unsigned long long)cyc); break; }
+     if (insns >= end_ins) break;
++    if (vd_on && cyc - last_user > 600000) { status = "IDLE"; break; }
+     if (cyc - last_ret_cyc > 3'000'000) { status = "STUCK";
+ #ifdef DBG_STUCK
+       auto* r = dut->rootp;
+@@ -458,6 +479,7 @@ int main(int argc, char** argv) {
+       break; }
+   }
+   if (cyc >= max_cyc) status = "MAXCYC";
++  if (std::string(status) == "IDLE") for (int y = 0; y < 25; ++y) { std::string l; for (int x = 0; x < 80; ++x) { uint32_t o = 0xB8000 + (y * 80 + x) * 2, w = lfb[(o & 0x3FFFFF) >> 2]; char ch = (char)(w >> (8 * (o & 2))); l += ch >= 32 && ch < 127 ? ch : ' '; } while (!l.empty() && l.back() == ' ') l.pop_back(); if (!l.empty()) std::printf("  text: %s\n", l.c_str()); }
+   if (pcf) std::fclose(pcf);
+   if (!prof_f.empty()) { std::ofstream h(prof_f); for (auto& k : prof) h << std::hex << k.first << std::dec << " " << k.second.first << " " << k.second.second << "\n"; }
+   if (brf) std::fclose(brf);
+@@ -474,5 +496,9 @@ int main(int argc, char** argv) {
+     pp[250] = (int64_t)di; perf_report();
+     if (verbose_io) { std::vector<std::pair<uint64_t, uint32_t>> h; for (auto& k : io_hist) h.push_back({k.second, k.first}); std::sort(h.rbegin(), h.rend()); for (size_t i = 0; i < h.size() && i < 24; ++i) std::printf("    %s %04x : %llu\n", (h[i].second >> 16) ? "OUT" : "IN ", h[i].second & 0xFFFF, (unsigned long long)h[i].first); }
+   }
++  if (vd_on) {
++    std::printf("  card: writes=%llu (registers %llu, textures %llu, frame buffer %llu) reads=%llu clocks without room=%llu hash=%016llx\n", (unsigned long long)vd_w, (unsigned long long)vd_reg, (unsigned long long)vd_tex, (unsigned long long)vd_lfb, (unsigned long long)vd_r, (unsigned long long)vd_full, (unsigned long long)vd_hash);
++    for (size_t i = 0; i < sw.size(); ++i) std::printf("  swap %zu: clock %llu, instruction %llu, write %llu, read %llu%s\n", i, (unsigned long long)sw[i].c, (unsigned long long)sw[i].i, (unsigned long long)sw[i].w, (unsigned long long)sw[i].r, i ? (" | frame: " + std::to_string((sw[i].c - sw[i-1].c) / 1000) + " kclk, " + std::to_string((sw[i].i - sw[i-1].i) / 1000) + " k instructions, " + std::to_string(sw[i].w - sw[i-1].w) + " writes").c_str() : ""); }
++  if (vdf) std::fclose(vdf);
+   dut->final(); delete dut; return 0;
+ }
