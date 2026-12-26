@@ -3824,5 +3824,20 @@
     "popped_lfb && pop_allowed) ||"
    ]
   ]
+ },
+ {
+  "name": "every_second_fault_is_df",
+  "bug": "v6.4 to s34i: any fault while another exception was delivered became #DF (only contributory behind contributory, and contributory or #PF behind #PF, do)",
+  "fixed": "this commit",
+  "tests": [
+   "test_w50_fault_inside_a_fault"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "fault_cnt_q == 2'd1 && ((first_kind_q == 2'd1 && this_kind == 2'd1) || (first_kind_q == 2'd2 && this_kind != 2'd0))",
+    "fault_cnt_q == 2'd1"
+   ]
+  ]
  }
 ]

@@ -8806,13 +8806,140 @@ idtr:
         print(f"  PASS  [W49] DMA beside HLT, one access in {mean} clocks: {n} accesses, all right")
 
 
+# ============================================================================
+# [W50] A fault while another exception is being delivered. Only "contributory" (#DE #TS #NP #SS #GP) behind contributory, and contributory or #PF behind #PF, make a #DF (SDM volume 3, 6.15); everything else is
+# delivered one after the other. (To s34i every second fault became #DF.) a: #UD whose gate is not present: #NP; b: #GP whose gate lies in an absent page: #PF, then #GP; c: #GP and d: #PF whose gate is not
+# present: #DF
+# ============================================================================
+def test_w50_fault_inside_a_fault():
+    asm = PM32_PROLOG + r"""
+%define IDT 0x20F90
+%macro GATE 3
+    mov eax, %2
+    mov [IDT + (%1)*8], ax
+    mov word [IDT + (%1)*8 + 2], 8
+    mov word [IDT + (%1)*8 + 4], %3
+    shr eax, 16
+    mov [IDT + (%1)*8 + 6], ax
+%endmacro
+start:
+    ENTER_PM32
+    mov edi, IDT
+    xor eax, eax
+    mov ecx, 64
+    rep stosd
+    GATE 6, bad, 0x0E00
+    GATE 8, h_df, 0x8E00
+    GATE 11, h_np, 0x8E00
+    GATE 13, h_gp, 0x8E00
+    GATE 14, h_pf, 0x8E00
+    lidt [idtr]
+    mov edi, 0x40000
+    mov dword [edi], 0x41003
+    mov dword [edi+4], 0
+    mov edi, 0x41000
+    mov eax, 3
+    mov ecx, 1024
+.p: mov [edi], eax
+    add edi, 4
+    add eax, 0x1000
+    dec ecx
+    jnz .p
+    mov eax, 0x40000
+    mov cr3, eax
+    mov eax, cr0
+    or eax, 0x80010000
+    mov cr0, eax
+    jmp .q
+.q: xor ebp, ebp
+    ; a
+    mov esi, .a1
+.a0: ud2
+.a1: cmp ebp, 0x0001
+    jne fail
+    ; b
+    mov dword [0x41080], 0
+    invlpg [0x20000]
+    mov esi, .b1
+    mov ax, 0x1238
+.b0: mov gs, ax
+.b1: cmp ebp, 0x0111
+    jne fail
+    ; c
+    mov byte [IDT + 13*8 + 5], 0x0E
+    mov esi, .c1
+.c0: mov gs, ax
+.c1: cmp ebp, 0x1111
+    jne fail
+    mov byte [IDT + 13*8 + 5], 0x8E
+    ; d
+    mov byte [IDT + 14*8 + 5], 0x0E
+    mov esi, .d1
+.d0: mov eax, [0x500000]
+.d1: cmp ebp, 0x2111
+    jne fail
+    mov eax, 0xCAFE0050
+    EXIT_OK
+h_np:                                   ; error: gate 6, IDT, external
+    add ebp, 0x0001
+    cmp dword [esp], 0x33
+    jne fail
+    cmp dword [esp+4], pm32_start.a0
+    jne fail
+    jmp back
+h_pf:                                   ; the gate of #GP cannot be read: a read of the system, not present
+    add ebp, 0x0010
+    cmp dword [esp], 0
+    jne fail
+    cmp dword [esp+4], pm32_start.b0
+    jne fail
+    mov eax, cr2
+    cmp eax, 0x20FF8
+    jne fail
+    mov dword [0x41080], 0x20003
+    invlpg [0x20000]
+    mov ax, 0x1238
+    add esp, 4
+    iretd
+h_gp:
+    add ebp, 0x0100
+    cmp dword [esp], 0x1238
+    jne fail
+    jmp back
+h_df:
+    add ebp, 0x1000
+    cmp dword [esp], 0
+    jne fail
+back:
+    add esp, 4
+    mov [esp], esi
+    iretd
+bad:
+fail:
+    mov eax, 0xBAD00050
+    EXIT_OK
+align 8
+gdt:
+    dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdtr:
+    dw $ - gdt - 1
+    dd gdt
+idtr:
+    dw 64*4 - 1
+    dd IDT
+"""
+    regs, _, _ = run_asm("w50_nested_faults", asm, max_cycles=300000)
+    assert regs["EAX"] == 0xCAFE0050 and regs["EBP"] == 0x2111, f"W50: {regs}"
+    print("  PASS  [W50] fault inside a fault: #UD -> #NP and #GP -> #PF one after the other, #GP -> #NP and #PF -> #NP as #DF")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W49) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W50) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -8864,6 +8991,7 @@ def main():
     test_w47_copies_of_mmx_registers()
     test_w48_load_behind_a_copy_of_the_system_unit()
     test_w49_dma_while_halted()
+    test_w50_fault_inside_a_fault()
     print("=== ALL 49/49 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 

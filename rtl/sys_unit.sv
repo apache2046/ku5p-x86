@@ -434,6 +434,9 @@ module sys_unit #(
   logic [15:0] tgt_cs_sel_q, new_ss_sel_q, old_cs_sel_q, old_ss_sel_q;
   seg_desc_t   cand_cs_q, cand_ss_q;
   logic [1:0]  new_cpl_q, fault_cnt_q;
+  // The exception that is being delivered, for a fault on the way: 1 contributory (#DE #TS #NP #SS #GP), 2 #PF, 0 anything else. Only 1 behind 1 and 1 or 2 behind 2 make a #DF; the others are delivered one after the other
+  logic [1:0]  first_kind_q;
+  wire  [1:0]  this_kind = vec_num_q == 8'd14 ? 2'd2 : (vec_num_q == 8'd0 || (vec_num_q >= 8'd10 && vec_num_q <= 8'd13)) ? 2'd1 : 2'd0;
   logic        gate_is32_q, gate_is_int_q, is_far_call_q, is_iret_q, is_sw_int_q;
   logic        cross_priv_q, from_v86_q, to_v86_q, push_err_q;
   logic [4:0]  gate_pcnt_q, param_idx_q, seq_step_q;
@@ -3393,7 +3396,7 @@ module sys_unit #(
                 // Triple fault: halt
                 fin_halt_q <= 1'b1;
                 st_q       <= S_FINISH;
-              end else if (fault_cnt_q == 2'd1) begin
+              end else if (fault_cnt_q == 2'd1 && ((first_kind_q == 2'd1 && this_kind == 2'd1) || (first_kind_q == 2'd2 && this_kind != 2'd0))) begin
                 // Double fault (#DF, vector 8, err=0)
                 fault_cnt_q <= 2'd2;
                 vec_num_q   <= 8'd8;
@@ -3406,6 +3409,7 @@ module sys_unit #(
                 st_q        <= pe_w ? S_DESC_LO : S_VEC_RM_LO;
               end else begin
                 fault_cnt_q <= 2'd1;
+                first_kind_q <= this_kind;
                 if (!pe_w) begin
                   logic [31:0] ivt_off;
                   ivt_off = {22'd0, vec_num_q, 2'b00};
