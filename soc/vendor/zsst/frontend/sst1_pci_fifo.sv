@@ -77,8 +77,32 @@ module sst1_pci_fifo #(
 `else
     // (ku5p-x86) Block RAM behind a register for its output and the register that is seen; an entry that finds the queue empty goes there directly. After an
     // almost empty queue pop_valid may be 0 for two clocks although occupancy is not, as with the XPM queue above.
-    (* ram_style = "block" *) logic [ENTRY_WIDTH-1:0] storage [0:DEPTH-1];
-    logic [ENTRY_WIDTH-1:0]   next_entry, head_entry;
+    // Only what cannot be worked out again is stored: region, the register (already remapped) with its chips or the offset, data, bytes.
+    localparam int RAW_WIDTH = 2 + 20 + 32 + 4;
+    function automatic logic [RAW_WIDTH-1:0] pack(input sst1_pkg::sst1_fifo_entry_t e);
+        return {e.region, e.region == sst1_pkg::SST1_REGION_REG ? {4'd0, e.chip_select, e.register_address} : e.region_offset[21:2], e.data, e.byte_enable};
+    endfunction
+    function automatic sst1_pkg::sst1_fifo_entry_t unpack(input logic [RAW_WIDTH-1:0] r);
+        sst1_pkg::sst1_fifo_entry_t e;
+        e = '0;
+        e.region           = sst1_pkg::sst1_bar_region_t'(r[57:56]);
+        e.region_offset    = {r[55:36], 2'b00};
+        e.data             = r[35:4];
+        e.byte_enable      = r[3:0];
+        if (e.region == sst1_pkg::SST1_REGION_REG) begin
+            e.register_address = r[47:36];
+            e.chip_select      = r[51:48];
+        end
+        e.sync_required    = e.region == sst1_pkg::SST1_REGION_REG && sst1_regs_pkg::zsst1_reg_sync(e.register_address);
+        e.float_alias      = e.region == sst1_pkg::SST1_REGION_REG && sst1_regs_pkg::zsst1_is_float_alias(e.register_address);
+        e.float_target     = sst1_regs_pkg::zsst1_float_target(e.register_address);
+        e.float_fraction   = sst1_regs_pkg::zsst1_float_fraction(e.register_address);
+        e.float_width      = sst1_regs_pkg::zsst1_float_width(e.register_address);
+        return e;
+    endfunction
+    (* ram_style = "block" *) logic [RAW_WIDTH-1:0] storage [0:DEPTH-1];
+    logic [RAW_WIDTH-1:0]     next_entry;
+    logic [ENTRY_WIDTH-1:0]   head_entry;
     logic                     next_valid, head_valid;
     logic [POINTER_WIDTH:0]   read_pointer, write_pointer;
     wire                      push_fire = push_valid && push_ready;
@@ -93,9 +117,9 @@ module sst1_pci_fifo #(
     assign pop_entry  = sst1_pkg::sst1_fifo_entry_t'(head_entry);
 
     always_ff @(posedge clk) begin
-        if (push_fire && !direct) storage[write_pointer[POINTER_WIDTH-1:0]] <= push_entry;
+        if (push_fire && !direct) storage[write_pointer[POINTER_WIDTH-1:0]] <= pack(push_entry);
         if (read) next_entry <= storage[read_pointer[POINTER_WIDTH-1:0]];
-        if (head_free) head_entry <= next_valid ? next_entry : push_entry;
+        if (head_free) head_entry <= unpack(next_valid ? next_entry : pack(push_entry));
         if (!reset_n) begin
             read_pointer <= '0; write_pointer <= '0; next_valid <= 1'b0; head_valid <= 1'b0; occupancy <= '0;
         end else begin

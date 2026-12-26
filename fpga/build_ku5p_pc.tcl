@@ -101,6 +101,7 @@ if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
   read_verilog -sv "${repo}/soc/vendor/zsst/fbi/sst1_fb_write_combine.sv"
   read_verilog -sv "${repo}/soc/vendor/zsst/fbi/sst1_fbi.sv"
   read_verilog -sv "${repo}/soc/vendor/zsst/fbi/sst1_pixel_pipeline.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/fbi/sst1_spans.sv"
   read_verilog -sv "${repo}/soc/vendor/zsst/tmu/sst1_texel_decode.sv"
   read_verilog -sv "${repo}/soc/vendor/zsst/tmu/sst1_texture_address.sv"
   read_verilog -sv "${repo}/soc/vendor/zsst/tmu/sst1_texture_cache.sv"

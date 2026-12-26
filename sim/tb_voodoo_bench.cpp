@@ -1,0 +1,136 @@
+// ============================================================================
+// tb_voodoo_bench.cpp — how fast is the Voodoo, and what does it wait for? The card with its three clocks (bus 164.4 MHz, chip 100 MHz, memory controller
+// 250 MHz) and a model of the DDR4: a read command every 2 clocks of ui_clk, a write every 3, data after 30 .. 36 clocks in order, refresh.
+//   tb_voodoo_bench quad <w> <h> <n> [flags]     n cells of w x h dots, 2 triangles each; flags: t textured, m mip-mapped, z depth, b a second pass that multiplies (light map), s small state change per cell
+//   tb_voodoo_bench fill                         one fast fill of 640 x 480, colour and depth
+//   tb_voodoo_bench random <seed> <n>             n random operations: states, triangles of all kinds, fills, writes of the frame buffer and of textures; only checksums (two versions must agree)
+//   tb_voodoo_bench trace <file.vdt> [out]       a recorded command stream (tools: gtrace); frame buffers at every swap: <out>_<n>.ppm, checksums
+// Printed: clocks of the chip by what its engine did. The checksum of the frame buffer has to stay the same when only the speed changes.
+// ============================================================================
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <string>
+#include <vector>
+#include "Vvoodoo_bench.h"
+#include "verilated.h"
+typedef Vvoodoo_bench D; static D* d; static const uint32_t BASE = 0x08400000, SIZE = 12u << 20, FB = 0, TX = 4u << 20;
+static std::vector<uint8_t> mem(SIZE); static uint64_t t = 0, n_ui = 0, n_g = 0, n_c = 0, rs = 88172645463325252ull;
+static uint32_t rnd() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (uint32_t)(rs >> 16); }
+static uint32_t jit() { static uint32_t x = 2463534242u; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x >> 8; }                 // (the memory has its own: the operations must not depend on the timing)
+struct W { uint32_t a, v; uint8_t be; }; static std::deque<W> q;
+static void wr(uint32_t a, uint32_t v, uint8_t be = 15) { q.push_back({a, v, be}); }
+// ---- what the engine does ----
+static const char* SN[] = {"idle", "lfb_write", "lfb_read_req", "lfb_read_wait", "lfb_read_rsp", "lfb_pipe", "fill", "tri_setup", "test", "prefetch", "evaluate", "pipe_wait", "write_color", "write_aux", "finish", "stream", "drain", "write_drain"};
+struct Stat { uint64_t st[32] = {}, pix = 0, out = 0, tri = 0, retire = 0, pass = 0, full = 0, s_tex = 0, s_col = 0, s_aux = 0, s_pipe = 0, w_tex = 0, w_col = 0, w_aux = 0, idle_cmd = 0, idle_empty = 0, idle_tex = 0, idle_swap = 0, clocks = 0, rd = 0, wrn = 0; } S;
+static int last_state = 0;
+static void probe() {
+  S.clocks++; int s = d->p_state; S.st[s]++; if (s == 7 && last_state != 7) S.tri++; last_state = s; S.retire += d->p_retire; S.pass += d->p_pass;
+  if (s == 0) { if (d->p_swap) S.idle_swap++; else if (d->p_cmd) S.idle_cmd++; else if (d->p_tcmd) S.idle_tex++; else if (d->p_fifo_e) S.idle_empty++; }
+  if (s == 15) {
+    if (d->p_norow) S.out++; else if (d->p_step) S.pix++;
+    else if (d->p_issue_v && !d->p_disp && (d->p_tex_v || d->p_col_n || d->p_aux_n)) { if (d->p_tex_v && !d->p_tex_r) S.s_tex++; else if (d->p_col_n && !d->p_col_r) S.s_col++; else if (d->p_aux_n && !d->p_aux_r) S.s_aux++; else S.s_pipe++; }
+    else S.full++;
+  }
+  if ((s == 16 || (s == 15 && !d->p_step)) && d->p_join) { if (d->p_tex_wait) S.w_tex++; else if (d->p_col_wait) S.w_col++; else if (d->p_aux_wait) S.w_aux++; }
+}
+static void report(const char* n) {
+  uint64_t c = S.clocks ? S.clocks : 1; printf("%s: %llu clocks = %.3f ms, %llu triangles, %llu pixels (%llu passed), %.3f pixels a clock, %.1f clocks a triangle beyond its pixels\n", n, (unsigned long long)c, c * 1e-5, (unsigned long long)S.tri, (unsigned long long)S.pix, (unsigned long long)S.pass, (double)S.pix / c, S.tri ? (double)(c - S.pix) / S.tri : 0.0);
+  auto P = [&](const char* k, uint64_t v) { if (v * 1000 > c) printf("   %-34s %9llu  %5.1f %%\n", k, (unsigned long long)v, 100.0 * v / c); };
+  P("pixel issued", S.pix); P("no pixel: outside, or no row yet", S.out); P("stream: texture unit not ready", S.s_tex); P("stream: colour cache not ready", S.s_col); P("stream: depth cache not ready", S.s_aux); P("stream: pixel pipeline not ready", S.s_pipe); P("stream: 64 pixels under way", S.full);
+  for (int i = 1; i < 18; i++) if (i != 15) P(SN[i], S.st[i]); P("idle, a triangle waits", S.idle_cmd); P("idle, texture writes", S.idle_tex); P("idle, a swap waits", S.idle_swap); P("idle, nothing to do", S.idle_empty); P("idle, registers", S.st[0] - S.idle_cmd - S.idle_tex - S.idle_swap - S.idle_empty);
+  P("(oldest pixel waits for its texture)", S.w_tex); P("(.. for the colour behind it)", S.w_col); P("(.. for the depth behind it)", S.w_aux); printf("   lines read %llu, written %llu\n", (unsigned long long)S.rd, (unsigned long long)S.wrn);
+}
+// ---- memory ----
+struct R { uint8_t b[32]; uint64_t at; }; static std::deque<R> rq; static int busy = 0;
+static void ui_edge() {
+  bool take = d->g_valid && d->g_ready; uint32_t a = (uint32_t)d->g_addr * 32 - BASE; bool w = d->g_wr; uint8_t b[32]; uint32_t be = d->g_be; memcpy(b, &d->g_data[0], 32); if (take && a >= SIZE) { printf("address outside of the card: %x\n", a); exit(1); }
+  d->ui_clk = 1; d->eval(); n_ui++;
+  if (take) { if (w) { for (int i = 0; i < 32; i++) if (be >> i & 1) mem[a + i] = b[i]; busy = 2; S.wrn++; } else { R r; memcpy(r.b, &mem[a], 32); r.at = n_ui + 29 + jit() % 7; if (!rq.empty() && r.at <= rq.back().at) r.at = rq.back().at + 1; rq.push_back(r); busy = 1; S.rd++; } }
+  else if (busy) busy--;
+  uint64_t ref = n_ui % 1950; if (ref < 90) { for (auto& r : rq) if (ref == 0) r.at += 90; }                 // refresh: nothing for 0.36 us every 7.8 us
+  d->eval(); d->g_ready = d->g_valid && !busy && ref >= 90; d->gd_valid = 0; if (!rq.empty() && n_ui >= rq.front().at) { d->gd_valid = 1; memcpy(&d->gd_data[0], rq.front().b, 32); rq.pop_front(); } d->eval();
+}
+// ---- bus: writes of the queue one after the other; a read when asked ----
+static bool rd_on = false, rd_done = false; static uint32_t rd_a, rd_v; static uint64_t n_bus = 0; static int gap = 0, think = 0;
+static void clk_edge() {
+  bool dn = d->done && d->req; uint32_t v = d->rdata; d->clk = 1; d->eval(); n_c++;
+  if (dn) { d->req = 0; if (d->we) { q.pop_front(); n_bus++; } else { rd_done = true; rd_v = v; } gap = 1 + think; }
+  else if (!d->req) { if (gap) gap--; else if (rd_on && !rd_done && q.empty()) { d->req = 1; d->we = 0; d->be = 15; d->mem_addr = 0xE4000000u + rd_a; } else if (!q.empty()) { d->req = 1; d->we = 1; d->mem_addr = 0xE4000000u + (q.front().a & 0xFFFFFC); d->wdata = q.front().v; d->be = q.front().be; } }
+  d->eval();
+}
+static uint64_t nc = 3042, ng = 5000, nu = 2000;
+static void step() {
+  uint64_t m = nc < ng ? nc : ng; if (nu < m) m = nu; t = m;
+  if (nu == m) { nu += 2000; if (!d->ui_clk) ui_edge(); else { d->ui_clk = 0; d->eval(); } }
+  if (nc == m) { nc += 3042; if (!d->clk) clk_edge(); else { d->clk = 0; d->eval(); } }
+  if (ng == m) { ng += 5000; if (!d->gclk) { probe(); d->gclk = 1; d->eval(); n_g++; } else { d->gclk = 0; d->eval(); } }
+}
+static void run_c(int n) { uint64_t e = n_c + n; while (n_c < e) step(); }
+static void drain(uint64_t most = 20000000) { uint64_t e = n_g + most, quiet = 0, g = n_g; while (n_g < e && quiet < 40) { step(); if (n_g != g) { g = n_g; quiet = (q.empty() && !d->req && d->p_fifo_e && !d->p_busy) ? quiet + 1 : 0; } } if (n_g >= e) { printf("NOT READY after %llu clocks, state %d\n", (unsigned long long)most, d->p_state); exit(1); } }
+static uint32_t rd(uint32_t a) { rd_a = a; rd_done = false; rd_on = true; while (!rd_done) step(); rd_on = false; return rd_v; }
+static uint32_t crc(uint32_t a, uint32_t n) { uint32_t c = 0x811C9DC5; for (uint32_t i = 0; i < n; i++) c = (c ^ mem[a + i]) * 16777619u; return c; }
+static void ppm(const std::string& f, uint32_t base, int w, int h, int stride) { FILE* o = fopen(f.c_str(), "wb"); fprintf(o, "P6\n%d %d\n255\n", w, h); for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { uint16_t p; memcpy(&p, &mem[base + y * stride + x * 2], 2); fputc((p >> 11) * 255 / 31, o); fputc((p >> 5 & 63) * 255 / 63, o); fputc((p & 31) * 255 / 31, o); } fclose(o); }
+static void cfg(int a, int v) { while (d->clk) step(); d->cfg_a = a; d->cfg_wdata = v; d->cfg_wr = 1; run_c(1); while (d->clk) step(); d->cfg_wr = 0; run_c(1); }
+static void begin() {
+  d = new D; for (auto& b : mem) b = 0; d->rst = 1; d->ui_rst = 1; d->eval(); run_c(60); d->ui_rst = 0; run_c(40); d->rst = 0; run_c(400); cfg(0x13, 0xE4); cfg(0x04, 2); cfg(0x40, 1); run_c(100);
+  wr(0x20c, (480u << 16) | 639); wr(0x214, 0x0a0); wr(0x218, 150u << 11); wr(0x118, 640); wr(0x11c, 480); drain();
+}
+// ---- scenes ----
+static void par(float ax, float ay, float bx, float by, float cx, float cy, int32_t s0, int32_t t0, int32_t dsdx, int32_t dtdy) {
+  auto V = [](float v) { return (uint32_t)(int32_t)(v * 16) & 0xFFFF; }; wr(0x08, V(ax)); wr(0x0c, V(ay)); wr(0x10, V(bx)); wr(0x14, V(by)); wr(0x18, V(cx)); wr(0x1c, V(cy));
+  wr(0x20, 200 << 12); wr(0x24, 180 << 12); wr(0x28, 160 << 12); wr(0x2c, 0x4000 << 12); wr(0x30, 255 << 12); wr(0x34, s0); wr(0x38, t0); wr(0x3c, 1u << 30); wr(0x40, 1 << 8); wr(0x44, 1 << 8); wr(0x48, 0); wr(0x4c, 16 << 4); wr(0x50, 0); wr(0x54, dsdx); wr(0x58, 0); wr(0x5c, 0);
+  wr(0x60, 0); wr(0x64, 1 << 8); wr(0x68, 1 << 8); wr(0x6c, 0); wr(0x70, 0); wr(0x74, 0); wr(0x78, dtdy); wr(0x7c, 0); wr(0x80, ((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)) < 0 ? 0x80000000u : 0);
+}
+static void scene(int w, int h, int n, const std::string& F) {
+  bool T = F.find('t') != F.npos, M = F.find('m') != F.npos, Z = F.find('z') != F.npos, B = F.find('b') != F.npos; for (uint32_t i = TX; i < SIZE; i++) mem[i] = rnd();
+  if (Z) { wr(0x110, 0x600 | 0x4000); wr(0x130, 0xFFFF); wr(0x148, 0); wr(0x124, 0); } drain(); S = Stat(); int cols = 640 / w, rows = 480 / h;
+  uint32_t tm = 0x1 | 6 | (10 << 8) | (1 << 12) | (1 << 18) | (1 << 21) | (1 << 27), z = Z ? 0x10 | (3 << 5) | 0x400 : 0;
+  for (int pass = 0; pass < 1; pass++) for (int i = 0; i < n; i++) {
+    float x = (i % cols) * w, y = (i / cols % rows) * h;
+    for (int p = 0; p < (B ? 2 : 1); p++) {
+      if (i == 0 || B) { wr(0x104, T ? 0x08000005 : 0); wr(0x10c, p ? 0x00000010 | (2 << 8) | (0 << 12) : 0); wr(0x110, 0x4000 | 0x200 | (p ? (Z ? 0x10 | (2 << 5) : 0) : z)); if (T) { wr(0x300, tm); wr(0x304, M ? 32 << 6 : 0); wr(0x30c, p ? 0x8000 : 0); } }
+      int32_t st = M ? 3 << 17 : p ? 1 << 14 : 1 << 18; par(x, y, x + w, y, x + w, y + h, (i * 37 % 200) << 18, (i * 11 % 200) << 18, st, st); par(x, y, x + w, y + h, x, y + h, (i * 37 % 200) << 18, (i * 11 % 200) << 18, st, st);
+    }
+  }
+}
+static int32_t rr(int32_t a, int32_t b) { return a + (int32_t)(rnd() % (uint32_t)(b - a + 1)); }
+static bool step_by_step = false; static int stop_at = -1; static const char* argdump = "";               // to find the first difference: random <seed> <n> step [<operation> <file for the memory>]
+static void random_ops(uint64_t seed, int n) {
+  rs = seed * 0x9E3779B97F4A7C15ull + 1; for (int i = 0; i < 20; i++) rnd(); for (auto& b : mem) b = (uint8_t)rnd(); wr(0x140, rnd()); wr(0x12c, rnd()); wr(0x130, rnd()); wr(0x134, rnd()); wr(0x144, rnd()); wr(0x148, rnd()); for (int i = 0; i < 32; i++) wr(0x160 + 4 * i, rnd()); for (int i = 0; i < 24; i++) wr(0x324 + 4 * i, rnd() & (i % 12 >= 4 ? 0x7FFFFFF : ~0u));
+  bool clip = false; uint32_t cl = 0, cr = 640, ct = 0, cb = 480;
+  auto state = [&]() {
+    uint32_t z = rnd(), m = z & 0x1FFFF7; if (rnd() % 4) m |= 0x200; if (rnd() % 3) m &= ~2u; if (rnd() % 3) m &= ~4u; if (rnd() % 2) m &= ~0x2000u; m = (m & ~0xC000u) | (rnd() % 2 ? 0x4000 : 0); clip = m & 1; wr(0x110, m);
+    cl = rnd() % 600; cr = cl + 1 + rnd() % (640 - cl); ct = rnd() % 440; cb = ct + 1 + rnd() % (480 - ct); wr(0x118, cl << 16 | cr); wr(0x11c, ct << 16 | cb);
+    uint32_t a = rnd(); if (rnd() % 2) a &= ~1u; if (rnd() % 2) a &= ~0x10u; wr(0x10c, a); wr(0x108, rnd() % 3 ? 0 : rnd() & 0x3F); wr(0x104, rnd() % 4 ? 0x08000000 | (rnd() & 0x7FFFFFF) : rnd() & 0x7FFFFFF);
+    static const int fm[] = {0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14}; wr(0x300, (rnd() & 0x3FFFF0DF) | (uint32_t)fm[rnd() % 13] << 8); uint32_t lo = rnd() % 33, hi = lo + rnd() % (33 - lo); wr(0x304, lo | hi << 6 | (rnd() % 64) << 12 | (rnd() % 4 ? 0 : (rnd() & 7) << 20)); wr(0x308, rnd() & 0x3FFFF); wr(0x30c, rnd() & 0x3FFFF);
+  };
+  for (int i = 0; i < n; i++) {
+    uint32_t k = rnd() % 100; if (i == 0 || k < 30) state();
+    if (k < 90) {
+      int X0 = clip ? -200 : 0, X1 = clip ? 900 : 639, Y0 = clip ? -200 : 0, Y1 = clip ? 700 : 479, s = rnd() % 5, w = s == 0 ? 600 : s == 1 ? 6 : s == 2 ? 40 : s == 3 ? 150 : 20; int32_t x[3], y[3];
+      x[0] = rr(X0 * 16, X1 * 16); y[0] = rr(Y0 * 16, Y1 * 16); for (int j = 1; j < 3; j++) { x[j] = x[0] + rr(-w * 16, w * 16); y[j] = y[0] + rr(-w * 16, w * 16); }
+      if (rnd() % 12 == 0) { x[1] = x[0]; y[1] = y[0]; } if (rnd() % 12 == 0) { x[2] = x[1] + (x[1] - x[0]); y[2] = y[1] + (y[1] - y[0]); } if (rnd() % 8 == 0) y[1] = y[0]; if (rnd() % 8 == 0) x[2] = x[0];
+      for (int j = 0; j < 3; j++) { x[j] = x[j] < X0 * 16 ? X0 * 16 : x[j] > X1 * 16 ? X1 * 16 : x[j]; y[j] = y[j] < Y0 * 16 ? Y0 * 16 : y[j] > Y1 * 16 ? Y1 * 16 : y[j]; wr(0x08 + 8 * j, x[j] & 0xFFFF); wr(0x0c + 8 * j, y[j] & 0xFFFF); }
+      for (int j = 0; j < 24; j++) if (i == 0 || rnd() % 3) { int g = j >= 8; uint32_t v; switch (j % 8) { case 0: case 1: case 2: case 4: v = g ? rr(-3000, 3000) : rnd() & 0xFFFFF; break; case 3: v = g ? rr(-60000, 60000) : rnd() & 0xFFFFFFF; break; case 7: v = g ? rr(-400000, 400000) : 0x1000000 + rnd() % 0x3F000000; break; default: v = g ? rr(-600000, 600000) : rr(-60000000, 60000000); } wr(0x20 + 4 * j, v); }
+      int64_t ar = (int64_t)(x[1] - x[0]) * (y[2] - y[0]) - (int64_t)(x[2] - x[0]) * (y[1] - y[0]); uint32_t sg = ar < 0 ? 0x80000000u : 0; if (rnd() % 16 == 0) sg ^= 0x80000000u; wr(0x80, sg);
+    } else if (k < 92) wr(0x124, 0);
+    else if (k < 95) { static const int lf[] = {0, 1, 2, 4, 5, 12, 13, 14, 15}; wr(0x114, lf[rnd() % 9] | (rnd() & 0x3FF0 & ~0x20u)); for (int j = 0; j < 12; j++) wr(0x400000 | (rnd() % 480) << 11 | (rnd() % 320) << 2, rnd(), rnd() % 4 ? 15 : rnd() % 2 ? 3 : 12); }
+    else if (k < 98) { uint32_t b = rnd() & 0x1FF000; for (int j = 0; j < 40; j++) wr(0x800000 | b | (uint32_t)j << 2, rnd()); }
+    else if (k < 99) wr(0x128, 0); else wr(0x120, 0);
+    if (step_by_step) { std::string o; for (auto& w : q) { char b[40]; snprintf(b, 40, " %x=%x", w.a, w.v); o += b; } drain(); printf("op %d kind %u %08x %08x %08x %08x", i, k, crc(0, 0x96000), crc(0x96000, 0x96000), crc(0x12C000, 0x96000), crc(0x1C2000, SIZE - 0x1C2000)); printf("%s\n", o.c_str()); if (i == stop_at) { FILE* o = fopen(argdump, "wb"); fwrite(&mem[0], 1, SIZE, o); fclose(o); exit(0); } }
+    if (q.size() > 3000) while (q.size() > 200) step();
+    if (rnd() % 60 == 0) { drain(); wr(0x114, rnd() & 0x1C0F0); drain(); for (int j = 0; j < 4; j++) printf("%08x ", rd(0x400000 | (rnd() % 480) << 11 | (rnd() % 320) << 2)); }
+  }
+  drain(); printf("\ncounters"); for (int a = 0x14c; a <= 0x15c; a += 4) printf(" %08x", rd(a)); printf("\nall memory %08x, %llu triangles, %llu pixels\n", crc(0, SIZE), (unsigned long long)S.tri, (unsigned long long)S.pix);
+}
+int main(int argc, char** argv) {
+  std::string m = argc > 1 ? argv[1] : "", F = argc > 5 ? argv[5] : "tz"; if (m == "") { printf("see the head of tb_voodoo_bench.cpp\n"); return 2; } begin();
+  if (m == "fill") { wr(0x110, 0x600 | 0x4000); wr(0x130, 0x1234); wr(0x148, 0x00FF00); S = Stat(); wr(0x124, 0); drain(); report("fast fill"); }
+  else if (m == "quad") { scene(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), F); drain(); char n[80]; snprintf(n, 80, "quads %sx%s, %s of them, %s", argv[2], argv[3], argv[4], F.c_str()); report(n); if (argc > 6) ppm(argv[6], 0x96000, 640, 480, 1280); }
+  else if (m == "random") step_by_step = argc > 4, stop_at = argc > 6 ? atoi(argv[5]) : -1, argdump = argc > 6 ? argv[6] : "", random_ops(strtoull(argv[2], 0, 0), atoi(argv[3]));
+  else return 2;
+  printf("frame buffer %08x %08x, depth %08x\n", crc(0, 0x96000), crc(0x96000, 0x96000), crc(0x12C000, 0x96000)); return 0;
+}

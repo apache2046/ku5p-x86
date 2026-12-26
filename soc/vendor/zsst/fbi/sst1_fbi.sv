@@ -62,7 +62,7 @@ module sst1_fbi #(
         ST_LFB_PIPE_SETUP,
         ST_FILL,
         ST_TRI_SETUP,
-        ST_TRI_TEST,
+        ST_UNUSED,
         ST_TRI_PREFETCH,
         ST_TRI_EVALUATE,
         ST_TRI_PIPE_WAIT,
@@ -95,22 +95,12 @@ module sst1_fbi #(
     logic [23:0] lfb_read_address;
     logic [3:0] lfb_read_lane;
 
-    logic signed [16:0] ax, ay, bx, by, cx, cy;
+    logic signed [16:0] ax, ay;
     logic signed [16:0] raster_x, raster_y;
-    logic signed [16:0] min_x, max_x, max_y;
-    logic signed [37:0] edge_ab, edge_bc, edge_ca;
     logic triangle_negative;
-    logic signed [17:0] sample_x, sample_y;
-    logic triangle_inside;
-    logic [23:0] triangle_iter_rgb;
-    logic [7:0] triangle_iter_alpha;
-    logic signed [47:0] triangle_iter_z;
-    logic signed [63:0] triangle_iter_w;
-    logic signed [63:0] triangle_iter_tw;   // the texture chip's W
-    logic signed [63:0] triangle_iter_s;
-    logic signed [63:0] triangle_iter_t;
-    logic [23:0] triangle_texture_rgb;
-    logic [7:0] triangle_texture_alpha;
+    // (ku5p-x86) The rows of the triangle come from sst1_spans, the walker only meets pixels inside
+    logic spans_valid, spans_ready, spans_busy, walk_valid;
+    logic signed [16:0] spans_y, spans_first, spans_last, walk_last;
     logic [15:0] destination_color;
     logic [15:0] destination_aux;
     logic [31:0] stipple_value;
@@ -127,16 +117,17 @@ module sst1_fbi #(
     logic [15:0] pixel_aux_value;
     logic [23:0] triangle_color_address;
     logic [23:0] triangle_aux_address;
-    logic triangle_texture_request_pending;
-    logic triangle_texture_done;
     logic triangle_aux_request_pending;
     logic triangle_aux_done;
     logic triangle_color_request_pending;
     logic triangle_color_done;
 
-    logic [10:0] fill_x, fill_y;
+    // (ku5p-x86) Fast fill: eight pixels, a write of memory, a clock; a row of colour, then the row of depth
+    logic [10:0] fill_y;
+    logic [7:0] fill_group;
     logic [10:0] fill_left, fill_right, fill_high;
-    logic fill_color_done;
+    logic fill_aux, fill_plane_on, fill_row_end;
+    logic [7:0] fill_lanes;
 
     logic [23:0] row_width;
     logic [23:0] buffer_size;
@@ -212,10 +203,9 @@ module sst1_fbi #(
     // the raster walker to stop at ordinary scanline boundaries.
     localparam integer STREAM_FIFO_DEPTH = 64;
     localparam integer STREAM_FIFO_BITS = $clog2(STREAM_FIFO_DEPTH);
-    logic stream_fast_path, stream_textured, stream_needs_join;
-    logic stream_pixel_eligible, stream_issue_slot_ready;
+    logic stream_textured, stream_needs_join;
+    logic stream_issue_slot_ready;
     logic stream_step, stream_issue, stream_dispatch, stream_pipeline_fire;
-    logic stream_row_started;
     logic stream_issue_valid;
     logic [9:0] stream_pixel_x, stream_pixel_y;
     logic stream_stipple;
@@ -269,6 +259,18 @@ module sst1_fbi #(
 
     assign current_stipple = stipple_value;
     assign current_stipple_generation = observed_stipple_generation;
+
+    sst1_spans spans (
+        .clk, .reset_n, .start(state == ST_TRI_SETUP),
+        .ax(work.triangle_parameters[0][15:0]), .ay(work.triangle_parameters[1][15:0]),
+        .bx(work.triangle_parameters[2][15:0]), .by(work.triangle_parameters[3][15:0]),
+        .cx(work.triangle_parameters[4][15:0]), .cy(work.triangle_parameters[5][15:0]),
+        .negative(triangle_negative), .clip_enable(work.fbz_mode[0]),
+        .clip_left(work.clip_left_right[25:16]), .clip_right(work.clip_left_right[9:0]),
+        .clip_low(work.clip_low_y_high_y[25:16]), .clip_high(work.clip_low_y_high_y[9:0]),
+        .row_valid(spans_valid), .row_ready(spans_ready), .row_y(spans_y), .row_first(spans_first), .row_last(spans_last),
+        .busy(spans_busy)
+    );
 
     sst1_fb_read_cache #(
         .MSHR_COUNT(8), .PREFETCH_LINES(FB_READ_PREFETCH_LINES),
@@ -449,30 +451,6 @@ module sst1_fbi #(
         end
     endfunction
 
-    function automatic logic signed [16:0] min3(
-        input logic signed [16:0] a,
-        input logic signed [16:0] b,
-        input logic signed [16:0] c
-    );
-        logic signed [16:0] value;
-        begin
-            value = a < b ? a : b;
-            return value < c ? value : c;
-        end
-    endfunction
-
-    function automatic logic signed [16:0] max3(
-        input logic signed [16:0] a,
-        input logic signed [16:0] b,
-        input logic signed [16:0] c
-    );
-        logic signed [16:0] value;
-        begin
-            value = a > b ? a : b;
-            return value > c ? value : c;
-        end
-    endfunction
-
     always_comb begin
         row_width = {20'd0, work.fbi_init1[7:4]} << 7;
         buffer_size = {15'd0, work.fbi_init2[19:11]} << 12;
@@ -480,29 +458,11 @@ module sst1_fbi #(
         back_base = displayed_buffer[0] ? 24'd0 : buffer_size;
         aux_base = buffer_size << 1;
         draw_base = work.fbz_mode[15:14] == 2'd1 ? back_base : front_base;
-        sample_x = (raster_x <<< 4) + 8;
-        sample_y = (raster_y <<< 4) + 8;
-        edge_ab = ((sample_x - ax) * (by - ay)) -
-                  ((sample_y - ay) * (bx - ax));
-        edge_bc = ((sample_x - bx) * (cy - by)) -
-                  ((sample_y - by) * (cx - bx));
-        edge_ca = ((sample_x - cx) * (ay - cy)) -
-                  ((sample_y - cy) * (ax - cx));
-        triangle_inside = triangle_negative ?
-                          (edge_ab >= 0 && edge_bc >= 0 && edge_ca >= 0) :
-                          (edge_ab <= 0 && edge_bc <= 0 && edge_ca <= 0);
         need_color_read = work.alpha_mode[4];
         need_aux_read = work.fbz_mode[4] ||
                         (work.alpha_mode[4] && work.fbz_mode[18]);
         stream_textured = work.fbz_color_path[27];
         stream_needs_join = stream_textured || need_color_read || need_aux_read;
-        stream_fast_path = work.fbz_mode[9] || work.fbz_mode[10];
-        stream_pixel_eligible = triangle_inside &&
-            (!work.fbz_mode[0] ||
-             (raster_x >= $signed({1'b0, work.clip_left_right[25:16]}) &&
-              raster_x <  $signed({1'b0, work.clip_left_right[9:0]}) &&
-              raster_y >= $signed({1'b0, work.clip_low_y_high_y[25:16]}) &&
-              raster_y <  $signed({1'b0, work.clip_low_y_high_y[9:0]})));
         stream_output = state == ST_TRI_STREAM ||
                         state == ST_TRI_STREAM_DRAIN;
         stream_dispatch = stream_output && stream_issue_valid &&
@@ -511,10 +471,11 @@ module sst1_fbi #(
             (!need_aux_read || fb_aux_lookup_ready);
         stream_issue_slot_ready = !stream_issue_valid ||
             (stream_needs_join ? stream_dispatch : pixel_input_ready);
-        stream_step = state == ST_TRI_STREAM && stream_issue_slot_ready &&
-                      (!stream_pixel_eligible ||
-                       stream_pending_count < STREAM_FIFO_DEPTH);
-        stream_issue = stream_step && stream_pixel_eligible;
+        stream_step = state == ST_TRI_STREAM && walk_valid && stream_issue_slot_ready &&
+                      stream_pending_count < STREAM_FIFO_DEPTH;
+        stream_issue = stream_step;
+        spans_ready = state == ST_TRI_STREAM &&
+                      (!walk_valid || (stream_step && raster_x == walk_last));
         stream_texture_push = stream_dispatch && stream_needs_join;
         stream_texture_pop = stream_output && stream_needs_join &&
             stream_join_count != 0 && pixel_input_ready &&
@@ -540,25 +501,13 @@ module sst1_fbi #(
                                stream_join_stipple[stream_join_head] :
                            stream_output ? stream_stipple :
                                            pixel_stipple_latched;
-        pipeline_iter_rgb = stream_output && stream_needs_join ?
-                                stream_join_rgb[stream_join_head] :
-                            stream_output ? stream_iter_rgb :
-                                            triangle_iter_rgb;
-        pipeline_iter_alpha = stream_output && stream_needs_join ?
-                                  stream_join_alpha[stream_join_head] :
-                              stream_output ? stream_iter_alpha :
-                                              triangle_iter_alpha;
-        pipeline_iter_z = stream_output && stream_needs_join ?
-                              stream_join_z[stream_join_head] :
-                          stream_output ? stream_iter_z : triangle_iter_z;
-        pipeline_iter_w = stream_output && stream_needs_join ?
-                              stream_join_w[stream_join_head] :
-                          stream_output ? stream_iter_w : triangle_iter_w;
-        pipeline_texture_rgb = stream_output && stream_textured ?
-                                   texture_result.rgb : triangle_texture_rgb;
-        pipeline_texture_alpha = stream_output && stream_textured ?
-                                     texture_result.alpha :
-                                     triangle_texture_alpha;
+        // (a pixel written by the host has none of these)
+        pipeline_iter_rgb = !stream_output ? 24'd0 : stream_needs_join ? stream_join_rgb[stream_join_head] : stream_iter_rgb;
+        pipeline_iter_alpha = !stream_output ? 8'd0 : stream_needs_join ? stream_join_alpha[stream_join_head] : stream_iter_alpha;
+        pipeline_iter_z = !stream_output ? 48'sd0 : stream_needs_join ? stream_join_z[stream_join_head] : stream_iter_z;
+        pipeline_iter_w = !stream_output ? 64'sd0 : stream_needs_join ? stream_join_w[stream_join_head] : stream_iter_w;
+        pipeline_texture_rgb = stream_output && stream_textured ? texture_result.rgb : 24'd0;
+        pipeline_texture_alpha = stream_output && stream_textured ? texture_result.alpha : 8'd0;
         pipeline_destination_color = stream_output && need_color_read ?
                                      fb_color_response_data : destination_color;
         pipeline_destination_aux = stream_output && need_aux_read ?
@@ -604,28 +553,24 @@ module sst1_fbi #(
                             fb_color_cache_mem_rsp_ready :
                         mem_rsp.tag[7:4] == 4'h5 ?
                             fb_aux_cache_mem_rsp_ready : legacy_mem_rsp_ready;
-        texture_sample_valid = stream_output && stream_textured ?
-                               stream_issue_valid &&
+        texture_sample_valid = stream_output && stream_textured && stream_issue_valid &&
                                    (!need_color_read || fb_color_lookup_ready) &&
-                                   (!need_aux_read || fb_aux_lookup_ready) :
-                               state == ST_TRI_PREFETCH &&
-                                   triangle_texture_request_pending;
+                                   (!need_aux_read || fb_aux_lookup_ready);
         texture_sample = '0;
-        texture_sample.pixel_x = stream_output ? stream_pixel_x : raster_x[9:0];
-        texture_sample.pixel_y = stream_output ? stream_pixel_y : raster_y[9:0];
-        texture_sample.s_over_w = stream_output ? stream_iter_s : triangle_iter_s;
-        texture_sample.t_over_w = stream_output ? stream_iter_t : triangle_iter_t;
-        texture_sample.one_over_w = stream_output ? stream_iter_tw : triangle_iter_tw;
+        texture_sample.pixel_x = stream_pixel_x;
+        texture_sample.pixel_y = stream_pixel_y;
+        texture_sample.s_over_w = stream_iter_s;
+        texture_sample.t_over_w = stream_iter_t;
+        texture_sample.one_over_w = stream_iter_tw;
         texture_sample.dsdx = work.triangle_parameters[19];
         texture_sample.dtdx = work.triangle_parameters[20];
         texture_sample.dsdy = work.triangle_parameters[27];
         texture_sample.dtdy = work.triangle_parameters[28];
         texture_sample.state = work;
-        texture_result_ready = stream_output && stream_textured ?
+        texture_result_ready = stream_output && stream_textured &&
                                stream_join_count != 0 && pixel_input_ready &&
                                    (!need_color_read || fb_color_response_valid) &&
-                                   (!need_aux_read || fb_aux_response_valid) :
-                               state == ST_TRI_PREFETCH && !triangle_texture_done;
+                                   (!need_aux_read || fb_aux_response_valid);
         fb_color_lookup_valid = stream_output && need_color_read &&
             stream_issue_valid && (!stream_textured || texture_sample_ready) &&
             (!need_aux_read || fb_aux_lookup_ready);
@@ -667,12 +612,6 @@ module sst1_fbi #(
                     active_write_data = lfb_aux[1];
                 end
             endcase
-        end else if (state == ST_FILL) begin
-            active_write_valid = !fill_color_done ? work.fbz_mode[9] : work.fbz_mode[10];
-            active_write_address = (!fill_color_done ? draw_base : aux_base) +
-                                   fill_y * row_width + fill_x * 2;
-            active_write_data = !fill_color_done ? rgb888_to_565(work.color1[23:0]) :
-                                                   work.za_color[15:0];
         end else if (state == ST_TRI_WRITE_COLOR) begin
             active_write_valid = pixel_color_write;
             active_write_address = triangle_color_address;
@@ -684,7 +623,6 @@ module sst1_fbi #(
         end
 
         active_write_aux = state == ST_TRI_WRITE_AUX ||
-                           (state == ST_FILL && fill_color_done) ||
                            (state == ST_LFB_WRITE && lfb_step >= 3'd2);
         write_update_ready = active_write_aux ? aux_update_ready :
                                                 color_update_ready;
@@ -757,7 +695,20 @@ module sst1_fbi #(
         read_request.order_class = SST1_ORDER_SOURCE;
         read_request.write = 1'b0;
         read_request_valid = 1'b0;
-        if (state == ST_LFB_READ_REQ) begin
+        fill_plane_on = fill_aux ? work.fbz_mode[10] : work.fbz_mode[9];
+        for (int lane = 0; lane < 8; lane++)
+            fill_lanes[lane] = {fill_group, 3'(lane)} >= fill_left && {fill_group, 3'(lane)} < fill_right;
+        fill_row_end = {fill_group, 3'd7} + 12'd1 >= {1'b0, fill_right};
+        if (state == ST_FILL) begin
+            read_request_valid = fill_plane_on && |fill_lanes;
+            read_request.write = 1'b1;
+            read_request.addr = memory_base + {16'd0, fill_address};
+            read_request.wdata = {8{fill_aux ? work.za_color[15:0] : rgb888_to_565(work.color1[23:0])}};
+            for (int lane = 0; lane < 8; lane++)
+                read_request.wstrb[2*lane +: 2] = {2{fill_lanes[lane]}};
+            read_request.tag = 8'h01;
+            read_request.source = SST1_MEM_FB_WRITE;
+        end else if (state == ST_LFB_READ_REQ) begin
             read_request_valid = 1'b1;
             read_request.addr = memory_base +
                                 {16'd0, lfb_read_address[23:4], 4'd0};
@@ -871,6 +822,8 @@ module sst1_fbi #(
                                                                   (displayed_buffer[0] ? lfb_read_dist : 24'd0);
     (* use_dsp = "no" *) wire [23:0] lfb_read_row;
     (* use_dsp = "no" *) wire [23:0] lfb_read_sum;
+    // The address of a group of eight pixels of a fast fill
+    wire [23:0] fill_address = (fill_aux ? aux_base : draw_base) + 24'(fill_y * row_width) + {12'd0, fill_group, 4'd0};
     assign lfb_read_row = {13'd0, lfb_read_y} * {13'd0, lfb.state.fbi_init1[7:4], 7'd0};
     assign lfb_read_sum = lfb_read_base + lfb_read_row + {13'd0, lfb.offset[10:1], 1'b0};
 
@@ -900,9 +853,6 @@ module sst1_fbi #(
         logic signed [63:0] t_value;
         logic signed [17:0] dx_subpixel;
         logic signed [17:0] dy_subpixel;
-        logic [7:0] red;
-        logic [7:0] green;
-        logic [7:0] blue;
         logic [31:0] read_word;
         integer stream_index;
 
@@ -925,10 +875,7 @@ module sst1_fbi #(
             pixel_stipple_latched <= 1'b1;
             last_alpha <= 32'd0;
             last_w <= 32'd0;
-            triangle_texture_rgb <= 24'd0;
-            triangle_texture_alpha <= 8'd0;
-            triangle_texture_request_pending <= 1'b0;
-            triangle_texture_done <= 1'b0;
+            walk_valid <= 1'b0;
             triangle_aux_request_pending <= 1'b0;
             triangle_aux_done <= 1'b0;
             triangle_color_request_pending <= 1'b0;
@@ -943,7 +890,6 @@ module sst1_fbi #(
             color_span_data <= '0;
             aux_span_data <= '0;
             stream_issue_valid <= 1'b0;
-            stream_row_started <= 1'b0;
             stream_address_valid <= '0;
             stream_fifo_head <= '0;
             stream_fifo_tail <= '0;
@@ -1253,12 +1199,14 @@ module sst1_fbi #(
                             end else begin
                                 fill_high <= command.state.clip_low_y_high_y[9:0];
                             end
-                            fill_x <= command.state.clip_left_right[25:16];
+                            fill_group <= {1'b0, command.state.clip_left_right[25:19]};
                             fill_y <= command.state.fbz_mode[17] ?
                                       command.state.video_dimensions[25:16] -
                                       command.state.clip_low_y_high_y[9:0] :
                                       command.state.clip_low_y_high_y[25:16];
-                            fill_color_done <= 1'b0;
+                            fill_aux <= 1'b0;
+                            color_span_valid <= 1'b0;
+                            aux_span_valid <= 1'b0;
                             state <= ST_FILL;
                         end else if (command.kind inside {SST1_COMMAND_TRIANGLE_FIXED,
                                                          SST1_COMMAND_TRIANGLE_FLOAT}) begin
@@ -1307,8 +1255,6 @@ module sst1_fbi #(
                         pixel_stipple_latched <= stipple_candidate;
                         if (!work.fbz_mode[12])
                             stipple_value <= {stipple_value[30:0], stipple_value[31]};
-                        triangle_texture_request_pending <= 1'b0;
-                        triangle_texture_done <= 1'b1;
                         triangle_aux_request_pending <= need_aux_read;
                         triangle_aux_done <= !need_aux_read;
                         triangle_color_request_pending <= need_color_read;
@@ -1322,20 +1268,19 @@ module sst1_fbi #(
                 end
 
                 ST_FILL: begin
-                    if (!active_write_valid || write_update_fire) begin
-                        if (!fill_color_done && work.fbz_mode[10]) begin
-                            fill_color_done <= 1'b1;
+                    if (!read_request_valid || request_fire) begin
+                        if (fill_plane_on && !fill_row_end) begin
+                            fill_group <= fill_group + 8'd1;
                         end else begin
-                            fill_color_done <= 1'b0;
-                            pixels_out <= {8'd0, pixels_out[23:0] + 1'b1};
-                            if (fill_x + 1'b1 >= fill_right) begin
-                                fill_x <= fill_left;
+                            fill_group <= {1'b0, work.clip_left_right[25:19]};
+                            fill_aux <= !fill_aux;
+                            if (fill_aux) begin
+                                if (fill_right > fill_left)
+                                    pixels_out <= {8'd0, pixels_out[23:0] + 24'(fill_right - fill_left)};
                                 if (fill_y + 1'b1 >= fill_high)
                                     state <= ST_WRITE_DRAIN;
                                 else
                                     fill_y <= fill_y + 1'b1;
-                            end else begin
-                                fill_x <= fill_x + 1'b1;
                             end
                         end
                     end
@@ -1344,36 +1289,17 @@ module sst1_fbi #(
                 ST_TRI_SETUP: begin
                     ax <= $signed(work.triangle_parameters[0][15:0]);
                     ay <= $signed(work.triangle_parameters[1][15:0]);
-                    bx <= $signed(work.triangle_parameters[2][15:0]);
-                    by <= $signed(work.triangle_parameters[3][15:0]);
-                    cx <= $signed(work.triangle_parameters[4][15:0]);
-                    cy <= $signed(work.triangle_parameters[5][15:0]);
-                    min_x <= (min3($signed(work.triangle_parameters[0][15:0]),
-                                  $signed(work.triangle_parameters[2][15:0]),
-                                  $signed(work.triangle_parameters[4][15:0])) + 7) >>> 4;
-                    max_x <= (max3($signed(work.triangle_parameters[0][15:0]),
-                                  $signed(work.triangle_parameters[2][15:0]),
-                                  $signed(work.triangle_parameters[4][15:0])) + 7) >>> 4;
-                    max_y <= (max3($signed(work.triangle_parameters[1][15:0]),
-                                  $signed(work.triangle_parameters[3][15:0]),
-                                  $signed(work.triangle_parameters[5][15:0])) + 7) >>> 4;
-                    raster_x <= (min3($signed(work.triangle_parameters[0][15:0]),
-                                     $signed(work.triangle_parameters[2][15:0]),
-                                     $signed(work.triangle_parameters[4][15:0])) + 7) >>> 4;
-                    raster_y <= (min3($signed(work.triangle_parameters[1][15:0]),
-                                     $signed(work.triangle_parameters[3][15:0]),
-                                     $signed(work.triangle_parameters[5][15:0])) + 7) >>> 4;
                     stream_fifo_head <= '0;
                     stream_fifo_tail <= '0;
                     stream_fifo_count <= '0;
                     stream_pending_count <= '0;
                     stream_issue_valid <= 1'b0;
-                    stream_row_started <= 1'b0;
+                    walk_valid <= 1'b0;
                     stream_address_valid <= '0;
                     stream_join_head <= '0;
                     stream_join_tail <= '0;
                     stream_join_count <= '0;
-                    state <= stream_fast_path ? ST_TRI_STREAM : ST_TRI_TEST;
+                    state <= ST_TRI_STREAM;
                 end
 
                 ST_TRI_STREAM: begin
@@ -1435,19 +1361,15 @@ module sst1_fbi #(
                                 stipple_value <= {stipple_value[30:0],
                                                   stipple_value[31]};
                         end
-                        if ((!stream_pixel_eligible && stream_row_started) ||
-                            raster_x >= max_x) begin
-                            raster_x <= min_x;
-                            stream_row_started <= 1'b0;
-                            if (raster_y >= max_y)
-                                state <= ST_TRI_STREAM_DRAIN;
-                            else
-                                raster_y <= raster_y + 1'b1;
-                        end else begin
-                            raster_x <= raster_x + 1'b1;
-                            if (stream_pixel_eligible)
-                                stream_row_started <= 1'b1;
-                        end
+                        raster_x <= raster_x + 1'b1;
+                    end
+                    if (spans_ready) begin
+                        walk_valid <= spans_valid;
+                        raster_x <= spans_first;
+                        raster_y <= spans_y;
+                        walk_last <= spans_last;
+                        if (!spans_valid && !spans_busy)
+                            state <= ST_TRI_STREAM_DRAIN;
                     end
                 end
 
@@ -1458,89 +1380,6 @@ module sst1_fbi #(
                         state <= ST_WRITE_DRAIN;
                 end
 
-                ST_TRI_TEST: begin
-                    if (triangle_inside &&
-                        (!work.fbz_mode[0] ||
-                         (raster_x >= $signed({1'b0, work.clip_left_right[25:16]}) &&
-                          raster_x <  $signed({1'b0, work.clip_left_right[9:0]}) &&
-                          raster_y >= $signed({1'b0, work.clip_low_y_high_y[25:16]}) &&
-                          raster_y <  $signed({1'b0, work.clip_low_y_high_y[9:0]})))) begin
-                        dx_subpixel = (raster_x <<< 4) + 8 - ax;
-                        dy_subpixel = (raster_y <<< 4) + 8 - ay;
-                        red_value = $signed(work.triangle_parameters[6]) +
-                            (($signed(work.triangle_parameters[14]) * dx_subpixel +
-                              $signed(work.triangle_parameters[22]) * dy_subpixel) >>> 4);
-                        green_value = $signed(work.triangle_parameters[7]) +
-                            (($signed(work.triangle_parameters[15]) * dx_subpixel +
-                              $signed(work.triangle_parameters[23]) * dy_subpixel) >>> 4);
-                        blue_value = $signed(work.triangle_parameters[8]) +
-                            (($signed(work.triangle_parameters[16]) * dx_subpixel +
-                              $signed(work.triangle_parameters[24]) * dy_subpixel) >>> 4);
-                        z_value = $signed(work.triangle_parameters[9]) +
-                            (($signed(work.triangle_parameters[17]) * dx_subpixel +
-                              $signed(work.triangle_parameters[25]) * dy_subpixel) >>> 4);
-                        alpha_value = $signed(work.triangle_parameters[10]) +
-                            (($signed(work.triangle_parameters[18]) * dx_subpixel +
-                              $signed(work.triangle_parameters[26]) * dy_subpixel) >>> 4);
-                        w_value = stw_parameter(work, 13) +
-                            ((stw_parameter(work, 21) * dx_subpixel +
-                              stw_parameter(work, 29) * dy_subpixel) >>> 4);
-                        tw_value = tmu_w_parameter(work, 0) +
-                            ((tmu_w_parameter(work, 1) * dx_subpixel +
-                              tmu_w_parameter(work, 2) * dy_subpixel) >>> 4);
-                        s_value = stw_parameter(work, 11) +
-                            ((stw_parameter(work, 19) * dx_subpixel +
-                              stw_parameter(work, 27) * dy_subpixel) >>> 4);
-                        t_value = stw_parameter(work, 12) +
-                            ((stw_parameter(work, 20) * dx_subpixel +
-                              stw_parameter(work, 28) * dy_subpixel) >>> 4);
-                        red = clamp_color(red_value);
-                        green = clamp_color(green_value);
-                        blue = clamp_color(blue_value);
-                        triangle_iter_rgb <= {red, green, blue};
-                        triangle_iter_alpha <= clamp_color(alpha_value);
-                        triangle_iter_z <= z_value;
-                        triangle_iter_w <= w_value;
-                        triangle_iter_tw <= tw_value;
-                        triangle_iter_s <= s_value;
-                        triangle_iter_t <= t_value;
-                        pixel_stipple_latched <= stipple_candidate;
-                        last_alpha <= alpha_value[31:0];
-                        last_w <= w_value[31:0];
-                        triangle_color_address <= draw_base +
-                            (work.fbz_mode[17] ?
-                            (work.video_dimensions[25:16] - 1'b1 - raster_y) : raster_y) *
-                            row_width + raster_x * 2;
-                        triangle_aux_address <= aux_base +
-                            (work.fbz_mode[17] ?
-                            (work.video_dimensions[25:16] - 1'b1 - raster_y) : raster_y) *
-                            row_width + raster_x * 2;
-                        pixels_in <= {8'd0, pixels_in[23:0] + 1'b1};
-                        if (!work.fbz_mode[12])
-                            stipple_value <= {stipple_value[30:0], stipple_value[31]};
-                        triangle_texture_request_pending <= work.fbz_color_path[27];
-                        triangle_texture_done <= !work.fbz_color_path[27];
-                        triangle_aux_request_pending <= need_aux_read;
-                        triangle_aux_done <= !need_aux_read;
-                        triangle_color_request_pending <= need_color_read;
-                        triangle_color_done <= !need_color_read;
-                        if (!work.fbz_color_path[27]) begin
-                            triangle_texture_rgb <= 24'd0;
-                            triangle_texture_alpha <= 8'd0;
-                        end
-                        state <= ST_TRI_PREFETCH;
-                    end else begin
-                        if (raster_x >= max_x) begin
-                            raster_x <= min_x;
-                            if (raster_y >= max_y)
-                                state <= ST_WRITE_DRAIN;
-                            else
-                                raster_y <= raster_y + 1'b1;
-                        end else begin
-                            raster_x <= raster_x + 1'b1;
-                        end
-                    end
-                end
                 ST_TRI_PREFETCH: begin
                     if (triangle_aux_request_pending && aux_value_ready) begin
                         destination_aux <= cached_aux_value;
@@ -1551,13 +1390,6 @@ module sst1_fbi #(
                         destination_color <= cached_color_value;
                         triangle_color_request_pending <= 1'b0;
                         triangle_color_done <= 1'b1;
-                    end
-                    if (texture_sample_valid && texture_sample_ready)
-                        triangle_texture_request_pending <= 1'b0;
-                    if (texture_result_valid && texture_result_ready) begin
-                        triangle_texture_rgb <= texture_result.rgb;
-                        triangle_texture_alpha <= texture_result.alpha;
-                        triangle_texture_done <= 1'b1;
                     end
                     if (request_fire) begin
                         if (read_request.tag == 8'h20)
@@ -1590,9 +1422,7 @@ module sst1_fbi #(
                             triangle_color_done <= 1'b1;
                         end
                     end
-                    if ((triangle_texture_done ||
-                         (texture_result_valid && texture_result_ready)) &&
-                        (triangle_aux_done ||
+                    if ((triangle_aux_done ||
                          (triangle_aux_request_pending && aux_value_ready) ||
                          (mem_rsp_valid && mem_rsp_ready && mem_rsp.tag == 8'h20)) &&
                         (triangle_color_done ||
@@ -1632,22 +1462,11 @@ module sst1_fbi #(
                     state <= ST_PIXEL_FINISH;
                 end
                 ST_PIXEL_FINISH: begin
-                    if (pixel_source_lfb) begin
-                        if (!lfb_step[0]) begin
-                            lfb_step <= 3'd1;
-                            state <= ST_LFB_PIPE_SETUP;
-                        end else begin
-                            state <= ST_WRITE_DRAIN;
-                        end
+                    if (!lfb_step[0]) begin
+                        lfb_step <= 3'd1;
+                        state <= ST_LFB_PIPE_SETUP;
                     end else begin
-                        state <= ST_TRI_TEST;
-                        if (raster_x >= max_x) begin
-                            raster_x <= min_x;
-                            if (raster_y >= max_y)
-                                state <= ST_WRITE_DRAIN;
-                            else
-                                raster_y <= raster_y + 1'b1;
-                        end else raster_x <= raster_x + 1'b1;
+                        state <= ST_WRITE_DRAIN;
                     end
                 end
                 ST_WRITE_DRAIN: begin

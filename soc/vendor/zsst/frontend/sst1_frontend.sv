@@ -58,7 +58,8 @@ module sst1_frontend (
 
     // The real chip's 64 entries spill into its memory FIFO (up to 65536);
     // here a deeper queue of its own. Status still says at most 63 free.
-    localparam int FIFO_DEPTH = 1024;
+    // (ku5p-x86) 16384 entries: some hundred triangles, so that the CPU works on while the chip draws.
+    localparam int FIFO_DEPTH = 16384;
     localparam int FIFO_COUNT_BITS = $clog2(FIFO_DEPTH + 1);
 
     localparam int RENDER_STATE_WIDTH = $bits(sst1_render_state_t);

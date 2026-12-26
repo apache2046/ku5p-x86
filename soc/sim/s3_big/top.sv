@@ -50,6 +50,8 @@ module top(
   logic [31:0] vw_be;
   vid_mem_port #(.CLEAR(1'b0)) u_vp(.clk, .rst, .vm_go, .vm_row, .vm_be, .vm_wd, .vm_room, .vr_req, .vr_row, .vr_q, .vr_done, .sc_go, .sc_cur, .sc_cur_line, .sc_line, .sc_beats, .sc_bank, .sc_wr, .sc_a, .sc_cur_wr, .sc_d, .ov_go, .ov_line, .ov_beats, .ov_bank, .ov_wr,
     .fw_v(1'b0), .fw_line(19'd0), .fw_d(256'd0), .fw_rdy(), .fr_go(1'b0), .fr_line(19'd0), .fr_n(8'd0), .fr_v(), .fr_i(), .fr_d(), .fr_rdy(1'b1), .ui_clk, .ui_rst(v_rst), .vw_valid, .vw_addr, .vw_data, .vw_be, .vw_ready, .vq_valid, .vq_addr, .vq_ready, .vd_valid, .vd_data);
-  ku5p_ddr4_bridge u_br(.soc_clk(clk), .soc_rst(rst), .ram_req, .ram_wr, .ram_line_addr, .ram_wdata(256'd0), .ram_pipe_en(1'b1), .ram_ack(), .ram_cmd_ack, .ram_rd_valid, .ram_rdata(), .ui_clk, .ui_rst, .init_calib_complete,
+  ku5p_ddr4_bridge u_br(
+    .g_valid(1'b0), .g_wr(1'b0), .g_addr(26'd0), .g_data(256'd0), .g_be(32'd0), .g_ready(), .gd_valid(), .gd_data(),
+    .soc_clk(clk), .soc_rst(rst), .ram_req, .ram_wr, .ram_line_addr, .ram_wdata(256'd0), .ram_pipe_en(1'b1), .ram_ack(), .ram_cmd_ack, .ram_rd_valid, .ram_rdata(), .ui_clk, .ui_rst, .init_calib_complete,
     .app_addr, .app_cmd, .app_en, .app_wdf_data, .app_wdf_end, .app_wdf_mask, .app_wdf_wren, .app_rd_data, .app_rd_data_valid, .app_rdy, .app_wdf_rdy, .v_rst, .vw_valid, .vw_addr, .vw_data, .vw_be, .vw_ready, .vq_valid, .vq_addr, .vq_ready, .vd_valid, .vd_data);
 endmodule

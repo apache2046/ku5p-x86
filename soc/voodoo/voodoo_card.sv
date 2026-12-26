@@ -56,7 +56,8 @@ module voodoo_card (
       default: cfg_q = 8'h00;
     endcase
   always_ff @(posedge clk)
-    if (rst) begin cmd <= '0; bar <= '0; int_line <= '0; init_enable <= '0; end
+    // Switched on at E4000000h: the CPU knows devices by their address (C0000000h and up), Windows 98 would put the card behind the memory at 09000000h
+    if (rst) begin cmd <= 8'h02; bar <= 8'hE4; int_line <= '0; init_enable <= '0; end
     else if (cfg_wr)
       case (cfg_a)
         8'h04: cmd <= cfg_wdata & 8'h06;
