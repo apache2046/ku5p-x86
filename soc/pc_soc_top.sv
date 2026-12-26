@@ -1,13 +1,13 @@
 // ============================================================================
-// pc_soc_top.sv — Standalone Single-FPGA IBM PC/AT + PCI + S3 Trio64V+ + SB16 SoC
-// Core:     ku5p-x86 Superscalar OoO x86-32 + ext80 x87 + PIPT Paging MMU
-// Video:    S3 Trio64V+ 86C765 (PCI 0:2.0, 5333:8811, 1 MiB URAM288 VRAM, 64V1506.ROM)
-// Audio:    Sound Blaster 16 (0x220, IRQ5, DMA ch1/5) + OPL3 (0x388) + PC Speaker
-// Storage:  Primary ATA/IDE (0x1F0/3F6, IRQ14, 8/16/32-bit PIO) -> Unified Block Port; slave: ATAPI CD-ROM drive, its commands go to the host
-// Input:    IBM 8042 PS/2 (IRQ1 KBD + IRQ12 MSE) w/ Built-in Device Responder +
-//           Dual Open-Drain Wired-AND (Virtual UDP/Sim HID + Physical J16 PS/2)
-// Firmware: Bochs ROM BIOS + PCI BIOS (boot0_pci_256.hex) + S3 VBIOS (64V1506_256.hex)
-// Zero Linux / RV64 coprocessor required!
+// pc_soc_top.sv — the PC: processor, chipset and devices, without anything that belongs to the board. Used by ku5p_pc_top.sv and the simulators
+// Processor: rtl/x86_k62_top.sv
+// Video:     S3 Trio64V+ 86C765 (PCI 0:2.0, 5333:8811), video memory S3_MB; port for a Voodoo Graphics (PCI 0:3.0, voodoo_card.sv, outside)
+// Audio:     Sound Blaster 16 (220h, IRQ5, DMA 1 and 5), OPL3 (388h), PC speaker
+// Disk:      primary IDE channel (1F0h/3F6h, IRQ14, programmed I/O only): the disk behind the blk_ port, and an ATAPI CD-ROM drive as the slave,
+//            whose commands go to the host
+// Input:     8042 PS/2 (IRQ1, IRQ12) with a virtual keyboard and mouse (ku5_vhid.sv), and pins for real ones
+// Chipset:   two 8259, 8254, MC146818, two 8237, floppy controller without a drive, COM1 (output only)
+// Firmware:  Bochs BIOS with PCI BIOS (boot0_pci_256.hex), video BIOS of the S3 (64V1506_256.hex)
 // ============================================================================
 module pc_soc_top #(
   parameter real         CLK_HZ        = 100.0e6,
@@ -15,16 +15,16 @@ module pc_soc_top #(
   parameter string       BIOS_256_HEX  = "soc/firmware/boot0_pci_256.hex",
   parameter string       VBIOS_256_HEX = "soc/firmware/64V1506_256.hex",
   parameter string       VBIOS_32_HEX  = "soc/firmware/64V1506.hex",
-  parameter int          S3_MB         = 1      // video memory of the S3: 1 (URAM) or 4 (with vid_mem_port outside)
+  parameter int          S3_MB         = 1      // video memory of the S3 in MB: 1 (URAM) or 4 (needs vid_mem_port.sv outside)
 ) (
   input  logic        clk,
-  input  logic        clk_audio,   // 24.576 MHz for OPL3 FM synth (or clk in sim)
+  input  logic        clk_audio,   // 24.576 MHz for the OPL3 (or clk in the simulators)
   input  logic        rst,
 
-  // External 128 MiB System RAM (256-bit cache-line interface -> Sim RAM or DDR4 MIG)
+  // Memory of 128 MB, lines of 32 bytes (DDR4 bridge or a model)
   output logic        ram_req,
   output logic        ram_wr,
-  output logic [26:5] ram_addr,    // 128 MiB = 27-bit byte addr [26:5]
+  output logic [26:5] ram_addr,    // (27 address bits)
   output logic [255:0] ram_wdata,
   input  logic        ram_ack,
   input  logic [255:0] ram_rdata,
@@ -32,7 +32,7 @@ module pc_soc_top #(
   input  logic        ram_cmd_ack,
   input  logic        ram_rd_valid,
 
-  // Unified Block Disk Backend (Verilator COW disk OR Gigabit RGMII UDP Block Client)
+  // Disk: sectors of 512 bytes (ku5_link.sv, or a model of the simulators)
   input  logic [27:0] disk_sectors,
   output logic        blk_rd_req,
   output logic        blk_wr_req,
@@ -73,13 +73,32 @@ module pc_soc_top #(
   input  logic        phys_ps2_kbd_present,   // 1 = suppress virtual kbd command responder
   input  logic        phys_ps2_mouse_present, // 1 = suppress virtual mouse command responder
 
-  // Native S3 Trio64V+ Video Raster (feeds pc_video_scaler_720p -> HDMI & Sim PNG capture)
+  // Picture of the graphics chip (to pc_hdmi_av.sv, or to the simulators)
   output logic        vid_ce,
   output logic        vid_hs,
   output logic        vid_vs,
   output logic        vid_de,
   output logic [23:0] vid_rgb,
   output logic        vid_ilace, vid_field,
+
+  // Voodoo Graphics, PCI function 0:3.0 (soc/voodoo/voodoo_card.sv; unused: leave open)
+  output logic        vd_cfg_wr,
+  output logic [7:0]  vd_cfg_a, vd_cfg_wd,
+  input  logic [7:0]  vd_cfg_q  = 8'hFF,
+  output logic [31:0] vd_addr, vd_wdata,
+  output logic        vd_req, vd_we,
+  output logic [3:0]  vd_be,
+  input  logic        vd_hit    = 1'b0,
+  input  logic        vd_done   = 1'b0,
+  input  logic [31:0] vd_rdata  = 32'hFFFF_FFFF,
+  // ... its posted writes: while vp_en, into the 16 MB at vp_tag; vp_rdy = room for at least 4 more
+  input  logic        vp_en     = 1'b0,
+  input  logic [7:0]  vp_tag    = 8'd0,
+  input  logic        vp_rdy    = 1'b0,
+  output logic        vp_v,
+  output logic [23:2] vp_addr,
+  output logic [31:0] vp_wdata,
+  output logic [3:0]  vp_be,
 
   // Video memory past the first megabyte and the display lines (S3_MB = 4: vid_mem_port; S3_MB = 1: leave open)
   output logic        vm_go,
@@ -107,17 +126,17 @@ module pc_soc_top #(
   output logic        ov_bank,
   input  logic        ov_wr     = 1'b0,
 
-  // Mixed 24-bit 48 kHz Stereo Audio (feeds HDMI Audio Packets & Sim WAV capture)
+  // Sound, 24 bits, 48 kHz (to HDMI, or to the simulators)
   output logic        aud_sample_valid,
   output logic signed [23:0] aud_sample_l,
   output logic signed [23:0] aud_sample_r,
 
-  // Optional External Battery-Backed Hardware RTC Seeder (PCF8563 on ATK-KU5; tie 0 in sim)
+  // Time from a clock with a battery (PCF8563 on the board; not used in the simulators)
   input  logic        ext_rtc_valid    = 1'b0,
-  input  logic        ext_rtc_sync     = 1'b0, // 1-cycle pulse in clk domain -> live reload u_rtc
+  input  logic        ext_rtc_sync     = 1'b0, // one clock: load the time into u_rtc again
   input  logic [55:0] ext_rtc_bcd_time = 56'd0, // {yr, c_mon, dow(0..6), day, hr, min, sec}
 
-  // Debug Console (Bochs 0xE9/0x402 + COM1 0x3F8 TX) & POST/CPU Observability
+  // Console (port E9h / 402h, COM1), POST code, state of the processor
   // Port EAh: the menu of the card (soc/net/ku5_card.sv, soc/firmware/cardmenu.asm). Without the menu nobody is there: FFh
   input  logic [7:0]  bm_q = 8'hFF,
   output logic        bm_we,
@@ -146,7 +165,7 @@ module pc_soc_top #(
   output logic        dbg_io_pending,
   output logic        dbg_mmio_pending,
   output logic [31:0] dbg_mmio_addr,
-  // Extended JTAG X-Ray Diagnostics (0 gates on critical path)
+  // More of the state, for JTAG
   output logic [31:0] dbg_cr2,
   output logic [31:0] dbg_cr3,
   output logic [31:0] dbg_arch_eax,
@@ -162,7 +181,7 @@ module pc_soc_top #(
   output logic [15:0] dbg_sys_fault_err,
   output logic [31:0] dbg_sys_done_eip,
   output logic        dbg_intr_ack,
-  // Hardware PMU 1-bit Cycle/Event Probes (v6.2)
+  // Events for the performance counters (one bit a clock)
   output logic        pmu_l1d_miss_cyc,
   output logic        pmu_hum_hit,
   output logic        pmu_l2_miss_cyc,
@@ -172,7 +191,7 @@ module pc_soc_top #(
   output logic [6:0]  pmu_flush_vec
 );
   // ==========================================================================
-  // 1. Cold-Boot CMOS Seeder (16 cycles) + Warm-Reset Sequencer (Port 0x64/92)
+  // 1. CMOS Defaults after Power-On, Reset of the CPU Alone (Port 64h FEh / 92h)
   // ==========================================================================
   logic [5:0]  init_cnt_q;
   logic [4:0]  warm_rst_cnt_q;
@@ -209,9 +228,9 @@ module pc_soc_top #(
   wire cpu_rst      = cpu_hard_rst || cpu_warm_rst;
   wire ps2_rst_n    = !rst && !warm_rst_q;
 
-  // 16-entry CMOS RAM default table (sum of 0x10..0x2D = 0x01E3; rtc.v auto-adjusts
-  // 0x14 FPU+Mouse bits, 0x17/18/30/31/34/35 128 MiB RAM, and 0x2E/2F checksum!)
-  // Plus live 8-cycle hardware PCF8563 RTC reload whenever ext_rtc_sync pulses!
+  // Default values of the CMOS memory (sum of 10h..2Dh = 01E3h; rtc.v itself puts in the bits for FPU and mouse at 14h,
+  // the memory size of 128 MB at 17h/18h/30h/31h/34h/35h, and the checksum at 2Eh/2Fh), and the time: at power-on and
+  // at every ext_rtc_sync
   logic        rtc_cpu_busy;
   logic        init_rtc_v_q;
   logic [55:0] init_rtc_lat_q;
@@ -266,7 +285,7 @@ module pc_soc_top #(
         5'd8:  begin cmos_init_addr = 8'h18; cmos_init_data = 8'h3C; end // Ext mem base hi (15MB)
         5'd9:  begin cmos_init_addr = 8'h19; cmos_init_data = 8'h2F; end // Ext disk C: type 47
         5'd10: begin cmos_init_addr = 8'h2E; cmos_init_data = 8'h01; end // Checksum hi (0x01E3)
-        5'd11: begin cmos_init_addr = 8'h2F; cmos_init_data = 8'hE3; end // Checksum lo: F0+06+80+02+3C+2F = 0x1E3!
+        5'd11: begin cmos_init_addr = 8'h2F; cmos_init_data = 8'hE3; end // Checksum low: F0+06+80+02+3C+2F = 1E3h
         5'd12: begin cmos_init_addr = 8'h32; cmos_init_data = init_rtc_v_q ? ext_rtc_cent : 8'h19; end
         5'd13: begin cmos_init_addr = 8'h09; cmos_init_data = init_rtc_v_q ? ext_rtc_yr   : 8'h98; end
         5'd14: begin cmos_init_addr = 8'h08; cmos_init_data = init_rtc_v_q ? ext_rtc_mon  : 8'h06; end
@@ -276,7 +295,7 @@ module pc_soc_top #(
         5'd18: begin cmos_init_addr = 8'h02; cmos_init_data = init_rtc_v_q ? ext_rtc_min  : 8'h00; end
         5'd19: begin cmos_init_addr = 8'h00; cmos_init_data = init_rtc_v_q ? ext_rtc_sec  : 8'h00; end
         5'd20: begin cmos_init_addr = 8'h39; cmos_init_data = 8'h01; end // ATA0-0 translation: LBA
-        5'd21: begin cmos_init_addr = 8'h0F; cmos_init_data = 8'h00; end // Clean cold-POST shutdown byte!
+        5'd21: begin cmos_init_addr = 8'h0F; cmos_init_data = 8'h00; end // Shutdown byte: a normal start
         default: cmos_init_we = 1'b0;
       endcase
     end else if (!rst && (rtc_sync_cnt_q != 4'd0) && !rtc_cpu_busy) begin
@@ -296,7 +315,7 @@ module pc_soc_top #(
   end
 
   // ==========================================================================
-  // 2. On-Chip BIOS (64 KiB) & S3 VBIOS (32 KiB) 256-bit Cache-Line ROMs
+  // 2. ROMs: BIOS (64 KB) and Video BIOS (32 KB), in Lines of 32 Bytes
   // ==========================================================================
   (* rom_style = "block" *) logic [255:0] bios_rom  [0:2047];
   (* rom_style = "block" *) logic [255:0] vbios_rom [0:1023];
@@ -304,7 +323,7 @@ module pc_soc_top #(
   initial $readmemh(VBIOS_256_HEX, vbios_rom);
 
   // ==========================================================================
-  // 3. x86_k62_top Superscalar OoO CPU Core
+  // 3. Processor
   // ==========================================================================
   logic        cpu_mem_req, cpu_mem_wr, cpu_mem_ack, cpu_mem_cmd_ack, cpu_mem_rd_valid;
   logic [31:5] cpu_mem_addr;
@@ -418,6 +437,7 @@ module pc_soc_top #(
     .ext_lfb_win     (cpu_lfb_win),
     .ext_eng_en      (cpu_eng_en),
     .ext_lfb_eng     (cpu_lfb_eng),
+    .ext_vd_en(vp_en), .ext_vd_tag(vp_tag), .ext_vd_rdy(vp_rdy), .ext_vd_v(vp_v), .ext_vd_addr_hi(vp_addr[23:22]),
     .ext_lfb_addr    (cpu_lfb_addr),
     .ext_lfb_wdata   (cpu_lfb_wdata),
     .ext_lfb_be      (cpu_lfb_be),
@@ -516,7 +536,7 @@ module pc_soc_top #(
   );
 
   // ==========================================================================
-  // 4. 256-bit Cache-Line Memory Router (BIOS ROM / VBIOS ROM / 128 MiB RAM)
+  // 4. Memory: BIOS ROM, Video BIOS ROM or RAM
   // ==========================================================================
   wire line_is_bios  = (cpu_mem_addr[31:16] == 16'hFFFF) || (cpu_mem_addr[31:16] == 16'h000F);
   wire line_is_vbios = (cpu_mem_addr[31:15] == 17'h0018); // 0x000C_0000..0x000C_7FFF
@@ -563,7 +583,7 @@ module pc_soc_top #(
         rom_sel_vbios_q <= line_is_vbios;
       end
       ddr_rd_out_q    <= ddr_rd_out_q + {2'd0, ram_rd_accept} - {2'd0, (ram_pipe_en && ram_rd_valid)};
-      // Only serve MMIO 0xFFFF_xxxx read when L2 isn't reading bios_rom on the same cycle
+      // A read of FFFFxxxxh by the device bus only in a clock in which the L2 does not read bios_rom
       mmio_bios_ack_q <= mmio_is_bios_hi && !mmio_bios_ack_q && !(cpu_mem_req && line_is_bios);
       mmio_bios_dw_q  <= cpu_mmio_addr[4:2];
     end
@@ -583,7 +603,7 @@ module pc_soc_top #(
                                         : (line_is_ram   ? ram_rdata   : rom_rdata_w);
 
   // ==========================================================================
-  // 5. I/O & MMIO Bus Routing (ATA/IDE, S3+PCI, Legacy 8-bit ISA Chipset)
+  // 5. I/O Ports and Device Bus: IDE, S3 and PCI, the Old Devices with 8 Bits
   // ==========================================================================
   wire cpu_io_req = cpu_io_rd || cpu_io_wr;
 
@@ -629,7 +649,7 @@ module pc_soc_top #(
     .cd_on, .cd_req, .cd_c, .cd_busy, .cd_ans, .cd_a, .cd_irq
   );
 
-  // ---- S3 Trio64V+ + PCI Bus 0 Bridge (shared cleanly between S3 I/O & MMIO) ----
+  // ---- S3 Trio64V+ and PCI bus 0 (one bridge for ports and memory accesses) ----
   wire         s3_io_req   = cpu_io_req && io_is_s3;
   wire         s3_mmio_req = cpu_mmio_req && !mmio_is_bios_hi;
   logic        s3_grant_io_q, s3_busy_q;
@@ -698,13 +718,17 @@ module pc_soc_top #(
     .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats), .sc_bank(sc_bank),
     .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
     .ov_go(ov_go), .ov_line(ov_line), .ov_beats(ov_beats), .ov_bank(ov_bank), .ov_wr(ov_wr),
+    .vd_cfg_wr, .vd_cfg_a, .vd_cfg_wd, .vd_cfg_q, .vd_addr, .vd_wdata, .vd_req, .vd_we, .vd_be, .vd_hit, .vd_done, .vd_rdata,
     .s3_irq   (s3_irq_w)
   );
 
+  assign vp_addr[21:2] = cpu_lfb_addr;
+  assign vp_wdata      = cpu_lfb_wdata;
+  assign vp_be         = cpu_lfb_be;
   assign cpu_mmio_ack   = mmio_is_bios_hi ? mmio_bios_ack_q : (!s3_sel_io && s3_ack_w);
   assign cpu_mmio_rdata = mmio_is_bios_hi ? bios_rom_q[32*mmio_bios_dw_q +: 32] : s3_rdata_w;
 
-  // ---- Legacy 8-bit ISA Byte-Splitter FSM ----
+  // ---- The old devices: an access of 16 or 32 bits is split into bytes ----
   typedef enum logic [1:0] {
     ISA_IDLE     = 2'd0,
     ISA_STROBE   = 2'd1,
@@ -723,11 +747,11 @@ module pc_soc_top #(
   wire [15:0]  isa_port  = isa_base_port_q + {14'd0, isa_lane_q};
   wire [7:0]   isa_wbyte = isa_wdata_q[8*isa_lane_q +: 8];
 
-  // Legacy ISA Chip Selects (exact non-overlapping decode!)
+  // Chip selects
   wire dma_slave_cs  = (isa_port[15:4] == 12'h000);                          // 0x000-0x00F
   wire pic_master_cs = (isa_port[15:1] == 15'h0010);                         // 0x020-0x021
   wire pit_cs        = (isa_port[15:2] == 14'h0010) || (isa_port == 16'h0061); // 0x040-0x043, 0x061
-  wire ps2_io_cs     = (isa_port == 16'h0060) || (isa_port == 16'h0064);     // 0x060, 0x064 (NOT 0x61!)
+  wire ps2_io_cs     = (isa_port == 16'h0060) || (isa_port == 16'h0064);     // 0x060, 0x064 (0x61 belongs to the timer)
   wire rtc_cs        = (isa_port[15:1] == 15'h0038);                         // 0x070-0x071
   assign rtc_cpu_busy = rtc_cs && (isa_wr_pulse_q || isa_rd_pulse_q);
   wire dma_page_cs   = (isa_port[15:4] == 12'h008);                          // 0x080-0x08F
@@ -738,7 +762,7 @@ module pc_soc_top #(
   wire fm_cs         = (isa_port[15:2] == 14'h00E2);                         // 0x388-0x38B
   wire opl_rd_cs     = fm_cs || (sb_cs && (isa_port[2:1] == 2'b00 || isa_port[3:1] == 3'b001));
   wire fdc_cs        = (isa_port == 16'h03F2) || (isa_port == 16'h03F4) ||
-                       (isa_port == 16'h03F5) || (isa_port == 16'h03F7);     // 0x3F2,3F4,3F5,3F7 (0x3F6=IDE!)
+                       (isa_port == 16'h03F5) || (isa_port == 16'h03F7);     // 0x3F2, 3F4, 3F5, 3F7 (0x3F6 belongs to the IDE controller)
   wire com1_cs       = (isa_port[15:3] == 13'h007F);                         // 0x3F8-0x3FF
   wire elcr_cs       = (isa_port[15:1] == 15'h0268);                         // 0x4D0-0x4D1
   wire bochs_dbg_cs  = (isa_port == 16'h00E9) || (isa_port == 16'h0402);     // Bochs debug console
@@ -808,7 +832,7 @@ module pc_soc_top #(
       dbg_char_data   <= 8'h00;
       dbg_post_code   <= 8'h00;
     end else begin
-      // Local COM1 / ELCR / Bochs Debug / POST 0x80 write capture on isa_wr_pulse_q
+      // Writes to COM1, ELCR, the debug console and port 80h
       if (isa_wr_pulse_q) begin
         if (isa_port == 16'h0080) begin
           dbg_post_code <= isa_wbyte;
@@ -851,19 +875,19 @@ module pc_soc_top #(
         end
 
         ISA_STROBE: begin
-          // isa_rd_pulse_q / isa_wr_pulse_q is HIGH during this cycle!
+          // isa_rd_pulse_q / isa_wr_pulse_q is 1 in this clock
           // Chipset peripherals register their read data at the end of this cycle.
           // OPL3 host_if pipelines address_p1 (1 cyc) before sound.v registers readdata (+1 cyc).
           isa_st_q <= (!isa_wr_q && opl_rd_cs) ? ISA_OPL_WAIT : ISA_WAIT;
         end
 
         ISA_OPL_WAIT: begin
-          // Extra 1-cycle settle so sound.v latches OPL3 dout after host_if.address_p1 updates.
+          // One clock more, so that sound.v takes what the OPL3 shows for the new address
           isa_st_q <= ISA_WAIT;
         end
 
         ISA_WAIT: begin
-          // Registered peripheral read data is now valid!
+          // The device has answered
           logic [31:0] next_acc;
           next_acc = isa_rdata_acc_q;
           next_acc[8*isa_lane_q +: 8] = isa_mux_byte;
@@ -897,11 +921,11 @@ module pc_soc_top #(
   assign dbg_io_data  = cpu_io_wr ? cpu_io_wdata : cpu_io_rdata;
 
   // ==========================================================================
-  // 6. PC Chipset: Dual 8259 PIC, 8254 PIT, MC146818 RTC, 8237 DMA
+  // 6. Chipset: Interrupt Controllers, Timer, Clock, DMA, Floppy Controller
   // ==========================================================================
   logic irq_0, irq_1, irq_5, irq_6, irq_7, irq_8, irq_10, irq_12;
   wire [15:0] pic_irq_bus = {
-    1'b0,     // IRQ15 (Secondary IDE - unused)
+    1'b0,     // IRQ15 (second IDE channel: no drive)
     irq_14,   // IRQ14 (Primary ATA/IDE)
     1'b0,     // IRQ13 (x87 FPU internal)
     irq_12,   // IRQ12 (PS/2 Mouse)
@@ -976,7 +1000,7 @@ module pc_soc_top #(
     .io_readdata    (rtc_rdata),
     .io_write       (isa_wr_pulse_q & rtc_cs),
     .io_writedata   (isa_wbyte),
-    .bootcfg        (6'b00_00_10),  // Boot Hard Disk C: first!
+    .bootcfg        (6'b00_00_10),  // Boot from the hard disk C: first
     .ram_size       (2'd3),         // 128 MiB RAM
     .mgmt_address   (cmos_init_addr),
     .mgmt_write     (cmos_init_we),
@@ -984,7 +1008,7 @@ module pc_soc_top #(
     .clock_rate     (clock_rate)
   );
 
-  // ---- 8237 Dual DMA <-> u_cpu Coherent DMA Snoop Port ----
+  // ---- DMA: the 8237 reaches the memory through the L1D of the processor ----
   logic [23:0] dma_m_addr;
   logic        dma_m_16bit, dma_m_read, dma_m_write;
   logic [15:0] dma_m_wdata, dma_m_rdata_q;
@@ -1073,7 +1097,7 @@ module pc_soc_top #(
   );
 
   // ==========================================================================
-  // 7. IBM 8042 PS/2 Controller + Virtual Keyboard/Mouse Auto-Responder
+  // 7. PS/2 Controller with the Virtual Keyboard and Mouse
   //    + the pins of J16 for a real keyboard and mouse
   // ==========================================================================
   // The virtual keyboard and mouse hand their bytes straight to the controller (ku5_vhid.sv). With phys_ps2_*_present the commands of the program go
@@ -1115,7 +1139,7 @@ module pc_soc_top #(
   );
 
   // ==========================================================================
-  // 8. Sound Blaster 16 + OPL3 FM Synth + 24-bit 48 kHz Stereo Mixer
+  // 8. Sound Blaster 16, OPL3, Mixer
   // ==========================================================================
   logic signed [15:0] sample_sb_l, sample_sb_r, sample_opl_l, sample_opl_r;
   logic [4:0]  vol_master_l, vol_master_r, vol_voice_l, vol_voice_r, vol_midi_l, vol_midi_r;

@@ -1,0 +1,12 @@
+github.com/nand2mario/zSST, commit f0d0e7990e83aede821286130a03d13a9f33927e (Apache-2.0, LICENSE), with the 8 patches of kr260-pc, scripts/patches/zsst
+(LFB of the displayed buffer, W of each chip, FIFO of 1024, texture writes gathered, commands wait for a swap, LOD, depth bias with W, exact LOD). Our own changes: fbi/sst1_fbi.sv, the read address of the linear frame buffer is computed without DSP blocks (Vivado 2025.2 made a wrong one); frontend/sst1_pci_fifo.sv, the queue of the generic branch is in block RAM (3,500 LUT less).
+
+Changes for speed (December 27th, 2026; what is drawn stays the same, bit for bit: sim/test_voodoo_random.py, and recorded frames of games with sim/tb_voodoo_bench.cpp):
+  fbi/sst1_spans.sv (new)             finds the pixels of a row eight at a time; rows without pixels cost nothing in the pipeline
+  fbi/sst1_fbi.sv                     takes the rows from there; fast fill of 16 bytes a clock; colour is not read for a blend that does not use it; inputs that were undefined for pixels of the host are 0
+  tmu/sst1_texture_cache.sv           32 KB, two ways, the number of the set folded; no prefetch (it only took memory away)
+  frontend/sst1_frontend.sv           queue of 16384 commands; pixels of the host, texels and tables wait for the command before them (triangles could get lost)
+  frontend/sst1_pci_fifo.sv           commands packed to 58 bits
+
+Tried and left out: triangles with the same state that overlap in the pipeline, with read caches that follow the writes (branch agent/voodoo-overlap): 12 % less time a frame in simulation, but 3,000 to 4,000 LUT more, and the
+whole design could not be routed at 164.4 MHz any more (88 % of the LUTs, WNS -0.45 ns).

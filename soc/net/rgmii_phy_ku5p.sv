@@ -1,14 +1,14 @@
-// 正点原子 ATK-KU5（YT8531 千兆 PHY，Bank87 LVCMOS33）UltraScale+ RGMII <-> GMII 物理层包装
-//   - 已核实正点原子 25_eth_arp_test：板载 YT8531 硬件电阻已配置 RGMII-ID（RX/TX 2ns 内部延时）
-//   - 使用 UltraScale+ IDDRE1 (SAME_EDGE_PIPELINED) 与 ODDRE1（含 eth_txc 0° 同相时钟输出，零偏斜！）
-//   - 自动兼容 1000 Mbps（125 MHz，1 字节/拍）与 100 Mbps（25 MHz，双拍半字节拼接/重复），无需额外 MMCM！
-//   - 内置 20 ms 上电硬件复位脉宽（D14 eth_rst_n），每次重烧 .bit 自动干净复位 YT8531
+// rgmii_phy_ku5p.sv — RGMII of the YT8531 on the ATK-KU5 board (bank 87, LVCMOS33) to GMII. Used by ku5p_pc_top.sv and soc/cardtool
+//   - the board straps the PHY to RGMII-ID: it delays its clocks by 2 ns itself, so nothing is delayed here
+//   - 1000 Mbit/s: 125 MHz, a byte per clock; 100 Mbit/s: 25 MHz, a byte in two clocks (gmii_rx_valid, gmii_tx_step)
+//   - everything runs with the receive clock of the PHY (gmii_clk); eth_txc is made of it with an ODDRE1
+//   - reset of the PHY for 21 ms after the configuration of the FPGA (eth_rst_n)
 module rgmii_phy_ku5p (
-    input  logic       clk_50m,       // 稳定 50 MHz 辅助时钟（仅用于生成 20ms eth_rst_n 复位脉冲）
-    input  logic       sys_rst_n,     // 外部复位按键（低有效）
-    input  logic       is_gigabit,    // 1=1000Mbps (125MHz), 0=100Mbps (25MHz)
-    input  logic       txc_invert,    // 0=同相 0° eth_txc（YT8531 RGMII-ID），1=180° 反相调试
-    // ── 板载 YT8531 RGMII 引脚（LVCMOS33）──
+    input  logic       clk_50m,       // 50 MHz, only for the reset of the PHY
+    input  logic       sys_rst_n,     // reset key (low)
+    input  logic       is_gigabit,    // 1: 1000 Mbit/s, 0: 100 Mbit/s
+    input  logic       txc_invert,    // 0: eth_txc in phase with the data (RGMII-ID), 1: 180 degrees, for tests
+    // ---- Pins of the YT8531 ----
     input  logic       eth_rxc,
     input  logic       eth_rx_ctl,
     input  logic [3:0] eth_rxd,
@@ -16,7 +16,7 @@ module rgmii_phy_ku5p (
     output logic       eth_tx_ctl,
     output logic [3:0] eth_txd,
     output logic       eth_rst_n,
-    // ── 内部 GMII 接口（送入 liteeth_mac）──
+    // ---- GMII, to ku5_link.sv ----
     output logic       gmii_clk,
     output logic       gmii_rx_dv,
     output logic       gmii_rx_valid,
@@ -26,7 +26,7 @@ module rgmii_phy_ku5p (
     input  logic       gmii_tx_en,
     input  logic [7:0] gmii_txd
 );
-    // ── 1. 20 ms PHY 硬件复位脉冲（50 MHz × 0.02s = 1,000,000 拍）──
+    // ---- 1. Reset of the PHY: 2^20 clocks of 50 MHz ----
     logic [20:0] phy_rst_cnt = 21'd0;
     always_ff @(posedge clk_50m) begin
         if (!sys_rst_n)
@@ -36,7 +36,7 @@ module rgmii_phy_ku5p (
     end
     assign eth_rst_n = phy_rst_cnt[20];
 
-    // ── 2. RGMII RX 时钟全局缓冲（核实自正点原子 25_eth_arp_test：HD Bank G12 使用 BUFG）──
+    // ---- 2. Receive clock (pin G12 in an HD bank: a BUFG) ----
     wire rxc_bufg;
     BUFG u_bufg_eth_rxc (
         .I (eth_rxc),
@@ -44,7 +44,7 @@ module rgmii_phy_ku5p (
     );
     assign gmii_clk = rxc_bufg;
 
-    // ── 3. RGMII 接收 DDR -> SDR（UltraScale+ IDDRE1）──
+    // ---- 3. Receive: two edges -> one clock ----
     wire [1:0] rx_ctl_ddr;
     wire [3:0] rx_d_lo, rx_d_hi;
 
@@ -79,7 +79,7 @@ module rgmii_phy_ku5p (
         end
     endgenerate
 
-    // 同步 is_gigabit / txc_invert 到 gmii_clk 域，并无缝支持 1000M (125MHz 单拍) / 100M (25MHz 双拍半字节)
+    // The two speeds: at 100 Mbit/s both edges have the same half byte, and two clocks make a byte
     (* ASYNC_REG = "TRUE" *) logic [1:0] gig_sync     = 2'b11;
     (* ASYNC_REG = "TRUE" *) logic [1:0] txc_inv_sync = 2'b00;
     logic       rx_hi_phase = 1'b0;
@@ -112,7 +112,7 @@ module rgmii_phy_ku5p (
     wire [3:0] tx_d1 = gig_sync[1] ? gmii_txd[3:0] : (tx_hi_phase ? gmii_txd[7:4] : gmii_txd[3:0]);
     wire [3:0] tx_d2 = gig_sync[1] ? gmii_txd[7:4] : (tx_hi_phase ? gmii_txd[7:4] : gmii_txd[3:0]);
 
-    // ── 4. RGMII 发送 SDR -> DDR（UltraScale+ ODDRE1，支持 0°/180° 在线可调 eth_txc）──
+    // ---- 4. Send: one clock -> two edges ----
     ODDRE1 #(
         .IS_C_INVERTED  (1'b0),
         .IS_D1_INVERTED (1'b0),

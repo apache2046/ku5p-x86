@@ -136,6 +136,9 @@ module l2_ddr4_pipe_wrap (
   logic         v_rst, vw_ready, vq_ready, vd_valid, k_ready, kd_valid;
   logic [255:0] vd_data, kd_data;
   ku5p_ddr4_bridge u_bridge (
+    /* verilator lint_off PINCONNECTEMPTY */
+    .g_valid(1'b0), .g_wr(1'b0), .g_addr(26'd0), .g_data(256'd0), .g_be(32'd0), .g_ready(), .gd_valid(), .gd_data(),   // (no Voodoo)
+    /* verilator lint_on PINCONNECTEMPTY */
     .v_rst               (v_rst),
     .vw_ready            (vw_ready),
     .vq_ready            (vq_ready),

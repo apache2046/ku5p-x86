@@ -27,7 +27,7 @@ module card_wrap #(parameter int RETRY = 25000, parameter int QB = 9, parameter 
   logic [7:0] n_ok, n_tx, n_again8, n_crc8, n_drop8; logic cd_busy, cd_ans; logic [59:0] cd_a;
   ku5_link #(.RETRY(RETRY), .QB(QB), .SD_SLOW(SLOW), .SD_PWR(130 * SLOW), .SD_OCR(4_000_000), .SD_DAT(1_500_000), .SD_POLL(30_000), .SD_CD(500), .CLAIM(CLAIM), .TAKE(34'd2_500_000), .ALIVE(300_000), .AHEAD(AHEAD)) u_link (.*, .mem_ready(init_calib_complete),
     .gmii_rx_valid(1'b1), .gmii_rx_er(1'b0), .gmii_tx_step(1'b1), .cd_req(1'b0), .cd_c('0), .con_we(1'b0), .con_data(8'd0), .pc_state('0));
-  ku5p_ddr4_bridge u_br (.*, .ram_pipe_en(1'b1), .vw_valid(1'b0), .vw_addr(20'd0), .vw_data(256'd0), .vw_be(32'd0), .vq_valid(1'b0), .vq_addr(20'd0));
+  ku5p_ddr4_bridge u_br (.*, .g_valid(1'b0), .g_wr(1'b0), .g_addr(26'd0), .g_data(256'd0), .g_be(32'd0), .g_ready(), .gd_valid(), .gd_data(), .ram_pipe_en(1'b1), .vw_valid(1'b0), .vw_addr(20'd0), .vw_data(256'd0), .vw_be(32'd0), .vq_valid(1'b0), .vq_addr(20'd0));
   assign n_wr = u_link.u_store.n_wr;
   assign n_miss = u_link.u_store.n_miss;
   assign n_piece = u_link.u_store.n_piece;

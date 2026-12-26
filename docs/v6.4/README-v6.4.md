@@ -1,4 +1,4 @@
-> This is the README of the original v6.4, kept as it was; for the present version see [../README.md](../README.md) (Chinese).
+> This is the README of the original v6.4, kept as it was; for the present version see [../README.md](../../README.md) (Chinese).
 
 # ku5p-x86
 
@@ -6,17 +6,17 @@
 
 [![Interactive Docs](https://img.shields.io/badge/GitHub%20Pages-Architecture%20%26%20Benchmarks-0ea5e9?style=flat-square)](https://apache2046.github.io/ku5p-x86/)
 [![Physical Silicon](https://img.shields.io/badge/ATK--KU5%20Silicon-Win98%20SE%20%40%20160.00%20MHz%20(WNS%20%2B0.000ns)-10b981?style=flat-square)](#physical-silicon-pc-soc-windows-98-se--classic-games)
-[![OOC Core Fmax](https://img.shields.io/badge/Vivado%202025.2%20Core%20OOC-192.20%20MHz%20(XCKU5P)-0284c7?style=flat-square)](../synth/reports/v5.6/route_timing.rpt)
-[![Verilator -Wall](https://img.shields.io/badge/Verilator%20-Wall-0%20Warnings-22c55e?style=flat-square)](../Makefile)
-[![Win98 & i686 UTs](https://img.shields.io/badge/Standard%20UTs-UT0..7%20%2B%20W1..26%20%2B%209%2F9%20Chipset%20PASS-a855f7?style=flat-square)](../sim/run_ut_suite.py)
-[![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](../LICENSE)
+[![OOC Core Fmax](https://img.shields.io/badge/Vivado%202025.2%20Core%20OOC-192.20%20MHz%20(XCKU5P)-0284c7?style=flat-square)](../../synth/reports/v5.6/route_timing.rpt)
+[![Verilator -Wall](https://img.shields.io/badge/Verilator%20-Wall-0%20Warnings-22c55e?style=flat-square)](../../Makefile)
+[![Win98 & i686 UTs](https://img.shields.io/badge/Standard%20UTs-UT0..7%20%2B%20W1..26%20%2B%209%2F9%20Chipset%20PASS-a855f7?style=flat-square)](../../sim/run_ut_suite.py)
+[![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](../../LICENSE)
 
 **English** | [简体中文](README-v6.4.zh-CN.md) | [Interactive Web Page (GitHub Pages)](https://apache2046.github.io/ku5p-x86/)
 
 ---
 
 > **Verification Scope & Engineering Honesty Notice**
-> - **Verified Live on Physical XCKU5P Silicon (ALIENTEK ATK-KU5, `xcku5p-ffvb676-2-i`) — `v6.4` (`160.000 MHz`, ZERO-VIOLATION `-2I 100 °C` Closure!)**: Full standalone PC SoC closed with **ZERO timing violations at `160.000 MHz` (`6.250 ns`)** in Vivado 2025.2 (`-2I 100 °C / 0.825V` industrial slow-corner: **`WNS = +0.000 ns`**, **`TNS = 0.000 ns`** across `301,008` endpoints, **`WHS = +0.004 ns`**, **`THS = 0.000 ns`**, **`WPWS = 0.000 ns`**, **`0` DRC**, **`+15.24 MHz`** slow-corner Fmax jump over `v6.3`'s `144.76 MHz`; all `555` `clk_soc_raw ↔ mmcm_clkout0` DDR4 CDC endpoints `+1.367/+1.359 ns` & 6 Gray-pointer `set_bus_skew` checks `≤ 0.886 ns` met; **`162,304` CLB LUTs (`74.81%`, `-30,803` LUTs vs `v6.3` / `-40,606` vs `v6.0`!)**, `76,136` FFs (`17.55%`), `418` BRAM (`87.08%`), `64/64` URAM, `71` DSP; STA reports in [`synth/reports/v6.4_pc_soc/`](../synth/reports/v6.4_pc_soc/)). Adds **8,192-entry 32 MiB 4-way BRAM L2 S-TLB + dual-pipe non-flushing speculative `spec_ld`/`spec_st` D-TLB refill**, **4-stream signed-stride L2 prefetcher + 4-in-flight DDR4 read pipeline**, **zero-flush `PUSHFD`/`POPFD`/`MOV Sreg`/`RDTSC` + `PUSH imm` fusion + livelock-proof 16-entry REP Trip-Count Predictor**, **S3 Trio64V+ 64-bit streaming Solid Fill & funnel-shifted VRAM→VRAM BitBLT**, and **`-30.8K` LUT physical-synthesis diet** (`4-bank LUTRAM Uop Queue`, `AreaOptimized_high`). Cold-boots **Microsoft Windows 98 SE** (`800×600` 16-bit High Color inside `1280×720p60` HDMI + PCF8563 hardware RTC) in **~12–15s**, passes **`I686W98.EXE` (`24/24`)**, passes **`S3BENCH.EXE` `10/10`** (**`443.55–470.81 MB/s`** DDRAW ColorFill `+38.7%–+47.2%`, **`204.53 MB/s`** DDRAW VRAM→VRAM Blt = **`3.67×` vs `v6.3`!!**, **`304.41 MB/s`** DDRAW `Lock()` LFB Write = **`6.61×` vs `v6.0`**, **`157.86 MB/s`** DIB Blit, **`216,967 chars/s`**, **`20,904 lines/s`**), and runs **StarCraft: Brood War** at **`24.87 fps` avg / peak `34 fps` / `1.044 IPC` / `166.97 MIPS`** (`+15.7%` FPS vs `v6.3`, `~10×` vs `v6.0`, sustained **`>1.0 IPC`**, `TLB_walk 0.8%`, `L2_DDR4 3.0%`, `UC_hit 57.2%`, `Flush 1.58%`) in 336-entity `MASS200` combat and **`34.78 fps` (peak `41`) @ `1×` / `0.851 IPC` (`136.23 MIPS`, `+9.0%` vs `v6.3`, `L2_DDR4 2.6%`, peak `39 fps`) @ `x16`** in 10-base late-game `LONG.REP`!
+> - **Verified Live on Physical XCKU5P Silicon (ALIENTEK ATK-KU5, `xcku5p-ffvb676-2-i`) — `v6.4` (`160.000 MHz`, ZERO-VIOLATION `-2I 100 °C` Closure!)**: Full standalone PC SoC closed with **ZERO timing violations at `160.000 MHz` (`6.250 ns`)** in Vivado 2025.2 (`-2I 100 °C / 0.825V` industrial slow-corner: **`WNS = +0.000 ns`**, **`TNS = 0.000 ns`** across `301,008` endpoints, **`WHS = +0.004 ns`**, **`THS = 0.000 ns`**, **`WPWS = 0.000 ns`**, **`0` DRC**, **`+15.24 MHz`** slow-corner Fmax jump over `v6.3`'s `144.76 MHz`; all `555` `clk_soc_raw ↔ mmcm_clkout0` DDR4 CDC endpoints `+1.367/+1.359 ns` & 6 Gray-pointer `set_bus_skew` checks `≤ 0.886 ns` met; **`162,304` CLB LUTs (`74.81%`, `-30,803` LUTs vs `v6.3` / `-40,606` vs `v6.0`!)**, `76,136` FFs (`17.55%`), `418` BRAM (`87.08%`), `64/64` URAM, `71` DSP; STA reports in [`synth/reports/v6.4_pc_soc/`](../../synth/reports/v6.4_pc_soc/)). Adds **8,192-entry 32 MiB 4-way BRAM L2 S-TLB + dual-pipe non-flushing speculative `spec_ld`/`spec_st` D-TLB refill**, **4-stream signed-stride L2 prefetcher + 4-in-flight DDR4 read pipeline**, **zero-flush `PUSHFD`/`POPFD`/`MOV Sreg`/`RDTSC` + `PUSH imm` fusion + livelock-proof 16-entry REP Trip-Count Predictor**, **S3 Trio64V+ 64-bit streaming Solid Fill & funnel-shifted VRAM→VRAM BitBLT**, and **`-30.8K` LUT physical-synthesis diet** (`4-bank LUTRAM Uop Queue`, `AreaOptimized_high`). Cold-boots **Microsoft Windows 98 SE** (`800×600` 16-bit High Color inside `1280×720p60` HDMI + PCF8563 hardware RTC) in **~12–15s**, passes **`I686W98.EXE` (`24/24`)**, passes **`S3BENCH.EXE` `10/10`** (**`443.55–470.81 MB/s`** DDRAW ColorFill `+38.7%–+47.2%`, **`204.53 MB/s`** DDRAW VRAM→VRAM Blt = **`3.67×` vs `v6.3`!!**, **`304.41 MB/s`** DDRAW `Lock()` LFB Write = **`6.61×` vs `v6.0`**, **`157.86 MB/s`** DIB Blit, **`216,967 chars/s`**, **`20,904 lines/s`**), and runs **StarCraft: Brood War** at **`24.87 fps` avg / peak `34 fps` / `1.044 IPC` / `166.97 MIPS`** (`+15.7%` FPS vs `v6.3`, `~10×` vs `v6.0`, sustained **`>1.0 IPC`**, `TLB_walk 0.8%`, `L2_DDR4 3.0%`, `UC_hit 57.2%`, `Flush 1.58%`) in 336-entity `MASS200` combat and **`34.78 fps` (peak `41`) @ `1×` / `0.851 IPC` (`136.23 MIPS`, `+9.0%` vs `v6.3`, `L2_DDR4 2.6%`, peak `39 fps`) @ `x16`** in 10-base late-game `LONG.REP`!
 > - **Verified in Cycle-Exact Simulation (`v6.4` Full SoC UT Suite + `v5.6` OOC Core Baseline)**: Verilator 5.054 (`0` `-Wall` warnings), `UT0..UT7` incl. coupled async L2+DDR4 pipeline stress `[UT2b]` & **`W1..W26`** (`26/26`) Windows 98 / i686 compatibility UTs (`[W24]` `MLP = 2.68×` & `6MiB_TLB = 24,839c`, `[W26]` Zero-Flush + REP Trip-Count + ScanDisk `D5`), **`9/9`** PC/AT chipset UTs, **`4-Bench nbench INT Geomean IPC = 1.9264` (`3.71×` / `3.72×` cycle speedup)**, `42/42` conformance runs, `122/122` files (`6,100/6,100` cases) 86Box PM/V86/paging suite, `151/151` fast / `459/459` full randomized Unicorn 2.1.4 fuzz tests, and `192.20 MHz` OOC bare-core sign-off (`nbench`, `C-Ray`, `Dhrystone`, `CoreMark-Algo` below are computed from Verilator cycles × `192.20 MHz` OOC Fmax).
 
 ---
@@ -110,7 +110,7 @@ All screenshots and metrics below were captured directly from the live **160.000
 
 ![Timing Convergence](assets/timing_convergence.svg)
 
-All 9 top-level modules converge tightly across all 16 clock regions (`X0Y0:X3Y3`), with the 4 dominant units (`u_be`, `u_fe`, `u_lsu`, `u_l1d`) balanced within **1 ps** (`192.20 MHz`). Key physical synthesis techniques in [build_ku5p.tcl](../synth/build_ku5p.tcl) & [k62_ku5p_pblocks.xdc](../synth/k62_ku5p_pblocks.xdc):
+All 9 top-level modules converge tightly across all 16 clock regions (`X0Y0:X3Y3`), with the 4 dominant units (`u_be`, `u_fe`, `u_lsu`, `u_l1d`) balanced within **1 ps** (`192.20 MHz`). Key physical synthesis techniques in [build_ku5p.tcl](../../synth/build_ku5p.tcl) & [k62_ku5p_pblocks.xdc](../../synth/k62_ku5p_pblocks.xdc):
 1. **8-Pblock Die Mapping + Top-Level `(* keep_hierarchy = "yes" *)`**: Keeps LUT utilization under 65% in every clock region, pins `u_l2` squarely on the `X2Y0:X2Y1` URAM288 column, and places a nested `pblock_alu0` in `X1Y2` directly abutting `u_bpu` (`X1Y1`) & `u_fe` to eliminate cross-die branch redirect wires.
 2. **Fast, Deterministic 1h01m Vivado 2025.2 Flow**: Pairs `synth_design -no_timing_driven` (`8m45s`, avoiding Vivado's single-threaded zero-wireload hill-climbing cliff) with explicit balanced `(* keep = "true" *)` dispatch trees, single-subtractor `rob_free`/`lq_free_cnt`/`sq_free_cnt`, decoupled static IQ slot matching, and 4-thread placement-aware `opt_design (ExploreWithRemap)` → `place_design (AltSpreadLogic_medium)` → double `phys_opt_design (AggressiveExplore)` → `route_design (Explore)` → `route_design -tns_cleanup`.
 
@@ -120,7 +120,7 @@ All 9 top-level modules converge tightly across all 16 clock regions (`X0Y0:X3Y3
 
 ![Benchmarks and Era Comparison](assets/benchmarks_comparison.svg)
 
-Complete 19-benchmark breakdown (`v5.6 @ 192.20 MHz` vs `v4.9 @ 187.90 MHz`, `ddr_lat=25`, archived in [tests/baselines/v5.6.json](../tests/baselines/v5.6.json)):
+Complete 19-benchmark breakdown (`v5.6 @ 192.20 MHz` vs `v4.9 @ 187.90 MHz`, `ddr_lat=25`, archived in [tests/baselines/v5.6.json](../../tests/baselines/v5.6.json)):
 
 | Benchmark | Checksum (`EBX`) | `v4.9` Cycles | **`v5.6` Cycles** | Cycle Speedup | Real Speedup (`@Fmax`) | `v5.6` IPC | Misp% |
 | :--- | :---: | ---: | ---: | :---: | :---: | :---: | :---: |
@@ -192,7 +192,7 @@ python3 tools/ku5_udp_server.py --disk win98.img --cow win98.cow --fpga-ip 10.10
 python3 tools/ku5_jtag_probe.py --set-rtc now && python3 tools/ku5_jtag_probe.py --fps 15
 ```
 
-Pre-generated Vivado 2025.2 post-route reports are checked in under [`synth/reports/v6.4_pc_soc/`](../synth/reports/v6.4_pc_soc/) (`v6.4` full PC SoC) and [`synth/reports/v5.6/`](../synth/reports/v5.6/) (`v5.6` OOC bare core).
+Pre-generated Vivado 2025.2 post-route reports are checked in under [`synth/reports/v6.4_pc_soc/`](../../synth/reports/v6.4_pc_soc/) (`v6.4` full PC SoC) and [`synth/reports/v5.6/`](../../synth/reports/v5.6/) (`v5.6` OOC bare core).
 
 ---
 
@@ -223,4 +223,4 @@ ku5p-x86/
 
 ## License
 
-Released under the [MIT License](../LICENSE).
+Released under the [MIT License](../../LICENSE).

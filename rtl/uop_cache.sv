@@ -1,23 +1,21 @@
 // ============================================================================
-// uop_cache.sv — 2048-Line 4-Way Set-Associative 4-Wide BRAM Micro-Op Cache
-// v6.4 Wave 2B Architecture:
-//   - 1024 sets x 2 ways = 2,048 lines x 4 uops = 8,192 pre-decoded/fused uops!
-//   - Factored base_pc (32b) + single fuse_imm (16b) + 7b pc/next_pc offsets
-//     shrinks uc_data_t 767b -> 551b (31 RAMB36E2 @ 2048x18b SDP!).
-//   - Compressed 20-bit uc_meta (down from 69b -> -464 LUTRAMs even at 2x sets!).
-//   - Folded JMP rel targets share unused uc_pred.tgt (zero 32b fall_pc LUTRAM!).
-// v7: 4-way tree-PLRU (512 sets x 4 ways) and code-context generation tags (uc_ctx below) instead of
-//     whole-cache wipes on every CS/SS/mode switch.
+// uop_cache.sv — micro-op cache of the front end, with its helpers uc_ctx and uc_dir
+//   - fetch_decode.sv uses it with UC_BITS = 12: 4096 lines (4 ways x 1024 sets) of up to 4 decoded micro-ops, 16384 in all
+//   - A line holds micro-ops that follow each other, up to the first branch. One base address and one fuse_imm for the line, addresses as 7-bit offsets
+//     from it: 551 bits
+//   - Tags, line data for F1 (uc_meta_t) and the predicted target (uc_pred_t) are in block RAMs, read a clock ahead with the set of the next address
+//   - F1: hit and address of the next line; F2: the micro-ops, which go into the micro-op queue
+//   - The number of the code context is part of the tag: lines survive a change of CS, SS or mode
 // ============================================================================
 // ----------------------------------------------------------------------------
-// uc_ctx — code-context generation allocator
-//   Decoded uops depend on {CS.base, CS.limit, CS.D, SS.B, VM, TSD, NM traps}. Win98 switches
-//   that context thousands of times per second (16/32-bit thunks, VMM <-> ring 3), so instead of
-//   wiping the UC/FTB on every switch each context owns a generation number that is part of the
-//   UC tag and of the FTB tag. Returning to a known context re-enables its lines at once.
-//     - ctx_switch : sys_unit completed with a pipeline flush (context may have changed)
-//     - hard_inval : SMC / CR0 / CR3 / CR4 / INVLPG -> every cached line is stale
-//   key_in must be stable >= 2 cycles before ctx_switch (sys_unit: state FF -> S_FINISH -> done -> pulse).
+// uc_ctx — number (generation) of the code context
+//   Decoded micro-ops depend on {TF, CS.base, CS.limit, CS.D, SS.B, VM, TSD, traps of the FPU}. Windows 98 switches
+//   that context thousands of times a second (16/32-bit thunks, VMM <-> ring 3), so the cache is not emptied at a switch: each
+//   context owns a number that is part of the tags of the micro-op cache and of the FTB. Coming back to a known
+//   context makes its lines valid again at once.
+//     - ctx_switch : the system unit has finished with a flush (the context may have changed)
+//     - hard_inval : changed code, write to CR0 / CR3 / CR4, INVLPG -> every line is stale
+//   key_in must be stable 2 clocks before ctx_switch
 // ----------------------------------------------------------------------------
 module uc_ctx #(
   parameter int GEN_W    = 7,
@@ -28,12 +26,12 @@ module uc_ctx #(
   input  logic                rst,
   input  logic                hard_inval,
   input  logic                ctx_switch,
-  input  logic                uc_fill,       // a line was written with the current generation
+  input  logic                uc_fill,       // a line was written with the current number
   input  logic [KEY_W-1:0]    key_in,
   input  logic [CTX_BITS-1:0] idx_in,
-  output logic [GEN_W-1:0]    gen,           // current generation (1..2^GEN_W-1)
-  output logic                dirty,         // decode mode bits changed, switch pulse still pending -> no UC fills
-  output logic                scrub_start    // generation counter wrapped -> clear every UC tag
+  output logic [GEN_W-1:0]    gen,           // current number (1..2^GEN_W-1)
+  output logic                dirty,         // the context has changed, ctx_switch has not come yet: no new lines
+  output logic                scrub_start    // the numbers have been used up: clear all tags
 );
   localparam int CTX_N = (1 << CTX_BITS);
   (* ram_style = "distributed" *) logic [GEN_W+KEY_W-1:0] ctx_mem [0:CTX_N-1];
@@ -142,19 +140,19 @@ module uc_dir #(
 endmodule
 
 module uop_cache #(
-  parameter int UC_BITS = 11, // 2048 lines = 512 sets x 4 ways x 4 uops (31 RAMB36E2 @ 2048x18b)
+  parameter int UC_BITS = 11, // lines = 4 ways x 2^(UC_BITS-2) sets
   parameter int GEN_W   = 7
 ) (
   input  logic                      clk,
   input  logic                      rst,
-  input  logic                      smc_inval,   // 1-cycle pulse: all lines stale (uc_ctx moves to a new generation)
-  input  logic [GEN_W-1:0]          gen,         // current code-context generation
-  input  logic                      scrub_start, // generation counter wrapped -> clear all tags
+  input  logic                      smc_inval,   // pulse: all lines are stale (uc_ctx gives a new number)
+  input  logic [GEN_W-1:0]          gen,         // number of the current code context
+  input  logic                      scrub_start, // the numbers have been used up: clear all tags
   input  logic                      list_reset,  // every line is stale: the list below starts again
   input  logic                      list_clear,  // changing code was changed: clear the lines of the list
   output logic                      list_ovf,    // the list is not complete
 
-  // F1 Lookup Port (combinational 2-way meta hit/next_pc/br_meta + 1-cycle sync BRAM data!)
+  // F1: the line of f1_pc
   input  logic                      f1_read_en,     // this line is taken
   input  logic                      f1_data_en,     // read the data (at least when f1_read_en; they are used in the next clock only)
   input  logic [31:0]               f1_pc,
@@ -185,7 +183,7 @@ module uop_cache #(
   input  logic                      f1_dir,        // direction of the conditional branch at the end of the line (uc_dir)
   input  logic [31:0]               f1_ras,        // top of the return stack, including the call / return in F2
 
-  // F2 Registered Data Output (arrives 1 cycle after f1_read_en!)
+  // F2: its micro-ops
   output x86_k62_pkg::dec_uop_t     f2_u [0:3],
   output logic [2:0]                f2_cnt,        // 1..4
   output logic [31:0]               f2_br_imm,
@@ -196,7 +194,7 @@ module uop_cache #(
   input  logic                      pred_upd_tkn,
   input  logic [31:0]               pred_upd_tgt,
 
-  // Fill Port (from DEC_MODE Line Builder — mutually exclusive with UC_F2!)
+  // New line from the builder in D2b (never while a line is in F2)
   input  logic                      wr_en,
   input  logic [31:0]               wr_pre_pc,     // wr_start_pc of the next clock (the tag copy of the fill side is block RAM)
   input  logic [31:0]               wr_start_pc,
@@ -222,8 +220,8 @@ module uop_cache #(
   localparam int SET_BITS   = UC_BITS - WAY_BITS;
   localparam int UC_SETS    = (1 << SET_BITS);
   localparam int UC_ENTRIES = (1 << UC_BITS);
-  localparam int TAG_BITS   = 32 - SET_BITS;     // 22-bit exact tag
-  localparam int TAG_W      = GEN_W + TAG_BITS;  // context generation + exact PC tag
+  localparam int TAG_BITS   = 32 - SET_BITS;     // all other bits of the address
+  localparam int TAG_W      = GEN_W + TAG_BITS;  // context number + address
 
   typedef struct packed {
     uop_op_t     op;
@@ -277,14 +275,14 @@ module uop_cache #(
     uc_uop_t     u2;
     uc_uop_t     u3;
     logic [31:0] base_pc;
-    logic [15:0] fuse_imm;    // at most 1 fused ALU+Jcc uop per line (u[cnt-1])!
+    logic [15:0] fuse_imm;    // at most one micro-op of a line is an ALU + Jcc pair (the last one)
     logic [2:0]  cnt;
     logic [31:0] br_imm;
   } uc_data_t;
 
   localparam int UC_DATA_W = $bits(uc_data_t);
 
-  // Compressed 20-bit per-line F1 metadata (1W1R LUTRAM; folded JMP target stored in uc_pred!)
+  // What F1 needs of a line
   typedef struct packed {
     logic [SET_BITS-1:0] fall_set;  // set of the line behind this one (hash_set)
     logic [6:0] fall_off;
@@ -418,8 +416,8 @@ module uop_cache #(
     return pc[SET_BITS-1:0] ^ pc[2*SET_BITS-1:SET_BITS];
   endfunction
 
-  // Generation-tag valid (0=invalid, else code-context generation) + scrub on rst/wrap
-  // + 1-Cycle Deferred Hit-LRU Pipeline into 1-bit LUTRAM uc_lru!
+  // Scrub of the tags after a reset or when the context numbers have been used up; the replacement order learns
+  // from a hit one clock later
   logic                uc_scrub_q;
   logic [SET_BITS-1:0] uc_scrub_idx_q;
   logic [WAYS-1:0]     uc_scrub_we_q;
@@ -433,7 +431,7 @@ module uop_cache #(
     return w[1] ? {~w[0], p[1], 1'b0} : {p[2], ~w[0], 1'b1};  // p[0]=1 -> victim in ways 2/3
   endfunction
 
-  // Combinational 4-Way F1 Lookup: per-way {tag, meta, pred} LUTRAM -> 1-hot AND-OR way mux
+  // F1: compare the four ways, select one
   wire [SET_BITS-1:0] r_set  = f1_set;
 `ifdef SIMULATION
   always_ff @(posedge clk) if (!rst && (f1_set != hash_set(f1_pc))) $fatal(1, "uop_cache: set %h is not that of address %h", f1_set, f1_pc);
@@ -594,7 +592,7 @@ module uop_cache #(
   end
 `endif
 
-  // Pack fill write payload & pick the target way (same-tag > free > tree-PLRU)
+  // New line: pack it, choose the way (same address, else a free one, else by tree PLRU)
   wire [2:0]          w_plru = uc_lru[w_set];
   logic [WAY_BITS-1:0] w_way;
   always_comb begin
@@ -638,7 +636,7 @@ module uop_cache #(
     w_meta.xpage       = wr_xpage;
   end
 
-  // Single 1W port per way on tag/meta/pred + one on the PLRU bits
+  // One write port for each way, and one for the replacement order
   always_comb begin
     for (int w = 0; w < WAYS; w++) begin
       m_we[w] = wr_ok && (w_way == WAY_BITS'(w));
@@ -670,7 +668,7 @@ module uop_cache #(
 `endif
   always_ff @(posedge clk) if (list_add && !list_n[LIST_BITS]) list_m[list_n[LIST_BITS-1:0]] <= w_idx;
 
-  // Synchronous BRAM Read Output Register & Flat LUTRAM Tag/Meta/Pred/LRU Writes
+  // Data of a line, replacement order
   logic [UC_DATA_W-1:0] r_data_raw_q;
   always_ff @(posedge clk) begin
     if (wr_ok) begin
@@ -746,7 +744,7 @@ module uop_cache #(
     end
   end
 
-  // Unpack F2 Registered BRAM Output into dec_uop_t[0:3]
+  // Unpack the micro-ops of the line in F2
   uc_data_t r_data_q;
   assign r_data_q = uc_data_t'(r_data_raw_q);
   always_comb begin

@@ -2,7 +2,7 @@
 """
 Random programs that read and write a linear frame buffer (lfb_rbuf, reads ahead of the commit) next to device accesses that change the same
 memory: a drawing engine started by a register or a port and polled, registers and ports whose reads and writes have an effect in the frame buffer
-at once, a second window onto it at A0000h. Addresses that are known late (older device access, older store: the reads that ran ahead have to be
+at once, a second window onto it at A0000h. A second card (E4000000h, the Voodoo) makes a checksum of the writes in their order. Addresses that are known late (older device access, older store: the reads that ran ahead have to be
 repeated), branches on the data read, interrupts, paging, every size and alignment. Reference: Unicorn with the same devices, which act at once.
 The registers and the first 64 KB of the frame buffer have to agree.
 With --soc the programs run in the SoC simulator (built with SOC_VFLAGS=-GS3_MB=4), booted from a disk, on the S3 core in mode 105h with its own drawing
@@ -18,6 +18,7 @@ import fuzz_unicorn as F
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 L, D, W, S = 0xE0000000, 0xE1000000, 0xA0000, 0x20000            # frame buffer, device registers, window, scratch RAM
+V = 0xE4000000                                                  # the second card
 
 
 def shim(seed):
@@ -26,6 +27,10 @@ def shim(seed):
     a = "    mov eax, PD\n    mov cr3, eax\n"; assert t.count(a) == 1
     return t.replace(a, """    mov dword [PD+0x380*4], 0x705007
     mov dword [PD+0x384*4], 0x706007
+    mov dword [PD+0x390*4], 0x709007
+    mov dword [PD+0x391*4], 0x70A007
+    mov dword [PD+0x392*4], 0x70B007
+    mov dword [PD+0x393*4], 0x70C007
     mov edi, 0x707000               ; RAM directly below the frame buffer and behind it
     xor eax, eax
     mov ecx, 2048
@@ -47,10 +52,17 @@ def shim(seed):
     add eax, 0x1000
     dec ecx
     jnz .q2
+    mov edi, 0x709000
+    mov eax, 0xE4000007
+    mov ecx, 4096
+.q3: stosd
+    add eax, 0x1000
+    dec ecx
+    jnz .q3
 """ + a)
 
 
-ONLY, NOIRQ = [], []
+ONLY, NOIRQ, VLOG = [], [], []
 
 
 def gen(rng, soc=False):
@@ -79,8 +91,19 @@ def gen(rng, soc=False):
         if k < 0.90: return p + [f"mov [0x{S + 0x210:x}], ebx", f"mov [0x{S + 0x214:x}], ebp", f"fild qword [0x{S + 0x210:x}]", f"fistp qword {ptr(8)}"]
         return p + [f"movd mm1, ebx", f"punpckldq mm1, mm1", f"movq {ptr(8)}, mm1", "emms"]
     def op():
-        k = rng.choice(ONLY or ["ld"] * 6 + ["st"] * 5 + ["rmw", "shade", "shade", "dep", "late_st", "late_st", "late_q", "late_q", "late_dev", "late_dev", "late_win", "late_win", "late_reg", "late_reg", "port", "engine", "engine", "movs", "edge", "stos", "ram", "ram", "br", "br", "win", "win", "winb", "winb"])
+        k = rng.choice(ONLY or ["ld"] * 6 + ["st"] * 5 + ["rmw", "shade", "shade", "dep", "late_st", "late_st", "late_q", "late_q", "late_dev", "late_dev", "late_win", "late_win", "late_reg", "late_reg", "port", "engine", "engine", "movs", "edge", "stos", "ram", "ram", "br", "br", "win", "win", "winb", "winb"] + ([] if soc else ["vd", "vd", "vd", "vd"]))
         if k == "ld": return load()
+        if k == "vd":                                              # registers of the second card: a run of writes as a driver makes them, other work in between, sometimes a read behind them
+            r = []
+            for _ in range(rng.randint(1, 24)):
+                a = V + rng.choice([0, 0x80, 0x100, 0x400000, 0x800000 - 64]) + rng.randrange(32) * 4; z = rng.random()
+                if z < 0.6: r += [f"mov [0x{a:x}], {rng.choice(['ebx', 'ebp', 'esi'])}"]
+                elif z < 0.7: r += [f"mov [0x{a + rng.choice([0, 2]):x}], bx" if rng.random() < 0.5 else f"mov [0x{a + rng.randrange(4):x}], bl"]
+                elif z < 0.8: r += [f"mov [0x{S + 0x210:x}], ebx", f"mov [0x{S + 0x214:x}], ebp", f"fild qword [0x{S + 0x210:x}]", f"fistp qword [0x{a & ~7:x}]"]
+                elif z < 0.9: r += chain("edx", a, rng.randint(1, 5)) + ["mov [edx], ebx"]
+                else: r += ["push edi", "push ecx", f"mov edi, 0x{a:x}", f"mov ecx, {rng.randint(1, 9)}", "mov eax, ebp", "rep stosd", "pop ecx", "pop edi"]
+                if rng.random() < 0.3: r += rng.choice([["add ebx, 12345"], slow("ebx", 2), [f"mov [0x{S + 0x240:x}], ebx"], store(), load()])
+            return r + ([f"xor ebp, [0x{V + rng.randrange(8) * 4:x}]"] if rng.random() < 0.6 else [])
         if k == "st": return store()
         if k == "rmw": return [f"{rng.choice(['add', 'xor'])} {rng.choice(['byte ' + ptr(1) + ', bl', 'dword ' + ptr(4) + ', ebx'])}"]
         if k == "shade":                                           # read a pixel, a table, write it back
@@ -139,7 +162,7 @@ def gen(rng, soc=False):
         o += ["dec ecx", f"jnz .l{lp}"]
     x = lbl()
     if soc: return "\n".join(o + [f"mov esi, 0x{L:x}", "mov ecx, 1200", ".h: xor ebp, [esi]", "imul ebp, ebp, 0x01000193", "add esi, 4", "dec ecx", "jnz .h", "mov eax, 0x7D80", "jmp eax", "hlt"]) + "\n"
-    o += ["mov edx, 0x302", f"{x}: in eax, dx", "test eax, eax", f"jnz {x}", f"mov esi, 0x{L:x}", "mov ecx, 1200", ".h: xor ebp, [esi]", "imul ebp, ebp, 0x01000193", "add esi, 4", "dec ecx", "jnz .h", "xor eax, eax", "xor edx, edx", "emms", "cli", "out 0xF4, al", "hlt"]
+    o += ["mov edx, 0x302", f"{x}: in eax, dx", "test eax, eax", f"jnz {x}", f"xor ebp, [0x{V:x}]", f"mov esi, 0x{L:x}", "mov ecx, 1200", ".h: xor ebp, [esi]", "imul ebp, ebp, 0x01000193", "add esi, 4", "dec ecx", "jnz .h", "xor eax, eax", "xor edx, edx", "emms", "cli", "out 0xF4, al", "hlt"]
     return "\n".join(o) + "\n"
 
 
@@ -250,6 +273,11 @@ def reference(code, soc=False):
         if soc: s3reg(a, v)
         elif a == 0x8118: cmd(v)
         elif a == 0x8200: w32(0x40, r32(0x40) + 1); n[1] += 1
+    vh = [0]
+    def vd_w(u, a, s, v, d):
+        while s:
+            q = min(s, 4 - a % 4); be = ((1 << q) - 1) << a % 4; x = (v & ((1 << 8 * q) - 1)) << 8 * (a % 4); VLOG.append((a & 0xFFFFFC, be, x)); vh[0] = ((vh[0] ^ (a & 0xFFFFFC | be << 24)) * 0x01000193) & 0xFFFFFFFF; vh[0] = ((vh[0] ^ x) * 0x01000193 + 1) & 0xFFFFFFFF; a += q; v >>= 8 * q; s -= q
+    mu.mmio_map(V, 0x1000000, lambda u, a, s, d: vh[0] ^ (a & 0xFFFFFC), None, vd_w, None)
     mu.mmio_map(W, 0x10000, win_r, None, win_w, None); mu.mmio_map(D, 0x10000, reg_r, None, reg_w, None)
     def pin(u, p, s, d):
         if p == 0x304: v = r32(0x48); w32(0x48, v + 1); return v
@@ -312,11 +340,11 @@ def one(a, text=None, shell=None):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("--tb", default=os.path.join(ROOT, "sim", "tb_k62")); ap.add_argument("--seeds", type=int, default=200); ap.add_argument("--base", type=int, default=1); ap.add_argument("--jobs", type=int, default=4); ap.add_argument("--noline", action="store_true", help="without the read buffer"); ap.add_argument("--soc", action="store_true", help="in the SoC simulator"); ap.add_argument("--only", default="", help="only these operations")
     ap.add_argument('--no-irq', action='store_true', help='no interrupts (with them a program takes 20 times longer)')
-    a = ap.parse_args(); bad = tot = 0; T = [0, 0, 0, 0, 0]; ONLY += [x for x in a.only.split(',') if x]; NOIRQ += [1] * a.no_irq
+    a = ap.parse_args(); bad = tot = 0; T = [0, 0, 0, 0, 0, 0]; ONLY += [x for x in a.only.split(',') if x]; NOIRQ += [1] * a.no_irq
     if a.soc and a.tb.endswith('tb_k62'): a.tb = os.path.join(ROOT, 'soc', 'sim', 'tb_pc_soc')
     with mp.get_context('fork').Pool(a.jobs, maxtasksperchild=8) as ex:          # (new processes: every Unicorn instance makes fork slower)
         for s, b, n, c in ex.imap(one_soc if a.soc else one, [(a.tb, s, ["--card-noline"] if a.noline else []) for s in range(a.base, a.base + a.seeds)], chunksize=2):
             tot += n; x = re.findall(r"=(\d+)", c)
-            for i, v in enumerate(x[:3] + x[5:7]): T[i] += int(v)
+            for i, v in enumerate(x[:3] + x[5:8]): T[i] += int(v)
             if b: bad += 1; print(f"  FAIL seed {s} ({n} instructions): {b[:260]}", flush=True) if bad <= 12 else None
-    print(f"=== frame buffer programs{' in the SoC' if a.soc else ''}: {a.seeds - bad}/{a.seeds} right, {tot:,} instructions" + ("" if a.soc else f"; posted writes {T[0]:,}, line reads {T[1]:,}, device accesses {T[2]:,}, window writes posted {T[3]:,}, register writes {T[4]:,}") + " ==="); sys.exit(bad != 0)
+    print(f"=== frame buffer programs{' in the SoC' if a.soc else ''}: {a.seeds - bad}/{a.seeds} right, {tot:,} instructions" + ("" if a.soc else f"; posted writes {T[0]:,}, line reads {T[1]:,}, device accesses {T[2]:,}, window writes posted {T[3]:,}, register writes {T[4]:,}, second card {T[5]:,}") + " ==="); sys.exit(bad != 0)

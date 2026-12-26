@@ -1,13 +1,13 @@
 // ============================================================================
-// x86_k62_top.sv — Top-Level Clean-Slate Superscalar OoO x86-32 + ext80 x87 Core
-// Target: Xilinx Kintex UltraScale+ XCKU5P (xcku5p-ffvb676-2-i) @ 200-250 MHz
-// Hierarchy:
-//   - Two-level BPU (128-entry FTB + 4096-entry GShare + 16-entry RAS + 64-entry ITB)
-//   - 32 KiB 2-way BRAM L1I + 32 KiB 2-way BRAM L1D (dual-ported Ld + St commit)
-//   - 1 MiB 4-way On-Chip URAM288 L2 Cache (32 URAM288 + 16 RAMB36E2)
-//   - 2-wide parallel x86-32 + x87 Frontend -> 12-entry Uop Queue
-//   - 3-wide OoO Backend (32 ROB, 64 Int PRF, 32 ext80 FP PRF, 8 Branch Checkpoints)
-//   - 4 Execution Ports: ALU0+BR | ALU1+DSP48E2 Mul/Radix-4 Div | OoO LSU | Full-Clock ext80 FPU
+// x86_k62_top.sv — the processor: connects its units and the ports to memory, devices and interrupts. Used by soc/pc_soc_top.sv and sim/tb_k62.cpp
+//   u_bpu, u_l1i, u_fe    branch predictor, instruction cache 64 KB, front end with the micro-op cache (2 decoders)
+//   u_be                  back end: 3 micro-ops a clock, ROB of 64 entries, 3 ALUs, one load and one store a clock
+//   u_muldiv, u_fpu       integer multiplier / divider, x87 and MMX (two pipes)
+//   u_lsu, u_lfb_rbuf     load/store unit, read buffer for the frame buffer
+//   u_l1d, u_l2           data cache 128 KB, second-level cache 1 MB (URAM); lines of 32 bytes
+//   u_mmu, u_sys          paging, system unit
+// Here in the file: the bridge through which the page walker, the system unit and DMA use the L1D, and the choice between the ports of the PC and
+// the simple timer of the benchmarks
 // ============================================================================
 module x86_k62_top #(
   parameter bit SYS_MODE_CONST  = 1'b0,
@@ -16,7 +16,7 @@ module x86_k62_top #(
 ) (
   input  logic         clk,
   input  logic         rst,
-  input  logic         warm_rst,       // Warm CPU reset (0x64 0xFE / 0x92): resets core, preserves dirty L1D/L2!
+  input  logic         warm_rst,       // reset of the CPU alone (port 64h FEh, port 92h): the caches keep their contents
   input  logic [31:0]  entry_pc,
   input  logic [31:0]  init_esp,
   input  logic         cfg_cs_d_mode,
@@ -27,14 +27,14 @@ module x86_k62_top #(
   input  logic [31:0]  cfg_ds_base,
   input  logic [31:0]  cfg_fs_base,
   input  logic [31:0]  cfg_gs_base,
-  // Protected-Mode / System Mode & External PC Controls (default 0 for flat benchmarks)
+  // sys_mode = 1: PC with real and protected mode; 0: flat 32-bit programs (benchmarks)
   input  logic         sys_mode,
   input  logic         ext_intr,
   input  logic [7:0]   ext_intr_vec,
   input  logic         ext_nmi,
   input  logic         ext_a20m,
   output logic         ext_inta,
-  // External Port I/O Bus (when ext_io_en=1; else internal PIT stub handles port 0x40/0x43)
+  // I/O ports (ext_io_en = 0: only the timer below at 40h / 43h)
   input  logic         ext_io_en,
   output logic         ext_io_rd,
   output logic         ext_io_wr,
@@ -43,7 +43,7 @@ module x86_k62_top #(
   output logic [31:0]  ext_io_wdata,
   input  logic [31:0]  ext_io_rdata,
   input  logic         ext_io_ack,
-  // External Uncached MMIO Bus (when ext_mmio_en=1: VGA 0xA0000-BFFFF & PCI/S3 >= 0xC000_0000)
+  // Device bus while ext_mmio_en: A0000-BFFFF and C0000000 up; one access at a time, never cached
   input  logic         ext_mmio_en,
   output logic         ext_mmio_req,
   output logic         ext_mmio_wr,
@@ -52,7 +52,7 @@ module x86_k62_top #(
   output logic [3:0]   ext_mmio_be,
   input  logic         ext_mmio_ack,
   input  logic [31:0]  ext_mmio_rdata,
-  // Posted LFB write port (registered; no handshake: ext_lfb_rdy = room for at least 4 more writes)
+  // Posted writes into the linear frame buffer (registered, no handshake; ext_lfb_rdy = room for at least 4 more writes)
   input  logic         ext_lfb_en,
   input  logic [11:0]  ext_lfb_tag,
   input  logic         ext_lfb_4m = 1'b0,   // the window has 4 MB: tag bits [11:2] count
@@ -67,6 +67,12 @@ module x86_k62_top #(
   // ... and writes to the registers of the card's drawing engine (ext_lfb_tag's 64 MB + 16 MB, 64 KB; address bits 15-2) while ext_eng_en
   input  logic         ext_eng_en = 1'b0,
   output logic         ext_lfb_eng,
+  // ... and writes into the 16 MB at ext_vd_tag (Voodoo) while ext_vd_en: ext_vd_v instead of ext_lfb_v, address bits 23-2 (22 and 23 in ext_vd_addr_hi); ext_vd_rdy = room for at least 4 more
+  input  logic         ext_vd_en = 1'b0,
+  input  logic [7:0]   ext_vd_tag = 8'd0,
+  input  logic         ext_vd_rdy = 1'b0,
+  output logic         ext_vd_v,
+  output logic [23:22] ext_vd_addr_hi,
   // Line reads of the LFB window (lfb_rbuf): a pulse after the posted writes before it, then 4 rows of 8 bytes, beginning with ext_lfb_rrow
   input  logic         ext_lfb_rd_en = 1'b0,
   output logic         ext_lfb_rreq,
@@ -74,7 +80,7 @@ module x86_k62_top #(
   output logic [1:0]   ext_lfb_rrow,
   input  logic         ext_lfb_rv = 1'b0,
   input  logic [63:0]  ext_lfb_rdata = 64'd0,
-  // Coherent DMA Snoop Port (for SB16 8237 DMA / Floppy DMA -> coherent L1D/L2!)
+  // DMA (SB16, floppy): goes through the L1D, so it sees the newest data
   input  logic         dma_req,
   input  logic         dma_wr,
   input  logic [31:0]  dma_addr,
@@ -82,7 +88,7 @@ module x86_k62_top #(
   input  logic [3:0]   dma_be,
   output logic         dma_ack,
   output logic [31:0]  dma_rdata,
-  // Optional 1-cycle Architectural State Injection (for 86Box JSON single-step harness)
+  // State injection in one clock (single-step tests, snapshots)
   input  logic         init_we,
   input  logic         init_gpr_en,
   input  logic         dbg_step_mode,
@@ -113,7 +119,7 @@ module x86_k62_top #(
   input  logic [19:0]  init_tr_lim,
   input  logic [15:0]  init_tr_flags,
 
-  // External Backing Memory (DDR4 / System RAM) 256-bit Cache Line Port
+  // Memory (DDR4 bridge), lines of 256 bits
   output logic         mem_req,
   output logic         mem_wr,
   output logic [31:5]  mem_addr,
@@ -124,7 +130,7 @@ module x86_k62_top #(
   input  logic         mem_cmd_ack,
   input  logic         mem_rd_valid,
 
-  // Status & Architectural Registers
+  // Architectural state
   output logic         halted,
   output logic [31:0]  arch_eax,
   output logic [31:0]  arch_ecx,
@@ -157,7 +163,7 @@ module x86_k62_top #(
   output logic [31:0]  arch_idtr_base,
   output logic [15:0]  arch_idtr_lim,
 
-  // Debug / Trace Retire Signals (for lockstep & 86Box JSON verification)
+  // Retirement and stores, for lock-step comparison
   output logic [2:0]   dbg_ret_insn_v,
   output logic [31:0]  dbg_ret_insn_pc0,
   output logic [31:0]  dbg_ret_insn_pc1,
@@ -183,7 +189,7 @@ module x86_k62_top #(
   output logic [31:0]  dbg_rob_head_pc,
   output logic [6:0]   dbg_rob_head_op,
 
-  // Performance Counters
+  // Performance counters
   output logic [31:0]  cnt_cycles,
   output logic [31:0]  cnt_retired_insns,
   output logic [31:0]  cnt_retired_uops,
@@ -199,7 +205,7 @@ module x86_k62_top #(
   output logic [31:0]  cnt_l2_hits,
   output logic [31:0]  cnt_l2_misses,
   output logic [31:0]  cnt_sq_forwards,
-  // Hardware PMU 1-bit Cycle/Event Probes (v6.2, zero critical-path cost!)
+  // Events for the performance counters outside
   output logic         pmu_l1d_miss_cyc,
   output logic         pmu_hum_hit,
   output logic         pmu_l2_miss_cyc,
@@ -341,7 +347,7 @@ module x86_k62_top #(
   logic [FPRF_BITS-1:0] ld_fpw_fprd;
   logic               sq_empty;
 
-  // LSU <-> L1D & sys_unit Coherent L1D Bridge
+  // LSU <-> L1D, bridge
   logic               lsu_l1d_ld_req, lsu_l1d_st_req;
   logic [31:0]        lsu_l1d_ld_addr, lsu_l1d_st_addr, lsu_l1d_st_wdata, lsu_l1d_st_hi_wdata;
   logic [3:0]         lsu_l1d_st_be, lsu_l1d_st_hi_be;
@@ -448,7 +454,7 @@ module x86_k62_top #(
   logic [5:0]         muldiv_req_old_flags;
   cdb_t               muldiv_wb;
 
-  // Backend <-> Dual-Issue x87 FPU (Pipe 0: ADD/MISC, Pipe 1: MUL/DIV/SQRT/PACK)
+  // Backend <-> x87 / MMX (pipe 0: add, misc; pipe 1: multiply, divide, root, pack)
   logic               fpu0_req_valid, fpu0_req_fprd_en, fpu0_req_fp_writes_cc, fpu0_req_prd_en;
   uop_op_t            fpu0_req_op;
   logic [3:0]         fpu0_req_cc, fpu0_req_fpcc_in, fpu0_req_fpcw_mode;
@@ -492,7 +498,7 @@ module x86_k62_top #(
   logic [FPCC_BITS-1:0] fp_wake_cc_dst;
   fp_cdb_t            fp_wb0, fp_wb1;
 
-  // Port I/O Bus Mux (sys_unit in sys_mode vs fast sys_q in flat mode; external PC SoC vs internal PIT stub)
+  // I/O ports: from the system unit (sys_mode) or the back end; to the PC or the timer below
   logic               be_io_rd, be_io_wr;
   logic [15:0]        be_io_port;
   logic [31:0]        be_io_wdata;
@@ -534,8 +540,8 @@ module x86_k62_top #(
       pit_rdata = {24'd0, pit_hi ? pit_cnt[15:8] : pit_cnt[7:0]};
   end
 
-  // Shared Coherent u_mmu PTW / u_sys / Coherent DMA <-> u_l1d Memory Bridge
-  // Registered SM_ST_DONE & SM_LD_DONE cut BOTH u_mmu -> u_l1d -> u_mmu critical paths!
+  // Bridge to the L1D for the page walker, the system unit and DMA (one access at a time).
+  // SM_ST_DONE and SM_LD_DONE are states of their own, so that the answer comes from flip-flops
   typedef enum logic [2:0] {
     SM_IDLE    = 3'd0,
     SM_LD_S1   = 3'd1,
@@ -554,7 +560,7 @@ module x86_k62_top #(
   wire        sys_is_mmio_w = ext_mmio_en && ((sys_mem_addr[31:17] == 15'h0005) || (sys_mem_addr[31:30] == 2'b11));
   wire        sys_mem_ram_req = sys_mem_req && !sys_is_mmio_w;
   wire        sys_mem_mmio_req = sys_mem_req && sys_is_mmio_w;
-  // Lock DMA bridge ownership once granted so mmu_hold_l1d can NEVER hijack an in-flight DMA beat!
+  // A DMA access that has begun is finished, even if the page walker asks meanwhile
   wire        br_is_dma  = dma_grant_q;
   wire        br_is_ptw  = !dma_grant_q && mmu_hold_l1d;
   wire        br_req     = br_is_ptw ? mmu_ptw_req   : br_is_dma ? dma_req   : sys_mem_ram_req;
@@ -565,10 +571,12 @@ module x86_k62_top #(
   wire        sys_use_l1d = (br_req && !l1d_hum_ready) || (sm_st_q != SM_IDLE);
   wire [31:0] a20_mask = {11'h7FF, ~ext_a20m, 20'hFFFFF};
 
-  // Mux LSU & sys_unit onto External MMIO Bus (mutually exclusive: sys_unit only runs when LSU drained!)
-  logic lsu_lfb_post_v, lsu_lfb_post_win, lsu_lfb_post_eng;
+  // Device bus: load/store unit or system unit (which only works while the other one is idle)
+  logic lsu_lfb_post_v, lsu_lfb_post_win, lsu_lfb_post_eng, lsu_lfb_post_vd;
   always_ff @(posedge clk) begin
-    ext_lfb_v     <= lsu_lfb_post_v && !rst;
+    ext_lfb_v     <= lsu_lfb_post_v && !lsu_lfb_post_vd && !rst;
+    ext_vd_v      <= lsu_lfb_post_v && lsu_lfb_post_vd && !rst;
+    ext_vd_addr_hi <= lsu_mmio_addr[23:22];
     ext_lfb_addr  <= lsu_mmio_addr[21:2];
     ext_lfb_wdata <= lsu_mmio_wdata;
     ext_lfb_be    <= lsu_mmio_be;
@@ -606,13 +614,13 @@ module x86_k62_top #(
         end
       end
       SM_ST_WAIT: begin
-        // Wait for l1d_st_ack -> transition to pure-FF SM_ST_DONE
+        // (wait for l1d_st_ack)
       end
       SM_ST_DONE: begin
         br_ack = 1'b1;
       end
       SM_LD_S1: begin
-        // Wait for l1d_ld_resp_valid -> latch br_rdata_q into pure-FF SM_LD_DONE
+        // (wait for l1d_ld_resp_valid, br_rdata_q takes the data)
       end
       SM_LD_DONE: begin
         br_ack = 1'b1;
@@ -634,7 +642,7 @@ module x86_k62_top #(
       dma_grant_q <= 1'b0;
     end else begin
       if (!dma_grant_q) begin
-        // Require sq_empty so 8237 DMA (SB16) always sees all committed SQ stores in L1D!
+        // The store queue must be empty: the DMA has to see all retired stores
         // (HLT: the system unit is busy until the interrupt comes, the DMA has to go on: 2 s of sound took 56 s in Linux. Its first access after waking up waits for the end of the DMA's)
         if (dma_req && sq_empty && (!sys_unit_hold_l1d || sys_sleeping) && !mmu_hold_l1d && !l1d_quiet_busy &&
             !mmio_rob_head_v && !lsu_l1d_ld_req && !lsu_l1d_st_req && (sm_st_q == SM_IDLE))
@@ -688,7 +696,7 @@ module x86_k62_top #(
   assign l1d_st_hi_wdata = sys_use_l1d ? sys_mem_wdata_hi : lsu_l1d_st_hi_wdata;
   assign l1d_st_hi_be    = !sys_use_l1d ? lsu_l1d_st_hi_be : (br_is_ptw || br_is_dma) ? 4'd0 : sys_mem_be_hi;
 
-  // Pack / Unpack Init & Live Architectural State Arrays
+  // State as arrays
   assign init_gpr_arr[0] = init_eax;
   assign init_gpr_arr[1] = init_ecx;
   assign init_gpr_arr[2] = init_edx;
@@ -756,9 +764,8 @@ module x86_k62_top #(
   wire                core_rst = rst || warm_rst;
 
   // --------------------------------------------------------------------------
-  // Submodule Instantiations
-  // Keep ONLY top-level Pblock boundaries clean while allowing full rebuilt
-  // flattening INSIDE each submodule (zero cross-Pblock cell leakage!).
+  // The Units
+  // (keep_hierarchy only at this level: for the placement by regions)
   // --------------------------------------------------------------------------
   (* keep_hierarchy = "yes" *)
   bpu u_bpu (
@@ -1660,7 +1667,7 @@ module x86_k62_top #(
     .win_en(ext_win_en),
     .lfb_post_win(lsu_lfb_post_win),
     .eng_en(ext_eng_en),
-    .lfb_post_eng(lsu_lfb_post_eng),
+    .lfb_post_eng(lsu_lfb_post_eng), .vd_en(ext_vd_en), .vd_tag(ext_vd_tag), .vd_rdy(ext_vd_rdy), .lfb_post_vd(lsu_lfb_post_vd),
     .lfb_rd_en(ext_lfb_rd_en),
     .lfb_rd_req(lfb_rd_req),
     .lfb_rd_hit(lfb_rd_hit),

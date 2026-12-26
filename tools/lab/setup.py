@@ -4,7 +4,7 @@ import filecmp, glob, os, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from labpath import LAB, W
 n = 0
-for src, dst in (('board', 'board'), ('sim', 't'), ('vid', 'vid')):
+for src, dst in (('board', 'board'), ('sim', 't'), ('voodoo', 't'), ('vid', 'vid')):
     os.makedirs(f'{LAB}/{dst}', exist_ok=True)
     for f in sorted(glob.glob(f'{W}/tools/lab/{src}/*')):
         b = os.path.basename(f); o = f'{LAB}/{dst}/{b}'

@@ -1,13 +1,12 @@
 // ============================================================================
-// lsu.sv — Non-Blocking Out-of-Order Load/Store Unit for x86_k62_ku5p (v3.3)
-// - 8-entry Load Queue (LQ) + 8-entry Store Queue (SQ)
-// - v3.3 High-Fmax Pipelining (targets 220+ MHz post-route on XCKU5P):
-//     * S0: Fast 3-LUT LQ pick -> L1D BRAM address launch (ZERO SQ compare in S0!)
-//     * S1: 8-entry parallel SQ forwarding tree (+1-entry last_st_q for concurrent
-//           sq_head drain) runs IN PARALLEL with L1D BRAM read -> merges into
-//           registered S2 integer writeback (`s2_ld_wb_q`) or x87_expand Stage 0!
-//     * S2: Pure FF `s2_ld_wb_q` drives `ld_int_wb` cleanly into `u_be`.
-//     * Zero-adder / zero-shifter L1D store commit port (pre-shifted at AGU write!).
+// lsu.sv — load/store unit: load queue (16), store queue (16 entries of up to 64 bits), device accesses
+// - One load and one store address a clock from the back end; loads run ahead of older stores with unknown addresses. When the address of a store
+//   arrives it is compared with the loads that were sent before it: a violation flushes at the ROB head, and the load waits for that store next time (ssit)
+// - Loads: S0 choose the oldest one that can go, read the L1D -> S1 bytes of older stores from the store queue, merged with the L1D
+//   -> S2 registered integer result (s2_ld_wb_q), or x87_expand for floating point
+// - Stores leave the queue after the retirement, in order: up to 64 bits a clock into the L1D, or onto the device bus. Writes to the frame buffer
+//   window, the window at A0000h, the drawing engine and the Voodoo are posted (no answer awaited)
+// - Finds stores into code that has been fetched (copy of the L1I tags) or that may still be in the micro-op cache (one bit for each 4 KB page)
 // ============================================================================
 module lsu (
   input  logic                             clk,
@@ -17,7 +16,7 @@ module lsu (
   input  x86_k62_pkg::flush_rng_t flush_rng,
   input  logic [x86_k62_pkg::LQ_PB-1:0]    ckpt_lq_tail,
   input  logic [x86_k62_pkg::SQ_BITS:0]    ckpt_sq_tail,
-  // Exact 4-Way L1I Shadow Tag Mirror + 32K-Page BRAM Evicted-Code Bitmap (0% false-positive SMC!)
+  // Copy of the L1I tags and a bit for each page whose code was evicted from the L1I: tells whether a store hits code
   input  logic                             l1i_f1_req_in,
   input  logic [31:5]                      l1i_f1_line_in,
   input  logic [3:0]                       l1i_meta_we_in,
@@ -36,13 +35,13 @@ module lsu (
   output logic [2:0]                       sq_smc_next,        // the next three stores to commit wrote lines of fetched code
   output logic                             sq_hits_ic_out,
 
-  // Allocation from Rename/Dispatch (up to 3 uops/cycle)
+  // Allocation from rename / dispatch (up to 3 a clock)
   input  logic [2:0]                       alloc_ld_en,
   input  logic [x86_k62_pkg::ROB_BITS-1:0] alloc_ld_rob  [0:2],
   input  logic [7:0]                       alloc_ld_pc_hash [0:2],
   input  x86_k62_pkg::uop_op_t             alloc_ld_op   [0:2],
   input  x86_k62_pkg::width_t              alloc_ld_w    [0:2],
-  input  logic [3:0]                       alloc_ld_cc   [0:2], // int: [0]=sext; fp: [1:0]=fmt
+  input  logic [3:0]                       alloc_ld_cc   [0:2], // int: [0]=sext; fp: [2:0]=format, see x87_expand
   input  logic [x86_k62_pkg::PRF_BITS-1:0] alloc_ld_prd  [0:2],
   input  logic                             alloc_ld_prd_en[0:2],
   input  logic [x86_k62_pkg::FPRF_BITS-1:0]alloc_ld_fprd [0:2],
@@ -58,8 +57,8 @@ module lsu (
   output logic [x86_k62_pkg::SQ_BITS:0]    cur_sq_tail,
   output logic [x86_k62_pkg::SQ_BITS:0]    sq_free_cnt,
 
-  // Dual AGU Issue from IQ_LD & IQ_ST (1 Load + 1 Store in parallel per cycle!)
-  // `agu_ld_en / agu_st_en` are pure-FF early enables decoupling wide LQ/SQ CE pins from D-TLB!
+  // Addresses from the back end (a load and a store in the same clock).
+  // agu_*_en is early (without the TLB) and is the enable of the wide fields; agu_*_valid comes behind the TLB
   input  logic                             agu_ld_en,
   input  logic                             agu_ld_valid,
   input  logic [x86_k62_pkg::LQ_BITS-1:0]  agu_ld_lq_idx,
@@ -89,15 +88,15 @@ module lsu (
   input  logic                             fps_ev_v,
   input  logic [x86_k62_pkg::SQ_BITS-1:0]  fps_ev_idx,
 
-  // Store Retirement from ROB (up to 3 stores committed per cycle)
+  // Stores retired in this clock: they may leave the queue
   input  logic [1:0]                       ret_st_cnt,
-  // Load Retirement from ROB (frees LQ head entries in order)
+  // Loads retired (not used: entries are freed before, see lq_rel_q)
   input  logic [1:0]                       ret_ld_cnt,
 
-  // Store completion notification to ROB (store address & data ready -> ROB can commit!)
+  // Address of the store known (and its data, unless the FPU delivers it): it may retire
   output logic                             st_ready_valid,
   output logic [x86_k62_pkg::ROB_BITS-1:0] st_ready_rob,
-  // Speculative load memory-ordering violation notification to ROB (1-cycle pure-FF pipelined!)
+  // Memory order violation: this load has read too early
   output logic                             stk_valid,     // lines written by the store that left the AGU in the last cycle
   output logic [31:5]                      stk_line0,
   output logic [31:5]                      stk_line1,
@@ -122,11 +121,11 @@ module lsu (
   output logic [3:0]                       l1d_st_hi_be,
   input  logic                             l1d_st_ack,
   input  logic                             l1d_busy,
-  input  logic                             l1d_hum_ready,   // 1 -> L1D in DC_REFILL_REQ, allows HUM loads!
-  input  logic [9:0]                       l1d_miss_set,    // active refill set (skip same-set HUM)
-  input  logic                             l1d_refill_done, // 1-cycle pulse on DC_REFILL_WR -> clear miss_wait!
+  input  logic                             l1d_hum_ready,   // the L1D waits for a line and can serve other loads meanwhile (hit under miss)
+  input  logic [9:0]                       l1d_miss_set,    // set of that line: loads to this set wait
+  input  logic                             l1d_refill_done, // pulse: the line is here
 
-  // Uncached Non-Speculative MMIO Bus (VGA 0xA0000-BFFFF & PCI/S3 >= 0xC000_0000; 0 overhead when ext_mmio_en==0)
+  // Device bus: A0000-BFFFF and C0000000 up, only while ext_mmio_en; one access at a time, reads only for the instruction at the ROB head
   input  logic                             ext_mmio_en,
   input  logic [x86_k62_pkg::ROB_BITS-1:0] mmio_rob_head,
   input  logic                             mmio_rob_head_v,
@@ -137,8 +136,8 @@ module lsu (
   output logic [31:0]                      mmio_wdata,
   output logic [3:0]                       mmio_be,
   input  logic                             mmio_ack,
-  // Posted linear-framebuffer writes: committed stores inside the 1 MiB LFB window leave the SQ at 1 per cycle without
-  // waiting for mmio_ack (address/data/be are the ones on mmio_*). lfb_rdy guarantees space for 3 more writes.
+  // Posted writes into the linear frame buffer (window of 1 MB, or 4 MB with lfb_4m): one a clock, mmio_ack is not awaited (address, data and
+  // byte enables are on mmio_*). lfb_rdy: room for the writes that can still be on their way when it falls
   input  logic                             lfb_en,
   input  logic [11:0]                      lfb_tag,
   input  logic                             lfb_4m,
@@ -150,6 +149,11 @@ module lsu (
   // Writes to the registers of the drawing engine (lfb_tag's 64 MB + 16 MB; not the ports of the VGA and the streams processor there): while eng_en
   input  logic                             eng_en,
   output logic                             lfb_post_eng,
+  // Writes to a card that takes everything in order (16 MB at vd_tag, the Voodoo): posted while vd_en; they have a queue of their own (vd_rdy: room for 3 more)
+  input  logic                             vd_en = 1'b0,
+  input  logic [7:0]                       vd_tag = 8'd0,
+  input  logic                             vd_rdy = 1'b0,
+  output logic                             lfb_post_vd,
   input  logic [31:0]                      mmio_rdata,
   // Reads of the LFB window (lfb_rbuf; one clock, answered by a hit or not): these need not wait for the commit, only for the older
   // accesses of other device addresses (rob_has_sys: an instruction for the system unit is in the ROB) and older stores to their bytes
@@ -161,7 +165,7 @@ module lsu (
   input  logic                             lfb_rd_wait,   // its first bytes are not here yet: no reads
   input  logic                             rob_has_sys,
 
-  // Speculative S0 Wakeup + Pure-FF S1 Confirmation/Cancel + Registered S2 WB
+  // Wake-up in S0, confirmed or taken back in S1, result in S2
   output logic                             ld_wake_v,
   output logic [x86_k62_pkg::PRF_BITS-1:0] ld_wake_prd,
   output logic                             ld_s1_will_wb,
@@ -183,34 +187,34 @@ module lsu (
   import x86_k62_pkg::*;
 
   // --------------------------------------------------------------------------
-  // Load Queue (8 entries)
+  // Load Queue (16 entries)
   // --------------------------------------------------------------------------
   typedef struct packed {
     logic                 valid;
     logic                 addr_ready;
-    logic                 issued;    // 1 once launched into S0 (used for exact store-alias violation check!)
+    logic                 issued;    // sent to the L1D (or read early): older stores have to be compared with it
     logic                 done;
-    logic                 miss_wait; // 1 once this load missed L1D during refill -> skip until refill_done!
-    logic                 must_wait; // 1 from the Store-Set Wait Table (predicted alias -> wait for dep_zero)
+    logic                 miss_wait; // it missed: wait until the L1D has its line
+    logic                 must_wait; // it has run ahead of a store before: wait for dep_zero
     logic [SQ_SIZE-1:0]   wait_m;    // which older stores it has to wait for (matched by store PC hash)
-    logic [7:0]           pc_hash;   // load PC hash to train Store-Set Wait Table on violation
+    logic [7:0]           pc_hash;   // of the instruction's address, index into the store-set table
     logic                 is_fp;
     logic [ROB_BITS-1:0]  rob_idx;
     width_t               width;
-    logic [3:0]           cc;       // int: cc[0]=sext; fp: cc[1:0]=fmt (0=f32,1=f64,2=i32,3=i16)
+    logic [3:0]           cc;       // int: cc[0]=sext; fp: cc[2:0]=format (0=f32, 1=f64, 2=i32, 3=i16, 4=i64, 5/6=MMX 64/32 bits)
     logic [PRF_BITS-1:0]  prd;
     logic                 prd_en;
     logic [FPRF_BITS-1:0] fprd;
     logic                 fprd_en;
     logic [31:0]          addr;
-    logic [27:0]          addr_hi_p1; // pre-added addr[31:4] + 1 (pure contiguous PA0 math!)
-    logic                 page_cross; // 1 -> load straddles 4 KiB page boundary (PFN0->pfn1)
-    logic [19:0]          pfn1;       // translated next-page PFN for 4 KiB cross-page loads!
-    logic                 is_q64;     // pre-computed at AGU write (kills byte_size in S0!)
-    logic                 is_mmio;    // 1 -> uncached non-speculative MMIO load
-    logic [1:0]           max_beat;   // pre-computed at AGU write (kills end_off in S0!)
-    logic                 int_1beat;  // pre-computed (!is_fp && prd_en && max_beat==0) for fast ld_wake_v!
-    logic [SQ_SIZE-1:0]   sq_older;   // 1-bit mask of ALL older valid SQ entries (kills s1_sq_snap math!)
+    logic [27:0]          addr_hi_p1; // addr[31:4] + 1, ready for the comparison with stores
+    logic                 page_cross; // reaches into the next 4 KB page
+    logic [19:0]          pfn1;       // physical number of that page
+    logic                 is_q64;     // the first part reads 64 bits (prepared, like the next fields, when the address arrives)
+    logic                 is_mmio;    // device address: only at the ROB head (or lfb_rbuf)
+    logic [1:0]           max_beat;   // number of parts - 1
+    logic                 int_1beat;  // integer result with one part: ld_wake_v in S0
+    logic [SQ_SIZE-1:0]   sq_older;   // the older stores that are still in the queue
     logic                 dep_zero;   // pre-computed: no older store it has to wait for (wait_m) has an unknown address
     logic                 xpage_zero; // pre-computed: no older store that crosses a page is in the queue
   } lq_entry_t;
@@ -249,13 +253,14 @@ module lsu (
     logic [31:0]          addr_px;  // last byte of the container: addr + 7 (64 bits), addr + 3 (others)
     logic [31:0]          dlo, dhi;
     logic                 crosses;  // covers more than one doubleword
-    logic                 page_cross; // 1 -> store straddles non-contiguous 4 KiB page boundary (PFN0->pfn1)
-    logic [19:0]          pfn1;       // translated next-page PFN for Beat 1 drain!
-    logic                 is_mmio;  // 1 -> uncached MMIO store (drains to mmio_* instead of L1D!)
+    logic                 page_cross; // reaches into the next 4 KB page
+    logic [19:0]          pfn1;       // physical number of that page
+    logic                 is_mmio;  // goes to the device bus instead of the L1D
     logic                 is_mmio1; // ... the part of the store that lies in the next page
-    logic                 is_lfb;   // 1 -> MMIO store inside the LFB window (from the registered address; stable long before commit)
+    logic                 is_lfb;   // ... inside the frame buffer window (known long before the store retires)
     logic                 is_win;   // 1 -> ... inside the window at A0000-BFFFF
     logic                 is_eng;   // 1 -> ... a register of the drawing engine
+    logic                 is_vd;    // 1 -> ... the Voodoo
     logic [7:0]           pc_hash;  // store PC hash (Store-Set Wait Table match)
   } sq_entry_t;
 
@@ -273,12 +278,12 @@ module lsu (
     sq_unk[s] = sq[s].valid && !sq[s].addr_ready;
     sq_xp[s]  = sq[s].valid && sq[s].addr_ready && sq[s].page_cross;
   end
-  // C5 (v6.4): Pre-latched 1-bit per-LQ HUM same-set bitmap (kills 16x10b comparators in lq_can_issue!)
+  // Hit under miss: the load is to the set of the missing line (compared a clock ahead)
   logic [LQ_SIZE-1:0] lq_hum_same_q;
   logic               l1d_hum_d1_q;
   wire                l1d_hum_eff = l1d_hum_ready && l1d_hum_d1_q;
 
-  // 1-entry shadow of store drained from sq_head on edge S0->S1 + S0 pre-matched SQ hit/dlo!
+  // The store that has just left the queue, for the loads that were between S0 and S1; and what S0 found out about the stores
   logic                 last_st_v;
   logic [SQ_BITS-1:0]   last_sq_h_q;
   logic [31:0]          last_st_dlo, last_st_dhi;
@@ -292,9 +297,9 @@ module lsu (
   logic [SQ_BITS-1:0] lq_dw_sq_q [0:LQ_SIZE-1];
   logic               dw_all_q;                    // a store with data out of its lanes has left the queue: all of them look again
   logic [SQ_SIZE-1:0] fps_ev_q;                    // announcement of the last clock
-  // Exact 4-Way L1I Shadow Tag Mirror (8x 512x19 SDP RAMB18E2 = 4 BRAM36 tiles)
-  // + 3x 32,768x1 SDP BRAM (3 RAMB36E2) Exact 4 KiB Physical Evicted-Code Page Bitmap!
-  // Eliminates 16-entry CAM (-900 LUTs!) AND 100% of 17-eviction UC/FTB/RAS wipe storms!
+  // Is a store going into code? Two copies (first and last byte of the store) of the L1I tags, 4 ways x 512 sets, in 8 RAMB18,
+  // and one bit for each 4 KB page (32,768 of them, 3 RAMB36: two for stores, one for DMA writes): code of this page has left the L1I but may still be in
+  // the micro-op cache
   function automatic logic [14:0] smc_pg_idx(input logic [31:12] pfn);
     return pfn[26:12] ^ {10'd0, pfn[31:27]};
   endfunction
@@ -353,7 +358,7 @@ module lsu (
   wire [14:0] ev_bm_waddr   = l1i_evict_v_q ? evict_pg_w : ev_clr_pg_q;
   wire        ev_bm_wdata   = l1i_evict_v_q ? 1'b1 : 1'b0;
 
-  // Unconditional mirror capture & SDP BRAM sync ports (stays 100% locked to u_l1i across warm_rst!)
+  // The copy follows the L1I in every clock, also during a reset
   always_ff @(posedge clk) begin
     l1i_m_we_q <= l1i_meta_we_in;
     l1i_m_wi_q <= l1i_meta_wi_in;
@@ -383,16 +388,16 @@ module lsu (
 
   wire ev_snoop_hit_c = sn_v_q &&
                         (ev_sn_q || ev_fwd_sn_q || (l1i_evict_v_q && (evict_pg_w == sn_pg_q)));
-  // Pure-FF registered output (ev_clr_v_q <= ev_snoop_hit_c): cuts RAMB36E2 DO_REG=0 -> u_be/rob_done_v (-3.0 ns!)
+  // Registered: the block RAM has no output register
   assign ev_snoop_hit_out = ev_clr_v_q;
   assign uc_cam_evict_out = 1'b0;
-  // Hold off DC_IC_PROBE for 1 cycle on miss rising edge while sq_hits_ic_q evaluates exact SQ match!
+  // The L1I's request waits a clock at the beginning of a miss, until it is known whether a store to that line is still in the queue
   assign sq_hits_ic_out   = (!l1i_miss_act_q && l1i_miss_active_in) || sq_hits_ic_q;
 
   assign cur_lq_tail = lq_tail;
   assign cur_sq_tail = sq_tail;
 
-  // Single-subtractor free counts: SIZE - (tail - head) = (head ^ SIZE) - tail (1 CARRY8!)
+  // Free entries: SIZE - (tail - head) = (head ^ SIZE) - tail, one subtraction
   assign lq_free_cnt = {~lq_head[LQ_BITS], lq_head[LQ_BITS-1:0]} - lq_tail[LQ_BITS:0];
   wire [LQ_BITS:0]   lq_occ  = lq_tail[LQ_BITS:0] - lq_head[LQ_BITS:0];
   wire [LQ_BITS-1:0] lq_h0   = lq_head[LQ_BITS-1:0];
@@ -406,7 +411,7 @@ module lsu (
   assign sq_free_cnt = {~sq_head[SQ_BITS], sq_head[SQ_BITS-1:0]} - sq_tail;
   assign sq_empty    = (sq_head == sq_commit_ptr);
 
-  // Forward declarations for SQ head drain (used by sq_older initialization & clear)
+  // Declared here because they are used before the logic that leaves the queue
   logic [1:0]  st_beat_q;          // the doubleword of the store with which this part begins (0, 1, 2)
   logic        st_pg2_q;           // ... lies in the next page
   logic [31:0] st_hi_addr_q;
@@ -443,21 +448,23 @@ module lsu (
                                        (st_beat_q != 2'd0) || (sq_h_eol ? (sq_h_last_dw == 2'd0) : !sq_h_last_dw[1]);
   wire               sq_h_win        = sq[sq_h].is_win && win_en && !st_pg2_q;
   wire               sq_h_eng        = sq[sq_h].is_eng && eng_en && !st_pg2_q;
-  wire               sq_h_post       = (sq[sq_h].is_lfb && lfb_en && !st_pg2_q) || sq_h_win || sq_h_eng;      // leaves without waiting for an answer
+  wire               sq_h_vd         = sq[sq_h].is_vd && vd_en && !st_pg2_q;
+  wire               sq_h_post       = (sq[sq_h].is_lfb && lfb_en && !st_pg2_q) || sq_h_win || sq_h_eng || sq_h_vd;      // leaves without waiting for an answer
   assign             lfb_post_win    = sq_h_win;
   assign             lfb_post_eng    = sq_h_eng;
+  assign             lfb_post_vd     = sq_h_vd;
   // A device write keeps its request until the answer. Early frame buffer reads use the same bus; one that has begun before the address of the write was
   // known (it will be repeated) still sends its later doublewords. So the write first holds them back (dev_st_q), then starts: nothing interrupts it.
   logic              dev_st_q;
   wire               dev_st_c        = sq_h_req && sq_h_is_mmio && !sq_h_post;
   wire               mmio_st_go      = sq_h_req && sq_h_is_mmio && !mmio_ld_busy_q && (sq_h_post || dev_st_q);
-  wire               lfb_post_ok     = lfb_rdy && !lfb_rd_busy;
+  wire               lfb_post_ok     = (sq_h_vd ? vd_rdy : lfb_rdy) && !lfb_rd_busy;
   assign             lfb_post_v      = mmio_st_go && sq_h_post && lfb_post_ok;
   wire               sq_drain_step   = sq_h_is_mmio ? (mmio_st_go && (sq_h_post ? lfb_post_ok : mmio_ack))
                                                     : (l1d_st_req && l1d_st_ack);
   wire               sq_drain_fin    = sq_drain_step && sq_h_last;
 
-  // Allocation slot index assignment, initial sq_older bitmask & 1-LUT dep_zero!
+  // Queue entries for the three lanes, and the older stores of a new load
   logic [SQ_SIZE-1:0] ld_sq_older_c [0:2];
   logic [2:0]         ld_dep_zero_c;
   logic [2:0]         ld_xpage_zero_c;
@@ -468,7 +475,7 @@ module lsu (
     logic               cur_dep_z, cur_xp_z;
     lt = lq_tail;
     st = sq_tail;
-    // 100% pure-FF: an address that arrives in this clock counts in the next one
+    // (from flip-flops: an address that arrives in this clock counts in the next one)
     for (int s = 0; s < SQ_SIZE; s++) begin
       cur_older[s] = sq[s].valid;
     end
@@ -511,48 +518,48 @@ module lsu (
   endfunction
 
   // --------------------------------------------------------------------------
-  // Load Execution Pipeline: S0 (Pick & L1D Req) -> S1 (SQ Fwd + Merge) -> S2 (WB)
+  // Loads: S0 (choose, read the L1D) -> S1 (store queue, merge) -> S2 (result)
   // --------------------------------------------------------------------------
   logic [LQ_SIZE-1:0] lq_can_issue;
   logic               pick_valid;
   logic [LQ_BITS-1:0] pick_idx;
 
-  // Multi-beat unaligned / FP64 load state
+  // Loads of several parts (unaligned, across a line, 64 bits)
   logic               mb_active;
   logic [LQ_BITS-1:0] mb_lq_idx;
   logic [1:0]         mb_beat;     // 0, 1, 2
   logic [1:0]         mb_max_beat; // 0 for 1-beat, 1 for 2-beat, 2 for 3-beat
-  logic [31:0]        mb_word_addr_q; // pre-computed aligned beat address (0 CARRY8s in S0!)
-  logic [27:0]        mb_hi_p1_q;     // pre-computed word_addr[31:4]+1 (0 CARRY8s in S0!)
+  logic [31:0]        mb_word_addr_q; // address of the next part, prepared
+  logic [27:0]        mb_hi_p1_q;     // ... [31:4] + 1
   logic [95:0]        mb_accum;    // holds up to 3 aligned dwords (12 bytes)
 
-  // S1 pipeline register (pure FFs — in sync with L1D 1-cycle BRAM read!)
+  // Stage S1, beside the block RAMs of the L1D
   logic                 s1_valid;
-  logic [LQ_SIZE-1:0]   s1_lq_oh_q; // 1-hot FF -> 1-LUT6 lq_can_issue[i]!
+  logic [LQ_SIZE-1:0]   s1_lq_oh_q; // one-hot copy of s1_lq_idx
   logic [LQ_BITS-1:0]   s1_lq_idx;
   logic [31:0]          s1_word_addr;
   logic [1:0]           s1_byte_off;
   logic                 s1_is_q64;
   logic [1:0]           s1_beat;
   logic [1:0]           s1_max_beat;
-  logic [SQ_SIZE-1:0]   s1_sq_older_q;   // pure-FF 16-bit older SQ mask (kills s1_sq_snap math!)
-  logic                 s1_last_older_q; // pure-FF 1-bit older check for concurrent sq_head drain!
+  logic [SQ_SIZE-1:0]   s1_sq_older_q;   // older stores
+  logic                 s1_last_older_q; // ... the one that is leaving the queue in this clock
   logic                 s1_is_fp;
   width_t               s1_width;
   logic [3:0]           s1_cc;
   logic [ROB_BITS-1:0]  s1_rob_idx;
   logic [PRF_BITS-1:0]  s1_prd;
   logic                 s1_prd_en;
-  logic                 s1_int_last_q; // pre-latched (beat==max_beat)&&!is_fp&&prd_en (kills s1_max_beat->IQ!)
-  logic                 s1_aligned0_q; // pre-latched (addr[1:0]==0)&&(is_q64||beat==0) -> bypasses 96->64 shift in u_expand!
+  logic                 s1_int_last_q; // last part of an integer load (prepared)
+  logic                 s1_aligned0_q; // the data needs no shift (prepared): fast path of x87_expand
   logic [FPRF_BITS-1:0] s1_fprd;
   logic                 s1_fpw_q;      // last part of a floating point load whose number may take the fast path of x87_expand
 
-  // S2 registered integer load writeback (pure FF -> breaks u_l1d/u_lsu -> u_be!)
+  // S2: registered integer result
   cdb_t               s2_ld_wb_q;
 
-  // Exact 100% Oldest-First 16-entry LQ Picker (1-LUT6 lq_can_issue + 2-LUT circular head picker!)
-  // (no committed store is left then: mmio_rob_head_v was made with sq_empty, and nothing retires before the read at the ROB head is done)
+  // S0: the oldest load that can go
+  // (no committed store is left when a device read goes: mmio_rob_head_v was made with sq_empty, and nothing retires before that read is done)
   // The permission of the back end (mmio_rob_head_v) is looked at behind the choice of the load (s0_hold): it would be the start of the longest ways here, and
   // only device reads need it. One that is chosen without it stays: lq_athd_q was made with the permission of the last clock, so this lasts one clock.
   wire mm_common = !mmio_ld_busy_q && !s1_valid && !mb_active;
@@ -577,8 +584,7 @@ module lsu (
       mmio_ok = !lq[i].is_mmio ||
                 (mm_common && lq_drdy_q[i] && lq_athd_q[i]) ||
                 (lf_common && lf_ok_q[i]);
-      // During L1D Hit-Under-Miss (DC_REFILL_REQ), skip multi-beat & same-set entries so pick_idx
-      // seamlessly serves younger independent 1-beat loads! (C5: pure-FF lq_hum_same_q, 0 comparators!)
+      // While the L1D waits for a line, only loads of one part to other sets go
       hum_skip = l1d_hum_eff && !lq[i].is_mmio &&
                  (mb_active || (lq[i].max_beat != 2'd0) || lq_hum_same_q[i]);
       lq_can_issue[i] = lq[i].valid && lq[i].addr_ready && !lq[i].done &&
@@ -630,7 +636,7 @@ module lsu (
   logic [LQ_BITS-1:0] pf1_i_q;
   logic [19:0]        pf1_q;
 
-  // S0: Determine load beat to issue to L1D (uses pre-computed is_q64/max_beat/int_1beat!)
+  // S0: which part of the load is read
   logic               s0_issue;
   logic [LQ_BITS-1:0] s0_lq_idx;
   logic [31:0]        s0_word_addr;
@@ -649,12 +655,12 @@ module lsu (
     s0_beat      = mb_active ? mb_beat : 2'd0;
     s0_word_addr = mb_active ? mb_word_addr_q : {lq[pick_idx].addr[31:2], 2'b00};
 
-    // Pause S0 when L1D is busy (unless MMIO or Hit-Under-Miss during DC_REFILL_REQ!),
-    // MMIO load is in flight, or rare cross-page store just resolved (1c while sq_xpage latches)
+    // Not while the L1D is busy (except device reads and hits under a miss), a device read is going on, or a store that
+    // crosses a page has just been found (a clock until sq_xp knows it)
     if (!mmio_ld_busy_q && !viol_chk_xpf_q &&
         (!l1d_busy || lq[s0_lq_idx].is_mmio || (l1d_hum_eff && !mb_active))) begin
       if (mb_active) begin
-        // Wait for older cross-page stores to drain before issuing Beat 1/2 too!
+        // The next parts wait for older stores that cross a page, too.
         // Doublewords of a frame buffer read: not while its line is on the way or a device write is going on. They do not wait for such stores: the read
         // will be repeated anyway, and a store that still needs a page walk would wait for the end of the read.
         if (!s1_valid && (lq[mb_lq_idx].is_mmio ? !(lfb_rd_wait || dev_st_q) : lq[mb_lq_idx].xpage_zero)) s0_issue = 1'b1;
@@ -683,14 +689,14 @@ module lsu (
   assign l1d_ld_req  = s0_issue && !s0_is_mmio;
   assign l1d_ld_addr = s0_word_addr;
 
-  // S0 Speculative Load Wakeup (0 byte_size, 0 flush_mask[rob_idx] mux -> cuts 2.4 ns off u_lsu->u_be!)
-  // Suppressing on rare flush cycle is 100% safe: surviving load still wakes via ld_s1_will_wb / ld_int_wb!
+  // Wake-up of the consumers, before it is known whether the load hits. Not in the clock of a flush: a load that survives it
+  // wakes them later (ld_s1_will_wb / ld_int_wb)
   assign ld_wake_v   = s0_issue && !s0_is_mmio && !flush &&
                        (mb_active ? ((mb_beat == mb_max_beat) && !lq[mb_lq_idx].is_fp && lq[mb_lq_idx].prd_en)
                                   : lq[pick_idx].int_1beat);
   assign ld_wake_prd = lq[s0_lq_idx].prd;
 
-  // S1 BRAM-Tag Hit Confirmation (also include full-SQ-forwarded L1D misses so wakeup isn't canceled!)
+  // S1: confirmed by the hit of the L1D, or because the stores deliver all bytes
   // s1_blk: older stores (s1_blk_c) cover bytes of the load, and their data is not here yet. From flip-flops; it joins in the last LUT behind the L1D hit
   logic [SQ_SIZE-1:0] s1_blk_c;
   wire s1_blk          = |s1_blk_c;
@@ -701,9 +707,8 @@ module lsu (
   assign ld_s1_prd     = s1_prd;
   assign ld_s1_cancel  = s1_int_last && !s1_hit_or_fwd;
 
-  // S0 Pre-Match: Pure address overlap compare (ZERO is_older_sq / sq_drain_fin in S0!)
-  // Uses pre-added lq[pick_idx].addr_hi_p1 (ZERO 28b CARRY8 adder after pick_idx!) and direct sq_h
-  // compare for s0_last_hit (age/valid/drain gating deferred to S1 where timing has huge slack!).
+  // S0: address comparison with all stores. Whether a store is older, valid or leaving is looked at in S1, where there is more time;
+  // the store at the head is compared separately, because it may leave in this clock
   logic [7:0]         s0_raw_hit [0:SQ_SIZE-1];
   logic [SQ_SIZE-1:0] s0_raw_any;
   logic [1:0]         s0_raw_hs  [0:SQ_SIZE-1];
@@ -746,7 +751,7 @@ module lsu (
       s0_raw_any[s] = eq && st_cover_any(d_lo, sq[s].width, s0_is_q64);
       s0_raw_hs[s]  = {(sq[s].width == W64) && !x, (sq[s].width == W64) && x};
     end
-    // Dedicated parallel compare against sq[sq_head] for s1_last_hit_q (0-mux!)
+    // The same for the store at the head
     sq_he       = sq[sq_head[SQ_BITS-1:0]];
     d_hi2       = {1'b0, sq_he.addr_px[3:2]} - {1'b0, s0_word_addr[3:2]};
     d_lo        = {d_hi2[1:0], sq_he.addr_px[1:0]};
@@ -758,9 +763,8 @@ module lsu (
   end
 
   // --------------------------------------------------------------------------
-  // S1: Zero-Rotator Split-MSB 16-Entry SQ Forwarding Tree (-2,700 LUTs!)
-  //     Fixed-index binary tree with 1-bit wrap-half priority (s < sq_head wins
-  //     over s >= sq_head; within each half larger index s is strictly younger!)
+  // S1: bytes from the store queue, for each byte those of the youngest older store. A tree over the 16 entries in fixed order:
+  //     entries below sq_head have wrapped round and are younger than those above; within each half the larger index is younger
   // --------------------------------------------------------------------------
   logic [7:0]         s1_fwd_mask;
   logic [63:0]        s1_fwd_data;
@@ -793,7 +797,6 @@ module lsu (
     pr      = 1'b0;
 
     // 1. The half of the store's data for each doubleword of the window (the bytes are in their lanes already)
-    //    + pure-FF 1-bit older gate (ZERO s1_sq_snap subtractors!)
     for (int s = 0; s < SQ_SIZE; s++) begin
       st_dat[s]   = {s1_sq_hs_q[s][1] ? sq[s].dhi : sq[s].dlo, s1_sq_hs_q[s][0] ? sq[s].dhi : sq[s].dlo};
       en_s        = s1_sq_older_q[s] && sq[s].valid && sq[s].addr_ready;
@@ -803,11 +806,11 @@ module lsu (
       st_wrap[s] = {8{w_s}};
     end
 
-    // 2. Shadow of store that drained from sq_head on edge S0->S1 (pre-matched in S0!)
+    // 2. The store that has just left the queue
     last_hit = (last_st_v && s1_last_older_q) ? s1_last_hit_q : 8'd0;
     last_dat = {s1_last_hs_q[1] ? last_st_dhi : last_st_dlo, s1_last_hs_q[0] ? last_st_dhi : last_st_dlo};
 
-    // 3. Fixed-Index 4-Level Split-MSB Reduction Tree (16 -> 8 -> 4 -> 2 -> 1)
+    // 3. The tree (16 -> 8 -> 4 -> 2 -> 1)
     for (int j = 0; j < 8; j++) begin
       l1_hit[j] = st_hit[2*j] | st_hit[2*j+1];
       for (int b = 0; b < 8; b++) begin
@@ -838,13 +841,13 @@ module lsu (
       tree_dat[b*8 +: 8] = pr ? q_dat[1][b*8 +: 8] : q_dat[0][b*8 +: 8];
     end
 
-    // Live SQ overrides last_st_q (oldest layer)
+    // The store that has left is the oldest
     s1_fwd_mask = tree_hit | last_hit;
     for (int b = 0; b < 8; b++)
       s1_fwd_data[b*8 +: 8] = tree_hit[b] ? tree_dat[b*8 +: 8] : last_dat[b*8 +: 8];
   end
 
-  // Merge L1D response with SQ forwarded bytes in S1
+  // S1: bytes of the L1D and of the stores
   logic        s1_full_fwd;
   logic        s1_can_complete;
   logic [63:0] s1_merged64;
@@ -855,7 +858,7 @@ module lsu (
     s1_full_fwd     = s1_is_q64 ? (&s1_fwd_mask) : (&s1_fwd_mask[3:0]);
     s1_can_complete = s1_valid && (s1_is_mmio_q || (!s1_blk && (s1_full_fwd || (l1d_ld_resp_valid && l1d_ld_resp_hit))));
 
-    // l1d_ld_resp_rdata == l1d_ld_resp_rdata64[31:0], and !s1_is_q64 never reads upper 32b -> saves 1 LUT!
+    // (l1d_ld_resp_rdata is the lower half of l1d_ld_resp_rdata64)
     s1_merged64 = s1_is_mmio_q ? {32'd0, mmio_ld_rdata_q} : l1d_ld_resp_rdata64;
     for (int b = 0; b < 8; b++) begin
       if (!s1_is_mmio_q && s1_fwd_mask[b])
@@ -876,7 +879,7 @@ module lsu (
     s1_extracted64 = 64'(s1_final_raw >> {s1_byte_off, 3'b000});
   end
 
-  // Sign/zero extend integer load result in S1 -> latched into s2_ld_wb_q!
+  // S1: sign or zero extension of an integer load
   logic [31:0] s1_int_val;
   always_comb begin
     case (s1_width)
@@ -891,13 +894,13 @@ module lsu (
   wire s1_finishes_load = s1_can_complete && (s1_beat == s1_max_beat) &&
                           !(flush && rob_fl(flush_rng, s1_rob_idx));
 
-  // Registered S2 Integer Load Writeback (pure FF output with 1-LUT flush kill!)
+  // S2: integer result
   always_comb begin
     ld_int_wb = s2_ld_wb_q;
     if (flush && rob_fl(flush_rng, s2_ld_wb_q.rob_idx)) ld_int_wb.valid = 1'b0;
   end
 
-  // 2-Cycle Pipelined x87 Load Expander (for UOP_LD_FP; Stage 0 already registered!)
+  // Floating point loads: conversion to 80 bits
   logic                 exp_out_valid;
   logic [79:0]          exp_out_ext80;
   logic [ROB_BITS-1:0]  exp_out_rob;
@@ -937,7 +940,7 @@ module lsu (
   end
 
   // --------------------------------------------------------------------------
-  // Committed Store Drain from SQ Head -> L1D Port B OR Uncached MMIO Bus
+  // Stores Leave the Queue: into the L1D or onto the Device Bus
   // Doublewords 0, 1 and 2 of the store; the bytes are in their lanes, only data that came before an odd address is turned here
   // --------------------------------------------------------------------------
   // (byte i of w to byte i + r; what leaves at the top enters below)
@@ -983,7 +986,7 @@ module lsu (
 `endif
   wire agu_st_is_mmio    = ext_mmio_en && ((agu_st_addr[31:17] == 15'h0005) || (agu_st_addr[31:30] == 2'b11));
 
-  // Pre-compute Load beat geometry at Load AGU write time (off S0 critical path!)
+  // Parts of the load whose address arrives
   logic [3:0] agu_ld_sz, agu_ld_end;
   logic       agu_ld_is_q64;
   logic [1:0] agu_ld_max_beat;
@@ -1018,10 +1021,9 @@ module lsu (
   end
 `endif
 
-  // 2-Stage Pure-FF Pipelined Speculative Load Memory-Ordering Violation Check + SMC Bloom Filter!
-  // - Stage 1 (T+1): 16x 28b addr compare -> viol_vec_q[15:0] AND 4x256b SMC Bloom -> st_ready_valid/smc!
-  //   (Breaks BOTH u_be/agu_st_addr_p3 -> st_ready_smc (-3.18 ns!) AND addr_cmp -> prio_enc -> mem_viol_rob!)
-  // - Stage 2 (T+2): Pure-FF circular oldest-first priority encoder -> mem_viol_valid/rob/pc_hash!
+  // A store's address has arrived: were younger loads to the same bytes sent already? Does it hit code?
+  // - 1st clock: comparison with all loads (viol_vec_q); tags of the L1I and page bits (sq_smc_q); st_ready to the ROB
+  // - 2nd clock: the oldest of these loads -> mem_viol_*
   logic                viol_chk_v_q;
   logic                viol_chk_xpf_q;
   logic [SQ_BITS-1:0]  viol_chk_sq_q;
@@ -1054,7 +1056,7 @@ module lsu (
   assign viol_chk_busy = viol_vec_v_q;
   assign viol_chk_rob  = viol_vec_rob_q;
 
-  // Stage 1 comb: parallel 16-entry LQ address overlap + exact L1I Shadow Tag Mirror & Evict CAM lookup!
+  // 1st clock
   logic [LQ_SIZE-1:0]  viol_vec_c, ov_c;
   wire                 viol_dev_c = viol_chk_mmio_q && !(lfb_en && (viol_chk_addr_q[31:22] == lfb_tag[11:2]) && (lfb_4m || (viol_chk_addr_q[21:20] == lfb_tag[1:0])));
   logic                st_smc_hit_c;
@@ -1073,11 +1075,11 @@ module lsu (
       lsz      = byte_size(lq[i].width, lq[i].is_fp, lq[i].cc[2:0]);
       lo_max   = (viol_chk_w64_q ? 4'd6 : 4'd2) + lsz;
       d_lo     = {1'b0, viol_chk_addr_px_q[3:0]} - {1'b0, lq[i].addr[3:0]};
-      // Check BOTH contiguous PA0+1 (handles 1-3B stores at PFN0:0xFFD..FFF whose addr+3 wraps)
-      // AND translated PFN1 (handles non-cross-page stores at PFN1:0x000..006 vs cross-page loads!)
+      // Both the next physical block (stores of 1 to 3 bytes at the end of a page, whose container reaches over it)
+      // and the translated next page (stores at the start of a page against loads that cross into it)
       hi_eq    = (viol_chk_addr_px_q[31:4] == (d_lo[4] ? lq[i].addr_hi_p1 : lq[i].addr[31:4])) ||
                  (lq[i].page_cross && d_lo[4] && (viol_chk_addr_px_q[31:4] == {lq[i].pfn1, 8'h00}));
-      // Rare (<0.05%) 4 KiB cross-page stores conservatively replay younger issued loads (kills 64x20b comparators, -700 LUTs!)
+      // A store that crosses a page (rare) counts as a hit for every younger load that was sent: saves the second comparison
       cross_ov = viol_chk_cross_q;
       ov_c[i] = cross_ov || (viol_dev_c && lq_lfb_q[i]) || (hi_eq && (d_lo[3:0] >= viol_chk_lomin_q) && (d_lo[3:0] <= lo_max));
       viol_vec_c[i] = st_ok && lq[i].valid && lq[i].addr_ready && lq[i].issued &&
@@ -1110,10 +1112,8 @@ module lsu (
     st_smc_hit_c = !viol_chk_mmio_q && (sh_hit || ev_hit);
   end
 
-  // Stage 2 comb: circular oldest-first priority encoder from PURE FF viol_vec_q & lq.valid!
-  // Program-order suffix-flush theorem: if the oldest violating load v_idx is flushed on this cycle,
-  // every younger entry in viol_vec_q is guaranteed flushed too -> run lq_flushed[0..15] IN PARALLEL
-  // with v_idx and gate ONLY the 1-bit viol_hit_c (removes flush_mask from viol_rob_c & viol_pc_hash_c, -3.0 ns!).
+  // 2nd clock: the oldest one, from flip-flops. If it is flushed in this clock, all younger ones are flushed, too: so lq_flushed is
+  // only looked at for this one, beside the choice
   logic                viol_hit_c;
   logic [ROB_BITS-1:0] viol_rob_c;
   logic [7:0]          viol_pc_hash_c;
@@ -1146,7 +1146,7 @@ module lsu (
     viol_pc_hash_c = lq[v_idx].pc_hash;
   end
 
-  // Keep dep_zero 1-LUT fast on agu_st_valid while xpage_zero & alloc run 100% from pure FFs!
+  // Which loads have to go on waiting: agu_st_valid comes late, so there is an answer with and one without the store in the AGU
   logic [SQ_SIZE-1:0] lq_fl_clr_m_c, lq_old_clr_m_c;
   logic [SQ_SIZE-1:0] unk_no_c, unk_with_c, xp_nx_c;      // sq_unk without the flushed stores / and without the one in the AGU; sq_xp in the next clock
   // (dont_touch, not keep: opt_design joined the two again to save area, and the late agu_st_valid went through eight LUTs in a row)
@@ -1322,7 +1322,7 @@ module lsu (
         sq[i].d_raw      <= 1'b0;
       end
     end else begin
-      // Stage 0 -> Stage 1 (capture store AGU inputs into pure FFs)
+      // The store that leaves the AGU
       viol_chk_v_q       <= agu_st_valid && sq[agu_st_sq_idx].valid &&
                             !(flush && rob_fl(flush_rng, sq[agu_st_sq_idx].rob_idx));
       viol_chk_xpf_q     <= agu_st_valid && agu_st_cross && sq[agu_st_sq_idx].valid &&
@@ -1348,7 +1348,7 @@ module lsu (
       ev_clr_pg_q        <= sn_pg_q;
       for (int i = 0; i < LQ_SIZE; i++)
         viol_chk_dep_q[i] <= lq[i].sq_older[agu_st_sq_idx] && sq_unk[agu_st_sq_idx];
-      // Stage 1 -> Stage 2 (exact L1I shadow tag mirror -> st_ready_valid/smc AND addr-cmp -> viol_vec_q!)
+      // 1st clock -> 2nd clock
       st_ready_valid <= viol_chk_v_q && !(flush && rob_fl(flush_rng, viol_chk_rob_q));
       st_ready_rob   <= viol_chk_rob_q;
       if (viol_chk_v_q && st_smc_hit_c) sq_smc_q[viol_chk_sq_q] <= 1'b1;
@@ -1356,7 +1356,7 @@ module lsu (
       viol_vec_v_q   <= (viol_chk_v_q && !(flush && rob_fl(flush_rng, viol_chk_rob_q))) || dev_fire_q;
       viol_vec_rob_q <= dev_fire_q ? mmio_ld_rob_q : viol_chk_rob_q;
       viol_vec_q     <= viol_vec_c | (dev_fire_q ? lf_sent_c : '0);
-      // Stage 2 -> Output (pure-FF circular oldest-first priority encoder -> mem_viol_valid/rob!)
+      // 2nd clock -> output
       mem_viol_valid <= viol_hit_c;
       mem_viol_rob   <= viol_rob_c;
       viol_pc_hash_q <= viol_pc_hash_c;
@@ -1408,6 +1408,7 @@ module lsu (
         sq[viol_chk_sq_q].is_win <= !viol_chk_xpf_q && (viol_chk_addr_q[31:17] == 15'h0005);
         sq[viol_chk_sq_q].is_eng <= !viol_chk_xpf_q && (viol_chk_addr_q[31:26] == lfb_tag[11:6]) && (viol_chk_addr_q[25:16] == 10'h100) &&
                                     (viol_chk_addr_q[15:8] != 8'h83) && (viol_chk_addr_q[15:7] != 9'h103);
+        sq[viol_chk_sq_q].is_vd  <= !viol_chk_xpf_q && (viol_chk_addr_q[31:24] == vd_tag);
         sq[viol_chk_sq_q].is_lfb <= !viol_chk_xpf_q && (viol_chk_addr_q[31:22] == lfb_tag[11:2]) && (lfb_4m || (viol_chk_addr_q[21:20] == lfb_tag[1:0]));
         sq[viol_chk_sq_q].is_mmio1 <= ext_mmio_en && ((viol_hi_pg_c[31:17] == 15'h0005) || (viol_hi_pg_c[31:30] == 2'b11));
         // The data was here before the address, and it lies in its lanes. (In time for the first load that sees the address: it compares in this clock.)
@@ -1422,16 +1423,16 @@ module lsu (
       sq_smc_inval_out <= 1'b0;
       sq_hits_ic_q     <= 1'b0;
       l1d_hum_d1_q <= l1d_hum_ready;
-      // 100% pure-FF HUM same-set bitmap: conservatively block HUM for 1 cycle on brand-new AGU load,
-      // then exact lq[i].addr[14:5] == l1d_miss_set on T+1 (kills wb2 -> AGU -> u_mmu -> lq_hum_same_q, -4.4 ns!)
+      // Is the load to the set of the missing line? A load whose address arrives in this clock counts as one: its address
+      // comes too late for the comparison
       for (int i = 0; i < LQ_SIZE; i++) begin
         lq_hum_same_q[i] <= (agu_ld_en && (agu_ld_lq_idx == LQ_BITS'(i)))
                             ? 1'b1
                             : (lq[i].addr[14:5] == l1d_miss_set);
       end
       if (l1i_f1_req_q) begin
-        // Catch cold-page SMC: L1I fetching/refilling a line that matches ANY in-flight SQ store!
-        // Committed SQ match -> async SMC drain; uncommitted SQ match -> mark the entry (0 livelock!).
+        // The L1I reads a line that a store in the queue will change: a store that has retired flushes at once, another one is
+        // marked and flushes when it retires
         for (int s = 0; s < SQ_SIZE; s++) begin
           if (sq[s].valid && sq[s].addr_ready && !sq[s].is_mmio &&
               ((sq[s].addr[31:5] == l1i_f1_line_q) ||
@@ -1442,7 +1443,7 @@ module lsu (
           end
         end
       end
-      // Exact committed-SQ hazard check for L1I miss probe (avoids stalling DC_IC_PROBE on unrelated SQ stores!)
+      // Is a retired store to the missing line of the L1I still in the queue? Then the L1I waits for it
       if (l1i_miss_active_in) begin
         for (int s = 0; s < SQ_SIZE; s++) begin
           if (sq[s].valid && sq[s].committed && !sq[s].is_mmio &&
@@ -1463,7 +1464,7 @@ module lsu (
         lq[i].xpage_zero <= ((lq[i].sq_older & xp_nx_c) == '0);
       end
 
-      // Clear all LQ miss_wait flags on refill completion or whenever L1D returns to idle (0-deadlock!); those that wait for the data of a store
+      // Loads that wait for the L1D look again when its line is here or when it is idle; those that wait for the data of a store
       // when it is announced: chosen in the next clock, they find it in the one after that
       for (int i = 0; i < LQ_SIZE; i++)
         if (lq_dw_q[i] ? (dw_all_q || (fps_ev_v && (fps_ev_idx == lq_dw_sq_q[i]))) : (l1d_refill_done || !l1d_busy)) begin
@@ -1471,9 +1472,8 @@ module lsu (
           lq_dw_q[i]      <= 1'b0;
         end
 
-      // 1. Register Dual AGU results (1 Load + 1 Store in parallel!)
-      // Wide data/control fields gate on pure-FF `agu_*_en` (ZERO D-TLB delay on fanout-88 CE pins!);
-      // ONLY the single 1-bit `addr_ready` FF gates on `agu_*_valid`!
+      // 1. Addresses from the back end. The wide fields have agu_*_en as their enable, only addr_ready waits
+      //    for the TLB (agu_*_valid)
       if (agu_st_en) begin
         if (sq[agu_st_sq_idx].valid && !(flush && rob_fl(flush_rng, sq[agu_st_sq_idx].rob_idx))) begin
           sq[agu_st_sq_idx].addr_ready <= agu_st_valid;
@@ -1523,7 +1523,7 @@ module lsu (
       if (s1_valid && (s1_beat != s1_max_beat) && mb_active && (mb_lq_idx != s1_lq_idx)) $fatal(1, "lsu: parts of two loads are collected at the same time");
 `endif
 
-      // 2. Complete S1 Load -> Latch S2 Integer WB (only reset 1-bit valid -> kills /R fanout!)
+      // 2. S1 -> S2
       s2_ld_wb_q.valid <= 1'b0;
       if (s1_valid) begin
         if (flush && rob_fl(flush_rng, s1_rob_idx)) begin
@@ -1563,12 +1563,12 @@ module lsu (
             lq_dw_sq_q[s1_lq_idx]   <= s1_park_i;
           end
         end else if (!s1_is_mmio_q && !l1d_refill_done) begin
-          // Load missed L1D: park in miss_wait so HUM picker immediately serves younger LQ hits!
+          // The L1D does not have it: the load waits, others go on meanwhile
           lq[s1_lq_idx].miss_wait <= 1'b1;
         end
       end
-      // Clear multi-beat load state on branch/SMC flush even when s1_valid == 0
-      // (e.g., while beat 0/1 is waiting on L1D refill or between beats)!
+      // A flush also ends a load of several parts that is between two parts
+      // (s1_valid = 0)
       if (flush && mb_active && rob_fl(flush_rng, lq[mb_lq_idx].rob_idx)) begin
         mb_active <= 1'b0;
       end
@@ -1579,8 +1579,8 @@ module lsu (
         lq[mb_lq_idx].issued <= 1'b0;
       end
 
-      // 3. Latch S0 -> S1 Load Stage + 0-CE S0 Pre-Matched SQ Hit/Offset Masks!
-      //    Unconditional payload capture removes s0_issue/flush_mask/sq_drain_fin from 204+ FFs!
+      // 3. S0 -> S1. The payload is taken over in every clock; only s1_valid
+      //    depends on the choice
       s1_lq_idx       <= s0_lq_idx;
       s1_word_addr    <= s0_word_addr;
       s1_byte_off     <= lq[s0_lq_idx].addr[1:0];
@@ -1639,7 +1639,7 @@ module lsu (
             s1_rob_idx             <= lq[mmio_ld_lq_q].rob_idx;
             s1_prd                 <= lq[mmio_ld_lq_q].prd;
             s1_prd_en              <= lq[mmio_ld_lq_q].prd_en;
-            s1_int_last_q          <= 1'b0; // MMIO wakes cleanly via registered S2 WB
+            s1_int_last_q          <= 1'b0; // device reads wake their consumers with the result (S2)
             s1_fpw_q               <= 1'b0;
             s1_aligned0_q          <= (lq[mmio_ld_lq_q].addr[1:0] == 2'd0) && (mmio_ld_beat_q == 2'd0);
             s1_fprd                <= lq[mmio_ld_lq_q].fprd;
@@ -1679,7 +1679,7 @@ module lsu (
         s1_valid <= 1'b0;
       end
 
-      // 4. ROB Store Commit (mark oldest uncommitted SQ entries committed)
+      // 4. Retired stores
       if (ret_st_cnt != 2'd0) begin
         for (int k = 0; k < 3; k++) begin
           if (2'(k) < ret_st_cnt) begin
@@ -1689,13 +1689,13 @@ module lsu (
         sq_commit_ptr <= sq_commit_ptr + (SQ_BITS+1)'(ret_st_cnt);
       end
 
-      // 5. Free LQ head entries (independent of the commit)
+      // 5. Free the load queue entries at the head (they need not have retired)
       for (int i = 0; i < LQ_SIZE; i++)
         if ((lq_rel0 && (lq_h0 == LQ_BITS'(i))) || (lq_rel1 && (lq_h1 == LQ_BITS'(i))) || (lq_rel2 && (lq_h2 == LQ_BITS'(i))))
           lq[i].valid <= 1'b0;
       lq_head <= lq_head + {(LQ_PB-2)'(0), lq_rel1, lq_rel0 && (!lq_rel1 || lq_rel2)};
 
-      // 6. Drain Committed Store from SQ Head into L1D Port B OR Uncached MMIO Bus
+      // 6. The store at the head of the queue leaves
       if (sq_drain_step) begin
         if (!sq_h_last) begin
           // The next part: the doubleword behind this one (device), or the first one that the L1D could not take: the next line, or the third doubleword
@@ -1714,13 +1714,13 @@ module lsu (
           sq[sq_h].d_ok    <= 1'b0;
           sq[sq_h].d_raw   <= 1'b0;
           sq_head          <= sq_head + 1'b1;
-          // Shadow drained store for 1 cycle so concurrent S0->S1 load sees it + clears sq_older from pure FF!
+          // A load between S0 and S1 still has to see it
           last_st_v        <= 1'b1;
         end
       end
 
-      // 7. Allocation or Mispredict Flush Rollback
-      // Pre-decoded 1-LUT6 per-slot allocation enables (alloc_ld_en/alloc_st_en are 0 during flush!)
+      // 7. New entries, or back to the state behind the branch
+      // (alloc_*_en are 0 in a flush)
       begin
         logic [LQ_BITS-1:0] lt_p0, lt_p1, lt_p2;
         logic [SQ_BITS-1:0] st_p0, st_p1, st_p2;

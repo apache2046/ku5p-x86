@@ -1,10 +1,10 @@
 // ============================================================================
-// x87_divsqrt_rom.sv — 4096x72-bit Quadratic Chebyshev BRAM LUT (35-bit Seed!)
-//   addr[11]=0:       2048-entry 1/B on [1, 2)
-//   addr[11:10]=2'b10: 1024-entry 1/sqrt(X) on [1, 2)
-//   addr[11:10]=2'b11: 1024-entry 1/sqrt(X) on [2, 4)
-//   Format: {c0[33:0] (implicit bit34=1, Q0.35), c1[23:0], c2[13:0]} -> 8 RAMB36E2!
-//   Enables 1-iteration Goldschmidt FDIV (9c miss / 6c rcache) & FSQRT (11c)!
+// x87_divsqrt_rom.sv — start values for division and square root in x87_fpu.sv: 4096 x 72 bits, 8 RAMB36E2
+//   addr[11]=0:        2048 entries for 1/B on [1, 2)
+//   addr[11:10]=2'b10: 1024 entries for 1/sqrt(X) on [1, 2)
+//   addr[11:10]=2'b11: 1024 entries for 1/sqrt(X) on [2, 4)
+//   An entry holds a polynomial of degree 2: {c0[33:0] (with a leading 1 that is not stored, Q0.35), c1[23:0], c2[13:0]}. Its value is right to about
+//   35 bits, so one Goldschmidt step is enough
 // ============================================================================
 module x87_divsqrt_rom (
   input  logic        clk,

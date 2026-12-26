@@ -19,7 +19,7 @@ module vid_scaler_wrap (
   logic [255:0] fw_d, fr_d;
   logic [7:0] fr_n;
   logic [6:0] fr_i;
-  ku5p_ddr4_bridge u_br (.*, .ram_req(1'b0), .ram_wr(1'b0), .ram_line_addr('0), .ram_wdata('0), .ram_pipe_en(1'b1), .ram_ack(), .ram_cmd_ack(), .ram_rd_valid(), .ram_rdata());
+  ku5p_ddr4_bridge u_br (.*, .g_valid(1'b0), .g_wr(1'b0), .g_addr(26'd0), .g_data(256'd0), .g_be(32'd0), .g_ready(), .gd_valid(), .gd_data(), .ram_req(1'b0), .ram_wr(1'b0), .ram_line_addr('0), .ram_wdata('0), .ram_pipe_en(1'b1), .ram_ack(), .ram_cmd_ack(), .ram_rd_valid(), .ram_rdata());
   vid_mem_port #(.CLEAR(1'b0)) u_vp (.*, .clk(soc_clk), .rst(soc_rst), .ui_rst(v_rst), .vr_req(1'b0), .vr_row('0), .vr_q(), .vr_done(),
     .sc_go(1'b0), .sc_cur(1'b0), .sc_cur_line('0), .sc_line('0), .sc_beats('0), .sc_bank(1'b0), .sc_wr(), .sc_a(), .sc_cur_wr(), .sc_d(), .ov_go(1'b0), .ov_line('0), .ov_beats('0), .ov_bank(1'b0), .ov_wr());
   assign lost = u_sc.lost_q;

@@ -5,10 +5,10 @@
 // into one buffer. Scaling: 3x3 up to 426x240, 2x2 up to 640x360, else 1:1 and centred; more than 720 rows: one row in 16 is left out.
 // More rows than columns: the S3's 320x200, 320x240 and 400x300 modes send every row twice but every dot once; the dots are doubled, too.
 // The output reads one source row ahead into a two-row buffer (two RAMB36).
-// Coordinates (x, y) align directly with hdmi_link.sv audio data islands.
+// hdmi_x and hdmi_y belong to the dot at the output; pc_hdmi_av.sv places its data islands with them.
 // ============================================================================
 module pc_video_scaler_720p (
-  // Source S3 Trio64V+ pixel domain
+  // Picture of the graphics chip (S3 or Voodoo)
   input  logic         src_clk,
   input  logic         src_rst,
   input  logic         src_ce,
@@ -31,10 +31,10 @@ module pc_video_scaler_720p (
   input  logic [255:0] fr_d,
   output logic         fr_rdy,
 
-  // Destination 720p60 HDMI pixel domain (74.25 MHz)
+  // Output, pixel clock (74.21875 MHz)
   input  logic         pix_clk,
   input  logic         pix_rst,
-  // Optional hardware bring-up telemetry shown ONLY until first nonzero S3 pixel:
+  // For the status picture that is shown until the first dot of the PC that is not black:
   // [0]=calib_done, [1]=eth_clk_alive, [2]=eth_is_1000m, [3]=net_link_seen, [4]=net_disk_busy
   input  logic [4:0]   diag_status = 5'd0,
   output logic [10:0]  hdmi_x,
@@ -48,7 +48,7 @@ module pc_video_scaler_720p (
 );
   localparam logic [10:0] MAXW = 11'd1024, MAXH = 11'd768;
 
-  // ---- Source Capture Domain (src_clk) ----
+  // ---- Input (src_clk) ----
   logic [10:0]  sx_q, sy_q, line_w_q;
   logic         old_vs_q, in_line_q, bad_frame_q;
   logic [23:0]  pub_q;                    // {buffer, width, height}
@@ -154,7 +154,7 @@ module pc_video_scaler_720p (
     end
   end
 
-  // ---- Destination 1280x720p60 Output Domain (pix_clk = 74.25 MHz) ----
+  // ---- Output, 1280x720p60 (pix_clk) ----
   // CEA-861 720p60: H total 1650 (active 0..1279, HS 1390..1429),
   //                 V total 750  (active 0..719,  VS five lines, from the HS after line 724 on: it changes with the leading edge of HS)
   (* ASYNC_REG = "TRUE" *) logic [1:0] tog_sync_q;
@@ -256,9 +256,9 @@ module pc_video_scaler_720p (
         tog_seen_q                     <= tog_sync_q[1];
       end
 
-      // Pre-video hardware bring-up status card (auto-hides on first nonzero S3 pixel!)
-      // 5 color-coded tiles inside centered 640x120 slate frame:
-      //   [0] DDR4/HDMI  [1] PHY RXC  [2] 1000M(cyan)/100M(yellow)  [3] UDP Link  [4] Disk I/O
+      // Status picture until the PC shows something: five squares
+      // in a frame of 640x120:
+      //   [0] DDR4  [1] clock of the PHY  [2] 1000 Mbit/s (cyan) or 100 (yellow)  [3] host program  [4] disk works
       begin
         logic in_card, on_border, in_tile_y;
         in_card   = (x_q >= 11'd320) && (x_q < 11'd960) && (y_q >= 10'd300) && (y_q < 10'd420);
@@ -286,7 +286,7 @@ module pc_video_scaler_720p (
         end
       end
 
-      // Output pipeline aligned 1 cycle with the row buffer's read
+      // Output, a clock later: as long as the row buffer needs
       hdmi_x  <= x_q;
       hdmi_y  <= y_q;
       hdmi_de <= (x_q < 11'd1280) && (y_q < 10'd720);
@@ -295,7 +295,7 @@ module pc_video_scaler_720p (
       vis_q   <= in_box;
       if (vis_q) crc_q <= crc16(crc_q, {pix_c[23:19], pix_c[15:10], pix_c[7:3]});
 
-      // Advance horizontal source coordinate inside box
+      // Next column of the source
       if (in_box) begin
         if (sub_x_q + 2'd1 >= scale_x_q) begin
           sub_x_q <= 2'd0;
@@ -319,7 +319,7 @@ module pc_video_scaler_720p (
             rb_tog_q <= ~rb_tog_q;
             words_q  <= words_c;
             dec_y_q  <= (next_h_q > 11'd720);
-            // Clean integer scaling: <= 426x240 (e.g. 320x200) 3x3, <= 640x360 2x2, otherwise 1:1
+            // Whole factors: <= 426x240 (e.g. 320x200) 3x3, <= 640x360 2x2, otherwise 1:1
             if ((next_w_q <= 11'd426) && (next_h_q <= 11'd240)) begin
               scale_x_q <= 2'd3; scale_y_q <= 2'd3;
               disp_w_q  <= next_w_q + {next_w_q[9:0], 1'b0};
@@ -353,7 +353,7 @@ module pc_video_scaler_720p (
         rq_tog_q <= rq_tog_q ^ have_q;
       end
 
-      // Raster timing counters
+      // Counters of the raster
       if (x_q == 11'd1649) begin
         x_q     <= 11'd0;
         rd_sx_q <= 11'd0;

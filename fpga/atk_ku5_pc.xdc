@@ -140,6 +140,7 @@ set_clock_groups -asynchronous \
     -group [get_clocks -of_objects [get_pins {u_ddr4_0/c0_ddr4_ui_clk u_soc_mmcm/CLKOUT0}]] \
     -group [get_clocks -of_objects [get_pins u_ddr4_0/addn_ui_clkout1]] \
     -group [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT1]] \
+    -group [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT2]] \
     -group [get_clocks -of_objects [get_pins {u_hdmi_mmcm/CLKOUT0 u_hdmi_mmcm/CLKOUT1 u_bufg_25x/O}]] \
     -group [get_clocks eth_rxc] \
     -group [get_clocks jtag_bscan_tck]
@@ -173,6 +174,18 @@ set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_l
 set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_link/u_net/u_tq/rg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_link/u_net/u_tq/rg1_reg*}] 7.000
 set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_link/u_con/wg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_link/u_con/wg1_reg*}] 3.000
 set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_link/u_con/rg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_link/u_con/rg1_reg*}] 7.000
+
+# ── The Voodoo card (u_voodoo): the pointers of its five queues, in Gray code: all bits within one clock of the sender (100 MHz, 164 MHz, 250 MHz) ──
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_hq/wg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_hq/wg1_reg*}] 5.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_hq/rg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_hq/rg1_reg*}] 9.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_ans/wg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_ans/wg1_reg*}] 9.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_ans/rg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_ans/rg1_reg*}] 5.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_vq/wg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_vq/wg1_reg*}] 9.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_vq/rg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_vq/rg1_reg*}] 5.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_mem/u_cq/wg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_mem/u_cq/wg1_reg*}] 9.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_mem/u_cq/rg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_mem/u_cq/rg1_reg*}] 3.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_mem/u_aq/wg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_mem/u_aq/wg1_reg*}] 3.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_mem/u_aq/rg_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_voodoo/u_mem/u_aq/rg1_reg*}] 9.000
 
 # ── microSD slot J12: pins and times are in sd_card.xdc ──
 # (the switch of the slot shares a byte group with the DDR4 controller, as the reset key does; nothing depends on it during calibration)

@@ -31,7 +31,7 @@ module atapi_wrap #(parameter int RETRY = 25000, parameter int CD_AGAIN = 13) (
   // (the slot for a card is empty: the reader gives up after some microseconds here, and looks again now and then)
   ku5_link #(.RETRY(RETRY), .CD_AGAIN(CD_AGAIN), .SD_SLOW(20), .SD_PWR(200), .SD_POLL(200000)) u_link (.*, .mem_ready(init_calib_complete), .in_ack(1'b0), .con_we(1'b0), .con_data(8'd0), .pc_state(224'd0), .blk_err(),
     .sd_clk(), .sd_cmd_o(), .sd_cmd_t(), .sd_cmd_i(1'b1), .sd_dat_i(4'hF), .sd_cd_n(1'b1), .key_a(1'b0), .bm_tog(1'b0), .bm_d(8'd0), .ct_tog(1'b0), .ct_d(16'd0), .hold(), .up(), .menu_on(), .refused(), .show(), .card_st());
-  ku5p_ddr4_bridge u_br (.*, .ram_pipe_en(1'b1), .ram_req(1'b0), .ram_wr(1'b0), .ram_line_addr(22'd0), .ram_wdata(256'd0),
+  ku5p_ddr4_bridge u_br (.*, .g_valid(1'b0), .g_wr(1'b0), .g_addr(26'd0), .g_data(256'd0), .g_be(32'd0), .g_ready(), .gd_valid(), .gd_data(), .ram_pipe_en(1'b1), .ram_req(1'b0), .ram_wr(1'b0), .ram_line_addr(22'd0), .ram_wdata(256'd0),
                          .vw_valid(1'b0), .vw_addr(20'd0), .vw_data(256'd0), .vw_be(32'd0), .vq_valid(1'b0), .vq_addr(20'd0));
   assign cd_st = u_new.u_cd.st;  assign cd_sel = u_new.cd_sel;
   assign q_tail = u_link.u_store.q_tail;  assign q_head = u_link.u_store.q_head;  assign n_drop = u_link.u_store.n_drop;  assign n_miss = u_link.u_store.n_miss;

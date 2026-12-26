@@ -1,11 +1,9 @@
 // ============================================================================
-// l1i_cache.sv — 64 KiB 4-Way Set-Associative BRAM L1 Instruction Cache (v6.3)
-// - 512 sets x 4 ways x 32-byte lines, with three predecode bits for every byte (20 RAMB36E2 data)
-// - Pure TDP BRAM tag arrays (4 x 512x18b = 2 RAMB36E2, ZERO tag LUTRAMs!)
-//   Moves 18-bit tag compare from F1 (after I-TLB!) into F2 (pure BRAM OREGs),
-//   eliminating C9 (-0.224 ns) AND freeing 768 LUTRAMs while doubling L1I size!
-// - 3-bit Tree-PLRU replacement + 512x4b valid LUTRAM (32 LUTs)
-// - Exact tag-matched SMC snoop + 4-way shadow tag & eviction exports -> LSU.
+// l1i_cache.sv — first-level instruction cache: 64 KB, 4 ways x 512 sets x 32-byte lines
+// - Address in F1, the line with three predecode bits for every byte in F2 (block RAMs: 20 RAMB36E2 for data, 4 RAMB18E2 for tags)
+// - The tags are compared in F2, behind the block RAMs: so they do not wait for the instruction TLB in F1
+// - Valid bits and replacement order (tree PLRU) in distributed RAM
+// - Lines that are written (stores, DMA) are invalidated after a comparison of their tags; the LSU keeps a copy of the tags to find such stores
 // ============================================================================
 module tdp_bram_l1i_tag (
   input  logic        clk,
@@ -47,7 +45,7 @@ module l1i_cache (
   input  logic         clk,
   input  logic         rst,
 
-  // F1 -> F2 Fetch Interface
+  // Fetch: F1 (address) -> F2 (line)
   input  logic         f1_req,
   input  logic [31:0]  f1_addr,
   output logic         f2_valid,
@@ -58,14 +56,14 @@ module l1i_cache (
   output logic         miss_busy,
   output logic         refill_busy,       // the same without a miss that F2 finds in this clock (from flip-flops)
 
-  // Self-Modifying Code Snoop from L1D Store Commit (registered)
+  // Written lines (registered in the L1D)
   input  logic         snoop_valid,
   input  logic [31:5]  snoop_line_addr,
   output logic         smc_inval_pulse,   // a line with code was written: the micro-op cache is stale
   output logic         smc_hot_pulse,     // the same for a marked line: only its micro-ops are stale
   output logic         f2_hot,            // the line in F2 is marked
-  output logic         evict_inval_pulse, // 1-cycle pulse on L1I victim eviction
-  // Exact 4-Way L1I Shadow Tag Mirror & Eviction Exports -> LSU (0% false-positive SMC!)
+  output logic         evict_inval_pulse, // a line was replaced
+  // Writes of the tags and replaced lines, for the copy in the LSU
   output logic [3:0]   meta_we_out,
   output logic [8:0]   meta_wi_out,
   output logic [18:0]  meta_wd_out,
@@ -92,14 +90,14 @@ module l1i_cache (
   localparam int IDX_BITS = 9;
   localparam int TAG_BITS = 18; // [31:14]
 
-  // Data arrays (SDP BRAM: 512 x 352 -> 5 RAMB36E2 per way = 20 RAMB36E2 total). A word is the line and its predecode bits: they are written together and nothing else
+  // Data arrays (512 x 352 bits = 5 RAMB36E2 for each way). A word is the line and its predecode bits: they are written together and nothing else
   // writes them, so the bits always belong to the bytes, whatever happens to the line (snoops, refills, resets).
   localparam int DATA_W   = 256 + 96;
   (* ram_style = "block" *)       logic [DATA_W-1:0] data_w0 [0:SETS-1];
   (* ram_style = "block" *)       logic [DATA_W-1:0] data_w1 [0:SETS-1];
   (* ram_style = "block" *)       logic [DATA_W-1:0] data_w2 [0:SETS-1];
   (* ram_style = "block" *)       logic [DATA_W-1:0] data_w3 [0:SETS-1];
-  // Compact valid (512x4b = 32 LUTs) & 3-bit Tree-PLRU (512x3b = 24 LUTs) in 1W2R LUTRAM
+  // Valid bits and tree PLRU in distributed RAM
   (* ram_style = "distributed" *) logic [3:0]   val_mem  [0:SETS-1];
   (* ram_style = "distributed" *) logic [2:0]   plru_mem [0:SETS-1];
 
@@ -115,7 +113,7 @@ module l1i_cache (
   logic [TAG_BITS-1:0] r_tag0, r_tag1, r_tag2, r_tag3;
   logic [TAG_BITS-1:0] miss_evict_tag_q;
 
-  // Miss state + 4-entry lossless snoop FIFO + 1-stage BRAM snoop pipeline
+  // State of a miss; written lines go through a queue of 4 and one stage for reading the tags
   logic [31:5]         miss_line_q;
   logic [1:0]          miss_way_q;
   logic                miss_evict_q;
@@ -133,10 +131,10 @@ module l1i_cache (
   wire                 sn_can_run = (state == IC_IDLE) || ((state == IC_MISS_REQ) && !l2_ack);
   wire                 sn_pop     = sn_can_run && !sn_empty;
 
-  // Local input register on snoop port (breaks cross-chip u_l1d -> u_l1i!)
+  // Register at the input (the way from the L1D is long)
   logic                snoop_v_q;
   logic [31:5]         snoop_addr_q;
-  // Snoop Stage 1 (aligned with TDP BRAM Port-B tag read outputs!)
+  // Snoop, stage 1 (the tags have been read through port B)
   logic                sn_s1_v_q;
   logic [IDX_BITS-1:0] sn_s1_idx_q;
   logic [TAG_BITS-1:0] sn_s1_tag_q;
@@ -150,7 +148,7 @@ module l1i_cache (
   wire [IDX_BITS-1:0]  wr_idx = miss_line_q[13:5];
   wire [TAG_BITS-1:0]  wr_tag = miss_line_q[31:14];
 
-  // Effective snoop launch (drains 4-entry FIFO first, else 0-latency bypass from snoop_v_q)
+  // Next snoop: the oldest one in the queue, else the one in the input register
   wire                 eff_snoop_v    = sn_can_run && (!sn_empty || snoop_v_q);
   wire [31:5]          eff_snoop_addr = !sn_empty ? sn_fifo[sn_head[1:0]] : snoop_addr_q;
   wire [IDX_BITS-1:0]  snoop_idx      = eff_snoop_addr[13:5];
@@ -171,7 +169,7 @@ module l1i_cache (
   endfunction
   logic [HOT_BITS+8:0] hot_age_q;
 
-  // Snoop Stage 1 exact 4-way tag compare from pure BRAM OREGs!
+  // Snoop: compare the tags of the four ways
   wire [3:0] snoop_hit_w = {
     sn_s1_v_q && sn_s1_val_q[3] && (sn_tag3_q == sn_s1_tag_q),
     sn_s1_v_q && sn_s1_val_q[2] && (sn_tag2_q == sn_s1_tag_q),
@@ -191,7 +189,7 @@ module l1i_cache (
     else if (hot_age_q[8:0] == 9'd0)             hot_m[hot_age_q[HOT_BITS+8:9]] <= 1'b0;
   end
 
-  // F2 exact 4-way tag compare from pure BRAM OREGs (ZERO F1 tag-LUTRAM path!)
+  // F2: compare the tags of the four ways
   wire [3:0] tag_eq = {
     (r_tag3 == f2_tag),
     (r_tag2 == f2_tag),
@@ -209,10 +207,10 @@ module l1i_cache (
 `endif
   wire is_hit       = f2_req_q && any_hit && !f2_snoop_hit && (state == IC_IDLE);
 
-  // Port-A BRAM read enable decoupled from f1_req (cuts u_bpu/d_override -> u_l1i/ENARDEN!)
+  // The read enable does not wait for f1_req (that comes late from the predictor)
   wire f1_bram_en   = (state == IC_IDLE) && !miss_busy;
 
-  // TDP BRAM Tag Arrays (4 x 512x18b = 4 RAMB18E2 = 2.0 RAMB36E2 total!)
+  // Tags: 4 RAMB18E2 (512 x 18 each)
   wire                tag_we_en = (state == IC_REFILL) && !sn_s1_v_q;     // refill_go
   wire [IDX_BITS-1:0] tag_pb_idx = tag_we_en ? wr_idx : snoop_idx;
   tdp_bram_l1i_tag u_tag0 (.clk(clk), .en_a(f1_bram_en), .addr_a(f1_idx), .dout_a(r_tag0),
@@ -224,14 +222,14 @@ module l1i_cache (
   tdp_bram_l1i_tag u_tag3 (.clk(clk), .en_a(f1_bram_en), .addr_a(f1_idx), .dout_a(r_tag3),
                            .we_b(tag_we_en && (miss_way_q == 2'd3)), .addr_b(tag_pb_idx), .din_b(wr_tag), .dout_b(sn_tag3_q));
 
-  // Same-cycle forwarding of snoop invalidation into F1 & next snoop valid reads
+  // An invalidation in this clock counts already for the valid bits that F1 and the next snoop read
   wire [3:0] f1_val_raw = val_mem[f1_idx];
   wire [3:0] f1_val_c   = f1_val_raw & ~(((|snoop_hit_w) && (sn_s1_idx_q == f1_idx)) ? snoop_hit_w : 4'b0000);
   wire [3:0] sn_val_raw = val_mem[snoop_idx];
   wire [3:0] sn_val_c   = sn_val_raw & ~(((|snoop_hit_w) && (sn_s1_idx_q == snoop_idx)) ? snoop_hit_w : 4'b0000);
   wire [2:0] f1_plru    = plru_mem[f1_idx];
 
-  // Tree-PLRU helper functions
+  // Tree PLRU
   function automatic logic [1:0] plru_victim(input logic [2:0] p);
     return p[0] ? (p[2] ? 2'd3 : 2'd2) : (p[1] ? 2'd1 : 2'd0);
   endfunction
@@ -254,7 +252,7 @@ module l1i_cache (
                               (!sn_empty && (sn_fifo[sn_head[1:0]] == miss_line_q)) ||
                               (sn_s1_v_q && ({sn_s1_tag_q, sn_s1_idx_q} == miss_line_q));
 
-  // Single-write-port control for val_mem, plru_mem & 4-way LSU shadow tag mirror
+  // One write port for the valid bits, the replacement order and the copy of the tags in the LSU
   logic                v_we;
   logic [IDX_BITS-1:0] v_wi;
   logic [3:0]          v_wd;
@@ -320,8 +318,8 @@ module l1i_cache (
            (x == 8'h36) || (x == 8'h64) || (x == 8'h65) || (x == 8'hF0);
   endfunction
 
-  // NOTE: Avoid mixing '?' wildcards and exact literals in the same comma-separated
-  // casez item — Vivado 2025.2 synth_design silently drops '?' wildcards in mixed lists!
+  // Written without casez: Vivado 2025.2 silently drops the '?' wildcards of an item that mixes
+  // them with exact values in one list
   function automatic logic byte_has_modrm_1b(input logic [7:0] x);
     return ((x[7:6] == 2'b00) && !x[2]) ||              // 00..03, 08..0B, ..., 38..3B (8'b00??_?0??)
            (x[7:4] == 4'h8) ||                          // 80..8F
@@ -434,7 +432,7 @@ module l1i_cache (
       snoop_v_q     <= snoop_valid;
       snoop_addr_q  <= snoop_line_addr;
 
-      // Snoop Stage 0 -> Stage 1 (aligned with Port-B BRAM tag read!)
+      // Snoop: stage 0 -> stage 1
       sn_s1_v_q     <= eff_snoop_v;
       sn_s1_idx_q   <= snoop_idx;
       sn_s1_tag_q   <= snoop_tag;
@@ -443,7 +441,7 @@ module l1i_cache (
       smc_inval_pulse <= ((|snoop_hit_w) && !sn_hot) || (refill_go && snoop_matches_refill);
       smc_hot_pulse   <= (|snoop_hit_w) && sn_hot;
 
-      // Lossless 4-entry snoop FIFO: push whenever snoop_v_q is NOT directly bypassed!
+      // Snoop queue: nothing may be lost, so whatever cannot start at once goes in
       if (snoop_v_q && (!sn_can_run || !sn_empty) && !sn_full) begin
         sn_fifo[sn_tail[1:0]] <= snoop_addr_q;
         sn_tail               <= sn_tail + 3'd1;
@@ -452,7 +450,7 @@ module l1i_cache (
         sn_head <= sn_head + 3'd1;
       end
 
-      // Track any snoop hitting miss_line_q while L1I miss is in flight (prevents stale L2 refill!)
+      // A snoop hits the line that is being fetched: what the L2 delivers may be stale
       if (((state == IC_MISS_REQ) || (state == IC_REFILL)) &&
           ((eff_snoop_v && (eff_snoop_addr == miss_line_q)) ||
            (snoop_v_q   && (snoop_addr_q   == miss_line_q)) ||

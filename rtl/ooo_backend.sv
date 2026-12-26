@@ -1,17 +1,18 @@
 // ============================================================================
-// ooo_backend.sv — True 3-Wide Superscalar Out-of-Order Execution Engine
-// - 3-wide Rename/Dispatch + 3-wide In-Order Retirement (32-entry ROB)
-// - Physical Register Files: 64x32 Int, 64x6 EFLAGS, 32x80 x87 FP, 16x4 FPCC
-// - 8 Branch Checkpoints -> 1-cycle EX mispredict recovery (zero leaked regs!)
-// - Zero-cycle rename-only FXCH & NOP retirement
-// - 4 Split Out-of-Order Issue Queues (8 entries each -> 250+ MHz on XCKU5P):
-//     * IQ_ALU0[8] -> Port 0: Int ALU0 + Branch Resolution
-//     * IQ_ALU1[8] -> Port 1: Int ALU1 + Pipelined DSP48E2 Mul / Radix-4 Div
-//     * IQ_MEM[8]  -> Port 2: AGU -> Non-Blocking OoO LSU (LQ[8]/SQ[8])
-//     * IQ_FP[8]   -> Port 3: Full-Clock ext80 x87 FPU (non-blocking)
-// - 2-stage Issue/RR -> EX/WB with Speculative Wakeup & Registered EX->EX Bypass
-//   (1-cycle back-to-back ALU/BR/AGU chains AND <= 8 LUT levels per stage!)
-// - Zero-flush FLDCW synchronization; ROB-head FU_SYS for HLT/IN/OUT/CLD/STD
+// ooo_backend.sv — out-of-order back end: rename, dispatch, issue, integer execution, retirement
+// - 3 micro-ops a clock renamed, dispatched and retired in order; reorder buffer of 64 entries
+// - Physical registers: 64 integer, 64 SPAZO flags, 64 CF, 64 x87/MMX (80 bits), 32 x87 condition codes, and 30 control registers
+//   for the x87 control word and the segment registers ES, SS, DS, FS, GS
+// - 16 checkpoints: after a mispredicted branch the rename state is back in one clock
+// - FXCH, NOP and copies of FP registers are done at the renaming, no execution unit sees them
+// - 7 issue queues of 8 entries, oldest first (iq_age_pick); a waiting room of 16 places before each of the FP queues (iq_wait_ctl):
+//     ALU0: integer ALU, all branches                        LD:  addresses of loads
+//     ALU1: integer ALU, multiplier / divider                ST:  address and data of stores
+//     ALU2: integer ALU, rotates, flags, BCD, FLDCW/FNSTCW,  FP0: x87 add, compare, misc; MMX
+//           segment loads                                    FP1: x87 multiply, divide, root, pack, transcendental; MMX
+// - Issue with register read -> execute -> write-back. Operations of one clock issue back to back: wake-up at the issue of the producer,
+//   bypass from registers. A load wakes its consumers before the cache has answered; a miss takes that back
+// - System operations (sys_unit), exceptions, interrupts, page walks and device accesses wait for the head of the reorder buffer
 // ============================================================================
 // ----------------------------------------------------------------------------
 // iq_age_pick — oldest-first issue select with an age matrix (no ROB-index comparators)
@@ -253,7 +254,7 @@ module ooo_backend #(
   input  logic [5:0]                       seg_dirty,
   output logic [5:0]                       seg_sync_ack,
 
-  // From Fetch/Decode Uop Queue (3 uops/cycle + pre-decoded static dispatch metadata!)
+  // From the micro-op queue of the front end (3 a clock, with the decoded data for the dispatch)
   input  x86_k62_pkg::dec_uop_t            uq_in [0:2],
   input  x86_k62_pkg::uq_meta_t            uq_meta_in [0:2],
   output logic [1:0]                       uq_pop_cnt,
@@ -307,7 +308,7 @@ module ooo_backend #(
   input  logic [x86_k62_pkg::SQ_BITS:0]    cur_sq_tail,
   input  logic [x86_k62_pkg::SQ_BITS:0]    sq_free_cnt,
 
-  // Dual AGU ports (Load AGU + Store AGU in parallel, w/ early pure-FF CE enables & 0 post-TLB CARRY8!)
+  // Two address ports (load and store in the same clock); the *_pfn_p1 come early, so that no carry chain stands behind the TLB
   output logic                             agu_ld_en,
   output logic                             agu_ld_valid,
   output logic [x86_k62_pkg::LQ_BITS-1:0]  agu_ld_lq_idx,
@@ -352,7 +353,7 @@ module ooo_backend #(
   input  logic                             ld_fpw_ok,
   input  logic                             sq_empty,
 
-  // MulDiv Execution Unit Interface (Port 1)
+  // Multiplier / divider (port 1)
   output logic                             muldiv_req_valid,
   output x86_k62_pkg::uop_op_t             muldiv_req_op,
   output x86_k62_pkg::width_t              muldiv_req_width,
@@ -370,7 +371,7 @@ module ooo_backend #(
   input  logic                             muldiv_prep_busy,
   input  x86_k62_pkg::cdb_t                muldiv_wb,
 
-  // Dual-Issue Full-Clock x87 FPU Interface (Port 3A: ADD/MISC, Port 3B: MUL/DIV/SQRT/PACK)
+  // x87 / MMX unit, two pipes (port 3A: FP0, port 3B: FP1)
   output logic                             fpu0_req_valid,
   output x86_k62_pkg::uop_op_t             fpu0_req_op,
   output logic [3:0]                       fpu0_req_cc,
@@ -443,14 +444,14 @@ module ooo_backend #(
   input  logic                             fp1_raw_v,
   input  logic [31:0]                      fp1_raw32,
 
-  // Simple Port I/O (ROB head, sys_mode == 0 fast path)
+  // Port I/O at the ROB head, only used with sys_mode == 0
   output logic                             io_rd,
   output logic                             io_wr,
   output logic [15:0]                      io_port,
   output logic [31:0]                      io_wdata,
   input  logic [31:0]                      io_rdata,
 
-  // ROB-Head System / Protected-Mode / Exception / Interrupt Unit (`u_sys`) Interface
+  // System unit (u_sys): system instructions, exceptions, interrupts; started at the ROB head
   output logic                             sys_req_valid,
   output x86_k62_pkg::sys_subop_t          sys_req_subop,
   output x86_k62_pkg::width_t              sys_req_width,
@@ -466,7 +467,7 @@ module ooo_backend #(
   output logic [15:0]                      sys_req_exc_err,
   output logic                             sys_req_exc_has_err,
   output logic [31:0]                      sys_req_pf_cr2,
-  // MMU Paging Interface (0-cycle bypass when pg_en == 0)
+  // MMU: address translation (no added clock without paging)
   input  logic                             pg_en,
   output logic [31:0]                      mmu_d_ld_vaddr,
   output logic                             mmu_d_ld_cross,
@@ -574,7 +575,7 @@ module ooo_backend #(
 );
   import x86_k62_pkg::*;
 
-  // Parameter-folded mode/debug wires (Vivado folds dead !sys_mode / init_we / dbg_step across keep_hierarchy!)
+  // Constant parameters instead of the mode and debug inputs: Vivado removes what is behind them although the hierarchy is kept
   wire init_gpr_en   = ENABLE_INIT_DBG ? init_gpr_en_in   : 1'b0;
   wire init_we       = ENABLE_INIT_DBG ? init_we_in       : 1'b0;
   wire dbg_step_mode = ENABLE_INIT_DBG ? dbg_step_mode_in : 1'b0;
@@ -591,11 +592,11 @@ module ooo_backend #(
 
   // --------------------------------------------------------------------------
   // 1. Physical Register Files & Ready Bitvectors
-  //    Int PRF: 5-Bank LVT RAM64M8 LUTRAM split into 3 locality clusters (<=7R each -> 100% RAM64M8!)
-  //      Cluster A (7R): ex0(2R), ex1(2R), ex2(2R), exf0(1R)
-  //      Cluster B (4R): exm_ld(2R), exm_st(2R)
-  //      Cluster C (5R): arch_rf(3R), sys_q(2R)
-  //    FP  PRF: 3-Bank LVT RAM64M8 LUTRAM
+  //    Integer: 5 write ports = 5 banks of distributed RAM; the table int_prf_lvt names the bank with the last value. Three copies, each near its readers:
+  //      a (7 reads): ex0, ex1, ex2 (2 each), exf0
+  //      b (4 reads): exm_ld, exm_st (2 each)
+  //      c (3 reads): retirement (arch_rf), shared with the operands of the operation at the ROB head
+  //    FP: 3 write ports = 3 banks with the table fp_prf_lvt
   // --------------------------------------------------------------------------
   (* ram_style = "distributed" *) logic [31:0] int_prf_a0 [0:PRF_SIZE-1];
   (* ram_style = "distributed" *) logic [31:0] int_prf_a1 [0:PRF_SIZE-1];
@@ -614,13 +615,13 @@ module ooo_backend #(
   (* ram_style = "distributed" *) logic [31:0] int_prf_c4 [0:PRF_SIZE-1];
   logic [2:0]  int_prf_lvt [0:PRF_SIZE-1]; // 0..4=bank, 5=reset arch value (r4=init_esp, else 0)
   logic [4:0]  flg_prf  [0:FLG_SIZE-1];    // SPAZO = {OF, SF, ZF, AF, PF}
-  logic [CF_SIZE-1:0] cf_prf;              // Independent Carry Flag PRF (breaks INC/DEC chains!)
+  logic [CF_SIZE-1:0] cf_prf;              // CF has its own registers: INC and DEC do not depend on it
   (* ram_style = "distributed" *) logic [79:0] fp_prf_w0 [0:FPRF_SIZE-1]; // ld_fp_wb
   (* ram_style = "distributed" *) logic [79:0] fp_prf_w1 [0:FPRF_SIZE-1]; // fp_wb0
   (* ram_style = "distributed" *) logic [79:0] fp_prf_w2 [0:FPRF_SIZE-1]; // fp_wb1
   logic [1:0]  fp_prf_lvt [0:FPRF_SIZE-1];
   logic [3:0]  fpcc_prf [0:FPCC_SIZE-1];
-  (* ram_style = "distributed" *) logic [15:0] fpcw_prf [0:FPCW_SIZE-1]; // renamed x87 FPCW (OoO FLDCW/FNSTCW!)
+  (* ram_style = "distributed" *) logic [15:0] fpcw_prf [0:FPCW_SIZE-1]; // renamed x87 control word
   logic                 fcw_we;                               // (its only write port)
   logic [FPCW_BITS-1:0] fcw_wa;
   logic [15:0]          fcw_wd;
@@ -708,7 +709,7 @@ module ooo_backend #(
     endcase
   endfunction
 
-  // int_spec_ready: set 1 cycle early on ALU0/ALU1 IS/RR for 1-cyc back-to-back chains
+  // int_spec_ready: set at the issue of an ALU operation, one clock early, for back-to-back chains
   // int_ready:      set on actual writeback (used by ROB-head FU_SYS reads)
   logic [PRF_SIZE-1:0]  int_spec_ready, int_ready;
   logic [FLG_SIZE-1:0]  flg_spec_ready;
@@ -719,7 +720,7 @@ module ooo_backend #(
 
   // Architectural & Speculative Rename Tables
   logic [PRF_BITS-1:0]  int_rat      [0:ARCH_REGS-1];
-  logic [31:0]          arch_rf      [0:7]; // Committed EAX..EDI shadow RF (0-delay outputs, -3K LUTs!)
+  logic [31:0]          arch_rf      [0:7]; // EAX..EDI as retired, in flip-flops
   logic [FLG_BITS-1:0]  flg_rat;
   logic [CF_BITS-1:0]   cf_rat;
   logic [FPRF_BITS-1:0] fp_rat       [0:ARCH_FPREGS-1];
@@ -752,7 +753,7 @@ module ooo_backend #(
   end
 
   // Rings of free physical registers (free_ring.sv, the small one for the control words here), heads and tails
-  // & C6: Pre-registered pure-FF *_cap_q counters (kills tail-head subtractors on dispatch->SQ path!)
+  // *_cap_q: free registers, clamped to what one clock can use, counted one clock ahead: no subtraction in the path of the dispatch
   logic [PRF_BITS:0]    int_fl_head, int_fl_tail;
   logic [2:0]           ifl_cap_q;
 
@@ -774,7 +775,7 @@ module ooo_backend #(
   logic                 fpcwfl_cap_q;   // at most one allocation per cycle
 
   // --------------------------------------------------------------------------
-  // 2. Branch / System Checkpoints (8 entries)
+  // 2. Branch / System Checkpoints (16 entries)
   // --------------------------------------------------------------------------
   typedef struct packed {
     logic                              valid;
@@ -834,7 +835,7 @@ module ooo_backend #(
 `endif
 
   // --------------------------------------------------------------------------
-  // 3. Reorder Buffer (64 entries: 64-bit valid/done FFs + 4-bank 1R1W LUTRAM!)
+  // 3. Reorder Buffer (64 entries: valid / done bits in flip-flops, the rest in 4 banks of distributed RAM)
   // --------------------------------------------------------------------------
   typedef struct packed {
     logic                 is_last_uop;
@@ -892,8 +893,8 @@ module ooo_backend #(
   logic [ROB_SIZE-1:0] rob_last_v;// 1 -> final uop of x86 instruction (atomic multi-uop commit)
   logic [ROB_SIZE-1:0] rob_sys_v; // 1 -> FU_SYS uop (stops pre-sys atomic scan)
   logic [ROB_SIZE-1:0] rob_exc_v; // 1 -> precise exception captured for this uop
-  logic [ROB_SIZE-1:0] rob_if_mod_v; // 1 -> non-flushing CLI/STI/POPF in ROB (serializes younger OoO PUSHFD!)
-  logic [1:0]          rob_exc_code [0:ROB_SIZE-1]; // 0=DE, 1=SS, 2=GP, 3=TLB_WALK (saves 192 FFs + 64:1 mux!)
+  logic [ROB_SIZE-1:0] rob_if_mod_v; // 1 -> CLI/STI/POPF in the ROB that does not flush: a younger PUSHFD has to wait for it
+  logic [1:0]          rob_exc_code [0:ROB_SIZE-1]; // 0=DE, 1=SS, 2=GP, 3=TLB_WALK
   (* ram_style = "distributed" *) logic [ROB_INFO_W-1:0] rob_b0 [0:(ROB_SIZE/4)-1];
   (* ram_style = "distributed" *) logic [ROB_INFO_W-1:0] rob_b1 [0:(ROB_SIZE/4)-1];
   (* ram_style = "distributed" *) logic [ROB_INFO_W-1:0] rob_b2 [0:(ROB_SIZE/4)-1];
@@ -907,7 +908,7 @@ module ooo_backend #(
 `endif
   logic [ROB_BITS:0] rob_head, rob_tail;
   logic              sys_wb_pending_q;
-  // Replicated local rob_head copies (equivalent_register_removal=no lets phys_opt replicate!)
+  // Copies of rob_head for different places of the chip (equivalent_register_removal = "no" keeps them apart)
   (* equivalent_register_removal = "no" *) logic [ROB_BITS-1:0] rob_head_iq1_q;
   (* equivalent_register_removal = "no" *) logic [ROB_BITS-1:0] rob_head_iqm_q;
   wire  [ROB_BITS:0] rob_cnt  = rob_tail - rob_head;
@@ -916,10 +917,10 @@ module ooo_backend #(
   always_ff @(posedge clk) if (!rst) for (int i = 0; i < ROB_SIZE; i++)
     if (rob_valid_v[i] != ({1'b0, ROB_BITS'(ROB_BITS'(i) - rob_head[ROB_BITS-1:0])} < rob_cnt)) $fatal(1, "ROB entry %0d: valid %b, head %0d, %0d entries", i, rob_valid_v[i], rob_head, rob_cnt);
 `endif
-  // C6 (v6.4): Pure-FF clamped ROB free count (0 subtractors on dispatch->SQ path!)
+  // Free entries, clamped, counted one clock ahead (no subtraction in the path of the dispatch)
   logic [2:0]        rob_cap_q;
 
-  // 4-bank 1R1W LUTRAM parallel read for rob_head + 0/1/2 (1 LUT6 mux, ZERO 64:1 mux!)
+  // The entries head + 0/1/2: every bank is read once, then a choice of 4
   wire [ROB_BITS-3:0] rh_hi    = rob_head[ROB_BITS-1:2];
   wire [ROB_BITS-3:0] rh_hi_p1 = rh_hi + 1'b1;
   wire [1:0]          rh_lo    = rob_head[1:0];
@@ -946,10 +947,10 @@ module ooo_backend #(
     logic     rdy2;
     logic     rdy_flg;
     logic     rdy_cf;
-    logic     rdy_cw;  // used on IQ_ALU2 for OoO FNSTCW
-    logic     spec1;   // gen-1 tag: woken speculatively by S0 load (cancel on ld_s1_cancel!)
+    logic     rdy_cw;  // IQ_ALU2: the control word for FNSTCW
+    logic     spec1;   // woken by a load that has not answered yet (taken back by ld_s1_cancel)
     logic     spec2;
-    logic     g2_1;    // gen-2 tag: woken by gen-1 spec ALU (cancel on pure-FF ld_s2_cancel_q!)
+    logic     g2_1;    // woken by an ALU operation that itself was woken so (taken back a clock later by ld_s2_cancel_q)
     logic     g2_2;
     logic     g2_flg;
     logic     g2_cf;
@@ -971,7 +972,7 @@ module ooo_backend #(
     logic     rdy_int;
     logic     spec_int;
     logic     g2_int;
-    logic     rdy_cw;  // renamed FPCW readiness (replaces serializing wait_fldcw!)
+    logic     rdy_cw;  // the control word is there
     logic [1:0] ln;    // dispatch lane it came from, 3 = waiting room: the payload bank
     logic     nw;      // came in the last cycle: lf*_*[ln] applies
     logic     is_ds;
@@ -1014,7 +1015,7 @@ module ooo_backend #(
     logic [2:0]  byp_int;
   } ex_fp_t;
 
-  // Auxiliary slow-path WB FIFO (merges muldiv, fp int writes, and sys_wb into 1 FF port!)
+  // Slow results that share one write port: multiplier / divider, integer results of FP pipe 0, system operations
   typedef struct packed {
     logic                 valid;
     logic                 is_sys;
@@ -1030,7 +1031,7 @@ module ooo_backend #(
     logic [5:0]           flags;
   } aux_wb_t;
 
-  // 1-cycle pipelined ROB retirement packet (decouples rob_head -> int_fl free list!)
+  // One retired micro-op, registered between the ROB and what the retirement changes
   typedef struct packed {
     logic                 valid;
     logic                 is_last_uop;
@@ -1070,20 +1071,20 @@ module ooo_backend #(
 
   ex_int_t ex0_q;    // Port 0: ALU0 + Branch
   ex_int_t ex1_q;    // Port 1: ALU1 + MulDiv
-  ex_int_t ex2_q;    // Port 4: ALU2 (3rd parallel 1-cycle Integer ALU + OoO FLDCW/FNSTCW/Sreg/PUSHF/RDTSC!)
-  logic [15:0] ex2_vfpcw_q; // 16-bit FPCW read on IS/RR2 for UOP_FP_FNSTCW
-  logic [31:0] tsc_hi_snap_q; // atomic upper-32b TSC snapshot latched by RDTSC lo uop (cc=3 -> cc=4)
+  ex_int_t ex2_q;    // Port 4: ALU2 (and FLDCW, FNSTCW, MOV r, Sreg, PUSHF, RDTSC, segment loads)
+  logic [15:0] ex2_vfpcw_q; // control word for UOP_FP_FNSTCW, read at the issue
+  logic [31:0] tsc_hi_snap_q; // upper half of the TSC, latched by the micro-op that reads the lower half (cc=3 -> cc=4)
   ex_int_t exm_ld_q; // Port 2A: Load AGU
   ex_int_t exm_st_q; // Port 2B: Store AGU + Data
-  logic [31:0] exm_ld_imm_p16_q;   // pre-added imm(+sbase) + 16 at IS/RR -> parallel agu_ld_addr_hi_p1!
-  logic [31:0] exm_st_imm_p3_q;    // pre-added imm(+sbase) + 3  at IS/RR -> parallel agu_st_addr_px!
+  logic [31:0] exm_ld_imm_p16_q;   // imm (+ segment base) + 16, added at the issue, for agu_ld_addr_hi_p1
+  logic [31:0] exm_st_imm_p3_q;    // imm (+ segment base) + 3, added at the issue, for agu_st_addr_px
   logic [31:0] exm_ld_sbase_q;     // segment base for addr16 post-wrap addition
   logic [15:0] exm_ld_sbase_hi_p1_q;
   logic [31:0] exm_ld_sbase_p16_q;
   logic [31:0] exm_st_sbase_q;
   logic [15:0] exm_st_sbase_hi_p1_q;
   logic [31:0] exm_st_sbase_p3_q;
-  // 1-cycle pipeline FFs for rare AGU fault / TLB-miss ROB completion (kills 29-level rob_done_v path!)
+  // Faults and TLB misses found by the address units, one clock later (rare; keeps them out of the path to rob_done_v)
   logic                agu_ld_exc_v_q, agu_ld_exc_tlb_q, agu_ld_exc_cross_q;
   logic [ROB_BITS-1:0] agu_ld_exc_rob_q;
   logic [1:0]          agu_ld_exc_code_q;
@@ -1092,11 +1093,9 @@ module ooo_backend #(
   logic [ROB_BITS-1:0] agu_st_exc_rob_q;
   logic [1:0]          agu_st_exc_code_q;
   logic [31:0]         agu_st_exc_va_q;
-  // v6.3: Non-Flushing 1-Entry Speculative D-TLB S-TLB Refill & Replay Buffer
-  // v6.4: Collision-Free Dual-Pipe Speculative L2 S-TLB -> L1 D-TLB Refill Controller
-  // Handles simultaneous LD+ST misses (spec_ld_q + spec_st_q) with 100% pure-FF replay_ld/st_go
-  // while pure-FF spec_any_active pauses IQ_LD/IQ_ST -> kills 60-75% of avoidable mmu flushes
-  // with ZERO u_mmu->exm_ld/st_q timing feedback!
+  // Misses of the first-level data TLB: the load and the store (one each, spec_ld_q and spec_st_q) are parked while the second-level TLB is asked, and
+  // repeated when it has the page. No flush, no waiting for the ROB head. IQ_LD and IQ_ST stand still meanwhile (spec_any_active). Everything
+  // here is decided by flip-flops, so there is no path from the MMU back to exm_ld_q / exm_st_q
   logic        spec_ld_v_q, spec_ld_rdy_q, spec_ld_miss_q;
   logic        spec_st_v_q, spec_st_rdy_q, spec_st_miss_q;
   logic        spec_mmu_busy_q, spec_mmu_killed_q;
@@ -1161,7 +1160,7 @@ module ooo_backend #(
   end
   assign seg_sync_ack = sl1_v_q ? 6'd0 : sync_sel_c;
 
-  // Pre-decoded IS/RR -> EX segment limit protection metadata (0 LUTs added to agu_*_addr!)
+  // What the check of the segment limit needs, prepared at the issue
   logic [31:0] exm_ld_raw_imm_q, exm_ld_seg_lim_q, exm_ld_seg_max_q;
   logic [3:0]  exm_ld_len_m1_q;
   logic        exm_ld_seg_chk_q, exm_ld_seg_sflt_q, exm_ld_seg_ed_q, exm_ld_is_ss_q;
@@ -1170,18 +1169,17 @@ module ooo_backend #(
   logic        exm_st_seg_chk_q, exm_st_seg_sflt_q, exm_st_seg_ed_q, exm_st_is_ss_q;
   ex_fp_t  exf0_q;   // Port 3A: x87 FPU Pipe 0 (ADD/SUB/MISC/CMP/FNSTSW)
   ex_fp_t  exf1_q;   // Port 3B: x87 FPU Pipe 1 (MUL/DIV/SQRT/PACK)
-  logic [3:0] exf0_fpcw_q, exf1_fpcw_q; // per-uop {rc[1:0], pc[1:0]} from renamed fpcw_prf!
+  logic [3:0] exf0_fpcw_q, exf1_fpcw_q; // {rounding, precision} for each operation, from the renamed control word
 
-  // Registered WB stage flops for ALU0, ALU1, ALU2 (PRF writes happen in WB stage -> 2-LUT write!)
+  // Results of ALU0, ALU1, ALU2 in the write-back stage; the register files are written from here
   cdb_t     wb0_q, wb1_q, wb2_q;
-  // Dedicated low-fanout EX->EX bypass shadow copies (phys_opt can freely optimize & replicate!)
+  // Copies for the bypass, with few loads
   (* equivalent_register_removal = "no" *) logic [31:0] wb0_byp_data_q, wb1_byp_data_q, wb2_byp_data_q;
   (* equivalent_register_removal = "no" *) logic [4:0]  wb0_byp_flg_q,  wb1_byp_flg_q,  wb2_byp_flg_q;
   (* equivalent_register_removal = "no" *) logic        wb0_byp_cf_q,   wb1_byp_cf_q,   wb2_byp_cf_q;
-  // Combinational writebacks from EX stage (latch ONLY into wb0_q/wb1_q/wb2_q!)
+  // The same before the register (only wb0_q / wb1_q / wb2_q take them)
   cdb_t     wb0_c, wb1_c, wb2_c;
-  // Slow-path auxiliary WB queue (v6.4 C8: shrunk 16->8 entries -> halves mux + 5-way write crossbar!)
-  // The queue for them: three results can arrive in one clock, so there is one RAM for each source; the entry remembers its source
+  // Queue of 8 entries for the slow results: three can arrive in one clock, so there is one RAM for each source; the entry remembers its source
   typedef struct packed {
     logic                 valid;
     logic                 is_sys;
@@ -1209,14 +1207,14 @@ module ooo_backend #(
   logic [2:0] aux_head, aux_tail;
   logic [3:0] aux_cnt;
   logic       aux_hi_q;
-  // Forward declarations for flush control (zero Vivado Synth 8-6901 declaration-order warnings!)
+  // Declared here because they are used before they are assigned (Vivado warning Synth 8-6901)
   logic                 do_flush;
   logic [ROB_BITS-1:0]  flush_br_rob;
   logic [CKPT_BITS-1:0] flush_ckpt_id;
   logic [31:0]          flush_target;
   flush_rng_t           flush_rng;
 
-  // Suppress combinational bypass on rare do_flush or sys_wb Bank-4 collision (pushed into aux_q!)
+  // An empty queue is passed by, except in a flush or when the system unit writes (bank 4 is its bank, too)
   wire sys_wb_any   = sys_wb_gpr_we || sys_wb_flg_we || sys_wb_cf_we;
   wire muldiv_byp_v = (aux_cnt == 4'd0) && !do_flush && !sys_wb_any && muldiv_wb.valid;
   wire fp0_byp_v    = (aux_cnt == 4'd0) && !do_flush && !sys_wb_any && !muldiv_wb.valid && fp_wb0.valid && fp_wb0.prd_en;
@@ -1295,7 +1293,7 @@ module ooo_backend #(
       wb_aux_q = '0;
     end
   end
-  // 1-cycle pipelined ROB retire queue + Architectural Commit RAT (for exact SMC/exception flush!)
+  // Retirement packets, and the commit map: the rename state after the last retired micro-op, for exact flushes
   ret_pkt_t             ret_q [0:2];
   logic [PRF_BITS-1:0]  aret_int_rat  [0:ARCH_REGS-1];
   logic [FLG_BITS-1:0]  aret_flg_rat;
@@ -1405,7 +1403,7 @@ module ooo_backend #(
   free_ring #(.BITS(FPRF_BITS))                u_fp_fl   (.clk(clk), .rst(rst), .busy(fl_busy[3]), .head(fp_fl_head[FPRF_BITS-1:0]),   .rd(fp_fl_win),   .tail(fp_fl_tail[FPRF_BITS-1:0]),   .we(fp_fl_we),   .wd(fp_fl_wd));
   free_ring #(.BITS(FPCC_BITS))                u_fpcc_fl (.clk(clk), .rst(rst), .busy(fl_busy[4]), .head(fpcc_fl_head[FPCC_BITS-1:0]), .rd(fpcc_fl_win), .tail(fpcc_fl_tail[FPCC_BITS-1:0]), .we(fpcc_fl_we), .wd(fpcc_fl_wd));
 
-  // Hardware Self-Modifying Code (SMC) ROB-Head Drain & Refetch FSM
+  // Self-modifying code: finish the stores, wait for the snoops, fetch again
   typedef enum logic [1:0] { SMC_IDLE = 2'd0, SMC_DRAIN = 2'd1, SMC_SNOOP = 2'd2 } smc_st_t;
   smc_st_t              smc_st;
   logic [1:0]           smc_wait_cnt;
@@ -1441,7 +1439,7 @@ module ooo_backend #(
   assign                ret_br_tag_out       = (ret_q[2].valid && ret_q[2].is_branch) ? ret_q[2].br_tag :
                                                (ret_q[1].valid && ret_q[1].is_branch) ? ret_q[1].br_tag :
                                                                                         ret_q[0].br_tag;
-  // Architectural state snapshots -> u_sys (arch_fp_rdata shares rd_fp_prf port 0 w/ exf0_q.fa!)
+  // Architectural state for the system unit (arch_fp_rdata uses the read port of exf0_q.fa)
   assign arch_spazo_cf = {flg_prf[aret_flg_rat], cf_prf[aret_cf_rat]};
   assign arch_fpcw     = fpcw_prf[aret_fpcw_rat];
   assign arch_fpcc     = fpcc_prf[aret_fpcc_rat];
@@ -1451,7 +1449,7 @@ module ooo_backend #(
   assign seg_ci_valid  = ret_q[0].valid && ret_q[0].is_seg;
   assign seg_ci_idx    = ret_q[0].seg_id;
   assign seg_ci_desc   = seg_desc_t'(segf_ci[ret_q[0].pfpcw_dst]);
-  // Atomic Multi-Uop Commit & u_sys Orchestration State
+  // Look-ahead over the micro-ops of one instruction (they retire together), and the state of an operation of the system unit
   logic        scan_ok_q, scan_sys_pre_q, scan_exc_q, in_atomic_ret_q;
   logic        scan_undone_v_q;
   logic [ROB_BITS-1:0] scan_undone_idx_q;
@@ -1465,7 +1463,7 @@ module ooo_backend #(
   wire         intr_rdy = sys_intr_ready || ss_pend_q;
   logic [1:0]  scan_exc_code_q;
   logic [ROB_BITS-1:0] scan_exc_rob_q;
-  // Split 1W1R Distributed LUTRAMs for TLB-miss VA (saves ~3,000 LUTs + 2,048 FFs vs 64x32b FF mux!)
+  // Addresses of TLB misses, one RAM for loads and one for stores
   (* ram_style = "distributed" *) logic [31:0] rob_mmu_ld_va [0:ROB_SIZE-1];
   (* ram_style = "distributed" *) logic [31:0] rob_mmu_st_va [0:ROB_SIZE-1];
   logic [ROB_SIZE-1:0] rob_mmu_wr, rob_mmu_cross;
@@ -1485,7 +1483,7 @@ module ooo_backend #(
   logic [CF_BITS-1:0]  sys_u_pcf_q;
   logic [31:0] sys_u_pc_q;
   width_t      sys_u_width_q;
-  // v6.4: Exact committed REP trip-count retirement tracker (Stage D2 pure-FF -> cuts 25 LL off rob_done_v!)
+  // Repeat counts of REP instructions, counted at the retirement, for the predictor of the front end
   logic [1:0]  ret_rep_kind_q [0:2]; // 0=none, 1=step+1, 2=step+4, 3=exit
   logic [31:0] ret_rep_pc_q   [0:2];
   logic        rep_trk_v_q, rep_trk_ovf_q;
@@ -1531,37 +1529,37 @@ module ooo_backend #(
                                !sys_quiesce_q && !sys_u_active_q && !sys_u_req_v_q && !sys_unit_busy && !sys_unit_done &&
                                !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !mmu_if_pf_pulse &&
                                !ret_q[0].valid && !ret_q[1].valid && !ret_q[2].valid;
-  // Registered branch & sys-flush flops (breaks ALU0 & ROB-head sys_fire -> do_flush paths!)
+  // Registered result of the branch and registered system flush: do_flush does not wait for ALU0 or the ROB head
   br_res_t              br_res_q;
   wire                  br_misp_flush = br_res_q.valid && br_res_q.mispredict;
   logic                 sys_flush_q;
   logic [ROB_BITS-1:0]  sys_flush_rob_q;
   logic [CKPT_BITS-1:0] sys_flush_ckpt_q;
   logic [31:0]          sys_flush_tgt_q;
-  // Replicated 0-LUT pure-FF flush drivers (phys_opt can replicate further if needed!)
+  // Copies of the flush signal
   (* equivalent_register_removal = "no" *) logic do_flush_q;
   (* equivalent_register_removal = "no" *) logic redirect_valid_q;
   (* equivalent_register_removal = "no" *) logic lsu_flush_q;
-  logic [31:0] redirect_pc_q; // 0-LUT pure-FF redirect PC to u_fe/u_uc!
+  logic [31:0] redirect_pc_q;
   logic        redirect_rep_1x_q;
   logic        redirect_rep_bypass_q;
   logic        redirect_rep_rem_v_q;   // left the 4x loop because ECX < 4: ECX[1:0] single iterations remain
   logic [1:0]  redirect_rep_rem_q;
-  // v6.3 Hardware PMU 7-Way Flush Breakdown (100% pure-FF, 0 ps on u_alu0/br_res_c!)
+  // Performance counters: what caused a flush (7 kinds)
   logic        pmu_mmu_fl_q, pmu_vs_fl_q;
   logic [6:0]  pmu_flush_vec_q;
-  // Pure FF registered flush range (a copy for each region of the chip) & busy signals (kills rob_head -> u_fpu & u_fpu -> u_be!)
+  // Range of a flush, a copy for each region of the chip, and busy signals, all registered
   (* keep = "true" *) flush_rng_t  flush_rng_q, flush_rng_lsu_q, flush_rng_fpu_q;
   logic                 ex1_div_hold_q;       // an operation for the divider (not DIV_PREP) was issued to pipe 1 in the last clock
   logic                 exf1_ds_hold_q;       // a division or square root was issued to FP1 in the last clock
   logic                 exf1_pks_q;           // ... a PACK for the store queue
   logic                 fp_ds_flight_q;       // the unit is busy, or one was issued in the last two clocks: no other one yet
   logic                 fpu0_stall_q, fpu1_stall_q;
-  // pure-FF 2nd-gen speculative wakeup cancel (cuts u_l1d -> wake0..2!): one for each queue (0 ALU0, 1 ALU1, 2 ALU2, 3 LD, 4 ST, 5 FP0), because it stands
+  // Second clock of a wake-up that is taken back: one for each queue (0 ALU0, 1 ALU1, 2 ALU2, 3 LD, 4 ST, 5 FP0), because it stands
   // before the choice of all of them (one flip-flop had 185 loads; dont_touch: opt_design would join them again)
   (* dont_touch = "true" *) logic [5:0] ld_s2_cancel_q;
 
-  // Speculative wakeup broadcasts from IS/RR (Port 0, Port 1, Port 4 1-cycle ALUs)
+  // Wake-up at the issue (ports 0, 1 and 4)
   logic                wake0_v, wake1_v, wake2_v;
   logic [PRF_BITS-1:0] wake0_prd, wake1_prd, wake2_prd;
   logic                wake0_prd_en, wake1_prd_en, wake2_prd_en;
@@ -1575,12 +1573,12 @@ module ooo_backend #(
     return idx - rob_head[ROB_BITS-1:0];
   endfunction
 
-  // 5 clean FF-driven write enables for WB-stage int_prf / flg_prf writes
+  // Write enables of the integer and flag registers in the write-back stage
   wire w0_v   = wb0_q.valid && !(do_flush && rob_fl(flush_rng, wb0_q.rob_idx));
   wire w1_v   = wb1_q.valid && !(do_flush && rob_fl(flush_rng, wb1_q.rob_idx));
   wire w4_v   = wb2_q.valid && !(do_flush && rob_fl(flush_rng, wb2_q.rob_idx));
   wire w2_v   = ld_int_wb.valid && !(do_flush && rob_fl(flush_rng, ld_int_wb.rob_idx));
-  // Pure-FF aux_q flush gate (1-cycle safe stall on rare do_flush -> cuts 64:1 flush_mask mux off w3_fen->flg_spec_ready!)
+  // In a flush only system results leave the queue; the others wait a clock (cheaper than a look at the range of the flush)
   wire w3_v   = !sys_wb_any && ((aux_cnt != 4'd0)
                 ? (aux_e[aux_head].valid && !(do_flush && !aux_e[aux_head].is_sys))
                 : (muldiv_byp_v || fp0_byp_v || fpo_go));
@@ -1602,7 +1600,7 @@ module ooo_backend #(
   wire w3_cen = w3_v && wb_aux_q.writes_cf;
   wire w4_cwen = w4_v && wb2_q.writes_fpcw;
 
-  // Clean flush-gated FP WB validity signals (shared by rr_fp, rr_fpcc, fp_is_ready, and RF writes!)
+  // FP results that are not flushed
   wire ld_fp_ok  = ld_fp_wb.valid && !(do_flush && rob_fl(flush_rng, ld_fp_wb.rob_idx));
   wire fp0_wb_ok = fp_wb0.valid   && !(do_flush && rob_fl(flush_rng, fp_wb0.rob_idx));
   wire fp1_wb_ok = fp_wb1.valid   && !(do_flush && rob_fl(flush_rng, fp_wb1.rob_idx));
@@ -1617,7 +1615,7 @@ module ooo_backend #(
   end
 `endif
 
-  // IS/RR-stage RF read with WB-stage forwarding (Cluster A: ALUs/FP0, Cluster B: LD/ST)
+  // Register read at the issue, with the results of the write-back stage (copy a: ALUs and FP0, copy b: loads and stores)
   function automatic logic [31:0] rr_int_a(input logic [PRF_BITS-1:0] p);
     if (w0_en && (wb0_q.prd == p))     return wb0_q.data;
     if (w1_en && (wb1_q.prd == p))     return wb1_q.data;
@@ -1682,7 +1680,7 @@ module ooo_backend #(
     return 2'd0;
   endfunction
 
-  // IS/RR-stage pre-decode of next-cycle EX->EX bypass select (0=RF, 1=wb0, 2=wb1, 3=wb2, 4=ld)
+  // Prepared at the issue: which bypass the operand comes from in the next clock (0=RF, 1=wb0, 2=wb1, 3=wb2, 4=load)
   wire ex0_will_wb = ex0_q.valid && !(do_flush && rob_fl(flush_rng, ex0_q.u.rob_idx));
   wire ex1_will_wb = ex1_q.valid && (ex1_q.u.fu != FU_MUL) && !(do_flush && rob_fl(flush_rng, ex1_q.u.rob_idx));
   wire ex2_will_wb = ex2_q.valid && !(do_flush && rob_fl(flush_rng, ex2_q.u.rob_idx));
@@ -1709,7 +1707,7 @@ module ooo_backend #(
     return 2'd0;
   endfunction
 
-  // Fast 5:1 EX->EX bypass driven purely by pre-decoded 3-bit FF select + pure FF sources!
+  // The bypass itself: chosen by flip-flops, from flip-flops
   function automatic logic [31:0] sel_byp_int(input logic [2:0] sel, input logic [31:0] rf_val);
     case (sel)
       3'd1:    return wb0_byp_data_q;
@@ -1750,8 +1748,8 @@ module ooo_backend #(
   logic [5:0]  alu0_nflg;
   logic        alu0_br_tkn;
 
-  // Preserve u_alu0 hierarchy so pblock_alu0 keeps ALL 4 CARRY8s stacked in 1 slice column!
-  // Pre-muxed immediate into ex0_q.v2 in IS/RR -> pass use_imm=0 to cut 2 LUTs before CARRY8!
+  // The hierarchy of u_alu0 stays, so that its carry chain gets a column of its own.
+  // The immediate is already in ex0_q.v2: use_imm = 0
   (* keep_hierarchy = "yes" *)
   int_alu #(.FAST_BR(1'b1)) u_alu0 (
     .op(ex0_q.u.op), .width(ex0_q.u.width),
@@ -1766,7 +1764,7 @@ module ooo_backend #(
   );
 
   // Branch Resolution & Misprediction Check on Port 0
-  // Pre-compare taken target & fold 4x REP JLT4 zero-exit into br_take_tgt -> 1-LUT3 redirect_pc_q!
+  // Both addresses are ready before the direction is known. The branch JLT4 leaves the 4x loop of a REP for single iterations; with none to go (rep_jlt4_zero) it goes on behind the instruction
   wire tkn_tgt_ok     = (ex0_q.u.pred_target == alu0_br_tgt);
   wire rep_jlt4_zero  = (ex0_q.u.op == UOP_JCC) && ex0_q.u.has_base &&
                         (ex0_q.u.cc == 4'd2) && (ex0_a[1:0] == 2'd0);
@@ -1826,7 +1824,7 @@ module ooo_backend #(
   logic [5:0]  alu1_nflg;
   logic        alu1_br_tkn_nc;
 
-  // Pre-muxed immediate into ex1_q.v2 in IS/RR -> pass use_imm=0 to cut 2 LUTs on u_alu1!
+  // The immediate is already in ex1_q.v2
   int_alu u_alu1 (
     .op(ex1_q.u.op), .width(ex1_q.u.width),
     .src1_full(ex1_a), .src2_full(ex1_b),
@@ -1870,7 +1868,7 @@ module ooo_backend #(
   assign muldiv_req_src2         = ex1_b;
   assign muldiv_req_old_flags    = ex1_flg;
 
-  // Port 4: ALU2 (3rd parallel 1-cycle Integer ALU! Pre-muxed use_imm in ex2_q.v2 -> use_imm=0!)
+  // Port 4: ALU2 (the immediate is already in ex2_q.v2)
   wire [31:0] ex2_a   = sel_byp_int(ex2_q.byp1, ex2_q.v1);
   wire [31:0] ex2_b   = sel_byp_int(ex2_q.byp2, ex2_q.v2);
   wire [5:0]  ex2_flg = {sel_byp_flg(ex2_q.bypf, ex2_q.vflg), sel_byp_cf(ex2_q.bypc, ex2_q.vcf)};
@@ -1891,7 +1889,7 @@ module ooo_backend #(
     .br_taken(alu2_br_tkn_nc), .br_target(alu2_br_tgt_nc)
   );
 
-  // v6.4: UOP_FP_FNSTCW sub-reads on ALU2: cc=0 FPCW, 1 Sreg.sel, 2 PUSHF/D EFLAGS, 3 RDTSC lo, 4 RDTSC hi
+  // UOP_FP_FNSTCW reads by cc: 0 FPCW, 1 Sreg selector, 2 EFLAGS (PUSHF/D), 3 TSC low, 4 TSC high
   wire [15:0] ex2_sreg_sel = ex2_segr_q.sel;
   wire [31:0] ex2_sreg_val = (ex2_q.u.width == W16) ? {ex2_a[31:16], ex2_sreg_sel} : {16'd0, ex2_sreg_sel};
   wire [31:0] ex2_pushf_v  = {10'd0, sys_eflags_in[21:18], 2'b00, 1'b0, sys_eflags_in[14:12],
@@ -1927,7 +1925,7 @@ module ooo_backend #(
     end
   end
 
-  // Port 2A: Load AGU -> LSU (C4C: 3:2 CSA cuts 1 full 32-bit CARRY8 chain -> -0.50 ns!)
+  // Port 2A: address of loads. A 3:2 carry-save adder in front of one carry chain
   wire [31:0] exm_ld_a       = sel_byp_int(exm_ld_q.byp1, exm_ld_q.v1);
   wire [31:0] exm_ld_b       = sel_byp_int(exm_ld_q.byp2, exm_ld_q.v2);
   wire [31:0] agu_ld_base_w  = exm_ld_q.u.has_base ? exm_ld_a : 32'd0;
@@ -1945,7 +1943,7 @@ module ooo_backend #(
   wire [16:0] agu_ld_lo16_s  = {1'b0, agu_ld_ea_w[15:0]} + {1'b0, exm_ld_sbase_q[15:0]};
   wire [31:0] agu_ld_lin16_w = {agu_ld_lo16_s[16] ? exm_ld_sbase_hi_p1_q : exm_ld_sbase_q[31:16], agu_ld_lo16_s[15:0]};
   wire [31:0] agu_ld_p16_16w = {16'd0, agu_ld_ea_w[15:0]} + exm_ld_sbase_p16_q;
-  // Parallel Load AGU Segment Limit Check (0 extra LUTs on agu_ld_addr!)
+  // Segment limit check of the load, beside the address
   wire [31:0] agu_ld_off_s   = agu_ld_base_w ^ agu_ld_idx_w ^ exm_ld_raw_imm_q;
   wire [31:0] agu_ld_off_c   = {(agu_ld_base_w[30:0] & agu_ld_idx_w[30:0]) |
                                 (agu_ld_base_w[30:0] & exm_ld_raw_imm_q[30:0]) |
@@ -1961,7 +1959,7 @@ module ooo_backend #(
   wire [27:0] agu_ld_p16_eff  = exm_ld_q.u.addr16 ? agu_ld_p16_16w[31:4] : agu_ld_p16_w[31:4];
   wire        agu_ld_cross    = pg_en && (agu_ld_lin_w[11:4] == 8'hFF) &&
                                 ({1'b0, agu_ld_lin_w[3:0]} + {1'b0, exm_ld_len_m1_q} >= 5'h10);
-  // Parallel 8-bit page-offset increment + pre-computed mmu_d_ld_pfn_p1 -> ZERO post-TLB CARRY8!
+  // Page offset + 16 and the next page number are computed beside the address: no carry chain behind the TLB
   wire [8:0]  agu_ld_off_p1   = {1'b0, agu_ld_lin_w[11:4]} + 9'd1;
   assign mmu_d_ld_vaddr       = agu_ld_lin_w;
   assign mmu_d_ld_cross       = agu_ld_cross;
@@ -1978,8 +1976,8 @@ module ooo_backend #(
   assign agu_ld_pfn1       = pg_en ? (agu_ld_cross ? mmu_d_ld_pfn1 : mmu_d_ld_pfn_p1)
                                    : (agu_ld_lin_w[31:12] + 20'd1);
 
-  // Port 2B: Store AGU + Data -> LSU (runs in parallel with Load AGU + pre-added sbase_hi_p1!)
-  // Supports 1-uop scaled-index stores [idx*scale + disp] when !has_base && has_idx!
+  // Port 2B: address and data of stores (beside the loads)
+  // [idx*scale + disp] without a base is possible, too
   wire [31:0] exm_st_a       = sel_byp_int(exm_st_q.byp1, exm_st_q.v1);
   wire [31:0] exm_st_b       = sel_byp_int(exm_st_q.byp2, exm_st_q.v2);
   wire [31:0] agu_st_base_w  = exm_st_q.u.has_base ? exm_st_a :
@@ -1989,7 +1987,7 @@ module ooo_backend #(
   wire [16:0] agu_st_lo16_s  = {1'b0, agu_st_ea_w[15:0]} + {1'b0, exm_st_sbase_q[15:0]};
   wire [31:0] agu_st_lin16_w = {agu_st_lo16_s[16] ? exm_st_sbase_hi_p1_q : exm_st_sbase_q[31:16], agu_st_lo16_s[15:0]};
   wire [31:0] agu_st_p3_16w  = {16'd0, agu_st_ea_w[15:0]} + exm_st_sbase_p3_q;
-  // Parallel Store AGU Segment Limit Check (0 extra LUTs on agu_st_addr!)
+  // Segment limit check of the store, beside the address
   wire [31:0] agu_st_off_raw = agu_st_base_w + exm_st_raw_imm_q;
   wire [31:0] agu_st_eff_off = exm_st_q.u.addr16 ? {16'd0, agu_st_off_raw[15:0]} : agu_st_off_raw;
   wire [32:0] agu_st_end_off = {1'b0, agu_st_eff_off} + {29'd0, exm_st_len_m1_q};
@@ -2001,8 +1999,8 @@ module ooo_backend #(
   wire [31:0] agu_st_p3_eff   = exm_st_q.u.addr16 ? agu_st_p3_16w  : agu_st_p3_w;
   wire        agu_st_cross    = pg_en && (agu_st_lin_w[11:4] == 8'hFF) &&
                                 ({1'b0, agu_st_lin_w[3:0]} + {1'b0, exm_st_len_m1_q} >= 5'h10);
-  // Last byte of the store's container: address + 3, + 7 for 64 bits. Page offset and page number by themselves: ZERO post-TLB CARRY8! (Without paging: 64 bits
-  // take the same way, with the number of the next page that is made for the second page anyway.)
+  // Last byte of the store's container: address + 3, + 7 for 64 bits. Page offset and page number by themselves: no carry chain behind the TLB. (Without
+  // paging, 64 bits take the same way, with the number of the next page that is made for the second page anyway.)
   wire        agu_st_w64      = (exm_st_q.u.width == W64);
   wire [12:0] agu_st_off_px   = {1'b0, agu_st_lin_w[11:0]} + {10'd0, agu_st_w64, 2'd3};
   wire [19:0] agu_st_pg_p1    = agu_st_lin_w[31:12] + 20'd1;
@@ -2086,7 +2084,7 @@ module ooo_backend #(
   assign fpu1_req_bypb         = exf1_q.bypb;
 
   // --------------------------------------------------------------------------
-  // 7. ROB-Head FU_SYS 2-Stage Pipelined Execution (breaks rob_head->int_prf->io->aux_q!)
+  // 7. Operations at the ROB Head (two stages: sys_q, then the operation)
   // --------------------------------------------------------------------------
   typedef struct packed {
     logic                 valid;
@@ -2114,7 +2112,7 @@ module ooo_backend #(
   wire   rob_h0_exc      = rob_exc_v[rob_head[ROB_BITS-1:0]];
   assign dbg_rob_cnt     = rob_cnt;
 
-  // Multi-uop Atomic Commit Forward Scanner (pure FF scan up to 16 uops; 0 path when sys_mode == 0!)
+  // Look at the micro-ops of the instruction at the head, up to 16 of them: are all done, is there a fault, is there a system operation (only in sys_mode)
   logic                scan_ok_c, scan_sys_pre_c, scan_exc_c, scan_undone_v_c;
   logic [1:0]          scan_exc_code_c;
   logic [ROB_BITS-1:0] scan_exc_rob_c, scan_undone_idx_c;
@@ -2146,7 +2144,7 @@ module ooo_backend #(
               scan_ok_c = 1'b1;
               stop      = 1'b1;
             end else if (j == 15) begin
-              // Fallback for >16 uop ENTER with deep nesting: allow forward progress once first 16 are clean
+              // More than 16 micro-ops: go on when the first 16 are done and without a fault
               scan_ok_c = 1'b1;
               stop      = 1'b1;
             end
@@ -2180,7 +2178,7 @@ module ooo_backend #(
   end
   wire fin_h0_ok = fin_q[rob_head[ROB_BITS-1:0]] && !mem_viol_valid && !mem_viol_pend_q;
 
-  // ROB-Head u_sys & u_mmu Launch Conditions (strictly after pure-FF quiesce, ex0/ld/st, ret_q, SQ, L1D, MMIO, aux_q!)
+  // Start of the system unit or of a page walk: only when nothing is in flight any more (pipes, retirement, store queue, L1D, devices, aux queue)
   wire sys_u_in_flight = sys_u_active_q || sys_u_req_v_q || sys_unit_busy || sys_unit_done;
   wire [1:0]          eff_exc_code    = rob_h0_exc ? rob_exc_code[rob_head[ROB_BITS-1:0]] : scan_exc_code_q;
   wire [ROB_BITS-1:0] eff_exc_rob     = rob_h0_exc ? rob_head[ROB_BITS-1:0]               : scan_exc_rob_q;
@@ -2194,9 +2192,8 @@ module ooo_backend #(
   wire rob_h0_seg_slow = (rob_h0.op == UOP_SEGLD) && (rob_h0_done ? seg_stale : rob_sys_v[rob_head[ROB_BITS-1:0]]);
   wire sys_h0_committed_se = (rob_cnt != '0) && rob_h0_valid && rob_h0_done &&
                              rob_sys_v[rob_head[ROB_BITS-1:0]];
-  // Pure-FF quiesce stage: freeze all 7 IQs + dispatch via sys_quiesce_q BEFORE launching u_sys/u_mmu!
-  // Cuts the 40-level u_alu0/br_taken -> pipe_freeze_sys -> ex0_q path down to 1 LUT AND guarantees
-  // ex0_q/exm_ld_q/exm_st_q drain completely (so br_res_c.valid == 0) before u_sys/u_mmu starts!
+  // Before the start all issue queues and the dispatch stand still for a clock (sys_quiesce_q). So ex0_q, exm_ld_q and exm_st_q are empty when
+  // the system unit starts, and there is no path from a branch in ALU0 to the enables of the pipes
   wire sys_u_want_quiesce = !halted && !do_flush && !init_we && !(dbg_step_mode && step_done_q) &&
                             (smc_st == SMC_IDLE) && !sys_u_in_flight &&
                             !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !mmu_if_pf_pulse &&
@@ -2205,7 +2202,7 @@ module ooo_backend #(
                              (sys_mode && (rob_h0_exc || scan_exc_q) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) ||
                              (sys_mode && !rob_h0_done && (rob_h0.op == UOP_FAULT) && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))) ||
                              (((rob_h0.is_sys && !rob_h0_done && sys_h0_is_u_sys) || rob_h0_seg_slow) && sys_h0_srdy && !(dbg_step_mode && (rob_h0.pc != init_entry_pc))));
-  // v6.3: Deferred mem_viol — check if at least 1 complete x86 instruction is strictly older than mem_viol_rob_q!
+  // A memory order violation waits while a complete instruction is older than the load
   logic mv_has_older_insn;
   always_comb begin
     logic [ROB_BITS-1:0] mv_age;
@@ -2256,8 +2253,8 @@ module ooo_backend #(
   wire sys_u_launch_any   = sys_u_launch_intr || sys_u_launch_exc || sys_u_launch_fault || sys_u_launch_op;
   wire pipe_freeze_sys    = sys_quiesce_q || sys_u_in_flight || mmu_dw_req_q || mmu_dw_busy || mmu_dw_done;
   wire mmio_h0_undone     = (rob_cnt != '0) && rob_valid_v[rob_head[ROB_BITS-1:0]] && !rob_done_v[rob_head[ROB_BITS-1:0]];
-  // Registered mmio_rob_head_q / mmio_rob_head_v_q cuts the cross-Pblock u_be/u_sys -> u_lsu MMIO path!
-  // Requiring sq_empty && !l1d_busy_in && !mmio_ext_block && (ret_cnt==0) prevents SMC/DMA/sys overlap!
+  // Device accesses of the load/store unit: the instruction at the head may do its access. Registered (the way to u_lsu is long). An empty store
+  // queue and an idle L1D are required, so that stores, DMA and the system unit cannot overlap with it
   wire [ROB_BITS-1:0] mmio_rob_head_c   = (!sys_mode || mmio_h0_undone) ? rob_head[ROB_BITS-1:0] : scan_undone_idx_q;
   wire                mmio_rob_head_v_c = !ss_block && sq_empty && !l1d_busy_in && !mmio_ext_block && (ret_cnt == 2'd0) &&
                             !do_flush && !init_we && (smc_st == SMC_IDLE) &&
@@ -2294,7 +2291,7 @@ module ooo_backend #(
   wire [31:0] sys_io_in_masked = (sys_u_width_q == W8)  ? {sys_io_in_hi[31:8],  sys_io_in_data[7:0]} :
                                  (sys_u_width_q == W16) ? {sys_io_in_hi[31:16], sys_io_in_data[15:0]} : sys_io_in_data;
 
-  // Stage 1: Launch fast ROB-head FU_SYS op (CLD/STD, and !sys_mode IN/OUT/HLT/FAULT) into pure-FF sys_q
+  // Stage 1: CLD/STD (and without sys_mode IN/OUT/HLT/FAULT) go into sys_q
   always_comb begin
     sys_launch = 1'b0;
     if (!halted && !do_flush && !init_we && (smc_st == SMC_IDLE) && !(dbg_step_mode && step_done_q) &&
@@ -2317,7 +2314,7 @@ module ooo_backend #(
     end
   end
 
-  // Stage 2: Execute fast FU_SYS purely from FF sys_q (separate IO cmd from io_rdata -> no UNOPTFLAT!)
+  // Stage 2: they are executed from sys_q
   always_comb begin
     sys_fire     = 1'b0;
     sys_flush    = 1'b0;
@@ -2351,9 +2348,9 @@ module ooo_backend #(
     end
   end
 
-  // Precise ROB-head Memory Ordering Violation / u_sys / Init Flush (reuses Commit RAT rollback!)
-  // Do NOT gate on !rob_h0.is_fused (causes 3-way circular deadlock with intr_rdy + mem_viol_pend_q!);
-  // instead guard !sys_h0_committed_se so committed I/O side effects retire before flushing!
+  // Flush of everything from the ROB head: memory order violation, system unit, new state. The commit map restores the rename state.
+  // Not gated with !rob_h0.is_fused (that was a deadlock with intr_rdy and mem_viol_pend_q); sys_h0_committed_se lets an operation retire
+  // first that has changed a device already
   wire mem_viol_flush_fire  = !halted && !do_flush && !init_we && (smc_st == SMC_IDLE) && !ss_block &&
                               !sys_u_active_q && !sys_u_req_v_q && !sys_unit_busy && !sys_unit_done &&
                               !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done &&
@@ -2363,7 +2360,7 @@ module ooo_backend #(
   wire ssb_flush_fire       = ssb_pend_q && ssb_rdy_q && !halted && !do_flush && !init_we && !ret_q[0].valid && !ret_q[1].valid && !ret_q[2].valid;
   wire full_arch_flush_fire = smc_flush_fire || mem_viol_flush_fire || mmu_retry_flush || sys_u_flush_fire || ssb_flush_fire || init_we;
 
-  // Next cycle's flush range from pure FFs (rob_head, sys_q.rob_idx, ex0_q.u.rob_idx)
+  // Range of the flush for the next clock
   flush_rng_t next_flush_rng_c;
   always_comb begin
     next_flush_rng_c.all = full_arch_flush_fire;
@@ -2372,7 +2369,7 @@ module ooo_backend #(
     next_flush_rng_c.wr  = (next_flush_rng_c.br >= next_flush_rng_c.hd);
   end
 
-  // Unified Flush Signal (100% 0-LUT pure FFs: do_flush_q, redirect_valid_q, lsu_flush_q, flush_mask_q!)
+  // Is there a flush in the next clock (all that uses it is registered: do_flush_q, redirect_valid_q, lsu_flush_q)
   wire next_do_flush_c = full_arch_flush_fire ||
                          ((smc_st == SMC_IDLE) && !sys_u_in_flight && !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done &&
                           ((sys_fire && sys_flush) ||
@@ -2463,10 +2460,10 @@ module ooo_backend #(
     else           return 4'b0000;
   endfunction
 
-  // C1 (v6.4): Gate post-select ONLY on sel*_v (completely breaks u_sys/st_q -> ex*_q[v1]/D 23-LL path!)
+  // The late kill (sel*_ok) only gates the valid bit, not the choice of the entry
   wire pipe_issue_en        = !do_flush && !pipe_freeze_sys;
 
-  // Select ready from IQ_ALU0 (3-LUT alternating picker; pure-FF ld_s2_cancel_q stops gen-2 poison!)
+  // IQ_ALU0: the oldest entry that is ready
   logic [7:0] alu0_cand;
   always_comb begin
     for (int i = 0; i < 8; i++) begin
@@ -2496,7 +2493,7 @@ module ooo_backend #(
   assign sel1_v = pk_alu1_v && pipe_issue_en;
   assign sel1_i = pk_alu1_i;
 
-  // Select ready from IQ_ALU2 (3rd parallel 1-cycle Integer ALU + OoO FLDCW/FNSTCW!)
+  // IQ_ALU2
   // (PUSHFD behind an older CLI, STI or POPF (is_div here) waits for the head of the ROB. Compared one clock ahead, in alu2_head_q: once at the head, it stays
   // there until it has been executed; it issues a clock later than it could.)
   logic [7:0] alu2_cand, alu2_head_q;
@@ -2516,7 +2513,7 @@ module ooo_backend #(
   assign sel2_v = pk_alu2_v && pipe_issue_en;
   assign sel2_i = pk_alu2_i;
 
-  // Select ready from IQ_LD / IQ_ST (oldest-first age matrix)
+  // IQ_LD / IQ_ST
   logic [7:0] ld_cand, st_cand;
   always_comb begin
     for (int i = 0; i < 8; i++) begin
@@ -2531,7 +2528,7 @@ module ooo_backend #(
   assign sel_st_v = pk_st_v && pipe_issue_en && !spec_any_active;
   assign sel_st_i = pk_st_i;
 
-  // Select ready from IQ_FP0 & IQ_FP1 (oldest-first age matrix, 4 entries each)
+  // IQ_FP0 and IQ_FP1
   logic [IQ_FP_SZ-1:0] fp0_cand, fp1_cand;
   always_comb begin
     for (int i = 0; i < IQ_FP_SZ; i++) begin
@@ -2702,7 +2699,7 @@ module ooo_backend #(
   end
 `endif
 
-  // Post-select end-of-cycle ld_s1_cancel kill (ONLY gates valid & IQ clear; wake0/1/2 100% decoupled!)
+  // A load that misses (ld_s1_cancel) only takes away the valid bit; the wake-ups do not depend on it
   wire sel0_is_spec = iq_alu0[sel0_i].spec1 || iq_alu0[sel0_i].spec2;
   wire sel1_is_spec = iq_alu1[sel1_i].spec1 || iq_alu1[sel1_i].spec2;
   wire sel2_is_spec = iq_alu2[sel2_i].spec1 || iq_alu2[sel2_i].spec2;
@@ -2713,8 +2710,8 @@ module ooo_backend #(
   wire sel_st_ok    = sel_st_v && !(ld_s1_cancel && (iq_st[sel_st_i].spec1 || iq_st[sel_st_i].spec2));
   wire self0_ok     = self0_v  && !(ld_s1_cancel && iq_fp0[self0_i].spec_int);
 
-  // Full 1-cycle back-to-back wakeup from ALL 3 ALUs (100% decoupled from late u_l1d/ld_s1_cancel!)
-  // Gen-1 spec ALU ops mark woken consumers with 1-bit g2_* (cancelled next cycle by pure-FF ld_s2_cancel_q!)
+  // Wake-up for the next clock from the three ALUs. Consumers of an operation that itself waits for a load are marked (g2_*); ld_s2_cancel_q
+  // takes that back in the next clock
   assign wake0_v      = sel0_v;
   assign wake0_prd    = pl_alu0.prd;
   assign wake0_prd_en = sel0_v && pl_alu0.prd_en;
@@ -2784,7 +2781,7 @@ module ooo_backend #(
            (wake2_cf_en && sel2_is_spec && (wake2_cf == p));
   endfunction
 
-  // Fast FF-only readiness for DISPATCH (completely breaks sel0/1/2 & ld_s1 -> disp -> IQ paths!)
+  // Ready or not at the dispatch, from flip-flops only
   function automatic logic int_is_ready_disp(input logic [PRF_BITS-1:0] p);
     return int_spec_ready[p] ||
            (w2_en && (ld_int_wb.prd == p)) ||
@@ -2886,7 +2883,7 @@ module ooo_backend #(
   endfunction
 
   // --------------------------------------------------------------------------
-  // 9. Free-Slot Counters & 3-Slot Finders for Split IQs (C12: 2-LUT popcount + parallel lsb8/msb8!)
+  // 9. Free Entries of the Issue Queues: number and the first three
   // --------------------------------------------------------------------------
   logic [3:0] iq0_free, iq1_free, iq2_free, iql_free, iqs_free;
   logic [3:0] iqf0_free, iqf1_free;
@@ -2957,9 +2954,9 @@ module ooo_backend #(
   end
 
   // --------------------------------------------------------------------------
-  // 10. 100% Parallel-Prefix 3-Wide Rename & Dispatch Stage (~8-11 LUT lvls!)
-  //   - Resource checks (lane_ok[0..2]) run in parallel via unconditional prefix sums
-  //   - Unconditional RAT rename & FF-RAT readiness run in parallel with lane_ok!
+  // 10. Rename & Dispatch (3 lanes)
+  //   - Resources: the sums over the lanes are formed without looking at whether a lane is accepted
+  //   - The renaming and the look at the ready tables run beside that; lane_ok only selects at the end
   // --------------------------------------------------------------------------
   logic [1:0]  disp_cnt;
   (* keep = "true" *) logic [2:0]  disp_accept;
@@ -2973,12 +2970,12 @@ module ooo_backend #(
   logic [FPCC_BITS-1:0] disp_old_fpcc [0:2];
   logic [FPCW_BITS-1:0] disp_old_pfpcw[0:2];
   logic                 disp_has_ckpt [0:2];
-  // Parallel operand readiness (computed directly from FF RATs + RAW check!)
+  // Which operands are ready (from the tables, and whether an older lane of the group writes them)
   logic [2:0]           disp_r1_ok, disp_r2_ok, disp_rflg_ok, disp_rcf_ok, disp_rcw_ok;
   logic [2:0]           disp_s1_spec, disp_s2_spec;
   logic [2:0]           disp_rfa_ok, disp_rfb_ok, disp_rcc_ok;
 
-  // Post-rename speculative state outputs (selected cleanly by disp_cnt)
+  // Rename state after this group (chosen by disp_cnt)
   logic [PRF_BITS-1:0]  n_int_rat   [0:ARCH_REGS-1];
   logic [FLG_BITS-1:0]  n_flg_rat;
   logic [CF_BITS-1:0]   n_cf_rat;
@@ -2994,17 +2991,17 @@ module ooo_backend #(
   logic [FPCC_BITS:0]   n_fpcc_fl_head;
   logic [FPCW_BITS:0]   n_fpcw_fl_head;
 
-  // Checkpoint snapshot captured at the single branch/CLD/STD in this cycle
+  // Checkpoint for the branch, CLD or STD in this group (not more than one)
   logic                 disp_ckpt_we;
   logic [CKPT_BITS-1:0] disp_ckpt_id;
   ckpt_t                disp_ckpt_val;
 
   logic alu_bal_tog;
   logic [3:0] mul_hold_q;   // >0: multiplies are (or were just) waiting in IQ_ALU1, the only queue that can issue them
-  // Pure-FF 3-way ALU load-balancing (cuts iq1_free/iq2_free -> p_route -> disp_accept by 6 LUTs!)
+  // Which ALU queue the lanes take, from flip-flops (decided a clock earlier, see the least-loaded-first choice below)
   logic [2:0] alu_r0_q, alu_r1_q, alu_r2_q;
 
-  // Step 10a: Per-lane static decode & unconditional prefix sums (parallel!)
+  // Step 10a: decoding for each lane, sums over the lanes
   logic [2:0] p_seg;            // segment load
   logic [2:0] p_fcw;            // FLDCW
   logic [2:0] p_cpy;            // copy of an FP register: writes the map (p_fpdst) but takes none (p_fprd)
@@ -3186,7 +3183,7 @@ module ooo_backend #(
   end
 `endif
 
-  // Compact clamped free counts — C6: ROB & all 6 FL counts are PURE FFs!
+  // Free entries, clamped (those of the ROB and of the registers come from flip-flops)
   wire [2:0] rob_cap    = rob_cap_q;
   wire [2:0] ifl_cap    = ifl_cap_q;
   wire [1:0] ffl_cap    = ffl_cap_q;
@@ -3252,7 +3249,7 @@ module ooo_backend #(
                     : uq_meta_in[k].qtype[2:0];
     end
 
-    // Unconditional parallel prefix sums across k=0,1,2
+    // Sums over the lanes 0..k
     pre_prd[0]  = 2'd0; cum_prd[0]  = {1'b0, p_prd[0]};
     pre_prd[1]  = cum_prd[0]; cum_prd[1] = cum_prd[0] + {1'b0, p_prd[1]};
     pre_prd[2]  = cum_prd[1]; cum_prd[2] = cum_prd[1] + {1'b0, p_prd[2]};
@@ -3316,7 +3313,7 @@ module ooo_backend #(
     cum_iqf1[2] = cum_iqf1[1] + {1'b0, (p_route[2] == 3'd7)};
 
     for (int k = 0; k < 3; k++) begin
-      // Explicit balanced 2-level LUT6 tree (keep=true prevents -no_timing_driven serial chaining!)
+      // Three groups by hand (keep): the synthesis makes a serial chain of it otherwise
       ok_g0_v[k] = p_val[k] &&
                    (3'(k)        <  rob_cap)    &&
                    ({1'b0, cum_prd[k]} <= ifl_cap) &&
@@ -3339,7 +3336,7 @@ module ooo_backend #(
       lane_ok[k] = ok_g0_v[k] && ok_g1_v[k] && ok_g2_v[k];
     end
 
-    // Full 3-wide dispatch RIGHT THROUGH branches, FLDCW, AND 3-wide x87 stack mutations (flat 1-LUT!)
+    // Three micro-ops a clock, also behind a branch or FLDCW. Only the second checkpoint in a group ends it
     disp_accept[0] = !do_flush && !pipe_freeze_sys && (smc_st == SMC_IDLE) && !halted && lane_ok[0];
     disp_accept[1] = !do_flush && !pipe_freeze_sys && (smc_st == SMC_IDLE) && !halted && lane_ok[0] && lane_ok[1] &&
                      !(p_ckpt[0] && p_ckpt[1]);
@@ -3348,7 +3345,7 @@ module ooo_backend #(
     disp_cnt       = disp_accept[2] ? 2'd3 : disp_accept[1] ? 2'd2 : disp_accept[0] ? 2'd1 : 2'd0;
   end
 
-  // Step 10b: Full 3-Wide Parallel Int + x87 FP Rename!
+  // Step 10b: renaming of the integer and FP registers
   always_comb begin
     logic [PRF_BITS-1:0]  alloc_prd   [0:2];
     logic [FLG_BITS-1:0]  alloc_flg   [0:2];
@@ -3389,7 +3386,7 @@ module ooo_backend #(
     raw1 = 1'b0; raw2 = 1'b0; raw_flg = 1'b0; raw_cf = 1'b0; raw_fpcc = 1'b0; raw_fpcw = 1'b0; rd_seg = 1'b0;
     r_base1 = '0; r_base2 = '0; r_base_d = '0;
 
-    // C7: Pre-read free-list allocations from 4-bank head windows (16:1+4:1 instead of 6x 64:1 muxes!)
+    // The next free registers were read ahead (free_ring)
     for (int k = 0; k < 3; k++) begin
       alloc_prd[k]  = int_fl_win[pre_prd[k]];
       alloc_flg[k]  = flg_fl_win[pre_flg[k]];
@@ -3409,7 +3406,7 @@ module ooo_backend #(
                   (p_fpdst[1] && !uq_in[1].fp_dst_tmp && (uq_in[1].fp_dst_st == uq_in[2].fp_src2_st)) ? new_fprd[1] :
                   (p_fpdst[0] && !uq_in[0].fp_dst_tmp && (uq_in[0].fp_dst_st == uq_in[2].fp_src2_st)) ? new_fprd[0] : fp_rat[{1'b0, uq_in[2].fp_src2_st}];
 
-    // Compute flat post-lane snapshots for int_rat, flg_rat, cf_rat, fpcc_rat, fpcw_rat
+    // State after each lane, for int_rat, flg_rat, cf_rat, fpcc_rat, fpcw_rat
     for (int r = 0; r < ARCH_REGS; r++) begin
       snap_int_rat[0][r] = (p_prd[0]  && (4'(r) == uq_in[0].rd)) ? alloc_prd[0]  : int_rat[r];
       snap_int_rat[1][r] = (p_prd[1]  && (4'(r) == uq_in[1].rd)) ? alloc_prd[1]  : snap_int_rat[0][r];
@@ -3431,15 +3428,15 @@ module ooo_backend #(
       for (int s = 0; s < 5; s++)
         snap_seg_rat[k][s] = (p_seg[k] && (seg_slot(uq_in[k].seg_id) == 3'(s))) ? alloc_fpcw : seg_rat[s];
 
-    // Initialize rolling 9-entry x87 FP RAT, parallel 9-bit readiness & 3-bit fp_top!
-    // Pre-reading fp_ready[fp_rat[r]] breaks the 17-level fp_fl -> cur_fp_rat -> fp_ready path!
+    // The FP map, the ready bits behind it and fp_top go through the lanes, because every x87 instruction can move the stack.
+    // fp_ready is read for all 9 registers first: that is shorter than reading it behind the chain
     for (int r = 0; r < ARCH_FPREGS; r++) begin
       cur_fp_rat[r] = fp_rat[r];
       cur_fp_rdy[r] = fp_ready[fp_rat[r]];
     end
     cur_fp_top = fp_top;
 
-    // Rename all 3 lanes (Int + full 3-wide x87 stack push/pop/FXCH!)
+    // The three lanes
     for (int k = 0; k < 3; k++) begin
       du       = uq_in[k];
       this_rob = ROB_BITS'(rob_tail + (ROB_BITS+1)'(k));
@@ -3484,7 +3481,7 @@ module ooo_backend #(
       ru.pc           = du.pc;
       ru.next_pc      = du.next_pc;
 
-      // Flat 1-level FF int_rat read + direct 2-way RAW override!
+      // Integer sources: map, or the destination of an older lane
       r_base1   = int_rat[du.rs1];
       r_base2   = int_rat[du.rs2];
       r_base_d  = int_rat[du.rd];
@@ -3528,7 +3525,7 @@ module ooo_backend #(
 
       if (rd_seg) ru.pfpcw_src = seg_prn(du.seg_id);     // no producer in the same group: a segment load ends its group
 
-      // 3-Wide Rolling x87 FP Source Read + Stack Mutation (FXCH / Push / Pop / Dst!)
+      // FP sources, then what the instruction does to the stack (FXCH, push, pop, destination)
       is_mmx         = (du.fp_pop == 2'd3);              // MMX: absolute register numbers, TOP := 0
       map_top        = is_mmx ? 3'd0 : cur_fp_top;
       fp_s1_a        = du.fp_src1_tmp ? 4'd8 : {1'b0, (map_top + du.fp_src1_st)};
@@ -3547,7 +3544,7 @@ module ooo_backend #(
 
       disp_old_fprd[k] = p_fpdst[k] ? cur_fp_rat[fp_d_a] : '0;
 
-      // Apply lane k's x87 stack mutation onto rolling cur_fp_rat / cur_fp_rdy / cur_fp_top
+      // The stack after lane k
       if (du.fp_xchg) begin
         s0_a             = {1'b0, cur_fp_top};
         si_a             = {1'b0, (cur_fp_top + du.fp_src2_st)};
@@ -3567,7 +3564,7 @@ module ooo_backend #(
       for (int r = 0; r < ARCH_FPREGS; r++) snap_fp_rat[k][r] = cur_fp_rat[r];
       snap_fp_top[k] = cur_fp_top;
 
-      // Parallel readiness for Int / Flags / FPCC (FP readiness already computed via cur_fp_rdy!)
+      // Ready bits for integer, flags, FPCC (those of FP come from cur_fp_rdy)
       raw1 = ((k >= 1) &&  (p_prd[0] && (uq_in[0].rd == du.rs1))) ||
              ((k == 2) &&  (p_prd[1] && (uq_in[1].rd == du.rs1)));
       raw2 = ((k >= 1) &&  (p_prd[0] && (uq_in[0].rd == du.rs2))) ||
@@ -3599,7 +3596,7 @@ module ooo_backend #(
       if (p_fpcc[k]) begin ru.fpcc_dst  = alloc_fpcc[k]; ru.fp_writes_cc = 1'b1; end
       if (p_fpcw[k]) begin ru.pfpcw_dst = alloc_fpcw;                            end
 
-      // LSU LQ/SQ indices directly from parallel pre_ld / pre_st!
+      // Places in the load and store queues
       ru.lq_idx = LQ_BITS'(cur_lq_tail + LQ_PB'(pre_ld[k]));
       ru.sq_idx = SQ_BITS'(cur_sq_tail + (SQ_BITS+1)'(pre_st[k]));
       ru.seg_id = du.seg_id;
@@ -3609,7 +3606,7 @@ module ooo_backend #(
       disp_route[k]    = p_route[k];
       disp_has_ckpt[k] = p_ckpt[k];
 
-      // Pre-pack cold ROB info struct for 4-bank 1R1W LUTRAM write
+      // What the ROB keeps of the micro-op
       disp_rob_info[k] = '{
         is_last_uop: du.is_last_uop, is_fused: (du.is_fused || du.is_pred),
         is_ld: (du.fu == FU_LD), is_st: (du.fu == FU_ST) && (du.cc != 4'd15),
@@ -3631,7 +3628,7 @@ module ooo_backend #(
         pc: du.pc, next_pc: du.next_pc
       };
 
-      // Checkpoint snapshot (exact post-lane Int + x87 FP RAT/top/free-list!)
+      // Checkpoint behind this lane
       snap_ckpt[k]              = '0;
       snap_ckpt[k].valid        = 1'b1;
       snap_ckpt[k].rob_idx      = this_rob;
@@ -3654,7 +3651,7 @@ module ooo_backend #(
       snap_ckpt[k].lq_tail      = cur_lq_tail  + LQ_PB'(cum_ld[k]);
       snap_ckpt[k].sq_tail      = cur_sq_tail  + (SQ_BITS+1)'(cum_st[k]);
 
-      // Drive LSU alloc ports (gated cleanly by disp_accept[k])
+      // Allocation in the load/store unit
       alloc_ld_en[k]      = disp_accept[k] && p_ld[k];
       alloc_ld_rob[k]     = this_rob;
       alloc_ld_pc_hash[k] = du.pc[7:0] ^ du.pc[15:8] ^ {du.pc[19:16], 4'd0};
@@ -3670,7 +3667,7 @@ module ooo_backend #(
       alloc_st_w[k]       = du.width;
     end
 
-    // Select final post-dispatch Int / Flg / CF / FP / FPCC / FPCW RAT & Free List heads by disp_cnt!
+    // Rename state after the accepted lanes
     if (disp_cnt == 2'd3) begin
       for (int r = 0; r < ARCH_REGS; r++)   n_int_rat[r] = snap_int_rat[2][r];
       for (int r = 0; r < ARCH_FPREGS; r++) n_fp_rat[r]  = snap_fp_rat[2][r];
@@ -3718,7 +3715,7 @@ module ooo_backend #(
       n_fpcw_fl_head = fpcw_fl_head + (FPCW_BITS+1)'(cum_fpcw[0]);
     end
 
-    // At most 1 checkpoint (always the last accepted lane!)
+    // Not more than one checkpoint in a group (always in the last accepted lane)
     disp_ckpt_id    = ckpt_free_id;
     disp_ckpt_we    = (disp_accept[0] && p_ckpt[0]) ||
                       (disp_accept[1] && p_ckpt[1]) ||
@@ -3789,7 +3786,7 @@ module ooo_backend #(
   end
 
   // --------------------------------------------------------------------------
-  // 11. 3-Wide In-Order ROB Retirement Logic (with Exact Instruction-Boundary SMC!)
+  // 11. Retirement (3 micro-ops a clock, in order; changed code takes effect at the end of an instruction)
   // --------------------------------------------------------------------------
   logic [1:0]  ret_cnt;
   logic [1:0]  ret_ld_c, ret_st_c;
@@ -3833,7 +3830,7 @@ module ooo_backend #(
     ret_ss_seen_c       = ss_seen_q;
     ret_ss_end_c        = 1'b0;
 
-    // Retire normally, or finish an in-progress multi-uop (or pre-boundary fused) x86 instruction!
+    // Retire, or finish an instruction whose first micro-ops have retired
     if (!halted && !do_flush && !init_we && !(dbg_step_mode && step_done_q) && (smc_st == SMC_IDLE) &&
         !sys_u_active_q && !sys_u_req_v_q && !sys_unit_busy && !sys_unit_done &&
         !mmu_dw_req_q && !mmu_dw_busy && !mmu_dw_done && !ss_block &&
@@ -3866,14 +3863,14 @@ module ooo_backend #(
           ridx    = ROB_BITS'(rob_head + (ROB_BITS+1)'(k));
           re      = ret_info[k];
           if (dbg_step_mode && rob_valid_v[ridx] && (re.pc != init_entry_pc)) begin
-            // Reached the instruction AFTER the single-stepped (or REP-exited) instruction!
+            // The instruction after the one that was stepped (or after a REP that has ended)
             step_hit_next_c = 1'b1;
             cont            = 1'b0;
           end else begin
-            // Pure rob_valid_v && rob_done_v; retire rare FXCH in slot 0 only (saves 2x full aret crossbars!)
+            // Done and without a fault. FXCH only in slot 0, which saves two crossbars of the commit map
             re_done = u_ok[k];
-            // In sys_mode, enforce atomic multi-uop commit: inline 2/3/4-uop fast path (0 dead bubbles on CALL/REP!)
-            // with scan_ok_q / scan_sys_pre_q fallback for >=5-uop instructions.
+            // In sys_mode an instruction retires completely or not at all: up to 4 micro-ops are looked at here, longer ones by the
+            // look-ahead (scan_ok_q, scan_sys_pre_q, fin_h0_ok)
             if (sys_mode && re_done) begin
               if (!cur_mid && !cur_iat && !u_last[k]) begin
                 inline4_ok = 1'b0;
@@ -3909,7 +3906,7 @@ module ooo_backend #(
                   cont            = 1'b0;
                 end else if (hit_smc) begin
                   cur_smc = 1'b0;
-                  cont    = 1'b0; // stop retiring at exact x86 instruction boundary!
+                  cont    = 1'b0; // not beyond the end of this instruction
                   if (re.is_branch) begin
                     ret_smc_defer_inval = 1'b1;
                   end else begin
@@ -3917,7 +3914,7 @@ module ooo_backend #(
                     ret_smc_redir_pc  = re.next_pc;
                   end
                 end else if (ret_ss_seen_c || smc_inval_pend_q || mem_viol_pend_q || mem_viol_valid || (sys_mode && (intr_rdy || tf_arm_q || sys_int_shadow || rob_sys_v[ridx]))) begin
-                  // Reached clean x86 instruction boundary while async SMC, mem-viol, INTR, shadow, or non-flushing FU_SYS retires
+                  // End of an instruction, and something waits for that: changed code, order violation, interrupt, single step, a system operation
                   cont = 1'b0;
                 end
               end else begin
@@ -3942,15 +3939,15 @@ module ooo_backend #(
     dev_rd_q <= !rst && (rio_1x_q || (!(do_flush && flush_rng_q.all) && !ret_insn_fin_c && (dev_ld_go || dev_rd_q)));
   end
 
-  // Shared 3-Port rd_int_prf_c (C3 v6.3: pure-FF ret_q[k].valid select cuts +2.8 ns off rob_head->arch_rf!)
-  // Safe: sys_u_launch_any & sys_launch strictly require !ret_q[0].valid && !ret_q[1].valid!
+  // Three read ports of copy c: retiring results, or the operands of the operation at the ROB head. Those are only used
+  // when nothing retires (sys_u_launch_any and sys_launch require !ret_q[0].valid && !ret_q[1].valid)
   wire [PRF_BITS-1:0] prf_c_r0_p = ret_q[0].valid ? ret_q[0].prd : rob_h0.prs1;
   wire [PRF_BITS-1:0] prf_c_r1_p = ret_q[1].valid ? ret_q[1].prd : rob_h0.prs2;
   wire [31:0]         prf_c_r0_v = rd_int_prf_c(prf_c_r0_p);
   wire [31:0]         prf_c_r1_v = rd_int_prf_c(prf_c_r1_p);
   wire [31:0]         prf_c_r2_v = rd_int_prf_c(ret_q[2].prd);
 
-  // Shared FP PRF Port 0 (u_sys FSAVE/FSTENV mutually exclusive w/ iq_fp0 issue -> 5->4 ports, -600 LUTs!)
+  // The system unit reads the x87 registers through the port of IQ_FP0, which issues nothing meanwhile
   wire [FPRF_BITS-1:0] fp_rd0_p = sys_u_active_q ? aret_fp_rat[{1'b0, sys_fp_ridx}]
                                                  : pl_fp0.fprs1;
   wire [79:0]          fp_rd0_v = rd_fp_prf(fp_rd0_p);
@@ -3959,7 +3956,7 @@ module ooo_backend #(
   assign arch_fp_rdata_c        = fp_rd0_v;
 `endif
 
-  // Dedicated 1W1R Distributed LUTRAM Writes for TLB-Miss Virtual Addresses (from pure-FF agu_*_exc_q!)
+  // Addresses of TLB misses
   always_ff @(posedge clk) begin
     if (agu_ld_exc_v_q && agu_ld_exc_tlb_q && !(do_flush && rob_fl(flush_rng, agu_ld_exc_rob_q)))
       rob_mmu_ld_va[agu_ld_exc_rob_q] <= agu_ld_exc_va_q;
@@ -3999,7 +3996,7 @@ module ooo_backend #(
       alu_r1_q    <= 3'd1;
       alu_r2_q    <= 3'd0;
 
-      // Initialize PRFs & Ready vectors (LVT=5 on 0..7 returns init_esp for r4 / 0 else!)
+      // Start values: the table says 5, which means init_regs_q for the registers 0..7 and 0 for the others
       for (int i = 0; i < PRF_SIZE; i++)  int_prf_lvt[i] <= (i < ARCH_REGS) ? 3'd5 : 3'd0;
       for (int i = 0; i < FLG_SIZE; i++)  flg_prf[i]     <= 5'd0;
       cf_prf <= '0;
@@ -4014,7 +4011,7 @@ module ooo_backend #(
       fpcc_ready     <= {{(FPCC_SIZE-1){1'b0}}, 1'b1};
       fpcw_ready     <= {2'b11, {(FPCW_SIZE-2-CWP_ARCH){1'b0}}, {CWP_ARCH{1'b1}}};
 
-      // Initialize RATs, Architectural Commit RAT, & architectural shadow RF
+      // Rename map, commit map and arch_rf
       for (int r = 0; r < ARCH_REGS; r++) begin
         int_rat[r]      <= PRF_BITS'(r);
         aret_int_rat[r] <= PRF_BITS'(r);
@@ -4286,7 +4283,7 @@ module ooo_backend #(
       end
 
       // ---- A. Latch EX -> WB & Commit Registered WB Ports to PRFs & ROB ----
-      // EX stage latches ONLY into small local wb0_q / wb1_q / wb2_q / br_res_q FFs!
+      // The execution stage only writes wb0_q / wb1_q / wb2_q / br_res_q
       wb0_q            <= (wb0_c.valid && !(do_flush && rob_fl(flush_rng, wb0_c.rob_idx))) ? wb0_c : '0;
       wb1_q            <= (wb1_c.valid && !(do_flush && rob_fl(flush_rng, wb1_c.rob_idx))) ? wb1_c : '0;
       wb2_q            <= (wb2_c.valid && !(do_flush && rob_fl(flush_rng, wb2_c.rob_idx))) ? wb2_c : '0;
@@ -4329,7 +4326,7 @@ module ooo_backend #(
       redirect_rep_bypass_q <= !full_arch_flush_fire && !(sys_fire && sys_flush) &&
                                br_res_c.valid && br_res_c.mispredict && rep_exit_under &&
                                !(do_flush && rob_fl(flush_rng, br_res_c.rob_idx));
-      // 1-LUT3 flattened redirect_pc_q mux after late br_take_tgt (pre-muxes non-branch PCs in parallel!)
+      // Both addresses are ready before br_take_tgt, which only selects
       begin
         logic        non_br_v;
         logic [31:0] non_br_pc, pc_if_tkn, pc_if_fall;
@@ -4349,8 +4346,8 @@ module ooo_backend #(
       lsu_flush_q      <= next_do_flush_c;
       smc_flush_q      <= full_arch_flush_fire;
       sys_smc_inval_q  <= (sys_unit_done || init_we) ? 1'b0 : (sys_smc_inval_q || (sys_u_in_flight && smc_inval_in));
-      // DF-dependent string ops are never cached in UC -> CLD/STD never wipes UC/FTB/RAS!
-      // Only wipe RAS on true CR0/CR3/CR4/CS-mode switches (sys_done_flush_bpu), NOT INVLPG/CLTS/POPF/SS!
+      // String instructions (whose micro-ops depend on DF) are not in the micro-op cache, so CLD/STD need not empty it.
+      // A write to CR0 or CR4 (sys_done_flush_bpu) empties the FTB; the return stack always stays
       sys_inval_uc_q   <= (sys_unit_done && (sys_done_inval_uc || sys_smc_inval_q || smc_inval_in)) || init_we || init_we_dly_q[2];
       uc_ctx_sw_q      <= sys_u_flush_fire || ssb_flush_fire || init_we_dly_q[2];
       init_we_dly_q    <= {init_we_dly_q[1:0], init_we};
@@ -4360,8 +4357,8 @@ module ooo_backend #(
       flush_rng_lsu_q  <= next_flush_rng_c;
       flush_rng_fpu_q  <= next_flush_rng_c;
 
-      // Speculative Load Memory-Ordering Violation Pending Tracker
-      // (Independent keep vs new so a same-cycle younger branch flush NEVER drops mem_viol_valid!)
+      // Memory order violations that wait for the ROB head
+      // (the old one and a new one are looked at separately: a flush by a younger branch must not lose the new one)
       begin
         logic mv_keep, mv_new;
         mv_keep = mem_viol_pend_q && !(do_flush && (smc_flush_q || rob_fl(flush_rng, mem_viol_rob_q)));
@@ -4378,10 +4375,9 @@ module ooo_backend #(
         end
       end
 
-      // SMC Drain & Refetch State Machine (0 overhead when smc_st == SMC_IDLE!)
-      // CRITICAL: u_sys stack/mem writes to an L1I-cached code/stack line (e.g. DOS CS==SS PUSH Sreg!)
-      // already invalidate L1I & Uop Cache and flush FE via sys_u_flush_fire -> MUST NOT trigger
-      // smc_st to re-execute the in-flight u_sys instruction at rob_h0.pc!
+      // Self-modifying code: finish the stores, wait for the snoops, fetch again.
+      // Not for writes of the system unit into lines of the L1I (a DOS program with CS = SS pushes a segment register): its flush already empties the
+      // L1I line and the micro-op cache, and smc_st would execute its instruction at rob_h0.pc a second time
       mid_insn_q      <= smc_flush_q ? 1'b0 : ret_next_mid_insn;
       smc_insn_pend_q <= smc_flush_q ? 1'b0 : ret_next_smc_insn;
       if (sys_u_flush_fire || init_we) begin
@@ -4434,8 +4430,8 @@ module ooo_backend #(
       fp1_int_stall_q <= ({1'b0, fpi_cnt} + {4'd0, fpo_v_q} + {4'd0, exf1_q.valid && exf1_q.u.prd_en} + {1'b0, fpu_fp1_int_pend}) > 5'd7;
       aux_hi_q      <= (aux_cnt >= 4'd2);
 
-      // 5 Clean One-Hot Registered LVT Updates for 5-Bank RAM64M8 int_prf (banks written below!)
-      // sys_wb_gpr_we shares Bank 4 while u_sys owns ROB head (aret_int_rat is disjoint from speculative prds!)
+      // The table int_prf_lvt (the banks are written below).
+      // The system unit writes through bank 4 while it owns the ROB head (its registers come from the commit map, no micro-op in flight has them)
       if (init_we) begin
         halted <= 1'b0;
         for (int r = 0; r < 8; r++) begin
@@ -4465,7 +4461,7 @@ module ooo_backend #(
         if (sys_wb_gpr_we) arch_rf[sys_wb_gpr_idx] <= sys_wb_gpr_data;
       end
 
-      // 4 Clean One-Hot Registered Write Ports on flg_prf (SPAZO) & cf_prf (CF)
+      // Flags and CF: 4 write ports
       for (int i = 0; i < FLG_SIZE; i++) begin
         logic f0, f1, f4, f3;
         f0 = w0_fen && (wb0_q.pflg_dst == FLG_BITS'(i));
@@ -4524,7 +4520,7 @@ module ooo_backend #(
       else if (seg_kill)                        seg_stale_q <= 1'b1;
       else if (cwp_idle_q)                      seg_stale_q <= 1'b0;
 
-      // Mark ROB entries done & capture precise exceptions (AGU segment faults + near-branch CS.limit + #DE!)
+      // ROB: done bits and faults (segment limits, CS limit of a near branch, #DE)
       if (w0_v) begin
         rob_done_v[wb0_q.rob_idx] <= 1'b1;
         if (sys_mode && br_res_q.valid && !br_res_q.is_internal && br_res_q.taken &&
@@ -4537,7 +4533,7 @@ module ooo_backend #(
       if (w4_v) rob_done_v[wb2_q.rob_idx]     <= 1'b1;
       if (w2_v) rob_done_v[ld_int_wb.rob_idx] <= 1'b1;
       if (w3_v && wb_aux_q.set_rob_done) rob_done_v[wb_aux_q.rob_idx] <= 1'b1;
-      // 1-cycle FF pipeline for rare AGU fault / TLB-miss / probe completion (incl. direct spec_ld/st S-TLB misses!)
+      // Faults, TLB misses and probes of the address units, one clock later
       begin
         logic ld_exm_exc_v, st_exm_exc_v, sst_miss_fire, sld_miss, sld_go, spk;
         ld_exm_exc_v  = exm_ld_q.valid && (agu_ld_fault || (agu_ld_tlb_miss && !ld_spec_take)) && !exm_ld_flushed;
@@ -4568,10 +4564,10 @@ module ooo_backend #(
         agu_st_exc_code_q   <= st_exm_exc_v ? (agu_st_fault ? (exm_st_is_ss_q ? 2'd1 : 2'd2) : 2'd3) : 2'd3;
         agu_st_exc_va_q     <= st_exm_exc_v ? agu_st_lin_w       : spec_st_va_q;
 
-        // v6.4: Collision-Free Dual-Pipe Speculative L2 S-TLB -> L1 D-TLB Refill Controller
+        // Parked load and store: the second-level TLB is asked, see spec_ld_q
         mmu_spec_d_req_q <= 1'b0;
 
-        // 1. Track active u_mmu probe completion or flush-kill
+        // 1. The answer, or a flush while it is under way
         if (spec_mmu_busy_q) begin
           if (mmu_spec_d_done) begin
             spec_mmu_busy_q   <= 1'b0;
@@ -4592,9 +4588,8 @@ module ooo_backend #(
           end
         end
 
-        // 2. Park/Release spec_ld_q & spec_st_q (independent pipes -> simultaneous LD+ST miss OK!)
-        //    0-CE payload capture: ~257 payload FFs gate ONLY on pure-FF !spec_*_v_q (ld_park_take requires !spec_ld_v_q!),
-        //    eliminating u_mmu -> ld_park_take -> fo=257 CE pins (-1.2+ ns!)
+        // 2. Park or release (load and store are independent). The payload is taken in every clock while the place is empty, not only when a
+        //    load is really parked: the enable of some 260 flip-flops must not wait for the MMU
         if (!spec_ld2_v_q) begin
           spec_ld2_q             <= '{valid: 1'b1, u: exm_ld_q.u, v1: exm_ld_a, v2: exm_ld_b,
                                       vflg: 5'd0, vcf: 1'b0, byp1: 3'd0, byp2: 3'd0, bypf: 2'd0, bypc: 2'd0};
@@ -4659,7 +4654,7 @@ module ooo_backend #(
           spec_st_miss_q <= 1'b0;
         end
 
-        // 3. u_mmu Speculative Probe Arbiter (100% pure-FF control & VA mux -> zero AGU/u_mmu timing path!)
+        // 3. Which of them asks the MMU next (from flip-flops)
         if (!spec_mmu_busy_q || mmu_spec_d_done) begin
           if (spec_ld_v_q && !spec_ld_rdy_q && !spec_ld_miss_q && !spec_ld_flushed &&
               !(spec_mmu_busy_q && mmu_spec_d_done && !spec_mmu_src_q)) begin
@@ -4716,7 +4711,7 @@ module ooo_backend #(
         if (br_res_q.mispredict) cnt_mispredicts <= cnt_mispredicts + 32'd1;
       end
 
-      // Port 2 (LSU Store Ready & FP Load Writeback -> Bank 0 of LVT RAM64M fp_prf!)
+      // Loads: FP registers (bank 0), and stores that are ready
       if (st_ready_valid && !(do_flush && rob_fl(flush_rng, st_ready_rob)))
         rob_done_v[st_ready_rob] <= 1'b1;
       if (fps_v && !(do_flush && rob_fl(flush_rng, fps_rob)))          // data of a store, by the FPU
@@ -4736,7 +4731,7 @@ module ooo_backend #(
         rob_done_v[ld_fp_wb.rob_idx] <= 1'b1;
       end
 
-      // Dual-Issue x87 FPU completion: Pipe 0 -> Bank 1, Pipe 1 -> Bank 2 (100% parallel!)
+      // FP pipes: pipe 0 writes bank 1, pipe 1 bank 2
       begin
         logic fp0_ok, fp1_ok;
         fp0_ok = fp_wb0.valid && !(do_flush && rob_fl(flush_rng, fp_wb0.rob_idx));
@@ -4777,7 +4772,7 @@ module ooo_backend #(
         end
       end
 
-      // Atomic Multi-Uop Commit Scanner State & ROB-Head u_sys / u_mmu Launcher
+      // Registers of the look-ahead, and the start of the system unit and of page walks
       mmio_rob_head_v_q <= mmio_rob_head_v_c;
       mmio_rob_head_q   <= mmio_rob_head_c;
       if (do_flush || init_we || (ret_cnt != 2'd0) || sys_u_launch_any || mmu_dw_launch) begin
@@ -4835,7 +4830,7 @@ module ooo_backend #(
       if (init_we) begin
         sys_u_active_q <= 1'b0;
       end else if (mmu_dw_done && mmu_dw_fault && !rep4_pf_downgrade) begin
-        // ROB-head Data Page Fault (#PF) from u_mmu PTW!
+        // Page fault of a data access
         sys_u_req_v_q       <= 1'b1;
         sys_u_active_q      <= 1'b1;
         sys_u_rob_idx_q     <= rob_head[ROB_BITS-1:0];
@@ -4854,7 +4849,7 @@ module ooo_backend #(
         sys_u_is_popf_q     <= 1'b0;
       end else if (mmu_if_pf_pulse && !sys_u_active_q && !sys_u_req_v_q &&
                    (rob_cnt == '0) && !do_flush && !mmu_dw_busy) begin
-        // Non-speculative Instruction Fetch Page Fault (#PF) while pipeline 100% drained!
+        // Page fault of the instruction fetch (nothing is in the pipeline then)
         sys_u_req_v_q       <= 1'b1;
         sys_u_active_q      <= 1'b1;
         sys_u_pc_q          <= fe_pf_eip;
@@ -4925,7 +4920,7 @@ module ooo_backend #(
           sys_u_is_temp_io_q  <= 1'b0;
           sys_u_is_temp_in_q  <= 1'b0;
         end else if (rob_h0.op == UOP_IN) begin
-          // v6.3: ZERO-FLUSH IN (both INS/T0 and standalone IN AL/AX/EAX via aux_q + upper-EAX merge!)
+          // IN: no flush, the result goes through the aux queue (8 and 16 bits are merged with the old EAX)
           // (cc[3]: a block of REP INS / REP OUTS, the answer is the number of its elements)
           sys_u_req_subop_q   <= rob_h0.cc[3] ? SYS_REP_IO : SYS_IN_OP;
           sys_u_req_imm_q     <= {rob_h0.imm[15:0], rob_h0.use_imm, 2'b00, 1'b1, 6'd0, SYS_IN_OP};
@@ -4936,7 +4931,7 @@ module ooo_backend #(
           sys_u_is_temp_in_q  <= 1'b1;
           sys_u_in_merge_q    <= (rob_h0.arch_rd < 4'd8);
         end else if (rob_h0.op == UOP_OUT) begin
-          // v6.3: ZERO-FLUSH OUT for all I/O ports except A20/8042-reset (0x92, 0x60, 0x64)!
+          // OUT: no flush, except for the ports that can change A20, reset the CPU or move the PCI windows (60h, 64h, 92h, F2h, CFCh-CFFh)
           logic [15:0] out_port_w;
           out_port_w          = rob_h0.use_imm ? rob_h0.imm[15:0] : su_v2[15:0];
           sys_u_req_subop_q   <= SYS_OUT_OP;
@@ -4950,7 +4945,7 @@ module ooo_backend #(
           sys_u_is_temp_in_q  <= 1'b0;
           sys_u_in_merge_q    <= 1'b0;
         end else begin
-          // UOP_SYS_OP (v6.4: zero-flush POPF when is_mem_q=1 & !df_chg), or a segment load or copy that could not be done in the pipeline
+          // UOP_SYS_OP (POPF in the form with imm[12] does not flush), or a segment load or copy that could not be done in the pipeline
           sys_subop_t su_sub;
           logic       su_popf_fast;
           su_sub              = sys_subop_t'(rob_h0.imm[5:0]);
@@ -4974,13 +4969,13 @@ module ooo_backend #(
         end
       end
 
-      // ROB-Head FU_SYS 2-Stage Pipeline (Stage 1: launch sys_q; Stage 2: execute from pure FFs!)
+      // CLD, STD and the like: stage 1 fills sys_q, stage 2 executes it
       sys_flush_q <= 1'b0;
       if ((aux_cnt != 4'd0) && !sys_wb_any && aux_e[aux_head].valid && aux_e[aux_head].is_sys)
         sys_wb_pending_q <= 1'b0;
       if (sys_u_aux_fire || (sys_fire && sys_wb_en))
         sys_wb_pending_q <= 1'b1;
-      // Gate 83-FF sys_q payload ONLY on pure-FF !sys_q.valid (cuts u_alu0/sys_launch -> sys_q/CE!)
+      // The payload is taken whenever sys_q is empty, so its enable does not depend on sys_launch
       if (!sys_q.valid) begin
         sys_q.op      <= rob_h0.op;
         sys_q.width   <= rob_h0.width;
@@ -5016,7 +5011,7 @@ module ooo_backend #(
         sys_q.valid      <= 1'b0;
       end
 
-      // Parallel-Prefix Flush-Decoupled Auxiliary WB Queue (v6.4 C8: 8 entries -> halves mux & crossbar!)
+      // Queue of the slow results: three can come in one clock
       begin
         logic       ap0, ap1, ap4, aux_pop;
         logic       av0, av1;
@@ -5084,8 +5079,8 @@ module ooo_backend #(
 `endif
       end
 
-      // Set early speculative ready bits on non-spec ALU IS/RR + confirmed EX-stage spec-ALU + S1 L1D-hit + FPU!
-      // (Non-spec gate guarantees int_spec_ready/flg_spec_ready/cf_spec_ready are NEVER poisoned by L1D miss!)
+      // Ready tables, early: ALU operations at the issue if they do not wait for a load themselves, else in the execution stage; loads when they
+      // have hit; the FPU by its own wake-ups. So a miss of the L1D never leaves a wrong bit behind
       ld_s2_cancel_q <= {6{ld_s1_cancel}};
       if (wake0_prd_en && !sel0_is_spec)  int_spec_ready[wake0_prd] <= 1'b1;
       if (wake0_flg_en && !sel0_is_spec)  flg_spec_ready[wake0_flg] <= 1'b1;
@@ -5115,7 +5110,7 @@ module ooo_backend #(
         if (fp_wake_cc_v) fpcc_ready[fp_wake_cc_dst] <= 1'b1;
       end
 
-      // ---- B. IS/RR -> EX Pipeline Latches (C1: unconditional payload latches -> ZERO pipe_freeze_sys on CE!) ----
+      // ---- B. Issue -> Execute (the payload is latched in every clock, only the valid bit depends on the choice) ----
       ex0_q.valid <= sel0_ok;
       ex0_q.u     <= pl_alu0;
       ex0_q.v1    <= rr_int_a(pl_alu0.prs1);
@@ -5176,8 +5171,8 @@ module ooo_backend #(
         replay_ld_go = spec_ld_v_q && spec_ld_rdy_q && !spec_ld_flushed;
         replay_st_go = spec_st_v_q && spec_st_rdy_q && !spec_st_flushed;
 
-        // Pre-compute IQ_LD/IQ_ST segment-check metadata unconditionally (0-CE on ~200 FFs!)
-        // On replay, exm_*_seg_chk_q is cleared to 0 so these fields are ignored.
+        // Data for the segment check, taken in every clock.
+        // A repeated load has been checked already (exm_*_seg_chk_q = 0)
         ld_sid     = pl_ld.seg_id;
         ld_sf      = segf_m_t'(segf_ld[pl_ld.pfpcw_src]);
         ld_sb      = ld_sf.base;
@@ -5204,7 +5199,7 @@ module ooo_backend #(
         exm_ld_seg_max_q  <= {{16{ld_sf.big}}, 16'hFFFF};
         exm_ld_is_ss_q    <= (ld_sid == SEG_SS);
 
-        // 100% pure-FF mux (replay_ld_go vs IQ_LD) -> ZERO u_mmu/AGU feedback into exm_ld_q (-3.5 ns!)
+        // A parked load goes first (replay_ld_go comes from flip-flops: no path from the MMU into exm_ld_q)
         exm_ld_q.valid     <= replay_ld_go || sel_ld_ok;
         exm_ld_from_spec_q <= replay_ld_go;
         if (replay_ld_go) begin
@@ -5250,7 +5245,7 @@ module ooo_backend #(
         st_sf       = segf_m_t'(segf_st[pl_st.pfpcw_src]);
         st_sb       = st_sf.base;
         st_uimm     = pl_st.use_imm;
-        // v6.4 Push-Immediate Store: use_imm=1 carries 32b store data in u.imm & fixed -2/-4 ESP disp!
+        // A store with use_imm has its data in u.imm; it is a PUSH, so the displacement is -2 or -4
         st_raw_disp = st_uimm ? ((pl_st.width == W16) ? -32'd2 : -32'd4)
                               : pl_st.imm;
         st_imm_eff  = pl_st.addr16 ? st_raw_disp : (st_raw_disp + st_sb);
@@ -5268,7 +5263,7 @@ module ooo_backend #(
         exm_st_seg_max_q  <= {{16{st_sf.big}}, 16'hFFFF};
         exm_st_is_ss_q    <= (st_sid == SEG_SS);
 
-        // 100% pure-FF mux (replay_st_go vs IQ_ST) -> ZERO u_mmu/AGU feedback into exm_st_q (-3.5 ns!)
+        // A parked store goes first
         exm_st_q.valid     <= replay_st_go || sel_st_ok;
         exm_st_from_spec_q <= replay_st_go;
         if (replay_st_go) begin
@@ -5350,7 +5345,7 @@ module ooo_backend #(
       end
       if (self1_v) iq_fp1[self1_i].valid <= 1'b0;
 
-      // ---- C. Wakeup Existing Issue Queue Entries (gen-1 S0 load wake + gen-2 spec-ALU wake!) ----
+      // ---- C. Wake-up in the Issue Queues (by loads, and by ALU operations that wait for a load) ----
       for (int i = 0; i < 8; i++) begin
         // IQ_ALU0
         iq_alu0[i].nw <= 1'b0;
@@ -5662,8 +5657,8 @@ module ooo_backend #(
         end
       end
 
-      // ---- D. 2-Stage Pipelined 3-Wide In-Order ROB Retirement ----
-      // Stage D1: Pop rob_head -> latch ret_q[0..2] & tiny 2-bit ret_rep_kind_q[0..2] (reads 4-bank LUTRAM ret_info[0..2]!)
+      // ---- D. Retirement in Two Stages ----
+      // Stage D1: entries at the head -> ret_q[0..2]
       begin
         // The packet is loaded in every clock: only its valid bit (and the state of the ROB) waits for the number of retired operations. Whoever reads
         // it looks at the valid bit first; dbg_ret_insn_pc without dbg_ret_insn_v is the instruction at the head.
@@ -5713,7 +5708,7 @@ module ooo_backend #(
         ret_q[0].fp_dst_a <= {1'b0, sys_wb_fp_idx};
         ret_q[0].fp_alloc <= 1'b1;
       end
-      // Stage D2 REP Trip-Count Tracker (100% pure-FF inputs ret_q/ret_rep_* -> cuts 25 LL off rob_done_v!)
+      // Stage D2: repeat counts of REP instructions for the predictor
       rep_train_v_q <= 1'b0;
       begin
         logic        trk_v, trk_ovf;
@@ -5779,8 +5774,8 @@ module ooo_backend #(
         else if (dbg_step_mode && step_hit_next_c && (ret_cnt == 2'd0)) last_ret_next_pc_q <= rob_h0.pc;
       end
 
-      // Stage D2 + Stage E: Pure-FF ret_q[0..2] frees old physical regs into 4-bank FLs,
-      // updates arch_rf + aret_*, and computes exact next pure-FF *_cap_q counters (C6)!
+      // Stage D2: the old physical registers go back into the rings, arch_rf and the commit map (aret_*) change,
+      // and the free entries for the next clock (*_cap_q) are counted
       begin
         logic [PRF_BITS:0]    n_ifl_t;
         logic [FLG_BITS:0]    n_ffl_t;
@@ -5832,7 +5827,7 @@ module ooo_backend #(
         for (int k = 0; k < 3; k++) n_fpfl_t = n_fpfl_t + (FPRF_BITS+1)'(fpr_v[k]);
         fp_fl_chead <= fp_fl_chead + (FPRF_BITS+1)'(ret_fv[0] && ret_q[0].fp_alloc) + (FPRF_BITS+1)'(ret_fv[1] && ret_q[1].fp_alloc) + (FPRF_BITS+1)'(ret_fv[2] && ret_q[2].fp_alloc);
 
-        // Flat per-register Commit RAT priority muxes (1-LUT6 per bit!)
+        // Commit map: for each register the youngest of the three lanes
         for (int r = 0; r < ARCH_REGS; r++) begin
           if (ret_q[2].valid && ret_q[2].prd_en && (ret_q[2].arch_rd == 4'(r)))
             aret_int_rat[r] <= ret_q[2].prd;
@@ -5911,7 +5906,7 @@ module ooo_backend #(
         cnt_retired_insns <= cnt_retired_insns + {28'd0, inc_insns} +
                              {31'd0, (sys_u_flush_fire && !sys_done_faulted && !sys_done_rep_1x && !sys_u_is_exc_intr_q)};
 
-        // C6: free places after this clock (cap_*_c: for 0..3 dispatched micro-ops; the number of them only selects)
+        // Free places after this clock (cap_*_c: for 0..3 dispatched micro-ops; the number of them only selects)
         rob_cap_q    <= cap_rob_r[disp_cnt][ret_cnt];
         ifl_cap_q    <= cap_ifl_c[disp_cnt];
         ffl_cap_q    <= cap_ffl_c[disp_cnt];
@@ -5933,7 +5928,7 @@ module ooo_backend #(
       if (sys_fpw_q) fp_fl_head <= fp_fl_chead;                          // (nothing is dispatched while the system unit works, and a flush of everything follows)
       if (do_flush) begin
         if (smc_flush_q) begin
-          // Full Architectural ROB-Head Rollback from Commit RAT (exact for SMC/exceptions!)
+          // Everything is flushed: rename state from the commit map
           for (int r = 0; r < ARCH_REGS; r++)   int_rat[r] <= aret_int_rat[r];
           flg_rat  <= aret_flg_rat;
           cf_rat   <= aret_cf_rat;
@@ -5952,7 +5947,7 @@ module ooo_backend #(
           fpcw_fl_head <= fpcw_fl_tail - (FPCW_BITS+1)'(CWP_FREE);
           rob_tail     <= rob_head;
         end else begin
-          // 1-cycle Checkpoint Recovery from flat RAM32M16 ckpt_mem!
+          // A branch: rename state from its checkpoint
           for (int r = 0; r < ARCH_REGS; r++)   int_rat[r] <= flush_ckpt_rd.int_rat[r];
           flg_rat  <= flush_ckpt_rd.flg_rat;
           cf_rat   <= flush_ckpt_rd.cf_rat;
@@ -5983,7 +5978,7 @@ module ooo_backend #(
           if (ckpt_valid[c] && rob_fl(flush_rng, ckpt_rob[c])) ckpt_valid[c] <= 1'b0;
         end
       end else if (disp_accept[0]) begin
-        // Commit speculative Rename maps & Free List heads
+        // Rename state and heads of the rings after this group
         for (int r = 0; r < ARCH_REGS; r++)   int_rat[r] <= n_int_rat[r];
         flg_rat  <= n_flg_rat;
         cf_rat   <= n_cf_rat;
@@ -6007,9 +6002,9 @@ module ooo_backend #(
           ckpt_rob[disp_ckpt_id]   <= disp_ckpt_val.rob_idx;
         end
 
-        // (4-bank LUTRAM rob_b0..b3 & ckpt_mem written in dedicated reset-free always_ff below!)
+        // (4-bank LUTRAM rob_b0..b3 & ckpt_mem written in dedicated reset-free always_ff below)
 
-        // Mark ROB valid/done bits & clear newly-allocated ready bits
+        // ROB: valid and done bits; ready bits of the new registers
         for (int k = 0; k < 3; k++) begin
           if (disp_accept[k]) begin
             ren_uop_t ru;
@@ -6032,7 +6027,7 @@ module ooo_backend #(
 
             // Populate ROB valid & done FFs
             rob_valid_v[ridx]  <= 1'b1;
-            rob_done_v[ridx]   <= (du.op == UOP_NOP) || (p_cpy[k] && !cpy_slow[k]); // NOP, FXCH and copies of FP registers complete at dispatch!
+            rob_done_v[ridx]   <= (du.op == UOP_NOP) || (p_cpy[k] && !cpy_slow[k]); // NOP, FXCH and copies of FP registers are done already
             rob_last_v[ridx]   <= du.is_last_uop;
             rob_sys_v[ridx]    <= (du.fu == FU_SYS) || cpy_slow[k];
             rob_exc_v[ridx]    <= 1'b0;
@@ -6041,9 +6036,8 @@ module ooo_backend #(
           end
         end
 
-        // Parallel 1-LUT6 Per-Slot Issue Queue Insertion across all 7 Split IQs
-        // Decoupled static slot match (m0/m1/m2 -> sel) runs 100% in parallel with disp_accept;
-        // disp_accept[0..2] only gates the final 1-LUT write-enable (cuts 5 LUT levels off all 7 IQs!)
+        // Entry i takes lane 0, 1 or 2 (m0, m1, m2). Which one is known without the resources; disp_accept only
+        // gates the write
         begin
           logic [2:0] r0, r1, r2, rl, rs, lane_ifm;
           logic       older_ifm;
@@ -6135,7 +6129,7 @@ module ooo_backend #(
               iq_alu2[s].rdy_flg <= disp_rflg_ok[sel];
               iq_alu2[s].rdy_cf  <= disp_rcf_ok[sel];
               iq_alu2[s].rdy_cw  <= disp_rcw_ok[sel];
-              // Reuse is_div on IQ_ALU2 as wait_if: serialize PUSHFD (cc=2) behind older CLI/STI/POPF!
+              // is_div means "wait for the ROB head" in IQ_ALU2: PUSHFD (cc=2) behind an older CLI/STI/POPF
               iq_alu2[s].is_div  <= (disp_u[sel].op == UOP_FP_FNSTCW) && (disp_u[sel].cc == 4'd2) &&
                                     (older_ifm || ((sel >= 2'd1) && lane_ifm[0]) || ((sel == 2'd2) && lane_ifm[1]));
             end
@@ -6250,7 +6244,7 @@ module ooo_backend #(
     end
   end
 
-  // Dedicated reset-free LUTRAM write block: 5-Bank LVT Int PRF + 4-Bank ROB + Checkpoint RAM
+  // Distributed RAMs, without a reset: integer registers, ROB, checkpoints
   always_ff @(posedge clk) begin
     logic [ROB_BITS-3:0] rt_hi, rt_hi_p1;
     logic [1:0]          rt_lo, l0, l1, l2, l3;

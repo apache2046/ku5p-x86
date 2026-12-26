@@ -1,24 +1,23 @@
 // ============================================================================
-// x86_k62_pkg.sv — Architectural & Microarchitectural Package for x86_k62_ku5p
-// Clean-slate superscalar Out-of-Order x86-32 + ext80 x87 core for XCKU5P
+// x86_k62_pkg.sv — sizes, types and small functions shared by all units of the processor
 // ============================================================================
 package x86_k62_pkg;
 
   // --------------------------------------------------------------------------
-  // Sizing parameters (tuned for XCKU5P: high IPC + >=200 MHz Fmax)
+  // Sizes
   // --------------------------------------------------------------------------
-  localparam int unsigned DISPATCH_W  = 3;   // 3 uops/cycle rename/dispatch/retire
-  localparam int unsigned ROB_SIZE    = 64;  // 64-entry Reorder Buffer (4-bank LUTRAM + 64b valid/done)
+  localparam int unsigned DISPATCH_W  = 3;   // micro-ops renamed, dispatched and retired in one clock
+  localparam int unsigned ROB_SIZE    = 64;  // reorder buffer (4 banks of distributed RAM, valid and done bits in flip-flops)
   localparam int unsigned ROB_BITS    = 6;
-  localparam int unsigned PRF_SIZE    = 64;  // 64 physical int registers (12 arch + 52 spec)
+  localparam int unsigned PRF_SIZE    = 64;  // physical integer registers (12 of them hold the architectural ones)
   localparam int unsigned PRF_BITS    = 6;
-  localparam int unsigned FPRF_SIZE   = 64;  // 64 physical 80-bit x87 registers (power-of-2 FL)
+  localparam int unsigned FPRF_SIZE   = 64;  // physical x87 / MMX registers, 80 bits
   localparam int unsigned FPRF_BITS   = 6;
-  localparam int unsigned FLG_SIZE    = 64;  // 64 physical 5-bit SPAZO EFLAGS registers (power-of-2 FL)
+  localparam int unsigned FLG_SIZE    = 64;  // physical SPAZO flags, 5 bits
   localparam int unsigned FLG_BITS    = 6;
-  localparam int unsigned CF_SIZE     = 64;  // 64 physical 1-bit CF registers (decouples INC/DEC from CF!)
+  localparam int unsigned CF_SIZE     = 64;  // physical CF registers (INC and DEC do not depend on CF)
   localparam int unsigned CF_BITS     = 6;
-  localparam int unsigned FPCC_SIZE   = 32;  // 32 physical 4-bit x87 CC registers
+  localparam int unsigned FPCC_SIZE   = 32;  // physical x87 condition codes, 4 bits
   localparam int unsigned FPCC_BITS   = 5;
   localparam int unsigned FPCW_SIZE   = 32;  // physical control registers: x87 FPCW and the segment registers share one pool
   localparam int unsigned FPCW_BITS   = 5;
@@ -26,7 +25,7 @@ package x86_k62_pkg;
   localparam int unsigned CWP_FREE    = 24;  // 0..29 are renamed, 30 = CS, 31 = "no segment" (base 0)
   localparam int unsigned ARCH_REGS   = 12;  // 0..7: EAX..EDI, 8..11: T0..T3 micro-temps
   localparam int unsigned ARCH_FPREGS = 9;   // 0..7: x87 R0..R7, 8: FP_T micro-temp
-  localparam int unsigned CKPT_NUM    = 16;  // 16 branch checkpoints (1-cycle EX recovery)
+  localparam int unsigned CKPT_NUM    = 16;  // checkpoints of the rename state for branches
   localparam int unsigned CKPT_BITS   = 4;
 
   localparam int unsigned IQ_ALU0_SZ  = 8;
@@ -39,10 +38,10 @@ package x86_k62_pkg;
   localparam int unsigned SQ_SIZE     = 16;
   localparam int unsigned SQ_BITS     = 4;
 
-  // Branch Predictor parameters (BRAM 7-Table 128-bit TAGE-SC-L + 4-Level ITTAGE + 32-Circ-RAS!)
+  // Branch predictor
   localparam int unsigned GHR_BITS    = 128;
-  localparam int unsigned PHT_BITS    = 13;  // 8192-entry Base Bimodal T0 (1x RAMB18E2 TDP)
-  localparam int unsigned BR_TAG_BITS = 5;   // 32-entry BPU snapshot buffer
+  localparam int unsigned PHT_BITS    = 13;  // 8192 counters of the bimodal table
+  localparam int unsigned BR_TAG_BITS = 5;   // 32 snapshots of the predictor state
   localparam int unsigned RAS_SIZE    = 64;  // entries of the linked return stack
   localparam int unsigned RAS_BITS    = 6;
 
@@ -71,16 +70,16 @@ package x86_k62_pkg;
 
   // Execution unit routing class
   typedef enum logic [2:0] {
-    FU_ALU  = 3'd0,  // Either ALU0 or ALU1
-    FU_BR   = 3'd1,  // ALU0/Branch port
-    FU_MUL  = 3'd2,  // ALU1/MulDiv port
-    FU_LD   = 3'd3,  // LSU Load
-    FU_ST   = 3'd4,  // LSU Store
-    FU_FP   = 3'd5,  // Full-clock ext80 x87 FPU
-    FU_SYS  = 3'd6   // ROB-head serialized (HLT, IN, OUT, FLDCW, FNSTCW, CLD/STD)
+    FU_ALU  = 3'd0,  // any of the three ALUs
+    FU_BR   = 3'd1,  // ALU0
+    FU_MUL  = 3'd2,  // ALU1 with the multiplier / divider
+    FU_LD   = 3'd3,  // load
+    FU_ST   = 3'd4,  // store
+    FU_FP   = 3'd5,  // x87 / MMX
+    FU_SYS  = 3'd6   // at the ROB head: sys_unit, IN, OUT, HLT, CLD, STD
   } fu_t;
 
-  // Segment register IDs (x86 architectural order + FLAT bypass)
+  // Segment registers (x86 numbers; FLAT: no segment, base 0)
   localparam logic [2:0] SEG_ES   = 3'd0;
   localparam logic [2:0] SEG_CS   = 3'd1;
   localparam logic [2:0] SEG_SS   = 3'd2;
@@ -89,7 +88,7 @@ package x86_k62_pkg;
   localparam logic [2:0] SEG_GS   = 3'd5;
   localparam logic [2:0] SEG_FLAT = 3'd6;
 
-  // Architectural x86-32 Segment Descriptor Cache (84-bit, exact 86Box flags layout!)
+  // Segment register with its descriptor, 84 bits
   // flags[15:0] = {type[3:0], S, DPL[1:0], P, D_B, G, A, 5'b0}
   typedef struct packed {
     logic [15:0] sel;
@@ -142,7 +141,7 @@ package x86_k62_pkg;
       else
         return (end_off > {1'b0, lim});
     end else begin
-      // Real Mode / V86 Mode: limit check (supports Unreal 4GB limits too!)
+      // Real and V86 mode: only the limit counts (a limit of 4 GB from protected mode stays)
       return (end_off > {1'b0, lim});
     end
   endfunction
@@ -164,7 +163,7 @@ package x86_k62_pkg;
   localparam logic [4:0] EXC_PF = 5'd14;  // Page Fault
   localparam logic [4:0] EXC_MF       = 5'd16;  // x87 Floating-Point Exception
   localparam logic [4:0] EXC_AC       = 5'd17;  // Alignment Check
-  localparam logic [4:0] EXC_TLB_WALK = 5'd31;  // Internal ROB-head D-TLB refill / #PF trigger
+  localparam logic [4:0] EXC_TLB_WALK = 5'd31;  // internal: TLB miss, page walk at the ROB head
 
   // System sub-operations multiplexed through UOP_SYS_OP (imm[7:0])
   typedef enum logic [5:0] {
@@ -173,7 +172,7 @@ package x86_k62_pkg;
     SYS_STI        = 6'd2,
     SYS_PUSHF      = 6'd3,   // reads full EFLAGS -> rd
     SYS_POPF       = 6'd4,   // writes EFLAGS from rs1 (masking per CPL/IOPL/VM)
-    SYS_CPUID      = 6'd5,   // CPUID(leaf=EAX) -> writes EAX/EBX/ECX/EDX via 4-uop or reg
+    SYS_CPUID      = 6'd5,   // CPUID(EAX) -> EAX, EBX, ECX, EDX
     SYS_RDTSC      = 6'd6,   // RDTSC -> lo(cc=0) / hi(cc=1)
     SYS_MOV_TO_CR  = 6'd7,   // CR[cc[2:0]] <= rs1
     SYS_MOV_FRM_CR = 6'd8,   // rd <= CR[cc[2:0]]
@@ -214,27 +213,27 @@ package x86_k62_pkg;
     SYS_INTO_CHK   = 6'd43,
     SYS_IO_CHK     = 6'd44,  // IOPB / IOPL permission check before IN/OUT/INS/OUTS
     SYS_PUSH_SEG   = 6'd45,  // PUSH ES/CS/SS/DS/FS/GS
-    SYS_POP_SEG    = 6'd46,  // POP ES/SS/DS/FS/GS (pops stack only if descriptor valid!)
-    SYS_LOAD_FAR   = 6'd47,  // LES/LDS/LSS/LFS/LGS (writes dst GPR only if descriptor valid!)
+    SYS_POP_SEG    = 6'd46,  // POP ES/SS/DS/FS/GS (ESP changes only if the descriptor is valid)
+    SYS_LOAD_FAR   = 6'd47,  // LES/LDS/LSS/LFS/LGS (the register changes only if the descriptor is valid)
     SYS_FSTENV     = 6'd48,  // FSTENV m14/28byte
     SYS_FLDENV     = 6'd49,  // FLDENV m14/28byte
     SYS_FSAVE      = 6'd50,  // FSAVE m94/108byte
     SYS_FRSTOR     = 6'd51,  // FRSTOR m94/108byte
-    SYS_HLT        = 6'd52,  // HLT (CPL=0 check, wakes on INTR/NMI in sys_mode)
+    SYS_HLT        = 6'd52,  // HLT (only CPL 0; ends with INTR / NMI)
     SYS_IN_OP      = 6'd53,  // Port IN with IOPL/IOPB check
     SYS_OUT_OP     = 6'd54,  // Port OUT with IOPL/IOPB check
     SYS_EXC_TRAP   = 6'd55,  // Architectural exception vectoring (from ROB head)
     SYS_EXT_INTR   = 6'd56,  // External INTR / NMI delivery
-    SYS_AAM        = 6'd57,  // AAM imm8 (8-cycle sequential div in sys_unit -> 0 critical path in ALU2!)
-    SYS_CMPXCHG8B  = 6'd58,  // 0F C7 /1 CMPXCHG8B m64 (required by Win98 VMM32/NTKERN when CPUID.CX8=1!)
-    SYS_ENTER      = 6'd59,  // C8 ENTER alloc16, nest>=2 (runs in sys_unit -> zero sq_xpage deadlock!)
+    SYS_AAM        = 6'd57,  // AAM imm8
+    SYS_CMPXCHG8B  = 6'd58,  // 0F C7 /1 CMPXCHG8B m64 (Windows 98 uses it when CPUID says so)
+    SYS_ENTER      = 6'd59,  // C8 ENTER alloc16, nest>=2
     SYS_FBLD       = 6'd60,  // FBLD m80bcd  (serial BCD -> binary conversion, about 100 cycles)
     SYS_FBSTP      = 6'd61,  // FBSTP m80bcd (serial binary -> BCD conversion, about 130 cycles)
     SYS_REP_IO     = 6'd62,  // REP INS / REP OUTS: the elements up to the end of the page (UOP_IN with cc = {1, INS, element width})
     SYS_MMX_CPY    = 6'd63   // MOVQ mm, mm whose source was written by an x87 instruction (treg = destination, aux = source)
   } sys_subop_t;
 
-  // Internal RISC86 Micro-Operation Opcodes (7-bit for clean system/x87/ALU2 expansion)
+  // Micro-operations
   typedef enum logic [6:0] {
     UOP_NOP        = 7'd0,
     // Basic ALU (1 cycle)
@@ -265,7 +264,7 @@ package x86_k62_pkg;
     UOP_XCHG_HL    = 7'd25,  // swap low/high byte of 16-bit reg (xchg ah, al)
     UOP_MERGE_BYTE = 7'd26,  // merge src2[7:0] into src1[7:0] or [15:8]
     UOP_MERGE_WORD = 7'd27,  // merge src2[15:0] into src1[15:0]
-    // Multiply / Divide / 3-Operand Shift (Port 1)
+    // Multiply / divide / shifts with three operands (port 1)
     UOP_IMUL       = 7'd28,  // signed mul (16/32 -> low)
     UOP_IMUL_HI    = 7'd29,  // signed mul high half (1-op IMUL EDX:EAX)
     UOP_MUL_LO     = 7'd30,  // unsigned mul low
@@ -285,7 +284,7 @@ package x86_k62_pkg;
     UOP_LD_FP      = 7'd42,  // load fp32/fp64/int32/int16/int64/fp80 -> ext80 in FP PRF
     UOP_SAHF       = 7'd43,  // load SF/ZF/AF/PF/CF from AH
     UOP_LAHF       = 7'd44,  // store SF/ZF/0/AF/0/PF/1/CF into AH
-    // x87 FPU (Full-clock ext80)
+    // x87
     UOP_FP_MOV     = 7'd45,  // copy ext80 reg (FLD ST(i))
     UOP_FP_CONST   = 7'd46,  // cc=0:0, 1:1, 2:L2T, 3:L2E, 4:PI, 5:LG2, 6:LN2
     UOP_FP_CHS     = 7'd47,  // FCHS
@@ -299,14 +298,14 @@ package x86_k62_pkg;
     UOP_FP_PACK    = 7'd55,  // convert ext80 -> fp32/fp64/int16/32/64/fp80: data of the next store, or into an integer register (MOVD r32, mm)
     UOP_FP_FNSTSW  = 7'd56,  // read FP status word (TOP + FPCC + exc) -> int AX
     UOP_FP_FLDCW   = 7'd57,  // load 16-bit FPCW from int src1
-    UOP_FP_FNSTCW  = 7'd58,  // store 16-bit FPCW into int dst
+    UOP_FP_FNSTCW  = 7'd58,  // read a control register into an integer register (ALU2), by cc: 0 FPCW, 1 Sreg, 2 EFLAGS, 3 / 4 TSC low / high
     // System / IO (ROB head)
     UOP_IN         = 7'd59,  // port I/O read
     UOP_OUT        = 7'd60,  // port I/O write
     UOP_CLD        = 7'd61,  // clear DF
     UOP_STD        = 7'd62,  // set DF
     UOP_HLT        = 7'd63,  // halt (wakes on INTR/NMI when sys_mode)
-    // Extended ALU2-only & System/x87 ops (ZERO gates added to pblock_alu0!)
+    // More for ALU2, the system unit and the x87
     UOP_RCL        = 7'd64,  // rotate left through CF (IQ_ALU2)
     UOP_RCR        = 7'd65,  // rotate right through CF (IQ_ALU2)
     UOP_SHLD_CL    = 7'd66,  // double-precision left shift by CL (IQ_ALU1 via div_hi_latch)
@@ -314,7 +313,7 @@ package x86_k62_pkg;
     UOP_CLC        = 7'd68,  // clear CF (writes CF only, IQ_ALU2)
     UOP_STC        = 7'd69,  // set CF (writes CF only, IQ_ALU2)
     UOP_CMC        = 7'd70,  // complement CF (reads/writes CF only, IQ_ALU2)
-    UOP_BCD        = 7'd71,  // cc=0:DAA, 1:DAS, 2:AAA, 3:AAS, 4:AAM, 5:AAD (IQ_ALU2)
+    UOP_BCD        = 7'd71,  // cc=0:DAA, 1:DAS, 2:AAA, 3:AAS, 5:AAD (IQ_ALU2; AAM: SYS_AAM)
     UOP_FP_MISC    = 7'd72,  // Pipe0(4..7):FXAM/FP80_LD; Pipe1(0..3):FRNDINT/FXTRACT/FSCALE; Pipe1(8..15):FPREM/1/FSIN/FCOS/FPATAN/F2XM1/FLOG2/P1
     UOP_SYS_OP     = 7'd73,  // ROB-head serialized sys_unit op (subop in imm[5:0])
     UOP_FAULT      = 7'd74,  // precise architectural exception (vec=imm[4:0], err=imm[31:16])
@@ -352,7 +351,7 @@ package x86_k62_pkg;
     return v ^ cc[0];
   endfunction
 
-  // Decoded uop leaving D2 -> Uop Queue -> Rename
+  // Decoded micro-op (decoder -> micro-op queue -> rename)
   typedef struct packed {
     logic        valid;
     uop_op_t     op;
@@ -368,7 +367,7 @@ package x86_k62_pkg;
     logic        reads_flags;  // reads SPAZO flags (OF,SF,ZF,AF,PF)
     logic        writes_flags; // writes SPAZO flags
     logic        reads_cf;     // reads CF (ADC, SBB, JB/JAE/JBE/JA, SETB/AE/BE/A, LAHF, SHL/SHR CL)
-    logic        writes_cf;    // writes CF (0 for INC/DEC!)
+    logic        writes_cf;    // writes CF (0 for INC/DEC)
     logic [3:0]  cc;           // Jcc/SETcc condition OR sub-op (LD zext/sext, FP pack fmt, etc.)
     logic [1:0]  scale;        // SIB scale (0..3)
     logic        has_base;     // for LEA/LD/ST: add rs1
@@ -395,20 +394,20 @@ package x86_k62_pkg;
     logic        is_ret;
     logic        pred_taken;
     logic [31:0] pred_target;
-    logic [BR_TAG_BITS-1:0] pred_br_tag; // index into BPU 32-entry 64b GHR/TAGE snapshot
+    logic [BR_TAG_BITS-1:0] pred_br_tag; // number of the predictor's snapshot
     logic [31:0] pc;           // x86 instruction PC
     logic [31:0] next_pc;      // fall-through PC (pc + len)
     logic        is_last_uop;  // 1 for the final uop of an x86 instruction (counts toward retired_insns)
-    logic        is_fused;     // 1 for macro-fused ALU/CMP/TEST + JCC (retires 2 x86 insns!)
-    logic        is_pred;      // 1 for predicated 1-insn hammock ALU uop (preserves src1/flags if !cc)
+    logic        is_fused;     // ALU operation + Jcc in one micro-op (counts as 2 instructions)
+    logic        is_pred;      // predicated ALU operation of a hammock (keeps src1 and flags if !cc)
     logic [15:0] fuse_imm;     // 16-bit signed immediate (-32768..+32767) for fused ALU/CMP/TEST + JCC
     logic [2:0]  seg_id;       // segment selector index (0=ES..5=GS, 6=FLAT)
     logic        addr16;       // 1 -> 16-bit effective address wrap before seg_base
   } dec_uop_t;
 
-  // Pre-decoded static dispatch metadata stored alongside uq[0:15] (cuts 3 LUT6 lvls off u_fe->u_be->u_lsu!)
+  // What the dispatch wants to know of a micro-op, decoded before the queue and kept beside it
   typedef struct packed {
-    logic [3:0] qtype;    // 4'd8 = generic ALU; else 0=BR,1=MUL,2=LD,3=FP0,4=NOP/SYS,5=ST,6=FPCW,7=FP1
+    logic [3:0] qtype;    // 8 = any ALU, 0 = branch, 1 = multiplier / divider, 2 = load, 3 = FP0, 4 = nothing / system, 5 = store, 6 = ALU2, 7 = FP1
     logic       has_rd;
     logic       is_fpst;   // PACK whose result goes into the entry of the next store in the store queue: that entry must be free
     logic       is_cwp;    // allocates a control register: FLDCW or a segment load
@@ -448,7 +447,7 @@ package x86_k62_pkg;
     return m;
   endfunction
 
-  // Renamed uop sent to Issue Queues & LSU
+  // Renamed micro-op for the issue queues and the LSU
   typedef struct packed {
     logic                valid;
     uop_op_t             op;
@@ -504,7 +503,7 @@ package x86_k62_pkg;
     logic                 is_fused;     // macro-fused ALU/CMP/TEST + JCC
     logic                 is_pred;      // predicated 1-insn hammock ALU uop
     logic [15:0]          fuse_imm;     // 16-bit signed immediate for fused op
-    logic                 is_internal;  // REP JZ_REG guard (no BPU PHT pollution)
+    logic                 is_internal;  // branch inside a REP loop: the predictor does not learn it
     logic [CKPT_BITS-1:0] ckpt_id;
     logic                 pred_taken;
     logic [31:0]          pred_target;
@@ -520,7 +519,7 @@ package x86_k62_pkg;
     logic                 addr16;       // 1 -> 16-bit EA wrap
   } ren_uop_t;
 
-  // Common Data Bus (CDB) writeback broadcast
+  // Result on its way to registers and ROB
   typedef struct packed {
     logic                valid;
     logic [ROB_BITS-1:0] rob_idx;
@@ -539,7 +538,7 @@ package x86_k62_pkg;
     logic [15:0]         exc_err;      // error code (0 when none)
   } cdb_t;
 
-  // FP CDB writeback broadcast
+  // The same for x87 / MMX
   typedef struct packed {
     logic                 valid;
     logic [ROB_BITS-1:0]  rob_idx;
@@ -555,7 +554,7 @@ package x86_k62_pkg;
     logic [31:0]          idata;
   } fp_cdb_t;
 
-  // Branch resolution packet from Port 0 -> Frontend + Backend
+  // Result of a branch (ALU0 -> front end and back end)
   typedef struct packed {
     logic                 valid;
     logic                 mispredict;
@@ -584,7 +583,7 @@ package x86_k62_pkg;
     return f.all || (f.wr ? ((r > f.br) || (r < f.hd)) : ((r > f.br) && (r < f.hd)));
   endfunction
 
-  // 256-bit (32-byte) cache line bus between L1I/L1D <-> L2 <-> Backing RAM
+  // Cache lines: 32 bytes
   localparam int unsigned LINE_BYTES = 32;
   localparam int unsigned LINE_BITS  = 256;
 

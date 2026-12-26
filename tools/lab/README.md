@@ -288,6 +288,52 @@
 | `wbit.py` | wbit.py <tag> <vm> [checkpoint]: bitstream of a routed checkpoint (fpga/wbit.tcl) |
 | `x87sum.py` | x87sum.py [n=10000] [tb=<tb_k62>] [board]: checksums over n operations of each kind (tests/dos/x87sum.asm) in the RTL simulator, written to LAB/x87sum_<n>.txt; with 'board' the same program runs in a DOS box of Windows on the board, and the sums are compared:  … |
 
+## `voodoo/`：The 3D card: recorded frames of games (gtrace_*: a Glide that writes down every command; vdtrace.py replays them in the RTL), the processor in the 3D games (c3_*), disks with the driver, measurements on the board（linked into `.build/lab/t/`）
+
+| File | What it does |
+|---|---|
+| `c3_bases.py` | preferred addresses of the games' modules (PE headers of the files on the guests' disks) -> cpu3d/bases.json |
+| `c3_build.py` | a glide2x.dll (open Glide source, own copy in cpu3d/glide) for scenes of 3D games on the core's simulator: as gtrace_build.py, but nothing is logged: a write to the chip is the plain store of the original macros. The "card" is 16 MB of memory at 6 … |
+| `c3_card.c` | gtrace_src.c without the log (c3_edit.py) |
+| `c3_cmp.py` | c3_cmp.py <warm> <insns> <jobs> <variant>[,...] <scene>...: clocks for the same instructions (--det, card) against c3f. A variant is a build (c3_lq32) or c3f with options (c3f:--ddr-lat:3); instructions differ by a few of 1000 where clock values are printed or … |
+| `c3_mod.py` | modules of a scene (PE headers at 64 KB steps in the linear space of the stopped program), and the linear memory of a checkpoint |
+| `c3_prof.py` | c3_prof.py <build> <scene>...: shares of the time (clocks at the head of the ROB) and of the instructions by module, and the hottest 64-byte blocks, from ck/h/c3_<build>_<scene>.prof |
+| `c3_run.py` | c3_run.py <build> <warm> <insns> <jobs> <scene>... [-- more options]: scenes of ck/v3c with the card (--vd); output in ck/h/c3_<build>_<scene>.txt; one line each: IPC, frames, shares |
+| `c3_scene.py` | c3_scene.py <scene>...: ck/v3/<scene>.ram -> ck/v3c/<scene>.ram: the page table entries of 60000000h..60FFFFFFh (the card of the plain Glide, ordinary memory in QEMU) point to E4000000h.. ; prints which modules' code the stop is in and how much of the region w … |
+| `c3_uni.py` | c3_uni.py <scene> [max instructions]: the scene (as it was in QEMU: the card is ordinary memory) in Unicorn, ring 3 only, flat linear memory made from the page tables, until the program enters the kernel or an unmapped page; then the same instructions on the R … |
+| `c3_up.py` | c3_up.py lq32\|uc8k: upper-bound experiments on copies of wt/cpu3d (.build/wt/x_c3_<name>), simulators ck/c3_<name> (no counters); nothing is kept in git |
+| `c3_vm.py` | c3_vm.py prep ut\|un \| run ut\|un SECONDS FIRST GAP COUNT: the game with the plain Glide (c3_build.py) in QEMU, own clones in cpu3d/vm; COUNT checkpoints (ring 3, any program address) from FIRST seconds after the start of the batch file, every GAP seconds -> ck/ … |
+| `glidebuild.py` | glide2x.dll and glide3x.dll for the Voodoo 1 (sst1) and Windows 98 from the open Glide source (sezero/glide, 3DFX GLIDE Source Code General Public License) in a copy, sources unchanged. fxinline.h is written here: the build computes it on this c … |
+| `glidetests.py` | the test programs of the open Glide source (test00..test29) as programs for Windows 98 that use 3dfx's own glide2x.dll (names _grGlideInit@0); .build/lab/voodoo/gtests/*.EXE and their textures; options of the tests: -n <frames>, -d <file> (frame … |
+| `gtget.py` | gtget.py <name>: fetches the frame buffers of the Glide tests (D:\GTESTS\T*.OUT, GT.LOG) from the running machine into .build/lab/voodoo/<name>/, decodes them (SRLE, 565) into PNG, one sheet of all: board/gt_<name>.png |
+| `gtrace_all.py` | gtrace_all.py RAWLOG NAME FIRST LAST: numbers of every frame FIRST..LAST of a run (records and the software Voodoo) -> trace/<NAME>_frames.csv; prints the distribution, so that windows can be chosen that stand for the whole |
+| `gtrace_build.py` | the logging glide2x.dll (own copy of the open Glide source in voodoo/glide_trace): like glidebuild.py, but no board is needed and every write to the chip goes into a file (gtrace_src.c). Changed files carry a note, as the 3DFX GLIDE Source Cod … |
+| `gtrace_check.py` | checks of the finished traces: does a picture depend on what was in the frame buffer before (VDT_GARBAGE), swap values, byte enables, registers written in the frames, checksums |
+| `gtrace_cut.py` | gtrace_cut.py RAWLOG NAME LABEL:FIRSTFRAME:COUNT ... : cuts windows out of a raw log (gtrace_src.c) -> voodoo/trace/<NAME>_<LABEL>.vdt (format: trace/README.md) INIT = everything up to the opening of the window as it was written; STATE = what is still in force … |
+| `gtrace_info.py` | gtrace_info.py FILE.vdt ... [--states N]: reads .vdt files (format: README.md) and prints per frame: triangles, writes by kind, texture upload bytes, histogram of the triangle areas, and the values of fbzMode, alphaMode, fogMode, textureMode, tLOD, fbzColorPat … |
+| `gtrace_lib.py` | the record functions are in voodoo/trace/gtrace_info.py (one copy); here only the raw log of the logging Glide |
+| `gtrace_png.py` | gtrace_png.py OUT.png WIDTH FILE...: pictures side by side (each scaled to WIDTH), for looking at |
+| `gtrace_raw.py` | gtrace_raw.py LOG [first last]: what is in a raw log: marks, frames (triangles, area, writes, texture bytes); --regs: the names of the first writes |
+| `gtrace_ref.py` | gtrace_ref.py FILE.vdt ...: replays every file in the software Voodoo (trace/vdtdraw), pictures and numbers -> trace/ref/<name>_<frame>.png, .raw and <name>.txt, and one sheet trace/ref/sheet.png |
+| `gtrace_run2.py` | gtrace_run2.py ut\|un SECONDS [picture interval]: the game with the logging Glide in QEMU: \grun ends it after SECONDS, then Windows shuts down (so that everything is on the disk); the log -> trace/raw/<name>.bin, the game's own log -> trace/raw/<name>.log |
+| `gtrace_src.c` | the "card" of the logging Glide (gtrace_build.py copies it to init/initvg/gtrace.inc, included at the end of util.c). No board: 16 MB of ordinary memory, status always idle, one ICS5342 DAC for the detection; every write goes into a file, 8 bytes … |
+| `gtrace_vm.py` | gtrace_vm.py prep ut\|un \| run ut\|un SECONDS 'command line' [picture interval] \| get ut\|un FILE OUT \| dir ut\|un DIR : the QEMU guests of the trace (images in voodoo/trace/vm; own clones). prep: C: with the Cirrus driver (games_vm/ga.img), D: of vd_games_d (Unre … |
+| `look.py` | look.py <name> [seconds before] [keys, e.g. Enter or Tab,Enter or 'text:abc' or 'click:400:300' or 'dbl:..' or 'run:command']...: acts on the machine that runs, then one picture board/vd_<name>.png |
+| `samecode.py` | Compare the code of two source trees without their comments and white space. samecode.py <treeA> <treeB> [-v] every .sv/.svh/.v/.vh file in rtl/ and soc/ samecode.py --self-test A tree is a directory, or a git revision (then the files come from the repository  … |
+| `synthrev.py` | synthrev.py <tag> <commit> <vm> [threads] [prog=SYNTH_AREA] [KEY=VALUE...]: build of a commit (rtl/, soc/ and fpga/ from git, the IP from the main tree) without touching the work tree |
+| `utprof.py` | utprof.py <name> [seconds]: Unreal Tournament with Glide (UTGLBEN.BAT) from the desktop; when the demo runs: profile by JTAG (prof.py) and counters; then out of the game, the result |
+| `utres.py` | result lines and the lines about Glide in the log of Unreal Tournament on the running machine |
+| `utvar.py` | utvar.py <tag> <batch>[,<batch>...] [profile seconds]: the demo of Unreal Tournament with each batch file: profile, counters, picture (board/vd_<tag>_<batch>.png), result of the game |
+| `vdall.py` | vdall.py <bitstream> <tag> [ut,unreal,gdi]: a bitstream with the Voodoo on the board: GDI pixel check, Unreal Tournament (demo, twice) and Unreal (time demo, two laps) with Glide, pictures every few seconds (board/vdall_<tag>_ut_NN.png, ..._un_NN.png; a sheet  … |
+| `vdcdc.py` | vdcdc.py <vd3\|vd3b> <vm>: our own timing check on the reports of a routed build, area, and the skew of the Voodoo's queues between two clocks (vd_cdc.tcl) |
+| `vdicons.py` | a start file on the desktop of the two disks with the Voodoo driver: Unreal Tournament (img/vd_games_d.img) and Unreal (img/vd_games_a.img) with the 3D card |
+| `vdparam.py` | vdparam.py <name>:<file>:<old>=><new>[;<file>:<old>=><new>] ...: variants of the Voodoo (text replaced in a copy of .build/wt/vd), each built and run over the recorded frames; one line each. Variants from a file: @<file>, one a line |
+| `vdprep.py` | vdprep.py [other images, e.g. games_a lab]: finishes the test disk with the driver (img/vd_games_d.img): marks of a clean shutdown, no 3dfx logo at the start of every program (only on this disk), Unreal Tournament with Glide (UTGL.INI, UTGLBEN.BAT: same demo a … |
+| `vdref.py` | vdref.py [tree]: the frames that the RTL drew from the recorded commands (vdtrace.py) against those of the software renderer (trace/vdtdraw.c, written on its own): colour and depth; a sheet with both and the difference x 8 |
+| `vdtdraw.c` | a small software Voodoo Graphics (one TMU) that replays a .vdt file: proves that the trace is complete, gives reference pictures and exact pixel counts. Written from the SST-1 specification; independent of the RTL. Not claimed to be exact in the las … |
+| `vdtrace.py` | vdtrace.py <tree>[,<tree>] [windows\|all] [think] [-v]: replays recorded frames of games in the Voodoo bench of the work trees (.build/wt/<tree>); one line a frame, checksums compared between the trees; -v: where the clocks go |
+| `vdunreal.py` | the Glide driver of Unreal (from its own disc) onto img/vd_games_a.img; the batch file waits for no refresh, as in the test of Unreal Tournament |
+
 ## `vid/`：Pictures and video（linked into `.build/lab/vid/`）
 
 | File | What it does |

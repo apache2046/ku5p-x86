@@ -1,12 +1,11 @@
 // ============================================================================
-// ucode_seq.sv — D2a Hardware Microcode Sequencer for Complex x86 Instructions
-// Runs in parallel with u_dec0 & rep_st_q inside fetch_decode.sv (0 extra LUTs
-// on the Wall-2 D1 predecode or uop_cache fast paths!).
+// ucode_seq.sv — microcode sequencer in stage D2a of fetch_decode.sv, for instructions that take several steps ("beats") of up to 4 micro-ops
+// It works beside the decoder u_dec0; uc_active says that its micro-ops count. (REP MOVS / STOS are not here but in fetch_decode.sv.)
 //
-// Supported instructions (16-bit & 32-bit operand/address/stack modes, all segs):
+// 16-bit and 32-bit operands, addresses and stacks, all segments:
 //   - 60       : PUSHA / PUSHAD              (3 beats, 9 uops)
 //   - 61       : POPA  / POPAD               (2 beats op32 / 4 beats op16)
-//   - C8       : ENTER alloc16, nest8        (1 beat nest=0; 2+nest beats nest>0)
+//   - C8       : ENTER alloc16, nest8        (nest 0 and 1; from 2 on one micro-op for the system unit)
 //   - A6 / A7  : CMPSB / CMPSW / CMPSD       (single & REPE/REPNE streaming loop)
 //   - AC / AD  : LODSB / LODSW / LODSD       (single & REP streaming loop)
 //   - AE / AF  : SCASB / SCASW / SCASD       (single & REPE/REPNE streaming loop)
@@ -255,7 +254,7 @@ module ucode_seq (
               uc_done             = 1'b1;
             end
           end else begin
-            // op16 POPA: must preserve upper 16 bits of all 7 popped registers!
+            // POPA: the upper halves of the seven registers stay
             case (st)
               3'd0: begin
                 uc_u[0]    = mk_ld_ss(REG_T0, REG_ESP, 32'd0);
@@ -307,7 +306,7 @@ module ucode_seq (
         // ------------------------------------------------------------------
         8'hC8: begin
           if (enter_nest == 5'd0) begin
-            // Fast 1-beat ENTER imm16, 0
+            // ENTER imm16, 0
             uc_u[0]         = mk_u(UOP_SUB, FU_ALU);
             uc_u[0].width   = sp_w; uc_u[0].rs1 = REG_ESP; uc_u[0].rd = REG_ESP;
             uc_u[0].use_imm = 1'b1; uc_u[0].imm = op_sz;
@@ -333,7 +332,7 @@ module ucode_seq (
             uc_next_st = 3'd0;
             uc_done    = 1'b1;
           end else if (enter_nest >= 5'd2) begin
-            // Route ENTER nest>=2 through sys_unit so a cross-page push cannot deadlock a younger display load via sq_xpage!
+            // nest >= 2: in the system unit. As micro-ops a push across a page and a younger load of the display could wait for each other (sq_xp)
             uc_u[0]             = mk_u(UOP_SYS_OP, FU_SYS);
             uc_u[0].width       = op32 ? W32 : W16;
             uc_u[0].imm         = {enter_alloc[15:0], 2'b00, op32, 2'b00, enter_nest[4:0], SYS_ENTER};
@@ -343,7 +342,7 @@ module ucode_seq (
             uc_next_cnt         = 5'd0;
             uc_done             = 1'b1;
           end else begin
-            // ENTER imm16, 1 (stores only, zero loads -> cannot deadlock!)
+            // ENTER imm16, 1 (only stores)
             case (st)
               3'd0: begin
                 // Push EBP/BP; save FrameTemp = rSP into T1
@@ -607,9 +606,9 @@ module ucode_seq (
 
         // ------------------------------------------------------------------
         // 6C / 6D: INSB / INSW / INSD (single & REP)
-        // Always pre-probe [ES:EDI] write permission & DTLB (UOP_ST cc=4'd15, no SQ write)
-        // BEFORE UOP_IN so a cross-page DTLB miss or #PF/#GP faults/walks BEFORE popping
-        // a word from a side-effecting I/O FIFO port (e.g. IDE 0x1F0)!
+        // First a probe of [ES:EDI] for writing (UOP_ST with cc=4'd15, no entry in the store queue): a page fault or #GP
+        // must come before UOP_IN takes a word out of a device
+        // (e.g. IDE 0x1F0)
         // ------------------------------------------------------------------
         8'h6C, 8'h6D: begin
           if (!has_rep) begin

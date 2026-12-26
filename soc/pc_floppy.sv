@@ -1,17 +1,15 @@
 // ============================================================================
-// pc_floppy.sv — Standard IBM PC/AT Intel 82077AA Floppy Controller Stub
-//                (No physical drives attached; clean HSFLOP.PDR / BIOS probe)
+// pc_floppy.sv — floppy controller (82077AA) without a drive, so that the BIOS and the driver of Windows find one that answers
 //
-// I/O Ports (8-bit Legacy ISA byte interface, registered io_readdata):
-//   0x3F2 (addr=3'd2): DOR  (Digital Output Register — bit2=nRESET, bit3=DMA/IRQ en)
-//   0x3F4 (addr=3'd4): MSR  (read: Main Status Register) / DSR (write: bit7=SW reset)
-//   0x3F5 (addr=3'd5): FIFO (command / parameter / result bytes)
-//   0x3F7 (addr=3'd7): DIR  (read: 0x80 Disk Change / no media) / CCR (write: ignored)
-//   (0x3F6 is Primary IDE Alternate Status / DevCtl — decoded by pc_ata_ide!)
+// Ports (8 bits, io_readdata is registered):
+//   0x3F2: DOR  (bit 2 = 0: reset, bit 3 = interrupt and DMA on)
+//   0x3F4: MSR  (read), DSR (write: bit 7 = reset)
+//   0x3F5: commands, parameters, results
+//   0x3F7: DIR  (read: 80h, disk changed = no disk), CCR (write: ignored)
+//   (0x3F6 belongs to the IDE controller, pc_ata_ide.sv)
 //
-// Interrupt:
-//   IRQ6 raised on DOR nRESET release / DSR SW reset / Seek / Recalibrate /
-//   Data-Transfer no-media error completion, gated by DOR[3] && DOR[2].
+// IRQ6: after a reset by DOR or DSR, after SEEK and RECALIBRATE, and when a data command has failed because there is
+//   no disk; only while DOR[3] and DOR[2] are 1.
 // ============================================================================
 module pc_floppy (
   input  logic       clk,

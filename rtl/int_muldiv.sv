@@ -1,8 +1,9 @@
 // ============================================================================
-// int_muldiv.sv — Pipelined DSP48E2 Integer Multiply + Fast Radix-4 Divide
-// - MUL/IMUL: 3-cycle fully pipelined (1 op/cycle throughput), DSP48E2 mapped
-// - DIV/IDIV: Radix-4 restoring, leading zeros of the quotient are skipped: 1 (sizes) + ceil((quotient bits + 1) / 2) cycles for all widths
+// int_muldiv.sv — integer multiplier and divider, behind port 1 (IQ_ALU1) of the back end
+// - MUL / IMUL: 3 clocks, one a clock (DSP48E2)
+// - DIV / IDIV: radix 4, restoring; the leading zeros of the quotient are skipped: 1 clock (sizes) + ceil((quotient bits + 1) / 2) for all widths
 // - DIV_PREP only latches the high half and never occupies the divider; DIV_R queues behind a running DIV_Q
+// - SHLD / SHRD by CL (three operands) use the latch of DIV_PREP, too
 // ============================================================================
 module int_muldiv (
   input  logic                          clk,
@@ -33,7 +34,7 @@ module int_muldiv (
   import x86_k62_pkg::*;
 
   // --------------------------------------------------------------------------
-  // Part A: 3-stage Pipelined DSP48E2 32x32 Signed/Unsigned Multiplier
+  // Part A: 32 x 32 Multiplier, Signed or Unsigned, 3 Stages
   // --------------------------------------------------------------------------
   typedef struct packed {
     logic                valid;
@@ -55,7 +56,7 @@ module int_muldiv (
   (* use_dsp = "yes" *) logic signed [65:0] mprod2;
   logic [31:0] mul_res_val;
   logic        mul_ovf;
-  cdb_t mul_wb_q; // Stage 3 pure-FF output register (isolates mprod2->mul_ovf from u_be/ex0_q!)
+  cdb_t mul_wb_q; // third stage: result register
 
   wire is_mul_req = req_valid && (req_op inside {UOP_IMUL, UOP_IMUL_HI, UOP_MUL_LO, UOP_MUL_HI});
   wire is_signed_m = (req_op inside {UOP_IMUL, UOP_IMUL_HI});
@@ -101,7 +102,7 @@ module int_muldiv (
       m2.valid        <= m1.valid && !(flush && rob_fl(flush_rng, m1.rob_idx));
       mprod2          <= ma1 * mb1;
 
-      // Stage 3: pure-FF result + overflow flag register (3-cycle pipelined 1/cyc IMUL -> +1.5 ns!)
+      // Stage 3: result and overflow flag
       mul_wb_q              <= '0;
       if (m2.valid && !(flush && rob_fl(flush_rng, m2.rob_idx))) begin
         mul_wb_q.valid        <= 1'b1;
@@ -147,10 +148,9 @@ module int_muldiv (
   end
 
   // --------------------------------------------------------------------------
-  // Part B: Fast Radix-4 Restoring Divider (DIV / IDIV, 16-bit & 32-bit)
-  // UOP_DIV_PREP captures EDX (dividend high) in 1 cycle; then UOP_DIV_Q /
-  // UOP_IDIV_Q computes both Q and R in 8 (W16) or 16 (W32) cycles and caches
-  // R so the paired UOP_DIV_R / UOP_IDIV_R returns in 1 cycle!
+  // Part B: Divider (DIV / IDIV, 8, 16 and 32 bits), SHLD / SHRD by CL
+  // UOP_DIV_PREP brings EDX (the upper half of the dividend); UOP_DIV_Q / UOP_IDIV_Q computes the quotient and the
+  // remainder and keeps the latter, so that UOP_DIV_R / UOP_IDIV_R behind it only has to read it
   // --------------------------------------------------------------------------
   typedef enum logic [1:0] { D_IDLE, D_NORM, D_RUN, D_DONE } dstate_t;
   dstate_t dstate;
@@ -447,7 +447,7 @@ module int_muldiv (
     end
   end
 
-  // Combine pure-FF MUL and DIV writebacks (1-LUT2 mux -> ZERO comb depth out of u_muldiv!)
+  // Write-back: multiplier first, then the divider, then a DIV_PREP
   always_comb begin
     if (mul_wb_q.valid)
       wb_out = mul_wb_q;

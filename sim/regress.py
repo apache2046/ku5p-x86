@@ -111,6 +111,8 @@ def tasks(tier, py, tb, seed, jobs):
     T.append(('random', 'rep_io', [py, '-B', SIM + '/fuzz_rep_io.py', '--tb', tb, '--seeds', str(1000 if full else 40), '--base', str(seed * 1000), '--jobs', '4' if full else '2'], 'REP INS / OUTS: an element read twice, lost, or before its fault; registers in interrupts and faults'))
     T.append(('random', 'tag_word', [py, '-B', SIM + '/fuzz_tags.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000), '--jobs', '2'], 'x87 / MMX tag word'))
     T.append(('module', 'x87_exact', [py, '-B', SIM + '/x87_exact.py', '--tb', tb, '--n', '300000' if full else '10000', '--seed', str(seed)], 'x87 against exact arithmetic: rounding, precision, NaN, denormal results, transcendental instructions'))
+    T.append(('module', 'voodoo_random', [py, '-B', SIM + '/test_voodoo_random.py', '--seeds', '1:300' if full else '1:60', '--jobs', '4' if full else '2'], 'random operations on the 3D card: memory, counters, order of what follows a triangle'))
+    T.append(('module', 'voodoo_card', [py, '-B', SIM + '/test_voodoo_card.py', str(seed)], 'the 3D card on its bus: queues, memory port, configuration, posted writes'))
     T.append(('directed', 'isa_sys', [py, '-B', SIM + '/test_isa_sys.py', '--tb', tb, *(['--full'] if full else [])], 'LOCK, gates, limits, restart after page faults, privileges, undefined opcodes'))
     for mode in ('sys', 'pf'): T.append(('random', f'isa_forms_{mode}', [py, '-B', SIM + '/fuzz_isa.py', '--tb', tb, '--mode', mode, '--n', '1500' if full else '40', '--seed', str(seed * 1000), '--jobs', '4' if full else '2'], 'instruction forms that the other generators never make; pf: page faults at any instruction'))
     T.append(('random', 'page_faults', [py, '-B', SIM + '/fuzz_isa.py', '--tb', tb, '--mode', 'pf', '--cat', 'all', '--n', '60' if full else '2', '--seed', str(seed * 1000), '--jobs', '4' if full else '2'], 'every random category with absent and read-only pages'))
@@ -181,7 +183,7 @@ def mutants(py, only, jobs, seed):
             for d in ('rtl', 'sim', 'tests'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'out', '__pycache__', 'tb_*[!p]'), symlinks=True)
             for d in ('soc/vendor', 'soc/firmware', 'soc/net', 'soc/cardtool', 'soc/sim/win_post', 'soc/sim/s3_accel_cmp', 'soc/sim/s3_big', 'soc/sim/s3_crtc'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'tb_win_post', 'tb_s3_accel', 'tb_s3_big', 'tb_s3_crtc'))
             for f in glob.glob(ROOT + '/soc/*.sv'): shutil.copy(f, D + '/soc/')
-            shutil.copy(ROOT + '/Makefile', D); os.makedirs(D + '/tools', exist_ok=True); [shutil.copy(ROOT + '/tools/' + x, D + '/tools/') for x in ('ku5_atapi.py', 'ku5_card.py', 'mkcard.py', 'ku5_jtag_probe.py')]
+            shutil.copytree(ROOT + '/soc/voodoo', D + '/soc/voodoo'); os.makedirs(D + '/fpga'); shutil.copy(ROOT + '/fpga/build_ku5p_pc.tcl', D + '/fpga/'); shutil.copy(ROOT + '/Makefile', D); os.makedirs(D + '/tools', exist_ok=True); [shutil.copy(ROOT + '/tools/' + x, D + '/tools/') for x in ('ku5_atapi.py', 'ku5_card.py', 'mkcard.py', 'ku5_jtag_probe.py')]
             for f in glob.glob(SIM + '/tb_*.cpp'): shutil.copy(f, D + '/sim/')
             for f, x, y in m['edits']:
                 t = open(f'{D}/{f}').read()
@@ -191,7 +193,7 @@ def mutants(py, only, jobs, seed):
             if any(n.startswith('caches') for n in m['tests']): r = subprocess.run(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), cwd=D, capture_output=True, text=True)
             if any(n.startswith('muldiv') for n in m['tests']): r = subprocess.run(verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'), cwd=D, capture_output=True, text=True)
             if any(n.startswith('trans_') for n in m['tests']): r = subprocess.run(verilate('trans_wrap', TRANS, 'trans', 'sim/obj_trans', RANDOM), cwd=D, capture_output=True, text=True)
-            if r.returncode == 0 and not all(re.match('caches|muldiv|trans_|win_post|s3_model|vid_scaler|s3_cursor|link|vhid|ut5d_atapi|card|mkcard|pins', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
+            if r.returncode == 0 and not all(re.match('caches|muldiv|trans_|win_post|s3_model|vid_scaler|s3_cursor|link|vhid|ut5d_atapi|card|mkcard|pins|voodoo', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
             if r.returncode: return m, None, 'build: ' + (r.stdout + r.stderr)[-400:], time.time() - t0
             found = []
             for n in m['tests']:

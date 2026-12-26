@@ -1,25 +1,18 @@
 // ============================================================================
-// ku5p_ddr4_bridge.sv — Full-Duplex Pipelined Async-CDC DDR4 Bridge (v6.2)
-// Maps 128 MiB guest RAM (ram_line_addr[21:0], 22-bit 32B cache-line index)
-// onto Xilinx UltraScale+ DDR4 MIG Native UI (1 BL8 burst = 256b, app_addr += 8).
+// ku5p_ddr4_bridge.sv — all users of the DDR4: from lines of 32 bytes to the user interface of the controller (one burst of 8 = 256 bits)
 //
-// Features:
-//   - 4-Entry Gray-Coded Posted-Write Async FIFO (`wf`): 1-cycle write accept!
-//   - 4-Entry Gray-Coded Read Request Async FIFO (`rf_req`) + 4-Entry Gray-Coded
-//     Read Response Async FIFO (`rf_resp`): up to 4 concurrent DDR4 MIG reads
-//     in flight simultaneously (exploits MIG multi-bank reordering with PG150
-//     guaranteed in-order `app_rd_data_valid` returns)!
-//   - Dual-mode interface:
-//       * `ram_pipe_en = 0` (legacy): 1 demand read at a time, `ram_ack` fires
-//         on write accept or read data return (100% backwards-compatible).
-//       * `ram_pipe_en = 1` (pipelined): `ram_cmd_ack` fires in 1 cycle when
-//         read/write enters FIFO; `ram_rd_valid` pops returning read lines!
-//   - Exact soc_clk RAW (read-after-write) & WAR (write-after-read) hazard guard.
-//   - Strict Xilinx PG150 UI_WR_WDF -> UI_WR_CMD sequencing & safe mid-op soc_rst.
-//   - Second client: the video side (vid_mem_port) with lines above the 128 MiB of the guest. Reads of both take turns, writes
-//     follow when no read waits; the controller returns data in order, `own` remembers whose they are.
-//   - Third client: the disk store (ku5_store), whole lines anywhere in the 2 GB. It comes last, but not later than 64 clocks after its request,
-//     and goes on while the PC is in reset (sectors the guest has written are still on their way to the host then).
+// First client: the memory of the PC (128 MB), in its own clock:
+//   - writes (`wf`), read requests (`rf_req`) and read data (`rf_resp`) go through asynchronous FIFOs of 4 entries with Gray-coded pointers:
+//     a write is accepted in one clock, up to 4 reads are under way
+//   - `ram_pipe_en = 1` (the board): `ram_cmd_ack` when a command is in its FIFO, `ram_rd_valid` with the data, in order.
+//     `ram_pipe_en = 0`: one read at a time, `ram_ack` when a write is accepted or the data are there
+//   - a read waits for an earlier write to the same line, and a write for an earlier read
+//   - the write data go to the controller before the command (PG150); a reset of the PC in the middle of an operation is allowed
+// Second client: the video side (vid_mem_port) with lines above the 128 MB of the PC. Reads of both take turns, writes
+//   follow when no read waits; the controller returns data in order, `own` remembers whose they are.
+// Third client: the disk store (ku5_store), whole lines anywhere in the 2 GB. It comes last, but not later than 64 clocks after its request,
+//   and goes on while the PC is in reset (sectors the guest has written are still on their way to the host then).
+// Fourth client: the Voodoo, see its ports.
 // ============================================================================
 module ku5p_ddr4_bridge (
   // ---- SoC Clock Domain (pc_soc_top) ----
@@ -27,12 +20,12 @@ module ku5p_ddr4_bridge (
   input  logic         soc_rst,
   input  logic         ram_req,
   input  logic         ram_wr,
-  input  logic [21:0]  ram_line_addr, // 128 MiB = 4M x 32B lines
+  input  logic [21:0]  ram_line_addr, // 4M lines
   input  logic [255:0] ram_wdata,
-  input  logic         ram_pipe_en,   // 1=split cmd_ack/rd_valid pipelined mode
-  output logic         ram_ack,       // Legacy ack (WR accept OR RD data return)
-  output logic         ram_cmd_ack,   // 1-cycle command accept (WR or RD into FIFO)
-  output logic         ram_rd_valid,  // 1-cycle returning read data valid on ram_rdata
+  input  logic         ram_pipe_en,   // 1 = the pipelined interface
+  output logic         ram_ack,       // write accepted, or read data (ram_pipe_en = 0)
+  output logic         ram_cmd_ack,   // command accepted, one clock
+  output logic         ram_rd_valid,  // ram_rdata is valid, one clock
   output logic [255:0] ram_rdata,
 
   // ---- DDR4 MIG Native UI Clock Domain (ui_clk) ----
@@ -71,7 +64,17 @@ module ku5p_ddr4_bridge (
   input  logic [255:0] k_data  = 256'd0,
   output logic         k_ready,
   output logic         kd_valid,        // data of its reads, in order
-  output logic [255:0] kd_data
+  output logic [255:0] kd_data,
+
+  // ---- Voodoo (ui_clk; unused: leave open): lines behind the reads of the PC and of the display, not later than 16 clocks after its request; goes on in reset, too ----
+  input  logic         g_valid = 1'b0,
+  input  logic         g_wr    = 1'b0,
+  input  logic [25:0]  g_addr  = 26'd0,
+  input  logic [255:0] g_data  = 256'd0,
+  input  logic [31:0]  g_be    = 32'd0,
+  output logic         g_ready,
+  output logic         gd_valid,
+  output logic [255:0] gd_data
 );
   function automatic logic [2:0] bin2gray(input logic [2:0] b);
     return b ^ (b >> 1);
@@ -81,7 +84,7 @@ module ku5p_ddr4_bridge (
     return {g[2], g[2] ^ g[1], g[2] ^ g[1] ^ g[0]};
   endfunction
 
-  // ---- 1. 4-Entry Posted-Write Async FIFO (`wf`: soc_clk -> ui_clk) ----
+  // ---- 1. Writes, 4 entries (soc_clk -> ui_clk) ----
   logic [21:0]  wf_addr [0:3];
   logic [255:0] wf_data [0:3];
 
@@ -98,7 +101,7 @@ module ku5p_ddr4_bridge (
   wire       wf_full_soc     = (wf_wptr_gray_soc == {~wf_rptr_g_s2_soc[2:1], wf_rptr_g_s2_soc[0]});
   wire       wf_empty_ui     = (wf_rptr_gray_ui == wf_wptr_g_s2_ui);
 
-  // ---- 2. 4-Entry Read Request Async FIFO (`rf_req`: soc_clk -> ui_clk) ----
+  // ---- 2. Read requests, 4 entries (soc_clk -> ui_clk) ----
   logic [21:0]  rf_req_addr [0:3];
 
   logic [2:0]   rf_req_wptr_soc, rf_req_wptr_gray_soc;
@@ -114,7 +117,7 @@ module ku5p_ddr4_bridge (
   wire       rf_req_full_soc     = (rf_req_wptr_gray_soc == {~rf_req_rptr_g_s2_soc[2:1], rf_req_rptr_g_s2_soc[0]});
   wire       rf_req_empty_ui     = (rf_req_rptr_gray_ui == rf_req_wptr_g_s2_ui);
 
-  // ---- 3. 4-Entry Read Response Async FIFO (`rf_resp`: ui_clk -> soc_clk) ----
+  // ---- 3. Read data, 4 entries (ui_clk -> soc_clk) ----
   logic [255:0] rf_resp_data [0:3];
 
   logic [2:0]   rf_resp_wptr_ui, rf_resp_wptr_gray_ui;
@@ -129,7 +132,7 @@ module ku5p_ddr4_bridge (
   wire [2:0] rf_resp_cnt_ui      = rf_resp_wptr_ui - rf_resp_rptr_bin_ui;
   wire       rf_resp_empty_soc   = (rf_resp_rptr_gray_soc == rf_resp_wptr_g_s2_soc);
 
-  // ---- SoC-Domain Pending Latch + Exact RAW & WAR Hazard Guards ----
+  // ---- Request that has to wait; addresses that are still under way ----
   logic         pend_v_q, pend_wr_q;
   logic [21:0]  pend_addr_q;
   logic [255:0] pend_wdata_q;
@@ -189,7 +192,7 @@ module ku5p_ddr4_bridge (
       ram_cmd_ack  <= 1'b0;
       ram_rd_valid <= 1'b0;
 
-      // 1. Pop returning DDR4 read responses independently of command channel!
+      // 1. Data that have come back
       if (!rf_resp_empty_soc) begin
         logic [2:0] nrp;
         nrp = rf_resp_rptr_soc + 3'd1;
@@ -201,8 +204,7 @@ module ku5p_ddr4_bridge (
         if (!ram_pipe_en) ram_ack <= 1'b1;
       end
 
-      // C14: Unconditional wf_data write into next free slot when !wf_full_soc
-      // (cuts u_l2/state -> ram_req -> war_haz_soc -> 1,024 wf_data CE pins -> +3.0 ns!)
+      // The data go into the next free place whenever there is one, without waiting for the comparison of the addresses (that way was too long).
       // The same for the addresses and for the pending request: a free place takes whatever is there, only the pointers and pend_v_q wait for the
       // hazard compare. (The compare looks at places between the pointers only, the other clock's side reads behind them only.)
       if (!wf_full_soc) begin
@@ -215,7 +217,7 @@ module ku5p_ddr4_bridge (
         pend_wdata_q <= ram_wdata;
       end
 
-      // 2. Accept new Read or Posted-Write command (supports 1-cycle pulse & held ram_req)
+      // 2. Accept new Read or write (a pulse of one clock, or held)
       if (pend_v_q) begin
         if (pend_wr_q) begin
           if (can_push_wr) begin
@@ -268,7 +270,7 @@ module ku5p_ddr4_bridge (
     end
   end
 
-  // ---- UI-Domain (250 MHz): Pipelined Read-Priority + Strict PG150 Write FSM ----
+  // ---- ui_clk (250 MHz): one command after the other, reads before writes ----
   (* ASYNC_REG = "TRUE" *) logic [1:0] soc_rst_ui_sync;
   typedef enum logic [3:0] {
     UI_IDLE   = 4'd0,
@@ -280,13 +282,17 @@ module ku5p_ddr4_bridge (
     UI_VR_CMD = 4'd7,
     UI_KW_WDF = 4'd8,
     UI_KW_CMD = 4'd9,
-    UI_KR_CMD = 4'd10
+    UI_KR_CMD = 4'd10,
+    UI_GW_WDF = 4'd11,
+    UI_GW_CMD = 4'd12,
+    UI_GR_CMD = 4'd13
   } ui_state_t;
 
   ui_state_t    ui_state;
-  logic [2:0]   rd_inflight_ui; // Live non-aborted MIG reads awaiting app_rd_data_valid
+  logic [2:0]   rd_inflight_ui; // reads of the PC in the controller whose data are still wanted
   // Reads in the controller, oldest first: whose they are, and whether the SoC was reset since (their data is dropped then)
-  logic [31:0]  own_vid, own_k, own_dead;
+  logic [31:0]  own_vid, own_k, own_g, own_dead;
+  logic [3:0]   g_age_q;
   logic [4:0]   own_wp, own_rp;
   wire  [4:0]   own_cnt  = own_wp - own_rp;
   wire          own_room = (own_cnt < 5'd28);
@@ -297,7 +303,7 @@ module ku5p_ddr4_bridge (
   logic [5:0]   k_age_q;                 // how long the disk store has been waiting
   logic [255:0] ui_cur_wdata_q;
 
-  // Never allow more than 4 total live reads (in-MIG + buffered in rf_resp) -> 0 overflow!
+  // At most 4 reads of the PC, in the controller or in rf_resp, so that rf_resp cannot overflow
   wire [3:0] rd_total_out_ui = {1'b0, rd_inflight_ui} + {1'b0, rf_resp_cnt_ui};
   wire       rd_slot_avail   = (rd_total_out_ui < 4'd4) && own_room;
   wire       k_late          = &k_age_q;
@@ -318,24 +324,27 @@ module ku5p_ddr4_bridge (
       rf_resp_wptr_ui      <= 3'd0;
       rf_resp_wptr_gray_ui <= 3'd0;
       rd_inflight_ui       <= 3'd0;
-      own_vid <= '0; own_k <= '0; own_dead <= '0; k_age_q <= '0; own_wp <= '0; own_rp <= '0; turn_rd <= 1'b0; turn_wr <= 1'b0; ui_cur_mask_q <= '0;
+      own_vid <= '0; own_k <= '0; own_g <= '0; g_age_q <= '0; own_dead <= '0; k_age_q <= '0; own_wp <= '0; own_rp <= '0; turn_rd <= 1'b0; turn_wr <= 1'b0; ui_cur_mask_q <= '0;
       wr_aborted_ui        <= 1'b0;
       ui_state             <= UI_IDLE;
       ui_cur_addr_q        <= 26'd0;
       ui_cur_wdata_q       <= '0;
     end else begin
       logic [2:0] next_inflight;
-      logic       rd_cmd_fire, vr_cmd_fire, kr_cmd_fire, rd_ret_live;
+      logic       rd_cmd_fire, vr_cmd_fire, kr_cmd_fire, gr_cmd_fire, rd_ret_live;
 
       soc_rst_ui_sync <= {soc_rst_ui_sync[0], soc_rst};
 
       rd_cmd_fire  = (ui_state == UI_RD_CMD) && app_rdy;
       vr_cmd_fire  = (ui_state == UI_VR_CMD) && app_rdy;
       kr_cmd_fire  = (ui_state == UI_KR_CMD) && app_rdy;
-      rd_ret_live  = app_rd_data_valid && !own_vid[own_rp] && !own_k[own_rp] && !own_dead[own_rp];
+      gr_cmd_fire  = (ui_state == UI_GR_CMD) && app_rdy;
+      if (!g_valid || g_ready) g_age_q <= '0; else if (!(&g_age_q)) g_age_q <= g_age_q + 4'd1;
+      rd_ret_live  = app_rd_data_valid && !own_vid[own_rp] && !own_k[own_rp] && !own_g[own_rp] && !own_dead[own_rp];
       if (!k_valid || k_ready)  k_age_q <= '0;
       else if (!k_late)         k_age_q <= k_age_q + 6'd1;
-      if (rd_cmd_fire || vr_cmd_fire || kr_cmd_fire) begin
+      if (rd_cmd_fire || vr_cmd_fire || kr_cmd_fire || gr_cmd_fire) begin
+        own_g[own_wp]    <= gr_cmd_fire;
         own_vid[own_wp]  <= vr_cmd_fire;
         own_k[own_wp]    <= kr_cmd_fire;
         own_dead[own_wp] <= wr_aborted_ui || soc_rst_ui_sync[1];
@@ -347,8 +356,8 @@ module ku5p_ddr4_bridge (
                                      - {2'd0, rd_ret_live};
 
       if (soc_rst_ui_sync[1]) begin
-        // Soft reset in soc_clk: convert any live in-MIG reads into silent-drain aborts
-        // and reset all async FIFO pointers cleanly without violating MIG PG150 protocol!
+        // The PC is in reset: the data of its reads that are in the controller are dropped, and the FIFOs begin again.
+        // A command that has begun is finished (PG150)
         wf_wptr_g_s1_ui      <= 3'd0;
         wf_wptr_g_s2_ui      <= 3'd0;
         rf_req_wptr_g_s1_ui  <= 3'd0;
@@ -374,7 +383,7 @@ module ku5p_ddr4_bridge (
         rf_resp_rptr_g_s2_ui <= rf_resp_rptr_g_s1_ui;
         rd_inflight_ui       <= next_inflight;
 
-        // Decoupled in-order read response capture into rf_resp (every cycle!)
+        // Data of the PC's reads, in order
         if (rd_ret_live) begin
           logic [2:0] nw_resp;
           nw_resp = rf_resp_wptr_ui + 3'd1;
@@ -384,7 +393,7 @@ module ku5p_ddr4_bridge (
         end
       end
 
-      // Command FSM: strict Read priority over Posted-Write, back-to-back reads!
+      // Commands: reads before writes
       case (ui_state)
         UI_IDLE: begin
           if (init_calib_complete && k_valid && (k_wr || own_room) &&
@@ -393,6 +402,11 @@ module ku5p_ddr4_bridge (
             ui_cur_wdata_q <= k_data;
             ui_cur_mask_q  <= 32'd0;
             ui_state       <= k_wr ? UI_KW_WDF : UI_KR_CMD;
+          end else if (init_calib_complete && g_valid && (g_wr || own_room) && ((&g_age_q) || soc_rst_ui_sync[1] || !(vq_valid || !rf_req_empty_ui))) begin
+            ui_cur_addr_q  <= g_addr;
+            ui_cur_wdata_q <= g_data;
+            ui_cur_mask_q  <= ~g_be;
+            ui_state       <= g_wr ? UI_GW_WDF : UI_GR_CMD;
           end else if (!soc_rst_ui_sync[1] && init_calib_complete) begin
             if (vq_valid && own_room && (turn_rd || rf_req_empty_ui || !rd_slot_avail)) begin
               wr_aborted_ui <= 1'b0;
@@ -459,6 +473,9 @@ module ku5p_ddr4_bridge (
         UI_KW_WDF: if (app_wdf_rdy) ui_state <= UI_KW_CMD;
         UI_KW_CMD: if (app_rdy) begin wr_aborted_ui <= 1'b0; ui_state <= UI_IDLE; end
         UI_KR_CMD: if (app_rdy) begin wr_aborted_ui <= 1'b0; ui_state <= UI_IDLE; end
+        UI_GW_WDF: if (app_wdf_rdy) ui_state <= UI_GW_CMD;
+        UI_GW_CMD: if (app_rdy) begin wr_aborted_ui <= 1'b0; ui_state <= UI_IDLE; end
+        UI_GR_CMD: if (app_rdy) begin wr_aborted_ui <= 1'b0; ui_state <= UI_IDLE; end
 
         default: ui_state <= UI_IDLE;
       endcase
@@ -467,13 +484,13 @@ module ku5p_ddr4_bridge (
 
   // the guest's 128 MiB at 0, the video side's 32 MiB (line numbers of 20 bits) right above them, the disk store from 240 MiB on
   // (app_addr[28:0] counts 4 bytes: 8 for a line)
-  wire ui_is_wr = (ui_state == UI_WR_CMD) || (ui_state == UI_VW_CMD) || (ui_state == UI_KW_CMD);
+  wire ui_is_wr = (ui_state == UI_WR_CMD) || (ui_state == UI_VW_CMD) || (ui_state == UI_KW_CMD) || (ui_state == UI_GW_CMD);
   assign app_addr     = {ui_cur_addr_q, 3'b000};
   assign app_cmd      = ui_is_wr ? 3'b000 : 3'b001;
-  assign app_en       = ui_is_wr || (ui_state == UI_RD_CMD) || (ui_state == UI_VR_CMD) || (ui_state == UI_KR_CMD);
+  assign app_en       = ui_is_wr || (ui_state == UI_RD_CMD) || (ui_state == UI_VR_CMD) || (ui_state == UI_KR_CMD) || (ui_state == UI_GR_CMD);
   assign app_wdf_data = ui_cur_wdata_q;
   assign app_wdf_mask = ui_cur_mask_q;
-  assign app_wdf_wren = (ui_state == UI_WR_WDF) || (ui_state == UI_VW_WDF) || (ui_state == UI_KW_WDF);
+  assign app_wdf_wren = (ui_state == UI_WR_WDF) || (ui_state == UI_VW_WDF) || (ui_state == UI_KW_WDF) || (ui_state == UI_GW_WDF);
   assign app_wdf_end  = app_wdf_wren;
 
   wire v_live = !wr_aborted_ui && !soc_rst_ui_sync[1];
@@ -485,4 +502,7 @@ module ku5p_ddr4_bridge (
   assign k_ready  = ((ui_state == UI_KW_CMD) || (ui_state == UI_KR_CMD)) && app_rdy;
   assign kd_valid = app_rd_data_valid && own_k[own_rp];
   assign kd_data  = app_rd_data;
+  assign g_ready  = ((ui_state == UI_GW_CMD) || (ui_state == UI_GR_CMD)) && app_rdy;
+  assign gd_valid = app_rd_data_valid && own_g[own_rp];
+  assign gd_data  = app_rd_data;
 endmodule

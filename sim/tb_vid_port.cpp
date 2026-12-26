@@ -21,19 +21,22 @@ typedef Vvid_port_wrap D;
 static D* d;
 static uint64_t now_soc = 0, now_ui = 0, t_soc = 3125, t_ui = 2000;   // 160 and 250 MHz
 static const uint32_t MEM = 1u << 28;                                 // 256 MB of the controller: guest 0 - 128 MB, video right above
-static std::vector<uint8_t> dram(MEM), guest(1 << 22), vram(4 << 20), fstore(16 << 20), store(4 << 20);   // (guest traffic in 4 MB)
+static std::vector<uint8_t> dram(MEM), guest(1 << 22), vram(4 << 20), fstore(16 << 20), store(4 << 20), voo(4 << 20);   // (guest traffic in 4 MB)
 static const uint32_t KA = 0x0A000000;                                 // the disk store: 4 MB from 160 MB on; it goes on while the PC is in reset
+static const uint32_t GA = 0x08400000;                                 // the Voodoo: 132 MB on, right behind the video memory, the frame store begins 12 MB later; it goes on, too
 static int errors = 0;
 #define BAD(...) do { std::printf("ERROR @%llu: ", (unsigned long long)now_soc); std::printf(__VA_ARGS__); std::printf("\n"); if (++errors > 20) std::exit(1); } while (0)
 
 // ---- memory controller: commands in order, data of a write before or with its command, read data in order ----
 struct Rd { uint8_t b[32]; uint64_t at; };
 static std::deque<Rd> rq; static bool wd_v = false; static uint8_t wd_b[32]; static uint32_t wd_m; static int stall = 3; static uint64_t n_rd = 0, n_wr = 0;
-struct Store { bool req = false, wr = false; uint32_t a = 0; uint8_t w[32]; std::deque<std::pair<uint32_t, std::vector<uint8_t>>> rd; uint64_t t0 = 0, worst = 0, n = 0; int p = 3; } ks;
+struct Store { bool req = false, wr = false; uint32_t a = 0; uint8_t w[32]; std::deque<std::pair<uint32_t, std::vector<uint8_t>>> rd; uint64_t t0 = 0, worst = 0, n = 0; int p = 3; uint32_t be = 0; } ks, gs;
 static void ui_sample() {
   now_ui++;
   if (d->kd_valid) { if (ks.rd.empty()) BAD("store data without a request"); else { if (std::memcmp(&d->kd_data[0], ks.rd.front().second.data(), 32)) BAD("store read %x", ks.rd.front().first); ks.rd.pop_front(); } }
   if (d->k_valid && d->k_ready) { if (ks.wr) std::memcpy(&store[ks.a], ks.w, 32); else ks.rd.push_back({ks.a, std::vector<uint8_t>(&store[ks.a], &store[ks.a] + 32)}); ks.req = false; ks.n++; if (now_ui - ks.t0 > ks.worst) ks.worst = now_ui - ks.t0; }
+  if (d->gd_valid) { if (gs.rd.empty()) BAD("Voodoo data without a request"); else { if (std::memcmp(&d->gd_data[0], gs.rd.front().second.data(), 32)) BAD("Voodoo read %x", gs.rd.front().first); gs.rd.pop_front(); } }
+  if (d->g_valid && d->g_ready) { if (gs.wr) { for (int i = 0; i < 32; i++) if (gs.be >> i & 1) voo[gs.a + i] = gs.w[i]; } else gs.rd.push_back({gs.a, std::vector<uint8_t>(&voo[gs.a], &voo[gs.a] + 32)}); gs.req = false; gs.n++; if (now_ui - gs.t0 > gs.worst) gs.worst = now_ui - gs.t0; }
   bool en = d->app_en && d->app_rdy, wd = d->app_wdf_wren && d->app_wdf_rdy;
   if (wd) { if (wd_v) BAD("second write data without a command"); wd_v = true; wd_m = d->app_wdf_mask; std::memcpy(wd_b, &d->app_wdf_data[0], 32); }
   if (en) {
@@ -47,6 +50,8 @@ static void ui_drive() {
   if (!rq.empty() && now_ui >= rq.front().at) { d->app_rd_data_valid = 1; std::memcpy(&d->app_rd_data[0], rq.front().b, 32); rq.pop_front(); }
   d->app_rdy = stall == 0 || !one_in(stall); d->app_wdf_rdy = stall == 0 || !one_in(stall);
   if (d->init_calib_complete && !ks.req && ks.rd.size() < 8 && one_in(ks.p)) { if (one_in(500)) ks.p = one_in(3) ? 1 : 1 + rnd() % 40; ks.req = true; ks.wr = rnd() % 5 != 0; ks.a = (rnd() % (store.size() / 32)) * 32; if (one_in(2)) ks.a &= 0xFFF; for (auto& x : ks.w) x = rnd(); ks.t0 = now_ui; }
+  if (d->init_calib_complete && !gs.req && gs.rd.size() < 13 && one_in(gs.p)) { if (one_in(500)) gs.p = one_in(3) ? 1 : 1 + rnd() % 40; gs.req = true; gs.wr = rnd() % 5 < 2; gs.a = (rnd() % (voo.size() / 32)) * 32; if (one_in(2)) gs.a &= 0xFFF; for (auto& x : gs.w) x = rnd(); gs.be = one_in(3) ? rnd() : one_in(2) ? 0xFFFF0000u : 0xFFFFu; gs.t0 = now_ui; }
+  d->g_valid = gs.req; d->g_wr = gs.wr; d->g_addr = (GA + gs.a) >> 5; d->g_be = gs.be; std::memcpy(&d->g_data[0], gs.w, 32); if (gs.req && now_ui - gs.t0 > 20000) { BAD("Voodoo request stuck"); std::exit(1); }
   d->k_valid = ks.req; d->k_wr = ks.wr; d->k_addr = (KA + ks.a) >> 5; std::memcpy(&d->k_data[0], ks.w, 32); if (ks.req && now_ui - ks.t0 > 20000) { BAD("store request stuck"); std::exit(1); }
 }
 
@@ -151,6 +156,7 @@ static void quiesce() { d->ram_req = d->vm_go = d->vr_req = d->sc_go = d->ov_go 
 int main(int argc, char** argv) {
   uint64_t seed = argc > 1 ? strtoull(argv[1], 0, 0) : 1, N = argc > 2 ? strtoull(argv[2], 0, 0) : 2000000; rs ^= seed * 0x2545F4914F6CDD1DULL; for (int i = 0; i < 10; i++) rnd();
   d = new D; for (auto& b : dram) b = 0; for (uint32_t i = 0; i < (16u << 20); i++) dram[(1u << 27) + i] = rnd(); for (uint32_t i = 0; i < (4u << 20); i++) dram[i] = rnd();
+  for (uint32_t i = 0; i < voo.size(); i++) voo[i] = dram[GA + i];                        // (its place already has a random contents)
   quiesce(); d->soc_rst = d->ui_rst = 1; d->init_calib_complete = 0; d->eval(); run(40, true); d->ui_rst = 0; run(20, true); d->init_calib_complete = 1; run(200, true); clear_models(); d->soc_rst = 0; run(10, true);
   int resets = 0; uint64_t left = N;
   while (left) {
@@ -161,7 +167,9 @@ int main(int argc, char** argv) {
   e.st = 0; for (int i = 0; i < 3000; i++) { quiesce(); if (g.req) { d->ram_req = 1; } nx_s += t_soc; }
   quiesce(); d->soc_clk = 0; d->eval(); run(3000, true);
   uint64_t dv = 0, df = 0; for (uint32_t i = 0; i < vram.size(); i++) dv += vram[i] != dram[(1u << 27) + i]; for (uint32_t i = 0; i < fstore.size(); i++) df += fstore[i] != dram[(1u << 27) + (16u << 20) + i];
-  ks.p = 1 << 30; uint64_t dk = 0; for (uint32_t i = 0; i < store.size(); i++) dk += store[i] != dram[KA + i]; if (dk > (ks.req && ks.wr ? 32 : 0)) BAD("%llu bytes of the disk store differ", (unsigned long long)dk); if (ks.n < N / 100) BAD("only %llu accesses of the store", (unsigned long long)ks.n);
+  ks.p = gs.p = 1 << 30; uint64_t dk = 0; for (uint32_t i = 0; i < store.size(); i++) dk += store[i] != dram[KA + i]; if (dk > (ks.req && ks.wr ? 32 : 0)) BAD("%llu bytes of the disk store differ", (unsigned long long)dk); if (ks.n < N / 100) BAD("only %llu accesses of the store", (unsigned long long)ks.n);
+  uint64_t dg = 0; for (uint32_t i = 0; i < voo.size(); i++) dg += voo[i] != dram[GA + i]; if (dg > (gs.req && gs.wr ? 32 : 0)) BAD("%llu bytes of the Voodoo's memory differ", (unsigned long long)dg); if (gs.n < N / 100) BAD("only %llu accesses of the Voodoo", (unsigned long long)gs.n);
+  if (gs.worst > 2000) BAD("the Voodoo waited %llu clocks", (unsigned long long)gs.worst); std::printf("Voodoo: %llu accesses, the longest wait %llu clocks\n", (unsigned long long)gs.n, (unsigned long long)gs.worst);
   std::printf("disk store: %llu accesses, the longest wait %llu clocks\n", (unsigned long long)ks.n, (unsigned long long)ks.worst);
   if (dv) BAD("%llu bytes of the video memory differ", (unsigned long long)dv); if (df) BAD("%llu bytes of the frame store differ", (unsigned long long)df);
   std::printf("%s seed %llu: %llu clocks, %d resets, controller %llu reads %llu writes | guest reads %llu | video rows read %llu, avg %.1f clocks | display lines %llu, avg %.0f clocks | overlay lines %llu, avg %.0f clocks | frame store rows %llu, avg %.0f clocks\n", errors ? "FAIL" : "PASS",

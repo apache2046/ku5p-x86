@@ -1,12 +1,11 @@
 // ============================================================================
-// pc_hdmi_av.sv — Direct-PCM HDMI 1.4b 1280x720p60 Video + 48 kHz Stereo Audio
+// pc_hdmi_av.sv — HDMI output: 1280x720p60 with 48 kHz stereo sound
 //
-// Bridges pc_soc_top native S3 Trio64V+ video + pc_audio_mixer 24-bit 48 kHz
-// stereo PCM straight into CEA-861 720p60 HDMI TMDS with AVI InfoFrame, Audio
-// InfoFrame, adaptive ACR (N=6144), and Audio Sample Packets (ZERO I2S pins!).
+// pc_hdmi_av_core: the picture of the graphics chip through the scaler (pc_video_scaler_720p.sv), the sound of the mixer as audio sample packets,
+// AVI and audio InfoFrames, clock regeneration (N = 6144), TMDS coding. pc_hdmi_av adds the serializers and pads.
 // ============================================================================
 module pc_hdmi_av_core (
-  // Source SoC Clock Domain (S3 Trio64V+ raster + 48 kHz stereo PCM)
+  // Clock of the PC: picture and sound
   input  logic               src_clk,
   input  logic               src_rst,
   input  logic               src_ce,
@@ -31,7 +30,7 @@ module pc_hdmi_av_core (
   input  logic signed [23:0] aud_sample_l,
   input  logic signed [23:0] aud_sample_r,
 
-  // Destination 720p60 Pixel Clock Domain (74.21875 MHz)
+  // Pixel clock (74.21875 MHz)
   input  logic               pix_clk,
   input  logic               pix_rst,
   input  logic [4:0]         diag_status = 5'd0,
@@ -40,7 +39,7 @@ module pc_hdmi_av_core (
   output logic [63:0]        scaler_info,
   output logic [31:0]        frame_crc
 );
-  // ---- 1. Dual-Clock S3 -> CEA-861 1280x720p60 Framebuffer Scaler ----
+  // ---- 1. Scaler ----
   logic [10:0] hdmi_x;
   logic [9:0]  hdmi_y;
   logic        hdmi_de, hdmi_hs, hdmi_vs;
@@ -67,9 +66,9 @@ module pc_hdmi_av_core (
     .scaler_info (scaler_info)
   );
 
-  // ---- 2. 48 kHz Stereo PCM CDC (src_clk -> pix_clk via 3-FF Toggle) ----
-  // 48 kHz period is ~20.8 us (>1500 pix_clk cycles!), so held-register +
-  // 3-FF toggle sync guarantees 100% glitch-free sample transfer.
+  // ---- 2. Sound into the pixel clock ----
+  // A sample stands still for 20.8 us (more than 1500 clocks of pix_clk), so a toggle through 3 flip-flops
+  // is enough
   logic        aud_tog_src_q;
   logic [23:0] aud_l_hold_q, aud_r_hold_q;
 
@@ -105,7 +104,7 @@ module pc_hdmi_av_core (
     end
   end
 
-  // ---- 3. HDMI 1.4b Data Island + Audio Packet + 3-Channel TMDS Encoder ----
+  // ---- 3. Data islands with the packets, TMDS coding ----
   wire island_pre  = (hdmi_x >= 11'd1292) && (hdmi_x < 11'd1300);
   wire leading     = (hdmi_x >= 11'd1300) && (hdmi_x < 11'd1302);
   wire payload     = (hdmi_x >= 11'd1302) && (hdmi_x < 11'd1334);
