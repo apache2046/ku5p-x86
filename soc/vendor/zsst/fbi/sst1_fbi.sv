@@ -861,6 +861,19 @@ module sst1_fbi #(
         perf_events.aux_cache = fb_aux_cache_perf;
     end
 
+    // (ku5p-x86) Address of a read of the linear frame buffer, in LUTs: from the same sums behind the state Vivado 2025.2 makes a DSP cascade that adds -1
+    wire [10:0] lfb_read_y0   = {1'b0, lfb.offset[20:11]};
+    wire        lfb_read_flip = lfb.state.lfb_mode[8] ? lfb.state.fbz_mode[17] : lfb.state.lfb_mode[13];
+    wire [10:0] lfb_read_y    = lfb_read_flip ? {1'b0, lfb.state.video_dimensions[25:16]} - 11'd1 - lfb_read_y0 : lfb_read_y0;
+    wire [23:0] lfb_read_dist = {3'd0, lfb.state.fbi_init2[19:11], 12'd0};
+    wire [23:0] lfb_read_base = lfb.state.lfb_mode[7:6] == 2'd1 ? (displayed_buffer[0] ? 24'd0 : lfb_read_dist) :
+                                lfb.state.lfb_mode[7:6] == 2'd2 ? {lfb_read_dist[22:0], 1'b0} :
+                                                                  (displayed_buffer[0] ? lfb_read_dist : 24'd0);
+    (* use_dsp = "no" *) wire [23:0] lfb_read_row;
+    (* use_dsp = "no" *) wire [23:0] lfb_read_sum;
+    assign lfb_read_row = {13'd0, lfb_read_y} * {13'd0, lfb.state.fbi_init1[7:4], 7'd0};
+    assign lfb_read_sum = lfb_read_base + lfb_read_row + {13'd0, lfb.offset[10:1], 1'b0};
+
     always_ff @(posedge clk) begin : engine
         logic [31:0] transformed;
         logic [21:0] mapped_offset;
@@ -1085,23 +1098,7 @@ module sst1_fbi #(
                         end
                         if (!lfb.write) begin
                             x_byte = lfb.offset[10:0] & 11'h7fe;
-                            y_value = lfb.offset[20:11];
-                            if (lfb.state.lfb_mode[8] ? lfb.state.fbz_mode[17] :
-                                                       lfb.state.lfb_mode[13])
-                                y_value = lfb.state.video_dimensions[25:16] - 1'b1 - y_value;
-                            case (lfb.state.lfb_mode[7:6])
-                                2'd1: lfb_read_address <=
-                                    (displayed_buffer[0] ? 24'd0 :
-                                     {15'd0, lfb.state.fbi_init2[19:11]} << 12) +
-                                    y_value * ({16'd0, lfb.state.fbi_init1[7:4]} << 7) + x_byte;
-                                2'd2: lfb_read_address <=
-                                    ({14'd0, lfb.state.fbi_init2[19:11]} << 13) +
-                                    y_value * ({16'd0, lfb.state.fbi_init1[7:4]} << 7) + x_byte;
-                                default: lfb_read_address <=
-                                    (displayed_buffer[0] ? {15'd0, lfb.state.fbi_init2[19:11]} << 12 :
-                                     24'd0) +
-                                    y_value * ({16'd0, lfb.state.fbi_init1[7:4]} << 7) + x_byte;
-                            endcase
+                            lfb_read_address <= lfb_read_sum;
                             lfb_read_lane <= x_byte[3:0];
                             state <= ST_LFB_READ_REQ;
                         end else begin
