@@ -4,6 +4,10 @@ whole memory, the pixel counters and what the host read must be those of tests/v
 undefined set to 0, and the order of the host's pixels behind a triangle put right); --make writes them anew with the given bench. Also: the order of what directly follows a triangle ('order')."""
 import argparse, concurrent.futures as cf, json, os, re, subprocess, sys
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); G = R + '/tests/voodoo_random.json'
+def build_list():
+    """the files of the card that fpga/build_ku5p_pc.tcl reads are those that there are (a new one was once left out: the simulation did not notice, the synthesis stopped)"""
+    listed = set(re.findall(r'/soc/(vendor/zsst/\S+\.sv)', open(R + '/fpga/build_ku5p_pc.tcl').read())); there = {os.path.relpath(os.path.join(d, f), R + '/soc') for d, _, F in os.walk(R + '/soc/vendor/zsst') for f in F if f.endswith('.sv')}
+    return sorted(listed ^ there)
 def one(tb, seed, n, lim=600):
     try: r = subprocess.run([tb, 'random', str(seed), str(n)], capture_output=True, text=True, timeout=lim)
     except subprocess.TimeoutExpired: return 'time is up'
@@ -18,4 +22,5 @@ if __name__ == '__main__':
     J = json.load(open(G)); bad = 0
     for s, v in V.items():
         if v != J['answers'][str(s)]: bad += 1; print('seed', s, 'differs:', v[-230:], '\n   expected', J['answers'][str(s)][-230:]) if bad < 4 else 0
+    if L := build_list(): bad += 1; print('not in both the build list and the directory:', *L)
     o = subprocess.run([a.tb, 'order'], capture_output=True, text=True, timeout=600); print(o.stdout.strip()[-600:]); print(f'{"FAIL" if bad or o.returncode else "PASS"}: {k - bad} of {k} programs of random operations right'); sys.exit(bool(bad or o.returncode))

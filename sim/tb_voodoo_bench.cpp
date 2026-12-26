@@ -121,17 +121,20 @@ static void random_ops(uint64_t seed, int n) {
     uint32_t k = rnd() % 100; if (i == 0 || k < 30) state();
     if (k < 90) {
       int X0 = clip ? -200 : 0, X1 = clip ? 900 : 639, Y0 = clip ? -200 : 0, Y1 = clip ? 700 : 479, s = rnd() % 5, w = s == 0 ? 600 : s == 1 ? 6 : s == 2 ? 40 : s == 3 ? 150 : 20; int32_t x[3], y[3];
-      const int run = rnd() % 2 ? 1 : 2 + rnd() % 20, how = rnd() % 5; if (run > 1) w = 2 + rnd() % 30;                 // several in a row with one state, over each other: a strip, the same one again, one a little beside,
+      const int run = rnd() % 2 ? 1 : 2 + rnd() % 20, how = rnd() % 8; if (run > 1) w = rnd() % 3 ? 2 + rnd() % 30 : 1 + rnd() % 3; int32_t x0[3], y0[3];                 // several in a row with one state, over each other: a strip, the same one again, one a little beside,
                                                                                                                        // or here and 32 k rows away in turns (they push each other out of the read caches)
       for (int t = 0; t < run; t++) {
       if (t && rnd() % 6 == 0) { static const int one[] = {0x12c, 0x130, 0x134, 0x144, 0x148, 0x108, 0x10c, 0x300, 0x304, 0x308, 0x30c, 0x104, 0x160, 0x334}; int o = one[rnd() % 14]; uint32_t v = rnd(); if (o == 0x300) v = (v & 0x3FFFF0DF) | (uint32_t)fm[rnd() % 13] << 8; if (o == 0x304) { v = tl = 32 << 6 | rnd() % 24; } if (o == 0x30c) v &= 0x3FFFF; if (o == 0x104) v = 0x08000000 | (v & 0x7FFFFFF); wr(o, v); }   // one register of the state between two triangles
       if (t && how == 0) { int j = t % 3; x[j] = x[(j + 1) % 3] + rr(-w * 16, w * 16); y[j] = y[(j + 2) % 3] + rr(-w * 16, w * 16); }
       else if (t && how == 1) { }
       else if (t && how == 4) { int f = (t & 1 ? 1 : -1) * 512 * (1 + rnd() % 3), e = rnd() % 3 ? 0 : rr(-100, 100); for (int j = 0; j < 3; j++) { x[j] += e; y[j] += f; } }
+      else if (t && how >= 6) { int e = (rnd() % 4 ? 128 : 16 * rr(0, 20)) * (t & 1 ? 1 : -1), f = rnd() % 3 ? 0 : 16 * rr(-4, 4); for (int j = 0; j < 3; j++) { x[j] += e; y[j] += f; } }                 // narrow and high ones, beside each other in one line of the read cache
+      else if (t && how == 5) { int e = t & 1 ? rr(-3000, 3000) : 0, f = t & 1 ? rr(-3000, 3000) : 0; for (int j = 0; j < 3; j++) { x[j] = x0[j] + e; y[j] = y0[j] + f; } }                                          // the same place again and again, new ones in between
       else if (t && how == 2) { int e = rr(-40, 40), f = rr(-40, 40); for (int j = 0; j < 3; j++) { x[j] += e; y[j] += f; } }
       else {
       x[0] = rr(X0 * 16, X1 * 16); y[0] = rr(Y0 * 16, Y1 * 16); for (int j = 1; j < 3; j++) { x[j] = x[0] + rr(-w * 16, w * 16); y[j] = y[0] + rr(-w * 16, w * 16); }
-      if (rnd() % 12 == 0) { x[1] = x[0]; y[1] = y[0]; } if (rnd() % 12 == 0) { x[2] = x[1] + (x[1] - x[0]); y[2] = y[1] + (y[1] - y[0]); } if (rnd() % 8 == 0) y[1] = y[0]; if (rnd() % 8 == 0) x[2] = x[0]; }
+      if (rnd() % 12 == 0) { x[1] = x[0]; y[1] = y[0]; } if (rnd() % 12 == 0) { x[2] = x[1] + (x[1] - x[0]); y[2] = y[1] + (y[1] - y[0]); } if (rnd() % 8 == 0) y[1] = y[0]; if (rnd() % 8 == 0) x[2] = x[0]; for (int j = 0; j < 3; j++) { x0[j] = x[j]; y0[j] = y[j]; } }
+      if (!t && run > 1 && how >= 6) { int h = 16 * (3 + rnd() % 16); y[0] = rr(Y0 * 16, Y1 * 16 - h); x[1] = x[0] + 16 + rnd() % 64; x[2] = x[0] + rnd() % 16; y[1] = y[0] + h / 2; y[2] = y[0] + h; }
       for (int j = 0; j < 3; j++) { x[j] = x[j] < X0 * 16 ? X0 * 16 : x[j] > X1 * 16 ? X1 * 16 : x[j]; y[j] = y[j] < Y0 * 16 ? Y0 * 16 : y[j] > Y1 * 16 ? Y1 * 16 : y[j]; wr(0x08 + 8 * j, x[j] & 0xFFFF); wr(0x0c + 8 * j, y[j] & 0xFFFF); }
       for (int j = 0; j < 24; j++) if (i == 0 || (t == 0 ? rnd() % 3 : rnd() % 12 == 0)) { int g = j >= 8; uint32_t v; switch (j % 8) { case 0: case 1: case 2: case 4: v = g ? rr(-3000, 3000) : rnd() & 0xFFFFF; break; case 3: v = g ? rr(-60000, 60000) : rnd() & 0xFFFFFFF; break; case 7: v = g ? rr(-400000, 400000) : 0x1000000 + rnd() % 0x3F000000; break; default: v = g ? rr(-600000, 600000) : rr(-60000000, 60000000); } wr(0x20 + 4 * j, v); }
       int64_t ar = (int64_t)(x[1] - x[0]) * (y[2] - y[0]) - (int64_t)(x[2] - x[0]) * (y[1] - y[0]); uint32_t sg = ar < 0 ? 0x80000000u : 0; if (rnd() % 16 == 0) sg ^= 0x80000000u; wr(0x80, sg); last_sign = sg; }
