@@ -5,7 +5,7 @@
 
 - 板子：正点原子 ATK-KU5（Xilinx Kintex UltraScale+ `xcku5p-ffvb676-2-i`，2 GB DDR4），HDMI 输出 720p60。
 - 处理器：3 发射乱序 i686（P6 指令集加 MMX、80 位 x87），一级缓存 64 KB（指令）＋128 KB（数据），二级缓存 1 MB。
-- **先看这一页：[docs/design/index.html](docs/design/index.html)**（用浏览器打开）：结构、优化、缺陷、成绩和方法，数字都带出处。
+- **先看这一页：[docs/index.html](docs/index.html)**（用浏览器打开）：结构、优化、缺陷、成绩和方法，数字都带出处。
 - 性能、修过的缺陷、已知限制：[docs/RESULTS.md](docs/RESULTS.md)。与 1997～2001 年真实处理器的比较：[docs/research/cpu2000.md](docs/research/cpu2000.md)。
 
 ## 使用
@@ -77,11 +77,10 @@ python3 tools/lab/board/report.py <旧标签> <新标签>                    # �
 
 ## 文档
 
-- [docs/design/](docs/design/)：设计与优化的网页；`facts.json`、`voodoo.json` 是其中的数字和出处，改了以后运行 `build.py`。
+- [docs/index.html](docs/index.html)：设计与优化的网页，由 [docs/design/](docs/design/) 里的 `template.html`、`facts.json`、`voodoo.json`（数字和出处）生成：`python3 docs/design/build.py`。
 - [docs/WIN98-NOTES.md](docs/WIN98-NOTES.md)：工作笔记：Windows 98 的习惯、每个缺陷和每项优化的来龙去脉、板测数据、方法与坑。**接着做之前先读它。**
 - [docs/RESULTS.md](docs/RESULTS.md)：结果总结。
-- [docs/index.html](docs/index.html)：原版 v6.4 的网页，留作对照。
 - [docs/research/](docs/research/)：调研报告：时序与优化方向、同类项目、测试应用和游戏的来源、同代处理器、Windows 2000/XP、DMA 与检查点。
-- [docs/README-v6.4.md](docs/README-v6.4.md)（[中文](docs/README-v6.4.zh-CN.md)）：原版 v6.4 的说明，微结构的基本框架仍然适用。
+- [docs/v6.4/](docs/v6.4/)：原版 v6.4 的网页和说明（[中文](docs/v6.4/README-v6.4.zh-CN.md)），留作对照。
 
 第三方的游戏、应用和基准的原始文件不在仓库里；来源在 `docs/research/apps.md`、`games.md`。许可证见 [LICENSE](LICENSE)，`soc/vendor/` 下各部分以各自文件头为准。

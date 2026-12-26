@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""build.py: makes docs/design/index.html out of template.html, facts.json (numbers with their sources) and voodoo.json (the 3D card).
-The page is one file, with its data inside; the pictures lie beside it. Run it again after a change of any of the three."""
+"""build.py: makes docs/index.html out of template.html, facts.json (numbers with their sources) and voodoo.json (the 3D card).
+The page is one file, with its data inside; its pictures are in docs/design/img. Run it again after a change of any of the three."""
 import json, os, re
 H = os.path.dirname(os.path.abspath(__file__)) + '/'
 J, V = json.load(open(H + 'facts.json')), json.load(open(H + 'voodoo.json'))
@@ -88,5 +88,5 @@ D['games'] = V['games3d'] + [dict(n=g['name'], k=g['kind'] if 'kind' in g else l
 D['lim'], D['next'], D['foot'] = V['limits'], V['next'], V['foot']
 
 page = open(H + 'template.html').read().replace('/*DATA*/null', json.dumps(D, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/'))
-open(H + 'index.html', 'w').write(page)
+open(H + '../index.html', 'w').write(page)
 print(len(page) // 1024, 'KB;', len(D['main']), 'rows,', len(D['changes']), 'changes,', len(D['bugs']), 'defects')
