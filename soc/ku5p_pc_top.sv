@@ -139,6 +139,8 @@ module ku5p_pc_top #(
   //                  CLKOUT1 / 4    -> 371.09375 MHz (5x) & /2 -> 185.547 MHz (2.5x)
   // ==========================================================================
   logic soc_fb, soc_fb_buf, clk_soc_raw, clk_aud_raw, clk_soc, clk_audio, soc_mmcm_locked;
+  localparam int VD_DIV = 15;                                // the Voodoo's clock: 1500 MHz / 15 = 100 MHz
+  logic clk_vd_raw, clk_vd;
 
   MMCME4_BASE #(
     .BANDWIDTH        ("OPTIMIZED"),
@@ -147,6 +149,7 @@ module ku5p_pc_top #(
     .CLKFBOUT_MULT_F  (SOC_CLK_MULT_F),
     .CLKOUT0_DIVIDE_F (SOC_CLK_DIV_F),
     .CLKOUT1_DIVIDE   (SOC_AUD_DIV),
+    .CLKOUT2_DIVIDE   (VD_DIV),
     .STARTUP_WAIT     ("FALSE")
   ) u_soc_mmcm (
     .CLKIN1   (clk_50m),
@@ -156,11 +159,13 @@ module ku5p_pc_top #(
     .CLKFBOUT (soc_fb),
     .CLKOUT0  (clk_soc_raw),
     .CLKOUT1  (clk_aud_raw),
+    .CLKOUT2  (clk_vd_raw),
     .LOCKED   (soc_mmcm_locked)
   );
   BUFG u_bufg_soc_fb (.I(soc_fb),      .O(soc_fb_buf));
   BUFG u_bufg_soc    (.I(clk_soc_raw), .O(clk_soc));
   BUFG u_bufg_aud    (.I(clk_aud_raw), .O(clk_audio));
+  BUFG u_bufg_vd     (.I(clk_vd_raw), .O(clk_vd));
 
   logic hdmi_fb, hdmi_fb_buf, pix_raw, serial_raw, pix_clk, pixel_clk_5x, pixel_clk_2_5x, hdmi_locked;
 
@@ -278,6 +283,11 @@ module ku5p_pc_top #(
   logic [255:0] vw_data, vd_data;
   logic [31:0]  vw_be;
 
+  logic         g_valid, g_wr, g_ready, gd_valid;             // the Voodoo
+  logic [25:0]  g_addr;
+  logic [255:0] g_data, gd_data;
+  logic [31:0]  g_be;
+
   ku5p_ddr4_bridge u_ddr4_bridge (
     .soc_clk             (clk_soc),
     .soc_rst             (soc_rst),
@@ -315,7 +325,8 @@ module ku5p_pc_top #(
     .vq_ready            (vq_ready),
     .vd_valid            (vd_valid),
     .vd_data             (vd_data),
-    .k_valid, .k_wr, .k_addr, .k_data, .k_ready, .kd_valid, .kd_data
+    .k_valid, .k_wr, .k_addr, .k_data, .k_ready, .kd_valid, .kd_data,
+    .g_valid, .g_wr, .g_addr, .g_data, .g_be, .g_ready, .gd_valid, .gd_data
   );
 
   // Video side of the DDR4: the S3's 4 MB and the frame store of the HDMI output
@@ -433,6 +444,21 @@ module ku5p_pc_top #(
   logic               vid_ce, vid_hs, vid_vs, vid_de;
   logic [23:0]        vid_rgb;
   logic               vid_ilace, vid_field;
+  // 5b. Voodoo Graphics beside the S3: while its video is on, its picture goes to the output (as through the cable of the real card)
+  logic               s3v_ce, s3v_hs, s3v_vs, s3v_de, s3v_ilace, s3v_field, vdv_on, vdv_ce, vdv_hs, vdv_vs, vdv_blank;
+  logic [23:0]        s3v_rgb, vdv_rgb;
+  logic               vd_cfg_wr, vd_req, vd_we, vd_hit, vd_done;
+  logic [7:0]         vd_cfg_a, vd_cfg_wd, vd_cfg_q;
+  logic [31:0]        vd_addr, vd_wdata, vd_rdata;
+  logic [3:0]         vd_be;
+  voodoo_card u_voodoo (.clk(clk_soc), .rst(soc_rst), .gclk(clk_vd), .cfg_wr(vd_cfg_wr), .cfg_a(vd_cfg_a), .cfg_wdata(vd_cfg_wd), .cfg_q(vd_cfg_q),
+    .mem_addr(vd_addr), .mem_hit(vd_hit), .req(vd_req), .we(vd_we), .be(vd_be), .wdata(vd_wdata), .done(vd_done), .rdata(vd_rdata),
+    .video_active(vdv_on), .ce(vdv_ce), .hs(vdv_hs), .vs(vdv_vs), .blank(vdv_blank), .rgb(vdv_rgb),
+    .ui_clk, .ui_rst, .g_valid, .g_wr, .g_addr, .g_data, .g_be, .g_ready, .gd_valid, .gd_data);
+  always_ff @(posedge clk_soc) begin
+    vid_ce <= vdv_on ? vdv_ce : s3v_ce; vid_hs <= vdv_on ? vdv_hs : s3v_hs; vid_vs <= vdv_on ? vdv_vs : s3v_vs; vid_de <= vdv_on ? !vdv_blank : s3v_de;
+    vid_rgb <= vdv_on ? vdv_rgb : s3v_rgb; vid_ilace <= !vdv_on && s3v_ilace; vid_field <= !vdv_on && s3v_field;
+  end
   logic               aud_sample_valid;
   logic signed [23:0] aud_sample_l, aud_sample_r;
   // ==========================================================================
@@ -612,12 +638,13 @@ module ku5p_pc_top #(
     // (in the menu of the card KEY1 goes to the next disk)
     .phys_ps2_kbd_present   (!key1_sync[1] && !card_menu_s[2]),
     .phys_ps2_mouse_present (!key1_sync[1] && !card_menu_s[2]),
-    .vid_ce                 (vid_ce),
-    .vid_hs                 (vid_hs),
-    .vid_vs                 (vid_vs),
-    .vid_de                 (vid_de),
-    .vid_rgb                (vid_rgb),
-    .vid_ilace(vid_ilace), .vid_field(vid_field),
+    .vid_ce                 (s3v_ce),
+    .vid_hs                 (s3v_hs),
+    .vid_vs                 (s3v_vs),
+    .vid_de                 (s3v_de),
+    .vid_rgb                (s3v_rgb),
+    .vid_ilace(s3v_ilace), .vid_field(s3v_field),
+    .vd_cfg_wr, .vd_cfg_a, .vd_cfg_wd, .vd_cfg_q, .vd_addr, .vd_wdata, .vd_req, .vd_we, .vd_be, .vd_hit, .vd_done, .vd_rdata,
     .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
     .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
     .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats), .sc_bank(sc_bank),

@@ -85,6 +85,11 @@ if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
   read_verilog -sv "${repo}/soc/pcf8563_rtc_bridge.sv"
   read_verilog -sv "${repo}/soc/ku5p_ddr4_bridge.sv"
   read_verilog -sv "${repo}/soc/vid_mem_port.sv"
+  # Voodoo Graphics (zSST)
+  set z "${repo}/soc/vendor/zsst"
+  read_verilog -sv [list $z/sst1_pkg.sv $z/generated/sst1_regs_pkg.sv $z/generated/sst1_tmu_tables_pkg.sv]
+  foreach f [concat [glob $z/*.sv] [glob $z/frontend/*.sv] [glob $z/fbi/*.sv] [glob $z/tmu/*.sv] [glob $z/video/*.sv]] { if {![string match *_pkg.sv $f]} { read_verilog -sv $f } }
+  read_verilog -sv [list "${repo}/soc/voodoo/voodoo_mem.sv" "${repo}/soc/voodoo/voodoo_card.sv"]
   read_verilog -sv "${repo}/soc/ku5p_pc_top.sv"
 
   # Vivado 2025.2-regenerated ATK-KU5 DDR4 MIG OOC checkpoint + official MIG XDC

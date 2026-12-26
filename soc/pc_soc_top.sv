@@ -81,6 +81,17 @@ module pc_soc_top #(
   output logic [23:0] vid_rgb,
   output logic        vid_ilace, vid_field,
 
+  // Voodoo Graphics, PCI function 0:3.0 (soc/voodoo/voodoo_card.sv; unused: leave open)
+  output logic        vd_cfg_wr,
+  output logic [7:0]  vd_cfg_a, vd_cfg_wd,
+  input  logic [7:0]  vd_cfg_q  = 8'hFF,
+  output logic [31:0] vd_addr, vd_wdata,
+  output logic        vd_req, vd_we,
+  output logic [3:0]  vd_be,
+  input  logic        vd_hit    = 1'b0,
+  input  logic        vd_done   = 1'b0,
+  input  logic [31:0] vd_rdata  = 32'hFFFF_FFFF,
+
   // Video memory past the first megabyte and the display lines (S3_MB = 4: vid_mem_port; S3_MB = 1: leave open)
   output logic        vm_go,
   output logic [18:0] vm_row,
@@ -698,6 +709,7 @@ module pc_soc_top #(
     .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats), .sc_bank(sc_bank),
     .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
     .ov_go(ov_go), .ov_line(ov_line), .ov_beats(ov_beats), .ov_bank(ov_bank), .ov_wr(ov_wr),
+    .vd_cfg_wr, .vd_cfg_a, .vd_cfg_wd, .vd_cfg_q, .vd_addr, .vd_wdata, .vd_req, .vd_we, .vd_be, .vd_hit, .vd_done, .vd_rdata,
     .s3_irq   (s3_irq_w)
   );
 

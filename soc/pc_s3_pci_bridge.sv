@@ -91,6 +91,16 @@ module pc_s3_pci_bridge #(
   output logic [8:0]  ov_beats,
   output logic        ov_bank,
   input  logic        ov_wr     = 1'b0,
+  // Voodoo Graphics, PCI function 0:3.0 (soc/voodoo/voodoo_card.sv; unused: leave open)
+  output logic        vd_cfg_wr,
+  output logic [7:0]  vd_cfg_a, vd_cfg_wd,
+  input  logic [7:0]  vd_cfg_q  = 8'hFF,
+  output logic [31:0] vd_addr, vd_wdata,
+  output logic        vd_req, vd_we,
+  output logic [3:0]  vd_be,
+  input  logic        vd_hit    = 1'b0,
+  input  logic        vd_done   = 1'b0,
+  input  logic [31:0] vd_rdata  = 32'hFFFF_FFFF,
   output logic        s3_irq
 );
   // --------------------------------------------------------------------------
@@ -115,6 +125,7 @@ module pc_s3_pci_bridge #(
   wire        sel_isa  = pci_en && (pci_bus == 8'd0) && (pci_dev == 5'd1) && (pci_fn == 3'd0);
   wire        sel_s3   = pci_en && (pci_bus == 8'd0) && (pci_dev == 5'd2) && (pci_fn == 3'd0);
   wire        sel_ide  = pci_en && (pci_bus == 8'd0) && (pci_dev == 5'd1) && (pci_fn == 3'd1);
+  wire        sel_vd   = pci_en && (pci_bus == 8'd0) && (pci_dev == 5'd3) && (pci_fn == 3'd0);
 
   function automatic logic [7:0] read_hb_cfg(input logic [7:0] reg_a);
     case (reg_a)
@@ -178,7 +189,8 @@ module pc_s3_pci_bridge #(
     ST_BYTE_LOOP = 3'd2,
     ST_VGA_WAIT  = 3'd3,
     ST_CARD_WAIT = 3'd4,
-    ST_ROM_WAIT  = 3'd5
+    ST_ROM_WAIT  = 3'd5,
+    ST_VD_WAIT   = 3'd6
   } st_t;
 
   st_t         st_q;
@@ -220,6 +232,15 @@ module pc_s3_pci_bridge #(
   wire [7:0]  s3_cfg_a      = init_active ? init_cfg_a : cur_cfg_reg;
   wire [7:0]  s3_cfg_wd     = init_active ? init_cfg_d : cur_io_wbyte;
   wire [7:0]  s3_cfg_q;
+
+  assign vd_cfg_wr = (st_q == ST_BYTE_LOOP) && q_is_io && is_cfc_port && sel_vd && q_we;
+  assign vd_cfg_a  = cur_cfg_reg;
+  assign vd_cfg_wd = cur_io_wbyte;
+  assign vd_addr   = s3_maddr;
+  assign vd_wdata  = q_wdata;
+  assign vd_be     = q_mmio_be;
+  assign vd_we     = q_we;
+  assign vd_req    = (st_q == ST_VD_WAIT);
 
   wire        s3_vga_wr = (st_q == ST_BYTE_LOOP) && q_is_io && is_vga_port && q_we;
   // Drop s3_vga_rd during ST_BYTE_LOOP between bytes of 16/32-bit VGA I/O reads so ega.sv
@@ -387,6 +408,8 @@ module pc_s3_pci_bridge #(
             st_q <= ST_BYTE_LOOP;
           end else if (!q_is_io && s3_rom_hit) begin
             st_q <= ST_ROM_WAIT;
+          end else if (!q_is_io && vd_hit) begin
+            st_q <= ST_VD_WAIT;
           end else if (s3_mem_hit) begin
             st_q <= ST_CARD_WAIT;
           end else begin
@@ -420,6 +443,7 @@ module pc_s3_pci_bridge #(
                     sel_hb  ? read_hb_cfg(cur_cfg_reg)  :
                     sel_ide ? ide_cfg_q                 :
                     sel_isa ? read_isa_cfg(cur_cfg_reg) :
+                    sel_vd  ? vd_cfg_q                  :
                     sel_s3  ? s3_cfg_q                  : 8'hFF;
             if (q_we && is_cfc_port) begin
               if (sel_hb) begin
@@ -502,6 +526,13 @@ module pc_s3_pci_bridge #(
             st_q  <= ST_IDLE;
           end
         end
+
+        ST_VD_WAIT:
+          if (vd_done) begin
+            rdata <= vd_rdata;
+            ack   <= 1'b1;
+            st_q  <= ST_IDLE;
+          end
 
         ST_ROM_WAIT: begin
           rdata <= q_addr[15] ? 32'hFFFF_FFFF : vbios_q;

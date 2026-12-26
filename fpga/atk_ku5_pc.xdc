@@ -140,6 +140,7 @@ set_clock_groups -asynchronous \
     -group [get_clocks -of_objects [get_pins {u_ddr4_0/c0_ddr4_ui_clk u_soc_mmcm/CLKOUT0}]] \
     -group [get_clocks -of_objects [get_pins u_ddr4_0/addn_ui_clkout1]] \
     -group [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT1]] \
+    -group [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT2]] \
     -group [get_clocks -of_objects [get_pins {u_hdmi_mmcm/CLKOUT0 u_hdmi_mmcm/CLKOUT1 u_bufg_25x/O}]] \
     -group [get_clocks eth_rxc] \
     -group [get_clocks jtag_bscan_tck]

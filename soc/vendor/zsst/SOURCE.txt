@@ -1,0 +1,2 @@
+github.com/nand2mario/zSST, commit f0d0e7990e83aede821286130a03d13a9f33927e (Apache-2.0, LICENSE), with the 8 patches of kr260-pc, scripts/patches/zsst
+(LFB of the displayed buffer, W of each chip, FIFO of 1024, texture writes gathered, commands wait for a swap, LOD, depth bias with W, exact LOD). No other change.

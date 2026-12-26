@@ -4,11 +4,11 @@
 /* verilator lint_off MULTITOP */
 module BUFG (input logic I, output logic O); assign O = I; endmodule
 module IOBUF (input logic I, T, output logic O, inout wire IO); assign IO = T ? 1'bz : I; assign O = IO; endmodule
-module MMCME4_BASE #(parameter BANDWIDTH = "", parameter real CLKIN1_PERIOD = 0, parameter int DIVCLK_DIVIDE = 1, parameter real CLKFBOUT_MULT_F = 1, CLKOUT0_DIVIDE_F = 1, parameter int CLKOUT1_DIVIDE = 1, parameter STARTUP_WAIT = "")
-  (input logic CLKIN1, RST, PWRDWN, CLKFBIN, output logic CLKFBOUT, CLKOUT0, CLKOUT1, LOCKED);
+module MMCME4_BASE #(parameter BANDWIDTH = "", parameter real CLKIN1_PERIOD = 0, parameter int DIVCLK_DIVIDE = 1, parameter real CLKFBOUT_MULT_F = 1, CLKOUT0_DIVIDE_F = 1, parameter int CLKOUT1_DIVIDE = 1, parameter int CLKOUT2_DIVIDE = 1, parameter STARTUP_WAIT = "")
+  (input logic CLKIN1, RST, PWRDWN, CLKFBIN, output logic CLKFBOUT, CLKOUT0, CLKOUT1, CLKOUT2, LOCKED);
   logic [2:0] n = '0; logic a = 1'b0;
   always_ff @(posedge CLKIN1) if (n == 3'd2) begin n <= '0; a <= !a; end else n <= n + 3'd1;                       // the audio clock: a sixth
-  assign CLKFBOUT = 1'b0; assign CLKOUT0 = (DIVCLK_DIVIDE == 1) ? CLKIN1 : 1'b0; assign CLKOUT1 = (DIVCLK_DIVIDE == 1) ? a : 1'b0; assign LOCKED = !RST;
+  assign CLKFBOUT = 1'b0; assign CLKOUT0 = (DIVCLK_DIVIDE == 1) ? CLKIN1 : 1'b0; assign CLKOUT1 = (DIVCLK_DIVIDE == 1) ? a : 1'b0; assign CLKOUT2 = CLKOUT0; assign LOCKED = !RST;
 endmodule
 module BUFGCE_DIV #(parameter BUFGCE_DIVIDE = 1, parameter SIM_DEVICE = "") (input logic I, CE, CLR, output logic O); assign O = I; endmodule
 module BSCANE2 #(parameter JTAG_CHAIN = 1) (output logic CAPTURE, DRCK, RESET, RUNTEST, SEL, SHIFT, TCK, TDI, TMS, UPDATE, input logic TDO); assign {CAPTURE, DRCK, RESET, RUNTEST, SEL, SHIFT, TCK, TDI, TMS, UPDATE} = '0; endmodule
