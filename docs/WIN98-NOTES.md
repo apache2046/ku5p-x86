@@ -723,6 +723,30 @@ s31 停在引导程序（IDENTIFY 里每扇区字节数为 0）。Windows 2000 �
 
 ---
 
+### 3.9 Voodoo 可行性试验（`agent/voodoo` 分支，工作树 `.build/wt/vd`，2026-12-26，用户同意）`[仿][时序]`
+问题只有一个：把 3dfx Voodoo Graphics（zSST，Apache-2.0）放进现在的整机，处理器还能不能保持 164.4 MHz。能，再接驱动和游戏；不能就放弃。**没有上板，没有并入 `claude-perf`。**
+- 接法：`soc/voodoo/voodoo_card.sv`（照 kr260-pc 的外壳改，GPL-3.0-or-later）＝PCI 0:3.0（121A:0001），16 MB 的 BAR0；芯片用 100 MHz（u_soc_mmcm 的 CLKOUT2，1500/15），总线侧仍是处理器时钟。
+  显示：`video_active` 时它的画面代替 S3 的，走同一个 720p 缩放器（相当于原卡的串接线）。
+- 内存：DDR4 的 132～144 MB（S3 的 4 MB 之后，4 MB 帧缓冲＋8 MB 纹理）。`soc/voodoo/voodoo_mem.sv` 只有一个按顺序的队列，读不会越过先前的写，所以不需要 AXI 桥里的地址比较；
+  `ku5p_ddr4_bridge` 多一个客户 g，排在处理器和显示的读之后，最多等 16 拍。
+- 芯片的命令队列（1024 项）原来的写法综合成 3,925 个 LUT；改写成块 RAM（`sst1_pci_fifo.sv`，SOURCE.txt 里注明），约省 3,500 LUT。
+- 单独综合（kr260-pc 的原外壳，AreaOptimized_high）：33,197 LUT、34,115 FF、18 块 RAM、157 DSP；其中 TMU 13,442、FBI 9,326、前端 6,719。（35,639 是 LUT 单元个数，合并成对之前，不是占用。）
+- 测试：`sim/test_voodoo_card.py [种子]`＝命令队列、内存通道（随机读写、慢内存、应答拥塞）、整卡（配置、寄存器、线性帧缓冲读写并核对内存、带着未回应答复位、整帧颜色、逐点图案）。植入 6 个缺陷全部查出；第一版测试漏掉 3 个（画面只有一种颜色、压力不够、复位太长）。
+- 综合检查 `dsp_check.tcl` 在第一版里抓到 1 个算错的 DSP（线性帧缓冲读地址，级联里加了 −1）；改用普通逻辑，新旧算式 200 万组随机输入一致。**vd1 的网表带这个错误，绝不能出位流。**
+- vd2 综合在 24 GB 的 `vivado2025` 里被内核以内存不足结束：加了 Voodoo 的整机综合只能放 32 GB 的 `vivado`。
+- **vd3**（修好的，525d8f5）`[时序]`：opt 后 186,701 LUT（86.05 %）、FF 106,802、BRAM 357、DSP 257；布局＋物理优化后 164.4 MHz 三种全部满足：ExtraTimingOpt +0.088、Explore +0.081、AltSpreadLogic_high +0.034，拥塞 6 级。
+  布线：`.build/vd3`（ExtraTimingOpt，`vd3run.out`）和 `.build/vd3b`（Explore，`vd3b.out`）。
+- 卡单独布线：gclk（100 MHz）余量 +1.20 ns，总线侧 +3.48 ns。
+- **Glide**（用户没有驱动盘，要求我去找）：`t/glidebuild.py` 从开放源码（sezero/glide 2f226f0，3DFX GLIDE Source Code General Public License）编译出 `glide2x.dll`、`glide3x.dll`（`.build/lab/voodoo/glide_build/glide?x/sst1/lib/sst1/`），
+  导出名与 3dfx 原版相同，UT/Uplink/暗黑 2 要的函数齐全（`t/glidenames.py`）；没有运行过。坑：构建时在 64 位主机上把雾表算成 0x80 项，正确是 0x40。
+  还缺 `FXMEMMAP.VXD`（源码库没有；Glide 只用它映射物理地址、改页权限、读写 MSR）：要自己写，或用官方套件里的。
+- **官方参考驱动 3.01.00**（用户同意对 3dfx.retropc.se 和 philscomputerlab.com 直连下载）：`.build/lab/dl_3dfx/a/kit/`，`voodoo1-30100.zip` SHA-256 9022971c45c650332415647321615b58f68ff29368ca045b077bedeee1cc27f4。
+  Glide 2.48.00.0455、Glide3 3.04、DirectX 驱动 4.10.01.0017、OpenGL ICD、`fxmemmap.vxd`；INF 对 121A:0001。大小与自带清单一致；第二个网站拒绝自动访问，没有第二份可比对。
+  **许可证（license.txt）只允许用于 3dfx 的产品、禁止反汇编**，我们的卡不是 3dfx 产品。**用户在知道这一条之后决定用官方驱动（2026-12-26，仅作研究）**；开源 Glide 留作备用。不得放进公开仓库，不反汇编。
+- **板上第一次点亮的准备**（都还没运行过）：`t/glidetests.py` 把 Glide 源码的 30 个测试编译成 Win98 程序（用官方 DLL 的函数名；`-n 帧数`、`-d 文件`＝存帧缓冲），`t/vdimg.py games_d` 做出 `img/vd_games_d.img`（原盘的克隆）：驱动在 `C:\VOODOO`，测试在 `D:\GTESTS`，`GT.BAT` 全部跑一遍。
+  顺序：设备管理器认出 121A:0001 → 装 `C:\VOODOO\VOODOO.INF` → GT.BAT 核对帧缓冲和画面 → 虚幻竞技场、Unreal。
+- 布线第一轮中间值 `[时序]`：ExtraTimingOpt −1.224 / TNS −2316，Explore −1.476 / −3561，两个都完全布通（s23 当时 −1.079 / −2305，收尾后 −0.001）。
+
 ## 4. 板上测量基线
 
 ### 4.1 位流
