@@ -1,10 +1,11 @@
 # ku5p-x86-claude
 
-一台做在 FPGA 开发板上的 PC：自己设计的乱序执行 x86 处理器加上 S3 显卡、IDE 硬盘、声卡、键盘鼠标，能运行 Windows 98 和那个年代的游戏、应用程序。
+一台做在 FPGA 开发板上的 PC：自己设计的乱序执行 x86 处理器，加上 S3 与 3dfx Voodoo 两块显卡、IDE 硬盘、声卡、键盘鼠标，能运行 Windows 98 和那个年代的游戏、应用程序。
 这是 Gemini 的 `ku5p-x86`（v6.4）的优化版；原目录没有改动。
 
 - 板子：正点原子 ATK-KU5（Xilinx Kintex UltraScale+ `xcku5p-ffvb676-2-i`，2 GB DDR4），HDMI 输出 720p60。
 - 处理器：3 发射乱序 i686（P6 指令集加 MMX、80 位 x87），一级缓存 64 KB（指令）＋128 KB（数据），二级缓存 1 MB。
+- **先看这一页：[docs/design/index.html](docs/design/index.html)**（用浏览器打开）：结构、优化、缺陷、成绩和方法，数字都带出处。
 - 性能、修过的缺陷、已知限制：[docs/RESULTS.md](docs/RESULTS.md)。与 1997～2001 年真实处理器的比较：[docs/research/cpu2000.md](docs/research/cpu2000.md)。
 
 ## 使用
@@ -28,6 +29,8 @@
 | `games_d` | 泰伯利亚之日完整版（带烈焰风暴）、虚幻竞技场：用桌面图标 |
 | `apps` | winamp、vdub、second（Second Reality），另有 MPlayer、LAME、Xvid、Crafty、Prime95 等测试程序 |
 
+3D 游戏用另外两张盘，里面已装好 3dfx 的官方驱动：`./ku5 start --image vd_games_d`（虚幻竞技场，桌面图标 Unreal Tournament 3D）和 `./ku5 start --image vd_games_a`（Unreal，图标 Unreal 3D）。驱动和游戏都不在仓库里。
+
 每张盘第一次用时克隆一份给你（`my_<名字>.img`），改动都在自己的那份里；测试用的原件不变。
 
 TF 卡：开机后菜单等 10 秒，然后启动第 1 张盘；没有电脑也能从卡启动，但位流仍要先由电脑烧写。整张盘读进板上内存，之后的写入只留在内存里，断电或重新烧写就恢复原样，卡本身从不被写。现在的卡：1 Windows 98、2 和 3 留给 Windows 2000 和 XP（空）、4 Linux（用户名和密码都是 ku5）、5 games_a、6 games_c、7 games_d、8 apps。换卡的内容见 `tools/mkcard.py` 和 `tools/ku5_card.py`。
@@ -49,7 +52,7 @@ TF 卡：开机后菜单等 10 秒，然后启动第 1 张盘；没有电脑也�
 | 目录 | 内容 |
 |---|---|
 | `rtl/` | 处理器内核（SystemVerilog） |
-| `soc/` | 整机：缓存外的内存、S3 显卡（`vendor/s3`）、芯片组（`vendor/pc_chipset`）、IDE 硬盘和光驱、键鼠、网络上的磁盘（`net/`）、BIOS（`firmware/`） |
+| `soc/` | 整机：缓存外的内存、S3 显卡（`vendor/s3`）、3dfx Voodoo（`voodoo/` 是接口，`vendor/zsst` 是芯片）、芯片组（`vendor/pc_chipset`）、IDE 硬盘和光驱、键鼠、网络上的磁盘（`net/`）、BIOS（`firmware/`） |
 | `fpga/` | 顶层约束和 Vivado 脚本 |
 | `sim/`、`tests/` | 仿真、单元测试、整机测试；`tests/mutants.json`：每个修过的缺陷都能放回去，检验测试抓得到它 |
 | `tools/` | `ku5_server.py`（磁盘、键鼠、光驱的主机端）、`hdmicap/`（采集和画面窗口）、`lab/`（板测、分析、构建脚本） |
@@ -74,8 +77,10 @@ python3 tools/lab/board/report.py <旧标签> <新标签>                    # �
 
 ## 文档
 
+- [docs/design/](docs/design/)：设计与优化的网页；`facts.json`、`voodoo.json` 是其中的数字和出处，改了以后运行 `build.py`。
 - [docs/WIN98-NOTES.md](docs/WIN98-NOTES.md)：工作笔记：Windows 98 的习惯、每个缺陷和每项优化的来龙去脉、板测数据、方法与坑。**接着做之前先读它。**
 - [docs/RESULTS.md](docs/RESULTS.md)：结果总结。
+- [docs/index.html](docs/index.html)：原版 v6.4 的网页，留作对照。
 - [docs/research/](docs/research/)：调研报告：时序与优化方向、同类项目、测试应用和游戏的来源、同代处理器、Windows 2000/XP、DMA 与检查点。
 - [docs/README-v6.4.md](docs/README-v6.4.md)（[中文](docs/README-v6.4.zh-CN.md)）：原版 v6.4 的说明，微结构的基本框架仍然适用。
 
