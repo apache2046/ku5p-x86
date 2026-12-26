@@ -1,4 +1,4 @@
-"""deskicons.py list <image>                 what gets an icon on the desktop of that image (lab, games_a, games_c, games_d, apps)
+"""deskicons.py list <image>                 what gets an icon on the desktop of that image (lab, games_a, games_c, games_d, apps; vd_<name>: the same with the driver of the 3D card)
 deskicons.py make <bitstream> <image>...      board: a copy of the image, Windows makes the shortcuts itself (MKLNK.EXE), shut down, the changes are written into the copy: img/desk_<image>.img; a picture of the desktop: desk_<image>.png
 deskicons.py try <bitstream> <image> [names]  board: starts every shortcut of img/desk_<image>.img the way a double click does, a picture after a while (frames/icon_<image>_<name>.png and one sheet); GRUN, started before it, ends it
 The test programs use the images without icons (more icons = other places on the desktop); ./ku5 start makes the user's own disk from img/desk_<image>.img.
@@ -25,7 +25,7 @@ T = [('starcraft', 'StarCraft Brood War', 'BW', 'BWSTART.EXE', '\\bwstart.exe', 
      ('strife', 'Strife', 'ERAG\\STRIFE', 'STRIFE.EXE', 'dos strife.exe', 20, ''), ('quake', 'Quake', 'ERAG\\QUAKE', 'QUAKE.EXE', 'dos quake.exe', 20, ''), ('quake2', 'Quake II', 'ERAG\\QUAKE2', 'QUAKE2.EXE', 'quake2.exe', 25, ''), ('zsnes', 'ZSNES', 'ZSNES', 'GAME.BAT', 'dos game.bat', 18, ''),
      ('winamp', 'Winamp', 'WINAMP', 'WINAMP.EXE', 'winamp.exe', 12, ''), ('vdub', 'VirtualDub', 'VDUB', 'VIRTDUB.EXE', 'virtdub.exe', 10, '')]
 SETUP = {'tombraider': 'd:\\tr2\\tomb2.exe -setup', 'tombraider2': 'd:\\tr2b\\tomb2.exe -setup'}          # these ask for their settings at the first start, or fail with those of the other one: make opens the window once and says OK (Enter), the last window is closed, too
-OUT = {('games_a', 'aoe2')}                                                    # DirectPlay is not on that image: the game does not start there
+OUT = {('games_a', 'aoe2'), ('vd_games_a', 'aoe2'), ('vd_games_c', 'halflife')}                                                    # DirectPlay is not on that image: the game does not start there
 
 
 def games(im, f=None):

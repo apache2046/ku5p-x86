@@ -17,11 +17,11 @@ def text(x):                                        # a value with its unit
 
 # ---- first screen: what lies on the chip ----
 mod = {m['module'].split()[-1]: m['value'] for m in A['area_by_module']}
-total = V['chip']['total']; cpu = V['chip']['cpu']
+mod.update(V['chip']['mod']); total = V['chip']['total']; cpu = V['chip']['cpu']
 parts = [('乱序后端', '后端', mod['u_be'], 'cpu'), ('取指译码', '取指', mod['u_fe'], 'cpu'), ('浮点与 MMX', '浮点', mod['u_fpu'], 'cpu'), ('装载存储', '存取', mod['u_lsu'], 'cpu'), ('系统单元', '系统', mod['u_sys'], 'cpu'),
          ('数据缓存', 'L1D', mod['u_l1d'], 'cpu'), ('分支预测', '预测', mod['u_bpu'], 'cpu'), ('二级缓存', 'L2', mod['u_l2'], 'cpu'), ('TLB', 'TLB', mod['u_mmu'], 'cpu'), ('乘除', '乘除', mod['u_muldiv'], 'cpu')]
 rest_cpu = cpu - sum(p[2] for p in parts)
-parts += [('处理器其余', '其余', rest_cpu, 'cpu'), ('Voodoo 3D 显卡', 'Voodoo', V['chip']['voodoo'], 'gfx'), ('S3 显卡', 'S3', V['chip']['s3'], 'gfx'), ('DDR4 控制器', 'DDR4', V['chip']['ddr4'], 'mem')]
+parts += [('处理器其余', '其余', rest_cpu, 'cpu'), ('Voodoo 3D 显卡', 'Voodoo', V['chip']['voodoo'], 'gfx'), ('S3 显卡', 'S3', V['chip']['s3'], 'gfx'), ('DDR4 接口', 'DDR4', V['chip']['ddr4'], 'mem')]
 rest = total - sum(p[2] for p in parts)
 parts += [('外设与互连', '外设', rest, 'io'), ('空闲', '空闲', 216960 - total, 'free')]
 D = {'chip': [dict(n=n, s=s, v=v, c=c) for n, s, v, c in parts], 'keys': V['keys']}

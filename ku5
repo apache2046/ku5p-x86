@@ -17,7 +17,8 @@
 --image 也可以只写名字：lab（星际、红警、暗黑、Quake…）、games_a、games_c（两批游戏试玩版）、
 games_d（泰伯利亚之日、虚幻竞技场）、apps（应用程序），
 第一次用时克隆一份 my_<名字>.img 给你，不动原来的。桌面上每个能跑的游戏有一个图标，双击启动。
---fresh：重新克隆一份干净的盘（例如旧的盘还没有图标）；你原来的那份改名为 *_old，不删除。"""
+盘里已装好 3dfx Voodoo 的官方驱动；用 3D 显卡的游戏图标带“3D”：games_d 的 Unreal Tournament 3D、games_a 的 Unreal 3D。
+--fresh：重新克隆一份干净的盘（例如旧的盘还没有图标或 3D 驱动）；你原来的那份改名为 *_old，不删除。"""
 import json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
 W = os.path.dirname(os.path.realpath(__file__)); sys.path.insert(0, W + '/tools/lab')
 from labpath import LAB, PY
@@ -60,8 +61,8 @@ def icons(img):
 
 
 def clone(name, img, fresh):
-    """img = your own copy of the disk <name>, with the icons on the desktop if that version is there"""
-    src = next((x for x in (f'{B}/img/desk_{name}.img', f'{B}/img/{name}.img') if os.path.exists(x)), None)
+    """img = your own copy of the disk <name>: with the driver of the 3D card (vd_) and the icons on the desktop (desk_) if those versions are there"""
+    src = next((x for x in (f'{B}/img/desk_vd_{name}.img', f'{B}/img/desk_{name}.img', f'{B}/img/{name}.img') if os.path.exists(x)), None)
     if not src: sys.exit('没有磁盘镜像：' + name)
     if fresh and os.path.exists(img):
         n = 1
@@ -70,7 +71,7 @@ def clone(name, img, fresh):
             if os.path.exists(img[:-4] + e): os.rename(img[:-4] + e, f'{img[:-4]}_old{n}{e}')
         print(f'原来的盘改名为 {img[:-4]}_old{n}.img')
     if not os.path.exists(img): subprocess.run(['cp', '-c', src, img], check=True)
-    elif os.path.basename(src).startswith('desk_') and icons(img) < icons(src): print('提示：这份盘是图标做好之前克隆的，桌面上可能没有游戏图标；要新的一份：./ku5 start --fresh')
+    elif os.path.basename(src).startswith('desk_') and icons(img) < icons(src): print('提示：这份盘是图标做好之前克隆的，桌面上可能没有游戏图标（也没有 3D 显卡的驱动）；要新的一份：./ku5 start --fresh')
 
 
 def bitfile(v):
@@ -109,10 +110,6 @@ def start(a):
             elif not os.path.exists(img): sys.exit('没有这个镜像：' + v)
         elif k == '--cd': v = a.pop(0); more += [k, v if v == '-' else os.path.abspath(v)]
         else: sys.exit('不认识的参数 ' + k)
-    if img == IMG and not os.path.exists(img):
-        src = B + '/img/lab.img'
-        if not os.path.exists(src): sys.exit('没有磁盘镜像：' + src)
-        subprocess.run(['cp', '-c', src, img], check=True)
     if any('/img/win98.img' in l or '/img/my_' in l for l in server()) and not force: print('Windows 还开着，先正常关机（跳过：--force）'); stop()
     if img == IMG: name = 'lab'
     if name: clone(name, img, fresh)

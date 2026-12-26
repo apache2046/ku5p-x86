@@ -79,7 +79,7 @@ display:grid;gap:10px;grid-template-columns:repeat(12,minmax(0,1fr));font-size:1
 .chg .x p{margin:0 0 6px}.chg ul{margin:4px 0 0;padding-left:1.1em;font-size:15px}
 /* time of a frame */
 .step{display:grid;grid-template-columns:minmax(0,15em) minmax(0,1fr) 5em;gap:14px;align-items:center;padding:8px 0}.step .s{display:flex;height:30px;gap:2px}.step .s i{display:block}.step .s i:last-child{border-radius:0 4px 4px 0}.step em{font-style:normal;font-weight:650;font-variant-numeric:tabular-nums}
-.shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:18px;margin-top:22px}.shots figure{margin:0}.shots img{width:100%;height:auto;display:block;border-radius:4px}.shots figcaption{font-size:14px;color:var(--mut);padding-top:6px}
+.shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:18px;margin-top:22px}.shots figure{margin:0}.shots img{width:100%;height:auto;display:block;border-radius:4px}.shots figcaption{font-size:14px;color:var(--mut);padding-top:6px}
 .bugs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:28px 40px}.bugs article{border-top:3px solid var(--field);padding-top:12px}.bugs p{margin-bottom:6px;font-size:15px}.bugs p b{color:var(--mut);font-weight:600}
 .facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:26px 34px;margin:6px 0 30px}.facts strong{display:block;font-size:34px;line-height:1.1;font-weight:650;color:var(--new)}.facts span{font-size:15px;color:var(--mut)}
 .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:34px 54px}
@@ -97,7 +97,7 @@ footer{background:var(--deep);color:#cfe6e5;padding:28px max(5vw,16px);font-size
   <div class="in">
     <div>
       <h1>一片 FPGA 里的 Windows 98 电脑</h1>
-      <p>三发射乱序 x86 处理器、S3 Trio64V+ 与 3dfx Voodoo 两块显卡，加上硬盘、光驱、声卡和网络，全部在一片 XCKU5P 里。图中按布线后占用的逻辑，画出带 Voodoo 的试验版里每个部件的大小。</p>
+      <p>三发射乱序 x86 处理器、S3 Trio64V+ 与 3dfx Voodoo 两块显卡，加上硬盘、光驱、声卡和网络，全部在一片 XCKU5P 里。图中按布线后占用的逻辑，画出发布版 vd9 里每个部件的大小。</p>
       <p>这份文档说明它怎样搭成、改了什么、快了多少，以及每个数字从哪里来。</p>
     </div>
     <svg id="chip" viewBox="0 0 640 520" role="img" aria-label="芯片面积按部件划分"></svg>
@@ -108,7 +108,7 @@ footer{background:var(--deep);color:#cfe6e5;padding:28px max(5vw,16px);font-size
 <main>
 <section class="band" id="results">
   <h2>同一块板、同一套脚本，大多数程序快了三分之一到一倍多</h2>
-  <p class="lead">左边是起点 v6.4（160 MHz），右边是当前的 2D 正式版 s34i（164.4 MHz）。时钟只贡献 2.7 %，其余来自结构。每项都先核对画面或校验和，再记时间 <b class="l m">板上测量</b>。</p>
+  <p class="lead">左边是起点 v6.4（160 MHz），右边是 s34i（164.4 MHz），加 3D 显卡之前的版本；加上以后又整套测过一遍，各组平均的差别都在重复误差之内。时钟只贡献 2.7 %，其余来自结构。每项都先核对画面或校验和，再记时间 <b class="l m">板上测量</b>。</p>
   <div id="groups"></div>
   <p class="sm mut" id="groupnote"></p>
   <h3 style="margin-top:34px">逐项对比</h3>
@@ -179,7 +179,7 @@ footer{background:var(--deep);color:#cfe6e5;padding:28px max(5vw,16px);font-size
 
 <section class="band alt" id="area">
   <h2 id="areatitle"></h2>
-  <p class="lead">可用 LUT 216,960、块 RAM 480、URAM 64、DSP 1,824。没有 Voodoo 时用到约 77 % 还能收敛，带 Voodoo 的试验版到了 84.5 %；关键路径里七八成是走线 <b class="l">时序报告</b>。</p>
+  <p class="lead">可用 LUT 216,960、块 RAM 480、URAM 64、DSP 1,824。没有 Voodoo 时用到约 77 % 还能收敛，带 Voodoo 的 vd9 到了 85.4 %，再多 4,000 个就布不通；关键路径里七八成是走线 <b class="l">时序报告</b>。</p>
   <div class="scroll"><table class="stack" id="rel"></table></div>
 </section>
 
