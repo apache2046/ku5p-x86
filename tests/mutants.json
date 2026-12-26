@@ -3509,5 +3509,320 @@
     "  (* IOB = \"TRUE\" *) logic       in_cmd;"
    ]
   ]
+ },
+ {
+  "name": "vd_pixel_not_held_back",
+  "bug": "planted: pixel not held back",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "        held_back   <= (need_color_read || need_aux_read) && (stream_moves ? held_walk : held_issue);",
+    "        held_back   <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "vd_combiners_not_looked_at",
+  "bug": "planted: combiners not looked at",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "return pending && key_a == key_b && id_a != id_b;",
+    "return 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "vd_line_on_its_way_into_the_cache_forgotten",
+  "bug": "planted: line on its way into the cache forgotten",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "other(color_new_valid, color_new_key, stream_key, color_new_id, stream_id) || other(aux_new_valid, aux_new_key, stream_key, aux_new_id, stream_id);",
+    "1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "vd_pixel_in_the_issue_stage_forgotten",
+  "bug": "planted: pixel in the issue stage forgotten",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "(stream_issue_valid && stream_key == walk_key && stream_id != triangle_id) ||",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "vd_cache_not_told_of_writes",
+  "bug": "planted: cache not told of writes",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fb_cache.sv",
+    "update_valid && update_hit ? update_strobe : 16'd0",
+    "16'd0"
+   ]
+  ]
+ },
+ {
+  "name": "vd_cache_keeps_its_lines_over_a_fast_fill",
+  "bug": "planted: cache keeps its lines over a fast fill",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "(command.kind == SST1_COMMAND_FASTFILL ||",
+    "(1'b0 ||"
+   ]
+  ]
+ },
+ {
+  "name": "vd_follows_although_a_register_was_written",
+  "bug": "planted: follows although a register was written",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/frontend/sst1_frontend.sv",
+    "render_cmd_follows <= !state_written &&",
+    "render_cmd_follows <= "
+   ]
+  ]
+ },
+ {
+  "name": "vd_gradients_of_the_next_triangle",
+  "bug": "planted: gradients of the next triangle",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "        texture_sample.dsdx = stream_dsdx;",
+    "        texture_sample.dsdx = work.triangle_parameters[19];"
+   ]
+  ]
+ },
+ {
+  "name": "vd_rows_33_instead_of_32",
+  "bug": "planted: rows: 33 instead of 32",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_spans.sv",
+    "x <= x + 17'sd32;",
+    "x <= x + 17'sd33;"
+   ]
+  ]
+ },
+ {
+  "name": "vd_rows_clip_one_too_wide",
+  "bug": "planted: rows: clip one too wide",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_spans.sv",
+    "x_high <= $signed({7'd0, clip_right}) - 17'sd1;",
+    "x_high <= $signed({7'd0, clip_right});"
+   ]
+  ]
+ },
+ {
+  "name": "vd_fill_last_group_left_out",
+  "bug": "planted: fill: last group left out",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "fill_row_end = {fill_group, 3'd7} + 12'd1 >= {1'b0, fill_right};",
+    "fill_row_end = {fill_group, 3'd7} + 12'd9 >= {1'b0, fill_right};"
+   ]
+  ]
+ },
+ {
+  "name": "vd_texture_tag_not_cleared_when_replaced",
+  "bug": "planted: texture: tag not cleared when replaced",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/tmu/sst1_texture_cache.sv",
+    "            tag_write_enable[allocation_way] = 1'b1;\n        end\n    end\n    assign fill_ends",
+    "        end\n    end\n    assign fill_ends"
+   ]
+  ]
+ },
+ {
+  "name": "vd_texture_upload_does_not_reach_the_cache",
+  "bug": "planted: texture: upload does not reach the cache",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/tmu/sst1_texture_cache.sv",
+    "        end else if (invalidate_valid) begin",
+    "        end else if (1'b0) begin"
+   ]
+  ]
+ },
+ {
+  "name": "vd_blend_with_colour_needed_not_read",
+  "bug": "planted: blend with colour needed not read",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "inside {4'd2, 4'd6}",
+    "inside {4'd2}"
+   ]
+  ]
+ },
+ {
+  "name": "vd_card_upper_half_of_a_line_never_written",
+  "bug": "planted: upper half of a line never written",
+  "fixed": "",
+  "tests": [
+   "voodoo_card"
+  ],
+  "edits": [
+   [
+    "soc/voodoo/voodoo_mem.sv",
+    "assign g_be    = q_a[4] ? {q_be, 16'd0} : {16'd0, q_be};",
+    "assign g_be    = {16'd0, q_be};"
+   ]
+  ]
+ },
+ {
+  "name": "vd_card_odd_beats_from_the_lower_half",
+  "bug": "planted: odd beats from the lower half",
+  "fixed": "",
+  "tests": [
+   "voodoo_card"
+  ],
+  "edits": [
+   [
+    "soc/voodoo/voodoo_mem.sv",
+    "assign half      = a_hi || busy_hi;",
+    "assign half      = busy_hi;"
+   ]
+  ]
+ },
+ {
+  "name": "vd_card_no_limit_of_the_reads_under_way",
+  "bug": "planted: no limit of the reads under way",
+  "fixed": "",
+  "tests": [
+   "voodoo_card"
+  ],
+  "edits": [
+   [
+    "soc/voodoo/voodoo_mem.sv",
+    "room <= (fly + a_cnt) < 5'd13;",
+    "room <= 1'b1;"
+   ]
+  ]
+ },
+ {
+  "name": "vd_card_the_chip_does_not_wait_for_old_answers_a",
+  "bug": "planted: the chip does not wait for old answers after a reset",
+  "fixed": "",
+  "tests": [
+   "voodoo_card"
+  ],
+  "edits": [
+   [
+    "soc/voodoo/voodoo_card.sv",
+    "assign dev_rst_n = !grst && !g_rst && !held;",
+    "assign dev_rst_n = !grst && !g_rst;"
+   ]
+  ]
+ },
+ {
+  "name": "vd_card_the_line_goes_into_the_buffer_that_is_sh",
+  "bug": "planted: the line goes into the buffer that is shown",
+  "fixed": "",
+  "tests": [
+   "voodoo_card"
+  ],
+  "edits": [
+   [
+    "soc/voodoo/voodoo_card.sv",
+    "f_buf <= f_line[0];",
+    "f_buf <= !f_line[0];"
+   ]
+  ]
+ },
+ {
+  "name": "vd_card_the_reset_key_does_not_reach_the_queues",
+  "bug": "vd3b to vd7: the reset key does not reach the queues",
+  "fixed": "",
+  "tests": [
+   "voodoo_card"
+  ],
+  "edits": [
+   [
+    "soc/voodoo/voodoo_card.sv",
+    "always_ff @(posedge gclk or posedge ui_rst) if (ui_rst) por <=",
+    "always_ff @(posedge gclk) if (1'b0) por <="
+   ]
+  ]
+ },
+ {
+  "name": "vd_triangle_lost",
+  "bug": "vd3b (zSST): pixels of the host, texels and tables overtake the triangle that waits in front of them",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/frontend/sst1_frontend.sv",
+    "popped_lfb && pop_allowed && !render_cmd_valid) ||",
+    "popped_lfb && pop_allowed) ||"
+   ]
+  ]
  }
 ]
