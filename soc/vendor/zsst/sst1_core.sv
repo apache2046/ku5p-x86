@@ -36,7 +36,6 @@ module sst1_core (
     output logic                              render_cmd_valid,
     input  logic                              render_cmd_ready,
     output sst1_pkg::sst1_render_command_t    render_cmd,
-    output logic                              render_cmd_follows,
 
     output logic                              lfb_cmd_valid,
     input  logic                              lfb_cmd_ready,

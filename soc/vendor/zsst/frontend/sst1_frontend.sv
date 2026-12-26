@@ -31,7 +31,6 @@ module sst1_frontend (
     output logic                              render_cmd_valid,
     input  logic                              render_cmd_ready,
     output sst1_pkg::sst1_render_command_t    render_cmd,
-    output logic                              render_cmd_follows,     // (ku5p-x86) a triangle, and since the last one only parameters of triangles were written
 
     output logic                              lfb_cmd_valid,
     input  logic                              lfb_cmd_ready,
@@ -132,7 +131,7 @@ module sst1_frontend (
     logic [FIFO_COUNT_BITS-1:0] raw_fifo_free;
     logic lfb_read_request;
     logic lfb_read_pending;
-    logic render_capture, state_written;
+    logic render_capture;
     (* keep = "true", max_fanout = 256 *)
     logic [RENDER_STATE_CHUNKS:0] render_capture_enable;
     logic [RENDER_STATE_WIDTH-1:0] current_render_state_bits;
@@ -444,8 +443,6 @@ module sst1_frontend (
             debug_host_event_valid <= 1'b0;
             debug_host_event <= '0;
             render_cmd_valid <= 1'b0;
-            render_cmd_follows <= 1'b0;
-            state_written <= 1'b1;
             transaction_id <= 32'd0;
             lfb_read_pending <= 1'b0;
             register_read_pending <= 1'b0;
@@ -548,12 +545,7 @@ module sst1_frontend (
 
             if (render_capture) begin
                 render_cmd_valid <= 1'b1;
-                render_cmd_follows <= !state_written && fifo_pop_entry.register_address inside {ZSST1_REG_TRIANGLECMD, ZSST1_REG_FTRIANGLECMD};
-                state_written <= !(fifo_pop_entry.register_address inside {ZSST1_REG_TRIANGLECMD, ZSST1_REG_FTRIANGLECMD});
             end
-            if (direct_write_valid || (pop_fire && (popped_lfb || popped_texture || popped_texture_table)) ||
-                (dispatch_write_valid && !(dispatch_write_address >= ZSST1_REG_VERTEXAX && dispatch_write_address <= ZSST1_REG_DWDY)))
-                state_written <= 1'b1;
         end
     end
 

@@ -5,8 +5,6 @@
 // One active line absorbs pixels while a completed/partial older line drains.
 // The probe interface exposes newest pending bytes for read-after-write
 // forwarding; it does not consume either queue entry.
-// (ku5p-x86) Each line remembers which triangle wrote it and a short key of its place, so that a pixel of the next triangle can be held back until the
-// line has left (key_*); drain_hold keeps a line here as long as the cache is fetching the same one.
 module sst1_fb_write_combine (
     input  logic                     clk,
     input  logic                     reset_n,
@@ -17,14 +15,6 @@ module sst1_fb_write_combine (
     input  logic [15:0]              update_data,
     input  logic [1:0]               update_enable,
     input  sst1_pkg::sst1_mem_source_t update_source,
-
-    input  logic [5:0]               update_id,
-    input  logic [7:0]               update_key,
-    output logic [7:0]               active_key, drain_key,
-    output logic [5:0]               active_id, drain_id,
-    output logic                     active_pending, drain_pending,
-    input  logic                     drain_hold,
-    output logic [23:4]              drain_place,
 
     input  logic                     flush_valid,
     output logic                     flush_ready,
@@ -57,10 +47,6 @@ module sst1_fb_write_combine (
     logic [3:0] update_lane;
     logic active_match;
     logic drain_fire, drain_available;
-    logic offered;                                               // a request stays once it has been made
-    assign active_pending = active_valid;
-    assign drain_pending  = drain_valid;
-    assign drain_place    = drain_line;
     logic [127:0] update_mask;
     logic [127:0] merged_active_data;
     logic [15:0] merged_active_strobe;
@@ -72,7 +58,7 @@ module sst1_fb_write_combine (
         update_line = update_address[23:4];
         update_lane = update_address[3:0];
         active_match = active_valid && active_line == update_line;
-        drain_fire = mem_req_valid && mem_req_ready;
+        drain_fire = drain_valid && mem_req_ready;
         drain_available = !drain_valid || drain_fire;
 
         update_mask = '0;
@@ -98,7 +84,7 @@ module sst1_fb_write_combine (
         accept_update = update_valid && update_ready;
         flush_ready = !active_valid || drain_available;
 
-        mem_req_valid = drain_valid && (offered || !drain_hold);
+        mem_req_valid = drain_valid;
         mem_req = '0;
         mem_req.addr = memory_base + {16'd0, drain_line, 4'd0};
         mem_req.wdata = drain_data;
@@ -140,9 +126,7 @@ module sst1_fb_write_combine (
             drain_data <= '0;
             drain_strobe <= '0;
             drain_source <= SST1_MEM_FB_WRITE;
-            offered <= 1'b0; active_key <= '0; drain_key <= '0; active_id <= '0; drain_id <= '0;
         end else begin
-            offered <= mem_req_valid && !mem_req_ready;
             if (drain_fire)
                 drain_valid <= 1'b0;
 
@@ -152,7 +136,6 @@ module sst1_fb_write_combine (
                 drain_data <= active_data;
                 drain_strobe <= active_strobe;
                 drain_source <= active_source;
-                drain_key <= active_key; drain_id <= active_id;
                 active_valid <= 1'b0;
             end
 
@@ -163,7 +146,6 @@ module sst1_fb_write_combine (
                     active_data <= (128'(update_data) << (update_lane * 8));
                     active_strobe <= 16'(update_enable) << update_lane;
                     active_source <= update_source;
-                    active_key <= update_key; active_id <= update_id;
                 end else if (active_match) begin
                     if (merged_active_full) begin
                         drain_valid <= 1'b1;
@@ -171,7 +153,6 @@ module sst1_fb_write_combine (
                         drain_data <= merged_active_data;
                         drain_strobe <= merged_active_strobe;
                         drain_source <= active_source;
-                        drain_key <= active_key; drain_id <= active_id;
                         active_valid <= 1'b0;
                     end else begin
                         active_data <= merged_active_data;
@@ -183,8 +164,6 @@ module sst1_fb_write_combine (
                     drain_data <= active_data;
                     drain_strobe <= active_strobe;
                     drain_source <= active_source;
-                    drain_key <= active_key; drain_id <= active_id;
-                    active_key <= update_key; active_id <= update_id;
                     active_valid <= 1'b1;
                     active_line <= update_line;
                     active_data <= 128'(update_data) << (update_lane * 8);

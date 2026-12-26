@@ -241,8 +241,6 @@ package sst1_pkg;
         logic signed [31:0] dtdx;
         logic signed [31:0] dsdy;
         logic signed [31:0] dtdy;
-        logic signed [63:0] dwdx;           // (ku5p-x86) with the sample, not from the state: the next triangle may be there already
-        logic signed [63:0] dwdy;
         logic [23:0]         other_rgb;
         logic [7:0]          other_alpha;
         sst1_render_state_t  state;
