@@ -1,16 +1,15 @@
 // ============================================================================
-// pc_s3_pci_bridge.sv — PCI Bus 0 (440FX + PIIX3 + S3 Trio64V+ 5333:8811)
-//                        + Legacy VGA I/O + S3 2D Engine + 64V1506 Option ROM
+// pc_s3_pci_bridge.sv — PCI bus 0 and the graphics chip: configuration space, VGA ports, memory accesses to the S3 and the Voodoo, posted writes
 //
-// Exposed PCI Bus 0 Functions:
-//   0:0.0  Intel 82441FX Host Bridge (8086:1237, class 060000)
-//   0:1.0  Intel 82371SB PIIX3 ISA Bridge (8086:7000, class 060100, multi-fn)
-//   0:2.0  S3 Trio64V+ 86C765 (5333:8811, rev 40, class 030000, BAR0 64 MB)
+// PCI functions:
+//   0:0.0  host bridge 82441FX (8086:1237)
+//   0:1.0  ISA bridge 82371SB, PIIX3 (8086:7000)
+//   0:1.1  IDE controller of the PIIX3 (8086:7010), pc_piix_ide.sv
+//   0:2.0  S3 Trio64V+ 86C765 (5333:8811, class 030000h, BAR0 64 MB), soc/vendor/s3
+//   0:3.0  Voodoo Graphics (121A:0001), voodoo_card.sv outside, over the vd_ port
 //
-// Hardware Reset Pre-Init:
-//   Automatically programs S3 Trio64V+ 0:2.0 CMD=0x03 (I/O+Mem), BAR0=0xE000_0000,
-//   INT_LINE=0x0B right out of reset so 64V1506.ROM POST works immediately while
-//   still allowing BIOS/Win98 PCI.VXD to probe and remap BAR0 freely!
+// After a reset the S3 gets CMD = 3 (ports and memory), BAR0 = E0000000h and interrupt line 11 from here, so that its BIOS can work before
+// the PCI BIOS has run; the BIOS and Windows may still move BAR0.
 // ============================================================================
 module pc_s3_pci_bridge #(
   parameter real   CLK_HZ       = 100.0e6,
@@ -20,9 +19,9 @@ module pc_s3_pci_bridge #(
   input  logic        clk,
   input  logic        rst,
 
-  // Unified I/O & MMIO request interface (1-cycle registered ack!)
-  // For I/O (is_io=1): addr[15:0]=port, width=0/1/2 (8/16/32-bit), wdata right-aligned.
-  // For MMIO (is_io=0): addr[31:0]=dword-aligned paddr, be[3:0]=byte enables, wdata dword-aligned.
+  // One access at a time: req stands until ack (one clock).
+  // Port (is_io=1): addr[15:0], width 0/1/2 = 8/16/32 bits, wdata in the lowest bits.
+  // Memory (is_io=0): addr of a doubleword, be = its bytes, wdata in place
   input  logic        req,
   input  logic        is_io,
   input  logic        we,
@@ -39,7 +38,7 @@ module pc_s3_pci_bridge #(
   input  logic [1:0]  ide_irq,
 
   // Posted LFB writes straight from the CPU store queue (no handshake; the CPU only posts while lfb_rdy)
-  output logic        lfb_en,      // LFB window mapped & linear 8/16 bpp fast mode active
+  output logic        lfb_en,      // the linear frame buffer is mapped and set to a mode in which writes may go around the VGA (lfb_fast_ok in soc/vendor/s3/ega.sv)
   output logic [11:0] lfb_tag,     // paddr[31:20] of the window (S3_MB = 4: only [31:22] count)
   output logic        lfb_rdy,
   output logic        win_en,      // writes into the window at A0000-BFFFF may be posted, too
@@ -57,7 +56,7 @@ module pc_s3_pci_bridge #(
   output logic        lfb_rv,
   output logic [63:0] lfb_rdata,
 
-  // Native S3 Trio64V+ raster outputs
+  // Picture
   output logic        vid_ce,
   output logic        vid_hs,
   output logic        vid_vs,
@@ -104,17 +103,17 @@ module pc_s3_pci_bridge #(
   output logic        s3_irq
 );
   // --------------------------------------------------------------------------
-  // 32 KiB S3 Trio64V+ Expansion Option ROM (for PCI Expansion ROM BAR reads)
+  // Video BIOS (32 KB), for reads through the expansion ROM register
   // --------------------------------------------------------------------------
   (* rom_style = "block" *) logic [31:0] vbios_rom [0:8191];
   initial $readmemh(VBIOS_HEX, vbios_rom);
 
   // --------------------------------------------------------------------------
-  // PCI Configuration Space Mechanism #1 (0xCF8 / 0xCFC)
+  // PCI Configuration Space (CF8h / CFCh)
   // --------------------------------------------------------------------------
   logic [31:0] pci_cfg_addr_q;
   logic [7:0]  hb_cmd_q;       // 0:0.0 Command
-  logic [7:0]  hb_pam_q [0:6]; // 0:0.0 PAM0..PAM6 (0x59..0x5F)
+  logic [7:0]  hb_pam_q [0:6]; // 0:0.0 PAM0..PAM6 (0x59..0x5F), can be written, without effect
   logic [7:0]  isa_pirq_q [0:3]; // 0:1.0 PIRQA..PIRQD (0x60..0x63)
 
   wire        pci_en   = pci_cfg_addr_q[31];
@@ -166,8 +165,8 @@ module pc_s3_pci_bridge #(
   endfunction
 
   // --------------------------------------------------------------------------
-  // Hardware Reset Pre-Init for S3 Trio64V+ (0:2.0)
-  // Writes CMD=0x03 (IO+MEM), BAR0[31:24]=0xE0, INT_LINE=0x0B right after reset!
+  // The S3 (0:2.0) after a Reset
+  // CMD=0x03 (ports and memory), BAR0[31:24]=0xE0, INT_LINE=0x0B
   // --------------------------------------------------------------------------
   logic [1:0]  init_step_q;
   wire         init_active = (init_step_q != 2'd3);
@@ -181,7 +180,7 @@ module pc_s3_pci_bridge #(
   end
 
   // --------------------------------------------------------------------------
-  // Transaction FSM (supports back-to-back req=1 via 1-cycle ack pulse!)
+  // Accesses
   // --------------------------------------------------------------------------
   typedef enum logic [2:0] {
     ST_IDLE      = 3'd0,
@@ -203,7 +202,7 @@ module pc_s3_pci_bridge #(
   logic [31:0] acc_rdata_q;
   logic [31:0] vbios_q;
 
-  // Current byte port & byte data for I/O byte-splitting (PCI 0xCF8/CFC & legacy VGA 3B0-3DF)
+  // Byte at work: 16-bit and 32-bit accesses to CF8h/CFCh and to the VGA ports are split into bytes
   wire [15:0] cur_io_port = q_addr[15:0] + {14'd0, byte_idx_q};
   wire [7:0]  cur_io_wbyte = q_wdata[8*byte_idx_q +: 8];
   wire        is_cf8_port = (cur_io_port[15:2] == 14'h033E); // 0x0CF8..0x0CFB
@@ -216,10 +215,9 @@ module pc_s3_pci_bridge #(
   pc_piix_ide u_ide (.clk, .rst, .cfg_we((st_q == ST_BYTE_LOOP) && q_is_io && is_cfc_port && sel_ide && q_we), .cfg_a(cur_cfg_reg), .cfg_d(cur_io_wbyte), .cfg_q(ide_cfg_q),
     .bm_en, .bm_base, .bm_we((st_q == ST_BYTE_LOOP) && q_is_io && is_bm_port && q_we), .bm_a(cur_io_port[3:0]), .bm_d(cur_io_wbyte), .bm_q(ide_bm_q), .irq(ide_irq));
 
-  // S3 Trio64V+ Engine I/O port or MMIO dword alignment
-  // For S3 Engine I/O ports (is_io=1, not CF8/CFC/3B0-3DF):
-  //   s3_trio64 expects dword-aligned mem_addr = {16'd0, port[15:2], 2'b00},
-  //   be shifted by port[1:0], and wdata shifted by 8*port[1:0]!
+  // Ports of the S3's drawing engine and memory accesses go through as doublewords:
+  // address {16'd0, port[15:2], 2'b00}, byte enables and
+  // data shifted by port[1:0]
   wire [3:0]  io_raw_be = (q_io_w == 2'd0) ? 4'b0001 :
                           (q_io_w == 2'd1) ? 4'b0011 : 4'b1111;
   wire [3:0]  s3_be     = q_is_io ? (io_raw_be << q_addr[1:0]) : q_mmio_be;
@@ -243,8 +241,8 @@ module pc_s3_pci_bridge #(
   assign vd_req    = (st_q == ST_VD_WAIT);
 
   wire        s3_vga_wr = (st_q == ST_BYTE_LOOP) && q_is_io && is_vga_port && q_we;
-  // Drop s3_vga_rd during ST_BYTE_LOOP between bytes of 16/32-bit VGA I/O reads so ega.sv
-  // io_rd_first sees a clean rising edge on every byte (DAC 0x3C9 & S3 CR45 0x3D5)!
+  // Between the bytes of a wider read s3_vga_rd falls for a clock: ega.sv needs an
+  // edge for every byte (palette 3C9h, S3 register CR45 at 3D5h)
   wire        s3_vga_rd = (st_q == ST_VGA_WAIT) && q_is_io && is_vga_port && !q_we;
   wire [7:0]  s3_vga_q;
   wire        s3_vga_sel;
@@ -257,7 +255,7 @@ module pc_s3_pci_bridge #(
   wire        s3_wc_ack;
   assign vid_de = s3_active;
 
-  // Posted LFB writes: 1-entry 64-bit open combiner + 32-entry LUTRAM FIFO -> S3 URAM (1 qword per cycle).
+  // Posted LFB writes: one open row of 64 bits, a FIFO of 32 behind it, one row per clock into the video memory.
   // Every other access to this bridge waits for wc_all_idle, i.e. until all earlier LFB writes are in video memory.
   logic        wc_open_v;
   logic [18:0] wc_open_row;
@@ -339,7 +337,7 @@ module pc_s3_pci_bridge #(
     end else begin
       if (wc_push)   wc_wptr_q <= wc_wptr_q + 6'd1;
       if (s3_wc_ack) wc_rptr_q <= wc_rptr_q + 6'd1;
-      wc_drain_q <= s3_wc_ack;            // 1-cycle S3 URAM write pipeline
+      wc_drain_q <= s3_wc_ack;            // (on its way into the URAM)
       // At most 4 writes are under way when lfb_rdy falls; not ready around any other access (it may move the window)
       lfb_rdy    <= (wc_cnt <= 6'd24) && !req && !ack && !lr_any && (st_q == ST_IDLE) && !init_active;
       wc_age_q   <= lfb_v ? 3'd0 : (wc_age_q + 3'(wc_age_q != 3'd7));
@@ -357,7 +355,7 @@ module pc_s3_pci_bridge #(
     end
   end
 
-  // Synchronous Expansion ROM read (pure FF q_addr -> zero C11 live addr path!)
+  // Video BIOS
   always_ff @(posedge clk) begin
     vbios_q <= vbios_rom[q_addr[14:2]];
   end
@@ -413,7 +411,7 @@ module pc_s3_pci_bridge #(
           end else if (s3_mem_hit) begin
             st_q <= ST_CARD_WAIT;
           end else begin
-            // Unmapped S3/PCI aperture -> return 0xFFFFFFFF cleanly
+            // Nobody is there: FFFFFFFFh
             rdata <= 32'hFFFF_FFFF;
             ack   <= 1'b1;
             st_q  <= ST_IDLE;
@@ -457,7 +455,7 @@ module pc_s3_pci_bridge #(
                 if (cur_cfg_reg >= 8'h60 && cur_cfg_reg <= 8'h63)
                   isa_pirq_q[cur_cfg_reg[1:0]] <= cur_io_wbyte;
               end
-              // Note: sel_s3 write happens directly via s3_cfg_wr_cpu! (sel_ide and the bus master registers: pc_piix_ide)
+              // (sel_s3: written over s3_cfg_wr_cpu; sel_ide and the bus master registers: pc_piix_ide)
             end else if (!q_we) begin
               acc_rdata_q[8*byte_idx_q +: 8] <= cfg_b;
             end
@@ -473,7 +471,7 @@ module pc_s3_pci_bridge #(
             end
           end else if (is_vga_port) begin
             if (q_we) begin
-              // s3_vga_wr fires on this exact cycle!
+              // (s3_vga_wr is 1 in this clock)
               if (byte_idx_q == byte_max_q) begin
                 rdata <= 32'd0;
                 ack   <= 1'b1;
@@ -486,7 +484,7 @@ module pc_s3_pci_bridge #(
               st_q      <= ST_VGA_WAIT;
             end
           end else begin
-            // Unmapped byte within multi-byte span
+            // A byte without a device in a wider access
             if (byte_idx_q == byte_max_q) begin
               rdata <= acc_rdata_q;
               ack   <= 1'b1;
@@ -498,7 +496,7 @@ module pc_s3_pci_bridge #(
         end
 
         ST_VGA_WAIT: begin
-          // Hold s3_vga_rd for 4 cycles (matches s3_host.sv READ_VGA latency)
+          // The answer of the VGA is there after 5 clocks of s3_vga_rd
           if (vga_cnt_q == 3'd4) begin
             logic [7:0]  vb;
             logic [31:0] fin_d;
@@ -546,8 +544,8 @@ module pc_s3_pci_bridge #(
   end
 
   // --------------------------------------------------------------------------
-  // Native S3 Trio64V+ (86C765) Core with 1 MiB On-Chip URAM288 VRAM
-  // (With S3=1, ega.sv generates all dot clocks internally from CLK_HZ!)
+  // S3 Trio64V+ (86C765); it makes its dot clocks
+  // from CLK_HZ
   // --------------------------------------------------------------------------
   s3_trio64 #(
     .CLK_HZ (CLK_HZ),

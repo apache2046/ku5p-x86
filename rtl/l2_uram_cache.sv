@@ -23,15 +23,15 @@ module l2_uram_cache (
   // L1D port (higher priority)
   input  logic         d_req,
   input  logic         d_wr,
-  input  logic         d_is_pf,       // v6.4: 1=L1D L2-hit-only prefetch (abort on L2 miss!)
+  input  logic         d_is_pf,       // prefetch of the L1D: refused on a miss
   input  logic [31:5]  d_addr,
   input  logic [255:0] d_wdata,
   output logic         d_ack,
   output logic         d_ack_may,     // from registers: this clock may bring the answer to a read (it need not: the lookup may miss)
-  output logic         d_pf_miss,     // v6.4: 1 w/ d_ack -> L1D prefetch missed L2 (aborted)
+  output logic         d_pf_miss,     // with d_ack: the prefetch of the L1D was refused, the line is not here
   output logic [255:0] d_rdata,
 
-  // High-priority 2nd-Demand-Miss MLP Prefetch Hint from L1D Hit-Under-Miss
+  // Second miss of the L1D while it waits for the first one: a prefetch candidate
   input  logic         hum_pf_valid,
   input  logic [31:5]  hum_pf_addr,
 
@@ -41,7 +41,7 @@ module l2_uram_cache (
   output logic         i_ack,
   output logic [255:0] i_rdata,
 
-  // External Backing Memory (DDR4 / System RAM) 256-bit Port
+  // Memory (DDR4 bridge), lines of 256 bits
   output logic         mem_req,
   output logic         mem_wr,
   output logic [31:5]  mem_addr,
@@ -52,7 +52,7 @@ module l2_uram_cache (
   input  logic         mem_cmd_ack,
   input  logic         mem_rd_valid,
 
-  // Performance Counters & Hardware PMU
+  // Performance counters
   output logic [31:0]  cnt_l2_hits,
   output logic [31:0]  cnt_l2_misses,
   output logic         pmu_l2_miss_cyc

@@ -1,28 +1,28 @@
 // ============================================================================
-// x86_len_dec.sv — Fast Combinational x86-32 Instruction Length & Predecoder
-// Supports prefixes (66, F3, F2, seg overrides), 1B & 0F 2B opcodes, full
-// 32-bit ModR/M + SIB + disp8/32 + imm8/16/32, and all x87 D8..DF encodings.
-// Logic depth: ~5 LUT levels on XCKU5P.
+// x86_len_dec.sv — length and fields of an x86 instruction, combinational
+// Used in stage D1 of fetch_decode.sv: once for the first instruction (all opcodes, 16-bit and 32-bit code), and four times with LIGHT_ONLY = 1 for the
+// second one behind a first one of 1 to 4 bytes (32-bit code; two-byte opcodes and x87 are "serial" there, they wait for slot 0).
+// At most two prefixes; more are taken out before (acc_pfx_*). What is a prefix, 0Fh or an opcode with ModR/M was found when the L1I line was written.
 // ============================================================================
 module x86_len_dec #(
-  parameter bit LIGHT_ONLY = 1'b0, // 1 -> omit disp/imm/br_rel barrel extractors (~75% smaller!)
-  parameter bit ADDR16_EN  = 1'b1  // 0 -> 32-bit-only fast Slot 1 (0 extra LUTs on gen_len1!)
+  parameter bit LIGHT_ONLY = 1'b0, // 1 -> without disp / imm / br_rel (much smaller)
+  parameter bit ADDR16_EN  = 1'b1  // 0 -> 32-bit code only
 ) (
   input  logic [12:0][7:0] b,
   input  logic             cs_d_mode,  // 1=32-bit code segment, 0=16-bit code segment
-  input  logic             acc_pfx_66, // accumulated from D1 3+-prefix peel
+  input  logic             acc_pfx_66, // prefixes that D1 has taken out before
   input  logic             acc_pfx_67,
   input  logic             acc_pfx_f3,
   input  logic             acc_pfx_f2,
   input  logic [2:0]       acc_pfx_seg,// 0..5=ES..GS, 7=none
-  input  logic [1:0]       in_pfx_any, // predecoded in F2: is_prefix(b[0..1])
-  input  logic [1:0]       in_pfx_66,  // predecoded in F2: (b[0..1] == 8'h66)
-  input  logic [1:0]       in_pfx_67,  // predecoded in F2: (b[0..1] == 8'h67)
-  input  logic [1:0]       in_pfx_f3,  // predecoded in F2: (b[0..1] == 8'hF3)
-  input  logic [1:0]       in_pfx_f2,  // predecoded in F2: (b[0..1] == 8'hF2)
-  input  logic [1:0][2:0]  in_pfx_seg, // predecoded in F2: byte_seg_pfx(b[0..1]) (7=none)
-  input  logic [2:0]       in_is_0f,   // predecoded in F2: (b[0..2] == 8'h0F)
-  input  logic [2:0]       in_mrm_1b,  // predecoded in F2: byte_has_modrm_1b(b[0..2])
+  input  logic [1:0]       in_pfx_any, // b[0], b[1] are prefixes (found when the L1I line was written, like the last two)
+  input  logic [1:0]       in_pfx_66,  // which ones: 66
+  input  logic [1:0]       in_pfx_67,  // 67
+  input  logic [1:0]       in_pfx_f3,  // F3
+  input  logic [1:0]       in_pfx_f2,  // F2
+  input  logic [1:0][2:0]  in_pfx_seg, // segment prefix 0..5=ES..GS, 7=none
+  input  logic [2:0]       in_is_0f,   // b[0..2] == 0Fh
+  input  logic [2:0]       in_mrm_1b,  // one-byte opcode with ModR/M
   output logic [3:0]       len,
   output logic             pfx_66,
   output logic             pfx_67,
@@ -48,8 +48,8 @@ module x86_len_dec #(
   output logic             br_is_ret,
   output logic             br_is_ind,
   output logic [31:0]      br_rel,
-  output logic             is_multi_uop, // >1 uop or complex (limits pairing if slot 1)
-  output logic             is_serial     // >2 uops or serializing/micro-loop (slot 0 only)
+  output logic             is_multi_uop, // more than 1 micro-op
+  output logic             is_serial     // more than 2 micro-ops, serializing, or a loop: only in slot 0
 );
 
   function automatic logic is_prefix(input logic [7:0] x);
@@ -66,7 +66,7 @@ module x86_len_dec #(
   logic       eff_op32, eff_addr32, op16, addr16;
 
   always_comb begin
-    // Pre-decoded up-to-2-byte prefix scan (1 LUT6 instead of 3 cascaded 8-bit comparators!)
+    // Up to two prefixes
     pfx_len = !in_pfx_any[0] ? 2'd0 : (in_pfx_any[1] ? 2'd2 : 2'd1);
     pfx_66  = acc_pfx_66 || (in_pfx_any[0] && in_pfx_66[0]) || (in_pfx_any[0] && in_pfx_any[1] && in_pfx_66[1]);
     pfx_67  = acc_pfx_67 || (in_pfx_any[0] && in_pfx_67[0]) || (in_pfx_any[0] && in_pfx_any[1] && in_pfx_67[1]);
@@ -93,9 +93,8 @@ module x86_len_dec #(
         b_op[i] = (i < 11) ? b[i+2] : 8'd0;
     end
 
-    // Pre-decoded 0F & 1-byte ModR/M bits (kills 5 LUT levels before disp_len/len!)
-    // C2A (v6.3): Slot-1 (LIGHT_ONLY=1) drops 0F 2-byte opcodes -> is_serial=1 (Slot-0 next cyc),
-    // saving ~1,500-2,000 LUTs AND -0.80 ns on WNS Path #2 (ibuf_b -> d1_shift_amt)!
+    // 0F and "has ModR/M" come from the predecode bits. The decoder of slot 1 does not look at
+    // 0F opcodes at all: they are "serial" there and come into slot 0 in the next clock
     is_0f = (pfx_len == 2'd0) ? in_is_0f[0] : (pfx_len == 2'd1) ? in_is_0f[1] : in_is_0f[2];
     if (LIGHT_ONLY) begin
       op    = b_op[0];
@@ -110,7 +109,7 @@ module x86_len_dec #(
     reg_f = modrm[5:3];
     rm    = modrm[2:0];
 
-    // Fast parallel has_modrm from F2 predecode (for 0F: omit non-ModR/M opcodes incl. 0F FF UD0!)
+    // For 0F: all but the listed opcodes have ModR/M (0F FF, UD0, has none)
     has_modrm    = (!LIGHT_ONLY && is_0f)
                          ? ((op[7:4] != 4'h8) && (op[7:3] != 5'b1100_1) &&
                             !(op inside {8'h06, 8'h08, 8'h09, 8'h0B, 8'h30, 8'h31, 8'h32,
@@ -172,7 +171,7 @@ module x86_len_dec #(
         8'hB6, 8'hB7, 8'hBE, 8'hBF: begin // MOVZX / MOVSX (op16 mem needs LD + MERGE_WORD)
           is_multi_uop = op16 && (mod != 2'b11);
         end
-        8'hBA: begin // Group 8: BT / BTS / BTR / BTC r/m, imm8 (/0..3 -> #UD serial!)
+        8'hBA: begin // Group 8: BT / BTS / BTR / BTC r/m, imm8 (/0..3 -> #UD serial)
           imm_len = 3'd1;
           if (LIGHT_ONLY || (mod != 2'b11) || !reg_f[2]) begin is_multi_uop = ((mod != 2'b11) || !reg_f[2]); is_serial = 1'b1; end
         end
@@ -202,7 +201,7 @@ module x86_len_dec #(
           is_multi_uop = (mod != 2'b11);
           is_serial    = (mod != 2'b11) && (rm == 3'd4) && (sib[5:3] != 3'd4);
         end
-        default: begin // Undefined 0F xx -> #UD (slot 0 serial only!)
+        default: begin // Undefined 0F xx -> #UD (only in slot 0)
           is_multi_uop = 1'b1;
           is_serial    = 1'b1;
         end
@@ -301,7 +300,7 @@ module x86_len_dec #(
         // CALL far ptr16:16/32 (9A), FWAIT (9B), PUSHF (9C), POPF (9D)
         8'h9A: begin imm_len = op16 ? 3'd4 : 3'd6; is_multi_uop = 1'b1; is_serial = 1'b1; end
         8'h9B, 8'h9C, 8'h9D: begin is_multi_uop = 1'b1; is_serial = 1'b1; end
-        // MOV AL/EAX, moffs (A0..A3) — moffs size depends on ADDRESS size (addr16 -> 2, addr32 -> 4)!
+        // MOV AL/EAX, moffs (A0..A3) — moffs size depends on ADDRESS size (addr16 -> 2, addr32 -> 4)
         8'hA0, 8'hA1, 8'hA2, 8'hA3: begin
           imm_len      = addr16 ? 3'd2 : 3'd4;
           is_multi_uop = (op == 8'hA0) || (op == 8'hA1 && op16);
@@ -334,7 +333,7 @@ module x86_len_dec #(
         end
         // LES / LDS (C4, C5)
         8'hC4, 8'hC5: begin is_multi_uop = 1'b1; is_serial = 1'b1; end
-        // MOV r/m, imm (C6, C7; /1..7 -> #UD serial!)
+        // MOV r/m, imm (C6, C7; /1..7 -> #UD serial)
         8'hC6: begin
           imm_len = 3'd1;
           if (reg_f != 3'd0) begin
@@ -369,7 +368,7 @@ module x86_len_dec #(
         8'hD4, 8'hD5: begin imm_len = 3'd1; is_serial = 1'b1; end
         8'hD7: begin is_multi_uop = 1'b1; is_serial = 1'b1; end
         8'hD6: is_serial = 1'b1; // SALC (undocumented): decoded in slot 0 only
-        // x87 FPU (D8..DF): Slot 0 only when LIGHT_ONLY=1 (trims 630 lines from u_dec1!)
+        // x87 (D8..DF): only in slot 0
         8'b1101_1???: begin
           if (LIGHT_ONLY) begin
             is_serial = 1'b1;
@@ -416,7 +415,7 @@ module x86_len_dec #(
         8'hEC, 8'hED, 8'hEE, 8'hEF: begin is_serial = 1'b1; end
         // HLT (F4), CLI (FA), STI (FB), CLD (FC), STD (FD)
         8'hF4, 8'hFA, 8'hFB, 8'hFC, 8'hFD: begin is_serial = 1'b1; end
-        // CMC (F5), CLC (F8), STC (F9) — 1 uop on ALU2!
+        // CMC (F5), CLC (F8), STC (F9) — 1 uop on ALU2
         8'hF5, 8'hF8, 8'hF9: begin end
         // Group 3 (F6, F7): /0,/1 TEST imm; /2 NOT; /3 NEG; /4 MUL; /5 IMUL; /6 DIV; /7 IDIV
         8'hF6, 8'hF7: begin
@@ -449,7 +448,7 @@ module x86_len_dec #(
       endcase
     end
 
-    // SIB & Displacement length (32-bit vs 16-bit addressing; 0F 20..23 MOV CR/DR ignore mod!)
+    // SIB & Displacement length (32-bit vs 16-bit addressing; 0F 20..23 MOV CR/DR ignore mod)
     if (is_0f && (op[7:2] == 6'b0010_00)) begin
       has_sib  = 1'b0;
       disp_len = 3'd0;
@@ -507,14 +506,14 @@ module x86_len_dec #(
         imm = {8'd0, b_op[imm_off+2], b_op[imm_off+1], b_op[imm_off]};
       end else if (imm_len == 3'd4) begin
         if (!is_0f && (op == 8'h9A || op == 8'hEA)) begin
-          // 16-bit CALL/JMP far ptr16:16 -> imm = off16, disp = sel16!
+          // 16-bit CALL/JMP far ptr16:16 -> imm = off16, disp = sel16
           imm  = {16'd0, b_op[imm_off+1], b_op[imm_off]};
           disp = {16'd0, b_op[imm_off+3], b_op[imm_off+2]};
         end else begin
           imm = {b_op[imm_off+3], b_op[imm_off+2], b_op[imm_off+1], b_op[imm_off]};
         end
       end else if (imm_len == 3'd6) begin
-        // 32-bit CALL/JMP far ptr16:32 -> imm = off32, disp = sel16!
+        // 32-bit CALL/JMP far ptr16:32 -> imm = off32, disp = sel16
         imm  = {b_op[imm_off+3], b_op[imm_off+2], b_op[imm_off+1], b_op[imm_off]};
         disp = {16'd0, b_op[imm_off+5], b_op[imm_off+4]};
       end

@@ -1,24 +1,21 @@
 // ============================================================================
-// ku5p_pc_top.sv — Standalone ATK-KU5 (XCKU5P-FFVB676-2-I) PC SoC Top-Level
+// ku5p_pc_top.sv — top level of the PC on the ATK-KU5 board (XCKU5P-FFVB676-2-I): clocks, resets, memory, disk, network, HDMI, telemetry.
+// The PC itself is pc_soc_top.sv.
 //
-// Zero Linux / Zero RV64 coprocessor! Pure single-FPGA IBM PC/AT + PCI +
-// S3 Trio64V+ + Sound Blaster 16 + OPL3 + Gigabit UDP Disk/HID + 720p60 HDMI A/V!
-//
-// Interfaces on ALIENTEK ATK-KU5:
-//   - 100 MHz diff clock (J23) + 2 GB 32-bit DDR4 (ddr4_0 MIG -> 128 MiB RAM)
-//   - HDMI OUT (J7, Bank 65 1.8V LVDS, jumper J5 1-2): 1280x720p60 + 48kHz PCM
-//   - YT8531 Gigabit Ethernet RGMII (Bank 87 LVCMOS33): Pure-RTL UDP Disk & HID
+//   - 100 MHz differential clock, 2 GB DDR4 with 32 bits (ddr4_0): 128 MB memory of the PC, 4 MB of the S3, frame store, disk store, Voodoo
+//   - HDMI OUT (J7, bank 65, 1.8 V LVDS, jumper J5 1-2): 1280x720p60, sound 48 kHz
+//   - YT8531 gigabit Ethernet, RGMII (bank 87, LVCMOS33): disk, CD-ROM, keyboard and mouse, console, state (soc/net/ku5_link.sv)
 //   - microSD slot J12 (3.3 V, 4 data lines, read only): the disk without any host, chosen in a menu (soc/net/ku5_card.sv)
-//   - J16 Physical PS/2 Open-Drain Dual-Mux (J11/J10 KBD, J9/H9 MSE, LVCMOS33)
-//   - CH340E USB UART TX (F15, 115200 8N1) mirroring Bochs 0xE9 / COM1 console
-//   - Status LEDs (G26/G25) + Quiet 25 kHz / 30% Fan PWM (AE18)
+//   - J16: PS/2 keyboard (J11/J10) and mouse (J9/H9), open drain, LVCMOS33, beside the virtual ones
+//   - CH340E USB UART, output only (F15, 115200 8N1): what the PC writes to port E9h / 402h and COM1
+//   - LEDs (G26/G25), fan (AE18)
 // ============================================================================
 module ku5p_pc_top #(
-  parameter real         SOC_CLK_MULT_F = 30.0,          // 50 * 30 = 1500.0 MHz integer VCO (0 VCO frac jitter!)
-  parameter real         SOC_CLK_DIV_F  = 9.375,         // 1500.0 / 9.375 = 160.000 MHz (6.250 ns period)
-  parameter int          SOC_AUD_DIV    = 61,            // 1500.0 / 61 = 24.5902 MHz (+0.058% vs 24.576)
+  parameter real         SOC_CLK_MULT_F = 30.0,          // 50 MHz * 30 = 1500 MHz
+  parameter real         SOC_CLK_DIV_F  = 9.375,         // 1500 / 9.375 = 160 MHz; after routing the clock may be changed (fpga/soc_clock.tcl)
+  parameter int          SOC_AUD_DIV    = 61,            // 1500 / 61 = 24.59 MHz for the OPL3 (24.576 would be exact)
   parameter int          SOC_CLK_RATE   = 160_000_000,
-  parameter logic [31:0] FPGA_IP       = 32'h0A_0A_17_F6, // 10.10.23.246 (unused static IP in 192.0.2.1/22)
+  parameter logic [31:0] FPGA_IP       = 32'h0A_0A_17_F6, // 10.10.23.246
   parameter string       BIOS_256_HEX  = "../soc/firmware/boot0_pci_256.hex",
   parameter string       VBIOS_256_HEX = "../soc/firmware/64V1506_256.hex",
   parameter string       VBIOS_32_HEX  = "../soc/firmware/64V1506.hex"
@@ -32,17 +29,17 @@ module ku5p_pc_top #(
   output logic [1:0]  led,
   output logic        fan_pwm,
 
-  // ---- HDMI OUT (J7, Bank 65 1.8V LVDS, J5 = 1-2) ----
+  // ---- HDMI OUT (J7, bank 65, 1.8 V LVDS, J5 = 1-2) ----
   output logic        tmds_clk_p,
   output logic        tmds_clk_n,
   output logic [2:0]  tmds_data_p,
   output logic [2:0]  tmds_data_n,
 
-  // ---- Physical J16 PS/2 Open-Drain Bus (Bank 87 LVCMOS33) ----
+  // ---- J16: PS/2, open drain (bank 87, LVCMOS33) ----
   // [0]=J11 kbd_clk, [1]=J10 kbd_dat, [2]=J9 mouse_clk, [3]=H9 mouse_dat
   inout  wire  [3:0]  ps2_bus,
 
-  // ---- Onboard Battery-Backed PCF8563 Hardware RTC I2C (Bank 84 LVCMOS33) ----
+  // ---- PCF8563, a clock with a battery, I2C (bank 84, LVCMOS33) ----
   inout  wire         iic_scl,
   inout  wire         iic_sda,
 
@@ -52,7 +49,7 @@ module ku5p_pc_top #(
   input  logic [3:0]  sd_dat,
   input  logic        sd_cd_n,
 
-  // ---- YT8531 Gigabit Ethernet RGMII (Bank 87 LVCMOS33) ----
+  // ---- YT8531 gigabit Ethernet, RGMII (bank 87, LVCMOS33) ----
   input  logic        eth_rxc,
   input  logic        eth_rx_ctl,
   input  logic [3:0]  eth_rxd,
@@ -63,7 +60,7 @@ module ku5p_pc_top #(
   output logic        eth_mdc,
   inout  wire         eth_mdio,
 
-  // ---- Onboard 2 GB 32-bit DDR4 (Bank 66 / Bank 67) ----
+  // ---- 2 GB DDR4, 32 bits (banks 66 and 67) ----
   output logic        c0_ddr4_act_n,
   output logic [16:0] c0_ddr4_adr,
   output logic [1:0]  c0_ddr4_ba,
@@ -80,7 +77,7 @@ module ku5p_pc_top #(
   inout  wire  [3:0]  c0_ddr4_dqs_t
 );
   // ==========================================================================
-  // 1. ATK-KU5 DDR4 MIG IP (ddr4_0) -> 250 MHz ui_clk + 50 MHz addn_ui_clkout1
+  // 1. DDR4 Controller (ddr4_0): 250 MHz ui_clk, 50 MHz addn_ui_clkout1
   // ==========================================================================
   logic         ui_clk, ui_rst, clk_50m, calib_done;
   logic [28:0]  app_addr;
@@ -130,13 +127,11 @@ module ku5p_pc_top #(
   );
 
   // ==========================================================================
-  // 2. Clock Generation:
-  //    u_soc_mmcm  : 50 MHz * SOC_CLK_MULT_F (28.0 -> 1400 MHz integer VCO, 0 fractional jitter!)
-  //                  CLKOUT0 / SOC_CLK_DIV_F (8.0  -> 175.000 MHz SoC)
-  //                  CLKOUT1 / SOC_AUD_DIV   (57   -> 24.5614 MHz OPL3 audio, -0.059%)
-  //    u_hdmi_mmcm : 50 MHz / 2 * 59.375 = 1484.375 MHz VCO
-  //                  CLKOUT0 / 20.0 -> 74.21875 MHz pix_clk (CEA-861 720p60)
-  //                  CLKOUT1 / 4    -> 371.09375 MHz (5x) & /2 -> 185.547 MHz (2.5x)
+  // 2. Clocks (all from the 50 MHz of the DDR4 controller):
+  //    u_soc_mmcm  : 1500 MHz; / SOC_CLK_DIV_F: the PC, / SOC_AUD_DIV: the OPL3, / VD_DIV: the Voodoo
+  //    u_hdmi_mmcm : 50 MHz / 2 * 59.375 = 1484.375 MHz
+  //                  CLKOUT0 / 20.0 -> 74.21875 MHz pix_clk (720p60)
+  //                  CLKOUT1 / 4    -> 371.09375 MHz (5x), / 2 -> 185.547 MHz (2.5x)
   // ==========================================================================
   logic soc_fb, soc_fb_buf, clk_soc_raw, clk_aud_raw, clk_soc, clk_audio, soc_mmcm_locked;
   localparam int VD_DIV = 15;                                // the Voodoo's clock: 1500 MHz / 15 = 100 MHz
@@ -197,9 +192,9 @@ module ku5p_pc_top #(
   );
 
   // ==========================================================================
-  // 3. Synchronized Domain Resets & Pushbuttons (key[0]=soft reset, key[1]=phys PS/2 mode)
-  //    Plus live JTAG USER4 remote control (jtag_ctrl_q[0]=soft_rst, [1]=txc_inv,
-  //    [2]=ignore_key0)
+  // 3. Resets and Buttons (key[0] = reset, key[1] = PS/2 from the pins of J16 only)
+  //    From JTAG (USER4): jtag_ctrl_q[0] = reset, [1] = other phase of the transmit clock, [2] = ignore key[0],
+  //    [6:4] = bank of the telemetry
   // ==========================================================================
   logic [15:0] jtag_ctrl_q = 16'd0;
   (* ASYNC_REG = "TRUE" *) logic [1:0] jtag_rst_sync  = 2'b00;
@@ -239,8 +234,7 @@ module ku5p_pc_top #(
     card_menu_s    <= {card_menu_s[1:0], card_menu};
     card_ref_s     <= {card_ref_s[1:0],  card_refused};
 
-    // On cold power-on / FPGA config, hold soc_rst until Gigabit UDP server link is seen
-    // (or 6s fallback timeout) so BIOS boots immediately on cold flash with 0 retries!
+    // After the configuration of the FPGA the PC waits until the host program is seen on the network, or about 4.5 s, so that the BIOS finds its disk.
     // A card in the slot is looked at first (ku5_card: hold); with a disk of the card nobody has to be waited for.
     if (!uirst_sync[2] && calib_sync[2] && slock_sync[2] && !cold_net_done_q && !card_hold_s[2]) begin
       if (card_up_s[2] || net_link_sync[1] || (cold_net_wait_q >= 30'd737_000_000))
@@ -269,7 +263,7 @@ module ku5p_pc_top #(
   wire pix_rst = !pix_rel_q[2];
 
   // ==========================================================================
-  // 4. DDR4 256-bit Full-Duplex Pipelined Cache-Line CDC Bridge (128 MiB RAM)
+  // 4. DDR4 Bridge: Lines of 32 Bytes between the Clock of the PC and ui_clk
   // ==========================================================================
   logic         ram_req, ram_wr, ram_ack, ram_cmd_ack, ram_rd_valid;
   logic [26:5]  ram_addr;
@@ -360,16 +354,16 @@ module ku5p_pc_top #(
   );
 
   // ==========================================================================
-  // 5. YT8531 Gigabit RGMII PHY (the link itself: section 10b)
+  // 5. Ethernet PHY YT8531 (the link itself: section 10b)
   // ==========================================================================
-  // YT8531 on ATK-KU5 is hardware-strapped to RGMII-ID 1000 Mbps; keep MDIO idle.
+  // The board straps the YT8531 to RGMII-ID, 1000 Mbit/s; MDIO is not used
   assign eth_mdc  = 1'b0;
   assign eth_mdio = 1'bz;
 
   logic       gmii_clk, gmii_rx_dv, gmii_rx_valid, gmii_rx_er, gmii_tx_step, gmii_tx_en;
   logic [7:0] gmii_rxd, gmii_txd;
 
-  // Auto-detect YT8531 RGMII speed (125 MHz = 1000M vs 25 MHz = 100M) over 1 ms clk_50m window
+  // Speed of the link from the clock of the PHY (125 MHz: 1000 Mbit/s, 25 MHz: 100 Mbit/s), counted for 1 ms
   logic [7:0] gmii_div_cnt = 8'd0;
   always_ff @(posedge gmii_clk) gmii_div_cnt <= gmii_div_cnt + 8'd1;
 
@@ -388,9 +382,9 @@ module ku5p_pc_top #(
       eth_meas_ticks  <= 13'd0;
       eth_clk_alive_q <= (eth_meas_ticks > 13'd10);
       if (eth_meas_ticks > 13'd450)
-        eth_is_1000m_q <= 1'b1; // ~976 ticks/ms @ 125 MHz -> 1000 Mbps
+        eth_is_1000m_q <= 1'b1; // about 976 ticks/ms at 125 MHz
       else if (eth_meas_ticks > 13'd50)
-        eth_is_1000m_q <= 1'b0; // ~195 ticks/ms @ 25 MHz  -> 100 Mbps
+        eth_is_1000m_q <= 1'b0; // about 195 ticks/ms at 25 MHz
     end else begin
       eth_meas_timer <= eth_meas_timer + 16'd1;
       if (gmii_tick_256) eth_meas_ticks <= eth_meas_ticks + 13'd1;
@@ -467,7 +461,7 @@ module ku5p_pc_top #(
   logic               aud_sample_valid;
   logic signed [23:0] aud_sample_l, aud_sample_r;
   // ==========================================================================
-  // 6. Physical J16 Open-Drain PS/2 IOBUFs (Wired-AND with Virtual UDP HID)
+  // 6. PS/2 Pins of J16, Open Drain
   // ==========================================================================
   logic [3:0] ps2_in_raw, ps2_oe_n;
   for (genvar p = 0; p < 4; p++) begin : gen_ps2_iobuf
@@ -495,7 +489,7 @@ module ku5p_pc_top #(
   logic         jtag_card_tog_q = 1'b0;
 
   // ==========================================================================
-  // 6b. Onboard Battery-Backed PCF8563 Hardware RTC I2C Bridge (clk_50m)
+  // 6b. PCF8563, the Clock with a Battery (I2C, clk_50m)
   // ==========================================================================
   logic        iic_scl_in, iic_sda_in, iic_scl_oe_n, iic_sda_oe_n;
   IOBUF u_iic_scl_pad (.I(1'b0), .O(iic_scl_in), .T(iic_scl_oe_n), .IO(iic_scl));
@@ -528,8 +522,8 @@ module ku5p_pc_top #(
         if (jtag_rtc_is_wr_q) rtc_req_wr_50m_q <= 1'b1;
         else                  rtc_req_rd_50m_q <= 1'b1;
       end else if (!soc_rst_50m[2] && soc_rst_50m[1]) begin
-        // Refresh battery-backed PCF8563 time on soc_rst RISING edge (finishes in ~1.2 ms
-        // while CPU is still held in reset, avoiding post-boot mgmt_write contention!)
+        // Every reset of the PC reads the time again (about 1.2 ms; mostly the reset lasts longer, so the BIOS
+        // finds the new time)
         rtc_req_rd_50m_q <= 1'b1;
       end
       if (rtc_sync_pulse_50m)
@@ -560,7 +554,7 @@ module ku5p_pc_top #(
     .rd_bcd_time (rtc_rd_bcd_50m)
   );
 
-  // Sync valid flag & sync-toggle from clk_50m -> clk_soc (rd_bcd_time is quasi-static!)
+  // The flags come into clk_soc through flip-flops; rd_bcd_time stands still long before and after
   (* ASYNC_REG = "TRUE" *) logic [1:0] rtc_valid_soc_s = 2'b00;
   (* ASYNC_REG = "TRUE" *) logic [2:0] rtc_sync_soc_s  = 3'b000;
   always_ff @(posedge clk_soc) begin
@@ -570,7 +564,7 @@ module ku5p_pc_top #(
   wire ext_rtc_sync_soc = rtc_sync_soc_s[2] ^ rtc_sync_soc_s[1];
 
   // ==========================================================================
-  // 7. Standalone ku5p-x86 PC SoC Core
+  // 7. The PC
   // ==========================================================================
   logic [2:0]         dbg_ret_insn_v;
   logic [7:0]         dbg_post_code;
@@ -639,7 +633,7 @@ module ku5p_pc_top #(
     .phys_ps2_mousedat_in   (ps2_in_raw[3]),
     .phys_ps2_mouseclk_oe_n (ps2_oe_n[2]),
     .phys_ps2_mousedat_oe_n (ps2_oe_n[3]),
-    // Hold KEY1 low to suppress virtual auto-responder when using physical-only J16 PS/2
+    // KEY1 held down: the virtual keyboard and mouse do not answer, for real ones at J16
     // (in the menu of the card KEY1 goes to the next disk)
     .phys_ps2_kbd_present   (!key1_sync[1] && !card_menu_s[2]),
     .phys_ps2_mouse_present (!key1_sync[1] && !card_menu_s[2]),
@@ -712,7 +706,7 @@ module ku5p_pc_top #(
   );
 
   // ==========================================================================
-  // 8. 1280x720p60 HDMI Video + 48 kHz Stereo PCM Audio Transmitter (J7)
+  // 8. HDMI: 1280x720p60 and Sound (J7)
   // ==========================================================================
   logic [6:0][31:0] hdmi_stats_nc;
   logic [63:0]      hdmi_scaler_info;
@@ -744,7 +738,7 @@ module ku5p_pc_top #(
   );
 
   // ==========================================================================
-  // 9. CH340E USB UART TX (115200 8N1) Mirroring Bochs 0xE9 / COM1 Console
+  // 9. UART, Output Only: Console of the PC
   // ==========================================================================
   localparam int UART_DIV = SOC_CLK_RATE / 115200;
   logic [7:0]  utx_fifo [0:63];
@@ -792,7 +786,7 @@ module ku5p_pc_top #(
   assign uart_txd = utx_busy_q ? utx_shf_q[0] : 1'b1;
 
   // ==========================================================================
-  // 10. Status LEDs & Quiet 25 kHz / 30% Fan PWM (AE18)
+  // 10. LEDs and Fan (25 kHz, 30 %)
   // ==========================================================================
   logic [25:0] hb_cnt  = 26'd0;
   logic [10:0] pwm_cnt = 11'd0;
@@ -818,18 +812,18 @@ module ku5p_pc_top #(
   end
   wire flash_on = !flash_q[0] && (flash_q < {1'b0, card_show, 1'b0} + 6'd2);
 
-  // LED0: DDR4 calib heartbeat; LED1: solid when Mac UDP host linked, blinks on disk I/O
+  // LED0 blinks when the DDR4 is ready; LED1 is on while the host program is there, and changes with the work of the disk
   assign led[0] = calib_done ? hb_cnt[25] : 1'b0;
   assign led[1] = menu_sync_50m[1] ? flash_on : (link_sync_50m[1] ^ busy_sync_50m[1]);
 
   // ==========================================================================
-  // 11. Live JTAG BSCANE2 (USER4) 4-Bank x 256-bit X-Ray Telemetry & Control
-  //     Bank selected via jtag_ctrl_q[5:4]:
-  //       0 = Live SoC/CPU/DDR4/ETH/Video (magic 0x55AA, backward compatible)
-  //       1 = Live CR0/CR3/EFLAGS/GPRs/CS/SS + INTA count (magic 0x55A1)
-  //       2 = Latest Non-#PF Fault + Last #PF + Fault/PF counts (magic 0x55A2)
-  //       3 = Prev Non-#PF Fault + Last 4 IRQs + Live CR2 + UDP health (magic 0x55A3)
-  //     Read/control from macOS in ~150 ms via tools/ku5_jtag_probe.py --xray!
+  // 11. Telemetry and Control over JTAG (BSCANE2, USER4): 8 banks of 256 bits, chosen with jtag_ctrl_q[6:4], read with tools/ku5_jtag_probe.py.
+  //     Bits 255:240 are the mark of the bank:
+  //       0 (55AAh) state of clocks, resets, disk, network; addresses, counters       4 (55A4h) PCF8563, scaler, pictures per second
+  //       1 (55A1h) CR0, CR3, EFLAGS, registers                                       5 (55A5h) performance counters, clock
+  //       2 (55A2h) last fault that is no page fault, last page fault                 6 (55A6h) flushes by their reason
+  //       3 (55A3h) a second fault, last 4 interrupts, CR2, errors of the network     7 (55A7h) CRC of the picture, sample for the profiler, card
+  //     Written: A55Ah control word, A55Ch time for the PCF8563, A55Dh command for the card
   // ==========================================================================
   logic [31:0] ret_insn_cnt_q  = 32'd0;
   logic [15:0] ram_req_cnt_q   = 16'd0;
@@ -838,7 +832,7 @@ module ku5p_pc_top #(
   logic [7:0]  vid_frame_cnt_q = 8'd0;
   logic        vid_vs_prev_q   = 1'b0;
   logic        s3_seen_nz_soc_q = 1'b0;
-  // Hardware unique-frame FPS counter (clk_soc / S3 output domain)
+  // Pictures that differ from the one before, counted at the output of the graphics chip
   logic [31:0] vid_hash_q       = 32'h811C_9DC5;
   logic [31:0] vid_prev_hash_q  = 32'd0;
   logic [31:0] vid_uniq_total_q = 32'd0;
@@ -849,7 +843,7 @@ module ku5p_pc_top #(
   logic [6:0]  vid_uniq_fps_q   = 7'd0;
   logic [6:0]  vid_vs_fps_q     = 7'd0;
 
-  // Non-intrusive Exception & IRQ Flight Recorder (clk_soc domain)
+  // The last faults and interrupts
   logic [15:0] fault_cnt_q = 16'd0, pf_cnt_q = 16'd0, inta_cnt_q = 16'd0;
   logic [31:0] inta_hist_q = 32'd0;
   logic [31:0] f0_info_q = 32'd0, f0_eip_q = 32'd0, f0_cs_q = 32'd0, f0_insns_q = 32'd0;
@@ -857,7 +851,7 @@ module ku5p_pc_top #(
   logic [31:0] pf_cr2_q  = 32'd0, pf_eip_q = 32'd0;
   logic [15:0] pf_err_q  = 16'd0;
   logic [31:0] last_sys_eip_q = 32'd0;
-  // Hardware Performance Monitoring Unit (PMU) 32-bit Cycle/Event Counters (Bank 5, magic 0x55A5)
+  // Performance counters (bank 5)
   logic [31:0] pmu_cyc_cnt_q  = 32'd0;
   logic [31:0] pmu_l1d_miss_q = 32'd0;
   logic [31:0] pmu_hum_hit_q  = 32'd0;
@@ -865,7 +859,7 @@ module ku5p_pc_top #(
   logic [31:0] pmu_tlb_walk_q = 32'd0;
   logic [31:0] pmu_uc_hit_q   = 32'd0;
   logic [31:0] pmu_flush_q    = 32'd0;
-  // Hardware PMU 7-Way Flush Breakdown Counters (Bank 6, magic 0x55A6)
+  // Flushes by their reason (bank 6)
   logic [31:0] pmu_fl_cond_q  = 32'd0;
   logic [31:0] pmu_fl_ret_q   = 32'd0;
   logic [31:0] pmu_fl_ind_q   = 32'd0;
@@ -991,7 +985,7 @@ module ku5p_pc_top #(
             f0_cs_q     <= dbg_cs_base;
             f0_insns_q  <= ret_insn_cnt_q;
             if (dbg_sys_fault_vec != 5'd6) begin
-              // Preserve latest fatal non-#UD/non-#PF fault (#GP/#SS/#NP/#DF/#DE/#TS/#NM)
+              // The last fault that is neither #UD nor #PF is kept (#GP, #SS, #NP, #DF, #DE, #TS, #NM)
               f1_info_q  <= {3'd0, dbg_sys_fault_vec, dbg_cpl, 6'd0, dbg_sys_fault_err};
               f1_eip_q   <= dbg_rob_head_pc;
               f1_insns_q <= ret_insn_cnt_q;
@@ -1024,7 +1018,7 @@ module ku5p_pc_top #(
     .link(net_link_seen), .busy(net_disk_busy),
     .n_ok(udp_rx_ok_cnt), .n_tx(udp_tx_cnt), .n_again8(udp_retry_cnt), .n_crc8(udp_crc_err_cnt), .n_drop8(udp_bad_seq_cnt));
 
-  // Bank 0: Live SoC/CPU/DDR4/ETH/Video (magic 0x55AA)
+  // Bank 0: state of the board and the PC (55AAh)
   wire [31:0] jtag_w0 = {
     calib_done, ui_rst, soc_mmcm_locked, hdmi_locked,
     key1_sync[1], key0_sync[1], sys_rst_n, soc_rst,
@@ -1041,7 +1035,7 @@ module ku5p_pc_top #(
   wire [31:0] jtag_w6 = {blk_lba[15:0], udp_rx_ok_cnt, udp_tx_cnt};
   wire [31:0] jtag_w7 = {16'h55AA, vid_frame_cnt_q, dbg_io_port[7:0]};
 
-  // Bank 1: Live System Registers & Architectural GPRs (magic 0x55A1)
+  // Bank 1: control registers and general registers (55A1h)
   wire [255:0] jtag_bank0 = {jtag_w7, jtag_w6, jtag_w5, jtag_w4, jtag_w3, jtag_w2, jtag_w1, jtag_w0};
   wire [255:0] jtag_bank1 = {
     {16'h55A1, inta_cnt_q},
@@ -1053,7 +1047,7 @@ module ku5p_pc_top #(
     dbg_cr3,
     dbg_cr0
   };
-  // Bank 2: Latest Non-#PF Fault + Last #PF + Exception Counters (magic 0x55A2)
+  // Bank 2: last fault that is no #PF, last #PF, their numbers (55A2h)
   wire [255:0] jtag_bank2 = {
     {16'h55A2, pf_err_q},
     {fault_cnt_q, pf_cnt_q},
@@ -1064,7 +1058,7 @@ module ku5p_pc_top #(
     f0_eip_q,
     f0_info_q
   };
-  // Bank 3: Previous Non-#PF Fault + IRQ History + Live CR2 + UDP Health (magic 0x55A3)
+  // Bank 3: last fault that is neither #PF nor #UD, last 4 interrupts, CR2, errors of the network (55A3h)
   wire [255:0] jtag_bank3 = {
     {16'h55A3, last_sys_eip_q[15:0]},
     {dbg_arch_ecx[7:0], udp_retry_cnt, udp_crc_err_cnt, udp_bad_seq_cnt},
@@ -1076,7 +1070,7 @@ module ku5p_pc_top #(
     f1_info_q
   };
 
-  // Bank 4: Onboard PCF8563 Hardware RTC + Live HDMI 720p60 Framing & S3 Unique FPS (magic 0x55A4)
+  // Bank 4: PCF8563, scaler, pictures per second (55A4h)
   wire [255:0] jtag_bank4 = {
     {16'h55A4, 16'd0},
     {vid_vs_fps_q, vid_uniq_fps_q, vid_vs_total_q},
@@ -1088,7 +1082,7 @@ module ku5p_pc_top #(
     {rtc_busy_50m, rtc_valid_50m, rtc_vl_50m, rtc_ack_err_50m, 4'd0, rtc_done_cnt_50m, 16'd0}
   };
 
-  // Bank 5: Live Hardware PMU Counters (magic 0x55A5, low 16b = SoC MHz x 10)
+  // Bank 5: performance counters (55A5h; bits 15:0 of the top word = clock in MHz x 10)
   wire [255:0] jtag_bank5 = {
     {16'h55A5, k_mhz},
     pmu_flush_q,
@@ -1100,7 +1094,7 @@ module ku5p_pc_top #(
     pmu_cyc_cnt_q
   };
 
-  // Bank 6: Live Hardware 7-Way Flush Breakdown Counters (magic 0x55A6)
+  // Bank 6: flushes by their reason (55A6h)
   wire [255:0] jtag_bank6 = {
     {16'h55A6, 16'd0},
     pmu_fl_sys_q,

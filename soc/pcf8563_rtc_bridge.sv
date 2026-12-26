@@ -1,11 +1,11 @@
 // ============================================================================
-// pcf8563_rtc_bridge.sv — Pure-RTL 100 kHz Open-Drain I2C Master for Onboard
-//                         NXP PCF8563 Battery-Backed RTC (ALIENTEK ATK-KU5)
+// pcf8563_rtc_bridge.sv — I2C master (100 kHz) for the PCF8563, the clock with a battery on the ATK-KU5 board. Used by ku5p_pc_top.sv
 //
-// Hardware on ATK-KU5 (Bank 84 LVCMOS33, ku5_pin.xdc):
-//   - AC13 = iic_scl (open-drain IOBUF)
-//   - AC14 = iic_sda (open-drain IOBUF)
-//   - PCF8563 7-bit I2C slave address = 0x51 (Write=0xA2, Read=0xA3)
+// Pins (bank 84, LVCMOS33, ku5_pin.xdc), open drain:
+//   - AC13 = iic_scl
+//   - AC14 = iic_sda
+//   - address of the chip: 51h (write A2h, read A3h)
+//
 //   - Registers 0x00..0x08:
 //       0x00 Control_status_1 (0x00 = normal running, STOP=0)
 //       0x01 Control_status_2 (0x00 = alarms/timers off)
@@ -17,12 +17,12 @@
 //       0x07 Century_months   ([7]=C: 0=20xx, 1=19xx; [4:0]=BCD month 01..12)
 //       0x08 Years            ([7:0]=BCD year 00..99)
 //
-// Behavior:
-//   - Auto-reads PCF8563 after reset release (with 9-clock SDA bus recovery).
-//   - On write_req: writes 0x00..0x08 (clears VL & STOP), then auto-reads back
-//     0x02..0x08 to verify chip storage and asserts sync_pulse if valid!
-//   - If I2C NACK, VL=1 (dead/uninitialized coin cell), or invalid BCD:
-//     rtc_valid stays 0 so pc_soc_top cleanly keeps default 1998-06-15 12:00:00.
+// What it does:
+//   - reads the time after a reset (first 9 clocks to free a line that is held low)
+//   - write_req: writes 0x00..0x08 (clears VL and STOP), then reads 0x02..0x08 back; sync_pulse when they are valid
+//   - no answer, VL=1 (the battery was empty) or numbers that are no BCD: rtc_valid stays 0,
+//     and pc_soc_top begins with 1998-06-15 12:00:00
+//
 // ============================================================================
 module pcf8563_rtc_bridge #(
   parameter int CLK_HZ    = 50_000_000,
@@ -32,7 +32,7 @@ module pcf8563_rtc_bridge #(
   input  logic        clk,
   input  logic        rst,
 
-  // Open-drain I2C pads (0 = pull low, 1 = Hi-Z)
+  // Pads, open drain (0 = pull low, 1 = Hi-Z)
   input  logic        scl_in,
   input  logic        sda_in,
   output logic        scl_oe_n,
@@ -43,7 +43,7 @@ module pcf8563_rtc_bridge #(
   input  logic        write_req,
   input  logic [55:0] wr_bcd_time, // {yr[7:0], c_mon[7:0], dow[7:0], day[7:0], hr[7:0], min[7:0], sec[7:0]}
 
-  // Live Readback & Status
+  // Result
   output logic        busy,
   output logic        rtc_valid,
   output logic        rtc_vl,
@@ -56,7 +56,7 @@ module pcf8563_rtc_bridge #(
   localparam logic [7:0] PCF_ADDR_W = 8'hA2; // 7'h51 << 1 | 0
   localparam logic [7:0] PCF_ADDR_R = 8'hA3; // 7'h51 << 1 | 1
 
-  // 2-FF input synchronizer for async I2C pads
+  // Inputs through 2 flip-flops
   (* ASYNC_REG = "TRUE" *) logic [1:0] scl_sync;
   (* ASYNC_REG = "TRUE" *) logic [1:0] sda_sync;
   always_ff @(posedge clk) begin
@@ -70,16 +70,16 @@ module pcf8563_rtc_bridge #(
   end
   wire sda_s = sda_sync[1];
 
-  // Quarter-bit tick generator
+  // Four ticks per bit
   logic [15:0] q_cnt_q;
   wire         q_tick = (q_cnt_q == 16'(Q_DIV - 1));
 
-  // BCD validity helper
+  // Is it BCD?
   function automatic logic bcd_valid(input logic [7:0] v, input logic [7:0] lo_v, input logic [7:0] hi_v);
     return (v[3:0] <= 4'd9) && (v[7:4] <= 4'd9) && (v >= lo_v) && (v <= hi_v);
   endfunction
 
-  // High-level FSM + low-level I2C byte engine
+  // Steps, and the bytes on the bus
   typedef enum logic [3:0] {
     ST_BOOT_WAIT = 4'd0,
     ST_RECOVER   = 4'd1,
@@ -93,12 +93,12 @@ module pcf8563_rtc_bridge #(
     ST_NEXT      = 4'd9
   } st_t;
 
-  // Operation phases:
-  //   Write op (is_wr_q=1):
-  //     phase 0..10: START, 0xA2, 0x00, ctrl1(0), ctrl2(0), sec..yr (9 bytes), STOP -> chain to read!
-  //   Read op (is_wr_q=0):
-  //     phase 0..2 : START, 0xA2, 0x02, STOP
-  //     phase 3..10: START, 0xA3, RX 7 bytes (0x02..0x08), STOP -> validate & commit!
+  // Steps:
+  //   writing (is_wr_q=1):
+  //     0..10: START, 0xA2, 0x00, ctrl1(0), ctrl2(0), sec..yr (9 bytes), STOP; then a read
+  //   reading (is_wr_q=0):
+  //     0..2 : START, 0xA2, 0x02, STOP
+  //     3..10: START, 0xA3, 7 bytes (0x02..0x08), STOP; then the check
   st_t         st_q;
   logic [15:0] wait_cnt_q;
   logic [1:0]  q_ph_q;     // 0..3 quarter phase within bit/start/stop
@@ -114,7 +114,7 @@ module pcf8563_rtc_bridge #(
   logic        err_q;
   logic [7:0]  rd_buf_q [0:6]; // raw regs 0x02..0x08
 
-  // Initial slave address byte sent right after START
+  // Address byte after START
   wire [7:0] start_addr_byte = (!is_wr_q && (step_q == 4'd3)) ? PCF_ADDR_R : PCF_ADDR_W;
 
   assign busy = (st_q != ST_IDLE);
@@ -148,7 +148,7 @@ module pcf8563_rtc_bridge #(
       rd_bcd_time    <= 56'd0;
       for (int i = 0; i < 7; i++) rd_buf_q[i] <= 8'd0;
     end else begin
-      // Capture incoming requests even while busy (write has priority over read)
+      // Requests are remembered while it is busy (a write goes first)
       if (write_req) begin
         pend_wr_q      <= 1'b1;
         pend_wr_data_q <= wr_bcd_time;
@@ -157,7 +157,7 @@ module pcf8563_rtc_bridge #(
         pend_rd_q <= 1'b1;
       end
 
-      // Quarter-bit baud counter
+      // Counter for a quarter of a bit
       if (q_tick) q_cnt_q <= 16'd0;
       else        q_cnt_q <= q_cnt_q + 16'd1;
 
@@ -166,7 +166,7 @@ module pcf8563_rtc_bridge #(
           scl_oe_n <= 1'b1;
           sda_oe_n <= 1'b1;
           if (wait_cnt_q >= 16'(BOOT_WAIT)) begin
-            // Always run 9-clock bus recovery on cold boot in case SDA was held low
+            // After a reset always 9 clocks, in case the chip holds SDA low
             rec_cnt_q <= 4'd0;
             q_ph_q    <= 2'd0;
             q_cnt_q   <= 16'd0;
@@ -186,7 +186,7 @@ module pcf8563_rtc_bridge #(
                 scl_oe_n <= 1'b0;
                 q_ph_q   <= 2'd0;
                 if (rec_cnt_q == 4'd8) begin
-                  // Finish recovery with clean STOP, then auto-read PCF8563!
+                  // STOP, then read the time
                   pend_rd_q <= 1'b1;
                   err_q     <= 1'b0;
                   step_q    <= 4'd15; // sentinel: recovery STOP -> go ST_IDLE
@@ -267,7 +267,7 @@ module pcf8563_rtc_bridge #(
               2'd0: begin scl_oe_n <= 1'b0; sda_oe_n <= 1'b1; q_ph_q <= 2'd1; end // release SDA for slave ACK
               2'd1: begin scl_oe_n <= 1'b1; q_ph_q <= 2'd2; end                   // SCL rises
               2'd2: begin
-                if (sda_s) err_q <= 1'b1; // SDA=1 -> NACK!
+                if (sda_s) err_q <= 1'b1; // SDA=1 -> NACK
                 q_ph_q <= 2'd3;
               end
               default: begin
@@ -350,10 +350,10 @@ module pcf8563_rtc_bridge #(
               st_q <= ST_TX_BYTE;
             end
           end else begin
-            // Read op:
+            // Read:
             //   step 0: sent 0xA2 -> step 1: send 0x02
             //   step 1: sent 0x02 -> STOP, then step 3: START + 0xA3
-            //   step 3: sent 0xA3 -> step 4..10: RX bytes 0..6 (NACK on step 10!)
+            //   step 3: sent 0xA3 -> step 4..10: RX bytes 0..6 (NACK on step 10)
             if (step_q == 4'd0) begin
               step_q    <= 4'd1;
               tx_shf_q  <= 8'h02;
@@ -391,11 +391,11 @@ module pcf8563_rtc_bridge #(
                   // Bus recovery finished
                   st_q <= ST_IDLE;
                 end else if (!is_wr_q && !err_q && (step_q == 4'd2)) begin
-                  // Finished pointer write (0xA2, 0x02) -> now START + 0xA3 to read 7 bytes!
+                  // The register number is written: START again, 0xA3, 7 bytes
                   step_q <= 4'd3;
                   st_q   <= ST_START;
                 end else begin
-                  // Transaction complete!
+                  // Done
                   rtc_ack_err <= err_q;
                   done_cnt    <= done_cnt + 8'd1;
                   if (is_wr_q) begin

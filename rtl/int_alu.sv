@@ -1,10 +1,12 @@
 // ============================================================================
-// int_alu.sv — Single-Cycle Full x86-32 Integer ALU + Barrel Shifter + Branch
-// Clean combinational datapath (<= 8 LUT levels on XCKU5P -> 250+ MHz)
+// int_alu.sv — integer ALU, combinational: arithmetic, logic, shifts, flags, branches. Three copies in ooo_backend.sv:
+//   u_alu0 (FAST_BR = 1): an adder of its own for the flags of a pair ALU + Jcc, because the branch direction has to be early
+//   u_alu1:               the plain one
+//   u_alu2 (EXT_ALU = 1): also rotates, bit scan and test, BSWAP, BCD, CLC / STC / CMC, SAHF
 // ============================================================================
 module int_alu #(
   parameter bit FAST_BR = 1'b0,
-  parameter bit EXT_ALU = 1'b0  // 1 on ALU2 only: RCL/RCR, BCD, CLC/STC/CMC (0 gates added to u_alu0!)
+  parameter bit EXT_ALU = 1'b0  // operations that only the copy on ALU2 has
 ) (
   input  x86_k62_pkg::uop_op_t op,
   input  x86_k62_pkg::width_t  width,
@@ -73,7 +75,7 @@ module int_alu #(
       add_res = {1'b0, add_a} + {1'b0, add_b} + {32'd0, cin};
   end
 
-  // Dedicated low-depth parallel adder for fused ALU+JCC on ALU0 (0 NEG/ADC/SBB/zero-idiom before CARRY8!)
+  // Adder for a pair ALU + Jcc on ALU0 (without NEG, ADC and SBB in front of the carry chain)
   logic [31:0] fa_lane, fb_eff;
   logic [32:0] f_add_res;
   logic        f_is_sub, f_is_incdec, f_a_sgn, f_b_sgn;
@@ -185,7 +187,7 @@ module int_alu #(
     end
   end
 
-  // Extended ALU2-only BCD unit (DAA/DAS/AAA/AAS/AAM/AAD; gated out on ALU0/ALU1 via EXT_ALU=0!)
+  // BCD (DAA/DAS/AAA/AAS/AAD), only with EXT_ALU
   logic [31:0] bcd_res;
   logic [5:0]  bcd_flg;
   always_comb begin
@@ -267,7 +269,7 @@ module int_alu #(
           bcd_res = {src1_full[31:16], ah1, al1};
           bcd_flg = {old_flags[5:3], af1, old_flags[1], cf1};
         end
-        default: begin // AAD imm8 (AAM runs sequentially in sys_unit to keep ALU2 <=8 LUT levels!)
+        default: begin // AAD imm8 (AAM is done in sys_unit)
           prod16  = {8'd0, ah0} * {8'd0, base8};
           al1     = al0 + prod16[7:0];
           bcd_res = {src1_full[31:16], 8'd0, al1};
@@ -285,7 +287,7 @@ module int_alu #(
     lea_res = cc[0] ? {16'd0, lea_raw[15:0]} : lea_raw;
   end
 
-  // Bit-Scan (BSF/BSR) & Bit-Test (BT/BTS/BTR/BTC) helper for UOP_CDQ subops (EXT_ALU2-only!)
+  // Bit scan (BSF/BSR) and bit test (BT/BTS/BTR/BTC) for UOP_CDQ, only with EXT_ALU
   logic [4:0]  bsf_idx, bsr_idx, bt_idx;
   logic        bt_cf;
   logic [31:0] bt_mask;
@@ -308,7 +310,7 @@ module int_alu #(
     end
   end
 
-  // Select raw lane result and compute exact x86 flags
+  // Result and flags
   logic [31:0] lane_res;
   logic        cc_hit;
   logic        f_of, f_sf, f_zf, f_af, f_pf, f_cf;
@@ -348,7 +350,7 @@ module int_alu #(
           endcase
         end else begin
           lane_res = (width == W16) ? {src2_full[31:16], {16{src1_full[15]}}}
-                                    : {32{src1_full[31]}};                                          // CWD / CDQ only!
+                                    : {32{src1_full[31]}};                                          // CWD / CDQ
         end
       end
       UOP_SETCC:
@@ -430,12 +432,11 @@ module int_alu #(
         new_flags = old_flags;
     endcase
 
-    // Merge into full 32-bit physical register destination
-    // NOTE: Must gate cc[0] with !is_pred — dynamic hammock Jcc+MOVZX/MOVSX uses cc[3:0]
-    // for the branch predicate (setting cc[0]=1 on all 8 even Jcc opcodes) and only permits
-    // 32-bit dest MOVZX/MOVSX!
+    // Into the 32-bit destination register.
+    // cc[0] only means "16-bit destination" without is_pred: a MOVZX / MOVSX in a hammock has the condition of the
+    // branch in cc[3:0], and its destination has 32 bits
     if (!is_pred && (op inside {UOP_MOVZX, UOP_MOVSX}) && cc[0]) begin
-      result = {src1_full[31:16], lane_res[15:0]}; // 16-bit dst MOVZX/MOVSX/CBW preserves high 16b!
+      result = {src1_full[31:16], lane_res[15:0]}; // 16-bit destination of MOVZX/MOVSX/CBW: the upper half stays
     end else if ((op inside {UOP_MOVZX, UOP_MOVSX, UOP_LEA, UOP_XCHG_HL, UOP_LAHF, UOP_BCD}) ||
         ((op == UOP_CDQ) && ((cc[2:0] == 3'd0) || (cc[2:0] == 3'd3)))) begin
       result = lane_res;
@@ -448,13 +449,13 @@ module int_alu #(
       endcase
     end
 
-    // Dynamic 1-instruction hammock predication: preserve old dst & old flags when !cc_hit!
+    // Predicated operation (hammock) whose condition is false: destination and flags stay
     if (is_pred && !cc_hit) begin
       result    = src1_full;
       new_flags = old_flags;
     end
 
-    // Branch resolution: dedicated fast fused-flag path with carry-free zero-detect & direct SF^OF!
+    // Branches. A pair ALU + Jcc gets its flags from f_add_res; zero is found without the carry chain
     if (is_fused) begin
       logic        add_sf_f, add_zf_f, add_cf_f, add_pf_f, add_of_f, add_lt_f;
       logic        log_sf_f, log_zf_f, log_pf_f, is_flog, ovf_poss, br_v;
@@ -488,7 +489,7 @@ module int_alu #(
       log_pf_f = ~^logic_res[7:0];
       ovf_poss = f_is_sub ? (f_a_sgn ^ f_b_sgn) : ~(f_a_sgn ^ f_b_sgn);
       add_of_f = ovf_poss & (f_a_sgn ^ add_sf_f);
-      // Direct SF ^ OF without waiting for add_of_f: when ovf_poss, (add_sf ^ (a_sgn ^ add_sf)) == a_sgn!
+      // SF ^ OF without waiting for OF: if an overflow is possible, it is the sign of a
       add_lt_f = ovf_poss ? f_a_sgn : add_sf_f;
       is_flog  = (op == UOP_AND) || (op == UOP_OR) || (op == UOP_XOR) || (op == UOP_TEST);
       case (cc[3:1])

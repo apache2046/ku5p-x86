@@ -1,22 +1,21 @@
 // ============================================================================
-// bpu.sv — v6.4 Championship BRAM 7-Table 128-bit TAGE-SC-L + 4-Level ITTAGE + 32-Circ-RAS
-// Designed for 200+ MHz Pure-BRAM Execution on Xilinx Kintex UltraScale+ XCKU5P:
-//   1. F1 Stage: 256-entry 2-way Fetch Target Buffer (128x2 LUTRAM) -> 0-bubble taken!
-//   2. Pre-Fetch -> D2a/UC_F2 1-Cycle Synchronous BRAM Lookup (~18.5 RAMB36E2, -1.8K LUTs vs v6.3!):
-//      - T0: 8192 x 2b Bimodal (1x RAMB18E2 TDP)
-//      - T1..T6: 6 x 16384 x 18b Tagged TAGE (54x RAMB36E2 16K x 2, no mux)
-//        (GHR=128b, odd/prime lengths [3, 7, 15, 31, 63, 127] + 24b PHR,
-//         13b dual-CSR tag, 3b signed ctr, 2b u[1:0] w/ idle-cycle periodic aging!)
-//      - 3-Table Statistical Corrector (SC): 3 x 2048 x 6b (3x RAMB18E2 TDP, 0 extra BRAM!)
-//        Local-5b (64x8b RAM64M LHT w/ exact 1-entry bypass) + Global-11b + PC-Bias-GHR2b
-//      - 64-Entry BRAM Loop Predictor (1x RAMB18E2 TDP arch + RAM64M spec_iter w/ 64b sync bit,
-//        confidence-protected eviction & mispredict demotion -> saves ~1.8K LUTs & ~2.9K FFs!)
-//      - 4-Level Tagged BRAM ITTAGE (itb0 1K x 32b + itb1/2/3 512 x 45b 12b-tag w/ GHR[15/32/64]
-//        and 1-bit LUTRAM usefulness hysteresis -> strictly trained on !is_ret!)
-//      - 64-entry linked return stack: a wrong path never overwrites a live entry; it is aligned again after returns that bypass it
-//      - Unified br_pc snapshot (fixes UC macro-fused P_alu vs DEC P_jcc split) & PHR excludes
-//        unconditional direct JMP rel (fixes UC folded-JMP PHR phase desync!)
-//   3. 2-Cycle TDP Port-B RMW Training FSM w/ 4-entry FIFO + idle-cycle TAGE u-aging!
+// bpu.sv — branch predictor: FTB, TAGE with statistical corrector, ITTAGE for indirect branches, linked return stack
+//   1. F1: fetch target buffer (FTB), 128 sets x 2 ways in distributed RAM: a branch that it predicts as taken costs no clock
+//   2. The block RAMs are read a clock ahead (pre_*), the answer is there with the branch in D2a, or in F2 on the micro-op cache path:
+//      - T0: 8192 counters of 2 bits (bimodal)
+//      - T1..T6: 16384 entries of 18 bits each {13-bit tag, 3-bit counter, 2-bit usefulness}, histories of 3, 7, 15, 31, 63 and 128
+//        conditional branches, each with up to 24 bits of path history
+//      - statistical corrector: 3 tables of 2048 weights of 6 bits (local history, global history, address)
+//      - ITTAGE: 1024 targets by the address alone, and 3 tables of 512 with 12-bit tags (histories 15, 32, 64). Returns use the tagged tables
+//        when their address is not in the return stack
+//      - return stack of 64 linked entries: a wrong path never overwrites a live entry; it is aligned again after returns that bypass it
+//      - loop predictor of 64 entries: switched off (LOOP_PRED = 0)
+//      54 + 4 RAMB36 and 4 RAMB18
+//   3. Training after the execution of the branch: a queue of 4, two clocks for each through port B of the block RAMs; when that is idle, the
+//      usefulness bits are aged
+//   The path history leaves out direct JMPs, because they do not appear on the micro-op cache path (folded lines). For the same reason a pair ALU + Jcc is
+//   always known by the address of the Jcc
+//   All state is restored from a snapshot of the branch (32 of them) after a misprediction, from the retired state after any other flush
 // ============================================================================
 module tdp_bram_bpu #(
   parameter int DEPTH     = 4096,
@@ -114,7 +113,7 @@ module bpu #(
   input  logic                               ret_br_valid,
   input  logic [x86_k62_pkg::BR_TAG_BITS-1:0] ret_br_tag,
 
-  // F1 Fetch-Time Prediction (combinational, drives next-cycle F1 PC)
+  // F1 (combinational, chooses the next F1 address)
   input  logic [31:0]                        f1_pc,
   output logic [7:0]                         f1_hist,        // last conditional branches ([0] = newest)
   output logic [31:0]                        f1_ras_top,     // return stack after the branch in the decode stage
@@ -123,13 +122,13 @@ module bpu #(
   output logic [31:0]                        f1_pred_target,
   output logic [3:0]                         f1_pred_end_off,
 
-  // 1-Cycle-Ahead Pre-Fetch BRAM TAGE/SC/Loop Launch (from UC_F1 or D1)
+  // Read of the block RAMs, a clock ahead (from F1 of the micro-op cache, or D1)
   input  logic                               pre_en,
   input  logic [31:0]                        pre_pc,         // (tags, tables without a history; without a micro-op cache hit any address)
   input  x86_k62_pkg::bpu_x_t                pre_xa,         // bpu_x(pre_pc) = pre_xa | pre_xb: what the indices need of it, ready with the hit of the micro-op cache
   input  x86_k62_pkg::bpu_x_t                pre_xb,
 
-  // D2a / UC_F2 Decode-Time Exact Prediction & FTB Training
+  // The branch in the decode stage (D2a, or F2 on the micro-op cache path)
   input  logic                               d_br_valid,
   input  logic                               d_snap_req,
   input  logic                               d_uc_br,        // the branch comes from the micro-op cache (early: from flip-flops)
@@ -159,23 +158,23 @@ module bpu #(
   output logic                               d_ovr_not,
   output logic [x86_k62_pkg::BR_TAG_BITS-1:0] d_br_tag,
 
-  // EX Branch Resolution & Training (from Port 0 ALU0 registered br_res_q)
+  // The branch as executed (registered result of ALU0)
   input  x86_k62_pkg::br_res_t               ex_br
 );
   import x86_k62_pkg::*;
 
   localparam int PHR_BITS  = 24;
-  localparam int TAGE_BITS = 14; // 16384 entries x 18b per tagged table (9x RAMB36E2 16K x 2 TDP, no mux)
+  localparam int TAGE_BITS = 14; // 16384 entries for each tagged table (9 RAMB36E2 of 16K x 2, no multiplexer behind them)
   localparam int TAGE_SZ   = (1 << TAGE_BITS);
-  localparam int TAG_W     = 13; // 13-bit dual-CSR tag
+  localparam int TAG_W     = 13;
   localparam int TAGE_W    = TAG_W + 5; // {tag[12:0], ctr[2:0], u[1:0]} = 18 bits
-  localparam int SC_BITS   = 11; // 2048 x 6-bit signed weights (fits in same 1x RAMB18E2 TDP!)
+  localparam int SC_BITS   = 11; // 2048 signed weights of 6 bits (one RAMB18E2 for each table)
   localparam int SC_SZ     = (1 << SC_BITS);
-  localparam int LOOP_BITS = 6;  // 64-entry direct-mapped BRAM loop predictor (1x RAMB18E2 TDP!)
+  localparam int LOOP_BITS = 6;  // only with LOOP_PRED
   localparam int LOOP_SZ   = (1 << LOOP_BITS);
 
   // --------------------------------------------------------------------------
-  // 1. F1 Fetch Target Buffer (128 sets x 2 ways = 256 entries, pure LUTRAM)
+  // 1. F1: Fetch Target Buffer (128 sets x 2 ways = 256 entries, distributed RAM)
   // --------------------------------------------------------------------------
   localparam int FTB_SETS = 128;
   localparam int FTB_BITS = 7;
@@ -196,7 +195,7 @@ module bpu #(
   assign f1_pred_target  = fh0 ? fe0[36:5] : fe1[36:5];
   assign f1_pred_end_off = fh0 ? fe0[4:1]  : fe1[4:1];
 
-  // 1-cycle pipelined FTB training
+  // Training of the FTB, one clock later
   logic                ftb_tr_v_q, ftb_tr_clr_q, ftb_tr_tkn_q;
   logic [FTB_BITS-1:0] ftb_tr_fidx_q;
   logic [24:0]         ftb_tr_ftag_q;
@@ -222,24 +221,24 @@ module bpu #(
   end
 
   // --------------------------------------------------------------------------
-  // 2. Speculative Global/Path/Local Histories & Hash Functions
+  // 2. Histories & Hash Functions
   // --------------------------------------------------------------------------
   logic [GHR_BITS-1:0] ghr;
   logic [PHR_BITS-1:0] phr;
-  // 64 x 8-bit distributed RAM64M LHT (still 1 LUT6 depth, 4x less aliasing than 16x8!)
+  // Local histories: 64 of 8 bits
   (* ram_style = "distributed" *) logic [7:0] lht_mem [0:63];
   logic [3:0]          use_alt_ctr;
   logic [2:0]          alloc_lfsr;
   logic [5:0]          sc_thresh;      // dynamic SC override threshold [10..36], init 18
   logic [4:0]          sc_th_ctr;      // saturating hysteresis counter for sc_thresh
 
-  // Periodic background TAGE u-bit aging (runs strictly on idle Port-B cycles!)
+  // Aging of the usefulness bits, while port B is idle
   logic [16:0]          u_age_cnt;     // wraps every 131,072 cond branches
   logic                 u_age_active;
   logic                 u_age_phase;   // 0=RD, 1=WR
   logic [TAGE_BITS-1:0] u_age_idx;
 
-  // Folded 12-bit index & 13-bit dual-CSR tag hashes for T0..T6 (odd/prime lengths: 3,7,15,31,63,128)
+  // Indices and tags: histories of 3, 7, 15, 31, 63 and 128 branches folded with the address
   function automatic logic [PHT_BITS-1:0] bim_hash(input logic [31:0] pc);
     return pc[PHT_BITS-1:0] ^ {5'd0, pc[20:13]};
   endfunction
@@ -310,7 +309,7 @@ module bpu #(
            {f12, 1'b0} ^ p[14:2] ^ 13'h1745;
   endfunction
 
-  // 2048 x 6b SC indices (same 3x RAMB18E2!): Local-5b + Global-11b + PC-Bias-GHR2b
+  // Indices of the corrector: 5 bits of local history, 11 bits of global history, address with 2 bits of global history
   function automatic logic [SC_BITS-1:0] sc_loc1_idx(input logic [31:0] pc, input logic [7:0] lh);
     return {pc[5:0] ^ pc[11:6] ^ pc[17:12], lh[4:0]};
   endfunction
@@ -322,12 +321,12 @@ module bpu #(
   endfunction
 
   // --------------------------------------------------------------------------
-  // 3. 4-Level Tagged BRAM ITTAGE Indirect Branch Predictor (4x RAMB36E2 SDP!)
-  //    - itb0: 1024 x 32b base target table (monomorphic Win32 IAT calls)
-  //    - itb1:  512 x 45b {1'b1, tag12, tgt32} (short history: GHR15 + PHR15)
-  //    - itb2:  512 x 45b {1'b1, tag12, tgt32} (medium history: GHR32 + PHR24)
-  //    - itb3:  512 x 45b {1'b1, tag12, tgt32} (deep history: GHR64 + PHR24)
-  //    - 1-bit distributed LUTRAM usefulness hysteresis per slot (only 6 LUTRAMs!)
+  // 3. ITTAGE: Targets of Indirect Branches
+  //    - itb0: 1024 x 32 bits, by the address alone (jumps that always go to the same place, like calls through an import table)
+  //    - itb1:  512 x 45 bits {1, 12-bit tag, target}, GHR15 + PHR15
+  //    - itb2:  the same with GHR32 + PHR24
+  //    - itb3:  the same with GHR64 + PHR24
+  //    - one usefulness bit for each entry, in distributed RAM
   // --------------------------------------------------------------------------
   function automatic logic [9:0] itb0_idx(input logic [31:0] pc);
     return pc[9:0] ^ {2'd0, pc[17:10]};
@@ -353,9 +352,9 @@ module bpu #(
   endfunction
 
   // --------------------------------------------------------------------------
-  // 4. 64-Entry BRAM Direct-Mapped Speculative Loop Predictor (1x RAMB18E2 TDP!)
-  //    Arch state in BRAM (36b = {valid, loop_dir, conf[2:0], tag[10:0], past[9:0], arch[9:0]});
-  //    spec_iter in 64x10b RAM64M + 64-FF loop_spec_valid (instant resync on bpu_arch_restore!)
+  // 4. Loop Predictor, 64 Entries (only with LOOP_PRED)
+  //    Retired state in block RAM, 36 bits = {valid, loop_dir, conf[2:0], tag[10:0], past[9:0], arch[9:0]};
+  //    speculative count in distributed RAM, dropped by bpu_arch_restore
   // --------------------------------------------------------------------------
   function automatic logic [LOOP_BITS-1:0] loop_idx(input logic [31:0] pc);
     return pc[LOOP_BITS-1:0] ^ pc[2*LOOP_BITS-1:LOOP_BITS];
@@ -399,7 +398,7 @@ module bpu #(
   wire                    al_m0 = (ras_q.adr     == al_tgt_q);
   wire                    al_m1 = (ras_nos_adr_q == al_tgt_q);
 
-  // Architectural Committed BPU State (restored on ALL non-branch flushes -> zero RAS/GHR/PHR drift!)
+  // State after the last retired branch, for flushes that do not come from a branch
   logic [GHR_BITS-1:0]    arch_ghr;
   logic [PHR_BITS-1:0]    arch_phr;
   ras_t                   arch_ras_q;
@@ -415,13 +414,13 @@ module bpu #(
   (* ram_style = "distributed" *) logic [4:0] br_post_mem [0:(1<<BR_TAG_BITS)-1];
 
   typedef struct packed {
-    logic [31:0]          br_pc;        // unified Jcc/branch PC (matches UC & DEC!)
+    logic [31:0]          br_pc;        // address of the Jcc, also for a pair ALU + Jcc
     logic [GHR_BITS-1:0]  ghr;
     logic [PHR_BITS-1:0]  phr;
     logic [7:0]           lhist;
     logic [2:0]           prov;
-    logic                 tage_pred;    // provider prediction (for prov_ok & u update)
-    logic                 tage_final;   // post use_alt prediction (for allocation gate!)
+    logic                 tage_pred;    // of the table that has the hit
+    logic                 tage_final;   // after use_alt (decides about new entries)
     logic                 alt_pred;
     logic                 weak_na;
     logic                 sc_pred;
@@ -443,7 +442,7 @@ module bpu #(
   (* ram_style = "distributed" *) logic [$bits(br_ras_t)-1:0] br_ras_mem [0:(1<<BR_TAG_BITS)-1];
   logic [BR_TAG_BITS-1:0] br_alloc_ptr;
 
-  // 1-cycle registered EX stage for ITTAGE/use_alt/SC-thresh + 4-entry FIFO for BRAM RMW training
+  // The executed branch, registered: for ITTAGE, use_alt and the thresholds; the block RAMs are trained through the queue below
   br_res_t  ex_br_q;
   br_snap_t ex_snap_q;
 
@@ -461,8 +460,8 @@ module bpu #(
                                       ? {ex_phr[PHR_BITS-2:0], ex_pbit} : ex_phr;
 
   // --------------------------------------------------------------------------
-  // 6. 1-Cycle-Ahead Pre-Fetch BRAM TAGE + SC + Loop + ITTAGE Launch (Port A)
-  //    Uses pure-FF F1 prediction to mirror exact next-cycle ghr/phr/lhist!
+  // 6. Addresses for the Block RAMs, a Clock Ahead (Port A)
+  //    The histories are those behind the branch in the decode stage, as F1 has predicted it (if that was wrong, the lookup is dropped)
   // --------------------------------------------------------------------------
   wire ex_misp_now = ex_br.valid && ex_br.mispredict;
   wire d_phr_elig  = d_is_cond || d_is_call || d_is_ret || d_is_ind;
@@ -476,7 +475,7 @@ module bpu #(
                                 (d_br_valid && d_phr_elig && d_f1_pred_taken)
                                   ? {phr[PHR_BITS-2:0], d_f1_pbit} : phr;
 
-  // 64-entry RAM64M LHT read w/ exact 1-entry forwarding bypass (fixes tight-loop SC train/predict mismatch!)
+  // Local history, with the change by the branch in the decode stage or in execution
   wire bpu_x_t pre_x       = pre_xa | pre_xb;
   wire [5:0] pre_lh_idx    = pre_x.l;                             // pre_pc[5:0] ^ pre_pc[11:6]
   wire [5:0] d_lh_idx      = d_br_pc[5:0]  ^ d_br_pc[11:6];
@@ -525,7 +524,7 @@ module bpu #(
   wire [8:0]           pa_i3_idx = pre_x.b ^ ph_i3_idx;
   wire [12:0]          pa_i3_tag = itb3_tag(pre_pc, pre_ghr, pre_phr);
 
-  // Registered tags aligned with 1-cycle BRAM Port-A read outputs!
+  // Tags that belong to what the block RAMs deliver in the next clock
   logic [TAG_W-1:0]     d_tag1_q, d_tag2_q, d_tag3_q, d_tag4_q, d_tag5_q, d_tag6_q;
   logic [12:0]          d_i1_tag_q, d_i2_tag_q, d_i3_tag_q;
   logic [LOOP_BITS-1:0] d_lidx_q;
@@ -535,7 +534,7 @@ module bpu #(
   logic [PHR_BITS-1:0] dbg_pre_phr_q;
 `endif
 
-  // Port-A BRAM outputs (pure BRAM OREGs!)
+  // Outputs of the block RAMs, port A
   logic [1:0]        d_e0_q;
   logic [TAGE_W-1:0] d_e1_q, d_e2_q, d_e3_q, d_e4_q, d_e5_q, d_e6_q;
   logic [5:0]        d_scl1_q, d_scl2_q, d_scb_q;
@@ -544,7 +543,7 @@ module bpu #(
   logic [44:0]       d_i1_e_q, d_i2_e_q, d_i3_e_q;
 
   // --------------------------------------------------------------------------
-  // 7. 2-Cycle TDP Port-B Training FSM + 4-Entry Training FIFO + Idle u-Aging
+  // 7. Training (Port B): Queue of 4, Read and Write in Two Clocks; Aging when Idle
   // --------------------------------------------------------------------------
   typedef struct packed {
     logic [31:0]         pc;
@@ -573,7 +572,7 @@ module bpu #(
   logic       tr_wr_phase; // 0=TR_RD (read Port B), 1=TR_WR (modify & write Port B)
   tr_item_t   tr_cur;
 
-  // Port-B addresses (from tr_fifo[tr_head] in RD phase, held in tr_cur for WR phase; u_age_idx when aging!)
+  // Addresses for port B: the training item (from the queue when reading, tr_cur when writing), or the entry that is aged
   tr_item_t   tr_addr_src;
   wire  [TR_W-1:0] tr_rd = tr_fifo[tr_head];
   assign tr_addr_src = tr_wr_phase ? tr_cur : tr_item_t'(tr_rd);
@@ -610,7 +609,7 @@ module bpu #(
   logic [5:0]        wd_scl1, wd_scl2, wd_scb;
   logic [35:0]       wd_lp;
 
-  // Canonical TDP BRAM Instances (12 RAMB36E2 + 5 RAMB18E2 = 14.5 RAMB36E2!)
+  // The block RAMs
   tdp_bram_bpu #(.DEPTH(1<<PHT_BITS), .ADDR_BITS(PHT_BITS),  .DATA_W(2),      .INIT_VAL(2'b10)) u_t0 (
     .clk(clk), .en_a(pre_en), .addr_a(pa_idx0), .dout_a(d_e0_q),
     .we_b(we_t0), .addr_b(pb_idx0), .din_b(wd_t0), .dout_b(pb_e0_q)
@@ -661,7 +660,7 @@ module bpu #(
     assign pb_larch_q = '0;
   end
 
-  // 4-Level SDP BRAM ITTAGE (4 RAMB36E2 + 6 LUTRAMs for 1-bit usefulness!)
+  // ITTAGE: 4 block RAMs, and the usefulness bits
   (* ram_style = "distributed" *) logic itb1_u [0:511];
   (* ram_style = "distributed" *) logic itb2_u [0:511];
   (* ram_style = "distributed" *) logic itb3_u [0:511];
@@ -691,7 +690,7 @@ module bpu #(
   );
 
   // --------------------------------------------------------------------------
-  // 8. D2a / UC_F2 Fast Prediction Evaluation (from PURE BRAM OREGs!)
+  // 8. Prediction for the Branch in the Decode Stage
   // --------------------------------------------------------------------------
   wire d_h1 = (d_e1_q[TAGE_W-1:5] == d_tag1_q);
   wire d_h2 = (d_e2_q[TAGE_W-1:5] == d_tag2_q);
@@ -775,7 +774,7 @@ module bpu #(
     d_sc_abs  = sc_s[7] ? 7'(-sc_s) : sc_s[6:0];
   end
 
-  // 64-Entry Direct-Mapped BRAM Loop Predictor lookup (pure BRAM OREG + 1-LUT6 spec_iter!)
+  // Loop predictor
   wire [LOOP_BITS-1:0] d_lidx      = loop_idx(d_br_pc);
   wire [10:0]          d_ltag      = loop_tag(d_br_pc);
   wire                 d_l_valid   = d_larch_q[35];
@@ -794,7 +793,7 @@ module bpu #(
   assign d_dir_val   = !LOOP_PRED || d_uncond || d_loop_pred;      // (looked at only if d_dir_known)
   assign d_dir_cnt   = d_tage_sc_final;
 
-  // 4-Level Tagged BRAM ITTAGE lookup (pure BRAM OREGs -> 13-bit tag compare!)
+  // ITTAGE
   wire        d_i3_hit   = (d_i3_e_q[44:32] == d_i3_tag_q);
   wire        d_i2_hit   = (d_i2_e_q[44:32] == d_i2_tag_q);
   wire        d_i1_hit   = (d_i1_e_q[44:32] == d_i1_tag_q);
@@ -823,7 +822,7 @@ module bpu #(
 
   wire [31:0] d_tgt_if_taken = (d_is_ret || d_is_ind) ? d_ind_tgt : d_direct_target;
   assign d_tgt_taken = d_tgt_if_taken;
-  // Parallel target comparisons IN PARALLEL with ITTAGE tag compare & 32b mux
+  // Every target is compared beside the tags, the tags only select
   wire        d_dir_match    = (d_f1_pred_target == d_direct_target);
   wire        d_ras_match    = (d_f1_pred_target == d_ras_top);
   wire        d_i0_match     = (d_f1_pred_target == d_i0_tgt_q);
@@ -839,7 +838,7 @@ module bpu #(
   assign d_ovr_not     = d_br_valid && d_f1_pred_taken;
 
   // --------------------------------------------------------------------------
-  // 9. Port-B TAGE + SC + Loop Combinational Update Logic (tr_wr_phase / u_age_phase)
+  // 9. What the Training Writes
   // --------------------------------------------------------------------------
   function automatic logic [2:0] sat3(input logic [2:0] c, input logic inc);
     if (inc) return (c == 3'b111) ? 3'b111 : (c + 3'd1);
@@ -879,7 +878,7 @@ module bpu #(
 
     pv           = tr_cur.prov;
     prov_ok      = (tr_cur.tage_pred == tr_cur.taken);
-    // Gate allocation on true post-use_alt TAGE misprediction (stops weak_na ping-pong!)
+    // New entries only when the final TAGE prediction was wrong
     tage_wrong   = (tr_cur.tage_final != tr_cur.taken);
     diff_alt     = (tr_cur.tage_pred != tr_cur.alt_pred);
     new_ctr      = tr_cur.taken ? 3'b100 : 3'b011;
@@ -892,7 +891,7 @@ module bpu #(
     cand_u0[4] = (pv < 3'd5) && (pb_e5_q[1:0] == 2'd0);
     cand_u0[5] = (pv < 3'd6) && (pb_e6_q[1:0] == 2'd0);
 
-    // Relative Seznec skip works uniformly for ALL pv = 0..5 (fixes pv>=3 never skipping T4!)
+    // The first two longer tables with u == 0
     c1 = 3'd0;
     c2 = 3'd0;
     for (int k = 0; k < 6; k++) begin
@@ -904,7 +903,7 @@ module bpu #(
     alloc_t = (!ALLOC_TWO && (alloc_lfsr[1:0] == 2'b00) && (c2 != 3'd0)) ? c2 : c1;
     for (int k = 1; k <= 6; k++) alloc_w[k] = (alloc_t == 3'(k)) || (ALLOC_TWO && (c2 == 3'(k)));
 
-    // Loop predictor BRAM RMW payload prep
+    // Loop predictor
     lp_v       = pb_larch_q[35];
     lp_dir     = pb_larch_q[34];
     lp_conf    = pb_larch_q[33:31];
@@ -916,7 +915,7 @@ module bpu #(
     lp_aiter_n = lp_aiter;
 
     if (u_age_phase) begin
-      // Background idle-cycle TAGE u-aging: gently halve u[1:0] -> {1'b0, u[1]} across T1..T6
+      // Aging: u[1:0] -> {0, u[1]} in T1..T6
       we_t1 = 1'b1; wd_t1 = {pb_e1_q[TAGE_W-1:2], 1'b0, pb_e1_q[1]};
       we_t2 = 1'b1; wd_t2 = {pb_e2_q[TAGE_W-1:2], 1'b0, pb_e2_q[1]};
       we_t3 = 1'b1; wd_t3 = {pb_e3_q[TAGE_W-1:2], 1'b0, pb_e3_q[1]};
@@ -924,7 +923,7 @@ module bpu #(
       we_t5 = 1'b1; wd_t5 = {pb_e5_q[TAGE_W-1:2], 1'b0, pb_e5_q[1]};
       we_t6 = 1'b1; wd_t6 = {pb_e6_q[TAGE_W-1:2], 1'b0, pb_e6_q[1]};
     end else if (tr_wr_phase) begin
-      // 1. Update TAGE provider counter & 2-bit usefulness
+      // 1. Counter and usefulness of the table that has predicted
       case (pv)
         3'd0: begin we_t0 = 1'b1; wd_t0 = sat2(pb_e0_q, tr_cur.taken); end
         3'd1: begin we_t1 = 1'b1; wd_t1 = {pb_e1_q[TAGE_W-1:5], sat3(pb_e1_q[4:2], tr_cur.taken), diff_alt ? sat2(pb_e1_q[1:0], prov_ok) : pb_e1_q[1:0]}; end
@@ -935,7 +934,7 @@ module bpu #(
         default: begin we_t6 = 1'b1; wd_t6 = {pb_e6_q[TAGE_W-1:5], sat3(pb_e6_q[4:2], tr_cur.taken), diff_alt ? sat2(pb_e6_q[1:0], prov_ok) : pb_e6_q[1:0]}; end
       endcase
 
-      // 2. On TAGE mispredict with pv < 6: take the first (ALLOC_TWO: the first two) of the longer tables with u==0, else gently decrement u!
+      // 2. TAGE was wrong, and there are longer tables: take the first of them with u==0 (ALLOC_TWO: the first two); if there is none, decrement u
       if (tage_wrong && (pv < 3'd6)) begin
         if (alloc_t != 3'd0) begin
           if (alloc_w[1]) begin we_t1 = 1'b1; wd_t1 = {pb_tag1, new_ctr, 2'd0}; end
@@ -954,7 +953,7 @@ module bpu #(
         end
       end
 
-      // 3. Statistical Corrector perceptron-style weight update
+      // 3. Weights of the corrector
       if ((tr_cur.sc_pred != tr_cur.taken) || (tr_cur.sc_abs < sc_train_lim)) begin
         we_sc   = 1'b1;
         wd_scl1 = sat_s6(pb_scl1_q, tr_cur.taken);
@@ -962,7 +961,7 @@ module bpu #(
         wd_scb  = sat_s6(pb_scb_q,  tr_cur.taken);
       end
 
-      // 4. BRAM Loop Predictor RMW update (w/ loop_used demotion & conf-protected eviction!)
+      // 4. Loop predictor
       if (lp_v && (lp_tag == pb_ltag)) begin
         we_lp = 1'b1;
         if (tr_cur.taken == lp_dir) begin
@@ -977,7 +976,7 @@ module bpu #(
           end
           lp_aiter_n = 10'd0;
         end
-        // Immediately demote any loop entry that actually overrode TAGE and mispredicted!
+        // An entry that has overruled TAGE and was wrong loses all confidence
         if (tr_cur.loop_used && tr_cur.mispredict) lp_conf_n = 3'd0;
         wd_lp = {1'b1, lp_dir, lp_conf_n, lp_tag, lp_past_n, lp_aiter_n};
       end else if (tr_cur.mispredict) begin
@@ -986,14 +985,14 @@ module bpu #(
           lp_alloc_now = 1'b1;
           wd_lp        = {1'b1, (tr_cur.target_lt_pc ? 1'b1 : !tr_cur.taken), 3'd0, pb_ltag, 10'd0, 10'd0};
         end else begin
-          // Confidence-protected eviction: decrement hot loop conf instead of clobbering it!
+          // An entry with confidence is not replaced, but loses some of it
           wd_lp        = {1'b1, lp_dir, (lp_conf - 3'd1), lp_tag, lp_past, lp_aiter};
         end
       end
     end
   end
 
-  // 4-Level ITTAGE Training w/ 1-Bit Usefulness Hysteresis (from 1-cycle registered ex_br_q!)
+  // Training of ITTAGE, from the registered branch
   wire [GHR_BITS-1:0] tr_ghr        = ex_snap_q.ghr;
   wire [PHR_BITS-1:0] tr_phr        = ex_snap_q.phr;
   wire                ex_train_cond = ex_br_q.valid && !ex_br_q.is_internal && ex_br_q.is_cond;
@@ -1030,7 +1029,7 @@ module bpu #(
 
     if (ex_train_itb) begin
       if (!ex_br_q.mispredict) begin
-        // Reinforce usefulness of winning tagged provider!
+        // The table was right: useful
         if      (ip == 2'd1) begin itb1_u_we = 1'b1; itb1_u_wd = 1'b1; end
         else if (ip == 2'd2) begin itb2_u_we = 1'b1; itb2_u_wd = 1'b1; end
         else if (ip == 2'd3) begin itb3_u_we = 1'b1; itb3_u_wd = 1'b1; end
@@ -1042,14 +1041,14 @@ module bpu #(
           default: ;
         endcase
       end else begin
-        // Provider update w/ 1-hit hysteresis (cold miss clears u first; 2nd miss overwrites target!)
+        // It was wrong: the first time only the usefulness is cleared, the second time the target is replaced
         case (ip)
           2'd0: we_itb0 = !ex_br_q.is_ret;
           2'd1: begin itb1_u_we = 1'b1; itb1_u_wd = 1'b0; if (!ex_i1_u) we_itb1 = 1'b1; end
           2'd2: begin itb2_u_we = 1'b1; itb2_u_wd = 1'b0; if (!ex_i2_u) we_itb2 = 1'b1; end
           default: begin itb3_u_we = 1'b1; itb3_u_wd = 1'b0; if (!ex_i3_u) we_itb3 = 1'b1; end
         endcase
-        // Take an entry in the first longer table with u==0 (two: in the first two of them); if all busy, age longer tables!
+        // Take an entry in the first longer table with u==0 (two: in the first two of them); if there is none, clear u in the longer tables
         // (With one entry two contexts that meet in a table replace each other for ever: neither is right there once, so u stays 0 and the next table is never asked.
         // The dispatch jumps of m88ksim and perl were wrong up to 3.5 and 2.2 times per 1000 instructions for that reason. Probe: u_ind_ctx)
         if (ip < 2'd3) begin
@@ -1091,7 +1090,7 @@ module bpu #(
   end
 `endif
 
-  // Pure LUTRAM write block (ZERO reset -> 100% distributed RAM inference!)
+  // Distributed RAMs, without a reset
   always_ff @(posedge clk) begin
     if (ex_br.valid) begin
       br_post_mem[ex_br.br_tag] <= {ex_br.is_internal, ex_br.is_cond, ex_br.taken, (ex_phr_elig && ex_br.taken), ex_pbit};
@@ -1121,14 +1120,14 @@ module bpu #(
       br_snap_mem[br_alloc_ptr] <= ns;
     end
 
-    // LHT RAM64M write
+    // Local histories
     if (ex_misp_now && !ex_br.is_internal && ex_br.is_cond) begin
       lht_mem[ex_lh_idx] <= {ex_snap.lhist[6:0], ex_br.taken};
     end else if (!bpu_arch_restore && !ex_misp_now && d_br_valid && d_is_cond) begin
       lht_mem[d_lh_idx] <= {d_lhist_raw[6:0], d_pred_taken};
     end
 
-    // Loop spec_iter RAM64M write
+    // Loop predictor, speculative counts
     if (ex_misp_now && !ex_br.is_internal && ex_br.is_cond && ex_snap.loop_hit && !ex_snap.loop_used) begin
       loop_spec_ram[ex_snap.loop_slot] <= (ex_br.taken == ex_snap.loop_dir)
                                           ? (ex_snap.loop_iter + 10'd1) : 10'd0;
@@ -1136,13 +1135,13 @@ module bpu #(
       loop_spec_ram[d_lidx] <= (d_pred_taken == d_l_dir) ? (d_l_spec + 10'd1) : 10'd0;
     end
 
-    // ITTAGE 1-bit usefulness RAM256X1S writes
+    // Usefulness bits of ITTAGE
     if (itb1_u_we) itb1_u[ex_i1_idx] <= itb1_u_wd;
     if (itb2_u_we) itb2_u[ex_i2_idx] <= itb2_u_wd;
     if (itb3_u_we) itb3_u[ex_i3_idx] <= itb3_u_wd;
   end
 
-  // Control FFs, BRAM-Tag Alignment, Training FIFO, Idle u-Aging & Circular Stack RAS
+  // Registers: Tags, Training Queue, Aging, Histories, Return Stack
   wire d_pbit = d_br_pc[2] ^ d_br_pc[4] ^ d_tgt_if_taken[2] ^ d_tgt_if_taken[4];   // (looked at only if the branch is taken)
 
   always_ff @(posedge clk) begin
@@ -1207,7 +1206,7 @@ module bpu #(
       ex_snap_q  <= ex_snap;
       alloc_lfsr <= alloc_lfsr + 3'd1;
 
-      // Capture 1-cycle-aligned TAGE, ITTAGE & Loop tags alongside BRAM Port-A read!
+      // Tags for what port A reads in this clock
       if (pre_en) begin
         d_tag1_q   <= pa_tag1;   d_tag2_q <= pa_tag2; d_tag3_q <= pa_tag3;
         d_tag4_q   <= pa_tag4;   d_tag5_q <= pa_tag5; d_tag6_q <= pa_tag6;
@@ -1230,7 +1229,7 @@ module bpu #(
       end
 `endif
 
-      // Periodic background TAGE u-aging trigger (every 131,072 cond branches, 0 predict impact!)
+      // All usefulness bits are aged once every 131,072 conditional branches
       if (ex_train_cond) begin
         u_age_cnt <= u_age_cnt + 17'd1;
         if (u_age_cnt == 17'h1_FFFF) begin
@@ -1250,7 +1249,7 @@ module bpu #(
         u_age_phase <= 1'b1;
       end
 
-      // 2-Cycle TDP Port-B RMW Training FIFO (priority over idle u-aging!)
+      // Training queue (goes before the aging)
       begin
         logic push_tr, pop_tr;
         push_tr = ex_train_cond && (tr_cnt < 3'd4);
@@ -1268,7 +1267,7 @@ module bpu #(
         tr_cnt <= tr_cnt + {2'b0, push_tr} - {2'b0, pop_tr};
       end
 
-      // 1-Cycle Pipelined FTB Training Capture & Valid/LRU Commit
+      // Training of the FTB
       ftb_tr_v_q    <= (ftb_train_c || (d_ftb_clear && !ex_misp_now)) && !bpu_flush && !bpu_ftb_flush && !bpu_arch_restore;
       ftb_tr_clr_q  <= d_ftb_clear && !ex_misp_now;
       ftb_tr_fidx_q <= dw_fidx_c;
@@ -1288,7 +1287,7 @@ module bpu #(
         ftb_lru[ftb_tr_fidx_q]  <= 1'b0;
       end
 
-      // use_alt_ctr & SC near-threshold dynamic auto-tuning
+      // use_alt_ctr and the threshold of the corrector follow the results
       if (ex_train_cond && ex_snap_q.weak_na && (ex_snap_q.tage_pred != ex_snap_q.alt_pred)) begin
         if (ex_snap_q.alt_pred == ex_br_q.taken) begin
           if (use_alt_ctr != 4'hF) use_alt_ctr <= use_alt_ctr + 4'd1;
@@ -1327,7 +1326,7 @@ module bpu #(
         end
       end
 
-      // Architectural Committed BPU State Update (ret_q -> 100% immune to speculative drift!)
+      // State after the last retired branch
       if (ret_br_valid) begin
         arch_ghr          <= (ret_post.is_cond && !ret_post.is_internal) ? {ret_snap.ghr[GHR_BITS-2:0], ret_post.taken} : ret_snap.ghr;
         arch_phr          <= (ret_post.phr_en  && !ret_post.is_internal) ? {ret_snap.phr[PHR_BITS-2:0], ret_post.pbit}  : ret_snap.phr;
@@ -1348,17 +1347,17 @@ module bpu #(
       // (that return may have been retired already, or is retired in this very clock)
       if (al2_q && (al2_sys_q || (arch_br_alloc_ptr == (al_tag_q + 5'd1)) || (ret_br_valid && (ret_br_tag == al_tag_q)))) arch_ras_q <= ras_q;
 
-      // Invalidate loop_spec_valid on brand-new BRAM loop allocation
+      // A new loop entry has no speculative count
       if (lp_alloc_now) loop_spec_valid[pb_lidx] <= 1'b0;
 
-      // Speculative GHR, PHR, Circular Stack RAS (Skadron TOS repair), Loop spec_valid & Snapshot Pointer
+      // Histories, return stack, number of the next snapshot
       if (bpu_arch_restore) begin
         ghr                               <= arch_ghr;
         phr                               <= arch_phr;
         ras_q                             <= arch_ras_q;
         ras_nos_adr_q                     <= ras_rd;
         br_alloc_ptr                      <= arch_br_alloc_ptr;
-        loop_spec_valid                   <= '0; // instant exact resync to BRAM arch_iter!
+        loop_spec_valid                   <= '0; // back to the retired counts
       end else if (ex_misp_now) begin
         ghr                               <= ex_ghr_next;
         phr                               <= ex_phr_next;

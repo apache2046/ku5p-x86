@@ -1,22 +1,21 @@
 // ============================================================================
-// sys_unit.sv — Complete x86-32 System / Protected-Mode / V86 / Interrupt Engine
-// Executes strictly at ROB head (0 gates on OoO ALU0/IQ/Rename/LSU fast paths!).
+// sys_unit.sv — system unit: a state machine for everything that is not done in the pipeline
+// ooo_backend.sv starts it for the instruction at the ROB head when nothing else is in flight.
 //
-// Features:
-//   - Full CR0..CR4, DR0..DR7, 64-bit TSC, Architectural EFLAGS[21:0]
-//   - 6 Segment Caches (ES,CS,SS,DS,FS,GS) + LDTR + TR + GDTR + IDTR + CPL
-//   - Real Mode (16/32b), Protected Mode (16/32b), Virtual-8086 (V86) Mode
-//   - Full descriptor table walk, privilege/DPL/RPL checks, Accessed/Busy WB
-//   - Direct & Call-Gate JMP/CALL FAR (same-priv & inner-priv TSS stack switch + params)
-//   - RETF / RETF imm16 (same-priv & outer-priv + nulling DPL<CPL data segs)
-//   - INT n / INT3 / INTO / BOUND / Hardware Exceptions / External INTR & NMI
-//   - IRET / IRETD (RM, V86, PM same-priv, PM outer-priv, PM->V86 return!)
-//   - CLI/STI/PUSHF/POPF (exact CPL/IOPL/VM rules + 1-insn STI/SS shadow!)
-//   - CPUID (586/K6-2), RDTSC, CLTS, MOV CR/DR, LGDT/LIDT/SGDT/SIDT,
-//     LLDT/LTR/SLDT/STR, LMSW/SMSW, LAR/LSL/VERR/VERW/ARPL
-//   - MOV Sreg / PUSH Sreg / POP Sreg / LES / LDS / LSS / LFS / LGS
-//   - Port IN/OUT with IOPL & TSS I/O Permission Bitmap (IOPB) enforcement; REP INS / REP OUTS by blocks (S_RIO_*)
-//   - Wakeable HLT (on INTR/NMI in sys_mode) & FSTENV/FLDENV/FSAVE/FRSTOR
+//   - CR0, CR2, CR3, CR4, DR0..DR7 (registers only, no breakpoints), 64-bit TSC, the system bits of EFLAGS
+//   - The segment registers ES, CS, SS, DS, FS, GS with their descriptors, LDTR, TR, GDTR, IDTR, CPL
+//   - Real mode, protected mode (16 and 32 bits), virtual 8086 mode
+//   - Descriptor fetch with limit, type and privilege checks, writes the A and busy bits; two descriptor caches (desc_cache below): 64 entries
+//     for the segment loads in the pipeline (UOP_SEGLD), 32 for this unit
+//   - JMP / CALL FAR, direct or through a call gate (same or inner ring, TSS stack, parameters); no task switches
+//   - RETF, RETF imm16, IRET(D) to the same ring, an outer ring and V86 mode
+//   - INT n / INT1 / INT3 / INTO / BOUND, exceptions, single step, external INTR and NMI
+//   - CLI / STI / PUSHF / POPF with the rules for CPL, IOPL and VM; no interrupt behind STI and a load of SS for one instruction
+//   - CPUID (GenuineIntel, family 5, model 8), RDTSC, RDMSR / WRMSR, CLTS, MOV CR / DR, LGDT / LIDT / SGDT / SIDT, LLDT / LTR / SLDT / STR,
+//     LMSW / SMSW, LAR / LSL / VERR / VERW / ARPL, INVLPG, CMPXCHG8B, AAM, ENTER with a nesting level of 2 and more
+//   - MOV / PUSH / POP Sreg, LES / LDS / LSS / LFS / LGS that the pipeline could not do
+//   - IN / OUT with IOPL and the I/O permission bitmap of the TSS; REP INS / REP OUTS by blocks (S_RIO_*)
+//   - HLT, FSTENV / FLDENV / FSAVE / FRSTOR, FBLD / FBSTP, copies of MMX registers that hold an x87 number
 // ============================================================================
 module sys_unit #(
   parameter bit SYS_MODE_CONST  = 1'b0,
@@ -25,13 +24,13 @@ module sys_unit #(
 ) (
   input  logic                  clk,
   input  logic                  rst,
-  input  logic                  sys_mode_in,    // 0=flat benchmark/unit mode, 1=full x86 PC/PM mode
-  // Flat-mode backward-compatible override inputs (used when sys_mode == 0)
+  input  logic                  sys_mode_in,    // 0 = flat 32-bit benchmark, 1 = PC with real and protected mode
+  // Configuration with sys_mode == 0
   input  logic                  cfg_cs_d_mode,
   input  logic                  cfg_ss_b_mode,
   input  logic [31:0]           cfg_seg_base [0:5],
 
-  // Optional 1-cycle Architectural State Injection (for 86Box JSON single-step harness)
+  // State injection in one clock (single-step tests, snapshots)
   input  logic                  init_we_in,
   input  logic [31:0]           init_cr0,
   input  logic [31:0]           init_cr3,
@@ -44,7 +43,7 @@ module sys_unit #(
   input  x86_k62_pkg::seg_desc_t init_ldtr,
   input  x86_k62_pkg::seg_desc_t init_tr,
 
-  // Request from ROB Head (launched ONLY after ret_q & SQ are drained!)
+  // Request from the ROB head (the retirement and the store queue are empty)
   input  logic                  req_valid,
   input  x86_k62_pkg::sys_subop_t req_subop,
   input  x86_k62_pkg::width_t   req_width,
@@ -79,7 +78,7 @@ module sys_unit #(
   input  logic                  ret_insn_pulse, // 1-cycle pulse when a normal insn retires (clears int_shadow)
   output logic                  ext_inta,
 
-  // Coherent Physical Memory Interface (muxed onto u_l1d while ROB/LSU idle!)
+  // Physical memory, through the bridge to the L1D
   output logic                  mem_req,
   output logic                  mem_wr,
   output logic [31:0]           mem_addr,
@@ -95,7 +94,7 @@ module sys_unit #(
   input  logic                  snoop_valid,
   input  logic [31:5]           snoop_line_addr,
 
-  // MMU Translation & TLB Flush Interface
+  // MMU: translation, flushes
   output logic                  mmu_flush_all,
   output logic                  mmu_flush_global,
   output logic                  mmu_invlpg_en,
@@ -111,7 +110,7 @@ module sys_unit #(
   input  logic [31:0]           mmu_sys_pf_cr2,
   input  logic [15:0]           mmu_sys_pf_err,
 
-  // Port I/O Bus (supports wait-states via io_ack)
+  // Ports (io_ack ends an access)
   output logic                  io_rd,
   output logic                  io_wr,
   output logic [15:0]           io_port,
@@ -123,7 +122,7 @@ module sys_unit #(
   input  logic                  rio_stop,       // somebody else needs the L1D (DMA): REP INS / OUTS end their block early
   input  logic                  a20m,           // address bit 20 is forced to 0
 
-  // Architectural Writeback Pulses -> ooo_backend (while ROB drained)
+  // Results for the back end (it is empty then)
   output logic                  wb_gpr_we,
   output logic [2:0]            wb_gpr_idx,
   output logic [31:0]           wb_gpr_data,
@@ -144,15 +143,15 @@ module sys_unit #(
   output logic [7:0]            wb_fp_tag,
   output logic [3:0]            wb_fp_cc,
 
-  // Completion & Control Outputs
+  // Completion
   output logic                  busy,
   output logic                  sleeping,       // HLT, waiting for an interrupt: busy, but nothing is read or written
-  output logic                  done,           // 1-cycle completion pulse
+  output logic                  done,           // pulse
   output logic                  done_redirect,  // 1 -> redirect fetch to done_eip
   output logic [31:0]           done_eip,
   output logic                  done_rep_1x,    // ... which is a REP INS / OUTS: one element at a time this time
-  output logic                  done_inval_uc,  // 1 -> invalidate uop_cache + FTB (CS.D/SS.B/CR0/CR3/INVLPG/DF)
-  output logic                  done_flush_bpu, // 1 -> flush RAS + FTB (true CR0/CR3/CR4/CS-mode switch only!)
+  output logic                  done_inval_uc,  // the micro-op cache and the FTB are stale (CR0/CR3/CR4, INVLPG, INVD, WBINVD)
+  output logic                  done_flush_bpu, // CR0 or CR4 was written: the FTB is stale
   output logic                  done_set_halt,  // 1 -> enter halted state
   output logic                  done_faulted,   // 1 -> last op delivered an architectural fault (debug/TB)
   output logic [4:0]            done_fault_vec,
@@ -160,9 +159,9 @@ module sys_unit #(
   output logic                  int_shadow_out, // 1 -> inhibit INTR on next 1 insn (STI / MOV SS)
   output logic                  tf_out,         // EFLAGS.TF
   output logic                  ss_ld_out,      // the last request loaded SS (no single-step trap behind it)
-  output logic                  intr_ready,     // 1 -> unmasked INTR or NMI ready to take!
+  output logic                  intr_ready,     // an interrupt that is not masked, or an NMI, waits
 
-  // Live Architectural System State -> Fetch / Decode / AGU / MMU / TB
+  // System state for fetch, decode, address units, MMU, test bench
   output logic [31:0]           cr0_out,
   output logic [31:0]           cr2_out,
   output logic [31:0]           cr3_out,
@@ -244,7 +243,7 @@ module sys_unit #(
     arch_spazo_cf[0]   // 0: CF
   };
 
-  // Live outputs (preserve 100% M1.1b flat-mode override when sys_mode == 0!)
+  // Outputs (with sys_mode == 0 the configuration inputs)
   assign cr0_out        = cr0_q;
   assign cr2_out        = cr2_q;
   assign cr3_out        = cr3_q;
@@ -281,11 +280,9 @@ module sys_unit #(
     end
   end
 
-  // The 4x-unrolled REP MOVSD compares raw ESI/EDI for overlap, so DS and ES must share one base. Limits, expand-down
-  // (every Win32 process on Windows 9x: base 0, valid offsets 0xEE61..4G) and rights are checked per uop in the AGU.
 
   // --------------------------------------------------------------------------
-  // Descriptor Unpack Helper
+  // Descriptor -> seg_desc_t
   // --------------------------------------------------------------------------
   function automatic seg_desc_t unpack_desc(input logic [15:0] sel, input logic [31:0] lo, input logic [31:0] hi);
     seg_desc_t d;
@@ -293,12 +290,12 @@ module sys_unit #(
     d.base      = {hi[31:24], hi[7:0], lo[31:16]};
     d.limit_raw = {hi[19:16], lo[15:0]};
     // flags = {type[3:0], S, DPL[1:0], P, D/B, G, A, 5'b0}
-    // Note: bit 8 of hi is A (for S=1) or part of type (for S=0); 86Box sets A=1 for loaded segs/TR!
+    // Note: bit 8 of hi is A (for S=1) or part of type (for S=0); 86Box sets A=1 for loaded segs/TR
     d.flags     = make_seg_flags(hi[11:8], hi[12], hi[14:13], hi[15], hi[22], hi[23], hi[8]);
     return d;
   endfunction
 
-  // Real/V86 Mode 16-bit segment cache builder
+  // Segment register of real / V86 mode
   function automatic seg_desc_t mk_rm_seg(input logic [15:0] sel, input logic is_cs, input logic is_v86);
     seg_desc_t d;
     d.sel       = sel;
@@ -309,24 +306,24 @@ module sys_unit #(
   endfunction
 
   // --------------------------------------------------------------------------
-  // Micro-Engine State Machine
+  // State Machine
   // --------------------------------------------------------------------------
   typedef enum logic [6:0] {
     S_IDLE          = 7'd0,
     S_DISPATCH      = 7'd1,
-    // Memory subroutine states (handles unaligned split automatically!)
+    // Memory access (one that crosses a doubleword becomes two)
     S_MEM_GO        = 7'd2,
     S_MEM_WAIT      = 7'd3,
     S_MEM_HI_GO     = 7'd4,
     S_MEM_HI_WAIT   = 7'd5,
-    // Descriptor fetch subroutine (reads lo32 then hi32 from GDT/LDT)
+    // Descriptor from the GDT / LDT / IDT
     S_DESC_LO       = 7'd6,
     S_DESC_HI       = 7'd7,
     S_DESC_ACC_WB   = 7'd8,
-    // Stack push/pop helpers
+    // Push and pop
     S_PUSH_WAIT     = 7'd9,
     S_POP_WAIT      = 7'd10,
-    // Instruction-specific continuation states
+    // Parts of the instructions
     S_LOAD_SEG_CHK  = 7'd11,
     S_LOAD_SEG_FIN  = 7'd12,
     S_POP_SEG_GOT   = 7'd13,
@@ -346,7 +343,7 @@ module sys_unit #(
     S_RDTSC_SEQ     = 7'd27,
     S_FAR_DESC_CHK  = 7'd28, // JMP FAR / CALL FAR initial desc check
     S_FAR_GATE_CS   = 7'd29, // Target CS from Call Gate
-    S_FAR_TSS_GO    = 7'd30, // Launch TSS ESP_n read (after optional CS Accessed WB!)
+    S_FAR_TSS_GO    = 7'd30, // read ESP_n from the TSS (behind the write of the A bit of CS)
     S_FAR_TSS_ESP   = 7'd31, // Read TSS ESP_n
     S_FAR_TSS_SS    = 7'd32, // Read TSS SS_n
     S_FAR_TSS_SS_CK = 7'd33, // Validate TSS SS descriptor
@@ -368,20 +365,20 @@ module sys_unit #(
     S_WRITE_ESP     = 7'd49, // Commit updated ESP -> done
     S_FINISH        = 7'd50,
     S_MEM_TR        = 7'd51, // MMU translate low word of S_MEM_GO
-    S_MEM_HI_PRETR  = 7'd52, // MMU pre-translate high page of cross-page write (atomicity!)
-    S_MEM_HI_TR     = 7'd53, // MMU translate high page of cross-page read
-    S_AAM_DIV       = 7'd54, // 8-cycle restoring 8-bit unsigned division for AAM imm8
-    S_RDMSR_SEQ     = 7'd55, // 2-cycle RDMSR (EAX, EDX)
+    S_MEM_HI_PRETR  = 7'd52, // MMU: the second page of a write is translated first, so that the write happens completely or not at all
+    S_MEM_HI_TR     = 7'd53, // MMU: the second page of a read
+    S_AAM_DIV       = 7'd54, // division for AAM imm8, 8 clocks
+    S_RDMSR_SEQ     = 7'd55, // RDMSR, 2 clocks (EAX, EDX)
     S_CX8_RD_LO     = 7'd56, // CMPXCHG8B read low dword
     S_CX8_RD_HI     = 7'd57, // CMPXCHG8B read high dword & compare EDX:EAX
     S_CX8_WR_LO     = 7'd58, // CMPXCHG8B write low dword (EBX)
     S_CX8_WR_HI     = 7'd59, // CMPXCHG8B write high dword (ECX) & set ZF=1
     S_CX8_MIS_HI    = 7'd60, // CMPXCHG8B mismatch write EDX & set ZF=0
-    S_INTA          = 7'd61, // 1-cycle synchronous PIC INTA vector capture (0-cycle skew w/ pic.v!)
-    S_RETF_FIN      = 7'd62, // Atomic RETF/IRET commit strictly AFTER optional CS/SS Accessed WB!
-    S_CX8_CHK_LO    = 7'd63, // Atomic cross-page CMPXCHG8B page-0 write permission check
-    S_CX8_CHK_HI    = 7'd64, // Atomic cross-page CMPXCHG8B page-1 write permission check
-    S_ENTER_SEQ     = 7'd65, // ENTER alloc16, nest>=2 sequencer (zero sq_xpage deadlock!)
+    S_INTA          = 7'd61, // the vector is taken in the clock in which the interrupt controller sees ext_inta
+    S_RETF_FIN      = 7'd62, // RETF / IRET: everything changes together, behind the writes of the A bits of CS and SS
+    S_CX8_CHK_LO    = 7'd63, // CMPXCHG8B across two pages: may the first one be written
+    S_CX8_CHK_HI    = 7'd64, // ... the second one
+    S_ENTER_SEQ     = 7'd65, // ENTER alloc16, nest >= 2
     S_ENTER_RD      = 7'd66, // ENTER display read continuation
     S_FBCD          = 7'd67, // FBLD / FBSTP
     S_FTAG          = 7'd68, // FNSTENV / FNSAVE: the classes of the registers for the tag word
@@ -407,7 +404,7 @@ module sys_unit #(
   logic        is_mem_q, op32_q, addr32_q;
   logic [15:0] imm16_q;
 
-  // Memory subroutine state (supports arbitrary byte alignment across 4B boundary!)
+  // Memory access, any alignment
   logic        m_wr_q;
   logic [31:0] m_addr_q, m_wdata_q, m_rdata_q;
   logic [2:0]  m_size_q; // 1, 2, or 4 bytes
@@ -443,7 +440,7 @@ module sys_unit #(
   logic [7:0]  vec_num_q;
   logic [15:0] vec_err_q;
   logic        vec_ext_q;
-  logic        in_fault_q;      // tracks nested fault -> #DF escalation!
+  logic        in_fault_q;      // a fault while a fault is delivered: #DF
   logic [31:0] save_eip_q, cpuid_leaf_q;
   logic [31:0] gdt_lo_tmp_q;
   logic [15:0] iopb_base_q;
@@ -479,11 +476,11 @@ module sys_unit #(
                       (arch_fpcw[11:10] == 2'd2) ? (!bsgn_q && (bgrd_q || bstk_q)) : 1'b0;
   wire  [60:0] bint_rnd = freg_buf_q[60:0] + {60'd0, binc};
   logic        m_cross_c;
-  logic        m_supv_q;        // 1 -> current S_MEM_GO access is Supervisor (GDT/LDT/IDT/TSS/Ring0 stack)
+  logic        m_supv_q;        // supervisor access (descriptor tables, TSS, stack of ring 0)
   logic [31:0] m_lo_paddr_q;
   logic [31:0] m_hi_paddr_q;
   logic        desc64_q;             // current read is a descriptor within one cache line -> take both dwords at once
-  // 4-entry translation latch for GDT/LDT/IDT/TSS/stack pages: hits skip the S_MEM_TR round trip through u_mmu
+  // The last 4 pages used (GDT / LDT / IDT / TSS / stack): a hit saves the way through the MMU (S_MEM_TR)
   localparam int TL_N = 4;
   logic [TL_N-1:0] tl_v, tl_wr, tl_us;
 
@@ -617,7 +614,7 @@ module sys_unit #(
   assign done_fault_vec = last_fvec_q;
   assign done_fault_err = last_ferr_q;
 
-  // Helper task-like functions for byte-enable / shift alignment in S_MEM_*
+  // Byte enables and data for S_MEM_*
   logic [3:0]  m_lo_be_c, m_hi_be_c;
   logic [31:0] m_lo_wd_c, m_hi_wd_c;
   always_comb begin
@@ -679,8 +676,8 @@ module sys_unit #(
   wire         rio_dvn  = rio_dv && !(rio_ld && rio_e8);
   wire         rio_rq   = !rio_in && !rio_en && !rio_dvn && !mem_req;
 
-  // Single Shared Segment Limit/Permission Checker across ALL 12 FSM sites (-1.5K to -2K LUTs!)
-  // C2 (v6.4): 1-cycle registered seg_chk_fault_q breaks 21-level op32_q -> st_q timing path!
+  // One check of segment limits and rights for all states that need one; its result is registered (seg_chk_fault_q), so these
+  // states take a clock more (seg_chk_done_q)
   logic seg_chk_fault_c, seg_chk_fault_q, seg_chk_done_q;
   always_comb begin
     seg_desc_t   cs_seg;
@@ -796,10 +793,9 @@ module sys_unit #(
     else                 return v;
   endfunction
 
-  // Helper: raise an architectural fault cleanly!
-  // (Used inline in always_ff by setting vec_num_q, vec_err_q, push_err_q, st_q <= S_VEC_START)
+  // A fault is raised by setting vec_num_q, vec_err_q, push_err_q and st_q <= S_VEC_START
 
-  // Helper: check if exception vector pushes an error code in Protected Mode
+  // Does the exception push an error code (protected mode)
   function automatic logic exc_pushes_err(input logic [4:0] vec);
     return (vec inside {EXC_DF, EXC_TS, EXC_NP, EXC_SS, EXC_GP, EXC_PF, EXC_AC});
   endfunction
@@ -831,12 +827,12 @@ module sys_unit #(
     r[11] = new_e[11];
     r[14] = new_e[14];
     r[15] = 1'b0;
-    // IF(9): updated if Real Mode, or CPL <= IOPL (in V86 IOPL==3 already checked!)
+    // IF(9): updated if Real Mode, or CPL <= IOPL (in V86 IOPL==3 already checked)
     if (!pe || vm || (cpl <= iopl)) r[9] = new_e[9];
     // IOPL(13:12): updated ONLY if Real Mode or (PM && !VM && CPL == 0)
     if (!pe || (!vm && (cpl == 2'd0))) r[13:12] = new_e[13:12];
     if (is_32) begin
-      r[16] = allow_vm_set ? new_e[16] : 1'b0; // RF: POPF clears, IRET loads!
+      r[16] = allow_vm_set ? new_e[16] : 1'b0; // RF: POPF clears, IRET loads
       r[17] = (allow_vm_set && pe && !vm && (cpl == 2'd0)) ? new_e[17] : old_e[17];
       r[18] = new_e[18]; // AC
       r[21] = new_e[21]; // ID
@@ -845,7 +841,7 @@ module sys_unit #(
   endfunction
 
   // --------------------------------------------------------------------------
-  // Main Sequential FSM
+  // The State Machine
   // --------------------------------------------------------------------------
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -868,7 +864,7 @@ module sys_unit #(
       nmi_latched_q  <= 1'b0;
       nmi_prev_q     <= 1'b0;
       hlt_sleep_q    <= 1'b0;
-      // Default reset segment caches (80386 Real Mode; overridden by init_we or !sys_mode!)
+      // Segment registers after a reset (real mode)
       sd_q           <= 6'h3F;
       seg_q[SEG_CS]  <= '{sel: 16'hF000, base: 32'hFFFF_0000, limit_raw: 20'h0FFFF,
                           flags: make_seg_flags(4'hB, 1'b1, 2'd0, 1'b1, 1'b0, 1'b0, 1'b1)};
@@ -1022,7 +1018,7 @@ module sys_unit #(
         if (seg_ci_idx == SEG_SS) int_shadow_q <= 2'd1;    // no interrupt before the instruction behind MOV / POP SS has retired
       end
 
-      // Optional 1-cycle state injection (86Box JSON harness / snapshot load)
+      // State injection (test bench, snapshot)
       if (init_we) begin
         cr0_q        <= init_cr0 | 32'h0000_0010;
         cr3_q        <= init_cr3;
@@ -1043,7 +1039,7 @@ module sys_unit #(
         to_v86_q     <= 1'b0;
         st_q         <= S_IDLE;
         tl_v         <= '0;
-        // Also propagate SPAZO/CF/DF into ooo_backend PRFs!
+        // The flags go into the registers of the back end
         wb_flg_we    <= 1'b1;
         wb_cf_we     <= 1'b1;
         wb_flg_data  <= {init_eflags[11], init_eflags[7], init_eflags[6],
@@ -1053,7 +1049,7 @@ module sys_unit #(
       end else begin
         case (st_q)
           // ==================================================================
-          // S_IDLE: Wait for ROB-head system op, exception, or external INTR
+          // S_IDLE: wait for a request
           // ==================================================================
           S_IDLE: begin
             if (req_valid) begin
@@ -1066,7 +1062,7 @@ module sys_unit #(
               v2_q           <= req_v2;
               imm_q          <= req_imm;
               pc_q           <= req_pc;
-              save_eip_q     <= req_pc; // C13: default fault EIP for all ops (cuts 35+ CE terms!)
+              save_eip_q     <= req_pc; // the address of a fault, unless something else is set later
               next_pc_q      <= req_next_pc;
               treg_q         <= req_imm[8:6];
               aux_sel_q      <= req_imm[11:9];
@@ -1123,7 +1119,7 @@ module sys_unit #(
                   st_q     <= S_INTA;
                 end
               end else begin
-                // Clear 1-insn interrupt shadow on any normal system instruction unless STI/MOV SS sets it
+                // A system instruction ends the time without interrupts, unless it is STI or a load of SS
                 int_shadow_q <= 2'd0;
                 st_q         <= S_DISPATCH;
               end
@@ -1133,7 +1129,7 @@ module sys_unit #(
           end
 
           // ==================================================================
-          // S_DISPATCH: Decode & Execute System Sub-Operation
+          // S_DISPATCH: the operation
           // ==================================================================
           S_DISPATCH: begin
             case (op_q)
@@ -1146,7 +1142,7 @@ module sys_unit #(
                   st_q <= S_VEC_START;
                 end else begin
                   eflags_q[9] <= (op_q == SYS_STI);
-                  // STI is non-flushing (retires via ret_q[0] -> 1st pulse 2->1, next insn -> 1->0!)
+                  // (STI does not flush: its own retirement counts 2 -> 1, that of the next instruction 1 -> 0)
                   if (op_q == SYS_STI) int_shadow_q <= 2'd2;
                   st_q <= S_FINISH;
                 end
@@ -1177,7 +1173,7 @@ module sys_unit #(
                   last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else if (is_mem_q) begin
-                  // v6.4 Zero-Flush POPF/POPFD (!vm_mode): value already popped into v1_q & ESP updated OoO!
+                  // Not in V86 mode: the value has been popped by the micro-ops before (v1_q), ESP is changed already
                   logic [31:0] ne;
                   logic        df_chg;
                   ne     = mask_eflags_update(cur_eflags, v1_q, op32_q, pe_w, vm_w, cpl_q, iopl_w, 1'b0);
@@ -1190,7 +1186,7 @@ module sys_unit #(
                     wb_flg_data <= {ne[11], ne[7], ne[6], ne[4], ne[2], ne[0]};
                     wb_df_we    <= 1'b1;
                     wb_df_data  <= ne[10];
-                    fin_redir_q <= 1'b1; // DF-dependent string uops are never cached in the UC
+                    fin_redir_q <= 1'b1; // string micro-ops depend on DF and are not in the micro-op cache: a redirect is enough
                   end
                   st_q <= S_FINISH;
                 end else begin
@@ -1313,7 +1309,7 @@ module sys_unit #(
                   last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
-                  cr0_q[3:0]  <= {v1_q[3:1], cr0_q[0] | v1_q[0]}; // LMSW cannot clear PE!
+                  cr0_q[3:0]  <= {v1_q[3:1], cr0_q[0] | v1_q[0]}; // LMSW cannot clear PE
                   fin_inval_q <= 1'b1;
                   fin_bpu_q   <= v1_q[0] && !cr0_q[0];
                   fin_redir_q <= 1'b1;
@@ -1469,7 +1465,7 @@ module sys_unit #(
                   last_fvec_q <= EXC_UD; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else if (v1_q[15:2] == 14'd0) begin
-                  // Null selector -> ZF=0, no fault!
+                  // Null selector -> ZF=0, no fault
                   wb_flg_we   <= 1'b1;
                   wb_flg_data <= {arch_spazo_cf[5:4], 1'b0, arch_spazo_cf[2:0]};
                   st_q        <= S_FINISH;
@@ -1592,7 +1588,7 @@ module sys_unit #(
                   last_fvec_q <= EXC_UD; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else if (!pe_w || vm_w) begin
-                  // Real / V86 Mode: update selector & base = sel<<4 (preserve RM limit/flags!)
+                  // Real / V86 Mode: update selector & base = sel<<4 (preserve RM limit/flags)
                   sw_we[aux_sel_q] = 1'b1; sw_rm = 1'b1; sw_sel = sel;
                   sd_q[aux_sel_q]       <= 1'b1;
                   if (aux_sel_q == SEG_SS) begin int_shadow_q <= 2'd1; ss_ld_q <= 1'b1; end
@@ -1708,10 +1704,10 @@ module sys_unit #(
               // ---- INT n / INT3 / INTO ----
               SYS_INT_SW, SYS_INTO_CHK: begin
                 if ((op_q == SYS_INTO_CHK) && !arch_spazo_cf[5]) begin
-                  // OF == 0 -> INTO is a NOP!
+                  // OF == 0 -> INTO is a NOP
                   st_q <= S_FINISH;
                 end else if (vm_w && (iopl_w < 2'd3) && (op_q == SYS_INT_SW) && !imm_q[15]) begin
-                  // V86 with IOPL < 3 on INT imm8 (CD ib) -> #GP(0); INT3 (CC, imm[15]=1) & INTO skip IOPL check!
+                  // V86 with IOPL < 3: #GP(0) for INT imm8 (CD ib), not for INT3 (CC, imm[15]=1) and INTO
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
                   last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
@@ -1726,9 +1722,9 @@ module sys_unit #(
                 end
               end
 
-              // ---- BOUND r, m16&16 / m32&32 (v1=reg, v2=lo_bound? Actually v1=EA -> read bounds!) ----
+              // ---- BOUND r, m16&16 / m32&32 (treg = register, v1 / v2 = bounds, loaded by micro-ops before) ----
               SYS_BOUND_CHK: begin
-                // Check signed reg (arch_gpr[treg_q]) against [v1, v2] loaded by decoder!
+                // Check signed reg (arch_gpr[treg_q]) against [v1, v2] loaded by decoder
                 logic signed [31:0] idx_s, lo_s, hi_s;
                 idx_s = op32_q ? $signed(arch_gpr[treg_q]) : {{16{arch_gpr[treg_q][15]}}, arch_gpr[treg_q][15:0]};
                 lo_s  = op32_q ? $signed(v1_q)             : {{16{v1_q[15]}}, v1_q[15:0]};
@@ -1759,10 +1755,10 @@ module sys_unit #(
                 end
               end
 
-              // ---- Port IN / OUT / IO_CHK (with IOPL + TSS IOPB!) ----
+              // ---- IN / OUT (IOPL, I/O permission bitmap) ----
               SYS_IN_OP, SYS_OUT_OP, SYS_IO_CHK, SYS_REP_IO: begin
                 if (pe_w && (vm_w || (cpl_q > iopl_w))) begin
-                  // Check TSS I/O Permission Bitmap!
+                  // Check TSS I/O Permission Bitmap
                   if (!tr_q.flags[8] || !tr_q.flags[15] || (seg_byte_limit(tr_q) < 32'h67)) begin
                     vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                     in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
@@ -1818,7 +1814,7 @@ module sys_unit #(
                 end
               end
 
-              // ---- FSTENV / FLDENV / FSAVE / FRSTOR (Win98 VMM lazy x87 context!), FBLD / FBSTP, MOVQ mm, mm from a register that holds an x87 number ----
+              // ---- FSTENV / FLDENV / FSAVE / FRSTOR, FBLD / FBSTP, MOVQ mm, mm from a register that holds an x87 number ----
               SYS_FSTENV, SYS_FLDENV, SYS_FSAVE, SYS_FRSTOR, SYS_FBLD, SYS_FBSTP, SYS_MMX_CPY: begin
                 if (cr0_q[3] || cr0_q[2]) begin
                   vec_num_q <= {3'd0, EXC_NM}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
@@ -1832,7 +1828,7 @@ module sys_unit #(
                 end
               end
 
-              // ---- AAM imm8 (8-cycle restoring division: AH = AL / imm8, AL = AL % imm8) ----
+              // ---- AAM imm8: AH = AL / imm8, AL = AL % imm8 ----
               SYS_AAM: begin
                 if (imm16_q[7:0] == 8'd0) begin
                   vec_num_q <= {3'd0, EXC_DE}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
@@ -1894,7 +1890,7 @@ module sys_unit #(
                 end
               end
 
-              // ---- ENTER alloc16, nest>=2 (runs in sys_unit -> zero sq_xpage deadlock!) ----
+              // ---- ENTER alloc16, nest>=2 (here, because as micro-ops a push across a page and a younger load of the display could wait for each other) ----
               SYS_ENTER: begin
                 stk_seg_q   <= seg_out[SEG_SS];
                 stk_sp_q    <= cur_esp_q;
@@ -1912,7 +1908,7 @@ module sys_unit #(
           end
 
           // ==================================================================
-          // Shared Linear Memory Access Subroutine (handles unaligned 1/2/4B + Paging!)
+          // Memory Access (1, 2 or 4 bytes, 8 for pairs; any alignment, paging)
           // ==================================================================
           S_MEM_GO: begin
             seg_chk_done_q <= 1'b0;
@@ -1975,7 +1971,7 @@ module sys_unit #(
               mmu_sys_req  <= 1'b0;
               m_lo_paddr_q <= mmu_sys_paddr;
               if (m_wr_q && m_cross_c && (m_addr_q[11:2] == 10'h3FF)) begin
-                // Atomic cross-page write: verify high page BEFORE touching low page!
+                // A write across two pages: look at the second page before the first one is changed
                 mmu_sys_req   <= 1'b1;
                 mmu_sys_vaddr <= {m_addr_q[31:2] + 30'd1, 2'b00};
                 mmu_sys_wr    <= 1'b1;
@@ -2063,7 +2059,7 @@ module sys_unit #(
               mem_be    <= m_hi_be_c;
               st_q      <= S_MEM_HI_WAIT;
             end else if (m_wr_q) begin
-              // High page already pre-translated atomically!
+              // (the second page has been translated already)
               mem_req   <= 1'b1;
               mem_wr    <= 1'b1;
               mem_addr  <= {m_hi_paddr_q[31:2], 2'b00};
@@ -2118,7 +2114,7 @@ module sys_unit #(
           end
 
           // ==================================================================
-          // Shared GDT / LDT / IDT 8-Byte Descriptor Fetch Subroutine
+          // Descriptor Fetch (8 bytes from GDT / LDT / IDT)
           // ==================================================================
           S_DESC_LO: begin
             logic [31:0] idx_b, tbase, tlim;
@@ -2178,7 +2174,7 @@ module sys_unit #(
           end
 
           S_DESC_ACC_WB: begin
-            // Writeback Accessed bit (hi[8] = 1) to descriptor byte +5
+            // Set the A bit (hi[8]) in byte 5 of the descriptor
             m_wr_q    <= 1'b1;
             m_addr_q  <= d_addr_q + 32'd5;
             m_wdata_q <= {24'd0, d_hi_q[15:8] | 8'h01};
@@ -2189,15 +2185,15 @@ module sys_unit #(
           end
 
           // ==================================================================
-          // Shared Stack Push / Pop Subroutines (handles SS.B 16b/32b + #SS!)
+          // Push / Pop (SS.B, limit -> #SS)
           // ==================================================================
           S_PUSH_WAIT: begin
             logic [31:0] sz, nsp, eff_sp;
             sz        = (stk2_q && pair_push_q) ? (stk_is32_q ? 32'd8 : 32'd4) : (stk_is32_q ? 32'd4 : 32'd2);
             nsp       = stk_seg_q.flags[7] ? (stk_sp_q - sz) : {stk_sp_q[31:16], stk_sp_q[15:0] - sz[15:0]};
             eff_sp    = stk_seg_q.flags[7] ? nsp : {16'd0, nsp[15:0]};
-            // When pushing to Ring-0 TSS SS0 from V86 (cross_priv_q==1), check SS0 under PM rules (!vm)!
-            // The limit check is registered this cycle and evaluated in S_MEM_GO (0 extra cycles).
+            // (a push onto the stack of ring 0 from V86 mode follows the rules of protected mode)
+            // The limit check is registered in this clock and looked at in S_MEM_GO
             m_wdata_q      <= !(stk2_q && pair_push_q) ? stk_val_q : stk_is32_q ? stk_val2_q : {stk_val_q[15:0], stk_val2_q[15:0]};
             m_wdhi_q       <= stk_val_q;
             m_pair_q       <= stk2_q && pair_push_q && stk_is32_q;
@@ -2233,10 +2229,10 @@ module sys_unit #(
           end
 
           // ==================================================================
-          // Segment Load Validation (MOV Sreg / POP Sreg / LES / LDS / LSS / LFS / LGS)
+          // Checks of a Segment Load (MOV Sreg / POP Sreg / LES / LDS / LSS / LFS / LGS)
           // ==================================================================
           S_POP_SEG_GOT: begin
-            // m_rdata_q holds popped selector; keep cur_esp_q unchanged until validated!
+            // m_rdata_q holds the popped selector; ESP changes only when it is valid
             logic [15:0] sel;
             sel       = m_rdata_q[15:0];
             new_esp_q <= stk_sp_q;
@@ -2357,7 +2353,7 @@ module sys_unit #(
             wb_df_we    <= 1'b1;
             wb_df_data  <= ne[10];
             cur_esp_q   <= stk_sp_q;
-            fin_redir_q <= (ne[10] != arch_df); // flush if DF changed!
+            fin_redir_q <= (ne[10] != arch_df); // flush if DF changed
             st_q        <= S_WRITE_ESP;
           end
 
@@ -2432,7 +2428,7 @@ module sys_unit #(
               last_fvec_q <= EXC_NP; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else begin
-              // Mark TSS busy (bit 9 = 1 -> type 1->3, 9->11) in GDT and load TR cache!
+              // Mark the TSS busy in the GDT (bit 9: type 1 -> 3, 9 -> 11) and load TR
               tr_q <= unpack_desc(d_sel_q, d_lo_q, hi | 32'h0000_0200);
               m_wr_q    <= 1'b1;
               m_addr_q  <= d_addr_q + 32'd5;
@@ -2465,7 +2461,7 @@ module sys_unit #(
             case (op_q)
               SYS_LAR: begin
                 ok    = priv_ok && (s_bit || (tp inside {4'd1, 4'd2, 4'd3, 4'd4, 4'd5, 4'd9, 4'd11, 4'd12}));
-                // Matches real 386/486/Pentium silicon & 86Box LAR.json (bits 19:16 pass through from hi)
+                // (bits 19:16 of the descriptor come through, like on the 386 and later)
                 res_v = op32_q ? (hi & 32'h00FF_FF00) : {arch_gpr[treg_q][31:16], hi[15:8], 8'd0};
               end
               SYS_LSL: begin
@@ -2493,7 +2489,7 @@ module sys_unit #(
 
           S_ARPL_MEM_RD: begin
             if (m_rdata_q[1:0] < v2_q[1:0]) begin
-              // Defer ZF=1 commit to S_ARPL_MEM_WR so a write #PF leaves EFLAGS untouched!
+              // ZF is set in S_ARPL_MEM_WR, so that a page fault of the write leaves the flags alone
               m_wr_q      <= 1'b1;
               m_wdata_q   <= {16'd0, m_rdata_q[15:2], v2_q[1:0]};
               m_size_q    <= 3'd2;
@@ -2511,7 +2507,7 @@ module sys_unit #(
             st_q        <= S_FINISH;
           end
 
-          // ---- CPUID (4 cycles writing EAX, EBX, ECX, EDX) ----
+          // ---- CPUID (4 clocks: EAX, EBX, EDX, ECX) ----
           S_CPUID_SEQ: begin
             logic [31:0] leaf;
             leaf = cpuid_leaf_q;
@@ -2587,7 +2583,7 @@ module sys_unit #(
             lin0 = seg_q[mseg_q].base + ea;
             if ((gdt_lo_tmp_q == arch_gpr[0]) && (m_rdata_q == arch_gpr[2])) begin
               if (pg_w && (lin0[11:0] >= 12'hFF9)) begin
-                // Cross-page 8-byte atomic write: verify BOTH pages writable before touching page 0!
+                // Across two pages: both must be writable before the first one is changed
                 mmu_sys_req   <= 1'b1;
                 mmu_sys_vaddr <= lin0;
                 mmu_sys_wr    <= 1'b1;
@@ -2665,7 +2661,7 @@ module sys_unit #(
             end
           end
 
-          // ---- ENTER alloc16, nest>=2 Sequencer ----
+          // ---- ENTER alloc16, nest>=2 ----
           S_ENTER_SEQ: begin
             case (seq_step_q)
               5'd0: begin
@@ -2813,7 +2809,7 @@ module sys_unit #(
                 end
               end
             end else if (!s_bit && ((tp == 4'd4) || (tp == 4'd12))) begin
-              // 16-bit (4) or 32-bit (12) Call Gate!
+              // 16-bit (4) or 32-bit (12) Call Gate
               if ((cpl_q > dpl) || (rpl > dpl)) begin
                 vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= err_s; push_err_q <= 1'b1;
                 in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
@@ -2865,7 +2861,7 @@ module sys_unit #(
             dpl   = hi[14:13];
             p_bit = hi[15];
             err_s = d_sel_q & 16'hFFFC;
-            // JMP through call gate: non-conf requires dpl == cpl; CALL: requires dpl <= cpl!
+            // JMP through call gate: non-conf requires dpl == cpl; CALL: requires dpl <= cpl
             if (!s_bit || !tp[3] || (dpl > cpl_q) || (!is_far_call_q && !tp[2] && (dpl != cpl_q))) begin
               vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
@@ -2893,7 +2889,7 @@ module sys_unit #(
                 push_err_q   <= 1'b0;
                 save_eip_q   <= next_pc_q;
                 if (do_xpriv) begin
-                  // Need inner-ring stack from TSS!
+                  // Need inner-ring stack from TSS
                   logic [31:0] esp_off, ss_off;
                   esp_off = tr_q.flags[15] ? (32'd4 + {27'd0, target_cpl, 3'b000})
                                            : (32'd2 + {28'd0, target_cpl, 2'b00});
@@ -2919,7 +2915,7 @@ module sys_unit #(
             end
           end
 
-          // ---- Read TSS ESP_n & SS_n (shared by Cross-Priv Call Gate & INT/EXC!) ----
+          // ---- ESP_n and SS_n from the TSS (call gate and interrupt to an inner ring) ----
           S_FAR_TSS_GO: begin
             m_wr_q    <= 1'b0;
             m_addr_q  <= tss_esp_addr_q;
@@ -2992,14 +2988,14 @@ module sys_unit #(
               stk_seg_q   <= unpack_desc(d_sel_q, d_lo_q, hi | 32'h0000_0100);
               stk_sp_q    <= new_esp_q;
               param_idx_q <= gate_pcnt_q;
-              // Start push sequence: 0=GS(v86), 4=old_SS(xpriv)
+              // First push: 0 = GS (from V86), 4 = old SS (other ring)
               seq_step_q  <= from_v86_q ? 5'd0 : 5'd4;
               if (!hi[8]) begin desc_ret_q <= S_FAR_PUSH_SEQ; st_q <= S_DESC_ACC_WB; end
               else        st_q <= S_FAR_PUSH_SEQ;
             end
           end
 
-          // ---- Unified Push Sequencer (CALL FAR / CALL GATE / INT / EXC!) ----
+          // ---- Pushes of CALL FAR / call gate / INT / exceptions ----
           // Steps: 0=GS+FS, 2=DS+ES (v86 only); 4=old SS+ESP (cross-priv only); 6=copy gate params (CALL GATE only);
           //        7=EFLAGS+CS (INT/EXC only); 8=CS+EIP (calls); 9=EIP (+error code); 10=error code; 11=commit
           S_FAR_PUSH_SEQ: begin
@@ -3059,7 +3055,7 @@ module sys_unit #(
                 seq_step_q <= 5'd11;
                 st_q       <= S_PUSH_WAIT;
               end
-              default: begin // 11: Commit CS, SS, ESP, EFLAGS, CPL & jump!
+              default: begin // 11: CS, SS, ESP, EFLAGS, CPL change, jump
                 sc_cand = 1'b1;
                 sd_q[SEG_CS]  <= 1'b1;
                 if (cross_priv_q) begin
@@ -3067,13 +3063,13 @@ module sys_unit #(
                   sd_q[SEG_SS]  <= 1'b1;
                   cpl_q         <= new_cpl_q;
                   if (from_v86_q) begin
-                    // Nullify DS/ES/FS/GS on V86 -> Ring 0 transition!
+                    // From V86 mode to ring 0: DS, ES, FS, GS become null
                     sw_zero[SEG_DS] = 1'b1; sw_zero[SEG_ES] = 1'b1; sw_zero[SEG_FS] = 1'b1; sw_zero[SEG_GS] = 1'b1;
                     sd_q[SEG_ES] <= 1'b1; sd_q[SEG_DS] <= 1'b1; sd_q[SEG_FS] <= 1'b1; sd_q[SEG_GS] <= 1'b1;
                   end
                 end
                 if (in_fault_q || (!is_far_call_q && (op_q != SYS_FAR_JMP))) begin
-                  // Interrupt / Exception EFLAGS updates: clear VM, TF, NT, RF (+ IF for Int Gate / RM!)
+                  // INT, exception: clear VM, TF, NT, RF (and IF with an interrupt gate or in real mode)
                   eflags_q[17] <= 1'b0; // VM
                   eflags_q[16] <= 1'b0; // RF
                   eflags_q[14] <= 1'b0; // NT
@@ -3082,7 +3078,7 @@ module sys_unit #(
                 end
                 fin_eip_q   <= tgt_eip_q;
                 fin_redir_q <= 1'b1;
-            // UC, FTB & RAS are kept: uc_ctx selects the generation that belongs to the new CS/SS/mode
+            // (the micro-op cache, FTB and return stack stay: uc_ctx finds the number of the new context)
                 if (in_fault_q || is_far_call_q || (op_q != SYS_FAR_JMP)) begin
                   cur_esp_q <= stk_sp_q;
                   st_q      <= S_WRITE_ESP;
@@ -3123,7 +3119,7 @@ module sys_unit #(
                   seq_step_q <= 5'd2;
                   st_q       <= S_POP_WAIT;
                 end else begin
-                  // Apply RETF imm16 to current stack before privilege check
+                  // RETF imm16: applied to this stack before the privilege check
                   logic [31:0] sp_adj;
                   sp_adj   = stk_seg_q.flags[7] ? (stk_sp_q + {16'd0, imm16_q})
                                                 : {stk_sp_q[31:16], stk_sp_q[15:0] + imm16_q};
@@ -3164,9 +3160,9 @@ module sys_unit #(
                   fin_redir_q        <= 1'b1;
                   st_q               <= S_WRITE_ESP;
                 end else if (op32_q && m_rdata_q[17] && (cpl_q == 2'd0)) begin
-                  // Return from Ring 0 Protected Mode -> Virtual-8086 Mode!
+                  // IRET from ring 0 to V86 mode
                   to_v86_q   <= 1'b1;
-                  seq_step_q <= 5'd3; // pop v_esp, v_ss, v_es, v_ds, v_fs, v_gs!
+                  seq_step_q <= 5'd3; // pop v_esp, v_ss, v_es, v_ds, v_fs, v_gs
                   stk2_q     <= 1'b1;
                   st_q       <= S_POP_WAIT;
                 end else begin
@@ -3213,7 +3209,7 @@ module sys_unit #(
                 if (m_got2_q) begin m_rdata_q <= m_rdata2_q; m_got2_q <= 1'b0; end
                 else          st_q <= S_POP_WAIT;
               end
-              default: begin // 8: popped GS -> Enter V86 Mode (x86 SDM: #GP(0) if tempEIP > 0xFFFF!)
+              default: begin // 8: GS popped -> enter V86 mode (#GP(0) if EIP > 0xFFFF)
                 if (tgt_eip_q[31:16] != 16'd0) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
@@ -3277,14 +3273,14 @@ module sys_unit #(
                 cand_cs_q <= cs_d;
                 new_cpl_q <= rpl;
                 if (rpl > cpl_q) begin
-                  // Outer-privilege return -> pop outer ESP & SS!
+                  // Outer-privilege return -> pop outer ESP & SS
                   seq_step_q <= 5'd3;
                   stk2_q     <= 1'b1;
                   stk_ret_q  <= S_RETF_POP_SEQ;
                   if (!hi[8]) begin desc_ret_q <= S_POP_WAIT; st_q <= S_DESC_ACC_WB; end
                   else        st_q <= S_POP_WAIT;
                 end else begin
-                  // Same-privilege return: defer architectural commit until optional Accessed WB completes!
+                  // Same ring: everything changes together, behind the write of the A bit
                   cross_priv_q <= 1'b0;
                   if (!hi[8]) begin desc_ret_q <= S_RETF_FIN; st_q <= S_DESC_ACC_WB; end
                   else        st_q <= S_RETF_FIN;
@@ -3345,7 +3341,7 @@ module sys_unit #(
               sw_we[SEG_SS] = 1'b1; sw_cand = 1'b1;
               sd_q          <= 6'h3F;
               cpl_q         <= new_cpl_q;
-              // Nullify ES/DS/FS/GS if non-conforming and DPL < new_cpl!
+              // Nullify ES/DS/FS/GS if non-conforming and DPL < new_cpl
               for (int s = 0; s < 6; s++) begin
                 if ((3'(s) != SEG_CS) && (3'(s) != SEG_SS)) begin
                   logic is_conf;
@@ -3354,7 +3350,7 @@ module sys_unit #(
                     sw_zero[s] = 1'b1;
                 end
               end
-              // 16-bit outer RETF/IRET to 16-bit SS (B=0) preserves ESP[31:16]!
+              // 16-bit RETF / IRET to a 16-bit SS (B=0) in an outer ring keeps ESP[31:16]
               outer_esp = (!op32_q && !cand_ss_q.flags[7]) ? {cur_esp_q[31:16], new_esp_q[15:0]} : new_esp_q;
               cur_esp_q <= is_iret_q ? outer_esp :
                            cand_ss_q.flags[7] ? (outer_esp + {16'd0, imm16_q})
@@ -3364,12 +3360,12 @@ module sys_unit #(
             end
             fin_eip_q   <= tgt_eip_q;
             fin_redir_q <= 1'b1;
-            // UC, FTB & RAS are kept: uc_ctx selects the generation that belongs to the new CS/SS/mode
+            // (the micro-op cache, FTB and return stack stay: uc_ctx finds the number of the new context)
             st_q        <= S_WRITE_ESP;
           end
 
           // ==================================================================
-          // Exception / Software INT / External Interrupt Vectoring Engine
+          // Exceptions, Software Interrupts, External Interrupts
           // ==================================================================
           S_VEC_START: begin
 `ifdef TRACE_PM_EXC
@@ -3389,12 +3385,12 @@ module sys_unit #(
             old_cs_sel_q  <= seg_q[SEG_CS].sel;
             old_ss_sel_q  <= seg_q[SEG_SS].sel;
             if (in_fault_q) begin
-              // Any hardware exception delivery is NOT a software INT — MUST clear is_sw_int_q
-              // so CPL=3 IDT[vec] DPL=0 handlers (#GP/#PF/#SS/#TS) are never falsely rejected into #DF!
+              // An exception is not a software interrupt: is_sw_int_q must be 0, or a handler
+              // whose gate has DPL 0 would be refused for a program of ring 3 and end in #DF
               is_sw_int_q <= 1'b0;
-              save_eip_q  <= pc_q; // C13: single centralized fault EIP capture!
+              save_eip_q  <= pc_q; // address of the faulting instruction
               if (fault_cnt_q == 2'd2) begin
-                // Triple fault -> halt cleanly!
+                // Triple fault: halt
                 fin_halt_q <= 1'b1;
                 st_q       <= S_FINISH;
               end else if (fault_cnt_q == 2'd1) begin
@@ -3438,7 +3434,7 @@ module sys_unit #(
                 mem_ret_q <= S_VEC_RM_LO; st_q <= S_MEM_GO;
               end
             end else begin
-              // Protected Mode / V86 Mode 8-byte IDT Gate lookup!
+              // Protected Mode / V86 Mode 8-byte IDT Gate lookup
               d_is_idt_q  <= 1'b1;
               d_flt_vec_q <= EXC_GP;
               d_ext_bit_q <= vec_ext_q || !is_sw_int_q;
@@ -3452,7 +3448,7 @@ module sys_unit #(
             tgt_eip_q     <= {16'd0, m_rdata_q[15:0]};
             cand_cs_q     <= mk_rm_seg(m_rdata_q[31:16], 1'b1, 1'b0);
             gate_is32_q   <= 1'b0;
-            gate_is_int_q <= 1'b1; // Real Mode clears IF & TF!
+            gate_is_int_q <= 1'b1; // Real Mode clears IF & TF
             cross_priv_q  <= 1'b0;
             from_v86_q    <= 1'b0;
             push_err_q    <= 1'b0;
@@ -3577,7 +3573,7 @@ module sys_unit #(
           end
 
           // ==================================================================
-          // Port I/O & TSS IOPB Enforcement
+          // Ports and I/O Permission Bitmap
           // ==================================================================
           S_IO_IOPB_BASE: begin
             logic [31:0] byte_off;
@@ -3748,7 +3744,7 @@ module sys_unit #(
           end
 
           // ==================================================================
-          // Wakeable HLT (in sys_mode)
+          // HLT
           // ==================================================================
           S_HLT_WAIT: begin
             if (nmi_latched_q || (ext_intr && if_w)) begin
@@ -3772,7 +3768,7 @@ module sys_unit #(
           end
 
           // ==================================================================
-          // S_INTA: Capture ext_intr_vec on the exact posedge u_pic sees ext_inta==1
+          // S_INTA: ext_intr_vec in the clock in which the interrupt controller sees ext_inta = 1
           // ==================================================================
           S_INTA: begin
             vec_num_q <= ext_intr_vec;
@@ -3793,7 +3789,7 @@ module sys_unit #(
             total_sz = is_save ? (op32_q ? 32'd108 : 32'd94) : (op32_q ? 32'd28 : 32'd14);
             end_ea   = ea + total_sz - 32'd1;
             if (seq_step_q == 5'd0) begin
-              // Check segment limits over [ea .. ea + total_sz - 1] (incl. 32-bit wraparound) via shared checker
+              // Segment limits for all of [ea .. ea + total_sz - 1], also around 4 GB
               if (!seg_chk_done_q) begin
                 seg_chk_done_q <= 1'b1;
               end else begin
@@ -3834,16 +3830,15 @@ module sys_unit #(
                 st_q <= S_FINISH;
               end
             end else begin
-              // FLDENV / FRSTOR: atomic across 4 KiB page boundary!
-              // Step 1 reads FPCW (saves in d_lo_q without mutating x87); if end_ea lies on
-              // the next 4 KiB page, Step 3 probes Page 1 BEFORE committing FPCW/FPSW/ST(0..7)!
+              // FLDENV / FRSTOR change everything or nothing: step 1 reads the control word into d_lo_q; if the operand reaches into
+              // the next page, step 3 looks at that page before the x87 state is changed
               logic [31:0] start_lin, end_lin;
               start_lin = seg_q[mseg_q].base + ea;
               end_lin   = seg_q[mseg_q].base + end_ea;
               if (seq_step_q == 5'd1) begin
                 d_lo_q[15:0] <= m_rdata_q[15:0];
                 if (start_lin[31:12] != end_lin[31:12]) begin
-                  // Probe first byte of Page 1 before modifying any x87 state
+                  // First byte of the second page
                   m_wr_q     <= 1'b0;
                   m_addr_q   <= {end_lin[31:12], 12'h000};
                   m_size_q   <= 3'd1;
@@ -3861,7 +3856,7 @@ module sys_unit #(
                   st_q         <= S_MEM_GO;
                 end
               end else if (seq_step_q == 5'd3) begin
-                // Both Page 0 and Page 1 verified present/readable -> safe to commit FPCW & continue!
+                // Both pages can be read: now the control word may change
                 wb_fpcw_we   <= 1'b1;
                 wb_fpcw_data <= d_lo_q[15:0];
                 m_wr_q       <= 1'b0;
@@ -3921,7 +3916,7 @@ module sys_unit #(
             chunk_off = (freg_chunk_q == 2'd0) ? 32'd0 : (freg_chunk_q == 2'd1) ? 32'd4 : 32'd8;
             if (op_q == SYS_FSAVE) begin
               if (freg_done_q) begin
-                // FSAVE performs implicit FNINIT after writing all 8x80-bit registers
+                // FSAVE ends with FNINIT
                 wb_fpcw_we   <= 1'b1;
                 wb_fpcw_data <= 16'h037F;
                 wb_fp_st_we  <= 1'b1;
@@ -4132,7 +4127,7 @@ module sys_unit #(
           end
 
           // ==================================================================
-          // Write Updated ESP & Final Completion Pulse
+          // New ESP, End of the Operation
           // ==================================================================
           S_WRITE_ESP: begin
             wb_gpr_we   <= 1'b1;

@@ -1,25 +1,20 @@
 // ============================================================================
-// mmu_tlb.sv — 100% PIPT 2-Level x86-32 Paging MMU + 16-Entry 0-Cycle Fetch I-TLB
-//              + 16-Entry Dual-Port D-TLB (w/ Pre-Added PFN+1)
-//              + 2048-Entry 4-Way BRAM L2 S-TLB (v6.2)
-// Target: Xilinx Kintex UltraScale+ XCKU5P
-// Features:
-//   - 0-cycle flat bypass when !pg_en (!sys_mode || !CR0.PG)
-//   - 16-entry 0-cycle Fetch I-TLB (64 KiB hot code reach -> keeps Uop Cache locked!)
-//   - 16-entry Dual-Port L1 D-TLB + pre-computed PFN+1 (kills post-TLB CARRY8!)
-//     + 2-entry Cross-Page Companion Latch
-//   - 2048-entry 4-way BRAM L2 S-TLB (512 sets x 4 ways, 4 RAMB36E2, 8 MiB reach!):
-//       * 1-cycle speculative Fetch I-TLB refill with ZERO pipeline drain!
-//       * 2-cycle L1 D-TLB / sys_unit refill with ZERO L1D stall!
-//       * 1-cycle generation-epoch CR3 flush + CR4.PGE Global (G) pages!
-//   - Unified single PW_COMMIT state (-2K LUTs vs 8 duplicated commit blocks!)
-//   - Coherent 2-level PTW through L1D (CR4.PSE 4M, CR0.WP, atomic A/D WB)
+// mmu_tlb.sv — paging: first-level TLBs, second-level TLB, page walker
+//   - Instruction TLB and data TLB with 128 entries each (64 sets x 2 ways, distributed RAM; the data TLB twice, for loads and for stores).
+//     Answer in the same clock; the entries also hold the page number + 1, so that no carry chain stands behind them
+//   - 2 entries for accesses that cross a page (cross_q)
+//   - Second-level TLB (S-TLB) for both: 8192 entries, 4 ways x 2048 sets in block RAM, reach 32 MB. The instruction TLB is refilled from it, and the data
+//     TLB for parked loads and stores (spec_d_*), while the pipeline goes on
+//   - A write to CR3 flushes everything in one clock (each entry has the number of its epoch); global pages survive it (CR4.PGE)
+//   - Page walker: two levels, 4 MB pages (CR4.PSE), CR0.WP, writes the A and D bits; it reads and writes the tables through the L1D
+//   - Walks start only when nothing speculative is left: data accesses at the ROB head, fetches with an empty pipeline, and the system unit
+//   - Without paging (pg_en = 0) addresses pass unchanged
 // ============================================================================
 module mmu_tlb (
   input  logic        clk,
   input  logic        rst,
 
-  // Architectural Control State
+  // Control registers
   input  logic        pg_en,          // sys_mode && cr0[31]
   input  logic        cr0_wp,         // cr0[16]
   input  logic [31:0] cr3,
@@ -27,78 +22,78 @@ module mmu_tlb (
   input  logic        cr4_pge,        // cr4[7] Global Pages
   input  logic [1:0]  cpl,
 
-  // TLB Flush / Invalidate Pulses
+  // Flushes
   output logic        itlb_chg,       // an L1 I-TLB entry was replaced or flushed (registered)
-  input  logic        flush_all,      // CR3 write (preserves G=1 pages when cr4_pge==1!)
-  input  logic        flush_global,   // init_we || CR0/CR4 write (flushes ALL incl. G=1!)
+  input  logic        flush_all,      // CR3 write (global pages stay while cr4_pge = 1)
+  input  logic        flush_global,   // init_we, CR0 or CR4 write: global pages go, too
   input  logic        invlpg_en,
   input  logic [31:0] invlpg_vaddr,
 
-  // Port 1: Fetch Fast uTLB Lookup & Non-Speculative I-TLB Miss Walk
+  // Port 1: instruction TLB; a miss that the S-TLB cannot answer walks when the pipeline is empty
   input  logic [31:0] if_vaddr,
-  output logic        if_utlb_hit,    // 1 -> if_paddr valid (0-cycle bypass when !pg_en)
+  output logic        if_utlb_hit,    // 1 -> if_paddr valid
   output logic [31:0] if_paddr,
   input  logic        if_miss_req,    // F1 wants to fetch if_vaddr and !if_utlb_hit
   input  logic        if_pipe_drained,// 1 -> all prior complete insns retired, ROB/SQ/L1D empty
-  input  logic        if_abort,       // pure-FF redirect_valid cancels in-flight CLI_IF walk
-  output logic        if_pf_pulse,    // 1-cycle pulse: non-speculative Fetch #PF
+  input  logic        if_abort,       // redirect of the fetch: the walk goes on, its result is not used
+  output logic        if_pf_pulse,    // pulse: page fault of the fetch
   output logic [31:0] if_pf_cr2,
   output logic [15:0] if_pf_err,
 
-  // Port 2 & 3: Dual-Port D-TLB Lookup (0-cycle combinational for EXM Load & Store)
+  // Ports 2 and 3: data TLB for the load and the store in the address stage (combinational)
   input  logic        d_ld_en,        // a load is in the address stage (d_ld_vaddr is stale otherwise): only for the replacement bits
   input  logic [31:0] d_ld_vaddr,
   input  logic        d_ld_cross,
-  output logic        d_ld_ok,        // 1 -> d_ld_paddr (& d_ld_pfn1 if cross) ready!
+  output logic        d_ld_ok,        // 1 -> d_ld_paddr valid (and d_ld_pfn1 if it crosses a page)
   output logic [31:0] d_ld_paddr,
   output logic [19:0] d_ld_pfn1,
-  output logic [19:0] d_ld_pfn_p1,    // pre-added PFN+1 (kills post-TLB 28b/20b CARRY8!)
+  output logic [19:0] d_ld_pfn_p1,    // page number + 1
   input  logic        a20m,           // address bit 20 is forced to 0
   output logic        d_ld_dev,       // the (masked) physical address belongs to a device: VGA window A0000h-BFFFFh or C0000000h and above
 
   input  logic        d_st_en,
   input  logic [31:0] d_st_vaddr,
   input  logic        d_st_cross,
-  output logic        d_st_ok,        // 1 -> d_st_paddr (& d_st_pfn1 if cross) ready (incl. D=1)!
+  output logic        d_st_ok,        // 1 -> d_st_paddr valid (and d_st_pfn1), page writable, D = 1
   output logic [31:0] d_st_paddr,
   output logic [19:0] d_st_pfn1,
-  output logic [19:0] d_st_pfn_p1,    // pre-added PFN+1 (kills post-TLB 32b/20b CARRY8!)
+  output logic [19:0] d_st_pfn_p1,    // page number + 1
 
-  // Port 3B: Non-Flushing 2-Cycle Speculative L2 S-TLB -> L1 D-TLB Refill (v6.3!)
-  input  logic        spec_d_req,     // 1-cycle registered launch pulse from EXM AGU
+  // Port 3B: refill of the data TLB from the S-TLB for a parked load or store
+  input  logic        spec_d_req,     // pulse
   input  logic [31:0] spec_d_vaddr,
   input  logic        spec_d_wr,
-  output logic        spec_d_done,    // 1-cycle pulse (EVERY spec_d_req gets 1 done!)
-  output logic        spec_d_hit,     // 1 with spec_d_done -> installed in L1 D-TLB!
+  output logic        spec_d_done,    // pulse, one for each spec_d_req
+  output logic        spec_d_hit,     // with spec_d_done: the entry is on its way into the data TLB
 
-  // Port 4: ROB-Head Data Walk (from u_be when EXC_TLB_WALK reaches ROB head + sys_drain_rdy)
-  input  logic        dw_req,         // 1-cycle launch pulse
+  // Port 4: page walk for the instruction at the ROB head
+  input  logic        dw_req,         // pulse
   input  logic [31:0] dw_vaddr,
   input  logic        dw_is_wr,
   input  logic        dw_is_cross,
   input  logic        ret_insn,       // an instruction retires in this clock
   output logic        dw_busy,
-  output logic        dw_done,        // 1-cycle pulse (succeeded or faulted)
-  output logic        dw_fault,       // 1 with dw_done -> #PF!
+  output logic        dw_done,        // pulse, walk finished
+  output logic        dw_fault,       // with dw_done: page fault
   output logic [31:0] dw_pf_cr2,
   output logic [15:0] dw_pf_err,
 
-  // Port 5: sys_unit Linear Memory Translation (GDT/LDT/IDT/TSS/Stack/Data)
+  // Port 5: addresses of the system unit (descriptor tables, TSS, stack, data)
   input  logic        sys_tr_req,     // held high until sys_tr_ack or sys_tr_fault
   input  logic [31:0] sys_tr_vaddr,
   input  logic        sys_tr_wr,
   input  logic        sys_tr_user,    // 0 = supervisor (GDT/LDT/IDT/TSS/ring0 stack), 1 = user
-  input  logic        sys_tr_no_alloc,// 1 = walk without evicting dtlb
+  input  logic        sys_tr_no_alloc,// 1 = the S-TLB is not written after the walk
   output logic        sys_tr_ack,     // 1-cycle pulse: sys_tr_paddr valid
   output logic [31:0] sys_tr_paddr,
   output logic        sys_tr_fault,   // 1-cycle pulse: #PF
   output logic [31:0] sys_tr_pf_cr2,
   output logic [15:0] sys_tr_pf_err,
 
-  // Coherent PTW Memory Port -> shared sys_l1d_bridge -> u_l1d
+  // Memory port of the walker (through the bridge to the L1D)
   output logic        ptw_mem_req,
   output logic        ptw_mem_wr,
-  output logic [31:0] ptw_mem_addr,   // physical address!
+  output logic [31:0] ptw_mem_addr,   // physical address
   output logic [31:0] ptw_mem_wdata,
   input  logic        ptw_mem_ack,
   input  logic [31:0] ptw_mem_rdata,
@@ -107,9 +102,8 @@ module mmu_tlb (
 );
 
   // --------------------------------------------------------------------------
-  // L1 TLBs: 64 sets x 2 ways each in LUTRAM (v7: 128 entries = 512 KiB reach, 8x the former
-  // 16-entry FF CAMs, no 16-way AND-OR trees). Valid = 4-bit epoch (1-cycle flush; 64-cycle scrub on wrap).
-  // 4 MiB pages are installed as 4 KiB splinters. Entries are written one cycle after the S-TLB/PTW result.
+  // First-level TLBs: 64 sets x 2 ways each in distributed RAM (128 entries, 512 KB). Valid = epoch of 4 bits (flush in one clock; 64 clocks of scrubbing when it wraps).
+  // 4 MB pages are entered as 4 KB pieces. Entries are written one clock after the result of the S-TLB or the walk
   // --------------------------------------------------------------------------
   localparam int L1T_BITS = 6;
   localparam int L1T_SETS = (1 << L1T_BITS);
@@ -131,12 +125,12 @@ module mmu_tlb (
   endfunction
   localparam int L1T_TW = $bits(l1t_tag_t);
   localparam int L1T_DW = $bits(l1t_dat_t);
-  // Fetch I-TLB
+  // Instruction TLB
   (* ram_style = "distributed" *) logic [L1T_TW-1:0] it_tag0 [0:L1T_SETS-1];
   (* ram_style = "distributed" *) logic [L1T_TW-1:0] it_tag1 [0:L1T_SETS-1];
   (* ram_style = "distributed" *) logic [19:0]       it_pfn0 [0:L1T_SETS-1];
   (* ram_style = "distributed" *) logic [19:0]       it_pfn1 [0:L1T_SETS-1];
-  // D-TLB: one full copy per lookup port (load, store) + a tag copy for the install-way choice
+  // Data TLB: one copy for loads, one for stores; a third copy of the tags chooses the way of a new entry
   (* ram_style = "distributed" *) logic [L1T_TW-1:0] dl_tag0 [0:L1T_SETS-1];
   (* ram_style = "distributed" *) logic [L1T_TW-1:0] dl_tag1 [0:L1T_SETS-1];
   (* ram_style = "distributed" *) logic [L1T_DW-1:0] dl_dat0 [0:L1T_SETS-1];
@@ -145,19 +139,19 @@ module mmu_tlb (
   (* ram_style = "distributed" *) logic [L1T_TW-1:0] ds_tag1 [0:L1T_SETS-1];
   (* ram_style = "distributed" *) logic [L1T_DW-1:0] ds_dat0 [0:L1T_SETS-1];
   (* ram_style = "distributed" *) logic [L1T_DW-1:0] ds_dat1 [0:L1T_SETS-1];
-  // Install-side tag copies (shared by I and D: only one install per cycle) + LRU bits
+  // Tags for choosing the way (instruction and data TLB together: one new entry a clock), and the replacement bits
   (* ram_style = "distributed" *) logic [L1T_TW-1:0] ix_tag0 [0:2*L1T_SETS-1];
   (* ram_style = "distributed" *) logic [L1T_TW-1:0] ix_tag1 [0:2*L1T_SETS-1];
   logic [L1T_SETS-1:0] it_lru_q, dt_lru_q;      // 1 -> way 1 is the victim
-  logic [3:0]          l1t_ep_q;                // current L1 TLB epoch (1..15)
+  logic [3:0]          l1t_ep_q;                // current epoch (1..15)
   logic                l1t_scrub_q;
   logic [L1T_BITS-1:0] l1t_scrub_i_q;
-  // Registered install port (S-TLB hit / PTW commit -> next cycle LUTRAM write)
+  // New entry, registered
   logic                ins_i_q, ins_d_q;
   logic                ins_dw_q;                // ... for the instruction at the ROB head
   logic [19:0]         ins_vpn_q, ins_pfn_q;
   logic                ins_u_q, ins_rw_q, ins_dty_q;
-  // 1-cycle lagged hit tracking for LRU (0 ps on the EXM / F1 paths)
+  // Hits for the replacement bits, one clock later
   logic                lh_v_q, lh_w_q, sh_v_q, sh_w_q, ih_v_q, ih_w_q;
   logic [L1T_BITS-1:0] lh_i_q, sh_i_q, ih_i_q;
 `ifdef SIMULATION
@@ -187,21 +181,21 @@ module mmu_tlb (
   logic         cross_rr_q;
 
   // --------------------------------------------------------------------------
-  // 8192-Entry 4-Way BRAM L2 Shared TLB (2048 sets x 4 ways x 37b = 8 RAMB36 + 4 RAMB18)
-  // 32 MiB continuous virtual reach + 4b epoch (1..15) + BRAM PLRU (1x RAMB18E2, -32 LUTRAMs!)
+  // Second-Level TLB (S-TLB), 8192 Entries: 2048 sets x 4 ways x 37 bits = 8 RAMB36 + 4 RAMB18, replacement order in 1 RAMB18.
+  // Reach 32 MB; valid by an epoch of 4 bits (1..15)
   // --------------------------------------------------------------------------
-  localparam int STLB_BITS = 11; // 2048 sets x 4 ways = 8192 entries (32 MiB reach!)
+  localparam int STLB_BITS = 11; // 2048 sets x 4 ways = 8192 entries
   localparam int STLB_SETS = (1 << STLB_BITS);
 
   typedef struct packed {
-    logic [3:0]  epoch;   // 4'd0=invalid, 4'd1..15=active CR3 generation
-    logic        g;       // 1=Global page (survives non-global CR3 switch)
+    logic [3:0]  epoch;   // 0 = invalid, 1..15 = number of the epoch in which it was written
+    logic        g;       // global page: survives a CR3 write
     logic [8:0]  tag;     // vpn[19:11] = vaddr[31:23]
     logic [19:0] pfn;
     logic        u;
     logic        rw;
     logic        d;
-  } stlb_entry_t; // 37 bits -> 2x RAMB36E2 + 1x RAMB18E2 per way (0 mux!)
+  } stlb_entry_t; // 37 bits
 
   (* ram_style = "block" *) logic [36:0] stlb_w0   [0:STLB_SETS-1];
   (* ram_style = "block" *) logic [36:0] stlb_w1   [0:STLB_SETS-1];
@@ -216,7 +210,7 @@ module mmu_tlb (
   wire stlb_entry_t stlb_r3_q = stlb_entry_t'(stlb_r3_raw_q);
   logic [2:0]           stlb_rplru_q;
   logic [3:0]           stlb_epoch_q;
-  logic                 stlb_has_global_q; // 1 -> at least one G=1 entry in S-TLB since last scrub
+  logic                 stlb_has_global_q; // at least one global entry has been written since the last scrub
   // One bit for every 4 MiB of the linear space: its translations came from a 4 MiB page and lie in the S-TLB as 4 KiB splinters, in up to 1024 sets. INVLPG of an
   // address there drops everything (one clock later); elsewhere only the set of the address. A bit that stays set while nothing of its 4 MiB is in the TLB does no harm,
   // so flushes leave the bits alone. (One flag for the whole TLB, cleared by the scrub, made every INVLPG a full flush, and with global pages one scrub started the next.)
@@ -266,7 +260,7 @@ module mmu_tlb (
   wire is_cpl3 = (cpl == 2'd3);
 
   // --------------------------------------------------------------------------
-  // 1. Fetch I-TLB lookup (combinational: 1 LUTRAM read + 19-bit tag compare + 2:1 way mux)
+  // 1. Instruction TLB (combinational)
   // --------------------------------------------------------------------------
   wire l1t_tag_t it_t0 = l1t_tag_t'(it_tag0[if_vaddr[12 +: L1T_BITS]]);
   wire l1t_tag_t it_t1 = l1t_tag_t'(it_tag1[if_vaddr[12 +: L1T_BITS]]);
@@ -276,7 +270,7 @@ module mmu_tlb (
   assign if_paddr    = !pg_en ? if_vaddr
                               : {if_h1 ? it_pfn1[if_vaddr[12 +: L1T_BITS]] : it_pfn0[if_vaddr[12 +: L1T_BITS]], if_vaddr[11:0]};
 
-  // Speculative 1-cycle registered S-TLB probe & registered Fetch-Miss pipeline (kills Path #5 u_l1i/u_bpu->u_mmu!)
+  // A miss is registered, then the S-TLB is asked
   logic        if_chk_v_q;
   logic [31:0] if_chk_va_q;
   logic        if_mreq_q, if_drn_q;
@@ -284,8 +278,8 @@ module mmu_tlb (
   logic [31:0] stlb_va_w;
 
   // --------------------------------------------------------------------------
-  // 2. Dual-Port L1 D-TLB lookup (load port + store port, each with its own LUTRAM copy)
-  //    Port 3 (sys_unit) uses the 8192-entry 4-way L2 S-TLB directly in PW_SYS_CHK.
+  // 2. Data TLB (load port and store port, each with its own copy)
+  //    The system unit does not use it, it asks the S-TLB (PW_SYS_CHK)
   // --------------------------------------------------------------------------
   logic [19:0] ld_pfn1_c, st_pfn1_c;
   logic        ld_cross_ok_c, st_cross_ok_c;
@@ -346,7 +340,7 @@ module mmu_tlb (
   assign d_st_pfn_p1 = st_pfn_p1_c;
 
   // --------------------------------------------------------------------------
-  // 3. Coherent 2-Level Page-Table Walker + Unified PW_COMMIT FSM
+  // 3. Page Walker
   // --------------------------------------------------------------------------
   typedef enum logic [3:0] {
     PW_IDLE      = 4'd0,
@@ -358,11 +352,11 @@ module mmu_tlb (
     PW_P2_PTE_RD = 4'd6,
     PW_P2_PDE_WB = 4'd7,
     PW_P2_PTE_WB = 4'd8,
-    PW_SYS_CHK   = 4'd9,  // 1-cycle registered sys_unit L1 D-TLB + L2 S-TLB check
-    PW_IF_CHK    = 4'd10, // 1-cycle registered non-speculative L1 I-TLB + L2 S-TLB check
-    PW_DW_CHK    = 4'd11, // 1-cycle L2 S-TLB check before PTW (2-cycle D-TLB hit!)
-    PW_COMMIT    = 4'd12, // Single shared L1/L2 TLB install & completion state (-2K LUTs!)
-    PW_DW_CHK_P1 = 4'd13, // 2nd-beat cross-page S-TLB check (vpn0+1 -> 0-PTW cross-page hit!)
+    PW_SYS_CHK   = 4'd9,  // system unit: answer of the S-TLB
+    PW_IF_CHK    = 4'd10, // fetch: answer of the S-TLB
+    PW_DW_CHK    = 4'd11, // data access at the ROB head: answer of the S-TLB
+    PW_COMMIT    = 4'd12, // the only state that writes the result of a walk into the TLBs
+    PW_DW_CHK_P1 = 4'd13, // ... it crosses a page: answer for the second page
     PW_DW_INS_P1 = 4'd14  // ... hit: its entry goes from registers into cross_q
   } pw_st_t;
 
@@ -380,7 +374,7 @@ module mmu_tlb (
   assign stlb_va_w = (pw_q == PW_IDLE)      ? (spec_d_chk_v_q ? spec_d_va_q : if_chk_va_q) :
                      (pw_q == PW_DW_CHK_P1) ? p1_vaddr_w : w_vaddr_q;
 
-  // S-TLB 4-Way Match Logic (8192-entry, 9b tag vaddr[31:23], 4b epoch)
+  // S-TLB: compare the four ways
   wire stlb_w0_val = !stlb_scrub_q && (stlb_r0_q.epoch != 4'd0) &&
                      ((stlb_r0_q.epoch == stlb_epoch_q) || (cr4_pge && stlb_r0_q.g));
   wire stlb_w1_val = !stlb_scrub_q && (stlb_r1_q.epoch != 4'd0) &&
@@ -409,15 +403,15 @@ module mmu_tlb (
   wire stlb_dw_ok_c     = stlb_hit_c && (!w_user_q || stlb_e_c.u) &&
                           (!w_wr_q || ((stlb_e_c.rw || (!w_user_q && !cr0_wp)) && stlb_e_c.d));
 
-  // Page 0 walked descriptors & physical addresses
+  // First page: entries read by the walk
   logic [31:0] p0_pde_pa_q, p0_pde_q;
   logic [31:0] p0_pte_pa_q, p0_pte_q;
   logic        p0_is4m_q, p0_g_q, p0_u_q, p0_rw_q, p0_d_q;
   logic [19:0] p0_pfn_q;
   logic        p0_need_pde_wb_q, p0_need_pte_wb_q;
 
-  // Page 1 (cross-page) walked descriptors & physical addresses
-  // Pre-register p1_vpn_q = dw_vaddr[31:12] + 1 in PW_IDLE -> kills 2x CARRY8 on w_vaddr_q -> stlb -> dtlb/CE (-1.14 ns!)
+  // Second page of an access that crosses.
+  // Its number is registered in PW_IDLE: the addition would stand in front of the S-TLB
   logic [19:0] p1_vpn_q;
   logic [31:0] p1_vaddr_w;
   assign p1_vaddr_w = {p1_vpn_q, 12'h000};
@@ -427,12 +421,12 @@ module mmu_tlb (
   logic [19:0] p1_pfn_q;
   logic        p1_need_pde_wb_q, p1_need_pte_wb_q;
 
-  // C5: Pure-FF dw_busy_q and mmu_hold_l1d_q (0-LUT output, cuts pw_q -> u_lsu/u_be cross-Pblock!)
+  // From flip-flops: they go to the other units
   assign dw_busy           = dw_busy_q;
   assign pmu_tlb_walk_busy = (pw_q != PW_IDLE);
   assign mmu_hold_l1d      = mmu_hold_l1d_q;
 
-  // Existing cross-page companion slot search
+  // Is there an entry for this crossing already
   logic cross_exist_c, cross_exist_i_c;
   always_comb begin
     cross_exist_c = 1'b0; cross_exist_i_c = 1'b0;
@@ -445,7 +439,7 @@ module mmu_tlb (
   end
 
   // --------------------------------------------------------------------------
-  // L1 TLB install / flush / scrub port. A same-VPN entry is replaced in place (D-bit upgrade), else LRU way.
+  // First-Level TLBs: New Entry, Flush, Scrub. An entry for the same page is replaced in place (D bit), otherwise the older way
   // --------------------------------------------------------------------------
   logic                fl4m_q;   // first 4 MiB page since the last full flush: drop 4 KiB entries it may overlap
   wire                 l1t_flush = flush_global || flush_all || invlpg_en || fl4m_q;
@@ -545,7 +539,7 @@ module mmu_tlb (
     end
   end
 
-  // Clean Single-Write-Port SDP BRAM Control for 8192-Entry 4-Way L2 S-TLB (vaddr[22:12])
+  // S-TLB: one read port, one write port
   logic [STLB_BITS-1:0] stlb_ridx_c;
   logic                 stlb_we0_c, stlb_we1_c, stlb_we2_c, stlb_we3_c, stlb_plru_we_c;
   logic [2:0]           stlb_plru_wd_c;
@@ -555,7 +549,7 @@ module mmu_tlb (
   always_comb begin
     logic [1:0] wr_way;
     wr_way = 2'd0;
-    // Read address mux (matches PW_IDLE priority so BRAM output aligns with *_CHK & spec_d!)
+    // Address for reading (the same priorities as in PW_IDLE)
     if (pw_q == PW_IDLE) begin
       if (sys_tr_req && !sys_tr_ack && !sys_tr_fault && pg_en) stlb_ridx_c = sys_tr_vaddr[22:12];
       else if (dw_req && pg_en)                                stlb_ridx_c = dw_vaddr[22:12];
@@ -567,7 +561,7 @@ module mmu_tlb (
       stlb_ridx_c = w_vaddr_q[22:12];
     end
 
-    // Write control: Scrub > INVLPG > PW_COMMIT (4M pages stored as 4K splinters) > Hit PLRU update
+    // Writing: scrub, INVLPG, result of a walk (4 MB pages as 4 KB pieces), replacement order after a hit
     stlb_we0_c     = 1'b0;
     stlb_we1_c     = 1'b0;
     stlb_we2_c     = 1'b0;
@@ -623,7 +617,7 @@ module mmu_tlb (
   wire       lp_rd  = lp_mem[invlpg_en ? invlpg_vaddr[31:22] : w_vaddr_q[31:22]];
   always_ff @(posedge clk) if (lp_set_q || inv_lp_q) lp_mem[inv_lp_q ? inv_lpa_q : w_vaddr_q[31:22]] <= !inv_lp_q;
 
-  // Free-running L1 TLB install payload: S-TLB hit entry or walked/cross page-0 registers
+  // New entry of a first-level TLB: from the S-TLB, or from the walk
   wire ins_from_p0 = (pw_q == PW_COMMIT) || (pw_q == PW_DW_INS_P1);
   always_ff @(posedge clk) begin
     ins_vpn_q <= ins_from_p0 ? w_vaddr_q[31:12] : stlb_va_w[31:12];
@@ -633,7 +627,7 @@ module mmu_tlb (
     ins_dty_q <= ins_from_p0 ? p0_d_q           : stlb_e_c.d;
   end
 
-  // Dedicated No-Reset SDP BRAM Port (8x RAMB36E2 + 4x RAMB18E2 data + 1x RAMB18E2 PLRU!)
+  // Block RAMs, without a reset
   wire [36:0] stlb_wd_raw_c = stlb_wd_c;
   always_ff @(posedge clk) begin
     if (stlb_we0_c)     stlb_w0[stlb_wi_c]   <= stlb_wd_raw_c;
@@ -707,7 +701,7 @@ module mmu_tlb (
       sys_tr_fault     <= 1'b0;  sys_tr_pf_cr2 <= 32'd0; sys_tr_pf_err <= 16'd0;
       ptw_mem_req      <= 1'b0;  ptw_mem_wr <= 1'b0; ptw_mem_addr <= 32'd0; ptw_mem_wdata <= 32'd0;
     end else begin
-      // Clear 1-cycle output pulses
+      // Pulses
       if_pf_pulse  <= 1'b0;
       spec_d_done  <= 1'b0;
       spec_d_hit   <= 1'b0;
@@ -717,7 +711,7 @@ module mmu_tlb (
       sys_tr_fault <= 1'b0;
       ptw_mem_req  <= 1'b0;
 
-      // L1 TLB install port: 1-cycle valid pulses (set below), free-running payload
+      // (set below)
       ins_i_q <= 1'b0;
       ins_d_q <= 1'b0;
       ins_dw_q <= 1'b0;
@@ -728,7 +722,7 @@ module mmu_tlb (
       inv_lpa_q <= invlpg_vaddr[31:22];
       if (!invlpg_en) lp_w_q <= lp_rd;      // (valid from the second clock of a walk on)
 
-      // Background 2048-cycle S-TLB scrub (only on reset, G-flush w/ globals, or 15th CR3 wrap!)
+      // Scrub of the S-TLB, 2048 clocks: after a reset, a flush with global entries present, or when the epoch wraps
       if (stlb_scrub_q) begin
         if (stlb_scrub_cnt_q == {STLB_BITS{1'b1}}) begin
           stlb_scrub_q      <= 1'b0;
@@ -740,7 +734,7 @@ module mmu_tlb (
         end
       end
 
-      // Global or CR3 TLB Flush
+      // Flush
       if (fl_g || flush_all) begin
         if_chk_v_q     <= 1'b0;
         if_mreq_q      <= 1'b0;
@@ -756,7 +750,7 @@ module mmu_tlb (
         dw_busy_q      <= 1'b0;
         mmu_hold_l1d_q <= 1'b0;
         if_aborted_q   <= 1'b0;
-        // Fast 1-cycle epoch bump when !stlb_has_global_q (avoids 2048-cycle scrub on CR0/CR4 when no G=1 pages exist!)
+        // Without global entries a new epoch is enough
         if ((fl_g && stlb_has_global_q) || (stlb_epoch_q == 4'd15)) begin
           stlb_scrub_q      <= 1'b1;
           stlb_scrub_cnt_q  <= '0;
@@ -776,12 +770,12 @@ module mmu_tlb (
         cross_q[0].valid <= 1'b0;
         cross_q[1].valid <= 1'b0;
       end else begin
-        // Track pure-FF redirect_valid abort while an IF walk is in flight
+        // The fetch has gone elsewhere while its walk is under way
         if ((pw_q != PW_IDLE) && (cli_q == CLI_IF) && if_abort)
           if_aborted_q <= 1'b1;
 
-        // Non-Flushing 2-Cycle Speculative L2 S-TLB -> L1 D-TLB Refill (v6.3!)
-        // Invariant: EVERY spec_d_req pulse produces EXACTLY ONE spec_d_done pulse (1 or 2c later)!
+        // Refill of the data TLB from the S-TLB for parked accesses.
+        // Every spec_d_req gets exactly one spec_d_done, 1 or 2 clocks later
         spec_d_chk_v_q <= 1'b0;
         if (spec_d_chk_v_q) begin
           spec_d_done <= 1'b1;
@@ -803,12 +797,12 @@ module mmu_tlb (
           end
         end
 
-        // Register I-TLB miss handshake (kills cross-Pblock u_l1i/u_bpu -> u_mmu Path #5!)
+        // Miss of the instruction TLB, registered (the way from the front end is long)
         if_mreq_q <= pg_en && if_miss_req && !if_abort && (pw_q == PW_IDLE) && !if_chk_v_q && !ins_i_q;
         if_drn_q  <= if_pipe_drained;
         if_mva_q  <= if_vaddr;
 
-        // 1-cycle speculative 2048-entry L2 S-TLB -> 16-entry Fetch I-TLB refill (ZERO drain!)
+        // ... the S-TLB answers in the next clock, the pipeline goes on
         if_chk_v_q  <= pg_en && if_mreq_q && !if_drn_q && !if_abort && (pw_q == PW_IDLE) &&
                        !(sys_tr_req && !sys_tr_ack && !sys_tr_fault) && !dw_req && !spec_d_req;
         if_chk_va_q <= if_mva_q;
@@ -818,7 +812,7 @@ module mmu_tlb (
 
         case (pw_q)
           PW_IDLE: begin
-            // Priority 1: sys_unit translation (ROB already drained)
+            // First: the system unit (the ROB is empty)
             if (sys_tr_req && !sys_tr_ack && !sys_tr_fault) begin
               if (!pg_en) begin
                 sys_tr_ack   <= 1'b1;
@@ -833,7 +827,7 @@ module mmu_tlb (
                 pw_q         <= PW_SYS_CHK;
               end
             end else if (dw_req && pg_en) begin
-              // Priority 2: ROB-head D-TLB miss -> probe 2048-entry S-TLB first!
+              // Second: the instruction at the ROB head; the S-TLB is looked at first
               cli_q        <= CLI_DW;
               dw_busy_q    <= 1'b1;
               w_vaddr_q    <= dw_vaddr;
@@ -844,7 +838,7 @@ module mmu_tlb (
               w_no_alloc_q <= 1'b0;
               pw_q         <= PW_DW_CHK;
             end else if (pg_en && if_mreq_q && if_drn_q && !if_abort && !spec_d_req) begin
-              // Priority 3: Non-speculative Fetch S-TLB check / miss walk (from pure-FF if_mreq_q!)
+              // Third: the fetch, when the pipeline is empty
               cli_q        <= CLI_IF;
               w_vaddr_q    <= if_mva_q;
               w_wr_q       <= 1'b0;
@@ -857,13 +851,13 @@ module mmu_tlb (
             end
           end
 
-          // ---- Registered 1-cycle sys_unit 8192-Entry L2 S-TLB lookup -> PTW ----
+          // ---- System unit: S-TLB, else walk ----
           PW_SYS_CHK: begin
             stlb_hit_vec_q    <= stlb_mvec_c;
             stlb_vic_way_q    <= stlb_vway_c;
             stlb_saved_plru_q <= stlb_rplru_q;
             if (stlb_dw_ok_c) begin
-              // sys_unit has its own translation latch: descriptor/stack pages no longer evict L1 D-TLB ways
+              // (the first-level TLB is not filled: descriptors and stacks would push the program's pages out)
               sys_tr_ack   <= 1'b1;
               sys_tr_paddr <= {stlb_e_c.pfn, w_vaddr_q[11:0]};
               pw_q         <= PW_IDLE;
@@ -878,7 +872,7 @@ module mmu_tlb (
             end
           end
 
-          // ---- Registered 1-cycle ROB-Head D-TLB Miss -> 8192-Entry S-TLB Check (incl. 2-beat cross-page!) ----
+          // ---- ROB head: S-TLB, else walk ----
           PW_DW_CHK: begin
             stlb_hit_vec_q    <= stlb_mvec_c;
             stlb_vic_way_q    <= stlb_vway_c;
@@ -891,7 +885,7 @@ module mmu_tlb (
               pw_q                <= PW_IDLE;
               cli_q               <= CLI_NONE;
             end else if (w_cross_q && stlb_dw_ok_c) begin
-              // Page 0 hit S-TLB on cross-page access -> probe Page 1 (vpn0+1) in S-TLB next cycle!
+              // The first page is there: look for the second one
               p0_is4m_q <= 1'b0;
               p0_g_q    <= stlb_e_c.g;
               p0_u_q    <= stlb_e_c.u;
@@ -909,7 +903,7 @@ module mmu_tlb (
             end
           end
 
-          // ---- 2nd-Beat Cross-Page S-TLB Check (Page 1 = vpn0+1 -> 0-PTW cross-page hit!) ----
+          // ---- ... second page ----
           PW_DW_CHK_P1: begin
             p1_pfn_q <= stlb_e_c.pfn;                // (a page walk sets them again)
             p1_u_q   <= stlb_e_c.u;
@@ -940,7 +934,7 @@ module mmu_tlb (
             cli_q     <= CLI_NONE;
           end
 
-          // ---- Registered 1-cycle Fetch 2048-Entry L2 S-TLB lookup -> PTW ----
+          // ---- Fetch: S-TLB, else walk ----
           PW_IF_CHK: begin
             stlb_hit_vec_q    <= stlb_mvec_c;
             stlb_vic_way_q    <= stlb_vway_c;
@@ -1339,7 +1333,7 @@ module mmu_tlb (
             end
           end
 
-          // ---- Unified Single-Copy L1/L2 TLB Commit State (-2K LUTs!) ----
+          // ---- Result of a walk into the TLBs ----
           PW_COMMIT: begin
             if ((cli_q == CLI_IF) && (if_aborted_q || if_abort)) begin
               if_aborted_q <= 1'b0;

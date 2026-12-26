@@ -1,32 +1,26 @@
 // ============================================================================
-// udp_disk_hid_client.sv — Pure-RTL Gigabit Ethernet ARP/IPv4/UDP Disk + HID
-//                          + Console Client for Standalone ku5p-x86 PC SoC
+// udp_disk_hid_client.sv — the first link to the host (version 1 of the protocol). No design and no test uses it any more: ku5_link.sv has replaced it.
 //
-// Zero Linux / Zero TCP / Zero soft CPU!
-// Features:
-//   - Full IEEE 802.3 Ethernet MAC RX/TX with hardware CRC-32 verification/gen
-//   - Automatic ARP Responder (10.86.0.2) + Host MAC Learner (10.86.0.1)
-//   - 4 KiB (8-sector) True Dual-Port BRAM Read-Ahead Cache (1 RAMB36E2):
-//       * Cache Hit:  128 soc_clk cycles (~1 us), zero network traffic!
-//       * Cache Miss: 1 UDP RD_REQ -> 4 x 1024B UDP RD_DATA bursts (~40 us!)
-//   - Write-Through 512B Sector Write (UDP WR_REQ -> WR_ACK w/ retry timer)
-//   - Low-latency UDP Keyboard (PS/2 Set-2) & Mouse (3-byte PS/2) Injection
-//   - Batched UDP Boot Console Telemetry (0xE9/COM1 -> Mac host terminal)
-//   - Clean 3-FF ASYNC_REG CDC between soc_clk and gmii_clk (125 MHz / 25 MHz)
+//   - Ethernet with CRC-32, ARP, IPv4/UDP; the address of the host is learned from its packets
+//   - disk: a read cache of 4 KB (8 sectors); a miss is one request and 4 packets of 1 KB; a write goes out sector by sector and is repeated until
+//     it is acknowledged
+//   - keyboard and mouse bytes (PS/2) from the host, console characters (port E9h, COM1) to it
+//   - on request a picture (RGB565, line by line) with the peak of the sound
+//   - two clocks, soc_clk and gmii_clk (125 or 25 MHz), joined by toggles through 3 flip-flops
 // ============================================================================
 module udp_disk_hid_client #(
   parameter logic [47:0] FPGA_MAC        = 48'h02_4B_55_35_50_86,
-  parameter logic [31:0] FPGA_IP         = 32'h0A_0A_17_F6, // 10.10.23.246 (same /22 LAN as Mac)
-  parameter logic [31:0] HOST_IP         = 32'h0A_0A_15_63, // 192.0.2.1  (default, auto-learned on INFO)
+  parameter logic [31:0] FPGA_IP         = 32'h0A_0A_17_F6, // 10.10.23.246
+  parameter logic [31:0] HOST_IP         = 32'h0A_0A_15_63, // 192.0.2.1, until the host has sent something
   parameter logic [15:0] UDP_PORT        = 16'd8650,
-  parameter logic [27:0] DEFAULT_SECTORS = 28'd4194304,     // 2 GiB fallback
-  parameter logic [23:0] RETRY_TICKS     = 24'd3_125_000    // ~25 ms @ 125 MHz (absorbs host USB/SSD jitter!)
+  parameter logic [27:0] DEFAULT_SECTORS = 28'd4194304,     // 2 GB
+  parameter logic [23:0] RETRY_TICKS     = 24'd3_125_000    // 25 ms at 125 MHz
 ) (
   // ---- SoC Clock Domain (pc_soc_top) ----
   input  logic        soc_clk,
   input  logic        soc_rst,
 
-  // Unified Block Disk Backend <-> pc_ata_ide
+  // Disk, to pc_ata_ide
   output logic [27:0] disk_sectors,
   input  logic        blk_rd_req,
   input  logic        blk_wr_req,
@@ -39,7 +33,7 @@ module udp_disk_hid_client #(
   output logic        blk_done,
   output logic        blk_err,
 
-  // Virtual HID Injection -> pc_soc_top
+  // Keyboard and mouse
   output logic        kbd_inj_we,
   output logic [7:0]  kbd_inj_data,
   input  logic        kbd_inj_ready,
@@ -47,11 +41,11 @@ module udp_disk_hid_client #(
   output logic [7:0]  mouse_inj_data,
   input  logic        mouse_inj_ready,
 
-  // Boot Console Telemetry <- pc_soc_top
+  // Console
   input  logic        dbg_char_we,
   input  logic [7:0]  dbg_char_data,
 
-  // Live Video & 48 kHz Audio Capture Tap <- pc_soc_top (soc_clk domain, 0 CPU stall!)
+  // Picture and sound for the pictures the host asks for
   input  logic        vid_ce,
   input  logic        vid_de,
   input  logic        vid_vs,
@@ -97,16 +91,16 @@ module udp_disk_hid_client #(
   endfunction
 
   // --------------------------------------------------------------------------
-  // Shared Dual-Port BRAMs across soc_clk <-> gmii_clk
-  //   1. cache_ram: 1024 x 32-bit (4 KiB = 8 sectors) — gmii writes, soc reads/updates
-  //   2. wr_ram:    128  x 32-bit (512 B = 1 sector)  — soc writes, gmii reads
-  //   3. fb_buf:    2048 x 16-bit (2 x 1024px RGB565) — soc writes, gmii streams UDP!
+  // Memories between soc_clk and gmii_clk
+  //   1. cache_ram: 1024 x 32 bits (4 KB = 8 sectors): gmii writes, soc reads and updates
+  //   2. wr_ram:    128  x 32 bits (a sector): soc writes, gmii reads
+  //   3. fb_buf:    2048 x 16 bits (2 lines of 1024 dots, RGB565): soc writes, gmii reads
   // --------------------------------------------------------------------------
   (* ram_style = "block" *) logic [31:0] cache_ram [0:1023];
   (* ram_style = "distributed" *) logic [31:0] wr_ram [0:127];
   (* ram_style = "block" *) logic [15:0] fb_buf [0:2047];
 
-  // Shared cross-domain request registers (stable >=1 soc_clk cycle before toggle fires!)
+  // Shared cross-domain request registers (stable >=1 soc_clk cycle before toggle fires)
   logic        req_launch_soc_q;
   logic        req_tog_soc_q;
   logic        req_is_wr_q;
@@ -132,7 +126,7 @@ module udp_disk_hid_client #(
   logic        cache_valid_q;
   logic [24:0] cache_tag_q;     // blk_lba[27:3]
   logic [27:0] cur_lba_q;
-  logic        req_aborted_q;   // 1 if IDE dropped req (SRST) while GMII transaction was in flight!
+  logic        req_aborted_q;   // 1 if IDE dropped req (SRST) while GMII transaction was in flight
   logic [7:0]  copy_idx_q;      // 0..128 (pipeline stage for 1-cycle BRAM read)
   logic        rd_pipe_v_q;
   logic [6:0]  rd_pipe_addr_q;
@@ -145,7 +139,7 @@ module udp_disk_hid_client #(
   wire info_pulse_soc = info_sync_soc_q[2] ^ info_sync_soc_q[1];
 
   // Port B of cache_ram (soc_clk domain): pure read-only SDP BRAM port, gated to S_RD_HIT
-  // so Port B never reads concurrently with async gmii_clk Port A writes during S_RD_MISS!
+  // so Port B never reads concurrently with async gmii_clk Port A writes during S_RD_MISS
   wire [9:0] soc_cache_raddr = {cur_lba_q[2:0], copy_idx_q[6:0]};
   always_ff @(posedge soc_clk) begin
     if (soc_st_q == S_RD_HIT && copy_idx_q < 8'd128)
@@ -196,7 +190,7 @@ module udp_disk_hid_client #(
               soc_st_q <= S_RD_HIT;
             end else begin
               req_is_wr_q      <= 1'b0;
-              req_lba_q        <= {blk_lba[27:3], 3'b000}; // 8-sector aligned 4 KiB fetch!
+              req_lba_q        <= {blk_lba[27:3], 3'b000}; // 8-sector aligned 4 KiB fetch
               req_seq_q        <= req_seq_q + 16'd1;
               req_launch_soc_q <= 1'b1;
               req_aborted_q    <= 1'b0;
@@ -220,7 +214,7 @@ module udp_disk_hid_client #(
             cache_tag_q   <= cur_lba_q[27:3];
             copy_idx_q    <= 8'd0;
             req_aborted_q <= 1'b0;
-            // If IDE asserted SRST mid-flight (!blk_rd_req or LBA changed), keep cache warm & return to S_IDLE!
+            // If IDE asserted SRST mid-flight (!blk_rd_req or LBA changed), keep cache warm & return to S_IDLE
             soc_st_q      <= (!req_aborted_q && blk_rd_req && (blk_lba == cur_lba_q)) ? S_RD_HIT : S_IDLE;
           end
         end
@@ -352,7 +346,7 @@ module udp_disk_hid_client #(
   logic [10:0] fb_cap_ystart_q, fb_cap_yend_q;
   logic [15:0] aud_peak_acc_q, aud_nz_acc_q;
 
-  // Cross-domain scanline/done handoff registers (stable before fb_line_tog_s_q toggles!)
+  // Cross-domain scanline/done handoff registers (stable before fb_line_tog_s_q toggles)
   logic        fb_line_tog_s_q;
   logic        fb_tx_is_done_s_q;
   logic        fb_tx_bank_s_q;
@@ -402,7 +396,7 @@ module udp_disk_hid_client #(
     end else begin
       fb_req_sync_s_q <= {fb_req_sync_s_q[1:0], fb_req_tog_g_q};
 
-      // Audio Peak & Activity Accumulator (reset each video frame!)
+      // Audio Peak & Activity Accumulator (reset each video frame)
       if (aud_sample_valid) begin
         logic [15:0] abs_l, abs_r, pk;
         abs_l = aud_sample_l[23] ? (16'd0 - aud_sample_l[23:8]) : aud_sample_l[23:8];
@@ -427,7 +421,7 @@ module udp_disk_hid_client #(
         fb_vid_vs_prev_q <= vid_vs;
 
         if (vid_vs && !fb_vid_vs_prev_q) begin
-          // Rising edge of VSYNC = frame boundary!
+          // Rising edge of VSYNC = frame boundary
           if (fb_cur_y_q != 11'd0) fb_frame_h_q <= fb_cur_y_q;
           fb_cur_x_q       <= 11'd0;
           fb_cur_y_q       <= 11'd0;
@@ -452,7 +446,7 @@ module udp_disk_hid_client #(
         end else if (vid_de) begin
           if (fb_cur_x_q != 11'h7FF) fb_cur_x_q <= fb_cur_x_q + 11'd1;
         end else if (fb_vid_de_prev_q) begin
-          // Falling edge of DE = end of active scanline!
+          // Falling edge of DE = end of active scanline
           if (fb_cur_x_q != 11'd0) begin
             fb_frame_w_q <= (fb_cur_x_q > 11'd1024) ? 11'd1024 : fb_cur_x_q;
             if (fb_in_window_w) begin
@@ -517,7 +511,7 @@ module udp_disk_hid_client #(
   logic        disk_is_wr_q;
   logic [27:0] disk_lba_q;
   logic [15:0] disk_seq_q;
-  logic [3:0]  rd_chunk_mask_q;  // 4 chunks (bits 0..3) received for 4 KiB read!
+  logic [3:0]  rd_chunk_mask_q;  // 4 chunks (bits 0..3) received for 4 KiB read
   logic [23:0] retry_cnt_q;
   logic        need_disk_tx_q;
   logic        need_arp_rep_q;
@@ -559,7 +553,7 @@ module udp_disk_hid_client #(
   logic [27:0] rx_app_lba_q;
   logic [23:0] rx_dw_acc_q;
 
-  // Pending RX-to-commit staging (applied ONLY when CRC-32 passes at end of frame!)
+  // Pending RX-to-commit staging (applied ONLY when CRC-32 passes at end of frame)
   logic        rx_rd_chunk_ok_q;
   logic [1:0]  rx_rd_chunk_idx_q;
   logic        rx_wr_ack_ok_q;
@@ -591,8 +585,8 @@ module udp_disk_hid_client #(
                    (rx_ip_dst_q == FPGA_IP) && (rx_udp_dport_q == UDP_PORT) &&
                    (rx_magic_q == 32'h5035_554B); // "KU5P" LE
 
-  // HID dequeue from gmii_clk FIFO -> soc_clk toggle + 1-byte/cycle RX burst drainer
-  // (avoids 32x32 barrel-shifted parallel FIFO write muxes -> saves ~18,000 LUTs!)
+  // Input bytes go into the FIFO one per clock (all 32 at once would need a large
+  // shifter in front of it)
   logic       kbd_inflight_g_q, mse_inflight_g_q;
   logic [1:0] hid_drain_kind_q; // 0=idle, 1=kbd, 2=mse
   logic [4:0] hid_drain_idx_q;
@@ -739,7 +733,7 @@ module udp_disk_hid_client #(
         end
       end
 
-      // Console byte arrival from soc_clk (latch con_pend_g_q; wait until PKT_CONSOLE finishes reading con_buf_g!)
+      // Console byte arrival from soc_clk (latch con_pend_g_q; wait until PKT_CONSOLE finishes reading con_buf_g)
       if (soc_rst_g_sync[1]) begin
         con_ack_g_q     <= 1'b0;
         con_pend_g_q    <= 1'b0;
@@ -773,7 +767,7 @@ module udp_disk_hid_client #(
         end
       end
 
-      // HID FIFOs -> soc_clk toggle handshake (resync cleanly on soft soc_rst!)
+      // HID FIFOs -> soc_clk toggle handshake (resync cleanly on soft soc_rst)
       if (soc_rst_g_sync[1]) begin
         kbd_wptr_g       <= 5'd0; kbd_rptr_g       <= 5'd0;
         kbd_tog_g_q      <= 1'b0; kbd_inflight_g_q <= 1'b0;
@@ -816,7 +810,7 @@ module udp_disk_hid_client #(
         end
       end
 
-      // New Disk Request from soc_clk (cleanly aborts in-flight disk op on soft soc_rst while keeping host IP/MAC!)
+      // New Disk Request from soc_clk (cleanly aborts in-flight disk op on soft soc_rst while keeping host IP/MAC)
       if (soc_rst_g_sync[1]) begin
         disk_active_q   <= 1'b0;
         need_disk_tx_q  <= 1'b0;
@@ -825,7 +819,7 @@ module udp_disk_hid_client #(
         retry_cnt_q     <= 24'd0;
         done_tog_gmii_q <= 1'b0;
       end else begin
-        // Complete deferred WR_ACK once any retried PKT_WR_REQ finishes reading wr_ram!
+        // Complete deferred WR_ACK once any retried PKT_WR_REQ finishes reading wr_ram
         if (wr_ack_pend_g_q && !(tx_st_q != TX_IDLE && tx_pkt_q == PKT_WR_REQ)) begin
           wr_ack_pend_g_q <= 1'b0;
           done_tog_gmii_q <= ~done_tog_gmii_q;
@@ -858,7 +852,7 @@ module udp_disk_hid_client #(
       // ---- RX Ethernet Frame State Machine ----
       if (!gmii_rx_dv) begin
         if (rx_st_q == RX_BODY) begin
-          // End of frame! Verify IEEE 802.3 CRC-32 residue (0xDEBB20E3)
+          // End of the frame: the residue of the CRC-32 must be 0xDEBB20E3
           if (rx_crc_q == 32'hDEBB_20E3 && rx_pos_q >= 12'd64) begin
             // 1. ARP Request/Reply
             if (rx_is_arp_q && rx_mac_ok && (rx_arp_tpa_q == FPGA_IP)) begin
@@ -875,7 +869,7 @@ module udp_disk_hid_client #(
                 arp_rep_ip_q   <= rx_arp_spa_q;
               end
             end
-            // 2. KU5P UDP Application Packet (also auto-learns dynamic host IP + MAC!)
+            // 2. KU5P UDP Application Packet (also auto-learns dynamic host IP + MAC)
             if (rx_udp_ok) begin
               dbg_rx_ok_cnt    <= dbg_rx_ok_cnt + 8'd1;
               host_ip_q        <= rx_ip_src_q;
@@ -883,7 +877,7 @@ module udp_disk_hid_client #(
               host_mac_valid_q <= 1'b1;
               if (disk_active_q && (!host_mac_valid_q || (host_ip_q != rx_ip_src_q)))
                 need_disk_tx_q <= 1'b1;
-              // RD_DATA chunk (4 x 1024B chunks complete the 4 KiB read; enforce full 1086B length!)
+              // RD_DATA chunk (4 x 1024B chunks complete the 4 KiB read; enforce full 1086B length)
               if (rx_rd_chunk_ok_q && (rx_pos_q >= 12'd1086) && disk_active_q && !disk_is_wr_q) begin
                 logic [3:0] new_mask;
                 new_mask = rd_chunk_mask_q | (4'b0001 << rx_rd_chunk_idx_q);
@@ -901,7 +895,7 @@ module udp_disk_hid_client #(
                   (rx_app_seq_q != disk_seq_q)) begin
                 dbg_rx_bad_seq_cnt <= dbg_rx_bad_seq_cnt + 8'd1;
               end
-              // WR_ACK (defer done_tog if a retried PKT_WR_REQ is in flight OR accepted on this exact cycle!)
+              // WR_ACK (defer done_tog if a retried PKT_WR_REQ is in flight OR accepted on this exact cycle)
               if (rx_wr_ack_ok_q && disk_active_q && disk_is_wr_q) begin
                 disk_active_q  <= 1'b0;
                 need_disk_tx_q <= 1'b0;
@@ -925,7 +919,7 @@ module udp_disk_hid_client #(
                 hid_drain_idx_q  <= 5'd0;
                 hid_drain_rem_q  <= rx_hid_len_q;
               end
-              // FB_SNAP_REQ (0x30): request live HDMI RGB565 scanline dump + 48 kHz audio stats!
+              // FB_SNAP_REQ (0x30): request live HDMI RGB565 scanline dump + 48 kHz audio stats
               if (rx_fb_req_ok_q) begin
                 fb_req_seq_g_q    <= rx_app_seq_q;
                 fb_req_ystart_g_q <= rx_app_lba_q[10:0];
@@ -1029,7 +1023,7 @@ module udp_disk_hid_client #(
                   12'd33: rx_ip_dst_q[7:0]    <= gmii_rxd;
                   12'd36: rx_udp_dport_q[15:8]<= gmii_rxd;
                   12'd37: rx_udp_dport_q[7:0] <= gmii_rxd;
-                  // KU5P App Header (little-endian!)
+                  // KU5P App Header (little-endian)
                   12'd42: rx_magic_q[7:0]     <= gmii_rxd;
                   12'd43: rx_magic_q[15:8]    <= gmii_rxd;
                   12'd44: rx_magic_q[23:16]   <= gmii_rxd;
@@ -1043,7 +1037,7 @@ module udp_disk_hid_client #(
                   12'd52: rx_app_lba_q[23:16] <= gmii_rxd;
                   12'd53: rx_app_lba_q[27:24] <= gmii_rxd[3:0];
                   12'd57: begin
-                    // Last byte of 16B app header -> classify packet!
+                    // Last byte of 16B app header -> classify packet
                     if (rx_udp_ok) begin
                       if (rx_app_type_q == 8'h02 && disk_active_q && !disk_is_wr_q &&
                           rx_app_seq_q == disk_seq_q && rx_app_lba_q == disk_lba_q &&
@@ -1137,7 +1131,7 @@ module udp_disk_hid_client #(
   logic [15:0] tx_fb_aud_peak_q, tx_fb_aud_nz_q;
   logic [15:0] fb_rd_q;
 
-  // Port B of fb_buf (gmii_clk domain): pure 1-cycle registered SDP BRAM read!
+  // Port B of fb_buf (gmii_clk domain): pure 1-cycle registered SDP BRAM read
   wire [10:0] fb_next_tx_pos = ((tx_st_q == TX_FRAME) && gmii_tx_step) ? (tx_pos_q + 11'd1) : tx_pos_q;
   wire [9:0]  fb_rd_px       = (fb_next_tx_pos >= 11'd58)
                                ? ({tx_fb_chunk_q, 9'd0} + (fb_next_tx_pos[10:1] - 10'd29))

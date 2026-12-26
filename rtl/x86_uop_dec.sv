@@ -1,11 +1,11 @@
 // ============================================================================
-// x86_uop_dec.sv — Full x86-32 + x87 -> RISC86 Micro-Op Translator
-// Translates any predecoded x86 instruction into 1..7 clean internal uops
-// (emitted in 1 cycle for 1-3 uop instructions, or 2 cycles for 4-7 uop ops
-// via `step` input). Zero serial frontend hijacking!
+// x86_uop_dec.sv — decoder: one x86, x87 or MMX instruction -> up to 7 micro-ops, combinational
+// Two copies in stage D2a of fetch_decode.sv: u_dec0 for all instructions, u_dec1 (SIMPLE_ONLY = 1) for the second one of a pair.
+// fetch_decode.sv passes on up to 4 micro-ops a clock. Not decoded here: REP string instructions, PUSHA, POPA, ENTER, CMPS, SCAS,
+// LODS, INS, OUTS (ucode_seq.sv, fetch_decode.sv)
 // ============================================================================
 module x86_uop_dec #(
-  parameter bit SIMPLE_ONLY = 1'b0 // 1 -> Slot 1 fast decoder (<=2 uops only, omits serial/RMW/REP/DIV/CALL/RET)
+  parameter bit SIMPLE_ONLY = 1'b0 // 1 -> slot 1: at most 2 micro-ops, no serial, read-modify-write, REP, DIV, CALL, RET
 ) (
   input  logic                          valid_in,
   input  logic [31:0]                   pc,
@@ -36,7 +36,7 @@ module x86_uop_dec #(
   input  logic                          tsc_trap,   // CR0.PE && CR4.TSD && CPL!=0 -> RDTSC #GP(0)
   input  logic                          mx_pipe1,   // FP pipe for the next MMX operation that both pipes can execute
 
-  // Emits up to 7 uops statically; fetch_decode packs up to 3/cycle into UQ!
+  // Up to 7 micro-ops
   output x86_k62_pkg::dec_uop_t         u [0:6],
   output logic [2:0]                    u_cnt       // 0..7
 );
@@ -54,7 +54,7 @@ module x86_uop_dec #(
   wire addr16      = !eff_addr32;
   wire [2:0] eff_ds_seg = (seg_ovr != 3'd7) ? seg_ovr : SEG_DS;
 
-  // Addressing mode decode helper (supports BOTH 32-bit SIB & 16-bit ModR/M + default SS/DS!)
+  // Memory operand (32-bit with SIB, 16-bit; default segment SS or DS)
   logic        is_mem;
   logic        ea_has_base, ea_has_idx;
   logic [3:0]  ea_base, ea_idx;
@@ -143,7 +143,7 @@ module x86_uop_dec #(
     endcase
   endfunction
 
-  // Build blank template uop
+  // Empty micro-op
   function automatic dec_uop_t mk_uop(input uop_op_t uop, input fu_t fu);
     dec_uop_t x;
     x = '0;
@@ -164,7 +164,7 @@ module x86_uop_dec #(
     return x;
   endfunction
 
-  // Build a Load uop into `dst` (auto-routes segment & addr16 for ModR/M vs Stack vs String!)
+  // Load into `dst` (segment and address size by the base: ModR/M, stack or string)
   function automatic dec_uop_t mk_ld(
     input logic [3:0] dst, input width_t w, input logic sext,
     input logic use_ea_reg, input logic [3:0] base_override, input logic [31:0] disp_override
@@ -201,8 +201,8 @@ module x86_uop_dec #(
     return x;
   endfunction
 
-  // Build a Store uop from `val_reg` (supports 1-uop [base+disp] AND 1-uop [idx*scale+disp]!)
-  // Only needs caller LEA when BOTH ea_has_base && ea_has_idx!
+  // Store of `val_reg`: [base+disp] or [idx*scale+disp] is one micro-op.
+  // With base and index the caller needs a LEA first
   function automatic dec_uop_t mk_st(
     input logic [3:0] val_reg, input logic val_hi8, input width_t w,
     input logic use_ea_reg, input logic [3:0] base_override, input logic [31:0] disp_override
@@ -227,7 +227,7 @@ module x86_uop_dec #(
         x.addr16 = addr16;
       end
     end else if (!ea_has_base && ea_has_idx) begin
-      // 1-uop scaled-index store [idx*scale + disp] (sort8111, bits3, huff5000, emu3000!)
+      // [idx*scale + disp]
       x.has_base = 1'b0;
       x.has_idx  = 1'b1;
       x.rs1      = ea_idx;
@@ -254,7 +254,7 @@ module x86_uop_dec #(
     return x;
   endfunction
 
-  // Build LEA into temp reg (cc[0]=1 -> 16-bit addr16 zero-extended EA wrap!)
+  // LEA into a temporary register (cc[0]=1 -> 16-bit address, zero-extended)
   function automatic dec_uop_t mk_lea(input logic [3:0] dst);
     dec_uop_t x;
     x          = mk_uop(UOP_LEA, FU_ALU);
@@ -421,7 +421,7 @@ module x86_uop_dec #(
 
           8'h01: if (!SIMPLE_ONLY) begin // 0F 01 Group 7: SGDT/SIDT/LGDT/LIDT/SMSW/LMSW/INVLPG
             case (reg_f)
-              3'd0, 3'd1, 3'd2, 3'd3, 3'd7: begin // SGDT/SIDT/LGDT/LIDT/INVLPG (memory only!)
+              3'd0, 3'd1, 3'd2, 3'd3, 3'd7: begin // SGDT/SIDT/LGDT/LIDT/INVLPG (memory only)
                 g7_op = (reg_f == 3'd0) ? SYS_SGDT_LIM : (reg_f == 3'd1) ? SYS_SIDT_LIM :
                         (reg_f == 3'd2) ? SYS_LGDT     : (reg_f == 3'd3) ? SYS_LIDT : SYS_INVLPG;
                 if (!is_mem) begin
@@ -514,7 +514,7 @@ module x86_uop_dec #(
             u[0] = mk_sys(SYS_WRMSR, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
           end
 
-          8'h31: if (!SIMPLE_ONLY) begin // 0F 31 RDTSC (v6.4: 2-uop OoO ALU2 when !tsc_trap -> 0 flush!)
+          8'h31: if (!SIMPLE_ONLY) begin // 0F 31 RDTSC (2 micro-ops on ALU2, unless it is not allowed)
             if (tsc_trap) begin
               u[0] = mk_sys(SYS_RDTSC, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
             end else begin
@@ -528,7 +528,7 @@ module x86_uop_dec #(
             u[0] = mk_sys(SYS_RDMSR, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
           end
 
-          8'b0100_????: begin // 0F 40..4F CMOVcc r, r/m (reuses predicated UOP_MOV!)
+          8'b0100_????: begin // 0F 40..4F CMOVcc r, r/m (a predicated UOP_MOV)
             if (!is_mem) begin
               u[0]             = mk_uop(UOP_MOV, FU_ALU);
               u[0].width       = op_w;
@@ -592,7 +592,7 @@ module x86_uop_dec #(
             end
           end
 
-          8'hA0, 8'hA8: if (!SIMPLE_ONLY) begin // 0F A0 PUSH FS / 0F A8 PUSH GS (v6.4: OoO ALU2 + ST + SUB ESP!)
+          8'hA0, 8'hA8: if (!SIMPLE_ONLY) begin // 0F A0 PUSH FS / 0F A8 PUSH GS (read on ALU2, store, ESP)
             u[0]         = mk_uop(UOP_FP_FNSTCW, FU_ALU);
             u[0].cc      = 4'd1; u[0].width = W32; u[0].seg_id = (op == 8'hA0) ? SEG_FS : SEG_GS; u[0].rd = REG_T0;
             u[1]         = mk_st(REG_T0, 1'b0, op_w, 1'b1, REG_ESP, (op_w == W16) ? -32'd2 : -32'd4);
@@ -755,7 +755,7 @@ module x86_uop_dec #(
             end
           end
 
-          8'hB0, 8'hB1: if (!SIMPLE_ONLY) begin // CMPXCHG r/m, r (branchless predicated!)
+          8'hB0, 8'hB1: if (!SIMPLE_ONLY) begin // CMPXCHG r/m, r (predicated micro-ops, no branch)
             cw = op[0] ? op_w : W8;
             if (!is_mem) begin
               u[0]              = mk_uop(UOP_CMP, FU_ALU);
@@ -862,13 +862,13 @@ module x86_uop_dec #(
               u[1].rd      = {1'b0, reg_f};
               u_cnt        = 3'd2;
             end else begin
-              // Single 1-uop Load directly into 32-bit dest!
+              // 1 micro-op, straight into the 32-bit destination
               u[0]  = mk_ld({1'b0, reg_f}, sw, sext, 1'b0, REG_NONE, 32'd0);
               u_cnt = 3'd1;
             end
           end
 
-          8'hBA: if (!SIMPLE_ONLY) begin // Group 8: /4 BT, /5 BTS, /6 BTR, /7 BTC r/m, imm8 (/0..3 -> #UD!)
+          8'hBA: if (!SIMPLE_ONLY) begin // Group 8: /4 BT, /5 BTS, /6 BTR, /7 BTC r/m, imm8 (/0..3 -> #UD)
             if (!reg_f[2]) begin
               if (!SIMPLE_ONLY) begin
                 u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
@@ -929,7 +929,7 @@ module x86_uop_dec #(
             end
           end
 
-          8'hC0, 8'hC1: if (!SIMPLE_ONLY) begin // XADD r/m, r (dst written LAST so xadd r,r = 2*r!)
+          8'hC0, 8'hC1: if (!SIMPLE_ONLY) begin // XADD r/m, r (the destination is written last: xadd r,r = 2*r)
             xw = op[0] ? op_w : W8;
             if (!is_mem) begin
               u[0]              = mk_uop(UOP_ADD, FU_ALU);
@@ -1104,7 +1104,7 @@ module x86_uop_dec #(
               u[0]              = mk_uop(aop, FU_ALU);
               u[0].width        = w;
               if ((w == W32) && (d3 == s3) && ((aop == UOP_XOR) || (aop == UOP_SUB))) begin
-                // Zeroing idiom (XOR r32,r32 / SUB r32,r32): break false dependency on old r32!
+                // XOR r32,r32 / SUB r32,r32: 0, without waiting for the old r32
                 u[0].rs1        = REG_NONE;
                 u[0].rs2        = REG_NONE;
                 u[0].has_base   = 1'b1;
@@ -1191,7 +1191,7 @@ module x86_uop_dec #(
           end
 
           // PUSH / POP Segment Registers (06/07 ES, 0E CS, 16/17 SS, 1E/1F DS)
-          // v6.4: PUSH Sreg runs 100% in-pipeline (OoO ALU2 RD_SREG + ST + SUB ESP -> 0 flush, UC-cacheable!)
+          // PUSH: read on ALU2, store, ESP; no flush
           8'h06, 8'h0E, 8'h16, 8'h1E: if (!SIMPLE_ONLY) begin
             u[0]         = mk_uop(UOP_FP_FNSTCW, FU_ALU);
             u[0].cc      = 4'd1; u[0].width = W32; u[0].seg_id = {1'b0, op[4:3]}; u[0].rd = REG_T0;
@@ -1226,7 +1226,7 @@ module x86_uop_dec #(
             u_cnt             = 3'd1;
           end
 
-          // INC / DEC r32/16 (40..4F) — writes SPAZO only, preserves CF via split CF rename!
+          // INC / DEC r32/16 (40..4F): CF stays, it is renamed separately
           8'b0100_????: begin
             u[0]              = mk_uop(op[3] ? UOP_DEC : UOP_INC, FU_ALU);
             u[0].width        = op_w;
@@ -1265,7 +1265,7 @@ module x86_uop_dec #(
                 end
               end
             end else if (op[2:0] == 3'd4) begin
-              // POP ESP: loaded value replaces ESP directly!
+              // POP ESP: the loaded value is the new ESP
               u[0]  = mk_ld(REG_ESP, W32, 1'b0, 1'b1, REG_ESP, 32'd0);
               u_cnt = 3'd1;
             end else begin
@@ -1308,7 +1308,7 @@ module x86_uop_dec #(
             end
           end
 
-          // PUSH imm32 / imm16 / imm8 (68, 6A) — v6.4: 2 uops via direct push-immediate UOP_ST!
+          // PUSH imm32 / imm16 / imm8 (68, 6A): 2 micro-ops, the store has the immediate
           8'h68, 8'h6A: if (!SIMPLE_ONLY) begin
             u[0]         = mk_st(REG_NONE, 1'b0, op_w, 1'b1, REG_ESP, imm);
             u[0].use_imm = 1'b1;
@@ -1461,7 +1461,7 @@ module x86_uop_dec #(
           8'h86, 8'h87: if (!SIMPLE_ONLY) begin
             w = !op[0] ? W8 : op_w;
             if (op == 8'h86 && !is_mem && (reg_f[1:0] == rm[1:0]) && (reg_f[2] != rm[2])) begin
-              // xchg ah, al (or ch/cl, dh/dl, bh/bl) -> 1 uop!
+              // xchg ah, al (or ch/cl, dh/dl, bh/bl): 1 micro-op
               u[0]     = mk_uop(UOP_XCHG_HL, FU_ALU);
               u[0].rs1 = {2'b00, rm[1:0]};
               u[0].rd  = {2'b00, rm[1:0]};
@@ -1511,7 +1511,7 @@ module x86_uop_dec #(
                 u_cnt       = 3'd2;
               end
             end else begin
-              // MOV [mem], r (1 uop for [base+disp] AND [idx*scale+disp]; 2 uops only for [base+idx*scale+disp]!)
+              // MOV [mem], r (1 micro-op, 2 with base and index)
               if (ea_has_base && ea_has_idx) begin
                 u[0]  = mk_lea(REG_T2);
                 u[1]  = mk_st(map_reg(reg_f, w), map_hi8(reg_f, w), w, 1'b1, REG_T2, 32'd0);
@@ -1523,7 +1523,7 @@ module x86_uop_dec #(
             end
           end
 
-          // MOV r/m16, Sreg (8C) — v6.4: 100% in-pipeline on ALU2 (0 flush, UC-cacheable!)
+          // MOV r/m16, Sreg (8C): read on ALU2, no flush
           8'h8C: if (!SIMPLE_ONLY) begin
             if (reg_f >= 3'd6) begin
               u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
@@ -1578,7 +1578,7 @@ module x86_uop_dec #(
             end
           end
 
-          // POP r/m (8F /0) — Intel SDM: increments ESP BEFORE computing memory EA!
+          // POP r/m (8F /0): ESP is incremented before the address is computed (Intel SDM)
           8'h8F: if (!SIMPLE_ONLY) begin
             if (reg_f != 3'd0) begin
               u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
@@ -1671,7 +1671,7 @@ module x86_uop_dec #(
             if (vm_mode) begin
               u[0] = mk_sys(SYS_PUSHF, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
             end else begin
-              // v6.4: In-pipeline PUSHF/PUSHFD (0 flush, UC-cacheable! IQ_ALU2 enforces CLI/STI/POPF ordering!)
+              // PUSHF/PUSHFD in the pipeline (IQ_ALU2 keeps the order with CLI/STI/POPF)
               u[0]             = mk_uop(UOP_FP_FNSTCW, FU_ALU);
               u[0].cc          = 4'd2; u[0].width = W32; u[0].rd = REG_T0;
               u[0].reads_flags = 1'b1; u[0].reads_cf = 1'b1;
@@ -1686,7 +1686,7 @@ module x86_uop_dec #(
             if (vm_mode) begin
               u[0] = mk_sys(SYS_POPF, 3'd0, 3'd0, 1'b0, 16'd0); u_cnt = 3'd1;
             end else begin
-              // v6.4: Zero-flush POPF/POPFD (!vm_mode -> stack #SS/#PF atomic via LD+ADD+SYS_POPF!)
+              // POPF/POPFD: the value is popped here, then SYS_POPF without a flush (faults of the load come before anything has changed)
               u[0]              = mk_ld(REG_T0, op_w, 1'b0, 1'b1, REG_ESP, 32'd0);
               u[1]              = mk_uop(UOP_ADD, FU_ALU);
               u[1].width        = sp_w; u[1].rs1 = REG_ESP; u[1].rd = REG_ESP;
@@ -1796,8 +1796,8 @@ module x86_uop_dec #(
             is_rc    = (sop == UOP_RCL) || (sop == UOP_RCR);
             is_rot   = (sop == UOP_ROL) || (sop == UOP_ROR) || is_rc;
             imm_nz   = by_1 || (imm[4:0] != 5'd0);
-            // Non-zero immediate SHL/SHR/SAR never reads old flags (huge ILP win!);
-            // imm==0 touches no flags at all; RCL/RCR always need CF & preserve SPAZO.
+            // SHL/SHR/SAR by an immediate that is not 0 do not read the old flags.
+            // A count of 0 leaves the flags alone; RCL/RCR always need CF and keep SPAZO
             sh_r_flg = by_cl ? 1'b1 : (imm_nz ? is_rot : 1'b0);
             sh_r_cf  = by_cl || (imm_nz && is_rc);
             sh_w_flg = by_cl || imm_nz;
@@ -1868,7 +1868,7 @@ module x86_uop_dec #(
             end
           end
 
-          // MOV r/m, imm (C6, C7; /1..7 -> #UD!)
+          // MOV r/m, imm (C6, C7; /1..7 -> #UD)
           8'hC6, 8'hC7: begin
             if (reg_f != 3'd0) begin
               if (!SIMPLE_ONLY) begin
@@ -1957,7 +1957,7 @@ module x86_uop_dec #(
             end
           end
 
-          // AAM imm8 (D4 -> sequential SYS_AAM in sys_unit) / AAD imm8 (D5 -> ALU2 UOP_BCD)
+          // AAM imm8 (D4: SYS_AAM) / AAD imm8 (D5: UOP_BCD on ALU2)
           8'hD4, 8'hD5: if (!SIMPLE_ONLY) begin
             if ((op == 8'hD4) && (imm[7:0] == 8'd0)) begin
               u[0]     = mk_uop(UOP_FAULT, FU_SYS);
@@ -2131,9 +2131,9 @@ module x86_uop_dec #(
                 end
                 u_cnt = 3'd1;
               end else begin
-                // DC / DE reg: dst = ST(rm), pop=1 if DE!
+                // DC / DE reg: dst = ST(rm), pop=1 if DE
                 // Note Intel encoding: /4 = SUBR (ST0 - STi), /5 = SUB (STi - ST0),
-                //                      /6 = DIVR (ST0 / STi), /7 = DIV (STi / ST0)!
+                //                      /6 = DIVR (ST0 / STi), /7 = DIV (STi / ST0)
                 case (reg_f)
                   3'd0: u[0] = mk_uop(UOP_FP_ADD, FU_FP);
                   3'd1: u[0] = mk_uop(UOP_FP_MUL, FU_FP);
@@ -2163,7 +2163,7 @@ module x86_uop_dec #(
               u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
             end else if (is_mem) begin
               case (reg_f)
-                3'd0: begin // FLD m32fp (1 uop!)
+                3'd0: begin // FLD m32fp (1 micro-op)
                   u[0]           = mk_uop(UOP_LD_FP, FU_LD);
                   u[0].cc        = 4'd0; // fp32
                   u[0].has_base  = ea_has_base; u[0].rs1 = ea_base;
@@ -2192,7 +2192,7 @@ module x86_uop_dec #(
                   u[1].rs1 = REG_T0; u[1].seg_id = eff_mrm_seg; u[1].addr16 = addr16;
                   u_cnt = 3'd2;
                 end
-                3'd5: if (!SIMPLE_ONLY) begin // FLDCW m16 (OoO renamed FPCW on ALU2, UC-cacheable!)
+                3'd5: if (!SIMPLE_ONLY) begin // FLDCW m16 (the control word is renamed, ALU2)
                   u[0]     = mk_ld(REG_T0, W16, 1'b0, 1'b0, REG_NONE, 32'd0);
                   u[1]     = mk_uop(UOP_FP_FLDCW, FU_ALU);
                   u[1].rs1 = REG_T0;
@@ -2204,7 +2204,7 @@ module x86_uop_dec #(
                   u[1].rs1 = REG_T0; u[1].seg_id = eff_mrm_seg; u[1].addr16 = addr16;
                   u_cnt = 3'd2;
                 end
-                3'd7: if (!SIMPLE_ONLY) begin // FNSTCW m16 (OoO renamed FPCW on ALU2, UC-cacheable!)
+                3'd7: if (!SIMPLE_ONLY) begin // FNSTCW m16 (ALU2)
                   n = 3'd0;
                   if (need_lea) begin pre_v = 1'b1; pre_u = mk_lea(REG_T2); end
                   u[n]    = mk_uop(UOP_FP_FNSTCW, FU_ALU); u[n].rd = REG_T0; n++;
@@ -2220,7 +2220,7 @@ module x86_uop_dec #(
                 u[0].fp_push    = 1'b1;
                 u[0].fp_dst_en  = 1'b1; u[0].fp_dst_st  = 3'd0;
                 u_cnt           = 3'd1;
-              end else if (modrm[5:3] == 3'd1) begin // D9 C8..CF: FXCH ST(i) -> 0-cyc rename!
+              end else if (modrm[5:3] == 3'd1) begin // D9 C8..CF: FXCH ST(i), only a change of the renaming
                 u[0]            = mk_uop(UOP_NOP, FU_ALU);
                 u[0].fp_xchg    = 1'b1;
                 u[0].fp_src2_st = rm;
@@ -2496,7 +2496,7 @@ module x86_uop_dec #(
               u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_NM}; u_cnt = 3'd1;
             end else if (is_mem) begin
               case (reg_f)
-                3'd0: begin // FLD m64fp (1 uop!)
+                3'd0: begin // FLD m64fp (1 micro-op)
                   u[0]           = mk_uop(UOP_LD_FP, FU_LD);
                   u[0].cc        = 4'd1; // fp64
                   u[0].has_base  = ea_has_base; u[0].rs1 = ea_base;
@@ -2556,7 +2556,7 @@ module x86_uop_dec #(
                 end
                 3'd2, 3'd3: begin // FST / FSTP ST(i)
                   if (reg_f == 3'd3 && rm == 3'd0) begin
-                    // FSTP ST(0) (DD D8): 0-cycle rename-only stack pop! (6,895 ops in ray96!)
+                    // FSTP ST(0) (DD D8): only pops, done at the renaming
                     u[0]        = mk_uop(UOP_NOP, FU_ALU);
                     u[0].fp_pop = 2'd1;
                     u_cnt       = 3'd1;
@@ -2713,7 +2713,7 @@ module x86_uop_dec #(
             u_cnt        = 3'd1;
           end
 
-          // CALL rel32 / rel16 (E8) — v6.4: 3 uops via direct push-immediate UOP_ST!
+          // CALL rel32 / rel16 (E8): 3 micro-ops, the store has the return address as its immediate
           8'hE8: if (!SIMPLE_ONLY) begin
             u[0]           = mk_st(REG_NONE, 1'b0, op_w, 1'b1, REG_ESP, call_ret_ip);
             u[0].use_imm   = 1'b1;
@@ -2820,7 +2820,7 @@ module x86_uop_dec #(
                     pre_v = 1'b1; pre_u = mk_ld(REG_T0, w, 1'b0, 1'b0, REG_NONE, 32'd0);
                     msrc = REG_T0;
                   end else begin
-                    // Use saved T1 when rm == EAX so MUL_HI still reads original EAX!
+                    // T1 has the old EAX when rm is EAX
                     msrc = (rm == 3'd0) ? REG_T1 : {1'b0, rm};
                   end
                   u[n] = mk_uop(UOP_MOV, FU_ALU); u[n].rs2 = REG_EAX; u[n].rd = REG_T1; n++;
@@ -2904,7 +2904,7 @@ module x86_uop_dec #(
                   u_cnt             = n;
                 end
               end
-              3'd2: if (!SIMPLE_ONLY) begin // CALL r/m32 or r/m16 (FF only!)
+              3'd2: if (!SIMPLE_ONLY) begin // CALL r/m32 or r/m16 (FF only)
                 if (op == 8'hFE) begin
                   u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
                 end else begin
@@ -2918,7 +2918,7 @@ module x86_uop_dec #(
                   end else begin
                     tgt = {1'b0, rm};
                   end
-                  // v6.4: Direct push-immediate UOP_ST -> CALL [mem] 5->4 uops (uop_cache-cacheable!) & CALL r32 4->3!
+                  // CALL [mem] 4 micro-ops, CALL r32 3: the store has the return address as its immediate
                   u[n] = mk_st(REG_NONE, 1'b0, op_w, 1'b1, REG_ESP, call_ret_ip); u[n].use_imm = 1'b1; n++;
                   u[n] = mk_uop(UOP_SUB, FU_ALU); u[n].width = sp_w; u[n].rs1 = REG_ESP; u[n].rd = REG_ESP;
                   u[n].use_imm = 1'b1; u[n].imm = (op_w == W16) ? 32'd2 : 32'd4; n++;
@@ -2941,7 +2941,7 @@ module x86_uop_dec #(
                   u_cnt = n;
                 end
               end
-              3'd4: begin // JMP r/m32 or r/m16 (FF only!)
+              3'd4: begin // JMP r/m32 or r/m16 (FF only)
                 if (op == 8'hFE) begin
                   if (!SIMPLE_ONLY) begin
                     u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
@@ -2966,7 +2966,7 @@ module x86_uop_dec #(
                   u_cnt          = 3'd1;
                 end
               end
-              3'd6: if (!SIMPLE_ONLY) begin // PUSH r/m32 or r/m16 (FF only!)
+              3'd6: if (!SIMPLE_ONLY) begin // PUSH r/m32 or r/m16 (FF only)
                 if (op == 8'hFE) begin
                   u[0] = mk_uop(UOP_FAULT, FU_SYS); u[0].imm = {27'd0, EXC_UD}; u_cnt = 3'd1;
                 end else if (is_mem) begin

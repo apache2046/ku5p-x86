@@ -1,12 +1,10 @@
 // ============================================================================
-// x87_expand.sv — Ultra-Fast 1-Cycle Normal FP Fast-Path + Single Shared Slow-Path
-// - Fast Path (1 cycle, 1-LUT algebraic bias transform, ZERO 52b OR / ZERO /R):
-//   normal fp32 & fp64:
+// x87_expand.sv — converts what a floating point or MMX load (UOP_LD_FP) has read into the 80-bit register format; used by lsu.sv
+// - Fast path, 1 clock: aligned normal fp32 and fp64, MMX data. The new exponent needs no adder:
 //     fp64: e + 15360 (0x3C00) == {e[10], {4{~e[10]}}, e[9:0]}
 //     fp32: e + 16256 (0x3F80) == {e[7],  {7{~e[7]}},  e[6:0]}
-// - Slow Path (2 cycles, 1 shared negator + 1 shared clz64 + 1 shared shifter):
-//   zero, Inf, NaN, subnormal fp32/fp64, and int16/int32/int64!
-// - Pure-FF `busy` backpressures LSU S0 only during rare slow-path ops.
+// - Slow path, 3 clocks, pipelined: zero, infinity, NaN, subnormal numbers, int16/32/64, unaligned data. A fast number that would
+//   reach the output in the same clock as a slow one takes the slow path as well
 // ============================================================================
 module x87_expand (
   input  logic        clk,
@@ -14,13 +12,13 @@ module x87_expand (
   input  logic        flush,
   input  x86_k62_pkg::flush_rng_t flush_rng,
   input  logic        in_valid,
-  input  logic        in_aligned0, // 1 when aligned single-beat -> fast path bypasses 96->64 shifter!
+  input  logic        in_aligned0, // aligned, one part: the fast path may take in_fast_data
   input  logic [2:0]  in_fmt,      // 0=fp32, 1=fp64, 2=int32, 3=int16, 4=int64, 5=MMX raw 64, 6=MMX raw 32 (zero-extended)
-  input  logic [63:0] in_fast_data,// pre-shift s1_merged64 (zero s1_final_raw / s1_byte_off delay!)
-  input  logic [63:0] in_data,     // full shifted s1_extracted64 (for rare unaligned / int / subnorm)
+  input  logic [63:0] in_fast_data,// data before the shifter
+  input  logic [63:0] in_data,     // data behind the shifter
   input  logic [x86_k62_pkg::ROB_BITS-1:0]  in_rob,
   input  logic [x86_k62_pkg::FPRF_BITS-1:0] in_fprd,
-  output logic        busy,      // pure FF: 1 while slow path occupied
+  output logic        busy,      // something is in the slow path (not used by lsu.sv)
   output logic        out_valid,
   output logic        out_fast,  // the number that came in the last clock is here already (fast path): pure FF
   output logic [79:0] out_ext80,
@@ -44,7 +42,7 @@ module x87_expand (
   endfunction
 
   // --------------------------------------------------------------------------
-  // 1. 1-LUT Combinational Fast Path (aligned normal fp32/fp64 -> bypasses 96->64 shifter!)
+  // 1. Fast Path
   // --------------------------------------------------------------------------
   wire [10:0] e64_in     = in_fast_data[62:52];
   wire [7:0]  e32_in     = in_fast_data[30:23];
@@ -61,7 +59,7 @@ module x87_expand (
   wire slow_go  = in_ok && !in_is_fast;
 
   // --------------------------------------------------------------------------
-  // 2. 2-Stage Pipelined Slow Path (C10: Stage s0 decodes+negates; Stage s1 runs clz64+shl64!)
+  // 2. Slow Path in Two Stages (s0: sign, exponent, magnitude; s1: leading zeros, shift)
   // --------------------------------------------------------------------------
   logic                 s0_v, s1_v;
   logic [2:0]           s0_fmt;
@@ -113,7 +111,7 @@ module x87_expand (
     s0_mag_c  = (raw_in ^ {64{neg}}) + {63'd0, neg};
   end
 
-  // Stage s1: pure FF s1_mag_q -> clz64 + shl64 -> out_ext80_q!
+  // Stage s1
   logic [79:0] s1_res_c;
   always_comb begin
     logic [5:0]  lz;
@@ -121,7 +119,7 @@ module x87_expand (
     s1_res_c = {s1_sgn_q, (s1_base_exp_q - {9'd0, lz}) & {15{!s1_zero_q}}, s1_mag_q << lz};
   end
 
-  // Pure-FF output registers (ZERO synchronous reset on out_ext80_q -> kills /R path!)
+  // Output registers (without a reset for the data)
   logic                 out_v_q, out_fast_q;
   logic [79:0]          out_ext80_q;
   logic [ROB_BITS-1:0]  out_rob_q;
@@ -145,7 +143,7 @@ module x87_expand (
       s0_alive = s0_v && !(flush && rob_fl(flush_rng, s0_rob));
       s1_alive = s1_v && !(flush && rob_fl(flush_rng, s1_rob));
 
-      // Pure-FF s1_alive priority + 0-CE unconditional s0_*/s1_* capture!
+      // The slow path goes first
       out_v_q       <= s1_alive || fast_go;
       out_fast_q    <= fast_go && !s1_alive;
       out_ext80_q   <= s1_alive ? s1_res_c : fast_ext80;

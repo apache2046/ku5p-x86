@@ -1,14 +1,15 @@
 // ============================================================================
-// x87_fpu.sv — Dual-Issue Full-Clock (220+ MHz) DSP48E2 + BRAM-LUT ext80 FPU
-// Two independent execution pipes issuing & writing back in parallel:
-//   Pipe 0 (ADD / SUB / MISC / CMP / FNSTSW -> fp_wb0):
-//     - Fast Misc / Compare / FNSTSW: 1 cycle
-//     - Pipelined ext80 FADD / FSUB:  4 cycles latency, 1 op/cycle throughput
-//   Pipe 1 (MUL / DIV / SQRT / PACK -> fp_wb1):
-//     - Pipelined DSP48E2 ext80 FMUL: 4 cycles latency, 1 op/cycle throughput
-//     - Pack: normal numbers and zero to fp32/fp64, raw bits: 1 cycle; integers, subnormal and special numbers: 3 cycles
-//     - 100% Bit-Exact BRAM-LUT + DSP48E2 Goldschmidt FDIV (11c) & FSQRT (15c)
-//       with exact signed remainder correction (0 ULP error vs IEEE/x87 ext80!)
+// x87_fpu.sv — x87 and MMX execution: two pipes that take one operation a clock each, with 80-bit operands. Clocks from the operand register to the result register:
+//   Pipe 0 (from IQ_FP0, results on fp_wb0):
+//     - compare, FXAM, FNSTSW, moves, constants, FCHS, FABS, MMX (all but multiplies): 1
+//     - FADD, FSUB: 3, one a clock
+//   Pipe 1 (from IQ_FP1, results on fp_wb1):
+//     - FMUL and the MMX multiplies: 3, one a clock; other MMX operations: 1
+//     - Pack for stores and MOVD r32 (straight into the store queue or to an integer register): normal fp32/fp64 numbers, zero, raw bits: 1;
+//       integers, subnormal and special numbers: 3
+//     - one at a time: FDIV 11 (7 if the reciprocal of the divisor is still known), FSQRT 13, FRNDINT, FXTRACT, FSCALE, and the remainder and
+//       transcendental instructions in x87_trans.sv
+//   Division and square root: start value from a ROM, one Goldschmidt step, then a correction by the exact remainder, so that the rounding is exact
 // ============================================================================
 module x87_fpu (
   input  logic                             clk,
@@ -16,7 +17,7 @@ module x87_fpu (
   input  logic                             flush,
   input  x86_k62_pkg::flush_rng_t flush_rng,
 
-  // Pipe 0 Issue Interface (from IQ_FP0: ADD/SUB/MOV/CONST/CHS/ABS/CMP/FNSTSW)
+  // Pipe 0 (from IQ_FP0)
   input  logic                             req0_valid,
   input  x86_k62_pkg::uop_op_t             req0_op,
   input  logic [3:0]                       req0_cc,
@@ -40,7 +41,7 @@ module x87_fpu (
   input  logic [1:0]                       req0_bypa, // 0=RF, 1=fp_wb0, 2=fp_wb1
   input  logic [1:0]                       req0_bypb,
 
-  // Pipe 1 Issue Interface (from IQ_FP1: MUL/DIV/SQRT/PACK)
+  // Pipe 1 (from IQ_FP1)
   input  logic                             req1_valid,
   input  x86_k62_pkg::uop_op_t             req1_op,
   input  logic [3:0]                       req1_cc,
@@ -68,7 +69,7 @@ module x87_fpu (
   output logic                             wb1_stall,
   output logic                             fp0_int_pend,  // integer result of pipe 0 on its way (after the issue register)
   output logic [3:0]                       fp1_int_pend,  // number of integer results of pipe 1 on their way (upper bound)
-  // Pure-FF Early Wakeup & Next-Cycle WB Bypass Tags -> u_be
+  // Early wake-up, and what will be on the write-back in the next clock (for the bypass), from flip-flops
   output logic                             fp_wake0_v,
   output logic [x86_k62_pkg::FPRF_BITS-1:0]fp_wake0_fprd,
   output logic                             fp_wake0m_v,
@@ -109,8 +110,8 @@ module x87_fpu (
   wire [1:0] pc1_mode = req1_fpcw_mode[1:0] | {2{req1_cc[3]}};
   wire [1:0] rc1_mode = req1_fpcw_mode[3:2];
 
-  // Local 3:1 pblock_fpu EX->EX operand bypass (1 LUT6/bit directly from pure-FF add_wb/mul_wb!)
-  // fp_s1_will_wb0 fires ONLY for a2 (add_wb), fp_s1_will_wb1 fires ONLY for m2 (mul_wb)!
+  // Bypass of the operands, close to the unit, from add_wb and mul_wb only: fp_s1_will_wb0 is set for a2 (add_wb), fp_s1_will_wb1
+  // for m2 (mul_wb), for nothing else
   wire [79:0] f0_fa = (req0_bypa == 2'd1) ? add_wb.fdata : (req0_bypa == 2'd2) ? mul_wb.fdata : req0_fa;
   wire [79:0] f0_fb = (req0_bypb == 2'd1) ? add_wb.fdata : (req0_bypb == 2'd2) ? mul_wb.fdata : req0_fb;
   wire [79:0] f1_fa = (req1_bypa == 2'd1) ? add_wb.fdata : (req1_bypa == 2'd2) ? mul_wb.fdata : req1_fa;
@@ -164,11 +165,11 @@ module x87_fpu (
     return qa[79] ? qb : qa;
   endfunction
 
-  // Exact ext80 rounding helper (parallel pre-incrementer + 1-LUT2 mux -> cuts -1.10 ns off ds/add/mul_wb!)
+  // Rounding to 24, 53 or 64 bits; the incremented value is made beside the decision and only selected
   function automatic logic [79:0] round_ext80(
     input logic        sgn,
     input logic [15:0] exp_in,
-    input logic [66:0] sig_grs, // [66:3]=64b mantissa, [2]=G, [1]=R, [0]=S
+    input logic [66:0] sig_grs, // [66:3] = 64-bit significand, [2:0] = guard, round, sticky
     input logic [1:0]  pc,
     input logic [1:0]  rc
   );
@@ -191,7 +192,6 @@ module x87_fpu (
         odd = sig_grs[3];  g = sig_grs[2];  s = |sig_grs[1:0];
       end
     endcase
-    // Run 64-bit incrementer IN PARALLEL with 42-bit sticky OR & rc decode!
     sig_masked = sig_grs[66:3] & mask;
     rnd_inc    = {1'b0, sig_masked} + {1'b0, ulp};
     disc = g | s;
@@ -221,7 +221,7 @@ module x87_fpu (
   } fp_pipe_t;
 
   // ==========================================================================
-  // PIPE 0 — UNIT 1: Fast 1-Cycle Misc / Compare / FNSTSW / FXAM / FP80 Load
+  // PIPE 0, UNIT 1: Operations of 1 Clock (moves, constants, compare, FNSTSW, FXAM, MMX)
   // ==========================================================================
   fp_cdb_t misc_wb;
   wire is_misc_req = req0_valid && (
@@ -267,7 +267,7 @@ module x87_fpu (
     return {eq, 1'b0, 1'b0, lt};
   endfunction
 
-  // MMX: 1-cycle integer SIMD on the significands
+  // MMX: integer operations on the significands, 1 clock
   wire [63:0] mxa_y;
   mmx_simple u_mmx_a (.fn({req0_fnx, req0_cc}), .w(req0_width), .use_imm(req0_use_imm), .imm8(req0_imm8), .a(f0_fa[63:0]), .b(f0_fb[63:0]), .i32(req0_int_old), .y(mxa_y));
 
@@ -317,12 +317,12 @@ module x87_fpu (
   end
 
   // ==========================================================================
-  // PIPE 0 — UNIT 2: 3-Stage Dual-Path (Far/Close) ext80 Adder/Subtractor (FADD/FSUB)
-  //   Stage 1 (a1):     Far path: 15b exp diff + 67b right align shift;
-  //                     Close path (opp && df<=1): 1-bit align + 65b exact sub!
-  //   Stage 2 (a2):     Far path: 68b add/sub + 3:1 shift (+1/0/-1) -> normalized a2_sig!
-  //                     Close path: pure-FF clz67 + left shift -> normalized a2_sig!
-  //   Stage 3 (add_wb): Pure-FF round_ext80(a2_sig) ONLY (ZERO barrel shift in Stage 3!)
+  // PIPE 0, UNIT 2: Adder (FADD / FSUB), 3 Clocks
+  //   a1:     far path: exponent difference, right shift of the smaller operand;
+  //           close path (subtraction, exponents differ by at most 1): exact 65-bit difference
+  //   a2:     far path: sum, normalised by one place at most;
+  //           close path: leading zeros, left shift
+  //   add_wb: rounding
   // ==========================================================================
   wire is_add_req = req0_valid && (req0_op inside {UOP_FP_ADD, UOP_FP_SUB});
 
@@ -339,7 +339,7 @@ module x87_fpu (
   logic        a2_zero;
   fp_cdb_t     add_wb;
 
-  // Stage 1 comb: parallel Far-Path align + Close-Path exact 65-bit subtractor!
+  // a1: far path and close path side by side
   wire        a_sa       = f0_fa[79];
   wire        a_sb       = f0_fb[79] ^ (req0_op == UOP_FP_SUB);
   wire        a_opp_c    = (a_sa != a_sb);
@@ -353,8 +353,8 @@ module x87_fpu (
   wire [6:0]  a_dist     = (a_df >= 15'd67) ? 7'd67 : a_df[6:0];
   wire        a_is_close = a_opp_c && (a_exp_eq || ((a_df == 15'd1) && (a_exp_gt ? f0_fa[63] : f0_fb[63])));
 
-  // Parallel 3-LUT-level ctz64(x) + 3 (returns 67 if x==0) -> runs in parallel with a_ea - a_eb!
-  // Replaces 67-bit left barrel shifter + 67-input OR tree on Far-Path FADD sticky bit (-1.4 ns!)
+  // Trailing zeros of x, + 3 (67 if x = 0). The sticky bit of the far path is "fewer trailing zeros than the shift count", which can be found beside
+  // the exponent difference
   function automatic logic [6:0] ctz64_p3(input logic [63:0] x);
     logic [7:0] bnz, b;
     logic [2:0] bi, lo;
@@ -379,7 +379,7 @@ module x87_fpu (
     return {1'b0, bi, lo} + 7'd3;
   endfunction
 
-  // Far-Path barrel shifter uses ONLY 15-bit a_exp_gt; sticky bit uses parallel ctz64_p3!
+  // Far path
   wire [6:0]  a_tz_a     = ctz64_p3(f0_fa[63:0]);
   wire [6:0]  a_tz_b     = ctz64_p3(f0_fb[63:0]);
   wire [66:0] a_sh_in    = {a_exp_gt ? f0_fb[63:0] : f0_fa[63:0], 3'b000};
@@ -389,7 +389,7 @@ module x87_fpu (
   wire [66:0] a_sml_fin  = a_exp_eq ? {a_man_ge ? f0_fb[63:0] : f0_fa[63:0], 3'b000}
                                     : {a_sml_sh[66:1], a_sml_sh[0] | a_sml_lst};
 
-  // Close-Path exact 65-bit subtractor (0 sticky bits lost when df<=1!)
+  // Close path (exact: nothing is shifted out)
   wire [64:0] c_x0       = a_exp_eq ? {1'b0, f0_fa[63:0]}
                                     : (a_exp_gt ? {f0_fa[63:0], 1'b0} : {f0_fb[63:0], 1'b0});
   wire [64:0] c_y0       = a_exp_eq ? {1'b0, f0_fb[63:0]}
@@ -398,7 +398,7 @@ module x87_fpu (
   wire [64:0] c_d1       = {1'b0, f0_fb[63:0]} - {1'b0, f0_fa[63:0]};
   wire [64:0] c_diff65   = a_exp_eq ? (c_d0[64] ? {c_d1[63:0], 1'b0} : {c_d0[63:0], 1'b0}) : c_d0;
 
-  // Stage 2 comb: Far path (68b add/sub + 3:1 shift) IN PARALLEL with Close path (pure-FF clz67 + lshift)!
+  // a2: both paths
   wire [67:0] a2_sum_c   = a1_opp ? ({1'b0, a1_big} - {1'b0, a1_sml})
                                   : ({1'b0, a1_big} + {1'b0, a1_sml});
   wire [66:0] a2_far_sig = a2_sum_c[67] ? {a2_sum_c[67:2], |a2_sum_c[1:0]} :
@@ -421,7 +421,7 @@ module x87_fpu (
       add_wb.valid <= 1'b0; add_wb.prd_en <= 1'b0; add_wb.fp_writes_cc <= 1'b0;
       add_wb.fpcc <= '0; add_wb.fpcc_dst <= '0; add_wb.prd <= '0; add_wb.idata <= '0;
     end else begin
-      // Stage 1: classify + compare + parallel Far align / Close exact sub
+      // a1
       a1.valid   <= is_add_req && !(flush && rob_fl(flush_rng, req0_rob_idx));
       a1.rob_idx <= req0_rob_idx; a1.fprd <= req0_fprd; a1.fprd_en <= req0_fprd_en;
       a1.pc      <= pc0_mode;     a1.rc   <= rc0_mode;
@@ -445,7 +445,7 @@ module x87_fpu (
       a1_zsgn       <= (a_sa == a_sb) ? a_sa : (rc0_mode == 2'd1);
       a1_exp        <= {1'b0, a_ge ? a_ea : a_eb};
 
-      // Stage 2: fully normalized a2_sig & a2_exp ready at t=0 of Stage 3!
+      // a2
       a2      <= a1; a2.valid <= a1.valid && !(flush && rob_fl(flush_rng, a1.rob_idx));
       a2_spec <= a1_spec; a2_sval <= a1_sval;
       a2_sgn  <= a1_sgn;  a2_zsgn <= a1_zsgn;
@@ -453,7 +453,7 @@ module x87_fpu (
       a2_sig  <= a1_close ? a2_cls_sig : a2_far_sig;
       a2_exp  <= a1_close ? a2_cls_exp : a2_far_exp;
 
-      // Stage 3: pure-FF round_ext80 ONLY (0 barrel shift & 0 sync-reset on 80b fdata!)
+      // add_wb: rounding (without a reset of the data)
       add_wb.valid <= 1'b0;
       if (a2.valid && !(flush && rob_fl(flush_rng, a2.rob_idx))) begin
         add_wb.valid   <= 1'b1;
@@ -468,10 +468,10 @@ module x87_fpu (
   end
 
   // ==========================================================================
-  // PIPE 1 — UNIT 3: 3-Stage 12-DSP48E2 (22x16 Tiled) ext80 Multiplier (FMUL)
-  //   Stage 1 (m1):     12 parallel single-DSP 22x16 multiplies (0 cascade, -4 DSPs!)
-  //   Stage 2 (m2):     7-vector non-overlapping CSA + 128b sum + bit-127/126 norm
-  //   Stage 3 (mul_wb): round & output -> 3.0c back-to-back!
+  // PIPE 1, UNIT 3: Multiplier (FMUL), 3 Clocks, 12 DSP48E2 (22 x 16 bits each)
+  //   m1:     the 12 partial products
+  //   m2:     their sum (carry-save, then one 128-bit adder), normalised by one place at most
+  //   mul_wb: rounding
   // ==========================================================================
   wire is_mmx1_req = req1_valid && (req1_op == UOP_MMX_M);
   wire is_mmxm_req = is_mmx1_req && req1_fnx && (req1_cc <= MXM_MADD); // MMX multiplies travel through the FMUL pipeline as a "special value"
@@ -504,7 +504,7 @@ module x87_fpu (
   logic [66:0]        m2_sig;
   fp_cdb_t            mul_wb;
 
-  // Stage 2 comb: Zero-LUT concatenation into 7 vectors + 4-level 3:2 CSA + 128b add!
+  // The partial products as 7 numbers, four levels of 3:2 compression, one 128-bit adder
   wire [127:0] mv0 = {48'd0, pm20, 6'd0, pm00};
   wire [127:0] mv1 = {32'd0, pm21, 6'd0, pm01, 16'd0};
   wire [127:0] mv2 = {16'd0, pm22, 6'd0, pm02, 32'd0};
@@ -531,7 +531,7 @@ module x87_fpu (
       mul_wb.valid <= 1'b0; mul_wb.prd_en <= 1'b0; mul_wb.fp_writes_cc <= 1'b0;
       mul_wb.fpcc <= '0; mul_wb.fpcc_dst <= '0; mul_wb.prd <= '0; mul_wb.idata <= '0;
     end else begin
-      // Stage 1: 12 single-cycle DSP48E2 22x16 multiplies + special cases
+      // m1: partial products, special operands
       m1.valid   <= is_mul_req && !(flush && rob_fl(flush_rng, req1_rob_idx));
       m1.rob_idx <= req1_rob_idx; m1.fprd <= req1_fprd; m1.fprd_en <= req1_fprd_en;
       m1.pc      <= pc1_mode;     m1.rc   <= rc1_mode;
@@ -562,7 +562,7 @@ module x87_fpu (
       m1_mx <= is_mmxm_req;
       if (is_mmxm_req) m1_spec <= 1'b1;
 
-      // Stage 2: CSA + 128b add + normalize bit 127/126 + GRS
+      // m2: sum, normalise, guard bits
       m2 <= m1; m2.valid <= m1.valid && !(flush && rob_fl(flush_rng, m1.rob_idx));
       m2_spec <= m1_spec; m2_sval <= m1_mx ? {16'hFFFF, mxm_y} : m1_sval; m2_sgn <= m1_sgn;
       if (m1_prod[127]) begin
@@ -573,7 +573,7 @@ module x87_fpu (
         m2_sig <= {m1_prod[126:62], m1_prod[61], |m1_prod[60:0]};
       end
 
-      // Stage 3: round & output (0 sync-reset on 80b mul_wb.fdata!)
+      // mul_wb: rounding (without a reset of the data)
       mul_wb.valid <= 1'b0;
       if (m2.valid && !(flush && rob_fl(flush_rng, m2.rob_idx))) begin
         mul_wb.valid   <= 1'b1;
@@ -591,14 +591,14 @@ module x87_fpu (
   end
 
   // ==========================================================================
-  // PIPE 1 — UNIT 4: 100% Bit-Exact BRAM-LUT + DSP48E2 Goldschmidt FDIV / FSQRT
-  //   FDIV:  11 cycles (vs 35c Radix-4!)  |  FSQRT: 15 cycles (vs 67c Restoring!)
-  //   Exact signed remainder check guarantees 0 ULP error across all 2^160 inputs!
+  // PIPE 1, UNIT 4: One Operation at a Time: FDIV, FSQRT, FRNDINT, FXTRACT, FSCALE, Remainder, Transcendental
+  //   Division and square root: ROM, polynomial, one Goldschmidt step, exact remainder, rounding.
+  //   The remainder says which candidate is right, so the result is exact for all operands
   // ==========================================================================
   wire is_div_req  = req1_valid && (req1_op == UOP_FP_DIV);
   wire is_sqrt_req = req1_valid && (req1_op == UOP_FP_SQRT);
 
-  // 4096x72b Quadratic Chebyshev BRAM LUT (8 RAMB36E2 -> 35-bit Q0.35 seed!)
+  // ROM with the start values (4096 x 72 bits)
   logic [11:0] rom_addr;
   logic [71:0] rom_dout;
   x87_divsqrt_rom u_ds_rom (
@@ -607,12 +607,12 @@ module x87_fpu (
     .dout(rom_dout)
   );
 
-  // Zero-CLZ normal fast-path ROM indexing (subnormals routed through shared clz64 DS_SUBNORM -> DS_SUB_ROM!)
+  // Normal operands go to the ROM at once; subnormal ones are normalised first (DS_SUBNORM -> DS_SUB_ROM)
   wire signed [17:0] fast_nea = $signed({3'b0, (f1_fa[78:64] == 15'd0 ? 15'd1 : f1_fa[78:64])});
   wire signed [17:0] fast_neb = $signed({3'b0, (f1_fb[78:64] == 15'd0 ? 15'd1 : f1_fb[78:64])});
   wire signed [17:0] fast_unb = fast_nea - 18'sd16383;
 
-  // 4-Entry Exact Reciprocal Cache for FDIV (6-cycle hit -> -5c on repeated divisors in LU / C-Ray!)
+  // The reciprocals of the last 4 divisors (and of square roots): a division by one of them skips the ROM and the first multiplication
   logic        rc_v    [0:3];
   logic [63:0] rc_b    [0:3];
   logic [67:0] rc_r    [0:3];
@@ -659,7 +659,7 @@ module x87_fpu (
   wire                   is_p1_trans_req = req1_valid && (req1_op == UOP_FP_MISC) && req1_cc[3];
 
   // Remainder and transcendental instructions (x87_trans.sv: 15 DSP blocks, 12 block RAMs; less than 0.51 units in the last place of 64 bits after the rounding)
-  // v6.4: shares DS_ROUND round_ext80() with FDIV/FSQRT (-450 LUTs!)
+  // (their rounding is done in DS_ROUND, too)
   logic        trans_done, trans_need_rnd, trans_rnd_sgn;
   logic [79:0] trans_res;
   logic [3:0]  trans_fpcc;
@@ -680,21 +680,21 @@ module x87_fpu (
   logic               ds_sticky_q, ds_rbit_q, ds_uf_q;
   logic               ds_is_trans_rnd_q;
   logic [3:0]         ds_trans_fpcc_q;
-  logic               ds_rc_pend_q; // 1-cycle deferred FSQRT -> rc_b install from pure FF ds_wb.fdata!
+  logic               ds_rc_pend_q; // the reciprocal of a square root is entered a clock later, from ds_wb
   logic [14:0]        ds_rc_exp_q;
   logic signed [17:0] ds_exp;
   logic [64:0]        ds_ash;   // FDIV: A_sh (65b); FSQRT: {0, norm_a}
   logic [63:0]        ds_b;     // FDIV: norm_b (64b)
   logic [23:0]        ds_frac;  // 24-bit quadratic interpolation fraction
-  logic [15:0]        ds_t2;    // pre-squared (frac[23:8]^2)>>16 registered in DS_IDLE/DS_SUB_ROM!
-  logic [34:0]        ds_r0_q;  // saved 35-bit Q0.35 seed for parallel 68-bit R cache fill
-  logic [67:0]        ds_g, ds_h, ds_inv_q; // Goldschmidt state registers (Q2.66, 68b) + 1/sqrt(x) cache fill!
+  logic [15:0]        ds_t2;    // (frac[23:8]^2) >> 16, prepared in DS_IDLE / DS_SUB_ROM
+  logic [34:0]        ds_r0_q;  // start value, for the reciprocal cache
+  logic [67:0]        ds_g, ds_h, ds_inv_q; // G and H of the root (Q2.66), 1/sqrt(x) for the reciprocal cache
   logic [64:0]        ds_qcand, ds_quot;
-  logic signed [68:0] ds_rem69_q; // 1-cycle split between ga_prod & signed rem adjust!
+  logic signed [68:0] ds_rem69_q; // remainder, registered before the correction
   fp_cdb_t            ds_wb;
 
-  // v6.4 Shared single clz64 + 64b left-shifter & single 64b right-shifter across
-  // DS_SUBNORM + DS_MISC_UNP + DS_MISC_FRND + DS_MISC (-2.0K LUTs, 0 extra cycles!)
+  // One counter of leading zeros with a left shifter and one right shifter, shared by
+  // DS_SUBNORM, DS_MISC_UNP, DS_MISC_FRND and DS_MISC
   wire [63:0]         fx_em_c     = {46'd0, ds_misc_ea_q[17] ? 18'(-ds_misc_ea_q) : ds_misc_ea_q};
   wire [63:0]         sub_in      = (ds_st == DS_MISC_UNP) ? ds_misc_a[63:0] :
                                     (ds_st == DS_MISC)     ? ((ds_misc_cc == 2'd0) ? ds_misc_imp_q[63:0] : fx_em_c) :
@@ -727,18 +727,18 @@ module x87_fpu (
     end
   end
 
-  // Pre-square top 16 bits of fraction in DS_IDLE/DS_SUB_ROM (1 single DSP48E2, off DS_LUT path!)
+  // Square of the upper 16 bits of the fraction, a clock ahead
   wire [15:0] sq_fhi = (ds_st == DS_SUB_ROM)
                        ? (ds_is_sqrt ? ds_ash[52:37] : ds_b[51:36])
                        : (is_sqrt_req ? f1_fa[52:37] : f1_fb[51:36]);
   (* use_dsp = "yes" *) wire [31:0] sq_t2_raw = sq_fhi * sq_fhi;
 
-  // Dual 68x68 (34+34) 2-cycle DSP48E2 multipliers (M1: DSP mul -> M2: combine!)
+  // Two multipliers of 68 x 68 bits, 2 clocks (products, sum)
   logic [67:0] ga_x, ga_y, gb_x, gb_y;
   (* use_dsp = "yes" *) logic [67:0] ga_ll, ga_lh, ga_hl, ga_hh;
   (* use_dsp = "yes" *) logic [67:0] gb_ll, gb_lh, gb_hl, gb_hh;
 
-  // 1-LUT 3:2 Carry-Save Adder + single 102-bit carry chain (cuts 5 serial adders -> 1!)
+  // Sum of the partial products: 3:2 compression, one 102-bit adder
   wire [101:0] ga_t0    = {ga_hh, ga_ll[67:34]};
   wire [101:0] ga_t1    = {34'd0, ga_lh};
   wire [101:0] ga_t2    = {34'd0, ga_hl};
@@ -760,23 +760,23 @@ module x87_fpu (
   localparam logic [67:0] Q66_TWO   = 68'h8000_0000_0000_0000_0; // 2.0 in Q2.66
   localparam logic [67:0] Q66_ONE_5 = 68'h6000_0000_0000_0000_0; // 1.5 in Q2.66
 
-  // 2-Cycle Pipelined 35-bit Quadratic Chebyshev Interpolation (DS_LUT1: DSP PREG -> DS_LUT2: add!)
+  // Value of the polynomial, 2 clocks (DS_LUT1: products, DS_LUT2: sum)
   wire [34:0] rom_c0 = {1'b1, rom_dout[71:38]};
   wire [23:0] rom_c1 = rom_dout[37:14];
   wire [13:0] rom_c2 = rom_dout[13:0];
   logic [34:0] ds_lut_c0_q;
-  (* use_dsp = "yes" *) logic [40:0] ds_lut_p1hi_q; // 24x17 -> 1 DSP48E2 w/ internal PREG!
-  (* use_dsp = "yes" *) logic [18:0] ds_lut_p1lo_q; // 12x7  -> 1 DSP48E2 w/ internal PREG!
-  (* use_dsp = "yes" *) logic [29:0] ds_lut_p2_q;   // 14x16 -> 1 DSP48E2 w/ internal PREG!
+  (* use_dsp = "yes" *) logic [40:0] ds_lut_p1hi_q; // 24 x 17
+  (* use_dsp = "yes" *) logic [18:0] ds_lut_p1lo_q; // 12 x 7
+  (* use_dsp = "yes" *) logic [29:0] ds_lut_p2_q;   // 14 x 16
   wire [41:0] lut_p1_tot = {1'b0, ds_lut_p1hi_q} + {18'd0, ds_lut_p1lo_q, 5'd0} + 42'h1_0000;
   wire [29:0] lut_p2_rnd = ds_lut_p2_q + 30'h8000;
   wire [34:0] lut_r0     = ds_lut_c0_q - {11'd0, lut_p1_tot[40:17]} + {21'd0, lut_p2_rnd[29:16]};
 
-  // Clamp Q2.66 -> 65-bit candidate quotient in [2^64, 2^65-1]
+  // Candidate for the quotient or root, in [2^64, 2^65-1]
   wire [64:0] cand_q65 = ga_q66[67]  ? 65'h1_FFFF_FFFF_FFFF_FFFF :
                          !ga_q66[66] ? 65'h1_0000_0000_0000_0000 : ga_q66[66:2];
 
-  // Split Exact Remainder Check: Stage A computes 69b remainder; Stage B (DS_REM_ADJ) adjusts!
+  // Its exact remainder; the correction is in the next clock (DS_REM_ADJ)
   wire [68:0]         rem_xrad69_c = ds_odd ? {ds_ash[2:0], 66'd0} : {ds_ash[3:0], 65'd0};
   wire signed [68:0]  rem69_c      = (!ds_is_sqrt)
                                      ? ($signed({ds_ash[4:0], 64'd0}) - $signed(ga_prod[68:0]))
@@ -839,7 +839,7 @@ module x87_fpu (
     end else begin
       ds_wb.valid        <= 1'b0;
       ds_wb.fp_writes_cc <= 1'b0;
-      // 1-cycle deferred FSQRT -> Reciprocal Cache install from pure FF ds_wb.fdata (kills round_ext80 -> rc_b/CE!)
+      // The reciprocal of a square root is entered into the cache a clock later (the rounding would stand before the enables)
       ds_rc_pend_q <= 1'b0;
       if (ds_rc_pend_q && (ds_wb.fdata[78:64] == ds_rc_exp_q) && ds_wb.fdata[63]) begin
         rc_v[rc_ptr] <= 1'b1;
@@ -847,7 +847,7 @@ module x87_fpu (
         rc_r[rc_ptr] <= ds_inv_q;
         rc_ptr       <= rc_ptr + 2'd1;
       end
-      // Always advance DSP multiplier stage registers (only active in *_M1 states!)
+      // The registers of the multipliers load in every clock
       ga_ll <= ga_x[33:0]  * ga_y[33:0];
       ga_lh <= ga_x[33:0]  * ga_y[67:34];
       ga_hl <= ga_x[67:34] * ga_y[33:0];
@@ -858,7 +858,7 @@ module x87_fpu (
       gb_hl <= gb_x[67:34] * gb_y[33:0];
       gb_hh <= gb_x[67:34] * gb_y[67:34];
 
-      // Always advance DS_LUT1 0-CE DSP48E2 PREG products (breaks ROM -> DSP -> ga_hh path!)
+      // ... those of the polynomial, too
       ds_lut_c0_q   <= rom_c0;
       ds_lut_p1hi_q <= rom_c1 * ds_frac[23:7];
       ds_lut_p1lo_q <= rom_c1[23:12] * ds_frac[6:0];
@@ -929,7 +929,7 @@ module x87_fpu (
                 ds_frac <= f1_fb[51:28];
                 ds_t2   <= sq_t2_raw[31:16];
                 if (rc_any_hit) begin
-                  // 6-Cycle Reciprocal Cache Hit: skip DS_LUT + DS_DIV1 straight to DS_DIV2!
+                  // The reciprocal of this divisor is known: straight to the last multiplication
                   ga_x        <= {ash_c, 3'b000};
                   ga_y        <= rc_hit_r;
                   ds_rc_hit_q <= 1'b1;
@@ -996,7 +996,6 @@ module x87_fpu (
           if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) begin
             ds_st <= DS_IDLE;
           end else begin
-            // Share sub_lz/sub_norm & misc_rsh_out (-2.0K LUTs, 0 extra cycles!)
             ds_misc_ma_q <= sub_norm;
             ds_misc_ea_q <= $signed({3'b0, (ds_misc_a[78:64] == 15'd0) ? 15'd1 : ds_misc_a[78:64]})
                             - 18'sd16383 - $signed({12'd0, sub_lz});
@@ -1049,7 +1048,7 @@ module x87_fpu (
             ea_unb  = ds_misc_ea_q;
             mres    = ds_misc_a;
             case (ds_misc_cc)
-              2'd0: begin // FRNDINT (respecting ds_meta.rc; shares sub_norm left-shifter!)
+              2'd0: begin // FRNDINT
                 if (is_nan(ds_misc_a)) begin
                   mres = ds_misc_a | 80'h0000_4000_0000_0000_0000;
                 end else if (is_inf(ds_misc_a) || is_zero(ds_misc_a) || (ea_unb >= 18'sd63)) begin
@@ -1069,19 +1068,19 @@ module x87_fpu (
                     mres = {sa, 15'(ea_unb + 18'sd16383), misc_norm_q};
                 end
               end
-              2'd1: begin // FXTRACT_EXP -> unbiased exponent as ext80 (shares sub_lz/sub_norm!)
+              2'd1: begin // FXTRACT: exponent
                 if (is_nan(ds_misc_a))       mres = ds_misc_a | 80'h0000_4000_0000_0000_0000;
                 else if (is_inf(ds_misc_a))  mres = {1'b0, 15'h7FFF, 64'h8000_0000_0000_0000};
                 else if (is_zero(ds_misc_a)) mres = {1'b1, 15'h7FFF, 64'h8000_0000_0000_0000};
                 else if (ea_unb == 18'sd0)   mres = 80'd0;
                 else                         mres = {ea_unb[17], 15'(15'd16446 - {9'd0, misc_lz_q}), misc_norm_q};
               end
-              2'd2: begin // FXTRACT_SIG -> [1.0, 2.0) normalized significand
+              2'd2: begin // FXTRACT: significand in [1, 2)
                 if (is_nan(ds_misc_a))                           mres = ds_misc_a | 80'h0000_4000_0000_0000_0000;
                 else if (is_inf(ds_misc_a) || is_zero(ds_misc_a)) mres = ds_misc_a;
                 else                                             mres = {sa, 15'h3FFF, ma_norm};
               end
-              default: begin // cc=3: FSCALE (a * 2^trunc(b); shares misc_rsh_out!)
+              default: begin // FSCALE: a * 2^trunc(b)
                 if (is_nan(ds_misc_a) || is_nan(ds_misc_b)) begin
                   mres = pick_nan(ds_misc_a, ds_misc_b, 1'b0);
                 end else if (is_inf(ds_misc_b)) begin
@@ -1145,14 +1144,14 @@ module x87_fpu (
         end
 
         DS_LUT1: begin
-          // DSP48E2 PREG latches ds_lut_p1hi_q / p1lo_q / p2_q & ds_lut_c0_q unconditionally!
+          // (the products are latched)
           ds_st <= (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ? DS_IDLE : DS_LUT2;
         end
 
         DS_LUT2: begin
           if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
           else if (!ds_is_sqrt) begin
-            // FDIV 1-Iter Goldschmidt: N1=(A_sh<<3)*(r0<<31)>>66, D1=(B<<3)*(r0<<31)>>66 (35b!)
+            // FDIV: N1 = A * r0, D1 = B * r0
             ds_r0_q <= lut_r0;
             ga_x    <= {ds_ash, 3'b000};
             ga_y    <= {2'b00, lut_r0, 31'd0};
@@ -1160,7 +1159,7 @@ module x87_fpu (
             gb_y    <= {2'b00, lut_r0, 31'd0};
             ds_st   <= DS_DIV1_M1;
           end else begin
-            // FSQRT 1-Iter Goldschmidt: G0 = X_q*(y0<<31)>>66, H0 = y0<<30 (35b!)
+            // FSQRT: G0 = X * y0, H0 = y0 / 2
             ga_x  <= ds_odd ? {ds_ash[63:0], 4'b0000} : {1'b0, ds_ash[63:0], 3'b000};
             ga_y  <= {2'b00, lut_r0, 31'd0};
             ds_h  <= {3'b000, lut_r0, 30'd0};
@@ -1168,15 +1167,15 @@ module x87_fpu (
           end
         end
 
-        // ---- FDIV 1-Iteration Goldschmidt (9c miss / 6c rcache hit -> <=1 ULP pre-rem!) ----
+        // ---- FDIV: one Goldschmidt step ----
         DS_DIV1_M1: ds_st <= (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ? DS_IDLE : DS_DIV1_M2;
         DS_DIV1_M2: begin
           if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
           else begin
             logic [67:0] f1;
             f1    = Q66_TWO - gb_q66;
-            ga_x  <= ga_q66;                  ga_y <= f1; // N2 = N1 * (2 - D1) -> 68b quotient!
-            gb_x  <= {2'b00, ds_r0_q, 31'd0}; gb_y <= f1; // R68 = r0 * (2 - D1) -> 68b reciprocal cache!
+            ga_x  <= ga_q66;                  ga_y <= f1; // N2 = N1 * (2 - D1): the quotient
+            gb_x  <= {2'b00, ds_r0_q, 31'd0}; gb_y <= f1; // r0 * (2 - D1): the reciprocal, for the cache
             ds_st <= DS_DIV2_M1;
           end
         end
@@ -1197,7 +1196,7 @@ module x87_fpu (
           end
         end
 
-        // ---- FSQRT 1-Iteration Goldschmidt (11c total, -4c vs v5.1 -> <=1 ULP pre-rem!) ----
+        // ---- FSQRT: one Goldschmidt step ----
         DS_SQ0_M1: ds_st <= (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ? DS_IDLE : DS_SQ0_M2;
         DS_SQ0_M2: begin
           if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
@@ -1214,7 +1213,7 @@ module x87_fpu (
             logic [67:0] f0;
             f0    = Q66_ONE_5 - ga_q66;
             ga_x  <= ds_g; ga_y <= f0;
-            // Compute H1 = H0*(1.5 - G0*H0) = 0.5/sqrt(x) on idle gb multiplier -> pre-fill Reciprocal Cache!
+            // H1 = H0 * (1.5 - G0 * H0) = 0.5 / sqrt(x): for the reciprocal cache
             gb_x  <= ds_h; gb_y <= f0;
             ds_st <= DS_SQ1_M1;
           end
@@ -1223,7 +1222,7 @@ module x87_fpu (
         DS_SQ1_M2: begin
           if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
           else begin
-            ds_inv_q <= {gb_q66[66:0], 1'b0}; // 2*H1 = 1/sqrt(x) in Q2.66 (exact format of rc_r!)
+            ds_inv_q <= {gb_q66[66:0], 1'b0}; // 2 * H1 = 1 / sqrt(x) in the format of rc_r
             ds_qcand <= cand_q65;
             ga_x     <= {3'd0, cand_q65};
             ga_y     <= {3'd0, cand_q65};
@@ -1231,7 +1230,7 @@ module x87_fpu (
           end
         end
 
-        // ---- Shared Exact Remainder Check (2-stage pipelined!) & Final ext80 Round ----
+        // ---- Exact remainder, correction, rounding (division and root) ----
         DS_REM_M1: ds_st <= (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ? DS_IDLE : DS_REM_M2;
         DS_REM_M2: begin
           if (flush && rob_fl(flush_rng, ds_meta.rob_idx)) ds_st <= DS_IDLE;
@@ -1285,7 +1284,7 @@ module x87_fpu (
   end
 
   // ==========================================================================
-  // PIPE 1 — UNIT 5: ext80 Pack (fp32/fp64/int16/32/64/fp80): 1 or 3 clocks
+  // PIPE 1, UNIT 5: Pack (fp32, fp64, integers, the two parts of an fp80): 1 or 3 Clocks
   // fmt[2:0]: 0=fp32, 1=fp64, 2=int64, 3=int32, 4=int16, 5=fp80_lo64, 6=fp80_hi16
   // ==========================================================================
   wire is_pack_req = req1_valid && (req1_op == UOP_FP_PACK);
@@ -1339,7 +1338,7 @@ module x87_fpu (
              (req1_cc[2:0] inside {3'd5, 3'd6});
   end
 
-  // Stage 1 pre-compute exponent & shift amounts (uses local bypassed f1_fa!)
+  // First of the three stages: exponent and shift counts
   wire signed [16:0] pk0_e_unb    = $signed({2'b0, f1_fa[78:64]}) - 17'sd16383;
   wire signed [16:0] pk0_e_biased = pk0_e_unb + ((req1_cc[2:0] == 3'd1) ? 17'sd1023 : 17'sd127);
   wire signed [16:0] pk0_sh_int_s = 17'sd63 - pk0_e_unb;
@@ -1364,7 +1363,7 @@ module x87_fpu (
     is_f64 = (pk1_fmt == 3'd1);
     is_int = (pk1_fmt == 3'd2) || (pk1_fmt == 3'd3) || (pk1_fmt == 3'd4);
 
-    // v6.4: Unified single 64b right-shifter + ctz64_p3 sticky (deletes 3 of 4 64b barrel shifters -> -1.0K LUTs!)
+    // One right shifter for integers and subnormal numbers
     pk_rsh_eff = is_int ? pk1_rsh_int : pk1_rsh_fp;
     pk_m_rsh   = (pk_rsh_eff >= 7'd64) ? 64'd0 : (m >> pk_rsh_eff[5:0]);
     pk_tz      = ctz64_p3(m);
@@ -1448,7 +1447,7 @@ module x87_fpu (
     if (pk2_spec) begin
       p3_res = pk2_sval;
     end else if ((pk2_fmt == 3'd2) || (pk2_fmt == 3'd3) || (pk2_fmt == 3'd4)) begin
-      // Saturate out-of-range int16/int32/int64 to architectural x87 integer indefinite!
+      // An integer that does not fit becomes the "integer indefinite"
       if (pk2_fmt == 3'd4)
         p3_res = ((si < -64'sd32768) || (si > 64'sd32767)) ? 64'h0000_0000_0000_8000 : {48'd0, int_fin[15:0]};
       else if (pk2_fmt == 3'd3)
@@ -1510,18 +1509,17 @@ module x87_fpu (
   end
 
   // ==========================================================================
-  // Dual Independent Completion Arbitrators (Pipe 0 -> fp_wb0, Pipe 1 -> fp_wb1)
-  // Strict deterministic priority for add_wb (Pipe 0) & mul_wb (Pipe 1) enables
-  // 100% collision-free 2-cycle-early wakeup + 3.0c back-to-back FADD/FMUL!
+  // Write-Back (pipe 0 -> fp_wb0, pipe 1 -> fp_wb1)
+  // add_wb and mul_wb always go first, so that their results can be announced two clocks ahead;
+  // the others wait in a queue of 4 if they have to
   // ==========================================================================
-  // v6.4: Shrink wb1_q 8 -> 4 entries (mul_wb & pack_wb are mutually exclusive -> max flight <= 4!)
   fp_cdb_t    wb0_q [0:3], wb1_q [0:3];
   logic [2:0] wb0_cnt;
   logic [2:0] wb1_cnt;
   logic [1:0] wb0_head, wb0_tail;
   logic [1:0] wb1_head, wb1_tail;
 
-  // Flush gating kept ONLY on skid-FIFO pushes (u_be already flush-gates fp_wb0/fp_wb1!)
+  // (add_wb and mul_wb are not gated with the flush here: the back end does that)
   wire p0_misc_v = misc_wb.valid && !(flush && rob_fl(flush_rng, misc_wb.rob_idx));
   wire p1_mx_v   = mx1_wb.valid  && !(flush && rob_fl(flush_rng, mx1_wb.rob_idx));
   wire p1_ds_v   = ds_wb.valid   && !(flush && rob_fl(flush_rng, ds_wb.rob_idx));
@@ -1551,7 +1549,7 @@ module x87_fpu (
   assign fps_ev_v     = pk2_valid ? !pk2_prd_en : req1_pks;
   assign fps_ev_idx   = pk2_valid ? pk2_sq : req1_sq;
 
-  // Pure-FF early wakeup & next-cycle EX->EX bypass tags (0 LUTs on FADD/FMUL!)
+  // Early wake-up, and what will be on the write-back in the next clock
   wire wb0_next_empty = ((wb0_cnt == 3'd0) && !(add_wb.valid && misc_wb.valid)) ||
                         ((wb0_cnt == 3'd1) && !add_wb.valid && !misc_wb.valid);
   wire [1:0] p1_raw_cnt = {1'b0, mul_wb.valid} + {1'b0, mx1_wb.valid} + {1'b0, ds_wb.valid};
@@ -1577,7 +1575,7 @@ module x87_fpu (
   assign fp_s1_will_wb1  = m2.valid && m2.fprd_en;
   assign fp_s1_fprd1     = m2.fprd;
 
-  // Pure-FF muxed fp_wb0 / fp_wb1 outputs (no combinational flush_mask path!)
+  // Outputs: the adder / multiplier, else the oldest one in the queue, else what is just ready
   always_comb begin
     if (add_wb.valid) begin
       fp_wb0 = add_wb;
@@ -1607,19 +1605,19 @@ module x87_fpu (
       wb0_cnt <= 3'd0; wb0_head <= 2'd0; wb0_tail <= 2'd0;
       wb1_cnt <= 3'd0; wb1_head <= 2'd0; wb1_tail <= 2'd0;
     end else begin
-      // Invalidate any flushed entries sitting in skid FIFOs so they cannot leak post-flush!
+      // Flushed entries of the queues become invalid
       for (int i = 0; i < 4; i++) begin
         if (flush && rob_fl(flush_rng, wb0_q[i].rob_idx)) wb0_q[i].valid <= 1'b0;
         if (flush && rob_fl(flush_rng, wb1_q[i].rob_idx)) wb1_q[i].valid <= 1'b0;
       end
 
-      // Pipe 0 skid FIFO (add_wb always bypasses directly to fp_wb0!)
+      // Queue of pipe 0
       begin
         logic [1:0] nt0;
         logic [2:0] nc0;
         nt0 = wb0_tail; nc0 = wb0_cnt;
         if (add_wb.valid) begin
-          // add_wb emitted directly on fp_wb0; queue misc_wb if valid!
+          // (add_wb is on fp_wb0)
           if (p0_misc_v) begin wb0_q[nt0] <= misc_wb; nt0 = nt0 + 2'd1; nc0 = nc0 + 3'd1; end
         end else if (wb0_cnt != 3'd0) begin
           wb0_head <= wb0_head + 2'd1;
@@ -1633,13 +1631,13 @@ module x87_fpu (
 `endif
       end
 
-      // Pipe 1 skid FIFO (mul_wb always bypasses directly to fp_wb1!)
+      // Queue of pipe 1
       begin
         logic [1:0] nt1;
         logic [2:0] nc1;
         nt1 = wb1_tail; nc1 = wb1_cnt;
         if (mul_wb.valid) begin
-          // mul_wb emitted directly on fp_wb1; queue mx1_wb and/or ds_wb!
+          // (mul_wb is on fp_wb1)
           if (p1_mx_v)   begin wb1_q[nt1] <= mx1_wb;  nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
           if (p1_ds_v)   begin wb1_q[nt1] <= ds_wb;   nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
         end else if (wb1_cnt != 3'd0) begin
@@ -1648,7 +1646,7 @@ module x87_fpu (
           if (p1_mx_v)   begin wb1_q[nt1] <= mx1_wb;  nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
           if (p1_ds_v)   begin wb1_q[nt1] <= ds_wb;   nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
         end else if (mx1_wb.valid) begin
-          // mx1_wb emitted directly on fp_wb1; queue ds_wb if valid!
+          // (mx1_wb is on fp_wb1)
           if (p1_ds_v)   begin wb1_q[nt1] <= ds_wb;   nt1 = nt1 + 2'd1; nc1 = nc1 + 3'd1; end
         end
         wb1_tail <= nt1;

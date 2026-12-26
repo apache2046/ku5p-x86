@@ -1,14 +1,13 @@
 // ============================================================================
-// l1d_cache.sv — v6.4 128 KiB 4-Way BRAM L1D + 1-Entry WB + Full Store-HUM + L2-Hit Prefetcher
-// - 1024 sets x 4 ways x 32-byte lines = 128 KiB (32 RAMB36E2 data + 8 RAMB18E2 tags!)
-// - v6.4 LUTRAM Reclaim: dirty_w0..3 + plru_mem moved to 2x 1024x7b RAMB18E2 w/ 1-entry RAW bypass (-384 LUTRAMs!)
-// - v6.4 Full-L1D Store-HUM: uses idle u_mst0..3 tag BRAMs to commit ANY L1D-hitting store during refills!
-// - v6.4 L1D 2-Stream (+/-1) L2-Hit-Only Prefetcher: probes u_mst0..3 on free cycles, fetches clean-way
-//   lines from L2 URAM while serving full Load-HUM & Store-HUM, and aborts immediately on L2 miss (0 DDR4 stall)!
-// - v7 Store-gather buffer (SGB): every store miss is acknowledged into one 32-byte gather line. A completely
-//   written line never reads L2: sequential streams (REP MOVS/STOS, blits) go straight to L2 through the WB buffer,
-//   other full lines are installed in L1D; partially written lines are fetched and merged (as a store miss before).
-// - 1-Entry Victim WB Buffer overlaps dirty evictions w/ 1-cycle Posted L2 WB ack (kills DC_WB_WAIT!).
+// l1d_cache.sv — first-level data cache: 128 KB, 4 ways x 1024 sets x 32-byte lines, write-back
+// - Used by the load/store unit, and through its port by the system unit, the page walker and DMA (sys_use_l1d_in); the L1I probes it for newer copies
+// - A load is answered one clock after its address; loads and stores of one clock do not disturb each other (two copies of the tags)
+// - One miss at a time. Loads and stores that hit go on meanwhile (hit under miss: DC_REFILL_REQ, DC_PF_REQ)
+// - Store misses are gathered in 3 line buffers (SGB) and acknowledged at once. A completely written line never reads the L2: in a sequential stream
+//   (REP MOVS/STOS, blits) it goes straight to the L2, otherwise it is installed here; a partly written line is fetched and merged
+// - A modified line that is replaced waits in a buffer of one line (wb_*) while the new one is read already
+// - Prefetch: 2 streams (+1 / -1 line), and the next line after any load miss, but only what the L2 has; the L2 refuses at once if it does not
+// - Memories: 32 RAMB36E2 (data), 8 RAMB18E2 (tags), 2 RAMB18E2 (modified bits and replacement order)
 // ============================================================================
 module sdp_bram_64_be #(
   parameter int DEPTH     = 1024,
@@ -58,7 +57,7 @@ module l1d_cache (
   input  logic         clk,
   input  logic         rst,
 
-  // Load Port (from LSU, speculative)
+  // Loads (from the LSU, speculative)
   input  logic         ld_req,
   input  logic [31:0]  ld_addr,
   output logic         ld_resp_valid,
@@ -66,7 +65,7 @@ module l1d_cache (
   output logic [31:0]  ld_resp_rdata,
   output logic [63:0]  ld_resp_rdata64,
 
-  // Store Commit Port (from LSU SQ head, non-speculative)
+  // Stores (from the head of the store queue, retired)
   input  logic         st_req,
   input  logic [31:0]  st_addr,
   input  logic [31:0]  st_wdata,
@@ -75,18 +74,18 @@ module l1d_cache (
   input  logic [3:0]   st_hi_be,
   output logic         st_ack,
 
-  // Cache busy indicator + Non-Blocking Hit-Under-Miss (Load-HUM + Full Store-HUM!)
+  // State for the LSU
   input  logic         sys_use_l1d_in,
   output logic         busy,
   output logic         lsu_busy,
-  output logic         quiet_busy, // 100% pure-FF quiescence busy (cuts u_mld BRAM -> u_be/rob_done_v!)
+  output logic         quiet_busy, // from flip-flops only: something is going on
   output logic         hum_ready,
   output logic [9:0]   hum_miss_set,
   output logic         refill_done,
   output logic         hum_pf_valid,
   output logic [31:5]  hum_pf_addr,
 
-  // Registered SMC snoop to L1I + L1I-miss dirty-line coherence probe
+  // Written lines for the L1I (changed code), and the probe of the L1I for modified lines
   output logic         snoop_valid,
   output logic [31:5]  snoop_line_addr,
   input  logic         sq_empty_in,
@@ -96,7 +95,7 @@ module l1d_cache (
   output logic         ic_snoop_hit_ack,
   output logic [255:0] ic_snoop_rdata,
 
-  // L2 Cache Backing Interface (32-byte lines + L1D L2-hit-only prefetch abort!)
+  // L2 (lines of 32 bytes)
   output logic         l2_req,
   output logic         l2_wr,
   output logic         l2_is_pf,
@@ -107,7 +106,7 @@ module l1d_cache (
   input  logic         l2_pf_miss,
   input  logic [255:0] l2_rdata,
 
-  // Performance Counters & Hardware PMU
+  // Performance counters
   output logic [31:0]  cnt_ld_hits,
   output logic [31:0]  cnt_ld_misses,
   output logic [31:0]  cnt_st_hits,
@@ -145,7 +144,7 @@ module l1d_cache (
     DC_EVICT_RD,
     DC_EVICT_CAP,
     DC_REFILL_REQ,
-    DC_PF_REQ,      // v6.4: L1D L2-hit-only prefetch (serves full Load-HUM & Store-HUM!)
+    DC_PF_REQ,      // prefetch: waits for the L2 like DC_REFILL_REQ
     DC_REFILL_WR,
     DC_IC_PROBE,
     DC_IC_PROBE2,
@@ -157,7 +156,7 @@ module l1d_cache (
   logic                ic_checked_q;
 
   // Miss / Prefetch tracking
-  logic                miss_is_pf_q;    // 1 -> current DC_PF_REQ / DC_REFILL_WR is speculative L1D prefetch
+  logic                miss_is_pf_q;    // the line in DC_PF_REQ / DC_REFILL_WR is a prefetch
   logic                miss_is_sys_q;
   logic                miss_evict_q;
   logic                miss_wb_dirty_q;
@@ -167,16 +166,16 @@ module l1d_cache (
   logic [1:0]          miss_way_q;
   logic [TAG_BITS-1:0] evict_tag_q;
   logic [255:0]        refill_buf;
-  logic [6:0]          miss_dp_q;       // saved {dirty[3:0], plru[2:0]} for DC_REFILL_WR!
-  logic                hum_ready_q;     // C5 timing win: pure-FF hum_ready!
+  logic [6:0]          miss_dp_q;       // {modified[3:0], plru[2:0]} of the set, for DC_REFILL_WR
+  logic                hum_ready_q;     // hum_ready, prepared
 
-  // 1-Entry Victim Writeback Buffer
+  // The modified line that was replaced, on its way to the L2
   logic                wb_v_q;
   logic                wb_inflight_q;
   logic [31:5]         wb_addr_q;
   logic [255:0]        wb_data_q;
 
-  // Store-gather buffer. Invariant: the SGB line is never valid in L1D (it was allocated by a store miss, and every path
+  // Store-gather buffer. The SGB line is never valid in the L1D (it was allocated by a store miss, and every path
   // that could bring the line in - load miss, prefetch, IC probe - resolves or avoids the SGB first).
   // Three lines in a ring: allocated at the tail, resolved from the head (a load that misses on a line takes it out of the middle).
   // Their data: distributed RAM, a write and a read port (a line is installed or written back, never both at once).
@@ -202,13 +201,13 @@ module l1d_cache (
   always_comb begin sg_cnt = 3'd0; for (int i = 0; i < SGN; i++) sg_cnt = sg_cnt + {2'd0, sg_v_q[i]}; end
   logic [5:0]          sgb_age_q;
   logic                sgb_s1_v_q;      // store-side tags of the SGB set are valid this cycle
-  logic                st_rep_q;        // sys/DMA store (1-cycle request) waiting for the SGB to become free
+  logic                st_rep_q;        // store of the system unit / DMA (requested for one clock only) waiting for the SGB to become free
 
-  // v6.4: 2-Stream (+/-1) L1D L2-Hit-Only Prefetcher (trained on misses + chained prefetch hits!)
+  // Prefetch: 2 streams (+1 / -1 line), trained by misses and by hits on prefetched lines
   logic [31:5]         l1pf_last_q [0:1];
   logic [1:0]          l1pf_dir_q;      // 0=+1 line, 1=-1 line
   logic                l1pf_lru_q;
-  logic [1:0]          l1pf_tag_v_q;    // lines recently prefetched into L1D (for chained trigger!)
+  logic [1:0]          l1pf_tag_v_q;    // lines prefetched lately: a hit asks for the next one
   logic [31:5]         l1pf_tag_addr_q [0:1];
   logic                l1pf_pend_v_q;
   logic [31:5]         l1pf_pend_addr_q;
@@ -217,13 +216,13 @@ module l1d_cache (
   logic [31:5]         pf_s1_addr_q;
   logic                pf_s1_str_q;
 
-  // 4-Entry Fast Store-Line-Way Micro-Cache + 1-Stage Pipelined BRAM Store Tag Probe (`u_mst0..3`)
+  // Stores: the ways of the last 4 written lines are kept (st_lc_*), a store to them hits at once; others read the tags first (S1)
   logic [3:0]          st_lc_v_q;
   logic [31:5]         st_lc_line_q [0:3];
   logic [1:0]          st_lc_way_q  [0:3];
   logic [1:0]          st_lc_rr_q;
   logic                st_s1_v_q;
-  logic                st_s1_hum_pf_sent_q; // emit HUM hint once if store misses during refill!
+  logic                st_s1_hum_pf_sent_q; // the L2 has been asked for the line of this store already
   logic [31:0]         st_s1_addr_q;
   logic [31:0]         st_s1_wdata_q, st_s1_hi_wdata_q;
   logic [3:0]          st_s1_be_q,    st_s1_hi_be_q;
@@ -250,13 +249,13 @@ module l1d_cache (
   always_ff @(posedge clk) rf_q <= !rst && rf_fast;
 
   // Store-side tag port (u_mst0..3 & u_dp_st): SGB install probe > prefetch probe > store probe, selected by pure FFs.
-  // Guard against same-set READ_FIRST collision with DC_REFILL_WR meta_we!
+  // (not for the set that DC_REFILL_WR is writing: the block RAM would deliver the old tag)
   logic [SGN-1:0]      st_sg_m;
   always_comb for (int i = 0; i < SGN; i++) st_sg_m[i] = sg_v_q[i] && (st_addr[31:5] == sg_line_q[i]);
   wire                 st_sgb_m_c  = |st_sg_m;
   wire                 sgb_want    = sgb_v_q && !sgb_s1_v_q && (sgb_full_q ? !sg_strm_q[sg_hd_q] : (sgb_force_q || (sg_cnt >= 3'd3)));
-  // The sys/PTW/DMA master issues 1-cycle requests, and only while !quiet_busy. While it owns L1D the SGB may move only
-  // when no such request can arrive: its store is being replayed, or an L1I probe holds quiet_busy (it may need the SGB line!)
+  // The system unit, the page walker and DMA request for one clock, and only while !quiet_busy. While they own the L1D the SGB may move only
+  // when no such request can arrive: its store is being replayed, or an L1I probe holds quiet_busy (it may need the SGB line)
   wire                 ic_wait     = ic_snoop_req && !ic_checked_q && sq_empty_in;
   wire                 sgb_sys_ok  = !sys_use_l1d_in || st_rep_q || ic_wait;
   // In the slot of the refill the SGB takes the port even from a store in S1 (which is then presented again): it is the place where it cannot be passed by
@@ -285,11 +284,11 @@ module l1d_cache (
   wire                 st_s1_any_h = st_s1_h0 || st_s1_h1 || st_s1_h2 || st_s1_h3;
   wire [1:0]           st_s1_hway  = st_s1_h0 ? 2'd0 : st_s1_h1 ? 2'd1 : st_s1_h2 ? 2'd2 : 2'd3;
 
-  // Load / IC-Probe SDP BRAM read index
+  // Set that is read for a load or for the probe of the L1I
   wire [IDX_BITS-1:0] ld_idx = (state == DC_IC_PROBE || state == DC_IC_PROBE2)
                                ? ic_snoop_addr[14:5] : ld_addr[14:5];
 
-  // Load stage 1 pipeline registers & synchronous shadow tag BRAM outputs
+  // S1 of the loads: outputs of the block RAMs
   logic                ld_s1_valid;
   logic [31:0]         ld_s1_addr;
   logic [TAG_BITS:0]   r_ld_m0, r_ld_m1, r_ld_m2, r_ld_m3;
@@ -332,7 +331,7 @@ module l1d_cache (
   wire                ld_sgb_m      = |ld_sg_m;
   wire                ld_sg_full    = |(ld_sg_m & sg_full_q);
 
-  // Store Fast-Hit, Full-L1D Store-HUM (during DC_REFILL_REQ & DC_PF_REQ!), and S1 Store Hit/Miss
+  // Stores: hit through st_lc_*, hit under miss, hit in S1
   wire hum_st_ok       = in_hum_st && !miss_is_sys_q;
   wire st_fast_hit     = st_req && (state == DC_IDLE) && !st_s1_v_q && !ld_s1_miss && st_lc_hit_c;
   wire st_hum_fast_hit = st_req && hum_st_ok && !rf_slot && !st_s1_v_q &&
@@ -370,7 +369,7 @@ module l1d_cache (
     end
   endgenerate
 
-  // v6.4 BRAM Dirty + PLRU Arrays (2x 1024x7b RAMB18E2 w/ 1-entry RAW bypass -> saves 384 LUTRAMs!)
+  // Modified bits and replacement order, in two copies (loads, stores); one write can be bypassed
   logic                dp_we;
   logic [IDX_BITS-1:0] dp_wi;
   logic [6:0]          dp_wd; // {d3, d2, d1, d0, plru[2:0]}
@@ -405,19 +404,19 @@ module l1d_cache (
                                     (ld_s1_mway == 2'd2) ? r_ld_m2[TAG_BITS-1:0] :
                                                            r_ld_m3[TAG_BITS-1:0];
 
-  // Prefetch clean-way victim selection (when pf_s1_v_q == 1 in DC_IDLE)
+  // Prefetches only replace unmodified lines
   wire [3:0] pf_val_bits   = {r_st_m3[TAG_BITS], r_st_m2[TAG_BITS], r_st_m1[TAG_BITS], r_st_m0[TAG_BITS]};
   wire [3:0] pf_clean_mask = ~(pf_val_bits & st_d_bits);
   wire [1:0] pf_plru_vic   = pick_victim(pf_val_bits[0], pf_val_bits[1], pf_val_bits[2], pf_val_bits[3], st_plru);
   wire [1:0] pf_clean_way  = pf_clean_mask[pf_plru_vic] ? pf_plru_vic :
                              pf_clean_mask[0] ? 2'd0 : pf_clean_mask[1] ? 2'd1 : pf_clean_mask[2] ? 2'd2 : 2'd3;
 
-  // Forward declarations for tag BRAM writes
+  // Declared here because they are used before they are assigned
   logic                meta_we0, meta_we1, meta_we2, meta_we3;
   logic [IDX_BITS-1:0] meta_wi;
   logic [TAG_BITS:0]   meta_wd;
 
-  // 4 x 1024x18 SDP BRAM Load/IC-Probe tag arrays (2 RAMB36E2)
+  // Tags for loads and the L1I probe, 4 x 1024 x 18
   sdp_bram_18 #(.DEPTH(SETS), .ADDR_BITS(IDX_BITS), .DATA_W(TAG_BITS+1)) u_mld0 (
     .clk(clk), .we(meta_we0), .waddr(meta_wi), .wdata(meta_wd), .raddr(ld_idx), .rdata(r_ld_m0)
   );
@@ -431,7 +430,7 @@ module l1d_cache (
     .clk(clk), .we(meta_we3), .waddr(meta_wi), .wdata(meta_wd), .raddr(ld_idx), .rdata(r_ld_m3)
   );
 
-  // 4 x 1024x18 SDP BRAM Store / Prefetch tag arrays (2 RAMB36E2)
+  // Tags for stores, the SGB and the prefetch, 4 x 1024 x 18
   sdp_bram_18 #(.DEPTH(SETS), .ADDR_BITS(IDX_BITS), .DATA_W(TAG_BITS+1)) u_mst0 (
     .clk(clk), .we(meta_we0), .waddr(meta_wi), .wdata(meta_wd), .raddr(st_idx), .rdata(r_st_m0)
   );
@@ -445,7 +444,7 @@ module l1d_cache (
     .clk(clk), .we(meta_we3), .waddr(meta_wi), .wdata(meta_wd), .raddr(st_idx), .rdata(r_st_m3)
   );
 
-  // BRAM write port control
+  // Write port
   logic [31:0]         bram_wbe0, bram_wbe1, bram_wbe2, bram_wbe3;
   logic [IDX_BITS-1:0] bram_widx;
   logic [255:0]        bram_wdata;
@@ -548,7 +547,7 @@ module l1d_cache (
     endcase
   endfunction
 
-  // 1-hot OR-mux for Path #10 timing relief (replaces priority chain on ld_s1_h0..3!)
+  // The hit selects as AND-OR, not as a chain of priorities
   always_comb begin
     logic [63:0] q0, q1, q2, q3;
     logic [31:0] w_lo, w_hi;
@@ -590,7 +589,7 @@ module l1d_cache (
   assign lsu_busy         = (state != DC_IDLE) || ld_s1_miss || ic_wait;
   assign busy             = lsu_busy || st_s1_v_q || st_rep_q || sgb_s1_v_q;
   assign quiet_busy       = (state != DC_IDLE) || ld_s1_valid || st_s1_v_q || st_rep_q || sgb_s1_v_q || ic_wait;
-  assign hum_ready        = hum_ready_q; // pure FF!
+  assign hum_ready        = hum_ready_q; // from a flip-flop
   assign hum_miss_set     = miss_addr_q[14:5];
   assign refill_done      = rf_now || ((state == DC_PF_REQ) && l2_ack && l2_pf_miss);
   assign pmu_l1d_miss_cyc = (state != DC_IDLE) && (state != DC_RESET_SCRUB) && !miss_is_pf_q;
@@ -599,14 +598,14 @@ module l1d_cache (
   assign ic_snoop_hit_ack = (state == DC_IC_READ) || (state == DC_IC_WB_HIT);
   assign ic_snoop_rdata   = (state == DC_IC_WB_HIT) ? wb_data_q : miss_line_sel;
 
-  // L2 port: background WB drain (wb_inflight_q) is mutually exclusive with DC_REFILL_REQ / DC_PF_REQ!
+  // L2 port: the write-back goes first; it never runs beside DC_REFILL_REQ / DC_PF_REQ
   assign l2_req   = wb_inflight_q || (state == DC_REFILL_REQ) || (state == DC_PF_REQ);
   assign l2_wr    = wb_inflight_q;
   assign l2_is_pf = !wb_inflight_q && (state == DC_PF_REQ);
   assign l2_addr  = wb_inflight_q ? wb_addr_q : miss_addr_q[31:5];
   assign l2_wdata = wb_data_q;
 
-  // Clean Single-Write-Port Tag & BRAM Dirty/PLRU Updates
+  // Tags, modified bits and replacement order: one write port
   always_comb begin
     logic [3:0] new_d;
     meta_we0 = 1'b0; meta_we1 = 1'b0; meta_we2 = 1'b0; meta_we3 = 1'b0;
@@ -767,7 +766,7 @@ module l1d_cache (
       snoop_valid     <= st_ack;
       snoop_line_addr <= st_eff_addr[31:5];
 
-      // Chained prefetch-hit trigger: demand load hits a prefetched line -> immediately queue next line!
+      // A load hits a prefetched line: ask for the next one
       if (((state == DC_IDLE) || in_hum_st) && ld_s1_valid && ld_s1_any_hit && !sys_use_l1d_in) begin
         for (int s = 0; s < 2; s++) begin
           if (l1pf_tag_v_q[s] && (ld_s1_addr[31:5] == l1pf_tag_addr_q[s])) begin
@@ -806,7 +805,7 @@ module l1d_cache (
           end
 
           if (ld_s1_miss) begin
-            // Train 2-stream (+/-1) L1D prefetcher on demand load miss
+            // Train the streams with load misses
             if (!sys_use_l1d_in) begin
               logic [31:5] la;
               la = ld_s1_addr[31:5];
@@ -871,7 +870,7 @@ module l1d_cache (
                                  (ld_sgb_m && ld_sg_full)        ? DC_REFILL_WR : DC_REFILL_REQ;
             end
           end else if (sgb_s1_v_q) begin
-            // Install the SGB line: complete -> no L2 read; partial -> fetch and merge
+            // The oldest SGB line comes into the cache: complete -> no L2 read; partial -> fetch and merge
             logic [1:0] mway;
             logic       need_evict;
             mway       = pick_victim(r_st_m0[TAG_BITS], r_st_m1[TAG_BITS],
@@ -880,7 +879,7 @@ module l1d_cache (
                          (mway == 2'd1) ? (r_st_m1[TAG_BITS] && st_d_bits[1]) :
                          (mway == 2'd2) ? (r_st_m2[TAG_BITS] && st_d_bits[2]) :
                                           (r_st_m3[TAG_BITS] && st_d_bits[3]);
-            // Train 2-stream (+/-1) L1D prefetcher on partially written lines only
+            // Train the streams with partly written lines, too
             if (!sys_use_l1d_in && !sgb_full_q) begin
               logic [31:5] sa;
               sa = sgb_line_q;
@@ -954,10 +953,10 @@ module l1d_cache (
           end else if (pf_s1_v_q && !st_s1_v_q && !wb_inflight_q && !sys_use_l1d_in &&
                        !(wb_still_v && (wb_addr_q == pf_s1_addr_q)) &&
                        !(|pf_sg_m)) begin
-            // Evaluate 1-cycle L1D prefetch tag check (never steals a cycle from active loads or stores!)
+            // Tags for a prefetch: only when no load or store wants the clock
             pf_s1_v_q     <= 1'b0;
             l1pf_pend_v_q <= 1'b0;
-            // Keep any same-cycle ld_req alive into DC_PF_REQ so LSU never drops a load response!
+            // A load sent in this clock is answered in DC_PF_REQ
             ld_s1_valid         <= ld_req;
             ld_s1_addr          <= ld_addr;
             if (st_eff_hit) cnt_st_hits <= cnt_st_hits + 32'd1;
@@ -977,7 +976,7 @@ module l1d_cache (
               wb_inflight_q <= 1'b1;
             end
           end else begin
-            // If pf_s1_v_q couldn't launch due to st_req/wb_inflight, drop probe (l1pf_pend_v_q stays pending!)
+            // The prefetch could not start: it stays pending and is tried again
             pf_s1_v_q <= 1'b0;
             if (wb_still_v && !wb_inflight_q) wb_inflight_q <= 1'b1;
             if (st_eff_hit) cnt_st_hits <= cnt_st_hits + 32'd1;
@@ -1039,7 +1038,7 @@ module l1d_cache (
         end
 
         DC_REFILL_REQ, DC_PF_REQ: begin
-          // Full Load-HUM + Full-L1D Store-HUM (both st_lc fast hits AND u_mst0..3 S1 hits!)
+          // Hits under the miss: loads, and stores (st_lc_* or S1)
           if (st_hum_fast_hit || st_s1_hum_hit) cnt_st_hits <= cnt_st_hits + 32'd1;
           if (st_s1_hum_hit) begin
             logic [1:0] lc_ins;
@@ -1086,7 +1085,7 @@ module l1d_cache (
 
           if (sgb_probe_s0) st_s1_v_q <= 1'b0;                 // (slot of the refill: the tags of the store in S1 are not read again)
 
-          // Accept HUM load even on l2_ack cycle because hum_ready_q is pure-FF (BRAM output valid on DC_REFILL_WR!)
+          // A load that is sent with the clock of the answer has read the arrays, it is answered in the next state
           ld_s1_valid <= ld_req && (ld_addr[14:5] != miss_addr_q[14:5]);
           ld_s1_addr  <= ld_addr;
           if (l2_ack) begin
@@ -1099,7 +1098,7 @@ module l1d_cache (
               pf_s1_str_q  <= l1pf_pend_str_q;
             end
             if ((state == DC_PF_REQ) && l2_pf_miss) begin
-              // L2 miss on speculative L1D prefetch: abort immediately (0 DDR4 stall!)
+              // Prefetch: the L2 does not have the line
               miss_is_pf_q <= 1'b0;
               state        <= DC_IDLE;
             end else if (miss_is_sgb_q) begin
@@ -1125,7 +1124,7 @@ module l1d_cache (
             cnt_ld_hits <= cnt_ld_hits + 32'd1;
           end
           ld_s1_valid <= 1'b0;
-          // Invalidate any evicted {set, way} in the 4-entry store micro-cache, then install the merged SGB line!
+          // The replaced line leaves the micro-cache of the stores, the merged line enters it
           for (int k = 0; k < 4; k++) begin
             if (st_lc_v_q[k] && (st_lc_line_q[k][14:5] == miss_addr_q[14:5]) &&
                 (st_lc_way_q[k] == miss_way_q)) begin
@@ -1142,12 +1141,12 @@ module l1d_cache (
           miss_nofetch_q <= 1'b0;
           if (sgb_probe_s0) sgb_s1_v_q <= 1'b1;
           if (miss_is_pf_q) begin
-            // Record prefetched line for chained next-line prefetch trigger on hit!
+            // A hit on this line will ask for the next one
             l1pf_tag_v_q[pf_s1_str_q]    <= 1'b1;
             l1pf_tag_addr_q[pf_s1_str_q] <= miss_addr_q[31:5];
             miss_is_pf_q                 <= 1'b0;
           end else if (pf_probe_s0) begin
-            // Free u_mst0..3 probe on DC_REFILL_WR -> next cycle DC_IDLE launches L2-hit prefetch with 0 bubbles!
+            // The tag port is free: probe for the prefetch, which can start in the next clock
             pf_s1_v_q    <= 1'b1;
             pf_s1_str_q  <= l1pf_pend_str_q;
           end

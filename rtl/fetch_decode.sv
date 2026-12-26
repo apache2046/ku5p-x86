@@ -1,14 +1,11 @@
 // ============================================================================
-// fetch_decode.sv — High-Fmax Superscalar 2-Wide x86-32 + x87 Frontend (v3.3)
-// Pipeline: F1 -> F2 (prefix predecode) -> Circular fb_q[0:3]
-//           -> Pre-aligned 32B ibuf[0:31] (D1: ZERO barrel shift before decode!)
-//           -> D2a (u_dec0/1 || u_bpu) -> D2b (d3_u/d3_bpu) -> UQ[0:11]
-// Key v3.3 Physical-Timing Optimizations (~13-14 LUT levels -> 220+ MHz XCKU5P):
-//   - Pre-aligned ibuf[0:31] feeds u_len0 & gen_len1[1..7] directly from FFs!
-//   - Parallel merged[0:47] splices fb_q[fb_head] at ibuf_cnt in parallel with u_len!
-//   - 0-bubble predicted-taken target load directly through merged[i + d1_consumed]!
-//   - Circular fb_q[0:3] never shifts 800 bytes on pop; small 4-entry cm[0:3] tracks FTB!
-//   - D2b register (`d3_u`/`d3_bpu`) completely decouples u_bpu & u_dec0 from uq[0:11]!
+// fetch_decode.sv — front end: fetch, x86 decoding (2 instructions a clock), micro-op cache path, micro-op queue
+// Decoder path:   F1 (address, FTB) -> F2 (line of the L1I with predecode bits) -> queue of 4 packets of 16 bytes (fb_q)
+//                 -> D1 (32-byte buffer ibuf, always aligned to the next instruction: lengths, prefixes, two instructions)
+//                 -> D2a (two decoders, the second one only for simple instructions; ucode_seq; REP MOVS/STOS; branch predictor)
+//                 -> D2b (d3_u: prediction stamped in, lines for the micro-op cache are built) -> micro-op queue (16 entries)
+// Micro-op cache: F1 -> F2 -> micro-op queue, up to 4 micro-ops a clock (UC_DIRECT = 1)
+// The queue gives 3 micro-ops a clock to the renaming in ooo_backend.sv
 // ============================================================================
 // One signal chosen by the final direction of the branch in F2 / D2, the last thing the predictor knows: a LUT5 behind it, not more. It is a module, and its instances have
 // dont_touch, because synthesis joins equal parts of expressions: the direction once for all, the choice behind it. (dont_touch on a net does not help against that, the net
@@ -126,7 +123,7 @@ module fetch_decode #(
   input  logic                             bpu_d_ovr_not,
   input  logic [x86_k62_pkg::BR_TAG_BITS-1:0] bpu_d_br_tag,
 
-  // Uop Queue -> Rename/Dispatch (3 uops/cycle + pre-decoded static dispatch metadata!)
+  // Micro-op queue -> rename / dispatch (3 a clock, with the decoded data for the dispatch)
   output x86_k62_pkg::dec_uop_t            uq_out [0:2],
   output x86_k62_pkg::uq_meta_t            uq_meta_out [0:2],
   input  logic [1:0]                       uq_pop_cnt,
@@ -140,7 +137,7 @@ module fetch_decode #(
   wire sys_mode = SYS_MODE_CONST ? SYS_MODE_VAL : sys_mode_in;
 
   // --------------------------------------------------------------------------
-  // 1. Circular 4-Entry Fetch Packet Queue (NEVER shifts 800 FFs on pop!)
+  // 1. Queue of 4 Fetch Packets (a ring: nothing is shifted)
   // --------------------------------------------------------------------------
   typedef struct packed {
     logic [15:0][7:0] bytes;
@@ -162,8 +159,8 @@ module fetch_decode #(
   logic       ibuf_no_uc_q, d2_no_uc_q;
 
   // --------------------------------------------------------------------------
-  // 2. Pre-Aligned 32-Byte Instruction Buffer `ibuf` + Circular 4-Entry `cm`
-  //    Byte 0 is ALWAYS Slot 0; circular cm[0:3] NEVER shifts pred_target/pc!
+  // 2. Instruction Buffer of 32 Bytes (`ibuf`: byte 0 is the next one to decode) and the
+  //    Chunks its Bytes Come From (`cm`, a ring of 4: length, address and prediction of each)
   // --------------------------------------------------------------------------
   typedef struct packed {
     logic [4:0]  len;         // original F1 chunk length (1..16)
@@ -185,7 +182,7 @@ module fetch_decode #(
 
   logic [31:0][7:0] ibuf_b;
   logic [31:0]      ibuf_pa, ibuf_0f, ibuf_mrm;
-  // v6.4: Derive 66/67/F3/F2/seg ONLY for active prefix window ibuf_b[0..5] (-1.4K LUTs, -672 FFs!)
+  // The kind of a prefix is only needed for the first 6 bytes, so it is decoded here and not stored for all of them
   logic [5:0]       ib_p66, ib_p67, ib_pf3, ib_pf2;
   logic [5:0][2:0]  ib_pseg;
   always_comb begin
@@ -204,7 +201,7 @@ module fetch_decode #(
   logic [5:0]       ibuf_cnt;      // 0..32 valid contiguous bytes in ibuf[0..ibuf_cnt-1]
   (* extract_enable = "no" *) logic [31:0] ibuf_pc;   // PC of ibuf_b[0] (no enable: it would wait for the direction of the branch, see ibuf_pc_d_c)
   logic             ibuf_has_taken;// 1 -> last chunk in ibuf had pred_taken=1
-  // 1-cycle D1 prefix peel accumulator for instructions with >=3 prefixes (0 LUTs on fast path!)
+  // Three or more prefixes: two at a time are taken out in D1 (d1_peel) and collected here
   typedef struct packed {
     logic        active;
     logic        has_66;
@@ -224,9 +221,9 @@ module fetch_decode #(
   logic [4:0]       cm_rem0_q;
   logic [3:0]       cm_off0_q;
 
-  // F1/F2 State + 2-Way 1024-Entry Compressed-Meta BRAM Micro-Op Cache Mode State
+  // F1/F2 state, state of the micro-op cache path
   localparam int UC_BITS = 12; // 1024 sets x 4 ways = 4096 lines x 4 uops = 16384 uops
-  // Local registered mode FFs (all mode bits only change across u_sys/init_we pipeline flushes -> cuts u_sys->u_fe!)
+  // Copies of the mode bits (they only change with a flush by the system unit)
   (* equivalent_register_removal = "no", max_fanout = 32 *) logic fe_cs_d_q;
   (* equivalent_register_removal = "no", max_fanout = 32 *) logic fe_ss_b_q;
   logic fe_vm_q, fe_tsc_trap_q, fe_fpu_nm_q, fe_fpu_fw_q;
@@ -244,8 +241,8 @@ module fetch_decode #(
   logic [4:0]  f2_meta_len;
   logic        f2_meta_pred_taken;
   logic [31:0] f2_meta_pred_target;
-  logic        uc_mode_q;            // 1 = streaming 3-wide from BRAM uop_cache; 0 = legacy DEC
-  logic        f1_came_from_taken_q; // 1 = DEC f1_pc is a clean FTB taken target -> safe UC re-entry
+  logic        uc_mode_q;            // 1: lines of the micro-op cache; 0: decoder path
+  logic        f1_came_from_taken_q; // 1: f1_pc is the target of a predicted branch, where a line of the micro-op cache may begin
   logic        uc_f2_valid;
   logic [UC_BITS-1:0] uc_f2_idx;
   logic        uc_f2_pred_tkn;
@@ -275,19 +272,18 @@ module fetch_decode #(
   logic [2:0]  uc_b_cnt;
   dec_uop_t    uc_b_u [0:3];
   logic        uc_b_has_br, uc_b_br_cond, uc_b_br_call, uc_b_br_ret, uc_b_br_ind, uc_b_pred_tkn, uc_b_jmp_fold;
-  // 1-cycle pure-FF commit stage between uc_b_* and u_uc write port (0-LUT u_uc WE!)
+  // One more register stage between the line builder (uc_b_*) and the write port of the micro-op cache
   logic        uc_c_valid;
   logic [31:0] uc_c_start_pc, uc_c_next_pc, uc_c_pred_tgt, uc_c_br_pc;
   logic [2:0]  uc_c_cnt;
   dec_uop_t    uc_c_u [0:3];
   logic        uc_c_has_br, uc_c_br_cond, uc_c_br_call, uc_c_br_ret, uc_c_br_ind, uc_c_pred_tkn, uc_c_jmp_fold;
 
-  // Pure-FF F1 PC (cuts u_be/redirect_pc_q -> u_uc -> u_bpu/u_scl2 & shaves -0.65 ns off f1_pc -> u_uc!)
   wire  [31:0] eff_f1_pc = f1_pc;
   wire  [31:0] f1_lin_pc = seg_base_cs + eff_f1_pc;
   assign pmu_uc_hit_cyc  = uc_f2_valid;
 
-  // Code-context generation: keeps UC + FTB contents across CS/SS/mode switches (Win98 16/32-bit thunks!)
+  // Number of the code context: the contents of the micro-op cache and of the FTB survive changes between 16-bit and 32-bit code (uc_ctx in uop_cache.sv)
   localparam int UC_GEN_W = 7;
   logic [UC_GEN_W-1:0] uc_gen;
   logic                uc_ctx_dirty, uc_scrub_start;
@@ -435,8 +431,8 @@ module fetch_decode #(
            (x == 8'h36) || (x == 8'h64) || (x == 8'h65) || (x == 8'hF0);
   endfunction
 
-  // NOTE: Avoid mixing '?' wildcards and exact literals in the same comma-separated
-  // casez item — Vivado 2025.2 synth_design silently drops '?' wildcards in mixed lists!
+  // Written without casez: Vivado 2025.2 silently drops the '?' wildcards of an item that mixes
+  // them with exact values in one list
   function automatic logic byte_has_modrm_1b(input logic [7:0] x);
     return ((x[7:6] == 2'b00) && !x[2]) ||              // 00..03, 08..0B, ..., 38..3B (8'b00??_?0??)
            (x[7:4] == 4'h8) ||                          // 80..8F
@@ -460,7 +456,7 @@ module fetch_decode #(
     endcase
   endfunction
 
-  // F2: Extract 16 bytes and their predecode bits (prefix / 0F / ModR/M) from the 32-byte L1I line
+  // F2: 16 bytes and their predecode bits (prefix / 0F / ModR/M) out of the 32-byte line
   fb_entry_t f2_new;
   always_comb begin
     logic [4:0] off, bi;
@@ -488,7 +484,7 @@ module fetch_decode #(
 `endif
 
   // --------------------------------------------------------------------------
-  // 3. D2a -> D2b (`d3_u`/`d3_bpu`) -> Uop Queue (`uq[0:11]`)
+  // 3. D2a -> D2b (`d3_u`) -> Micro-Op Queue
   // --------------------------------------------------------------------------
   typedef struct packed {
     logic        valid;
@@ -535,7 +531,7 @@ module fetch_decode #(
   (* max_fanout = 64 *) d2_pkt_t d2_p1;
   d2_br_t  d2_br;
   logic    d2_emit_hi;
-  // Hardware D2a 4x-Unrolled REP MOVS/STOS Micro-Loop Engine & Multi-Beat uCode Sequencer
+  // State of the REP MOVS/STOS loop and of the microcode sequencer
   logic [1:0]  rep_st_q;
   logic        rep_single_q;
   // How often a REP MOVS/STOS runs, by its address: no flush at its end, nor between the 4x part and the rest. 256 places (they were 16: the copy routines of one display driver
@@ -633,7 +629,7 @@ module fetch_decode #(
   logic [2:0]  uc_st_q;
   logic [4:0]  uc_cnt_q;
 
-  // D2b Pipeline Register (completely breaks u_bpu & u_dec0 -> uq[0:15] & uc_b paths!)
+  // D2b register: separates the predictor and the decoders from the queue and the line builder
   dec_uop_t            d3_u [0:3];
   logic [2:0]          d3_n;
   // Found out beside the decoder: the instruction in slot 0 is not what the decoder makes of it. Its first uop is replaced in D2b, the others never retire.
@@ -647,7 +643,7 @@ module fetch_decode #(
   logic [31:0]         d3_start_pc, d3_end_pc;
   logic                d3_br_cond, d3_br_call, d3_br_ret, d3_br_ind;
 
-  localparam int UQ_SIZE = 16; // 16-entry power-of-2 UQ (v6.4: 4-bank LUTRAM uq_b0..b3 -> -3.8K LUTs, -3.9K FFs!)
+  localparam int UQ_SIZE = 16; // 4 banks of distributed RAM
   localparam int UQ_W    = $bits(dec_uop_t);
   (* ram_style = "distributed" *) logic [UQ_W-1:0] uq_b0 [0:3];
   (* ram_style = "distributed" *) logic [UQ_W-1:0] uq_b1 [0:3];
@@ -668,10 +664,10 @@ module fetch_decode #(
   wire  [4:0] uq_free = 5'(UQ_SIZE) - uq_cnt;
   assign dbg_uq_cnt = uq_cnt[3:0];
 
-  // D2b -> UQ stall (pure 2-LUT FF compare!)
+  // D2b has to wait for room in the queue
   wire d3_stall = (d3_n != 3'd0) && ({2'b0, d3_n} > uq_free);
 
-  // D2a End-Chunk & BPU Drive (handles up to 3 chunks spanned by a single packet!)
+  // Which fetch chunk the group in D2 ends in (it can reach over 3 of them), for the predictor
   logic        d2_bpu_active;
   logic        d2_end_pred, d2_end_at_end, d2_false_ftb_nonbr;
   logic [31:0] d2_end_fpc, d2_end_ptgt;
@@ -721,7 +717,7 @@ module fetch_decode #(
                          (d2_p1.valid ? d2_p1.next_pc : d2_p0.next_pc);
   end
 
-  // Shared BPU Decode Port: 0-LUT FF-driven from uc_f2_br_* (zero BRAM DOUT on BPU path!)
+  // Decode port of the predictor, shared by both paths; for the micro-op cache from the registers uc_f2_br_*
   assign bpu_d_br_valid       = uc_f2_valid ? (!redirect_valid && uc_f2_has_br)
                                             : (d2_bpu_active && d2_br.br_valid);
   assign bpu_d_uc_br          = uc_f2_valid && uc_f2_has_br;
@@ -756,7 +752,7 @@ module fetch_decode #(
   (* dont_touch = "true" *) by_dir u_dir_uc (.dir_known(bpu_d_dir_known), .dir_val(bpu_d_dir_val), .dir_cnt(bpu_d_dir_cnt), .if_tkn(uc_ovr_tkn_c), .if_not(uc_ovr_not_c), .y(uc_bpu_override));
   wire [31:0] uc_override_pc  = bpu_d_pred_taken ? bpu_d_pred_target : uc_f2_fall_pc;
 
-  // 1-cycle registered UC prediction update from pure FFs (cuts u_bpu/u_scl1 -> u_uc LUTRAM!)
+  // The prediction that is stored in the line of the micro-op cache is updated one clock later
   assign uc_pred_upd_en  = uc_upd_en_q && !uc_wr_en && !smc_inval && !uc_evict_inval && !smc_hot_inval && !redirect_valid;
   assign uc_pred_upd_idx = uc_upd_idx_q;
   assign uc_pred_upd_tkn = d3_bpu_tkn;
@@ -768,7 +764,7 @@ module fetch_decode #(
   wire         d2_redir_not_c   = d2_false_redir_c || (!uc_f2_valid && bpu_d_ovr_not);
   (* dont_touch = "true" *) by_dir u_dir_d2 (.dir_known(bpu_d_dir_known), .dir_val(bpu_d_dir_val), .dir_cnt(bpu_d_dir_cnt), .if_tkn(d2_redir_tkn_c), .if_not(d2_redir_not_c), .y(d2_redirect));
 
-  // Effective BPU metadata for D2a -> D2b latch (ZERO path through u_dec0/u_dec1!)
+  // Prediction for the D2a -> D2b register
   wire                   eff_bpu_tkn = d2_br.bpu_done ? d2_p0.pred_taken  : bpu_d_pred_taken;
   wire [31:0]            eff_bpu_tgt = d2_br.bpu_done ? d2_p0.pred_target : bpu_d_pred_target;
   wire [BR_TAG_BITS-1:0] eff_bpu_tag = d2_br.bpu_done ? d2_p0.pred_br_tag : bpu_d_br_tag;
@@ -782,7 +778,7 @@ module fetch_decode #(
   logic [2:0] mx_bal_q;
   logic       mx_pipe1_q;      // (mx_bal_q == 0)
 
-  // u_dec0 / u_dec1 run completely independent of u_bpu (pred_* stamped in D2b!)
+  // The decoders do not see the prediction, it is put in in D2b
   x86_uop_dec #(.SIMPLE_ONLY(1'b0)) u_dec0 (
     .valid_in(d2_p0.valid), .pc(d2_p0.pc), .next_pc(d2_p0.next_pc),
     .cs_d_mode(fe_cs_d_q), .ss_b_mode(fe_ss_b_q),
@@ -850,7 +846,7 @@ module fetch_decode #(
   logic       d2_needs_hi;
   logic       d2_stall;
 
-  // D2a Hardware Microcode Sequencer (PUSHA/POPA/ENTER/CMPS/LODS/SCAS/INS/OUTS)
+  // Microcode sequencer for instructions of several steps (see ucode_seq.sv)
   logic        d2_is_ucode, uc_done;
   dec_uop_t    uc_u [0:3];
   logic [2:0]  uc_n, uc_next_st;
@@ -940,7 +936,7 @@ module fetch_decode #(
       for (int k = 0; k < 4; k++) d2_push_u[k] = uc_u[k];
       d2_push_n = uc_n;
     end else if (d2_is_rep) begin
-      // Hardware D2a Micro-Loop Engine: 4x unrolled W32 (1.0c/dword!), 1x W8/W16/tail, & 0-flush exit guard!
+      // REP MOVS / STOS: 4 dwords a round, or single elements; with a predicted count a guard branch ends it without a flush
       if (rep_exit_emit) begin
         d2_push_u[0] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.next_pc);
         d2_push_u[0].width = rep_aw; d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_ECX;
@@ -949,7 +945,7 @@ module fetch_decode #(
         d2_push_u[0].pred_target = d2_p0.next_pc;
         d2_push_n = 3'd1;
       end else if (rep_use_4x && !rep_is_copy) begin
-        // Mode 1: REP STOSD 4x (7 uops / 4 dwords: st 0 -> 1 -> 0)
+        // STOSD 4x: 7 micro-ops for 4 dwords (st 0 -> 1 -> 0)
         if (rep_st_q == 2'd0) begin
           d2_push_u[0] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.next_pc);
           d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_ECX; d2_push_u[0].cc = 4'd2;
@@ -977,7 +973,7 @@ module fetch_decode #(
           d2_push_n = 3'd3;
         end
       end else if (rep_use_4x && rep_is_copy) begin
-        // Mode 2: REP MOVSD 4x (st 0 entry overlap guard -> loop st 1 -> 2 -> 3 -> 1, 12 uops / 4 dwords!)
+        // MOVSD 4x: 12 micro-ops for 4 dwords (st 0: check for overlap, once; then st 1 -> 2 -> 3 -> 1)
         if (rep_st_q == 2'd0) begin
           // The guard compares linear addresses, so any pair of segments may use the fast path
           d2_push_u[0] = mk_rep_base(UOP_ADD, FU_ALU, d2_p0.pc, d2_p0.next_pc);
@@ -1039,7 +1035,7 @@ module fetch_decode #(
           d2_push_n = 3'd4;
         end
       end else if (!rep_is_copy) begin
-        // Mode 3: REP STOS 1x (W8/W16, 16-bit, segmented, or W32 tail: 4 uops / iter, 0 L1I fetches!)
+        // STOS 1x: bytes, words, 16-bit addresses, the rest of a 4x loop, single step (4 micro-ops for one element)
         d2_push_u[0] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.next_pc);
         d2_push_u[0].width = rep_aw; d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_ECX; d2_push_u[0].cc = 4'd0;
         d2_push_u[0].imm = d2_p0.next_pc; d2_push_u[0].is_branch = 1'b1; d2_push_u[0].pred_target = d2_p0.next_pc;
@@ -1056,7 +1052,7 @@ module fetch_decode #(
         d2_push_u[3].is_last_uop = 1'b1;
         d2_push_n = 3'd4;
       end else begin
-        // Mode 4: REP MOVS 1x (W8/W16, 16-bit, segmented, overlapping W32, or W32 tail: 6 uops / iter)
+        // MOVS 1x: the same, and overlapping areas (6 micro-ops for one element)
         if (rep_st_q == 2'd0) begin
           d2_push_u[0] = mk_rep_base(UOP_JCC, FU_BR, d2_p0.pc, d2_p0.next_pc);
           d2_push_u[0].width = rep_aw; d2_push_u[0].has_base = 1'b1; d2_push_u[0].rs1 = REG_ECX; d2_push_u[0].cc = 4'd0;
@@ -1085,7 +1081,7 @@ module fetch_decode #(
       end
     end else begin
       if (d2_p1.valid && d2_p1_cs_flt) begin
-        // Slot 0 ok, Slot 1 crosses CS limit -> emit Slot 0 uops + #GP(0) at d2_p1.pc!
+        // The second instruction crosses the CS limit: the first one, then #GP(0) at the second
         rem_uops     = {1'b0, d2_n0} + 4'd1;
         d2_push_u[0] = d2_u0[0];
         d2_push_u[1] = (d2_n0 == 3'd1) ? mk_rep_base(UOP_FAULT, FU_SYS, d2_p1.pc, d2_p1.next_pc) : d2_u0[1];
@@ -1096,7 +1092,7 @@ module fetch_decode #(
           d2_push_u[2].imm = {27'd0, EXC_GP}; d2_push_u[2].is_last_uop = 1'b1;
         end
       end else if (d2_p1.valid && d2_br.is_hammock) begin
-        // Dynamic 1-Insn Hammock If-Conversion: Jcc +len; 1-uop reg-ALU -> 1 predicated ALU uop!
+        // Hammock: a short forward Jcc over one ALU instruction becomes one predicated ALU micro-op
         ham_u             = d2_u1[0];
         ham_u.is_pred     = 1'b1;
         ham_u.cc          = d2_u0[0].cc ^ 4'd1;
@@ -1113,7 +1109,7 @@ module fetch_decode #(
         d2_push_u[0]      = ham_u;
         rem_uops          = 4'd1;
       end else if (d2_p1.valid) begin
-        // Branches are deferred out of Slot 1 -> cross-cycle CMP+Jcc macro-fusion happens in D2b uc_b_can_fuse!
+        // (a branch is never in slot 1; CMP + Jcc are joined in D2b, uc_b_can_fuse)
         rem_uops     = {1'b0, d2_n0} + {1'b0, d2_n1};
         d2_push_u[0] = d2_u0[0];
         d2_push_u[1] = (d2_n0 == 3'd1) ? d2_u1[0] : d2_u0[1];
@@ -1138,8 +1134,7 @@ module fetch_decode #(
     d2_stall = d3_stall || d2_needs_hi || (d2_is_rep && !rep_exit_emit) || (!d2_p0_cs_flt && d2_is_ucode && !uc_done);
   end
 
-  // D2b: Stamp registered BPU prediction + Intra-bundle backward Dead-Flag Elimination
-  //      (Moved DFE from D2a -> pure-FF D2b: cuts ~8 LUT levels / ~1.5 ns off u_fe critical path!)
+  // D2b: the prediction is put in, and flags that a later micro-op of the group overwrites are not written (dead-flag elimination)
   dec_uop_t d3_push_u [0:3];
   always_comb begin
     logic dfe_spazo_dead, dfe_cf_dead, dfe_bar, dfe_krf, dfe_krc;
@@ -1163,7 +1158,7 @@ module fetch_decode #(
       d3_push_u[0].imm         = (d3_alt_q == ALT_INT1) ? {16'd1, 3'b101, 7'd0, SYS_INT_SW} : {27'd0, (d3_alt_q == ALT_GP) ? EXC_GP : EXC_UD};         // vector 1; bit 15: as INT3, no look at the IOPL
       d3_push_u[0].is_last_uop = 1'b1;
     end
-    // Gate DFE off in sys_mode so #PF/#GP/#SS/#DE and external IRQ frames ALWAYS capture precise EFLAGS!
+    // Not in sys_mode: an exception or interrupt must find exact flags
     if (d3_from_dec && !sys_mode) begin
       for (int k = 3; k >= 0; k--) begin
         if (3'(k) < d3_n) begin
@@ -1197,7 +1192,7 @@ module fetch_decode #(
   end
 
   // --------------------------------------------------------------------------
-  // 4. D1 Stage: Direct FF Read from Pre-Aligned `ibuf_b[0:31]` (0-LUT align!)
+  // 4. D1: Lengths and Fields, Straight from the Buffer
   // --------------------------------------------------------------------------
   logic [3:0]  s0_len, s0_ad_nc, s0_ai_nc;
   logic [2:0]  s0_dl_nc, s0_il_nc, s0_pseg;
@@ -1228,7 +1223,7 @@ module fetch_decode #(
     .is_multi_uop(s0_multi), .is_serial(s0_ser)
   );
 
-  // 4 lightweight speculative Slot 1 predecoders (32-bit only: ADDR16_EN=0 -> 0 LUTs added to gen_len1!)
+  // Four predecoders for the second instruction, for each length of the first one from 1 to 4 (32-bit code only)
   logic [3:0]  s1_len_a [1:4], s1_ado_a [1:4], s1_aio_a [1:4];
   logic [2:0]  s1_dlen_a [1:4], s1_ilen_a [1:4], s1_pseg_a [1:4];
   logic        s1_p66_a [1:4], s1_p67_a [1:4], s1_prep_a [1:4], s1_pf2_a [1:4];
@@ -1265,10 +1260,10 @@ module fetch_decode #(
         .is_multi_uop(s1_multi_a[g]), .is_serial(s1_ser_a[g])
       );
       assign s1_tot_a[g]   = 5'(g) + {1'b0, s1_len_a[g]};
-      // Pre-add constant g in parallel with s0_len (when pair_ok, tot<=15 so dpos/ipos<=14 -> 4-bit!)
+      // Offsets from the start of the buffer (at most 14 for a pair)
       assign s1_dpos_a[g]  = 4'(g) + s1_ado_a[g];
       assign s1_ipos_a[g]  = 4'(g) + s1_aio_a[g];
-      // Disable Slot 1 pairing on 16-bit CS, 0x67 addr16, 3+ prefixes, or branches (zero extra LUTs!)
+      // Only one instruction: 16-bit code, address size prefix, 3 or more prefixes, branches
       wire   s1_only0      = ib_only0[g] || (ibuf_pa[g] && (ib_only0[g+1] || (ibuf_pa[g+1] && ib_only0[g+2])));
       assign s1_pair_ok[g] = fe_cs_d_q && !d1_pfx_acc_q.active && !s1_only0 &&
                              !(ibuf_pa[g] && ibuf_pa[g+1] && ibuf_pa[g+2]) &&
@@ -1278,7 +1273,7 @@ module fetch_decode #(
     end
   endgenerate
 
-  // Mux selected Slot 1 fields + 0-adder 16:1 disp/imm extractor directly from FF ibuf_b!
+  // The fields of the second instruction
   logic [3:0]  s1_dpos, s1_ipos;
   logic [2:0]  s1_dlen, s1_ilen, s1_pseg;
   logic        s1_p66, s1_prep, s1_pf2, s1_0f, s1_hmrm, s1_hsib, s1_br, s1_brc, s1_brcall, s1_brret, s1_brind;
@@ -1287,7 +1282,7 @@ module fetch_decode #(
   logic [7:0]  s1_op, s1_mrm, s1_sib;
   logic [31:0] s1_disp, s1_imm;
 
-  // Shifted 16-byte views of ibuf_b[0..18] -> pure 4-bit F7/F8 mux, ZERO +1/+2/+3 adders!
+  // Four views of the buffer, each a byte further: the bytes of disp / imm need no adders
   wire [15:0][7:0] ib_v0 = ibuf_b[15:0];
   wire [15:0][7:0] ib_v1 = ibuf_b[16:1];
   wire [15:0][7:0] ib_v2 = ibuf_b[17:2];
@@ -1332,7 +1327,7 @@ module fetch_decode #(
     end
   end
 
-  // Dynamic 1-Instruction Hammock Pre-Check (pure FF ibuf_b[0..1] + gen_len1[2] — 0 path on s0_len!)
+  // Instructions that a hammock can predicate
   function automatic logic is_hammock_op(input logic i0f, input logic [7:0] op_b, input logic [7:0] mrm_b);
     logic m11;
     logic [2:0] rf;
@@ -1365,9 +1360,9 @@ module fetch_decode #(
                                    is_hammock_op(s1_0f_a[2], s1_op_a[2], s1_mrm_a[2]) &&
                                    (ibuf_b[1][7:4] == 4'd0) && (ibuf_b[1][3:0] == s1_len_a[2]);
 
-  // 1-cycle D1 prefix peel for >=3 prefix bytes (1-LUT6 pure FF check -> 0 ps on Wall 2!)
+  // 3 or more prefixes: two are taken out alone
   wire        d1_peel            = (ibuf_cnt >= 6'd3) && ibuf_pa[0] && ibuf_pa[1] && ibuf_pa[2];
-  // Ultra-lean D1 Issue Decision (pure FF ibuf_cnt!)
+  // Is the first instruction complete
   wire        d1_v0              = !d1_peel && (ibuf_cnt >= {2'b0, s0_len});
   wire        d1_hammock         = d1_v0 && s0_is_jcc2 && s1_ham_ok2 && !tf_q;
   wire        d1_v1              = (d1_v0 && fe_cs_d_q && !d1_pfx_acc_q.active && !s0_p67 && !s0_ser && !s0_br && s1_ok_sel) || d1_hammock;
@@ -1375,15 +1370,15 @@ module fetch_decode #(
                                    d1_hammock ? s1_tot_a[2] :
                                    (fe_cs_d_q && !d1_pfx_acc_q.active && !s0_p67 && !s0_ser && !s0_br) ? s1_eff_sel : {1'b0, s0_len};
   wire        d1_false_ftb_trunc = ibuf_has_taken && (ibuf_cnt != 6'd0) && !d1_v0 && !d1_peel;
-  // Split 5-bit low + pre-incremented 27-bit high PC adder (1 CARRY8 instead of 3!)
+  // Addresses of the next instructions: a short adder for the lower 5 bits, the upper part + 1 is ready
   wire [26:0] ibuf_pc_hi_p1      = ibuf_pc[31:5] + 27'd1;
   wire [5:0]  d1_pc0_lo          = {1'b0, ibuf_pc[4:0]} + {2'b0, s0_len};
   wire [5:0]  d1_pc1_lo          = {1'b0, ibuf_pc[4:0]} + {1'b0, s1_tot_sel};
   wire [31:0] d1_pc0_next        = {d1_pc0_lo[5] ? ibuf_pc_hi_p1 : ibuf_pc[31:5], d1_pc0_lo[4:0]};
   wire [31:0] d1_pc1_next        = {d1_pc1_lo[5] ? ibuf_pc_hi_p1 : ibuf_pc[31:5], d1_pc1_lo[4:0]};
 
-  // Pre-splice up to 2 chunks (fb_q[fb_head] & fb_q[fb_head+1]) into merged[0:47]
-  // IN PARALLEL with u_len0/gen_len1! (Eliminates 1-cycle stall on short line-end stubs!)
+  // The buffer with the next one or two packets behind it (48 bytes), made beside the length decoders. Two, because a packet at the end of a line
+  // can be very short
   fb_entry_t fh, fh1;
   assign fh  = fb_q[fb_head];
   assign fh1 = fb_q[fb_head + 2'd1];
@@ -1424,8 +1419,7 @@ module fetch_decode #(
     end
   end
 
-  // Single 16:1 shift left by d1_shift_amt[3:0] AFTER u_len0/1!
-  // C2 (v6.3): Explicit 8x (* keep *) byte-group replicas cut fo=1056 net delay (-0.60 ns!)
+  // How many bytes leave the buffer. Eight copies, one for each group of bytes: one net would have some 1,000 loads
   wire        d1_adv           = !d2_stall && d1_v0;
   wire        d1_peel_go       = !d2_stall && d1_peel;
   wire [3:0]  d1_shift_amt     = d1_peel_go ? 4'd2 : (d1_adv ? d1_consumed[3:0] : 4'd0);
@@ -1437,7 +1431,7 @@ module fetch_decode #(
   (* keep = "true" *) wire [3:0] d1_sh_r5 = d1_shift_amt;
   (* keep = "true" *) wire [3:0] d1_sh_r6 = d1_shift_amt;
   (* keep = "true" *) wire [3:0] d1_sh_r7 = d1_shift_amt;
-  (* keep = "true" *) wire [3:0] d1_sh_cm = d1_shift_amt; // dedicated replica for cm_*/ibuf_* LUTs (cuts fo=688!)
+  (* keep = "true" *) wire [3:0] d1_sh_cm = d1_shift_amt; // one more for cm_* / ibuf_*
   // The last byte of the buffer is taken out: each length that d1_consumed can be is compared beside its decoder, the choice between them is the same (it decides about ibuf_pc,
   // which has no clock enable any more)
   wire        s0_to_end        = ({2'b0, s0_len} == ibuf_cnt);
@@ -1452,7 +1446,7 @@ module fetch_decode #(
 `ifdef SIMULATION
   always_ff @(posedge clk) if (!rst && d1_v0 && (d1_to_end != ({1'b0, d1_consumed} == ibuf_cnt))) $fatal(1, "fetch: %0d bytes taken out of %0d, end %b", d1_consumed, ibuf_cnt, d1_to_end);
 `endif
-  // Pure-FF fb_q -> ibuf pop + pre-added ibuf_base_cnt (cuts 5 LUT levels from ibuf_cnt/D!)
+  // Packets that go from fb_q into the buffer in this clock, and the level behind that
   wire        norm_pop1        = !ibuf_has_taken && ibuf_can_sp1 && (cm_cnt < 3'd4);
   wire        norm_pop2        = norm_pop1 && ibuf_can_sp2 && (splice2_base <= 6'd16) && (cm_cnt < 3'd3);
   wire [1:0]  ibuf_pop_cnt     = norm_pop2 ? 2'd2 : norm_pop1 ? 2'd1 : 2'd0;
@@ -1485,7 +1479,7 @@ module fetch_decode #(
     end
   end
 
-  // Last chunk fetch_pc (for false_ftb_trunc clear) from circular cm_tail
+  // The address of the last chunk, for false_ftb_trunc
   wire [31:0] last_cm_fpc = cm[cm_tail - 2'd1].fetch_pc;
 
   // What enters the micro-op queue in this clock: a line of the micro-op cache (F2) or a group of the decoder (D2b). The two never meet: F1 takes no line while the
@@ -1520,7 +1514,7 @@ module fetch_decode #(
   end
 `endif
 
-  // Helper for cross-cycle macro-fusion in uop_cache line builder (16-bit fuse_imm!)
+  // ALU operations that can be joined with a following Jcc in one micro-op (immediates of 16 bits)
   function automatic logic is_fusable_alu(input dec_uop_t x);
     logic imm_ok;
     imm_ok = !x.use_imm || (x.imm[31:15] == 17'h00000) || (x.imm[31:15] == 17'h1FFFF);
@@ -1529,7 +1523,7 @@ module fetch_decode #(
                          UOP_AND, UOP_OR, UOP_XOR, UOP_INC, UOP_DEC});
   endfunction
 
-  // Uop Cache Line Builder running in D2b on 100% pure FFs d3_u[0:3] (ZERO u_dec0 path!)
+  // Builder of the lines for the micro-op cache (D2b; does not wait for the decoders)
   wire        d3_dec_pend    = d3_from_dec && (d3_n != 3'd0);
   wire        d3_fire        = !rst && !redirect_valid && !uc_f2_valid && !d3_stall && d3_dec_pend;
   // System uops are cached like all others: their decoding depends only on what is part of the code context (uc_ctx_key), and everything else
@@ -1552,21 +1546,20 @@ module fetch_decode #(
   wire        uc_b_can_fuse  = d3_fire && !tf_q && d3_pkt_cache && uc_b_contig &&
                                (d3_n == 3'd1) && (d3_u[0].op == UOP_JCC) &&
                                !d3_u[0].has_base && is_fusable_alu(uc_b_last);
-  // Zero-Uop JMP rel Folding: absorb trailing unconditional JMP rel into uc_b_next_pc (0 uops, 0 BR!)
+  // A direct JMP behind the line is folded into its next address (no micro-op, no branch)
   wire        uc_b_can_jmp   = d3_fire && !tf_q && d3_pkt_cache && uc_b_contig &&
                                (d3_n == 3'd1) && (d3_u[0].op == UOP_JMP_REL) &&
                                !(sys_mode && (d3_u[0].imm > cs_limit));
   wire        uc_b_can_app   = d3_fire && d3_pkt_cache && uc_b_contig && !uc_b_can_fuse && !uc_b_can_jmp &&
                                ({1'b0, uc_b_cnt} + {1'b0, d3_n} <= 4'd4);
   wire        uc_inval_any   = smc_inval || uc_evict_inval || smc_hot_inval;
-  // Pure-FF commit enable (NO dec_want_uc -> cuts f1_pc -> mmu_if_utlb_hit -> uc_c_u/CE path!)
+  // The line is complete. (dec_want_uc is left out: it would be a path from f1_pc and the TLB to the enables of uc_c_u)
   wire        uc_b_do_commit = !rst && !redirect_valid && !uc_inval_any && !uc_f2_valid && uc_b_valid &&
                                (uc_b_pend_commit ||
                                 (d3_fire && !uc_b_can_fuse && !uc_b_can_jmp && !uc_b_can_app));
-  // 1-cycle pure-FF commit stage -> 1-LUT u_uc write enable!
   assign      uc_wr_en       = !rst && !redirect_valid && !uc_inval_any && !uc_f2_valid && uc_c_valid && !uc_ctx_dirty;
 
-  // Mode Switch & F1 Request Gating (UC_MODE vs DEC_MODE; seamless re-entry when pipe already empty!)
+  // Which path F1 takes (uc_mode_q: micro-op cache, else decoder), and its requests
   wire if_tlb_ok      = !pg_en || mmu_if_utlb_hit;
   // Next-page table: {CPL3, page A} -> "page A+1 was fetched through the I-TLB and no I-TLB entry changed since"
   (* ram_style = "distributed" *) logic [17:0] np_mem [0:7];
@@ -1593,7 +1586,7 @@ module fetch_decode #(
                         !d1_pfx_acc_q.active && !d2_p0.valid && !uc_fill_busy;
   wire dec_want_uc    = !uc_mode_q && (f1_came_from_taken_q || dec_pipe_empty) && uc_f1_hit_eff;
 
-  // Decouple UC BRAM read enable from uc_bpu_override & redirect_valid (harmless unused read on override!)
+  // Read enable of the micro-op cache. An override by the predictor is not looked at: that read is useless, but harmless
   // Asked for with room for this line and for the one in F2, so nothing waits in front of the queue. (UC_DIRECT = 0: a line in D2b leaves it before the next one comes.)
   wire uc_f1_raw_req   = !rst && !redirect_valid && !uc_fill_busy &&
                          uc_mode_q && uc_f1_hit_eff && (uq_cnt <= (uc_f2_valid ? 5'(UQ_SIZE - 8) : 5'(UQ_SIZE - 4)));
@@ -1603,7 +1596,7 @@ module fetch_decode #(
   wire uc_f1_miss      = uc_f1_raw_miss && !uc_bpu_override;
   assign uc_f1_read_en = uc_f1_raw_req;
 
-  // 1-cycle-ahead BRAM TAGE/SC lookup launch from PURE FFs (zero redirect_valid/uc_f1_hit mux!)
+  // The predictor's block RAMs get the address of the branch a clock ahead
   assign bpu_pre_en    = uc_mode_q || !d2_stall;
   wire [31:0] dec_pre_pc = d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc;
   assign bpu_pre_pc    = uc_mode_q ? uc_f1_br_pc : dec_pre_pc;
@@ -1635,8 +1628,7 @@ module fetch_decode #(
   assign fe_pf_eip       = (ibuf_cnt != 6'd0) ? (d1_pfx_acc_q.active ? d1_pfx_acc_q.orig_pc : ibuf_pc) : f1_pc;
   assign fe_pf_straddle  = (ibuf_cnt != 6'd0);
 
-  // Pre-compute all 16 cm/ibuf next states for d1_shift_amt = 0..15 from PURE FFs
-  // IN PARALLEL with u_len0/gen_len1 -> collapses 8 LUT levels after d1_shift_amt to 1 MUXF8!
+  // The next state of cm and ibuf for each of the 16 shift counts, made beside the length decoders; d1_shift_amt only selects
   // (keep: to save LUTs the synthesis merges the entries with the selection, six levels behind the shift count, the end of the decoder's longest loop)
   (* keep = "true" *) logic [1:0] cm_head_lut  [0:15];
   (* keep = "true" *) logic [2:0] cm_cnt_lut   [0:15];
@@ -1795,7 +1787,7 @@ module fetch_decode #(
   always_ff @(posedge clk) if (!rst && f1_go_uc_c && f1_go_nx_c) $fatal(1, "fetch: two next addresses");
 `endif
 
-  // 4-bank 1R1W LUTRAM UQ parallel read from pre-registered uq_ra0..3_q FFs (kills 2 LUT2 levels + fo=116 before RAMD32, -0.88 ns!)
+  // The queue is read with registered addresses (uq_ra0..3_q)
   wire [1:0] uh_lo    = uq_head[1:0];
   dec_uop_t  ub_rd [0:3];
   uq_meta_t  um_rd [0:3];
@@ -1957,7 +1949,7 @@ module fetch_decode #(
       rep_active_q     <= 1'b0;
       rep_pred_en_q    <= 1'b0;
       rep_rem_q        <= 9'd0;
-      // Direct backend rep_exit_under bypass: immune to speculative younger REP clobbering PC!
+      // The predicted count of a REP was too small (rep_exit_under): no prediction this time. The back end says it, as a younger REP may have changed the registers here
       rep_pred_bypass_q <= redirect_rep_1x || redirect_rep_bypass;
       uc_st_q          <= 3'd0;
       uc_cnt_q         <= 5'd0;
@@ -1972,7 +1964,7 @@ module fetch_decode #(
       uq_tail          <= 4'd0;
       uq_cnt           <= 5'd0;
     end else begin
-      // ---- 1. D2b -> Uop Queue Pointers (4-bank LUTRAM uq_b0..b3 & uq_meta_b0..b3 written below!) ----
+      // ---- 1. Pointers of the micro-op queue (its RAMs are written below) ----
       begin
         logic [2:0] push_now;
         logic [3:0] next_uh;
@@ -1991,11 +1983,11 @@ module fetch_decode #(
         uq_cnt   <= uq_cnt - {3'b0, uq_pop_cnt} + {2'b0, push_now};
       end
 
-      // 1-cycle registered UC prediction update capture (pure FF -> zero u_bpu -> u_uc path!)
+      // Prediction for the line of the micro-op cache, taken over for the next clock
       uc_upd_en_q  <= !uc_inval_any && uc_f2_valid && uc_f2_has_br && uc_f2_br_is_ind;
       uc_upd_idx_q <= uc_f2_idx;
 
-      // ---- 2. UC_F2 / D2a -> D2b Latch (`uc_f2_valid` and `d2_p0.valid` mutually exclusive!) ----
+      // ---- 2. F2 (line of the micro-op cache) or D2a -> D2b (never both) ----
       if (uc_f2_valid) begin
         // (UC_DIRECT: only the prediction, for the target that is kept in the line)
         if (!UC_DIRECT) for (int k = 0; k < 4; k++) d3_u[k] <= uc_f2_u[k];
@@ -2044,16 +2036,15 @@ module fetch_decode #(
         d3_cache_ok <= 1'b0;
       end
 
-      // ---- 2b. Micro-Op Cache Line Builder (D2b pure-FF -> 0-CE uc_c_* payload commit stage!) ----
-      // Latching 645b uc_c_* payload unconditionally (0-CE) while gating only 1-bit uc_c_valid eliminates
-      // the 645-FF CE fanout completely! (uc_wr_en is gated by uc_c_valid so idle payload is ignored.)
+      // ---- 2b. Builder of the micro-op cache lines ----
+      // The payload of uc_c_* is taken over in every clock, only uc_c_valid says whether it means anything: an enable for 645 flip-flops would be slow
       begin
         logic     uc_spazo_dead, uc_cf_dead, uc_bar, uc_krf, uc_krc;
         dec_uop_t uc_dfe [0:3];
         for (int k = 0; k < 4; k++) uc_dfe[k] = uc_b_u[k];
         uc_spazo_dead = 1'b0;
         uc_cf_dead    = 1'b0;
-        // Gate DFE off in sys_mode for exact architectural EFLAGS across faults & external IRQs!
+        // No dead-flag elimination in sys_mode (see D2b above)
         if (!sys_mode) for (int k = 3; k >= 0; k--) begin
           if (3'(k) < uc_b_cnt) begin
             uc_bar = uc_dfe[k].is_branch || (uc_dfe[k].fu == FU_SYS);
@@ -2117,13 +2108,13 @@ module fetch_decode #(
           uc_b_br_call     <= 1'b0;
           uc_b_br_ret      <= 1'b0;
           uc_b_br_ind      <= 1'b0;
-          uc_b_br_pc       <= d3_u[0].pc; // exact Jcc PC for BPU (matches DEC_MODE!)
+          uc_b_br_pc       <= d3_u[0].pc; // the address of the Jcc, as on the decoder path
           uc_b_pred_tkn    <= d3_bpu_tkn;
           uc_b_pred_tgt    <= d3_bpu_tgt;
           uc_b_jmp_fold    <= 1'b0;
           uc_b_pend_commit <= 1'b1;
         end else if (uc_b_can_jmp) begin
-          // Zero-uop JMP rel folding: redirect fall_pc straight to static JMP target!
+          // A folded JMP: the line goes on at its target
           uc_b_next_pc     <= d3_u[0].imm;
           uc_b_has_br      <= 1'b0;
           uc_b_jmp_fold    <= 1'b1;
@@ -2176,7 +2167,7 @@ module fetch_decode #(
       if (d3_fire && d3_pkt_cache)
         uc_b_xpg <= d3_xpg_w || ((uc_b_can_fuse || uc_b_can_jmp || uc_b_can_app) && (uc_b_xpg || (d3_lin_lo == 12'd0)));
 
-      // Separate pure-FF data payload update for uc_b_u[0:3] (ZERO dependency on dec_want_uc / uc_f1_hit!)
+      // Payload of the builder, without the conditions of the control part
       if (d3_fire && d3_pkt_cache) begin
         if (uc_b_can_fuse) begin
           dec_uop_t fu;
@@ -2190,9 +2181,8 @@ module fetch_decode #(
           fu.cc          = d3_u[0].cc;
           fu.imm         = d3_u[0].imm;
           fu.fuse_imm    = uc_b_last.imm[15:0];
-          // Keep architectural start PC of the fused ALU+Jcc pair (uc_b_last.pc, NOT d3_u[0].pc!)
-          // so any ROB-head precise flush/IRQ (SMC, mem_viol, INTR) restarts AT the ALU op
-          // rather than jumping mid-pair and skipping CMP/TEST/ADD/SUB!
+          // The pair begins at the ALU operation: an exception or interrupt that comes back here has to start
+          // with it, not with the Jcc
           fu.pc          = uc_b_last.pc;
           fu.next_pc     = d3_u[0].next_pc;
           if (uc_b_cnt == 3'd4)      uc_b_u[3] <= fu;
@@ -2200,7 +2190,7 @@ module fetch_decode #(
           else if (uc_b_cnt == 3'd2) uc_b_u[1] <= fu;
           else                       uc_b_u[0] <= fu;
         end else if (uc_b_can_jmp) begin
-          // Keep uc_b_u[0..3] untouched — trailing JMP rel folded into uc_b_next_pc!
+          // The micro-ops stay as they are: the JMP is in uc_b_next_pc
         end else if (uc_b_can_app) begin
           for (int k = 0; k < 3; k++) begin
             if (3'(k) < d3_n) uc_b_u[2'(uc_b_cnt + 3'(k))] <= d3_u[k];
@@ -2211,7 +2201,7 @@ module fetch_decode #(
       end
 
       // ---- 3. D1 -> D2a Advance / Multi-Cycle Emit ----
-      // Keep d2_redirect / uc_bpu_override ONLY on 1-bit valid flags (cuts ~700-FF CE/R load!)
+      // d2_redirect and uc_bpu_override only clear the valid flags, not the some 700 flip-flops of the payload
       if (!d2_stall) begin
         d2_emit_hi            <= 1'b0;
         rep_st_q              <= 2'd0;
@@ -2301,7 +2291,7 @@ module fetch_decode #(
         d2_p1.pred_target  <= d1_pc1_next;
         d2_p1.pred_br_tag  <= '0;
       end else begin
-        // D2a held (either d3_stall or multi-cycle emit needs_hi)
+        // D2a waits (for D2b, or for more micro-ops of the same instruction)
         if (uc_inval_any && d2_p0.valid) d2_no_uc_q <= 1'b1;
         if (!d2_br.bpu_done) begin
           d2_br.bpu_done     <= 1'b1;
@@ -2342,8 +2332,8 @@ module fetch_decode #(
         end
       end
 
-      // ---- 4. Pre-Aligned `ibuf` + Circular `cm` + Circular `fb_q` + F1/F2 + UC Mode ----
-      // In UC_MODE (uc_bpu_override), legacy dec pipe is already empty -> cut 50+ FF reset fanout!
+      // ---- 4. ibuf, cm, fb_q, F1/F2 and the two paths ----
+      // With uc_bpu_override the decoder path is empty: nothing to reset there
       if (uc_bpu_override) begin
         uc_f2_valid <= 1'b0;
       end else if (d2_redirect) begin
@@ -2363,7 +2353,7 @@ module fetch_decode #(
         cm_tail              <= 2'd0;
         cm_cnt               <= 3'd0;
       end else if (uc_mode_q) begin
-        // UC_MODE: 3-wide BRAM uop_cache streaming (legacy pipeline is guaranteed empty!)
+        // Micro-op cache path (the decoder path is empty)
         // (There is no override in this branch. Asking for it again, with uc_f1_miss and f1_uc_miss_req, made the late direction a data input of these flags.)
         if (uc_f1_raw_req) begin
           uc_f2_valid <= 1'b1;
@@ -2391,7 +2381,7 @@ module fetch_decode #(
           cm_tail        <= cm_tail + 2'd1;
           cm_cnt         <= 3'd1;
         end else begin
-          // Single 16:1 MUX from pure-FF parallel table (dedicated d1_sh_cm cuts fo=688!)
+          // One of the 16 prepared states
           cm_head        <= cm_head_lut[d1_sh_cm];
           cm_tail        <= cm_tail + ibuf_pop_cnt;
           cm_cnt         <= cm_cnt_lut[d1_sh_cm];
@@ -2417,7 +2407,7 @@ module fetch_decode #(
           end
         end
 
-        // fb_q[fb_tail] data payload written below outside redirect tree (kills 980-FF CE path!)
+        // The payload of fb_q is written below, without the conditions of the redirects
         if (uc_inval_any)
           fb_no_uc_q <= 4'hF;
         else if (fb_push_c && !f2_byp_ibuf_c)
@@ -2431,8 +2421,8 @@ module fetch_decode #(
         fb_head <= fb_head + ibuf_pop_cnt;
         fb_cnt  <= fb_cnt + {2'b0, (fb_push_c && !f2_byp_ibuf_c)} - {1'b0, ibuf_pop_cnt};
 
-        // F1 advance (or clean switch back to UC_MODE on taken target!)
-        // Note: d2_redirect & uc_bpu_override already handled in outer if/else -> ZERO BPU path here!
+        // F1 goes on, or back to the micro-op cache at the target of a taken branch
+        // (d2_redirect and uc_bpu_override are dealt with in the outer if)
         if (dec_want_uc && dec_pipe_empty) begin
           uc_mode_q            <= 1'b1;
           f1_came_from_taken_q <= 1'b0;
@@ -2446,8 +2436,8 @@ module fetch_decode #(
         end
       end
 
-      // Pure-FF-gated fb_q / cm / ibuf payload writes (ZERO path from bpu_d_override / d2_redirect!)
-      // On redirect, fb_cnt/cm_cnt/ibuf_cnt reset to 0 so overwriting stale entries is harmless.
+      // Payload of fb_q, cm and ibuf, without the late conditions of the predictor.
+      // After a redirect the counts are 0, so overwriting old entries does no harm
       if (!uc_mode_q) begin
         logic f2_byp_p;
         f2_byp_p = l1i_f2_valid && f2_meta_valid && l1i_f2_hit && (fb_cnt == 3'd0) && (ibuf_cnt == 6'd0);
@@ -2477,7 +2467,7 @@ module fetch_decode #(
         end
       end
     end
-    // Dedicated flat 0-CE payload updates (f1_pc, f1_set_q and ibuf_pc: at the top)
+    // Payload without an enable (f1_pc, f1_set_q and ibuf_pc: at the top)
     if (!rst) begin
       f2_meta_pc          <= eff_f1_pc;
       f2_meta_len         <= f1_chunk_len;
@@ -2504,7 +2494,7 @@ module fetch_decode #(
     d1_pk_q   <= !d1_pfx_acc_q.active ? 3'd1 : (&d1_pk_q) ? 3'd7 : d1_pk_q + 3'd1;
   end
 
-  // Dedicated reset-free 4-bank 1R1W LUTRAM write block for Uop Queue (`uq_b0..b3`) + 4-bank `uq_meta_b0..b3`
+  // Distributed RAMs of the micro-op queue, without a reset
   always_ff @(posedge clk) begin
     if (!rst && !redirect_valid && (uq_push_n != 3'd0)) begin
       logic [1:0] ut_hi, ut_hi_p1, ut_lo, l0, l1, l2, l3;

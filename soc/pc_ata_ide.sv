@@ -1,10 +1,8 @@
 // ============================================================================
-// pc_ata_ide.sv — Primary ATA/IDE Controller (0x1F0-0x1F7, 0x3F6, IRQ14)
-// Supports 8/16/32-bit PIO (IN/OUT, INSW/OUTSW, INSD/OUTSD), LBA28 + CHS,
-// IDENTIFY DEVICE (0xEC), READ/WRITE SECTORS (0x20/21/30/31),
-// READ/WRITE MULTIPLE (0xC4/C5/C6), VERIFY (0x40/41), SEEK/RECAL/DIAG/FLUSH.
-// Unified 512B sector-buffer backend compatible with BOTH Verilator COW disk
-// and pure-RTL Gigabit RGMII UDP Block Client.
+// pc_ata_ide.sv — primary IDE channel (1F0h-1F7h, 3F6h, IRQ14) with the disk as its master. No DMA; the PCI function that belongs to it is pc_piix_ide.sv
+// PIO with 8, 16 and 32 bits, LBA28 and CHS; IDENTIFY DEVICE (ECh), READ / WRITE SECTORS (20h/21h/30h/31h), READ / WRITE / SET MULTIPLE
+// (C4h/C5h/C6h), VERIFY (40h/41h), SEEK, RECALIBRATE, DIAGNOSTIC, FLUSH.
+// One buffer for a sector of 512 bytes; what is behind it (blk_) is ku5_link.sv on the board and a model in the simulators.
 //
 // Slave position: an ATAPI CD-ROM drive while the host program has one (cd_on = 1, registers in pc_atapi_cd.sv), otherwise nobody (status 0). The
 // disk behaves the same in both cases. The drive uses the sector buffer and the data port of this module; its sectors have bit 27 of blk_lba set.
@@ -13,10 +11,10 @@ module pc_ata_ide (
   input  logic        clk,
   input  logic        rst,
 
-  // Disk geometry (dynamic from host/UDP server; e.g., 4194304 = 2 GiB)
+  // Size of the disk (from the host or the card; 4194304 = 2 GB)
   input  logic [27:0] disk_sectors,
 
-  // CPU I/O interface (1-cycle strobe when io_req & !io_ack; ack pulses 1 cycle)
+  // Ports: an access is done in a clock with io_req and without io_ack; io_ack is 1 in the next one
   input  logic        io_req,
   input  logic        io_wr,
   input  logic [15:0] io_port,
@@ -29,7 +27,7 @@ module pc_ata_ide (
   output logic        irq,
   output logic        irq_new,
 
-  // Unified Block Backend Interface (512B = 128 x 32-bit dwords)
+  // Disk: sectors of 128 doublewords
   output logic        blk_rd_req,
   output logic        blk_wr_req,
   output logic [27:0] blk_lba,
@@ -78,10 +76,8 @@ module pc_ata_ide (
 
   assign irq = (cd_sel ? cd_irq : irq_q) && !reg_dev_ctrl[1];
 
-  // Dynamic CHS calculation: 16 heads, 63 sectors/track -> 1008 sectors/cyl
-  // Compute cyls = min(disk_sectors / 1008, 16383) cleanly without division:
-  // Use approximate exact shift/compare or registered divider? Since disk_sectors is static
-  // after reset, a tiny sequential divider computes exact cyls in 28 cycles!
+  // Cylinders for CHS with 16 heads and 63 sectors: min(disk_sectors / 1008, 16383).
+  // A division in 28 clocks after every change of disk_sectors
   logic [27:0] div_rem_q;
   logic [15:0] chs_cyls_q;
   logic [27:0] last_sectors_q;
@@ -123,8 +119,8 @@ module pc_ata_ide (
   wire [31:0] chs_total_sectors = {16'd0, chs_cyls_q} * 32'd1008;
 
   // --------------------------------------------------------------------------
-  // 512-Byte Sector Buffer (128 x 32-bit dwords, clean 1W distributed LUTRAM!)
-  // Dedicated reset-free byte-lane write port saves ~6,300 LUTs + 4,096 FFs!
+  // Buffer for One Sector (128 x 32 bits, distributed RAM: one write port with byte enables and without a reset,
+  // otherwise it becomes 4096 flip-flops)
   // --------------------------------------------------------------------------
   (* ram_style = "distributed" *) logic [31:0] sec_buf [0:127];
   assign blk_buf_rdata = sec_buf[blk_buf_raddr];
@@ -241,12 +237,12 @@ module pc_ata_ide (
     endcase
   endfunction
 
-  // Write port from Block Backend or CPU PIO into 512B distributed LUTRAM buffer
+  // Write port of the buffer: from the disk or from the PC
   wire is_alt_ctrl    = (io_port == 16'h03F6);
   wire [2:0] reg_idx  = io_port[2:0];
-  // Hardware IOCHRDY wait-state on Data Port 0x1F0 while backend fetches/flushes a sector!
-  // Essential for ATA READ/WRITE MULTIPLE (0xC4/0xC5) REP INSW/OUTSW crossing 512B sector
-  // boundaries when the Gigabit UDP disk backend takes >100 cycles (4 KiB hit or LAN miss).
+  // The data port makes the PC wait while a sector is fetched or written:
+  // READ / WRITE MULTIPLE go over the end of a sector in one REP INSW / OUTSW, and the next one may take
+  // more than 100 clocks (from the DDR4) or much longer (from the network)
   wire ide_data_stall = !is_alt_ctrl && (reg_idx == 3'd0) &&
                         ((!io_wr && (st_q == IDE_RD_WAIT)) ||
                          ( io_wr && (st_q == IDE_WR_WAIT)));
@@ -338,8 +334,8 @@ module pc_ata_ide (
       mult_rem_q    <= 8'd0;
       io_rdata      <= 32'd0;
     end else begin
-      // (Backend & PIO sector buffer writes handled in dedicated reset-free LUTRAM block)
-      // Complete 1-cycle low-to-high IRQ14 re-arm edge for edge-triggered 8259 PIC
+      // (the buffer is written above)
+      // Second half of an edge of IRQ14 (the 8259 needs one)
       if (irq_rearm_q) begin
         irq_q       <= 1'b1;
         irq_rearm_q <= 1'b0;
@@ -359,7 +355,7 @@ module pc_ata_ide (
           st_drq     <= 1'b1;
           buf_byte_q <= 9'd0;
           st_q       <= IDE_RD_DATA;
-          // Raise IRQ at start of each sector (single) or each multi-sector block
+          // An interrupt at the start of each sector, or of each block of READ MULTIPLE
           if (!is_multi_q || mult_rem_q == 8'd0) begin
             irq_q      <= 1'b1;
             mult_rem_q <= (mult_cur_q == 8'd0) ? 8'd1 : mult_cur_q;
@@ -413,7 +409,7 @@ module pc_ata_ide (
         if (!io_wr) begin
           // ---- READ ----
           if (is_alt_ctrl) begin
-            // 0x3F6: Alternate Status (does NOT clear IRQ!)
+            // 0x3F6: alternate status (the interrupt stays)
             io_rdata <= {24'd0, status_byte};
           end else begin
             case (reg_idx)
@@ -491,7 +487,7 @@ module pc_ata_ide (
               3'd6: io_rdata <= {24'd0, reg_dev_head};
               3'd7: begin
                 io_rdata <= {24'd0, status_byte};
-                // Do not swallow an IRQ14 asserted by blk_done on the exact same cycle!
+                // An interrupt that blk_done raises in this very clock must stay
                 if (!((st_q == IDE_RD_WAIT || st_q == IDE_WR_WAIT) && blk_done)) begin
                   irq_q       <= 1'b0;  // Reading Status clears IRQ14
                   irq_rearm_q <= 1'b0;
@@ -507,7 +503,7 @@ module pc_ata_ide (
             prev_srst    = reg_dev_ctrl[2];
             reg_dev_ctrl <= io_wdata[7:0];
             if (io_wdata[2]) begin
-              // Assert software reset
+              // Software reset begins
               st_bsy     <= 1'b1;
               st_drq     <= 1'b0;
               st_err      <= 1'b0;
@@ -517,7 +513,7 @@ module pc_ata_ide (
               wr_req_q   <= 1'b0;
               st_q       <= IDE_IDLE;
             end else if (prev_srst && !io_wdata[2]) begin
-              // Release software reset -> ATA signature
+              // Software reset ends: signature of a disk
               st_bsy       <= 1'b0;
               st_drdy      <= 1'b1;
               st_drq       <= 1'b0;
@@ -532,7 +528,7 @@ module pc_ata_ide (
           end else begin
             case (reg_idx)
               3'd0: begin
-                // 0x1F0: Data Port (8/16/32-bit PIO write; data written by LUTRAM port)
+                // 0x1F0: data port (the data are written above)
                 if (st_q == IDE_WR_DATA && !cd_sel) begin          // (not what the drive gets: the position must stay, or the disk would be written)
                   logic [9:0] adv, next_b;
                   adv    = (io_width == 2'd2) ? 10'd4 : (io_width == 2'd1) ? 10'd2 : 10'd1;
@@ -555,7 +551,7 @@ module pc_ata_ide (
               3'd5: reg_cyl_hi   <= io_wdata[7:0];
               3'd6: reg_dev_head <= io_wdata[7:0];
               3'd7: begin
-                // 0x1F7: Command Register — force 1-cycle 0->1 edge if immediate cmd fires while irq_q==1
+                // 0x1F7: command. If it ends at once while the interrupt is still up, the line falls for a clock, for the edge
                 logic prev_irq;
                 prev_irq    = irq_q;
                 irq_q       <= 1'b0;
@@ -626,7 +622,7 @@ module pc_ata_ide (
                       if (prev_irq) irq_rearm_q <= 1'b1; else irq_q <= 1'b1;
                     end
                     default: begin
-                      // Abort unsupported command cleanly (e.g. ATAPI 0xA1 IDENTIFY PACKET!)
+                      // Unknown command (for example A1h, IDENTIFY PACKET DEVICE)
                       st_bsy    <= 1'b0;
                       st_drdy   <= 1'b1;
                       st_drq    <= 1'b0;

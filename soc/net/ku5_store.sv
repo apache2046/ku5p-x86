@@ -8,7 +8,7 @@
 //              the number of the 64 KB, "used". The table is in the DDR4, too; the row used last is in a register (always written through).
 //   Read       here: 16 lines to the buffer of the controller. Not here: a request to the host (again every RETRY clocks); every piece that comes
 //              in lets the controller's request look again.
-//   Write      into the memory and into the queue of sectors to send (512 numbers): the PC goes on at once. The queue is sent in order, up to
+//   Write      into the memory and into the queue of sectors to send (2^QB numbers): the PC goes on at once. The queue is sent in order, up to
 //              WINDOW sectors on the way, and again from the first one without an acknowledgement after RETRY clocks.
 //   Pieces     of 1 KB from the host never replace a sector that is here: what the guest has written is newer.
 //   Place      taken by other 64 KB: only when the queue is empty (so the host has everything); pieces the host read before that time are refused
