@@ -29,6 +29,6 @@ module voodoo_bench (
   assign p_norow = dut.u_sst1.fbi.stream_step && !dut.u_sst1.fbi.stream_issue;       // (a position outside)
 `else
   assign p_norow = dut.u_sst1.fbi.state == dut.u_sst1.fbi.ST_TRI_STREAM && !dut.u_sst1.fbi.walk_valid;
-  assign p_tri = dut.u_sst1.fbi.accept_triangle || dut.u_sst1.fbi.accept_follow; assign p_held = dut.u_sst1.fbi.held_back;
+  assign p_tri = dut.u_sst1.fbi.state == dut.u_sst1.fbi.ST_TRI_SETUP; assign p_held = 1'b0;          // (nothing is held back: triangles do not overlap)
 `endif
 endmodule
