@@ -237,7 +237,7 @@ route_design -directive Explore
 - **不用比较器阵列的装载／存储队列**（Wong，FPT 2013）：16～32 项以上才划算 `[摘要]`，我们是 16 和 8 项。
 - **Constable**（ISCA 2024）：去掉结果不变的装载，+5.1%，要 12.4 KB 表和一致性探测 `[原文]`。只在装载口卡住时有用，太贵。
 - **BOOM、香山**：主要为 ASIC 设计，没有找到对 FPGA 时钟有用的做法。
-- **Voodoo（zSST）**：29,538 LUT `[本机]`，剩下的面积放不下。
+- **Voodoo（zSST）**：29,538 LUT `[本机]`。当时以为剩下的面积放不下；12 月 26 日试过，放得下（笔记 3.9）。
 - **Wine 的 ddraw 测试**（LGPL）：2025 年 10 月起为 Win98 修正了一部分 `[原文]`，但主要测微软的 `ddraw.dll`，要自己编译，对硬件意义小。
 - **vmdisp9x**（MIT）：S3 原厂驱动已有加速，换它没有好处。
 - **kvm-unit-tests**（GPL-2.0）：`realmode`、`taskswitch` 与 Tetrium 重复，还要 multiboot 环境。
