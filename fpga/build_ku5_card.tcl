@@ -29,7 +29,8 @@ foreach r [get_cells -hier -filter {NAME =~ *u_sd_clock/sd_clk_reg || NAME =~ *u
 close $f
 set wns [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
 set whs [get_property SLACK [get_timing_paths -delay_type min -max_paths 1]]
-puts [format ">>> card tool: WNS %+.3f ns, WHS %+.3f ns; the lines of the slot: %s/sd_pins.txt" $wns $whs $outdir]
+source closing_lib.tcl
+puts [format ">>> card tool: WNS %+.3f ns, WHS %+.3f ns, WPWS %+.3f ns; the lines of the slot: %s/sd_pins.txt" $wns $whs [wpws_now] $outdir]
 write_checkpoint -force "${outdir}/post_route.dcp"
 if {$wns < 0.0 || $whs < 0.0} { puts "ERROR: timing is not met, no bitstream"; exit 3 }
 write_bitstream -force "${outdir}/ku5_card.bit"

@@ -1,6 +1,8 @@
 # closing_lib.tcl - used by build_ku5p_pc.tcl and closing.tcl
 proc wns_now {} { return [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]] }
 proc whs_now {} { return [get_property SLACK [get_timing_paths -delay_type min -max_paths 1]] }
+# the worst pulse width slack (minimum period, too): registers in I/O blocks have a slower limit than those in slices
+proc wpws_now {} { regexp {WPWS\(ns\)[^\n]*\n[^\n]*\n([^\n]*)} [report_timing_summary -no_detailed_paths -return_string] - l; return [lindex $l 8] }
 
 # Up to n rounds of physical optimisation and re-routing of the nets it touched; {WNS WHS} at the end
 proc close_timing {n} {

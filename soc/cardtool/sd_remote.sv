@@ -15,7 +15,7 @@
 // ============================================================================
 module sd_remote #(parameter int SLOW = 640) (
   input  logic         clk, rst,
-  (* IOB = "TRUE" *) output logic [3:0] sd_dat_o, output logic [3:0] sd_dat_t, output logic sd_clk, sd_cmd_o, sd_cmd_t,
+  (* IOB = "FALSE" *) output logic [3:0] sd_dat_o, output logic [3:0] sd_dat_t, output logic sd_clk, sd_cmd_o, sd_cmd_t,
   input  logic         sd_cmd_i, input logic [3:0] sd_dat_i, input logic sd_cd_n,
   input  logic         go_tog, lim_tog, input logic [223:0] rq, input logic [31:0] lim_d,
   output logic [319:0] st,

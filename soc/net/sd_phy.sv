@@ -3,7 +3,7 @@
 // Used by the PC (sd_reader.sv, which can only read) and by the card tool (soc/cardtool).
 //
 //   Clock      made of clk (250 MHz): 5 clocks a period at 50 MHz (2 high), 10 at 25 MHz, SLOW at the beginning. The card's clock, the command line and the
-//              inputs are registers in the I/O blocks. The FPGA changes its lines with the falling edge.
+//              inputs are registers in slices next to the pins: those in the I/O blocks of this bank (HD) need 8 ns a period. The FPGA changes its lines with the falling edge.
 //   Sampling   TAP clocks after the edge with which the card changes its lines: the rising one at 50 MHz, the falling one at 25 MHz. The worst case at 50 MHz,
 //              from the card specification and the routed delays of another design with this slot: 4.8 (clock out) + 14 (card) + 1 (board) + 3 (in) = 22.8 ns after
 //              the rising edge the data are there, 20 + 2.2 + 2.5 + 1.2 = 25.9 ns after it they may go: 6 clocks (24 ns) fits without tuning.
@@ -17,7 +17,7 @@ module sd_clock #(
   input  logic [1:0] speed,                          // 0 SLOW, 1 25 MHz, 2 50 MHz (from the next period on)
   input  logic       want,                           // the next period has an edge
   input  logic [3:0] tap,
-  (* IOB = "TRUE" *) output logic sd_clk,
+  (* IOB = "FALSE" *) output logic sd_clk,
   input  logic       cmd_i, input logic [3:0] dat_i,
   output logic       fall,                           // the clock before a falling edge: what is given to the pins now changes with it
   output logic       sv, q_cmd, output logic [3:0] q_dat
@@ -38,8 +38,8 @@ module sd_clock #(
     if (rst) begin cnt <= '0; on <= 1'b0; sd_clk <= 1'b0; high <= 1'b0; f <= 2'd0; top <= 10'(SLOW - 1); half <= 10'(SLOW / 2 - 1); end
   end
 
-  (* IOB = "TRUE" *) logic       in_cmd;
-  (* IOB = "TRUE" *) logic [3:0] in_dat;
+  (* IOB = "FALSE" *) logic       in_cmd;
+  (* IOB = "FALSE" *) logic [3:0] in_dat;
   logic [15:0] ev;                                   // the edge, 0 .. 15 clocks ago (at the slow clock: the end of the period)
   always_ff @(posedge clk) begin
     in_cmd <= cmd_i; in_dat <= dat_i; q_cmd <= in_cmd; q_dat <= in_dat;
@@ -56,7 +56,7 @@ endmodule
 module sd_command (
   input  logic         clk, rst, fall, sv, q_cmd, q_d0,
   input  logic         go, input logic [5:0] idx, input logic [31:0] arg, input logic [1:0] kind, input logic busy,
-  (* IOB = "TRUE" *) output logic cmd_o, cmd_t,      // (cmd_t = 1: the line is not driven)
+  (* IOB = "FALSE" *) output logic cmd_o, cmd_t,      // (cmd_t = 1: the line is not driven)
   output logic         idle, sent, done,             // sent: the command is out, data may follow from now on; done: over, with
   output logic         late, bad,                    //   no answer; a damaged one
   output logic [5:0]   r_idx, output logic [31:0] r_arg,

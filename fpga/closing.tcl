@@ -4,7 +4,11 @@ set outdir out_pc_soc
 set_param general.maxThreads [expr {[info exists ::env(THREADS)] ? $::env(THREADS) : 8}]
 open_checkpoint "${outdir}/post_route.dcp"
 source closing_lib.tcl
+# Designs with soc/konst.sv: SOC_CLK_DIV_F=9.125 takes the clock back to 164.38 MHz first (route_trial.tcl has made it slower); at the end the clock follows the result again
+set konst [llength [get_cells -quiet -hier -filter {NAME =~ *u_k_rate}]]
+if {$konst} { source soc_clock.tcl; if {[info exists ::env(SOC_CLK_DIV_F)]} { set_soc_clock $::env(SOC_CLK_DIV_F) } }
 set r [close_timing 8]
+if {$konst} { best_soc_clock; write_checkpoint -force "${outdir}/post_route.dcp"; source finish.tcl; exit }
 report_paths "${outdir}/route_paths.rpt"
 report_design_analysis -congestion -file "${outdir}/congestion.rpt"
 report_utilization -file "${outdir}/route_util.rpt"

@@ -9,6 +9,7 @@ write_checkpoint -force "${outdir}/post_route.dcp"
 # Designs with soc/konst.sv (s33 on): a few rounds, then the clock follows the result (soc_clock.tcl); older ones have to meet the clock they were made for
 set konst [llength [get_cells -quiet -hier -filter {NAME =~ *u_k_rate}]]
 set r [close_timing [expr {$konst ? 3 : 6}]]
+if {$konst && [lindex $r 0] < 0.0 && [lindex $r 0] > -0.030} { set r [close_timing 5] }
 write_checkpoint -force "${outdir}/post_route.dcp"
 if {$konst} { source soc_clock.tcl; best_soc_clock; write_checkpoint -force "${outdir}/post_route.dcp" }
 source finish.tcl

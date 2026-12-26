@@ -242,7 +242,7 @@ report_bus_skew -file "${outdir}/bus_skew.rpt"
 
 set wns [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
 set whs [get_property SLACK [get_timing_paths -delay_type min -max_paths 1]]
-puts [format ">>> [clock format [clock seconds]] FINAL POST-ROUTE TIMING: WNS=%+.3f ns  WHS=%+.3f ns" $wns $whs]
+puts [format ">>> [clock format [clock seconds]] FINAL POST-ROUTE TIMING: WNS=%+.3f ns  WHS=%+.3f ns  WPWS=%+.3f ns" $wns $whs [source closing_lib.tcl; wpws_now]]
 
 # Log TRUE cross-clock routed datapath delays on DDR4 async CDC crossings (governed by set_max_delay -datapath_only!)
 set _c_ui  [get_clocks -of_objects [get_pins u_ddr4_0/c0_ddr4_ui_clk]]
