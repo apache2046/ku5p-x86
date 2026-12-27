@@ -3796,6 +3796,51 @@
   ]
  },
  {
+  "name": "vd_fill_with_the_row_before",
+  "bug": "planted: fast fill: the first write of a row before its address is there",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "                                fill_row_ready <= 1'b0;\n",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "vd_lod_fraction_of_the_next_texel",
+  "bug": "planted: texture: the LOD that goes with the texel one clock too early",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/tmu/sst1_tmu.sv",
+    "address_ds, texel_lod};",
+    "address_ds, front_lod};"
+   ]
+  ]
+ },
+ {
+  "name": "vd_card_dots_follow_the_clock_of_the_chip",
+  "bug": "planted: a dot every two clocks at 125 MHz: 149 pictures a second instead of 119, and everything that waits for the retrace with it",
+  "fixed": "",
+  "tests": [
+   "voodoo_card"
+  ],
+  "edits": [
+   [
+    "soc/voodoo/voodoo_card.sv",
+    "+ 3'(ph_long && DOT_HALVES % 2 != 0)",
+    ""
+   ]
+  ]
+ },
+ {
   "name": "every_second_fault_is_df",
   "bug": "v6.4 to s34i: any fault while another exception was delivered became #DF (only contributory behind contributory, and contributory or #PF behind #PF, do)",
   "fixed": "this commit",

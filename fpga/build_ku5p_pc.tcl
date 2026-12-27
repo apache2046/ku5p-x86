@@ -2,7 +2,7 @@
 # build_ku5p_pc.tcl — Vivado 2025.2 Full Standalone ku5p-x86 PC SoC Bitstream
 # Target: ALIENTEK ATK-KU5 (xcku5p-ffvb676-2-i)
 #   - ku5p-x86 Superscalar OoO x86-32 + ext80 x87 + PIPT MMU + 1 MiB URAM L2
-#   - S3 Trio64V+ PCI GPU (4 MiB in DDR4, the first also in URAM) + 3dfx Voodoo (zSST, 100 MHz) + 1280x720p60 HDMI Video & 48kHz Audio
+#   - S3 Trio64V+ PCI GPU (4 MiB in DDR4, the first also in URAM) + 3dfx Voodoo (zSST, 125 MHz) + 1280x720p60 HDMI Video & 48kHz Audio
 #   - Sound Blaster 16 + OPL3 FM + IBM PC/AT Chipset + Primary ATA/IDE
 #   - Pure-RTL Gigabit Ethernet RGMII UDP: disk image kept in DDR4 (or from a microSD card) + HID + Console
 #   - Physical J16 PS/2 Open-Drain Dual-Mux + 2 GB DDR4 MIG (128 MiB guest RAM)

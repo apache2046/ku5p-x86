@@ -81,7 +81,8 @@ module sst1_tmu #(
     logic address_bilinear;
     logic [3:0] address_ds, address_dt;
     logic [21:0] address_value [0:3];
-    logic address_valid;
+    logic texel_valid, address_valid;                // the two clocks behind the front end
+    logic [11:0] texel_lod;
     logic [20:0] address_filter;
 
     logic cache_lookup_ready, cache_response_valid;
@@ -112,8 +113,9 @@ module sst1_tmu #(
     logic command_table_number;
     logic [3:0] command_table_index;
 
-    logic decode0_valid, decode1_valid, filter_valid;
-    logic [ROB_BITS-1:0] decode0_id, decode1_id, filter_id;
+    logic decode0_valid, decode1_valid, filter_valid, done_valid;
+    logic [ROB_BITS-1:0] decode0_id, decode1_id, filter_id, done_id;
+    logic [31:0] done_color;
     logic [15:0] decode0_raw [0:3];
     logic [20:0] decode0_filter;
     logic [11:0] decode1_lod, filter_lod;
@@ -178,6 +180,7 @@ module sst1_tmu #(
     end
 
     sst1_texture_address address (
+        .clk,
         .tex_s(front_s), .tex_t(front_t), .lod_level(front_lod_level),
         .magnification(front_magnification),
         .clamp_to_zero(front_clamp_to_zero), .state(address_state),
@@ -186,7 +189,7 @@ module sst1_tmu #(
         .address2(address_value[2]), .address3(address_value[3])
     );
 
-    // The addresses of the front end pass through a register (address_valid)
+    // The addresses behind the front end pass through a register (address_valid)
     // into the reorder buffer.  The sample for the cache is in a register as
     // well; the one that follows it is known a clock ahead, for the tags in
     // block RAM: from the buffer, or the one that is just written there.
@@ -331,8 +334,9 @@ module sst1_tmu #(
         if (sample_fire)
             rob_other[allocate_pointer[ROB_BITS-1:0]] <= {sample.other_rgb, sample.other_alpha};
 
-        if (front_done) begin
-            address_filter <= {address_bilinear, address_dt, address_ds, front_lod};
+        texel_lod <= front_lod;
+        if (texel_valid) begin
+            address_filter <= {address_bilinear, address_dt, address_ds, texel_lod};
             lookup_new.bilinear <= address_bilinear;
             lookup_new.error <= !memory_enable ||
                                 address_value[0] + 2 > memory_size;
@@ -363,9 +367,11 @@ module sst1_tmu #(
         filter_other <= rob_other[decode1_id];
         filtered_rgb <= {filter_sum_rgb[2][15:8], filter_sum_rgb[1][15:8], filter_sum_rgb[0][15:8]};
         filtered_alpha <= filter_sum_alpha[15:8];
-        if (filter_valid) begin
-            rob_result[filter_id] <= {combined_rgb, combined_alpha};
-            rob_finished[filter_id] <= !rob_sent[filter_id];
+        done_id <= filter_id;
+        done_color <= {combined_rgb, combined_alpha};
+        if (done_valid) begin
+            rob_result[done_id] <= done_color;
+            rob_finished[done_id] <= !rob_sent[done_id];
         end
     end
 
@@ -407,16 +413,20 @@ module sst1_tmu #(
             decode0_valid <= 1'b0;
             decode1_valid <= 1'b0;
             filter_valid <= 1'b0;
+            done_valid <= 1'b0;
+            texel_valid <= 1'b0;
             address_valid <= 1'b0;
         end else begin
             allocate_pointer <= allocate_pointer + (ROB_BITS+1)'(sample_fire);
             front_pointer <= front_pointer + (ROB_BITS+1)'(address_valid);
             issue_pointer <= issue_next;
             retire_pointer <= retire_pointer + (ROB_BITS+1)'(retire_fire);
-            address_valid <= front_done;
+            texel_valid <= front_done;
+            address_valid <= texel_valid;
             decode0_valid <= cache_response_valid;
             decode1_valid <= decode0_valid;
             filter_valid <= decode1_valid;
+            done_valid <= filter_valid;
 
             if (upload_fire)
                 upload_pending <= 1'b0;

@@ -19,5 +19,7 @@ no simulation of the source shows. So: memories written by bytes only through ss
   fbi/sst1_spans.sv                   edge values without the four bits that never change, the 24 sums of a clock in DSP blocks
   frontend/                           no marks for registers that were never written: 256 clocks after a reset write zeros
 
+For 125 MHz (December 27th, 2026): a register in the middle of tmu/sst1_texture_address.sv, one behind the combine unit (tmu/sst1_tmu.sv), and the address of a row of a fast fill in a register (fbi/sst1_fbi.sv, a clock a row).
+
 Tried and left out: triangles with the same state that overlap in the pipeline, with read caches that follow the writes (branch agent/voodoo-overlap): 12 % less time a frame in simulation, but 2,926 LUT more, and the
 whole design could not be routed at 164.4 MHz any more (88 % of the LUTs, WNS -0.45 ns).

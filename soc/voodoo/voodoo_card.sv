@@ -7,11 +7,13 @@
 //
 //   PCI       121A:0001 revision 2, class 040000h, BAR0 16 MB prefetchable, 40h initEnable (bit 0 the init registers may be written, bit 2 their remap)
 //   Memory    12 MB from voodoo_mem's BASE on: 4 MB frame buffer, 8 MB kept for textures (the chip can address 4 MB of them)
-//   Raster    while video_active this picture takes the place of the S3's (the cable through the card): a dot every two clocks of gclk, size from
-//             videoDimensions, fixed blanking; each line is read from the front buffer one ahead
-//   Clocks    clk: bus and configuration; gclk: the chip (100 MHz; the real one had 50); ui_clk: memory controller
+//   Raster    while video_active this picture takes the place of the S3's (the cable through the card): 50 million dots a second (DOT_HALVES), size from
+//             videoDimensions, fixed blanking (640 x 480: 119 pictures a second); each line is read from the front buffer one ahead
+//   Clocks    clk: bus and configuration; gclk: the chip (125 MHz; the real one had 50); ui_clk: memory controller
 // ============================================================================
-module voodoo_card (
+module voodoo_card #(
+  parameter int DOT_HALVES = 5                           // half clocks of gclk from dot to dot, at least 4; 5: after two clocks and three clocks in turns (125 MHz -> 50 MHz)
+) (
   input  logic         clk, rst, gclk,
   input  logic         cfg_wr,
   input  logic [7:0]   cfg_a, cfg_wdata,
@@ -164,7 +166,9 @@ module voodoo_card (
     height <= dim[25:16] == 0 ? 11'd480 : 11'(dim[25:16]);
     h_last <= width + H_BLANK - 11'd1; v_last <= height + V_BLANK - 11'd1;
   end
-  logic           ph, r_ce, r_hs, r_vs, r_blank;
+  logic           ph_long, dot, r_ce, r_hs, r_vs, r_blank;
+  logic [2:0]     ph;                                    // clocks to the next dot
+  assign dot = ph == 3'd0;
   logic [7:0]     rd_a;                                  // the line's buffer, 8 dots each
   logic [2:0]     rd_dot;
   logic [127:0]   rd_q;
@@ -177,9 +181,10 @@ module voodoo_card (
   assign s565      = rd_q[16*rd_dot +: 16];
   always_ff @(posedge gclk) begin
     rd_q <= line_buf[rd_a];
-    ph <= !ph; r_ce <= 1'b0;
-    if (g_rst || grst) begin ph <= 1'b0; hc <= '0; vc <= '0; end
-    else if (!ph) begin
+    r_ce <= 1'b0;
+    if (dot) begin ph <= 3'(DOT_HALVES / 2 - 1) + 3'(ph_long && DOT_HALVES % 2 != 0); ph_long <= !ph_long; end else ph <= ph - 3'd1;
+    if (g_rst || grst) begin ph <= '0; ph_long <= 1'b0; hc <= '0; vc <= '0; end
+    else if (dot) begin
       r_ce    <= 1'b1;
       r_blank <= hc >= width || vc >= height;
       r_hs    <= hc >= width + 11'd16 && hc < width + 11'd80;
@@ -208,7 +213,7 @@ module voodoo_card (
     if (f_v) begin line_buf[{f_buf, f_word}] <= f_d; f_word <= f_word + 7'd1; end
     front   <= shown[0] ? bufsize : 24'd0;               // (an unsynchronised swap is seen at once, as on the real card)
     f_off   <= 24'(f_line * stride);
-    f_start <= !ph && hc == 11'd4 && f_line < height;    // (once in a line, f_off has settled)
+    f_start <= dot && hc == 11'd4 && f_line < height;    // (once in a line, f_off has settled)
     if (g_rst || grst) begin f_busy <= 1'b0; f_wait <= 1'b0; end
     else if (!f_busy) begin
       if (f_start) begin f_addr <= 20'((front + f_off) >> 4); f_left <= 4'((f_words - 11'd1) >> 3); f_word <= '0; f_buf <= f_line[0]; f_busy <= 1'b1; f_wait <= 1'b0; end

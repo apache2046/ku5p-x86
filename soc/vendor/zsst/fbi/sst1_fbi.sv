@@ -147,6 +147,8 @@ module sst1_fbi #(
     logic [7:0] fill_group;
     logic [10:0] fill_left, fill_right, fill_high;
     logic fill_aux, fill_plane_on, fill_row_end;
+    logic fill_row_ready;                            // fill_row belongs to fill_y
+    logic [23:0] fill_row, fill_address;
     logic [7:0] fill_lanes;
 
     logic [23:0] row_width;
@@ -758,7 +760,7 @@ module sst1_fbi #(
             fill_lanes[lane] = {fill_group, 3'(lane)} >= fill_left && {fill_group, 3'(lane)} < fill_right;
         fill_row_end = {fill_group, 3'd7} + 12'd1 >= {1'b0, fill_right};
         if (state == ST_FILL) begin
-            read_request_valid = fill_plane_on && |fill_lanes;
+            read_request_valid = fill_row_ready && fill_plane_on && |fill_lanes;
             read_request.write = 1'b1;
             read_request.addr = {16'd0, fill_address};
             for (int lane = 0; lane < 8; lane++)
@@ -875,8 +877,10 @@ module sst1_fbi #(
     (* use_dsp = "no" *) wire [23:0] lfb_place;
     assign lfb_row   = {13'd0, lfb_y} * {13'd0, now.fbi_init1[7:4], 7'd0};
     assign lfb_place = lfb_row + {13'd0, lfb_mapped[10:1], 1'b0};
-    // The address of a group of eight pixels of a fast fill
-    wire [23:0] fill_address = (fill_aux ? aux_base : draw_base) + 24'(fill_y * row_width) + {12'd0, fill_group, 4'd0};
+    // The address of a group of eight pixels of a fast fill (the buffers begin at multiples of 4 KB). The row is known a clock after its number.
+    wire [23:0] fill_base = fill_aux ? aux_base : draw_base;
+    assign fill_address = fill_row + {fill_base[23:12], fill_group, 4'd0};
+    always_ff @(posedge clk) fill_row <= 24'(fill_y * row_width);
 
     // The place of the pixel in its buffer (24 bits, as the sums with the bases)
     assign stream_place_next = (work.fbz_mode[17] ?
@@ -975,11 +979,12 @@ module sst1_fbi #(
             stream_join_tail <= '0;
             stream_join_count <= '0;
             fb_invalidate_all <= 1'b0;
+            fill_row_ready <= 1'b0;
         end else begin
             // A newly accepted render command cannot issue framebuffer reads
             // until after setup.  Register the command-boundary invalidation
             // so the cache-valid array is not driven through the complete FBI
-            // idle/ready path in a single 100 MHz cycle.
+            // idle/ready path in a single cycle.
             fb_invalidate_all <= command_valid && command_ready;
             if (stream_issue_slot_ready)
                 stream_issue_valid <= stream_issue;
@@ -1143,7 +1148,8 @@ module sst1_fbi #(
                 end
 
                 ST_FILL: begin
-                    if (!read_request_valid || request_fire) begin
+                    fill_row_ready <= 1'b1;
+                    if (fill_row_ready && (!read_request_valid || request_fire)) begin
                         if (fill_plane_on && !fill_row_end) begin
                             fill_group <= fill_group + 8'd1;
                         end else begin
@@ -1152,6 +1158,7 @@ module sst1_fbi #(
                             if (fill_aux) begin
                                 if (fill_right > fill_left)
                                     pixels_out <= {8'd0, pixels_out[23:0] + 24'(fill_right - fill_left)};
+                                fill_row_ready <= 1'b0;
                                 if (fill_y + 1'b1 >= fill_high)
                                     state <= ST_WRITE_DRAIN;
                                 else

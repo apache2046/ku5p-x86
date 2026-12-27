@@ -3,7 +3,7 @@
 `timescale 1ns/1ps
 module voodoo_mem_tb;
   import sst1_pkg::*;
-  logic gclk = 0, ui_clk = 0, grst = 1, ui_rst = 1; always #5 gclk = !gclk; always #2 ui_clk = !ui_clk;
+  logic gclk = 0, ui_clk = 0, grst = 1, ui_rst = 1; always #4 gclk = !gclk; always #2 ui_clk = !ui_clk;
   logic req_valid = 0, req_ready, rsp_valid, rsp_ready = 0, writes_idle, idle, scan_go = 0, scan_ack, scan_v, scan_last, g_valid, g_wr, g_ready, gd_valid = 0;
   sst1_mem_req_t req = '0; sst1_mem_rsp_t rsp; logic [23:4] scan_addr = 0; logic [127:0] scan_d; logic [25:0] g_addr; logic [255:0] g_data, gd_data = 0; logic [31:0] g_be;
   voodoo_mem dut (.*);

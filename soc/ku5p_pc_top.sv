@@ -134,7 +134,7 @@ module ku5p_pc_top #(
   //                  CLKOUT1 / 4    -> 371.09375 MHz (5x), / 2 -> 185.547 MHz (2.5x)
   // ==========================================================================
   logic soc_fb, soc_fb_buf, clk_soc_raw, clk_aud_raw, clk_soc, clk_audio, soc_mmcm_locked;
-  localparam int VD_DIV = 15;                                // the Voodoo's clock: 1500 MHz / 15 = 100 MHz
+  localparam int VD_DIV = 12;                                // the Voodoo's clock: 1500 MHz / 12 = 125 MHz
   logic clk_vd_raw, clk_vd;
 
   MMCME4_BASE #(
@@ -450,7 +450,7 @@ module ku5p_pc_top #(
   logic [23:2]        vp_addr;
   logic [31:0]        vp_wdata;
   logic [3:0]         vp_be;
-  voodoo_card u_voodoo (.post_en(vp_en), .post_tag(vp_tag), .post_rdy(vp_rdy), .post_v(vp_v), .post_addr(vp_addr), .post_wdata(vp_wdata), .post_be(vp_be), .clk(clk_soc), .rst(soc_rst), .gclk(clk_vd), .cfg_wr(vd_cfg_wr), .cfg_a(vd_cfg_a), .cfg_wdata(vd_cfg_wd), .cfg_q(vd_cfg_q),
+  voodoo_card #(.DOT_HALVES(60 / VD_DIV)) u_voodoo (.post_en(vp_en), .post_tag(vp_tag), .post_rdy(vp_rdy), .post_v(vp_v), .post_addr(vp_addr), .post_wdata(vp_wdata), .post_be(vp_be), .clk(clk_soc), .rst(soc_rst), .gclk(clk_vd), .cfg_wr(vd_cfg_wr), .cfg_a(vd_cfg_a), .cfg_wdata(vd_cfg_wd), .cfg_q(vd_cfg_q),
     .mem_addr(vd_addr), .mem_hit(vd_hit), .req(vd_req), .we(vd_we), .be(vd_be), .wdata(vd_wdata), .done(vd_done), .rdata(vd_rdata),
     .video_active(vdv_on), .ce(vdv_ce), .hs(vdv_hs), .vs(vdv_vs), .blank(vdv_blank), .rgb(vdv_rgb),
     .ui_clk, .ui_rst, .g_valid, .g_wr, .g_addr, .g_data, .g_be, .g_ready, .gd_valid, .gd_data);

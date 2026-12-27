@@ -22,8 +22,8 @@ module voodoo_bench (
   assign p_tex_wait = dut.u_sst1.fbi.stream_textured && !dut.u_sst1.fbi.texture_result_valid; assign p_col_wait = dut.u_sst1.fbi.need_color_read && !dut.u_sst1.fbi.fb_color_response_valid; assign p_aux_wait = dut.u_sst1.fbi.need_aux_read && !dut.u_sst1.fbi.fb_aux_response_valid;
   assign p_tcmd = dut.u_sst1.texture_cmd_valid; assign p_trow = dut.u_sst1.texture_cmd_valid && dut.u_sst1.texture_cmd_ready;
   // each texture sample: where the level begins, the texels, the width of the level, 16 bits, bilinear
-  assign p_tx = dut.u_sst1.tmu.front_done; assign p_tx_base = dut.u_sst1.tmu.address.selected_base; assign p_tx_x0 = dut.u_sst1.tmu.address.x0; assign p_tx_x1 = dut.u_sst1.tmu.address.x1; assign p_tx_y0 = dut.u_sst1.tmu.address.y0; assign p_tx_y1 = dut.u_sst1.tmu.address.y1;
-  assign p_tx_w = dut.u_sst1.tmu.address.width; assign p_tx_f = {dut.u_sst1.tmu.address.is_16bit, dut.u_sst1.tmu.address.bilinear};
+  assign p_tx = dut.u_sst1.tmu.texel_valid; assign p_tx_base = dut.u_sst1.tmu.address.texel_base; assign p_tx_x0 = dut.u_sst1.tmu.address.texel_x0; assign p_tx_x1 = dut.u_sst1.tmu.address.texel_x1; assign p_tx_y0 = dut.u_sst1.tmu.address.texel_y0; assign p_tx_y1 = dut.u_sst1.tmu.address.texel_y1;
+  assign p_tx_w = dut.u_sst1.tmu.address.texel_width; assign p_tx_f = {dut.u_sst1.tmu.address.texel_word, dut.u_sst1.tmu.address.bilinear};
 `ifdef GATE
   // the synthesized circuit beside the source (sim/ut/gate.py voodoo_card): the same goes in, the same has to come out, in every clock
   logic n_done, n_post_rdy, n_post_en, n_active, n_ce, n_hs, n_vs, n_blank, n_valid, n_wr, n_hit; logic [31:0] n_rdata, n_be; logic [7:0] n_tag, n_cfg; logic [23:0] n_rgb; logic [25:0] n_addr; logic [255:0] n_data, g_mask;

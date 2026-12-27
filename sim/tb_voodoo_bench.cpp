@@ -1,5 +1,5 @@
 // ============================================================================
-// tb_voodoo_bench.cpp — how fast is the Voodoo, and what does it wait for? The card with its three clocks (bus 164.4 MHz, chip 100 MHz, memory controller
+// tb_voodoo_bench.cpp — how fast is the Voodoo, and what does it wait for? The card with its three clocks (bus 164.4 MHz, chip 125 MHz, memory controller
 // 250 MHz) and a model of the DDR4: a read command every 2 clocks of ui_clk, a write every 3, data after 30 .. 36 clocks in order, refresh.
 //   tb_voodoo_bench quad <w> <h> <n> [flags]     n cells of w x h dots, 2 triangles each; flags: t textured, m mip-mapped, z depth, b a second pass that multiplies (light map), s small state change per cell
 //   tb_voodoo_bench fill                         one fast fill of 640 x 480, colour and depth
@@ -9,6 +9,7 @@
 //   tb_voodoo_bench trace <file.vdt> <textures> <out | -> [think] [frames]   a recorded command stream of a game (.build/lab/voodoo/trace): each frame <out>_<n>.ppm and .raw, checksums;
 //                                                think 0: the chip alone, idle between the frames; think > 0: the CPU needs that many clocks of the bus between two writes, the frames follow each other as in the game
 // VDHASH=1 (environment): also a checksum of what is on the pins of the card and of what its engine does in every single clock: equal = the same, clock by clock (from the first idle clock on).
+// VDMHZ=<n>: clock of the chip (125 if not given).
 // VDRAND=<n>: registers and memories without a reset start with random contents (built with --x-initial unique).
 // Printed: clocks of the chip by what its engine did. The checksum of the frame buffer has to stay the same when only the speed changes.
 // ============================================================================
@@ -22,6 +23,7 @@
 #include "Vvoodoo_bench.h"
 #include "verilated.h"
 #include "vdt.h"
+static const uint64_t HG = 500000 / (getenv("VDMHZ") ? atoi(getenv("VDMHZ")) : 125); static const double MS = HG * 2e-9;       // half a clock of the chip in ps, a clock in ms
 typedef Vvoodoo_bench D; static D* d; static const uint32_t BASE = 0x08400000, SIZE = 12u << 20, FB = 0, TX = 4u << 20;
 static std::vector<uint8_t> mem(SIZE); static uint64_t t = 0, n_ui = 0, n_g = 0, n_c = 0, rs = 88172645463325252ull;
 static uint32_t rnd() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (uint32_t)(rs >> 16); }
@@ -48,7 +50,7 @@ static void probe() {
   if ((s == 16 || (s == 15 && !d->p_step)) && d->p_join) { if (d->p_tex_wait) S.w_tex++; else if (d->p_col_wait) S.w_col++; else if (d->p_aux_wait) S.w_aux++; }
 }
 static void report(const char* n) {
-  uint64_t c = S.clocks ? S.clocks : 1; printf("%s: %llu clocks = %.3f ms, %llu triangles, %llu pixels (%llu passed), %.3f pixels a clock, %.1f clocks a triangle beyond its pixels\n", n, (unsigned long long)c, c * 1e-5, (unsigned long long)S.tri, (unsigned long long)S.pix, (unsigned long long)S.pass, (double)S.pix / c, S.tri ? (double)(c - S.pix) / S.tri : 0.0);
+  uint64_t c = S.clocks ? S.clocks : 1; printf("%s: %llu clocks = %.3f ms, %llu triangles, %llu pixels (%llu passed), %.3f pixels a clock, %.1f clocks a triangle beyond its pixels\n", n, (unsigned long long)c, c * MS, (unsigned long long)S.tri, (unsigned long long)S.pix, (unsigned long long)S.pass, (double)S.pix / c, S.tri ? (double)(c - S.pix) / S.tri : 0.0);
   auto P = [&](const char* k, uint64_t v) { if (v * 1000 > c) printf("   %-34s %9llu  %5.1f %%\n", k, (unsigned long long)v, 100.0 * v / c); };
   P("pixel issued", S.pix); P("no pixel: outside, or no row yet", S.out); P("stream: texture unit not ready", S.s_tex); P("stream: colour cache not ready", S.s_col); P("stream: depth cache not ready", S.s_aux); P("stream: pixel pipeline not ready", S.s_pipe); P("stream: 64 pixels under way", S.full); P("stream: place of a triangle before", S.held);
   for (int i = 1; i < 18; i++) if (i != 15) P(SN[i], S.st[i]); P("idle, a triangle waits", S.idle_cmd); P("idle, texture writes", S.idle_tex); P("idle, a swap waits", S.idle_swap); P("idle, nothing to do", S.idle_empty); P("idle, registers", S.st[0] - S.idle_cmd - S.idle_tex - S.idle_swap - S.idle_empty);
@@ -80,12 +82,12 @@ static void clk_edge() {
   else if (!d->req) { if (gap) gap--; else if (rd_on && !rd_done && q.empty()) { d->req = 1; d->we = 0; d->be = 15; d->mem_addr = 0xE4000000u + rd_a; } else if (!q.empty()) { d->req = 1; d->we = 1; d->mem_addr = 0xE4000000u + (q.front().a & 0xFFFFFC); d->wdata = q.front().v; d->be = q.front().be; } }
   d->eval();
 }
-static uint64_t nc = 3042, ng = 5000, nu = 2000;
+static uint64_t nc = 3042, ng = HG, nu = 2000;                                                             // (picoseconds; half periods)
 static void step() {
   uint64_t m = nc < ng ? nc : ng; if (nu < m) m = nu; t = m;
   if (nu == m) { nu += 2000; if (!d->ui_clk) ui_edge(); else { d->ui_clk = 0; d->eval(); } }
   if (nc == m) { nc += 3042; if (!d->clk) clk_edge(); else { d->clk = 0; d->eval(); } }
-  if (ng == m) { ng += 5000; if (!d->gclk) { probe(); d->gclk = 1; d->eval(); n_g++; } else { d->gclk = 0; d->eval(); } }
+  if (ng == m) { ng += HG; if (!d->gclk) { probe(); d->gclk = 1; d->eval(); n_g++; } else { d->gclk = 0; d->eval(); } }
 }
 static void run_c(int n) { uint64_t e = n_c + n; while (n_c < e) step(); }
 static void drain(uint64_t most = 20000000) { uint64_t e = n_g + most, quiet = 0, g = n_g; while (n_g < e && quiet < 40) { step(); if (n_g != g) { g = n_g; quiet = (q.empty() && !d->req && d->p_fifo_e && !d->p_busy) ? quiet + 1 : 0; } } if (n_g >= e) { printf("NOT READY after %llu clocks, state %d\n", (unsigned long long)most, d->p_state); exit(1); } }
@@ -186,10 +188,10 @@ static void trace(const char* file, const char* tex, const std::string& out, int
   for (; i < v.n && (int)n < most; i++) {
     if (vdt_kind(&v, i) != VDT_MEM) continue; bool sw = vdt_is_swap(&v, i);
     if (sw && !cpu) { drain(); shot(n); char m[40]; snprintf(m, 40, "%s %u", v.w ? (const char*)(v.w + VDT_H_NAME) : "", n); report(m); S = Stat(); wr(vdt_addr(&v, i), vdt_data(&v, i), vdt_be(&v, i)); drain(); n++; continue; }
-    wr(vdt_addr(&v, i), vdt_data(&v, i), vdt_be(&v, i)); while (q.size() > 60) step(); if (sw) { printf("   the CPU is done with frame %u after %.2f ms\n", n, (n_g - t0) * 1e-5); t0 = n_g; n++; }
+    wr(vdt_addr(&v, i), vdt_data(&v, i), vdt_be(&v, i)); while (q.size() > 60) step(); if (sw) { printf("   the CPU is done with frame %u after %.2f ms\n", n, (n_g - t0) * MS); t0 = n_g; n++; }
   }
   if (texlog) { fclose(texlog); texlog = nullptr; }
-  if (cpu) { uint32_t w = v.n - v.init - v.state; double alone = w * (double)(cpu + 12) * 3.042e-6 * most / v.nframes / n; drain(); printf("%u frames, %.2f ms a frame (the CPU alone: about %.2f ms)\n", n, (n_g - first) * 1e-5 / n, alone); report("all frames"); }
+  if (cpu) { uint32_t w = v.n - v.init - v.state; double alone = w * (double)(cpu + 12) * 3.042e-6 * most / v.nframes / n; drain(); printf("%u frames, %.2f ms a frame (the CPU alone: about %.2f ms)\n", n, (n_g - first) * MS / n, alone); report("all frames"); }
 }
 // a triangle and, directly behind it, something else that must not overtake it: a write of the frame buffer by the host, a texel, a palette entry, a register
 static int order() {
