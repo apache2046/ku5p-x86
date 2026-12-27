@@ -2,8 +2,8 @@
 `timescale 1ns/1ps
 
 // Thirteen-stage, initiation-interval-one TREX perspective/LOD front end.
-// sst1_tmu_front remains the compact combinational arithmetic oracle; this
-// implementation places registers around square/normalize, reciprocal/log,
+// zSST also has a combinational version, sst1_tmu_front (not in this repository);
+// this implementation places registers around square/normalize, reciprocal/log,
 // perspective multiply, and final shift/clamp boundaries.
 //
 // Two LODs: MAME's (the S/W, T/W gradients of the triangle, plus log2 W

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 `timescale 1ns/1ps
 
-// Initial SST-1 FBI implementation.  All software-visible storage remains in
-// external memory; this block emits byte-masked 128-bit requests so the board
-// shell can connect it to a combining cache or directly to AXI during bring-up.
+// The FBI of the SST-1: triangles, fast fill and linear frame buffer. All
+// software-visible storage is in external memory; this block emits byte-masked
+// 128-bit requests (in ku5p-x86 to soc/voodoo/voodoo_mem.sv).
 module sst1_fbi #(
     parameter integer FB_READ_PREFETCH_LINES = 0
 ) (
@@ -647,7 +647,7 @@ module sst1_fbi #(
             stream_fifo_color_value[stream_fifo_head] : active_write_data;
         aux_combiner_update_data = stream_output ?
             stream_fifo_aux_value[stream_fifo_head] : active_write_data;
-        // A triangle visits a pixel only once. Keep its fetched 16-byte lines
+        // A triangle visits a pixel only once. Keep its fetched 64-byte lines
         // resident while adjacent pixels consume the other lanes; both read
         // caches are cleared before accepting the next render command.
         fb_color_invalidate_valid = !stream_output && write_update_fire &&

@@ -349,9 +349,9 @@ module sst1_texture_cache #(
                 allocation_line_active = 1'b0;
                 for (comb_mshr = 0; comb_mshr < MSHR_COUNT;
                      comb_mshr = comb_mshr + 1)
-                    // A direct-mapped index cannot safely have two different
-                    // fills in flight: an older response could overwrite the
-                    // newer line/tag.
+                    // Only one fill of a set (two ways) is in flight at a time:
+                    // an older response could overwrite the newer line or
+                    // its tag.
                     if (mshr_valid[comb_mshr] &&
                         (mshr_line[comb_mshr][21:LINE_BITS] ==
                          wait_front_address[comb_port][21:LINE_BITS] ||

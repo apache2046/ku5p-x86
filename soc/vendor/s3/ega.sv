@@ -1,4 +1,4 @@
-// IBM EGA, and with VGA = 1 the IBM VGA (docs/M3.md), structured after the
+// IBM EGA, and with VGA = 1 the IBM VGA (docs/M3.md of kr260-pc), structured after the
 // EGA's chips: sequencer, CRTC, graphics controller (two chips on the card,
 // one unit here), attribute controller, with 256K of video RAM (four 64K
 // planes); the VGA adds the DAC.
@@ -74,7 +74,7 @@
 // the offset's bits 8-9 (CR51, CR43), the overflow bits of CR5D/CR5E;
 // CR3A bit 4 the enhanced modes (a byte a dot, linear, as the ET4000's
 // high-resolution 256 colours; CR67 15- and 16-bit colour, two bytes a
-// dot at half the DCLK). The dot clocks: 25.175 and 28.322 MHz, or the
+// dot, a dot for each DCLK). The dot clocks: 25.175 and 28.322 MHz, or the
 // PLL's (14.318 MHz x (M + 2) / (N1 + 2) / 2^N2, at most clk's).
 
 module ega #(
@@ -858,8 +858,8 @@ module ega #(
 
     // S3: clock select 0 and 1 the VGA's, 2 and 3 the PLL's, its step
     // 2^32 x 14.318 MHz / clk x (M + 2) / (N1 + 2) / 2^N2 (at most 1: a dot
-    // a clock), divided whenever SR12/SR13 change; halved in 15- and 16-bit
-    // colour (two DCLKs a dot)
+    // a clock), divided whenever SR12/SR13 change; the same in 15- and 16-bit
+    // colour (one DCLK a dot), halved by SR15 bit 4
     localparam logic [37:0] S3_REF = 38'(longint'(14.31818e6 / CLK_HZ * 4294967296.0));
     wire  [37:0] k_ref;
     konst #(38, S3_REF) u_k_ref (.clk, .q(k_ref));

@@ -12,7 +12,9 @@ static void idle(void) { int i; for (i = 0; i < 1000000 && (inw(0x9ae8) & 0x200)
 static char rg[400];
 static void regs(void)
 {
-    static const char *n[] = { "min", "sT", "sL", "sB", "sR", "pix", "misc", "cmd", "sub", "-", "misc2" }; int i, k; idle();
+    static const char *n[] = { "min", "sT", "sL", "sB", "sR", "pix", "misc", "cmd", "sub", "-", "misc2" }; int i, k;
+    if (!(GetVersion() & 0x80000000u)) { strcpy(rg, "(NT: a program cannot read the registers)"); return; }
+    idle();
     k = sprintf(rg, "fg=%02x bg=%02x fgc=%04x bgc=%04x wm=%04x rm=%04x cur=%d,%d dst=%d,%d maj=%d", inw(0xbae8) & 255, inw(0xb6e8) & 255, inw(0xa6e8), inw(0xa2e8), inw(0xaae8), inw(0xaee8), inw(0x86e8), inw(0x82e8), inw(0x8ee8), inw(0x8ae8), inw(0x96e8));
     for (i = 0; i < 11; i++) { outw(0xbee8, 0xf000 | i); if (i != 9 && i != 8) k += sprintf(rg + k, " %s=%03x", n[i], inw(0xbee8) & (i == 7 ? 0x1fff : 0xfff)); }
 }

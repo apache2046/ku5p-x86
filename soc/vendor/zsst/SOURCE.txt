@@ -4,12 +4,12 @@ github.com/nand2mario/zSST, commit f0d0e7990e83aede821286130a03d13a9f33927e (Apa
 Repaired (December 27th, 2026): fbi/sst1_spans.sv, a pixel whose centre lies exactly on an edge belongs to the triangle on a left or an upper edge only. zSST drew it with both triangles of a common edge: a bright line across
 everything that is blended (seen in Half-Life). sim/tb_voodoo_bench.cpp mesh.
 
-Changes for speed (December 27th, 2026; what is drawn stays the same, bit for bit: sim/test_voodoo_random.py, and recorded frames of games with sim/tb_voodoo_bench.cpp):
+Changes for speed (December 27th, 2026; what is drawn is the same, bit for bit, as by the card before them with three corrections (undefined inputs, order behind a triangle, common edges): sim/test_voodoo_random.py, and recorded frames of games with sim/tb_voodoo_bench.cpp):
   fbi/sst1_spans.sv (new)             finds the pixels of a row eight at a time; rows without pixels cost nothing in the pipeline
   fbi/sst1_fbi.sv                     takes the rows from there; fast fill of 16 bytes a clock; colour is not read for a blend that does not use it; inputs that were undefined for pixels of the host are 0
   tmu/sst1_texture_cache.sv           32 KB, two ways, the number of the set folded; no prefetch (it only took memory away)
   frontend/sst1_frontend.sv           queue of 16384 commands; pixels of the host, texels and tables wait for the command before them (triangles could get lost)
   frontend/sst1_pci_fifo.sv           commands packed to 58 bits
 
-Tried and left out: triangles with the same state that overlap in the pipeline, with read caches that follow the writes (branch agent/voodoo-overlap): 12 % less time a frame in simulation, but 3,000 to 4,000 LUT more, and the
+Tried and left out: triangles with the same state that overlap in the pipeline, with read caches that follow the writes (branch agent/voodoo-overlap): 12 % less time a frame in simulation, but 2,926 LUT more, and the
 whole design could not be routed at 164.4 MHz any more (88 % of the LUTs, WNS -0.45 ns).

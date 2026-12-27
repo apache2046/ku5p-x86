@@ -2,13 +2,13 @@
 # build_ku5p_pc.tcl — Vivado 2025.2 Full Standalone ku5p-x86 PC SoC Bitstream
 # Target: ALIENTEK ATK-KU5 (xcku5p-ffvb676-2-i)
 #   - ku5p-x86 Superscalar OoO x86-32 + ext80 x87 + PIPT MMU + 1 MiB URAM L2
-#   - S3 Trio64V+ PCI GPU (1 MiB URAM VRAM) + 1280x720p60 HDMI Video & 48kHz Audio
+#   - S3 Trio64V+ PCI GPU (4 MiB in DDR4, the first also in URAM) + 3dfx Voodoo (zSST, 100 MHz) + 1280x720p60 HDMI Video & 48kHz Audio
 #   - Sound Blaster 16 + OPL3 FM + IBM PC/AT Chipset + Primary ATA/IDE
-#   - Pure-RTL Gigabit Ethernet RGMII UDP Disk (4K cache) + HID + Console
+#   - Pure-RTL Gigabit Ethernet RGMII UDP: disk image kept in DDR4 (or from a microSD card) + HID + Console
 #   - Physical J16 PS/2 Open-Drain Dual-Mux + 2 GB DDR4 MIG (128 MiB guest RAM)
 #
 # Run from /Volumes/ext_data/github/XCKU5P via:
-#   ./vivado2025_docker/run_vivado_2025.sh batch ku5p-x86/fpga/build_ku5p_pc.tcl
+#   ./vivado2025_docker/run_vivado_2025.sh batch ku5p-x86-claude/fpga/build_ku5p_pc.tcl   (settings and copies of the tree: tools/lab/sim/build.py)
 # ==============================================================================
 set part "xcku5p-ffvb676-2-i"
 set repo ".."
@@ -127,7 +127,7 @@ if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
   read_xdc "${repo}/fpga/atk_ku5_pc.xdc"
   read_xdc "${repo}/fpga/sd_card.xdc"
 
-  # v6.4: Compact -no_timing_driven synthesis (AreaOptimized_high cuts ~4-8K LUTs to keep KU5P <80% and prevent Route 35-447!)
+  # v6.4: Compact -no_timing_driven synthesis (AreaOptimized_high cuts ~4-8K LUTs; with the Voodoo the design uses 85 % of the KU5P, about the most that can be routed)
   set synth_dir [expr {[info exists ::env(SYNTH_DIR)] && $::env(SYNTH_DIR) ne "" ? $::env(SYNTH_DIR) :
                        ([info exists ::env(PROG)] && $::env(PROG) eq "SYNTH_DEF") ? "Default" : "AreaOptimized_high"}]
   puts ">>> [clock format [clock seconds]] Starting synth_design (ku5p_pc_top, dir=${synth_dir}, M=${soc_mult}, DIV=${soc_div}, AUD=${soc_aud}, rate=${soc_rate})..."

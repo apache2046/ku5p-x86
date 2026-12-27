@@ -10,8 +10,8 @@
 //   - the write data go to the controller before the command (PG150); a reset of the PC in the middle of an operation is allowed
 // Second client: the video side (vid_mem_port) with lines above the 128 MB of the PC. Reads of both take turns, writes
 //   follow when no read waits; the controller returns data in order, `own` remembers whose they are.
-// Third client: the disk store (ku5_store), whole lines anywhere in the 2 GB. It comes last, but not later than 64 clocks after its request,
-//   and goes on while the PC is in reset (sectors the guest has written are still on their way to the host then).
+// Third client: the disk store (ku5_store), whole lines anywhere in the 2 GB. It is served when no request of the PC or the video side waits, or first of all after 63 clocks
+//   of waiting (always before the Voodoo); it goes on while the PC is in reset (sectors the guest has written are still on their way to the host then).
 // Fourth client: the Voodoo, see its ports.
 // ============================================================================
 module ku5p_ddr4_bridge (
@@ -66,7 +66,7 @@ module ku5p_ddr4_bridge (
   output logic         kd_valid,        // data of its reads, in order
   output logic [255:0] kd_data,
 
-  // ---- Voodoo (ui_clk; unused: leave open): lines behind the reads of the PC and of the display, not later than 16 clocks after its request; goes on in reset, too ----
+  // ---- Voodoo (ui_clk; unused: leave open): lines behind the reads of the PC and of the display, but before all their writes; after 15 clocks of waiting before the reads, too, behind the disk store only; goes on in reset ----
   input  logic         g_valid = 1'b0,
   input  logic         g_wr    = 1'b0,
   input  logic [25:0]  g_addr  = 26'd0,
@@ -482,7 +482,7 @@ module ku5p_ddr4_bridge (
     end
   end
 
-  // the guest's 128 MiB at 0, the video side's 32 MiB (line numbers of 20 bits) right above them, the disk store from 240 MiB on
+  // the guest's 128 MiB at 0, the video side's 32 MiB (line numbers of 20 bits) right above them, with the Voodoo's 12 MiB from 132 MiB on among them; the disk store: 160 .. 224 MiB (sectors of a CD) and from 240 MiB on
   // (app_addr[28:0] counts 4 bytes: 8 for a line)
   wire ui_is_wr = (ui_state == UI_WR_CMD) || (ui_state == UI_VW_CMD) || (ui_state == UI_KW_CMD) || (ui_state == UI_GW_CMD);
   assign app_addr     = {ui_cur_addr_q, 3'b000};

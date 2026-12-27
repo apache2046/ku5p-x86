@@ -1,92 +1,123 @@
 #!/usr/bin/env python3
-"""build.py: makes docs/index.html out of template.html, facts.json (numbers with their sources) and voodoo.json (the 3D card).
-The page is one file, with its data inside; its pictures are in docs/design/img. Run it again after a change of any of the three."""
-import json, os, re
-H = os.path.dirname(os.path.abspath(__file__)) + '/'
-J, V = json.load(open(H + 'facts.json')), json.load(open(H + 'voodoo.json'))
-A, B, R = J['architecture'], J['benchmarks'], J['resources_timing']
+"""build.py: makes docs/index.html (one file; the pictures of docs/design/img are put into it).
+  parts/*.md     the text, in the order of their names, in the small markup below
+  facts.json     numbers with unit, label, source (results, changes, defects, list of programs)
+  page.json      what exists only for this page: areas by part, groups, captions, commands
+  figures.py     drawings and charts          template.html  style, navigation, script
+Markup: "#part id|number|title|colour|remark" starts a part, "#lead ..." its abstract, "#keys a=b|..." its figures; "## title {id}" and "### title" are numbered here;
+"!table id|caption" followed by rows "| a | b |" (the first is the head; a head cell ending in ">" is aligned right), "!fig name id|caption", "!src text" (origin of the table or
+figure above), "!note text", "!data name" (tables made from the JSON files). In the text: **bold**, `code`, [板] [仿] [时序] [推导] [RTL] [估计] [通识] as labels, {{tab:id}} {{fig:id}} {{sec:id}} as references."""
+import base64, glob, html, json, os, re, sys
+H = os.path.dirname(os.path.abspath(__file__)) + '/'; sys.path.insert(0, H); sys.dont_write_bytecode = True
+import figures
+E = html.escape; J, V = json.load(open(H + 'facts.json')), json.load(open(H + 'page.json')); figures.J, figures.V = J, V
+LAB = {'板': ('b', '板上'), '仿': ('s', '仿真'), '时序': ('t', '时序报告'), '推导': ('d', '推导'), 'RTL': ('r', 'RTL'), '估计': ('d', '估计'), '通识': ('d', '通识'), '仓库': ('r', '仓库'), '状态': ('r', '状态')}
+refs, used = {}, []
+def lab(t): return ''.join(f'<b class="e {LAB[k][0]}">{LAB[k][1]}</b>' for k in re.findall(r'\[(板|仿|时序|推导|RTL|估计|通识|仓库|状态)\]', t))
+def inl(t):
+    keep = []
+    def hold(m): keep.append(f'<code>{E(m[1])}</code>'); return f'\0{len(keep) - 1}\0'
+    t = E(re.sub(r'`([^`]+)`', hold, t), quote=False); t = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', t); t = re.sub(r'\s?\[(板|仿|时序|推导|RTL|估计|通识|仓库|状态)\]', lambda m: f'<b class="e {LAB[m[1]][0]}">{LAB[m[1]][1]}</b>', t)
+    def ref(m): used.append(m[1]); return f'<a class="x" href="#{m[1][5:] if m[1][:5] == "part:" else m[1].replace(":", "-")}">{refs[m[1]]}</a>' if m[1] in refs else m[0]
+    t = re.sub(r'\{\{([a-z]+:[\w-]+)\}\}', ref, t); return re.sub('\0(\\d+)\0', lambda m: keep[int(m[1])], t)
+wide = lambda c: sum(1 if ord(q) > 255 else .56 for q in re.sub(r'[*`]', '', c)) + 1
+def table(head, rows, cls=''):
+    R = [h.endswith('>') for h in head]; W = sum(max(wide(c) for c in col) for col in zip(head, *rows)); cls += (' nar' if any(R) and W < 38 else '') + (' few' if len(head) == 2 or W < (40 if len(head) == 3 else 26) else ''); head = [h.rstrip('>').strip() for h in head]
+    return f'<div class="tw"><table class="{cls}"><thead><tr>' + ''.join(f'<th{" class=r" if r else ""}>{inl(h)}</th>' for h, r in zip(head, R)) + '</tr></thead><tbody>' + ''.join('<tr>' + ''.join(f'<td{" class=r" if r else ""} data-l="{E(re.sub(r"[*`]", "", h))}">{inl(c)}</td>' for c, h, r in zip(row, head, R)) + '</tr>' for row in rows) + '</tbody></table></div>'
+
+# ------------------------------------------------------------------ parts made from the data files
 val = lambda x: x['value'] if isinstance(x, dict) and 'value' in x else x
 def num(x):
     if isinstance(x, list): return ' / '.join(num(i) for i in x)
-    if isinstance(x, dict): return '、'.join(f'{k} {num(v)}' for k, v in x.items())
     if isinstance(x, float): return f'{x:,.4g}' if abs(x) < 1000 else f'{x:,.0f}'
     return f'{x:,}' if isinstance(x, int) and not isinstance(x, bool) else str(x)
-def text(x):                                        # a value with its unit
-    u = x.get('unit') or ''; u = '' if u == '文字' else u
-    return num(x['value']) + ('' if not u or u[0] in '（(%' else ' ') + u
+PN = figures.PART; chip = lambda p: f'<b class="p" style="--c:var(--{p})">{PN[p]}</b>'
+def pick(name, L, now): return f'<div class="pick" data-f="{name}">' + ''.join(f'<button type="button" data-v="{E(v)}" aria-pressed="{"true" if v == now else "false"}">{E(v)}</button>' for v in L) + '</div>'
+def d_results():
+    rows, G = [], []
+    for sec in ('main', 'new_games', 'disk', 'reference'):
+        for r in J['benchmarks'][sec]:
+            if r['status'] in ('doubtful', 'not_comparable'): continue
+            a, b = val(r.get('v64')), val(r.get('s34i'))
+            if b is None: continue
+            g = V['group_names'].get(r['group'], r['group']); g in G or G.append(g); low = r['lower_is_better']; u = r['s34i'].get('unit') or ''; u = {'s': '秒', 'fps': '帧/秒'}.get(u, u); tm = r['status'] == 'timer_limited'; q = None if a is None or tm else (a / b if low else b / a)
+            name = re.sub(r'(, fps|, s$|, MIPS|（秒）|（fps）|(?<=[秒级])（fps，3 次平均）|（不同画面/秒）)', '', r['name']); note = '帧率由游戏自己的定时器限制' if tm else r.get('note') or ''
+            rows.append(f'<tr data-g="{E(g)}"><td>{E(name)}' + (f'<small>{E(note)}</small>' if note else '') + f'</td><td class="r" data-l="v6.4">{"—" if a is None else num(round(a, 2))}</td><td class="r" data-l="s34i">{num(round(b, 2))}</td><td data-l="单位">{E(u)}</td><td class="r" data-l="速度比">{"—" if q is None else f"×{q:.2f}"}</td></tr>')
+    return pick('res', G, G[0]) + '<div class="tw"><table class="fl" id="res"><thead><tr><th>项目</th><th class="r">v6.4</th><th class="r">s34i</th><th>单位</th><th class="r">速度比</th></tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div>'
+def d_changes():
+    L = [(V['part_of'][c['id']], c) for c in J['optimisations']] + [(c['part'], c) for c in V['changes']]; o = []; order = ['soc', 'cpu', 'g2d', 'g3d', 'ev']
+    for p, c in sorted(L, key=lambda q: order.index(q[0])):
+        e = []
+        for x in c['effects']:
+            old, u, ch = x.get('old'), x.get('unit') or '', x.get('change'); u = '' if u == '文字' else u
+            e.append(f'<li>{E(x["metric"])}：{(num(old) + " → ") if old is not None else ""}{num(x["value"])}{(" " + E(u)) if u and u[0] != "%" else E(u)}{f"（{E(ch)}）" if ch else ""} {lab(x["label"])}</li>')
+        k = V['best'].get(c.get('id'), c.get('key', '')); kl = V['best_label'].get(c.get('id'), c.get('key_label', '[仿]'))
+        o.append(f'<details class="chg" data-g="{PN[p]}"><summary>{chip(p)}<span>{E(c["title"])}</span><em>{E(k)} {lab(kl)}</em></summary><div><p><strong>原状</strong>　{E(c["slow"])}</p><p><strong>改动</strong>　{E(c["done"])}</p>' + (f'<p class="sm">{E(c["note"])}</p>' if c.get('note') else '') + f'<ul>{"".join(e)}</ul><p class="sm">首次上板：{E(str(c["first_on_board"]))}；提交 {E("、".join(c["commits"]))}</p></div></details>')
+    return pick('chg', ['全部', 'SoC', 'CPU', '2D', '3D', '评估'], '全部') + f'<div id="chg">{"".join(o)}</div>'
+def d_bugs():
+    X = {b['id']: b for b in J['bugs']['instructive']}; X.update({b['id']: b for b in V['bugs']}); o = []
+    for p, ids in V['bug_order']:
+        o.append(f'<h4>{chip(p)} {V["part_names"][p]}</h4><div class="bugs">')
+        for i in ids: b = X[i]; o.append(f'<article style="--c:var(--{p})"><h5>{E(b["title"])}</h5><dl><dt>现象</dt><dd>{E(b["symptom"])}</dd><dt>根因</dt><dd>{E(b["cause"])}</dd><dt>发现</dt><dd>{E(b["how_found"])}</dd><dt>修复</dt><dd>{E(b["fix"])}　<span class="sm">（{E("原有缺陷" if b["origin"] == "原版" else b["origin"])}；{E(b["affected"])}）</span></dd></dl></article>')
+        o.append('</div>')
+    return ''.join(o)
+def d_buglist(): return '<details class="dt"><summary>原版 v6.4 的缺陷清单（25 项）</summary>' + table(['#>', '缺陷', '后果'], [[str(b['number']), b['defect'], b['effect']] for b in J['bugs']['original_list']]) + '</details>'
+def d_games():
+    L = [(g['n'], g['k'], g['m'], g['s'], g['r']) for g in V['games3d']] + [(g['name'], g['kind'], g['mode'], g['state'], g['remark']) for g in J['games_list']]; K = list(dict.fromkeys(q[1] for q in L))
+    return pick('gam', K, K[0]) + '<div class="tw"><table class="fl" id="gam"><thead><tr><th>名称</th><th>画面</th><th>状态</th><th>说明</th></tr></thead><tbody>' + ''.join(f'<tr data-g="{E(k)}"><td><strong>{E(n)}</strong></td><td data-l="画面">{E(m)}</td><td data-l="状态">{E(s)}</td><td data-l="说明">{E(r or "")}</td></tr>' for n, k, m, s, r in L) + '</tbody></table></div>'
+def d_area():
+    o = []; tot = 216960
+    for p in ('soc', 'cpu', 'g2d', 'g3d'):
+        A = V['area'][p]; o += [f'<tr class="gr" style="--c:var(--{p})"><td>{chip(p)} {V["part_names"][p]}</td><td class="r">{A["total"]:,}</td><td class="r">{100 * A["total"] / tot:.1f} %</td><td class="r">{A["ff"]}</td><td class="r">{A["ram"]}</td><td class="r">{A["uram"]}</td><td class="r">{A["dsp"]}</td></tr>'] + [f'<tr><td class="in">{E(q[0])}</td><td class="r">{q[1]:,}</td><td class="r">{100 * q[1] / tot:.1f} %</td>' + ''.join(f'<td class="r">{x}</td>' for x in (q[3] if len(q) > 3 else [''] * 4)) + '</tr>' for q in A['parts']]
+    o.append('<tr class="gr" style="--c:var(--mut)"><td>整个器件</td><td class="r">185,251</td><td class="r">85.4 %</td><td class="r">107,379</td><td class="r">371 / 62</td><td class="r">64</td><td class="r">252</td></tr>')
+    return '<div class="tw"><table class="ar"><thead><tr><th>模块</th><th class="r">LUT</th><th class="r">占器件</th><th class="r">FF</th><th class="r">RAMB36 / 18</th><th class="r">URAM</th><th class="r">DSP</th></tr></thead><tbody>' + ''.join(o) + '</tbody></table></div>'
+def d_releases():
+    R = [[r['release'], r['what'], val(r['clock']), val(r['LUT']), val(r['BRAM']), val(r['DSP']), val(r['timing']['WNS'])] for r in J['resources_timing']['releases']] + V['releases']
+    return table(['版本', '主要改动', '时钟 MHz>', 'LUT>', '占用>', '块 RAM>', 'DSP>', 'WNS ns>'], [[f'**{r[0]}**', r[1], f'{r[2]:.1f}', f'{r[3]:,}', f'{r[3] / 2169.6:.1f} %', num(r[4]), num(r[5]), '—' if r[6] is None else f'{r[6]:+.3f}'] for r in R])
+def d_cmds(): return ''.join(f'<p class="ct">{E(t)}</p><pre class="sh">{E(c)}</pre>' for t, c in V['cmds'])
+def d_tree(): return table(['目录', '内容'], [[f'`{a}`', b] for a, b in V['tree']])
 
-# ---- first screen: what lies on the chip ----
-mod = {m['module'].split()[-1]: m['value'] for m in A['area_by_module']}
-mod.update(V['chip']['mod']); total = V['chip']['total']; cpu = V['chip']['cpu']
-parts = [('乱序后端', '后端', mod['u_be'], 'cpu'), ('取指译码', '取指', mod['u_fe'], 'cpu'), ('浮点与 MMX', '浮点', mod['u_fpu'], 'cpu'), ('装载存储', '存取', mod['u_lsu'], 'cpu'), ('系统单元', '系统', mod['u_sys'], 'cpu'),
-         ('数据缓存', 'L1D', mod['u_l1d'], 'cpu'), ('分支预测', '预测', mod['u_bpu'], 'cpu'), ('二级缓存', 'L2', mod['u_l2'], 'cpu'), ('TLB', 'TLB', mod['u_mmu'], 'cpu'), ('乘除', '乘除', mod['u_muldiv'], 'cpu')]
-rest_cpu = cpu - sum(p[2] for p in parts)
-parts += [('处理器其余', '其余', rest_cpu, 'cpu'), ('Voodoo 3D 显卡', 'Voodoo', V['chip']['voodoo'], 'gfx'), ('S3 显卡', 'S3', V['chip']['s3'], 'gfx'), ('DDR4 接口', 'DDR4', V['chip']['ddr4'], 'mem')]
-rest = total - sum(p[2] for p in parts)
-parts += [('外设与互连', '外设', rest, 'io'), ('空闲', '空闲', 216960 - total, 'free')]
-D = {'chip': [dict(n=n, s=s, v=v, c=c) for n, s, v, c in parts], 'keys': V['keys']}
-
-# ---- results ----
-D['groups'] = [dict(n=n, v=v) for n, v in V['groups']]
-D['groupnote'] = V['groupnote']
-D['main'] = []
-for sec in ('main', 'new_games', 'disk', 'reference'):
-    for r in B[sec]:
-        if r['status'] in ('doubtful', 'not_comparable'): continue
-        a, b = val(r.get('v64')), val(r.get('s34i'))
-        if b is None: continue
-        note = r.get('note') or ''
-        if r['status'] == 'timer_limited': note = '游戏自己限速，不反映处理器快慢'
-        unit = (r.get('s34i') or {}).get('unit') or ''
-        name = r['name'].replace(', fps', '').replace(', s', '').replace(', MIPS', '').replace('（秒）', '').replace('（fps）', '')
-        D['main'].append(dict(g=r['group'], n=name, a=a, b=b, u='秒' if unit == 's' else unit, low=bool(r['lower_is_better']), p=r.get('gain_percent') if a is not None else None, st='timer' if r['status'] == 'timer_limited' else 'ok', note=note))
-D['progress'] = [dict(n=s['name'], u='秒' if s['unit'] == 's' else s['unit'], low=s['lower_is_better'], p=[dict(r=p['release'], v=p['value']) for p in s['points']]) for s in B['progress']['series'] if any(p['release'] == 'v6.4' for p in s['points'])]
-D['realnote'] = '“折合”是把本机成绩放进同一系列真机之间按主频插值，只说明这个程序跑得像多少 MHz。真机成绩来自公开资料。'
-D['real'] = [dict(p=r['program'], v=val(r.get('s34i') or r['s33']), u=r['unit'], n=r['neighbours'], e=r['equivalent']) for r in B['real_processors']['rows']]
-
-# ---- the 3D card ----
-D['voodoo'] = V['page']
-
-# ---- the processor ----
-short = ['取指、译码、微指令缓存', '六张 TAGE 表、间接跳转、返回栈', '64 项重排序、16 个检查点', '七个队列、三个整数口', '两条 80 位流水、MMX', '16＋16 项、两级缓存', '8,192 项二级 TLB', '特权、分页、异常']
-D['pipe'] = []
-for b, s in zip(A['core'], short):
-    items = []
-    for i in b['items']:
-        o = i.get('v64'); o = dict(o, unit=re.sub(r'（.*）$', '', o.get('unit') or '')) if o and o.get('unit') == i.get('unit') else o; o = text(o) if o and o.get('value') not in (None, i['value']) else ''; o = '没有' if o.startswith('0 ') or o == '0' else o
-        items.append(dict(n=i['name'], v=text(i), o=('原来 ' + o) if o else '', l='' if i['label'] == '[RTL]' else i['label']))
-    D['pipe'].append(dict(n=b['block'], s=s, items=items))
-
-# ---- the system ----
-D['sys'] = V['sys']; D['ddr'] = V['ddr']; D['ddrnote'] = V['ddrnote']
-D['pcmap'] = [[r['range'], r['what']] for r in A['memory_map']['pc']] + [['E4000000h ～ E4FFFFFFh', 'Voodoo 的 BAR0（16 MB），复位后就在这里']]
-D['clocks'] = V['clocks']
-
-# ---- changes ----
-D['changes'] = []
-for c in J['optimisations']:
-    e = []
-    for x in c['effects']:
-        old = x.get('old'); u = x.get('unit') or ''; u = '' if u == '文字' else u; ch = x.get('change')
-        e.append(dict(m=x['metric'], v=(num(old) + ' → ' if old is not None else '') + num(x['value']) + (' ' + u if u and u[0] != '%' else u) + (f'（{ch}）' if ch else ''), l=x['label']))
-    D['changes'].append(dict(t=c['title'], k=V['best'].get(c['id'], ''), kl=V['best_label'].get(c['id'], '[仿]'), s=c['slow'], d=c['done'], e=e, note=c.get('note', ''), r=f"首次上板：{c['first_on_board']}　提交：{'、'.join(c['commits'])}"))
-D['changes'] = V['changes'] + D['changes']
-D['nogo'] = J['method']['upper_bounds']
-
-# ---- defects, method ----
-D['bugtitle'], D['buglead'] = V['bugtitle'], V['buglead']
-D['bugs'] = [dict(t=b['title'], s=b['symptom'], c=b['cause'], h=b['how_found'], f=f"{'原版就有' if b['origin'] == '原版' else b['origin']}；修复：{b['fix']}") for b in V['bugs'] + J['bugs']['instructive'] if b['id'] not in V['bugs_left_out']]
-D['mfacts'], D['gates'], D['refs'] = V['mfacts'], V['gates'], V['refs']
-
-# ---- resources ----
-D['areatitle'] = V['areatitle']
-D['rel'] = [dict(r=r['release'], w=r['what'], c=val(r['clock']), l=val(r['LUT']), b=val(r['BRAM']), d=val(r['DSP']), s=val(r['timing']['WNS'])) for r in R['releases']] + V['releases']
-
-# ---- code ----
-D['tree'], D['cmds'] = V['tree'], V['cmds']
-D['games'] = V['games3d'] + [dict(n=g['name'], k=g['kind'] if 'kind' in g else list(g.values())[1], m=list(g.values())[2], s=list(g.values())[3], r=list(g.values())[4]) for g in J['games_list']]
-D['lim'], D['next'], D['foot'] = V['limits'], V['next'], V['foot']
-
-page = open(H + 'template.html').read().replace('/*DATA*/null', json.dumps(D, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/'))
+# ------------------------------------------------------------------ the text
+src = [l for f in sorted(glob.glob(H + 'parts/*.md')) for l in open(f).read().split('\n') + ['']]
+def walk(emit):
+    P = None; sec = sub = 0; n = {}; i = 0; o = []; toc = []; opened = False
+    def cap(kind, word, rest, tail=''):
+        k, _, c = rest.partition('|'); k = k.strip(); n[kind] = n.get(kind, 0) + 1; r = f'{word} {P["k"]}-{n[kind]}'; refs[f'{kind}:{k}'] = r; return f'<p class="cap" id="{kind}-{k}"><b>{r}</b>　{inl(c.strip())}{tail}</p>'
+    while i < len(src):
+        l = src[i].rstrip(); i += 1
+        if not l: continue
+        if l.startswith('#part '):
+            if opened: o.append('</div></section>')
+            a = l[6:].split('|'); P = dict(id=a[0], no=a[1], title=a[2], c=a[3], sub=a[4], k={'摘要': '0', '附录': 'A'}.get(a[1], a[1])); sec = 0; n = {}; opened = True; toc.append((P, [])); refs['part:' + a[0]] = a[1] if P['k'] != a[1] else f'第 {a[1]} 篇'
+            o.append(f'<section class="part" id="{a[0]}" style="--c:var(--{a[3]})" data-p="{E(a[1])}|{E(a[2])}"><header class="ph"><div><p class="no">{E(a[1]) if a[1] in ("摘要", "附录") else "第 " + E(a[1]) + " 篇"}</p><h2>{E(a[2])}</h2><p class="su">{E(a[4])}</p></div></header><div class="pb">')
+        elif l.startswith('#lead '): o.append(f'<p class="lead">{inl(l[6:])}</p>')
+        elif l.startswith('#keys '): o.append('<dl class="keys">' + ''.join(f'<div><dt>{inl(k.split("=", 1)[1])}</dt><dd>{inl(k.split("=", 1)[0])}</dd></div>' for k in l[6:].split('|')) + '</dl>')
+        elif l.startswith('## '):
+            m = re.match(r'## (.*?) \{([\w-]+)\}$', l); assert m, l
+            sec += 1; sub = 0; s = f'{P["k"]}.{sec}'; refs['sec:' + m[2]] = '§' + s; toc[-1][1].append((s, m[1], m[2])); o.append(f'<h3 id="sec-{m[2]}" data-s="{s} {E(m[1])}"><span>{s}</span>{inl(m[1])}</h3>')
+        elif l.startswith('### '): o.append(f'<h4>{inl(l[4:])}</h4>')
+        elif l.startswith('!table '):
+            c = cap('tab', '表', l[7:]); T = []
+            while i < len(src) and src[i].startswith('|'): T.append([x.strip() for x in src[i].strip().strip('|').split('|')]); i += 1
+            assert T and all(len(r) == len(T[0]) for r in T), (l, [len(r) for r in T]); o.append(f'<div class="tb">{c}{table(T[0], T[1:])}</div>')
+        elif l.startswith('!fig '): f, _, rest = l[5:].partition(' '); c = cap('fig', '图', rest); o.append(f'<figure>{getattr(figures, "fig_" + f)()}{c}</figure>')
+        elif l.startswith('!src '): o.append(f'<p class="src">来源：{inl(l[5:])}</p>')
+        elif l.startswith('!note '): o.append(f'<aside>{inl(l[6:])}</aside>')
+        elif l.startswith('!data '):
+            f, _, rest = l[6:].partition(' '); o.append(f'<div class="tb">{cap("tab", "表", rest) if rest else ""}{globals()["d_" + f]()}</div>')
+        elif re.match(r'- |\d+\. ', l):
+            t = 'ul' if l[0] == '-' else 'ol'; L = [re.sub(r'^(- |\d+\. )', '', l)]
+            while i < len(src) and re.match(r'- |\d+\. ', src[i]): L.append(re.sub(r'^(- |\d+\. )', '', src[i])); i += 1
+            o.append(f'<{t}>' + ''.join(f'<li>{inl(x)}</li>' for x in L) + f'</{t}>')
+        else: o.append(f'<p>{inl(l)}</p>')
+    o.append('</div></section>'); return ''.join(o), toc
+walk(0); figures.Svg.ids = figures.itertools.count(1); used.clear(); body, toc = walk(1)
+left = set(re.findall(r'\{\{.*?\}\}', body)); assert not left, left
+nav = ''.join(f'<div class="tg" style="--c:var(--{p["c"]})"><a class="tp" href="#{p["id"]}"><b>{E(p["no"])}</b>{E(p["title"])}</a>' + ''.join(f'<a href="#sec-{i}">{E(s)} {E(re.sub("[*`]", "", t))}</a>' for s, t, i in S) + '</div>' for p, S in toc)
+quick = ''.join(f'<a href="#{p["id"]}" style="--c:var(--{p["c"]})">{E(V["short"][p["id"]])}</a>' for p, S in toc)
+page = open(H + 'template.html').read()
+for k, v in dict(NAV=nav, QUICK=quick, BODY=body, CHIP=figures.fig_chip(), FOOT=E(V['foot'])).items(): assert page.count(f'<!--{k}-->') == 1, k; page = page.replace(f'<!--{k}-->', v)
+page = re.sub(r'(?<=\d) (?=(?:%|MHz|GB/s|MB/s|MB|KB|GB|ns|ms|LUT|DSP|µs|Hz|kHz|Mpixel/s)(?![A-Za-z]))', '\u00a0', page)          # a number stays with its unit
+page = re.sub(r'src="(design/img/[^"]+\.png)"', lambda m: 'src="data:image/png;base64,' + base64.b64encode(open(H + '../' + m[1], 'rb').read()).decode() + '"', page)
 open(H + '../index.html', 'w').write(page)
-print(len(page) // 1024, 'KB;', len(D['main']), 'rows,', len(D['changes']), 'changes,', len(D['bugs']), 'defects')
+print(f'{len(page.encode()) // 1024} KB; {len(toc)} parts, {sum(len(S) for _, S in toc)} sections, {sum(k[:3] == "tab" for k in refs)} tables, {sum(k[:3] == "fig" for k in refs)} figures')

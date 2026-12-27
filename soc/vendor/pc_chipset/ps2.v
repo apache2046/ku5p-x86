@@ -557,7 +557,7 @@ end
 reg [25:0] keyb_timeout;
 always @(posedge clk) begin
     if(rst_n == 1'b0)                                                       keyb_timeout <= 26'h0;
-    else if(keyb_state == PS2_SEND_INHIBIT || keyb_state == PS2_RECV_START) keyb_timeout <= 26'h3FFFFFF;  // ~1.3 seconds @ 50MHz
+    else if(keyb_state == PS2_SEND_INHIBIT || keyb_state == PS2_RECV_START) keyb_timeout <= 26'h3FFFFFF;  // 0.41 s at 164.4 MHz
     else if(keyb_state == PS2_IDLE)                                         keyb_timeout <= 26'h0;
     else if(keyb_timeout > 26'd0)                                           keyb_timeout <= keyb_timeout - 26'd1;
 end

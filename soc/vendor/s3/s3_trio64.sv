@@ -1,6 +1,6 @@
-// The S3 Trio64V+ (86C765) as a PCI card (docs/M7.md): its VGA core (with
-// the S3's extended registers) is rtl/video/ega with S3 = 1, 1 MB of video
-// memory; here its PCI function, its decode of memory, the CPU's accesses
+// The S3 Trio64V+ (86C765) as a PCI card (docs/M7.md of kr260-pc): its VGA core
+// (with the S3's extended registers) is ega.sv with S3 = 1, S3_MB megabytes of
+// video memory (4 on the board); here its PCI function, its decode of memory, the CPU's accesses
 // a doubleword at a time.
 //
 // Configuration space (as 86Box's s3_pci_read/write for the Trio64V+):

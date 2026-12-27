@@ -20,7 +20,7 @@
 module uc_ctx #(
   parameter int GEN_W    = 7,
   parameter int CTX_BITS = 5,
-  parameter int KEY_W    = 70
+  parameter int KEY_W    = 70      // (fetch_decode.sv: 71)
 ) (
   input  logic                clk,
   input  logic                rst,

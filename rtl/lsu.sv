@@ -149,7 +149,7 @@ module lsu (
   // Writes to the registers of the drawing engine (lfb_tag's 64 MB + 16 MB; not the ports of the VGA and the streams processor there): while eng_en
   input  logic                             eng_en,
   output logic                             lfb_post_eng,
-  // Writes to a card that takes everything in order (16 MB at vd_tag, the Voodoo): posted while vd_en; they have a queue of their own (vd_rdy: room for 3 more)
+  // Writes to a card that takes everything in order (16 MB at vd_tag, the Voodoo): posted while vd_en; they have a queue of their own (vd_rdy: it takes more; the Voodoo card stops at 22 of 32 entries)
   input  logic                             vd_en = 1'b0,
   input  logic [7:0]                       vd_tag = 8'd0,
   input  logic                             vd_rdy = 1'b0,

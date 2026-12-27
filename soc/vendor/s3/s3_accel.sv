@@ -1,6 +1,6 @@
-// The S3 Trio64V+'s graphics engine (docs/M7.md): the 8514/A-style
+// The S3 Trio64V+'s graphics engine (docs/M7.md of kr260-pc): the 8514/A-style
 // drawing engine as 86Box has it (vid_s3.c: s3_accel_out_fifo,
-// s3_accel_start), in 8- and 16-bit colour, a pixel at a time.
+// s3_accel_start), in 8-, 16- and 32-bit colour, up to 8 bytes of a row in a step.
 //
 // Its registers by port (82E8h-BEE8h, E2E8h the pixel transfer, 42E8h,
 // 4AE8h; the card maps its I/O ports and its MMIO onto these): the current

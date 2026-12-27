@@ -3,7 +3,7 @@
 # Pinouts verified against official ATK-KU5 demos & board-tested reference builds:
 #   - 100 MHz diff clock + 2 GB DDR4 + UART/LED/KEY/FAN + YT8531 GbE RGMII
 #   - Bank 65 1.8V LVDS HDMI OUT (J7, jumper J5 = 1-2)
-#   - Bank 87 LVCMOS33 J16 PS/2 Open-Drain Dual-Mux (J11/J10 KBD, J9/H9 MSE)
+#   - Bank 87 LVCMOS33 J16 PS/2, open drain, for a real keyboard and mouse (J11/J10 KBD, J9/H9 MSE)
 # ==============================================================================
 
 # ── 100 MHz Differential System Clock (-> ddr4_0 MIG) ──
@@ -28,7 +28,7 @@ set_property -dict {PACKAGE_PIN N23 IOSTANDARD LVDS} [get_ports {tmds_data_p[1]}
 set_property -dict {PACKAGE_PIN R22 IOSTANDARD LVDS} [get_ports {tmds_data_p[0]}]
 set_property -dict {PACKAGE_PIN P20 IOSTANDARD LVDS} [get_ports tmds_clk_p]
 
-# ── Physical J16 PS/2 Open-Drain Bus (Bank 87 LVCMOS33, wired-AND w/ UDP HID) ──
+# ── Physical J16 PS/2 Open-Drain Bus (Bank 87 LVCMOS33; the keyboard and mouse of the host program do not use it: their bytes enter ps2.v directly) ──
 set_property -dict {PACKAGE_PIN J11 IOSTANDARD LVCMOS33 DRIVE 4 SLEW SLOW PULLTYPE PULLUP} [get_ports {ps2_bus[0]}]
 set_property -dict {PACKAGE_PIN J10 IOSTANDARD LVCMOS33 DRIVE 4 SLEW SLOW PULLTYPE PULLUP} [get_ports {ps2_bus[1]}]
 set_property -dict {PACKAGE_PIN J9  IOSTANDARD LVCMOS33 DRIVE 4 SLEW SLOW PULLTYPE PULLUP} [get_ports {ps2_bus[2]}]
@@ -145,7 +145,7 @@ set_clock_groups -asynchronous \
     -group [get_clocks eth_rxc] \
     -group [get_clocks jtag_bscan_tck]
 
-# ── Strict UG903 Async CDC Constraints for u_ddr4_bridge (250 MHz ui_clk <-> SoC clk) ──
+# ── Strict UG903 Async CDC Constraints for u_ddr4_bridge (250 MHz ui_clk <-> SoC clk); the 3 FIFOs of u_vid_mem between the same clocks have only the cap of 1., no bus skew ──
 # 1. Blanket -datapath_only cap (<= 6.0 ns < 2x ui_clk 8.0 ns window; auto-exempts async hold!)
 set_max_delay -datapath_only \
     -from [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT0]] \

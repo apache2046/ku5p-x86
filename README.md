@@ -77,7 +77,7 @@ python3 tools/lab/board/report.py <旧标签> <新标签>                    # �
 
 ## 文档
 
-- [docs/index.html](docs/index.html)：设计与优化的网页，由 [docs/design/](docs/design/) 里的 `template.html`、`facts.json`、`voodoo.json`（数字和出处）生成：`python3 docs/design/build.py`。
+- [docs/index.html](docs/index.html)：设计与优化的网页，由 [docs/design/](docs/design/) 里的 `parts/*.md`（正文）、`figures.py`（图）、`facts.json` 和 `page.json`（数字和出处）、`template.html` 生成：`python3 docs/design/build.py`。
 - [docs/WIN98-NOTES.md](docs/WIN98-NOTES.md)：工作笔记：Windows 98 的习惯、每个缺陷和每项优化的来龙去脉、板测数据、方法与坑。**接着做之前先读它。**
 - [docs/RESULTS.md](docs/RESULTS.md)：结果总结。
 - [docs/research/](docs/research/)：调研报告：时序与优化方向、同类项目、测试应用和游戏的来源、同代处理器、Windows 2000/XP、DMA 与检查点。

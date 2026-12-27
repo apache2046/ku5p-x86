@@ -1,5 +1,7 @@
 # Windows 2000 / Windows XP（32 位）还差什么
 
+**2026-12-27：Windows 2000 Professional SP4 在板上到了桌面** `[板]`，做法、找到的缺陷和测试结果在第 10 节；XP SP3 的安装程序在板上能进图形阶段。第 0～9 节是之前的分析，留作记录。
+
 2026-12-24 的只读分析，没有上板，没有跑 Vivado，没有运行过微软的代码。**2026-12-25 的进展在第 9 节**：第 1 项的 B 和第 3 项的 TLB 已经做完，
 **2026-12-25：ReactOS 0.4.16 在板上（s33 位流）11 秒启动到桌面** `[板]`，18 个阶段全部走到（笔记 3.6c；`tools/lab/board/rosstage.py`）。所以下面第 6 条建议顺序里的前几步都已完成，下一步是用户自己的 Windows 2000 光盘。
 ReactOS 用本项目的 BIOS 在 QEMU 里能启动到桌面。下文改动过的地方标“已做”，其余仍是 24 日的状态。
@@ -370,3 +372,53 @@ python3 -B .build/wt/nt/tools/lab/board/rosstage.py .build/lab/ros/soc2.con.txt
 2. 从光盘引导没有试过；稳妥的办法：在 Windows 98 里先把光盘的 `I386` 目录拷到 D:，重新启动到 DOS 方式，运行 `SMARTDRV` 和 `D:\I386\WINNT.EXE`。没有 ACPI，HAL 应选“Standard PC”。（都没有试过。）
 3. 预计会遇到的：显卡先是普通 VGA（安装光盘应带有 S3 老卡的驱动，没有核实）；没有任务门，#DF 会无声停住（2.3）；COM1 不能双向，不能用内核调试器（2.7）。
 4. 出问题时先看 ReactOS 能不能过同一步：同样的引导方式、同样的磁盘和键鼠驱动结构。
+
+---
+
+## 10. Windows 2000 与 XP 上板（2026-12-27，vd9）
+
+光盘是用户自己的（`ms-media.md`）。工具在 `tools/lab/nt5/`，镜像在 `.build/lab/nt5/` 和 `.build/lab/board/img/w2k*.img`、`xp.img`。
+
+### 10.1 做法
+
+1. **在 QEMU 里安装**（`nt5.py make NAME w2k|xp MB`，`nt5.py start NAME w2k`）：`pc-i440fx-9.0,acpi=off,hpet=off`，CPUID 与本核相同（家族 5、型号 8、步进 12），128 MB，从光盘启动，软盘上有应答文件 `WINNT.SIF`（不含密钥）。没有 ACPI，HAL 自动选“标准 PC”。整个 Win2000 约 15 分钟。
+2. **引导扇区里的磁头数必须等于 BIOS 换算出的数**：板上的 BIOS 和 SeaBIOS 都用 LBA 换算，1792 MB 的盘是 64 个磁头，2 GB 是 128。`mformat -h 255` 做的盘第一次从硬盘启动就停在 “Disk error”；`nt5.py heads NAME` 改正，之后安装程序自己写的引导扇区沿用这个数。
+3. `toboard.py NAME [IMAGE] [vga] [int10]`：克隆成板上的盘，启动菜单 3 秒、`/sos`。`regdw.py … AutoReboot=0`：让蓝屏停住。
+4. 上板：`start.py <bit> --image img/w2k.img --fresh --no-desktop`。
+
+安装时第一遍图形阶段在“安装组件”途中自己重启过一次，第二遍通过；发生在 QEMU 里，原因没有查。
+
+### 10.2 找到的处理器缺陷：IRETD 进 V86 模式时 EIP 高 16 位不为 0
+
+- **现象** `[板]`：登录画面出现约 5 秒后蓝屏，默认设置下立刻重启，看不清；`STOP 0x7F (0xD, 0, 0, 0)`，每次相同，`/basevideo` 也一样。
+- **定位**：小型转储写在 `pagefile.sys` 开头（下次正常启动才变成 `Minidump/*.dmp`）。`minidump.py` 从镜像和 `.cow` 里取出来：内核里一条 `IRETD` 报 #GP(0)，要弹出的帧是
+  `EIP=C00056C6 CS=C000 EFLAGS=00020202 SS:ESP=1000:1FF6`。NT 调显卡 BIOS 时把 INT 10h 的整个向量（`C000:56C6`）当成 EIP 放进帧里。
+- **原因**：我们照手册的伪代码检查 EIP 是否超出 64 KB 段限（`rtl/sys_unit.sv`，v6.4 起就有，还有一个测试把它当成正确行为）。Bochs 的源码里同样的检查被注释掉，只取低 16 位；同一个系统在 QEMU 里正常。
+- **改正**：只取低 16 位，不报异常。测试：`test_isa_sys`（gates IRETD to V86, the upper half of EIP is dropped）、`test_w20` 的 (B) 改正；植入缺陷 `v86_iret_eip_limit`、`v86_iret_eip_kept`；快速回归 205/205。**还没有任何位流含这个改正。**
+- **第二个后果** `[板]`：DOS 窗口（NTVDM，`command.com`、`mem`）一启动就无声退出，最后一次异常是同一条指令的 #GP(0)。QEMU 里正常。
+- **不换位流的绕法**（只解决第一个后果）：`mbr10.asm` 主引导记录在启动时把 INT 10h 向量改成 `0000:03C0`，那里放一条到原 BIOS 的远跳转，EIP 的高半就是 0。
+
+教训：手册的伪代码和真实系统依赖的行为不一致时，看 Bochs/QEMU 怎么做，特别是被注释掉的检查。Windows 98、ReactOS 和 Linux 都没有碰到这一点。
+
+### 10.3 Windows 2000 的结果 `[板]`（vd9＋`mbr10`）
+
+| 项目 | 结果 |
+|---|---|
+| 启动、登录、重新启动、关机 | 正常；关机停在“现在可以安全地关机了”（没有 APM/ACPI） |
+| 显示 | 自带的 `s3legacy` 驱动认出 “S3 Trio32/64”；640×480×8、800×600×16 画面核对过 |
+| 磁盘 | 自带的 Intel 82371SB 驱动（PIO）；50 MB 文件复制后逐字节比较无差异 |
+| 应用（Winamp、MPlayer、mpeg2dec、LAME、Xvid、Prime95、VirtualDub） | 33 个校验和 31 个等于参考；另外两个（Xvid 的 XB7、XB8）在 Windows 98 上也同样不等 |
+| DOS 窗口 | 不能用（10.2），等含改正的位流 |
+| Voodoo | “多媒体视频控制器”，没有驱动，已在设备管理器里跳过 |
+| SB16 | 没有自动找到，还没有手工添加 |
+| 鼠标 | 默认开着指针加速，测试工具的点击会落错位置；`addtests.py` 的 `T0.BAT` 关掉它 |
+
+`addtests.py` 做带测试程序的盘并取回结果。GDICHK 原来直接读 S3 的端口，NT 不允许，现在在 NT 上跳过读寄存器。
+
+### 10.4 Windows XP SP3
+
+文本阶段在 QEMU 里完成（2 GB FAT32），然后把这个状态（`nt5/xp_stage1.img`）放到板上继续，光驱里是 XP 光盘（`--cd`）。
+
+- `[板]` 内核、标准 PC 的 HAL、设备检测、编目（SP3 的散列和数据库，用户态占七成，约 12 分钟）都通过，**走到“您的产品密钥”页**（从开机约 15 分钟；QEMU 在这台 Mac 上约 3 分钟）。没有蓝屏。用了 `mbr10` 引导记录；不用它会怎样没有试。
+- 这张批量许可版光盘必须输入密钥才能继续，**要由用户自己输入**：板上可以直接在 KU5View 窗口里键入；或者 `nt5.py start xp xp hd window` 在 QEMU 的窗口里键入，装完后用 `toboard.py xp` 上板。
+- 密钥页之后的部分（组件安装、第一次启动、桌面、S3 驱动）没有测过。

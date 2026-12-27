@@ -522,7 +522,7 @@ def build_pci_int1a(orig_int1a_target):
     a0.db(0x0F, 0x84)
     a0.dw((0xC850 - (a0.pc() + 2)) & 0xFFFF)
     # Original Bochs INT 1Ah prologue that lived at 0xFE6E:
-    # push ds; pusha; xor ax, ax; jmp orig_int1a_target (0xFE73)
+    # push ds; pusha; xor ax, ax; jmp orig_int1a_target (0xFE72)
     a0.db(0x1E, 0x60, 0x31, 0xC0)
     a0.jmp16_abs_target(orig_int1a_target)
     b0 = a0.finalize()

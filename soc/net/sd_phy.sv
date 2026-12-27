@@ -6,7 +6,7 @@
 //              inputs are registers in slices next to the pins: those in the I/O blocks of this bank (HD) need 8 ns a period. The FPGA changes its lines with the falling edge.
 //   Sampling   TAP clocks after the edge with which the card changes its lines: the rising one at 50 MHz, the falling one at 25 MHz. The worst case at 50 MHz,
 //              from the card specification and the routed delays of another design with this slot: 4.8 (clock out) + 14 (card) + 1 (board) + 3 (in) = 22.8 ns after
-//              the rising edge the data are there, 20 + 2.2 + 2.5 + 1.2 = 25.9 ns after it they may go: 6 clocks (24 ns) fits without tuning.
+//              the rising edge the data are there, 20 + 2.2 + 2.5 + 1.2 = 25.9 ns after it they may go: 6 clocks (24 ns). sd_reader.sv begins with 5 and goes on to 6 and 7 after errors.
 //              At 25 MHz they are there from 23 to 43 ns after the falling edge: 8 clocks.
 //   Every edge of the clock gives exactly one sample (sv), also when the clock is stopped in between.
 // ============================================================================

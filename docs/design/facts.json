@@ -5,7 +5,7 @@
   "repository": "/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude",
   "branch": "claude-perf（d19b717）",
   "original": "release v6.4，提交 80144b0",
-  "current_release": "s34i，提交 94aa53e，164.4 MHz",
+  "current_release": "vd9，提交 d535812，164.4 MHz（处理器和 2D 部分的测量多来自 s34i，提交 94aa53e）",
   "labels": {
    "[板]": "实板测量",
    "[仿]": "RTL 仿真",
@@ -14,7 +14,8 @@
    "[RTL]": "从源码参数读出的结构",
    "[仓库]": "从仓库数出来的（文件、提交、测试清单）"
   },
-  "rules": "每个数字带 value、unit、label、source、release。value 可以是一组数；一组两个数且注明“范围”时是两端。源文件的章节写成 文件:章节。"
+  "rules": "每个数字带 value、unit、label、source、release。value 可以是一组数；一组两个数且注明“范围”时是两端。源文件的章节写成 文件:章节。",
+  "corrected": "2026-12-27：按三份逐行核对 RTL 的事实表改正（推测页表、仲裁次序、宏融合、转发、除法、纹理内存、带宽上限、缺陷数）"
  },
  "headline": [
   {
@@ -232,7 +233,8 @@
       "unit": "文字",
       "label": "[RTL]",
       "source": "rtl/x86_k62_pkg.sv:402；rtl/uop_cache.sv:204",
-      "release": "s34i"
+      "release": "s34i",
+      "note": "只在微指令缓存的行构造器里做：译码器第一遍送出的微操作没有融合；没有内存操作数的形式；立即数要能放进 16 位有符号数（fetch_decode.sv:1518-1552、2104-2191）"
      }
     ]
    },
@@ -598,7 +600,8 @@
       "unit": "拍",
       "label": "[仿]",
       "source": "tests/baselines/r15.json:u_st_ld_fwd",
-      "release": "s34i"
+      "release": "s34i",
+      "note": "循环里含一条 ADD（sim/perf_microbench.py:111-123），不是纯转发延迟"
      }
     ]
    },
@@ -627,7 +630,7 @@
       "label": "[仿]",
       "source": "tests/baselines/r15.json:u_fadd_lat",
       "release": "s34i",
-      "note": "RTL 文件头写 4 拍，探针量到的相关链是 3 拍，以探针为准"
+      "note": "相关链实测；RTL 是 3 级"
      },
      {
       "name": "FMUL 延迟",
@@ -643,7 +646,8 @@
       "unit": "拍",
       "label": "[仿]",
       "source": "tests/baselines/r15.json:u_fdiv_lat",
-      "release": "s34i"
+      "release": "s34i",
+      "note": "探针用不变的除数，量到的是倒数缓存命中的情形（结构 7 拍）；新除数的结构延迟是 11 拍，没有测量（x87_fpu.sv:615-627、868-1254）"
      },
      {
       "name": "浮点值经内存一个来回（fld m64; fstp m64）",
@@ -1032,7 +1036,7 @@
      },
      {
       "name": "绘图引擎",
-      "value": "一拍处理一行里最多 8 字节：填充、8×8 图案、位图、文字、画线，16 种混合，8/16/32 位色",
+      "value": "一步处理一行里最多 8 字节：填充、8×8 图案、位图、文字、画线，16 种混合，8/16/32 位色；显存端口写一次 2 拍、读一次 4 拍，所以填充最快每 2 拍 8 字节",
       "unit": "文字",
       "label": "[RTL]",
       "source": "soc/vendor/s3/s3_accel.sv；docs/WIN98-NOTES.md:3.1d",
@@ -1288,7 +1292,7 @@
    {
     "name": "DDR4 控制器",
     "value": 250,
-    "unit": "MHz × 256 位（8 GB/s）",
+    "unit": "MHz × 256 位（接口峰值 8 GB/s；仲裁器一次一条命令，读最多 4.0、写最多 2.67 GB/s，推导）",
     "label": "[RTL]",
     "source": "soc/ku5p_pc_top.sv:83；docs/WIN98-NOTES.md:3.3",
     "release": "s34i"
@@ -1364,6 +1368,13 @@
      "release": "s34i"
     },
     {
+     "range": "E4000000h ～ E4FFFFFFh",
+     "what": "Voodoo 的 BAR0（16 MB），复位后的位置，系统可以改；必须在 C0000000h 以上，否则处理器会缓存它",
+     "label": "[RTL]",
+     "source": "soc/voodoo/voodoo_card.sv:52-76",
+     "release": "vd9"
+    },
+    {
      "range": "C0000000h ～ FFFFFFFFh",
      "what": "处理器把这一段都当设备，不进缓存",
      "label": "[RTL]",
@@ -1385,6 +1396,13 @@
      "label": "[RTL]",
      "source": "soc/vid_mem_port.sv:11；soc/ku5p_ddr4_bridge.sv:410",
      "release": "s34i"
+    },
+    {
+     "range": "132 MB ～ 144 MB",
+     "what": "Voodoo：4 MB 帧缓冲＋为纹理保留的 8 MB（只有 4 MB 可寻址）",
+     "label": "[RTL]",
+     "source": "soc/voodoo/voodoo_mem.sv:11；soc/vendor/zsst/tmu/sst1_texture_layout.sv:94-98",
+     "release": "vd9"
     },
     {
      "range": "144 MB ～ 160 MB",
@@ -1844,7 +1862,7 @@
   },
   {
    "id": "engine",
-   "title": "绘图引擎一拍处理 8 字节",
+   "title": "绘图引擎一步处理 8 字节",
    "slow": "GDI 的文字、图案、异或、画线在引擎里逐像素做，瓶颈是引擎不是处理器。",
    "done": "一步处理一行里的全部像素（字节使能），支持单色数据、图案和全部 16 种混合，写操作后台完成。",
    "first_build": "s9（填充、复制）、s11（图案、文字、画线）",
@@ -1971,7 +1989,7 @@
    "id": "round1",
    "title": "第一轮内核改动合计",
    "slow": "队列不按最老优先发射、TLB 只有 16 项、译好的指令在切换代码段时整体清空、装载要等退休才释放队列项。",
-   "done": "最老优先发射、128 项 TLB、按代码上下文区分的 4 路微指令缓存、存储合并、访存冲突预测、REP 快速通道、推测页表遍历、装载提前释放、FP 队列加倍。",
+   "done": "最老优先发射、128 项 TLB、按代码上下文区分的 4 路微指令缓存、存储合并、访存冲突预测、REP 快速通道、一级 TLB 缺失推测查二级 TLB、装载提前释放、FP 队列加倍。",
    "first_build": "s4～s11",
    "first_on_board": "s4、s9、s11",
    "commits": [
@@ -2285,7 +2303,8 @@
      "release": "v6.4 → s34i",
      "note": "不是命中率：计数器数的是取指第二级有微指令缓存行的拍数，除以全部拍数，两版定义相同；这个游戏自己限速，空闲的拍也算在分母里；含其他改动"
     }
-   ]
+   ],
+   "note": "“供给指令的时钟占比”数的是有一行送出的时钟，不是命中率（fetch_decode.sv:284）"
   },
   {
    "id": "smchot",
@@ -2333,7 +2352,7 @@
   {
    "id": "ucdir",
    "title": "下一行的方向提前一级给出",
-   "slow": "微指令缓存行尾的分支方向要等下一级的大预测器，不一致就丢 2 拍，每千条指令多到 60 次。",
+   "slow": "微指令缓存行尾的分支方向要等下一级的大预测器，不一致就丢一个取指位，每千条指令多到 60 次。",
    "done": "一张小表（按地址、按地址加 8 位历史）在同一拍给出方向，学习的是大预测器的最终结果。",
    "first_build": "s13",
    "first_on_board": "s13f",
@@ -2367,7 +2386,8 @@
      "release": "s11 → s13",
      "note": "加大微指令缓存后消失"
     }
-   ]
+   ],
+   "note": "旧笔记写丢 2 拍；RTL 里是一个空位（fetch_decode.sv:2337），块 RAM 端口忙时再多一个"
   },
   {
    "id": "mmxq",
@@ -2961,8 +2981,8 @@
  "bugs": {
   "totals": {
    "original_v64": {
-    "value": 23,
-    "unit": "个，在 s34i 里都已修复",
+    "value": 24,
+    "unit": "个，在 vd9 里都已修复；第 25 个（V86 返回）在 RTL 里已改正，还没有进入发布的位流",
     "label": "[仓库]",
     "source": "docs/RESULTS.md:4；docs/results-more.json:bugs",
     "release": "v6.4"
@@ -3006,9 +3026,11 @@
       6,
       8,
       9,
-      19
+      19,
+      24,
+      25
      ],
-     "value": 4,
+     "value": 6,
      "unit": "个",
      "label": "[仓库]",
      "source": "docs/RESULTS.md:4（分组是这次整理时做的）",
@@ -3186,6 +3208,16 @@
     "number": 23,
     "defect": "处理器执行 HLT 停机时，声卡的 DMA 停住",
     "effect": "Linux 里 2 秒的声音要放 56 秒；Windows 98 不执行 HLT，没有表现"
+   },
+   {
+    "number": 24,
+    "defect": "投递一个异常的途中再出错，一律变成双重故障（#DF）",
+    "effect": "手册只在两种组合下升级为 #DF，其余应按顺序投递；Windows 98 正常不会遇到"
+   },
+   {
+    "number": 25,
+    "defect": "IRETD 返回 V86 模式时，EIP 高 16 位不为 0 就报 #GP(0)",
+    "effect": "Windows 2000 调用显卡 BIOS 时蓝屏：STOP 7Fh（0Dh）；DOS 窗口一启动就结束。RTL 已改正，还没有进入发布的位流"
    }
   ],
   "instructive": [
@@ -10017,11 +10049,22 @@
    "source": ".build/lab/board/res64/s34i_qual.txt；docs/WIN98-NOTES.md:3.6c"
   },
   {
-   "name": "Windows 2000 / XP",
+   "name": "Windows 2000 Professional SP4",
+   "kind": "操作系统",
+   "mode": "640×480×8、800×600×16",
+   "state": "桌面、应用；DOS 窗口不能用",
+   "remark": "以用户自己的光盘在 QEMU 里装好，再搬到板上；自带的 S3 与 IDE 驱动，应用校验和 31/33（同 Windows 98）。vd9 上要换一段引导代码",
+   "disk": "w2k",
+   "label": "[板]",
+   "release": "vd9",
+   "source": "tools/lab/nt5/；docs/research/win2000-xp.md"
+  },
+  {
+   "name": "Windows XP Professional SP3",
    "kind": "操作系统",
    "mode": "—",
-   "state": "还没有试",
-   "remark": "要用户自己的安装光盘",
+   "state": "安装中，结果未定",
+   "remark": "文本阶段在 QEMU 里完成，图形阶段在板上能启动",
    "disk": null,
    "label": "[状态]",
    "release": null,
@@ -10347,7 +10390,7 @@
  ],
  "known_limits": [
   {
-   "text": "x87 异常标志恒为 0，不触发 #MF；FNSAVE/FNSTENV 里的指令和数据指针为 0；80 位扩展精度的非规格化数在乘加里按 0 处理。",
+   "text": "x87 异常标志恒为 0，不触发 #MF；FNSAVE/FNSTENV 里的指令和数据指针为 0；FMUL 的结果低于规格化范围时变成 0（FADD 正确处理非规格化数）。",
    "source": "docs/RESULTS.md:6"
   },
   {

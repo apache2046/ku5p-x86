@@ -18,7 +18,7 @@ module pc_soc_top #(
   parameter int          S3_MB         = 1      // video memory of the S3 in MB: 1 (URAM) or 4 (needs vid_mem_port.sv outside)
 ) (
   input  logic        clk,
-  input  logic        clk_audio,   // 24.576 MHz for the OPL3 (or clk in the simulators)
+  input  logic        clk_audio,   // for the OPL3: 24.590 MHz on the board, 24.576 would be exact (or clk in the simulators)
   input  logic        rst,
 
   // Memory of 128 MB, lines of 32 bytes (DDR4 bridge or a model)

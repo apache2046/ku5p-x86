@@ -175,7 +175,7 @@ PROBES = [
         mov ebx, [edi+16]
     """),
     ("u_fdiv_lat", 100, "cyc/fdiv", """
-        ; Dependent FDIV chain (100 FDIVs -> exact FDIV latency!)
+        ; Dependent FDIV chain, always the same divisor: the latency with a hit in the reciprocal cache (a new divisor takes 4 clocks more)
         mov dword [0x20480], 0x00000000
         mov dword [0x20484], 0x3FF00001 ; ~1.00000024
         fld qword [0x20480]

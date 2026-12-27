@@ -6,7 +6,7 @@
 // with the patches of kr260-pc). Changed here: the memory goes through voodoo_mem to our DDR4 instead of two AXI ports, our own clock crossings.
 //
 //   PCI       121A:0001 revision 2, class 040000h, BAR0 16 MB prefetchable, 40h initEnable (bit 0 the init registers may be written, bit 2 their remap)
-//   Memory    12 MB from voodoo_mem's BASE on: 4 MB frame buffer, 8 MB textures
+//   Memory    12 MB from voodoo_mem's BASE on: 4 MB frame buffer, 8 MB kept for textures (the chip can address 4 MB of them)
 //   Raster    while video_active this picture takes the place of the S3's (the cable through the card): a dot every two clocks of gclk, size from
 //             videoDimensions, fixed blanking; each line is read from the front buffer one ahead
 //   Clocks    clk: bus and configuration; gclk: the chip (100 MHz; the real one had 50); ui_clk: memory controller
@@ -22,7 +22,7 @@ module voodoo_card (
   input  logic [3:0]   be,
   input  logic [31:0]  wdata,
   output logic         done,
-  // Posted writes of the CPU (from its store queue, no answer): while post_en, into the 16 MB at post_tag; post_rdy = room for more than 4
+  // Posted writes of the CPU (from its store queue, no answer): while post_en, into the 16 MB at post_tag; post_rdy = at most 22 of the 32 entries of the queue are taken
   output logic         post_en, post_rdy,
   output logic [7:0]   post_tag,
   input  logic         post_v,
