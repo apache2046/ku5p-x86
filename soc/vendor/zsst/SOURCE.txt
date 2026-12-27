@@ -1,6 +1,9 @@
 github.com/nand2mario/zSST, commit f0d0e7990e83aede821286130a03d13a9f33927e (Apache-2.0, LICENSE), with the 8 patches of kr260-pc, scripts/patches/zsst
 (LFB of the displayed buffer, W of each chip, FIFO of 1024, texture writes gathered, commands wait for a swap, LOD, depth bias with W, exact LOD). Our own changes: fbi/sst1_fbi.sv, the read address of the linear frame buffer is computed without DSP blocks (Vivado 2025.2 made a wrong one); frontend/sst1_pci_fifo.sv, the queue of the generic branch is in block RAM (3,500 LUT less).
 
+Repaired (December 27th, 2026): fbi/sst1_spans.sv, a pixel whose centre lies exactly on an edge belongs to the triangle on a left or an upper edge only. zSST drew it with both triangles of a common edge: a bright line across
+everything that is blended (seen in Half-Life). sim/tb_voodoo_bench.cpp mesh.
+
 Changes for speed (December 27th, 2026; what is drawn stays the same, bit for bit: sim/test_voodoo_random.py, and recorded frames of games with sim/tb_voodoo_bench.cpp):
   fbi/sst1_spans.sv (new)             finds the pixels of a row eight at a time; rows without pixels cost nothing in the pipeline
   fbi/sst1_fbi.sv                     takes the rows from there; fast fill of 16 bytes a clock; colour is not read for a blend that does not use it; inputs that were undefined for pixels of the host are 0
