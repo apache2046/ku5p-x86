@@ -7,6 +7,8 @@
 //
 //   start      one clock; the vertices (12.4), the sign of the area and the clip rectangle stay as they are until busy falls
 //   edges      e(x,y) = (x - x1) (y2 - y1) - (y - y1) (x2 - x1) at the centres of the pixels, exact; its sign turned so that inside is >= 0
+//   rule       a centre exactly on an edge belongs to the triangle on a left or an upper edge, not on a right or a lower one: of two triangles with a common
+//              edge one draws it. (zSST drew it with both: a bright line across everything that is blended, e.g. the signs on the screen of Half-Life.)
 //   clip       cuts the bounding box: the same pixels as a test of each of them
 module sst1_spans (
     input  logic               clk,
@@ -41,15 +43,23 @@ module sst1_spans (
     logic               s1, s2, s3, turn;
     pos_t               x_low, x_high, y_low, y_high;
     edge_t              p_x [0:2], p_y [0:2];
+    logic               less [0:2];
     edge_t              ofs [0:2][0:7], ofs31 [0:2], ofs32 [0:2], step_y [0:2];
     logic signed [17:0] from_x [0:2], from_y [0:2];                          // first centre minus vertex
     edge_t              step_x [0:2];
+    logic               right [0:2];                                         // right or lower edge: inside is > 0, that is >= 0 of a value one less
     always_comb
         for (int k = 0; k < 3; k++) begin
             from_x[k] = 18'($signed({x_low, 4'd8})) - 18'(vx[k]);
             from_y[k] = 18'($signed({y_low, 4'd8})) - 18'(vy[k]);
             step_x[k] = (turn ? -edge_t'(dy[k]) : edge_t'(dy[k])) <<< 4;
+            right[k]  = dy[k] == 0 ? (turn ? dx[k] <= 0 : dx[k] >= 0) : (turn ? dy[k] > 0 : dy[k] < 0);
         end
+
+    edge_t              e_first [0:2];                                       // (a - b - 1 = a + ~b: the rule costs a carry, no second adder)
+    always_comb
+        for (int k = 0; k < 3; k++)
+            e_first[k] = (turn ? p_y[k] : p_x[k]) + ~(turn ? p_x[k] : p_y[k]) + edge_t'({1'b0, !less[k]});
 
     // ---- the search ----
     logic               run, inside_seen;
@@ -109,6 +119,7 @@ module sst1_spans (
         end
         if (s1)
             for (int k = 0; k < 3; k++) begin
+                less[k] <= right[k];
                 p_x[k] <= from_x[k] * dy[k];
                 p_y[k] <= from_y[k] * dx[k];
                 ofs[k][0] <= '0;                          ofs[k][1] <= step_x[k];
@@ -122,8 +133,8 @@ module sst1_spans (
             end
         if (s2) begin
             for (int k = 0; k < 3; k++) begin
-                e[k]     <= turn ? p_y[k] - p_x[k] : p_x[k] - p_y[k];
-                e_row[k] <= turn ? p_y[k] - p_x[k] : p_x[k] - p_y[k];
+                e[k]     <= e_first[k];
+                e_row[k] <= e_first[k];
             end
             x <= x_low; y <= y_low; inside_seen <= 1'b0;
         end
