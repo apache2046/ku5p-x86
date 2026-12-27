@@ -394,7 +394,7 @@ python3 -B .build/wt/nt/tools/lab/board/rosstage.py .build/lab/ros/soc2.con.txt
 - **定位**：小型转储写在 `pagefile.sys` 开头（下次正常启动才变成 `Minidump/*.dmp`）。`minidump.py` 从镜像和 `.cow` 里取出来：内核里一条 `IRETD` 报 #GP(0)，要弹出的帧是
   `EIP=C00056C6 CS=C000 EFLAGS=00020202 SS:ESP=1000:1FF6`。NT 调显卡 BIOS 时把 INT 10h 的整个向量（`C000:56C6`）当成 EIP 放进帧里。
 - **原因**：我们照手册的伪代码检查 EIP 是否超出 64 KB 段限（`rtl/sys_unit.sv`，v6.4 起就有，还有一个测试把它当成正确行为）。Bochs 的源码里同样的检查被注释掉，只取低 16 位；同一个系统在 QEMU 里正常。
-- **改正**：只取低 16 位，不报异常。测试：`test_isa_sys`（gates IRETD to V86, the upper half of EIP is dropped）、`test_w20` 的 (B) 改正；植入缺陷 `v86_iret_eip_limit`、`v86_iret_eip_kept`；快速回归 205/205。**还没有任何位流含这个改正。**
+- **改正**：只取低 16 位，不报异常。测试：`test_isa_sys`（gates IRETD to V86, the upper half of EIP is dropped）、`test_w20` 的 (B) 改正；植入缺陷 `v86_iret_eip_limit`、`v86_iret_eip_kept`；快速回归 205/205。**vd13 起的位流含这个改正（2026-12-27 18:10 板上验证：不用 `mbr10`，直接启动到桌面）。**
 - **第二个后果** `[板]`：DOS 窗口（NTVDM，`command.com`、`mem`）一启动就无声退出，最后一次异常是同一条指令的 #GP(0)。QEMU 里正常。
 - **不换位流的绕法**（只解决第一个后果）：`mbr10.asm` 主引导记录在启动时把 INT 10h 向量改成 `0000:03C0`，那里放一条到原 BIOS 的远跳转，EIP 的高半就是 0。
 
@@ -412,7 +412,7 @@ python3 -B .build/wt/nt/tools/lab/board/rosstage.py .build/lab/ros/soc2.con.txt
 | DirectDraw 翻页（FLIPRUN） | 640×480、800×600 的 8/16 位和 640×480×32：60.5～61.9 次/秒；驱动不提供 512×384 和 320×240×16 |
 | 暗黑演示版（DevilutionX） | 主菜单画面、调色板正确；没有进关卡 |
 | Quake II 演示版，软件渲染 640×480 | 23.4、23.5 帧/秒（Win98 下 s34i 是 23.3），画面正确 |
-| DOS 窗口 | 不能用（10.2），等含改正的位流 |
+| DOS 窗口 | vd9 不能用（10.2）；**vd13 能用**：`command.com`、`mem`、自己的 x87 校验和程序 |
 | Voodoo | “多媒体视频控制器”，没有驱动，已在设备管理器里跳过 |
 | SB16 | 没有自动找到，还没有手工添加 |
 | 鼠标 | 默认开着指针加速，测试工具的点击会落错位置；`addtests.py` 的 `T0.BAT` 关掉它 |
