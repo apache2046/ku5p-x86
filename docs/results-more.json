@@ -313,6 +313,27 @@
    "first": 13.74,
    "new": 29.78,
    "source": "WIN98-NOTES.md 3.10；.build/lab/voodoo/vdall_base.txt、vdall_vd6.txt"
+  },
+  {
+   "name": "半条命 Uplink，固定录像 382 帧，640×480×16（3dfx 的小 OpenGL）",
+   "soft": 22.4,
+   "first": null,
+   "new": 40.8,
+   "source": ".build/lab/board/frames/ulgl_*、res64/vd9_cg.txt、vd6_cg.txt；WIN98-NOTES.md 3.10"
+  },
+  {
+   "name": "Starsiege Tribes，同一视角，640×480×16",
+   "soft": 20.1,
+   "first": null,
+   "new": 39.6,
+   "source": ".build/lab/board/frames/ulgl_*、res64/vd9_cg.txt、vd6_cg.txt；WIN98-NOTES.md 3.10"
+  },
+  {
+   "name": "暗黑破坏神 II 试玩版，罗格营地（Glide 3；游戏自己限速 25）",
+   "soft": 25.0,
+   "first": null,
+   "new": 25.0,
+   "source": "游戏自己显示的帧率，.build/lab/board/vd_d2b.png"
   }
  ]
 }
