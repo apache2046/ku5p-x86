@@ -775,6 +775,10 @@ def sticks():
     F = Fpga(P); a = T + '/i.img'; image(a, 8, 16); p = start(a, '--no-preload'); F.poll(0.4); new = lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM); v = new(); u = new()
     for m in (b'{"x":1,"y":1,"b":"1x"}', b'{"dx":1e999}', b'{"dx":1,"dy":1,"b":[]}', b'[' * 4000, b'"k"', b'[1]', b'7', b'\xff\xfe', b'{"k":["a"],"d":1}', b'{"x":NaN,"y":1e999,"b":0}', b'{"dx":1e300,"dy":-1e300,"b":0}'): v.sendto(m, ('127.0.0.1', V))
     F.poll(0.6); F.input = []; view(v, k='KeyA', d=1); view(v, k='KeyA', d=0); F.poll(0.4); assert p.poll() is None and typed(keys(F)) == ('a', set()), f'after wrong datagrams: {keys(F).hex()}'
+    F.input = []; v.settimeout(3)          # as KU5View does it: it asks for the state all the time, and somebody types slowly (the first question together with a key ended the thread until 27 December 2026)
+    for c in 'abc':
+        view(v, state=1); F.poll(0.1); assert json.loads(v.recvfrom(4096)[0])['v'] == 2; view(v, k='Key' + c.upper(), d=1); view(v, k='Key' + c.upper(), d=0); F.poll(0.7)
+    assert typed(keys(F)) == ('abc', set()), f'keys between questions for the state: {typed(keys(F))}'
     F.input = []; view(v, k='ShiftLeft', d=1); view(v, k='KeyW', d=1); view(v, dx=1, dy=0, b=1); F.poll(2.0); assert len(typed(keys(F))[1]) == 2 and buttons(F)[-1] == 1, 'a program that lives and holds keys was disturbed'
     v.close(); F.poll(1.5); assert not typed(keys(F))[1] and buttons(F)[-1] == 0, f'the program that held them has ended: {typed(keys(F))[1]} still down, buttons {buttons(F)[-1]}'
     F.input = []

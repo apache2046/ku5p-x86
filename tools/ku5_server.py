@@ -888,7 +888,7 @@ def view_port(pc, k):
             elif 'dx' in e or 'dz' in e or 'b' in e: pc.move(int(e.get('dx', 0)), int(e.get('dy', 0)), int(e.get('dz', 0)), e.get('b'))
             elif 'release' in e: pc.release()
             elif 'state' in e:
-                t = pc.l.st; k.sendto(json.dumps(dict(v=pc.l.ver, w=t.get('w', 0), h=t.get('h', 0), leds=t.get('leds', 0), cx=t.get('cx', 0), cy=t.get('cy', 0), con=bool(t.get('fl2', 0) & 1), mouse=bool(t.get('fl', 0) & 2))).encode(), a)
+                z = pc.l.st; k.sendto(json.dumps(dict(v=pc.l.ver, w=z.get('w', 0), h=z.get('h', 0), leds=z.get('leds', 0), cx=z.get('cx', 0), cy=z.get('cy', 0), con=bool(z.get('fl2', 0) & 1), mouse=bool(z.get('fl', 0) & 2))).encode(), a)
         except Exception as x:                                                             # (whatever it was, the next one is right again)
             if now - said > 1: said = now; say('[VIEW]', type(x).__name__, x, d[:80])
 
