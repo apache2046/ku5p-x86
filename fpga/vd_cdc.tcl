@@ -2,7 +2,7 @@
 set_param general.maxThreads 4
 open_checkpoint out_pc_soc/post_route.dcp
 set T 6.0
-foreach {f wp rp} {u_voodoo/u_hq 6.08 10.0  u_voodoo/u_ans 10.0 6.08  u_voodoo/u_vq 10.0 6.08  u_voodoo/u_mem/u_cq 10.0 4.0  u_voodoo/u_mem/u_aq 4.0 10.0} {
+foreach {f wp rp} {u_voodoo/u_hq 6.08 8.0  u_voodoo/u_ans 8.0 6.08  u_voodoo/u_vq 8.0 6.08  u_voodoo/u_mem/u_cq 8.0 4.0  u_voodoo/u_mem/u_aq 4.0 8.0} {
   foreach {a b p} [list wg wg1 $wp rg rg1 $rp] {
     set A [get_cells -quiet -hier -filter "IS_SEQUENTIAL && NAME =~ $f/${a}_reg*"]; set B [get_cells -quiet -hier -filter "IS_SEQUENTIAL && NAME =~ $f/${b}_reg*"]
     set lo 99.0; set hi 0.0; set n 0

@@ -114,7 +114,7 @@ def run(a, m, D):
 
 
 def run_voodoo(a, D):
-    J = [('order',), ('mesh', '6'), ('quad', '64', '48', '25', 'tzm'), ('quad', '16', '16', '60', 'tzb')] + [('random', str(s), '60') for s in range(1, a.seeds + 1)]; T = os.environ.get('VDTRACE')   # VDTRACE=<file.vdt>,<textures>,<frames>
+    J = [('order',), ('mesh', '6'), ('evict', '12'), ('quad', '64', '48', '25', 'tzm'), ('quad', '16', '16', '60', 'tzb')] + [('random', str(s), '60') for s in range(1, a.seeds + 1)]; T = os.environ.get('VDTRACE')   # VDTRACE=<file.vdt>,<textures>,<frames>
     if T: J.append(('trace', *T.split(',')[:2], '-', '0', T.split(',')[2]))
     bad = 0; t0 = time.time()
     with cf.ThreadPoolExecutor(4) as ex:

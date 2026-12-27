@@ -19,5 +19,12 @@ no simulation of the source shows. So: memories written by bytes only through ss
   fbi/sst1_spans.sv                   edge values without the four bits that never change, the 24 sums of a clock in DSP blocks
   frontend/                           no marks for registers that were never written: 256 clocks after a reset write zeros
 
-Tried and left out: triangles with the same state that overlap in the pipeline, with read caches that follow the writes (branch agent/voodoo-overlap): 12 % less time a frame in simulation, but 2,926 LUT more, and the
-whole design could not be routed at 164.4 MHz any more (88 % of the LUTs, WNS -0.45 ns).
+For 125 MHz (December 27th, 2026): a register in the middle of tmu/sst1_texture_address.sv, one behind the combine unit (tmu/sst1_tmu.sv), and the address of a row of a fast fill in a register (fbi/sst1_fbi.sv, a clock a row).
+
+Triangles that overlap in the pipeline (December 27th, 2026; the pictures are the same, the clocks are not): 12 % less time a frame. A first version (git history, 273dd6b) needed 2,926 LUT more and could not be routed; this one, on the
+smaller card, needs 963 LUT less than the card without it.
+  fbi/sst1_fbi.sv                     the next triangle with the same state starts while the pixels of the last one are under way; a pixel waits only for one of an earlier triangle in the same 8 x 1 block ("ticket")
+  fbi/sst1_fb_cache.sv (new)          read cache of 256 lines of 32 bytes for colour and for depth that follows the writes, tags in block RAM; in place of sst1_fb_read_cache.sv
+  fbi/sst1_fb_write_combine.sv        gives no pixels to readers any more (they wait until these are in the cache); a line waits while the cache fetches from its set
+  tmu/sst1_tmu_front_staged.sv        unchanged, but its inputs may now change eight clocks after the last pixel of a triangle
+A triangle that is wider than a row of the frame buffer (fbiInit1) meets its own pixels again; what it then reads was a matter of timing before, and is still.

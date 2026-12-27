@@ -31,6 +31,7 @@ module sst1_frontend (
     output logic                              render_cmd_valid,
     input  logic                              render_cmd_ready,
     output sst1_pkg::sst1_render_command_t    render_cmd,
+    output logic                              render_cmd_follows,     // (ku5p-x86) a triangle, and since the last one only parameters of triangles were written
 
     output logic                              lfb_cmd_valid,
     input  logic                              lfb_cmd_ready,
@@ -133,7 +134,7 @@ module sst1_frontend (
     logic [7:0] start_index;
     logic lfb_read_request;
     logic lfb_read_pending;
-    logic render_capture;
+    logic render_capture, captured_triangle, state_written;
     (* keep = "true", max_fanout = 256 *)
     logic [RENDER_STATE_CHUNKS:0] render_capture_enable;
     logic [RENDER_STATE_WIDTH-1:0] current_render_state_bits;
@@ -296,6 +297,7 @@ module sst1_frontend (
                             (!(popped_texture || popped_texture_table) || (texture_cmd_ready && !render_cmd_valid));
     assign pop_fire = fifo_pop_valid && fifo_pop_ready;
     assign render_capture = pop_fire && popped_command && selected_chip;
+    assign captured_triangle = fifo_pop_entry.register_address inside {ZSST1_REG_TRIANGLECMD, ZSST1_REG_FTRIANGLECMD};
     assign render_capture_enable = {RENDER_STATE_CHUNKS+1{render_capture}};
     assign dispatch_write_valid = pop_fire &&
                                   fifo_pop_entry.region == SST1_REGION_REG &&
@@ -457,6 +459,8 @@ module sst1_frontend (
             debug_host_event_valid <= 1'b0;
             debug_host_event <= '0;
             render_cmd_valid <= 1'b0;
+            render_cmd_follows <= 1'b0;
+            state_written <= 1'b1;
             transaction_id <= 32'd0;
             lfb_read_pending <= 1'b0;
             register_read_pending <= 1'b0;
@@ -559,7 +563,12 @@ module sst1_frontend (
 
             if (render_capture) begin
                 render_cmd_valid <= 1'b1;
+                render_cmd_follows <= !state_written && captured_triangle;
+                state_written <= !captured_triangle;
             end
+            if (direct_write_valid || (pop_fire && (popped_lfb || popped_texture || popped_texture_table)) ||
+                (dispatch_write_valid && !(dispatch_write_address >= ZSST1_REG_VERTEXAX && dispatch_write_address <= ZSST1_REG_DWDY)))
+                state_written <= 1'b1;
         end
     end
 

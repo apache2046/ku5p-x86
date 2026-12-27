@@ -4,7 +4,9 @@
 // Convert X.4 texture coordinates and an already selected integer LOD into
 // packed TREX byte addresses. Four addresses are produced for bilinear mode;
 // point mode uses address0 only.
+// (ku5p-x86) A register in the middle: the addresses come one clock after the coordinates (125 MHz).
 module sst1_texture_address (
+    input  logic                         clk,
     input  logic signed [17:0]           tex_s,
     input  logic signed [17:0]           tex_t,
     input  logic [3:0]                   lod_level,
@@ -32,6 +34,12 @@ module sst1_texture_address (
     logic signed [13:0] bilinear_s, bilinear_t;
     logic [8:0] x0, x1, y0, y1;
     logic [8:0] level_width, level_height;
+    logic select_bilinear;
+    logic [3:0] select_ds, select_dt;
+    // the texel: base of its level, columns and rows, width of the level
+    logic [23:0] texel_base;
+    logic [8:0] texel_x0, texel_x1, texel_y0, texel_y1, texel_width;
+    logic texel_word;
     integer level;
 
     function automatic logic [8:0] shrink_dimension(
@@ -82,7 +90,7 @@ module sst1_texture_address (
         texture_mode = state.tmu_state[0];
         tlod = state.tmu_state[1];
         is_16bit = texture_mode[11];
-        bilinear = magnification ? texture_mode[2] : texture_mode[1];
+        select_bilinear = magnification ? texture_mode[2] : texture_mode[1];
 
         // A split map contains only one mip parity.  During the two passes
         // used by a single TREX for trilinear filtering, an opposite-parity
@@ -132,26 +140,39 @@ module sst1_texture_address (
         scaled_t = (tex_t - (18'sd1 <<< (3 + resident_lod))) >>> resident_lod;
         bilinear_s = scaled_s >>> 4;
         bilinear_t = scaled_t >>> 4;
-        ds = scaled_s[3:0];
-        dt = scaled_t[3:0];
+        select_ds = scaled_s[3:0];
+        select_dt = scaled_t[3:0];
         if (clamp_to_zero) begin
             point_s = '0;
             point_t = '0;
             bilinear_s = '0;
             bilinear_t = '0;
-            ds = '0;
-            dt = '0;
+            select_ds = '0;
+            select_dt = '0;
         end
 
-        x0 = wrap_or_clamp(bilinear ? bilinear_s : point_s,
+        x0 = wrap_or_clamp(select_bilinear ? bilinear_s : point_s,
                            width, texture_mode[6]);
-        y0 = wrap_or_clamp(bilinear ? bilinear_t : point_t,
+        y0 = wrap_or_clamp(select_bilinear ? bilinear_t : point_t,
                            height, texture_mode[7]);
         x1 = wrap_or_clamp(bilinear_s + 1'b1, width, texture_mode[6]);
         y1 = wrap_or_clamp(bilinear_t + 1'b1, height, texture_mode[7]);
-        address0 = texel_address(x0, y0, selected_base, width, is_16bit);
-        address1 = texel_address(x1, y0, selected_base, width, is_16bit);
-        address2 = texel_address(x0, y1, selected_base, width, is_16bit);
-        address3 = texel_address(x1, y1, selected_base, width, is_16bit);
     end
+
+    always_ff @(posedge clk) begin
+        bilinear <= select_bilinear;
+        ds <= select_ds;
+        dt <= select_dt;
+        texel_base <= selected_base;
+        texel_x0 <= x0;
+        texel_x1 <= x1;
+        texel_y0 <= y0;
+        texel_y1 <= y1;
+        texel_width <= width;
+        texel_word <= is_16bit;
+    end
+    assign address0 = texel_address(texel_x0, texel_y0, texel_base, texel_width, texel_word);
+    assign address1 = texel_address(texel_x1, texel_y0, texel_base, texel_width, texel_word);
+    assign address2 = texel_address(texel_x0, texel_y1, texel_base, texel_width, texel_word);
+    assign address3 = texel_address(texel_x1, texel_y1, texel_base, texel_width, texel_word);
 endmodule

@@ -1,11 +1,11 @@
-// The Voodoo card on its three clocks (soc/voodoo): bus 164.4 MHz, chip 100 MHz, memory controller 250 MHz with lines of 32 bytes, random waits, answers in order.
+// The Voodoo card on its three clocks (soc/voodoo): bus 164.4 MHz, chip 125 MHz, memory controller 250 MHz with lines of 32 bytes, random waits, answers in order.
 // After sim/voodoo/tb_voodoo_card.sv of kr260-pc (GPL-3.0-or-later). 1 configuration, a register; 2 a burst of writes, then a read; 3 a reset with a read outstanding; 4 linear frame buffer: random dots written, read back,
 // also as they lie in the memory; 5 a reset with slow answers of the memory under way: the next read gets its own; 6 a fast fill, the picture: number and colour of the dots of a frame; 7 48 lines with a pattern. Mistakes of the interface (request changed before g_ready) are errors, too.
 // Half of the writes take the way of the CPU's store queue (post_*: no answer, one a clock while there is room), in any mixture with the others. After a reset the card is on at E4000000h.
 `timescale 1ns/1ps
 module voodoo_card_tb;
   logic clk = 0, gclk = 0, ui_clk = 0, rst = 1, ui_rst = 1;
-  always #3.042 clk = !clk; always #5 gclk = !gclk; always #2 ui_clk = !ui_clk;
+  always #3.042 clk = !clk; always #4 gclk = !gclk; always #2 ui_clk = !ui_clk;
   logic cfg_wr = 0; logic [7:0] cfg_a = 0, cfg_wdata = 0, cfg_q;
   logic [31:0] mem_addr = 0, wdata = 0, rdata; logic mem_hit, req = 0, we = 0, done; logic [3:0] be = 4'hf;
   logic video_active, ce, hs, vs, blank; logic [23:0] rgb;
@@ -41,6 +41,7 @@ module voodoo_card_tb;
     #1 mem_addr = a; wdata = d; be = b; we = wr; req = 1; do @(posedge clk); while (!done); #1 req = 0; @(posedge clk); endtask
   task automatic setup(); cfg(8'h13, 8'hfd); cfg(8'h04, 8'h02); cfg(8'h40, 8'h01); repeat (30) @(posedge clk); endtask
   localparam logic [31:0] BAR = 32'hfd00_0000;
+  int gn = 0, frame_at = 0; always_ff @(posedge gclk) gn <= gn + 1;
   int dots = 0, bad = 0; always_ff @(posedge clk) if (ce && !blank) begin dots <= dots + 1; if (rgb[7:0] < 8'hf0 || rgb[23:8] != 0) bad <= bad + 1; end
   // the pattern: every dot of the lines 100..147 has its own colour; what comes out, by place
   function automatic logic [15:0] pat(input int x, input int y); return 16'(x * 40503 + y * 9973) ^ 16'(x >> 3); endfunction
@@ -82,7 +83,7 @@ module voodoo_card_tb;
     // picture
     cycle(1, BAR + 32'h110, 32'h201); cycle(1, BAR + 32'h148, 32'h0000_00ff); cycle(1, BAR + 32'h124, 0); cycle(1, BAR + 32'h210, 32'd1); repeat (3000) @(posedge gclk);
     check("video on", 32'(video_active), 1); do cycle(0, BAR, 0); while (rdata[7]);
-    @(posedge vs); @(negedge vs); @(posedge vs); dots = 0; bad = 0; @(negedge vs); @(posedge vs); check("dots of a frame", 32'(dots), 32'(640 * 480)); check("dots not blue", 32'(bad), 0);
+    @(posedge vs); @(negedge vs); @(posedge vs); dots = 0; bad = 0; frame_at = gn; @(negedge vs); @(posedge vs); frame_at = gn - frame_at; if (frame_at < 1049990 || frame_at > 1050010) begin errors = errors + 1; $display("a frame takes %0d clocks instead of 800 x 525 x 2.5", frame_at); end check("dots of a frame", 32'(dots), 32'(640 * 480)); check("dots not blue", 32'(bad), 0);
     cycle(1, BAR + 32'h110, 32'h0); for (int y = 100; y < 148; y++) for (int x = 0; x < 640; x += 2) cycle(1, BAR + 32'h400000 + 32'(y * 2048 + x * 2), {pat(x + 1, y), pat(x, y)});
     repeat (3000) @(posedge gclk); @(posedge vs); #1 chk = 1; @(negedge vs); @(posedge vs); chk = 0; check("dots of the pattern", 32'(n_p), 32'(640 * 48)); check("wrong dots of the pattern", 32'(bad_p), 0);
     if (n_post < 1000 || n_ack < 1000) errors = errors + 1; $display("%s: %0d errors, %0d lines read, %0d writes; %0d writes of the host posted, %0d answered", errors == 0 ? "PASS" : "FAIL", errors, n_rd, n_wr, n_post, n_ack); $finish;
