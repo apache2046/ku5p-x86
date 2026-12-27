@@ -45,7 +45,7 @@ module sst1_tmu #(
     logic [31:0] layout_data;
     logic [3:0] layout_enable;
 
-    // The registers of the texture unit stay as they are from the first sample of a triangle to its last result: the FBI takes no command before
+    // The registers of the texture unit stay as they are from the first sample of a triangle to its last result: the FBI takes no command with another state before
     wire [8:0][31:0] tmu_state = sample.state.tmu_state;
 
     // One more bit than an entry's number: which round
@@ -156,7 +156,8 @@ module sst1_tmu #(
         (command.register_address -
          (command_table_number ? 12'h354 : 12'h324)) >> 2;
 
-    assign sample_ready = !command_valid && !upload_pending && !gather_valid && !rob_full;
+    // (a command only comes while the FBI is idle, that is not together with a sample)
+    assign sample_ready = !upload_pending && !gather_valid && !rob_full;
     assign sample_fire = sample_valid && sample_ready;
     assign front_start = sample_fire;
 
@@ -328,6 +329,11 @@ module sst1_tmu #(
         cache_mem_req_ready = mem_req_ready && !upload_pending;
         mem_rsp_ready = cache_mem_rsp_ready;
     end
+
+`ifndef SYNTHESIS
+    always_ff @(posedge clk)
+        if (reset_n && command_valid && sample_valid) $error("a command and a sample at the same time");
+`endif
 
     // ---- tables and pipeline registers: no reset ----
     always_ff @(posedge clk) begin

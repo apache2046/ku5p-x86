@@ -17,8 +17,8 @@
 // MAME's LOD for that pixel), and a gradient's length as max + 3/8 min
 // (within 0.1 of a level), one carry chain a stage.
 //
-// (ku5p-x86) Area: what belongs to the triangle (modes, gradients) is not carried along, it stays at the inputs from the first pixel to the last; the LOD of
-// its gradients is made once, in the eighteen clocks between the start of the triangle and the first pixel that needs it. The pipeline runs freely, only 'done'
+// (ku5p-x86) Area: what belongs to the triangle (modes, gradients) is not carried along, it stays at the inputs until eight clocks after its last pixel; the LOD
+// of its gradients is made once, in ten clocks, and the first pixel needs it twelve clocks after its start (at the earliest a clock after the change). The pipeline runs freely, only 'done'
 // says which clocks count. Tables and the way past the exact LOD are in block RAM, sums behind products in the DSP blocks.
 module sst1_tmu_front_staged (
     input  logic               clk,
@@ -409,15 +409,16 @@ module sst1_tmu_front_staged (
     end
 
 `ifndef SYNTHESIS
-    // What is not carried along must not change under the pixels, and the LOD of the gradients (ten clocks) must be there for the first of them
+    // What is not carried along must not change under the pixels (stages 3 to 5 use the gradients), and the LOD of the gradients has to be the one of the
+    // pixel in stage 12: for four clocks after a change it is still the old one (dtdx and dtdy enter behind the first product), after ten the new one
     logic [287:0] constants, constants_before;
     int unsigned settled = 0;
     assign constants = {dsdx, dtdx, dsdy, dtdy, dwdx[39:0], dwdy[39:0], texture_mode, tlod, 15'd0, exact_lod};
     always_ff @(posedge clk) begin
         constants_before <= constants;
         settled <= constants != constants_before ? 1 : settled + 1;
-        if (reset_n && busy && constants != constants_before) $error("the triangle changes under its pixels");
-        if (reset_n && valid_pipe[LATENCY-2] && settled < 10) $error("the LOD of the gradients is not ready");
+        if (reset_n && |valid_pipe[4:0] && constants != constants_before) $error("the triangle changes under its pixels");
+        if (reset_n && valid_pipe[LATENCY-2] && settled >= 4 && settled < 10) $error("the LOD of the gradients is not ready");
     end
 `endif
 endmodule

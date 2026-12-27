@@ -3841,6 +3841,141 @@
   ]
  },
  {
+  "name": "vd_overlap_pixel_not_held_back",
+  "bug": "planted: overlapping triangles: a pixel reads a place that one of the triangle before has not written yet",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "held_back <= (need_color_read || need_aux_read) && others_late &&",
+    "held_back <= 1'b0 && others_late &&"
+   ]
+  ]
+ },
+ {
+  "name": "vd_overlap_combiners_not_looked_at",
+  "bug": "planted: overlapping triangles: pixels count as done although their line is still in the write combiner",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "lines_marked <= lines_pending & ~lines_gone;",
+    "lines_marked <= 4'd0;"
+   ]
+  ]
+ },
+ {
+  "name": "vd_overlap_first_pixel_exempt",
+  "bug": "planted: overlapping triangles: a triangle does not look at the last pixel of the one before",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "ticket_first <= ticket_next;  ",
+    "ticket_first <= ticket_next - 9'd1;  "
+   ]
+  ]
+ },
+ {
+  "name": "vd_overlap_cache_not_told_of_writes",
+  "bug": "planted: overlapping triangles: the read cache keeps the old value",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fb_cache.sv",
+    "update_strobe & {8{update_hit}}",
+    "8'd0"
+   ]
+  ]
+ },
+ {
+  "name": "vd_overlap_write_does_not_wait_for_the_fill",
+  "bug": "planted: overlapping triangles: a line goes to memory while the cache fetches the same one",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fb_write_combine.sv",
+    "(drain_known && !drain_hold)",
+    "drain_known"
+   ]
+  ]
+ },
+ {
+  "name": "vd_overlap_cache_keeps_its_lines_over_a_fast_fill",
+  "bug": "planted: overlapping triangles: a fast fill passes the read caches",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "(command.kind == SST1_COMMAND_FASTFILL ||",
+    "(1'b0 ||"
+   ]
+  ]
+ },
+ {
+  "name": "vd_overlap_although_a_register_was_written",
+  "bug": "planted: overlapping triangles: a triangle follows with the old state",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/frontend/sst1_frontend.sv",
+    "render_cmd_follows <= !state_written && captured_triangle;",
+    "render_cmd_follows <= captured_triangle;"
+   ]
+  ]
+ },
+ {
+  "name": "vd_overlap_gradients_of_the_next_triangle",
+  "bug": "planted: overlapping triangles: the texture unit gets the gradients of the next triangle too early",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "sample_recent == 7'd0",
+    "sample_recent[5:0] == 6'd0"
+   ]
+  ]
+ },
+ {
+  "name": "vd_overlap_tag_written_while_read",
+  "bug": "planted: overlapping triangles: read cache: a tag written in the clock in which it is read is not looked at",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fb_cache.sv",
+    "same    <= write_enable && write_index == read_index;",
+    "same    <= 1'b0;"
+   ]
+  ]
+ },
+ {
   "name": "every_second_fault_is_df",
   "bug": "v6.4 to s34i: any fault while another exception was delivered became #DF (only contributory behind contributory, and contributory or #PF behind #PF, do)",
   "fixed": "this commit",

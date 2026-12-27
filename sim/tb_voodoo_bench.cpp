@@ -5,11 +5,14 @@
 //   tb_voodoo_bench fill                         one fast fill of 640 x 480, colour and depth
 //   tb_voodoo_bench order                        a triangle and something directly behind it that must not overtake it
 //   tb_voodoo_bench mesh [n]                      n nets of triangles that cover a rectangle, drawn with addition: every pixel in it exactly once, none outside
+//   tb_voodoo_bench evict [n]                     n runs of small triangles in turns at places that push each other out of the read caches, blended and with depth: drawn without a pause the picture has to be
+//                                                the one of the same triangles drawn one by one
 //   tb_voodoo_bench random <seed> <n>             n random operations: states, triangles of all kinds, fills, writes of the frame buffer and of textures; only checksums (two versions must agree)
 //   tb_voodoo_bench trace <file.vdt> <textures> <out | -> [think] [frames]   a recorded command stream of a game (.build/lab/voodoo/trace): each frame <out>_<n>.ppm and .raw, checksums;
 //                                                think 0: the chip alone, idle between the frames; think > 0: the CPU needs that many clocks of the bus between two writes, the frames follow each other as in the game
 // VDHASH=1 (environment): also a checksum of what is on the pins of the card and of what its engine does in every single clock: equal = the same, clock by clock (from the first idle clock on).
 // VDMHZ=<n>: clock of the chip (125 if not given).
+// VDCHECKS=1: also how many reads of pixels were compared with a copy of the frame buffer (sim/voodoo_bench.sv).
 // VDRAND=<n>: registers and memories without a reset start with random contents (built with --x-initial unique).
 // Printed: clocks of the chip by what its engine did. The checksum of the frame buffer has to stay the same when only the speed changes.
 // ============================================================================
@@ -67,6 +70,7 @@ static void ui_edge() {
   uint64_t ref = n_ui % 1950; if (ref < 90) { for (auto& r : rq) if (ref == 0) r.at += 90; }                 // refresh: nothing for 0.36 us every 7.8 us
   d->eval(); d->g_ready = d->g_valid && !busy && ref >= 90; d->gd_valid = 0; if (!rq.empty() && n_ui >= rq.front().at) { d->gd_valid = 1; memcpy(&d->gd_data[0], rq.front().b, 32); rq.pop_front(); } d->eval();
 }
+// (drain: the last write may stand in front of the memory for a whole refresh, longer than forty clocks: g_valid)
 // ---- bus: writes of the queue one after the other; a read when asked ----
 static bool can_post = false; static bool rd_on = false, rd_done = false; static uint32_t rd_a, rd_v; static uint64_t n_bus = 0; static int gap = 0, think = 0;
 static bool pv = false; static int pgap = 0;                                                                  // (the CPU's store queue: a write a clock while there is room)
@@ -90,7 +94,7 @@ static void step() {
   if (ng == m) { ng += HG; if (!d->gclk) { probe(); d->gclk = 1; d->eval(); n_g++; } else { d->gclk = 0; d->eval(); } }
 }
 static void run_c(int n) { uint64_t e = n_c + n; while (n_c < e) step(); }
-static void drain(uint64_t most = 20000000) { uint64_t e = n_g + most, quiet = 0, g = n_g; while (n_g < e && quiet < 40) { step(); if (n_g != g) { g = n_g; quiet = (q.empty() && !d->req && d->p_fifo_e && !d->p_busy) ? quiet + 1 : 0; } } if (n_g >= e) { printf("NOT READY after %llu clocks, state %d\n", (unsigned long long)most, d->p_state); exit(1); } }
+static void drain(uint64_t most = 20000000) { uint64_t e = n_g + most, quiet = 0, g = n_g; while (n_g < e && quiet < 40) { step(); if (n_g != g) { g = n_g; quiet = (q.empty() && !d->req && d->p_fifo_e && !d->p_busy && !d->g_valid) ? quiet + 1 : 0; } } if (n_g >= e) { printf("NOT READY after %llu clocks, state %d\n", (unsigned long long)most, d->p_state); exit(1); } }
 static uint32_t rd(uint32_t a) { rd_a = a; rd_done = false; rd_on = true; while (!rd_done) step(); rd_on = false; return rd_v; }
 static uint32_t crc(uint32_t a, uint32_t n) { uint32_t c = 0x811C9DC5; for (uint32_t i = 0; i < n; i++) c = (c ^ mem[a + i]) * 16777619u; return c; }
 static void ppm(const std::string& f, uint32_t base, int w, int h, int stride) { FILE* o = fopen(f.c_str(), "wb"); fprintf(o, "P6\n%d %d\n255\n", w, h); for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { uint16_t p; memcpy(&p, &mem[base + y * stride + x * 2], 2); fputc((p >> 11) * 255 / 31, o); fputc((p >> 5 & 63) * 255 / 63, o); fputc((p & 31) * 255 / 31, o); } fclose(o); }
@@ -223,10 +227,33 @@ static int mesh(int nets) {
   }
   printf("%s: %d of %d nets of triangles wrong; pixels drawn more than once %ld, left out %ld, outside %ld\n", bad ? "FAIL" : "PASS", bad, nets, doubles, holes, outside); return bad != 0;
 }
+// The read caches have 256 lines of 32 bytes: 32 rows, or 6 rows and 256 pixels, from a place there is another one for the same line. A line that is written while the cache fetches its other half
+// again (its first pixel still waits for a texel) is the case that needs all of this; the random operations never get there
+static int evict(int runs) {
+  int bad = 0; for (uint32_t i = TX; i < SIZE; i++) mem[i] = rnd(); struct T { int v[3][2]; uint32_t p[14]; }; static const int reg[14] = {0x20, 0x24, 0x28, 0x2c, 0x34, 0x38, 0x4c, 0x6c, 0x54, 0x58, 0x74, 0x78, 0x3c, 0x40}; std::vector<uint8_t> want(SIZE);
+  for (int n = 0; n < runs; n++) {
+    std::vector<T> L; int m = 8 + rnd() % 40, X = 16 + 16 * (rnd() % 17), Y = 8 + rnd() % 380, kind = rnd() % 6, far = 1 << (3 + rnd() % 4), other = rnd() % 2; bool z = rnd() % 2, slow = rnd() % 4 != 0;
+    for (int k = 0; k < m; k++) {
+      T t; int h = kind == 0 ? 33 + rnd() % 30 : 1 + rnd() % 5, w = 1 + rnd() % (kind == 0 ? 2 : 6), x = X + 8 * (rnd() % 2) + rnd() % 3, y = Y; if (kind == 1 && k % 2) { x += 256; y += 6; } if (kind == 2) y += 32 * (rnd() % 3);
+      // from 3 on: twenty and more pixels that all miss their texel, so that what follows stays in the pipeline for long; then a place, one that takes its line in the cache, the other half of the line, the place again
+      int part = kind >= 3 ? k % 5 : -1; if (kind >= 3) { x = X + (part == 3 ? 8 : 0) + rnd() % 3; y = Y; w = 1 + rnd() % 4; h = 1 + rnd() % 2; if (part == 0) { x = X + 160 + rnd() % 60; h = 18 + rnd() % 24; w = 1; } if (part == 2) { if (other) { x += 256; y += 6; } else y += 32; } }
+      int a[3][2] = {{x * 16, y * 16}, {(x + w) * 16, y * 16}, {x * 16 + (int)(rnd() % 8), (y + h) * 16}}; memcpy(t.v, a, sizeof a); for (int i = 0; i < 14; i++) t.p[i] = 0;
+      t.p[0] = 40 << 12; t.p[1] = 24 << 12; t.p[2] = 8 << 12; t.p[3] = rnd() & 0xFFFFFFF; t.p[4] = rnd() & 0x3FFFFFF; t.p[5] = rnd() & 0x3FFFFFF; t.p[6] = rr(-60000, 60000); t.p[7] = rr(-60000, 60000); for (int i = 8; i < 12; i++) t.p[i] = part > 0 ? 0 : part == 0 ? (20 + rnd() % 100) << 18 : slow ? rr(-far, far) << 18 : 0; t.p[12] = 1u << 30; L.push_back(t);
+    }
+    for (int pass = 0; pass < 2; pass++) {
+      wr(0x118, 640); wr(0x11c, 480); wr(0x110, 0x4600); wr(0x10c, 0); wr(0x148, 0); wr(0x130, 0x8000); wr(0x124, 0); wr(0x104, 0x08000000); wr(0x10c, 0x10 | 4 << 8 | 4 << 12); wr(0x110, 0x4200 | (z ? 0x410 | 6 << 5 : 0)); wr(0x300, 10 << 8 | 1 << 12 | 1 << 18 | 1 << 21 | 1 << 27); wr(0x304, 0); wr(0x30c, 0); drain();
+      for (auto& t : L) { for (int j = 0; j < 3; j++) { wr(0x08 + 8 * j, t.v[j][0]); wr(0x0c + 8 * j, t.v[j][1]); } for (int i = 0; i < 14; i++) wr(reg[i], t.p[i]); wr(0x80, 0); if (pass == 0) drain(); }
+      drain(); if (pass == 0) want = mem;
+    }
+    if (memcmp(&want[0], &mem[0], TX)) { int c = 0; for (uint32_t i = 0; i < TX; i += 2) if (memcmp(&want[i], &mem[i], 2) && c++ < 4) printf("run %d, kind %d, depth %d: plane %d x %d y %d: %02x%02x instead of %02x%02x\n", n, kind, z, i / 0x96000, i % 0x96000 % 1280 / 2, i % 0x96000 / 1280, mem[i + 1], mem[i], want[i + 1], want[i]); bad++; }
+  }
+  printf("%s: %d of %d runs of triangles that push each other out of the read caches wrong\n", bad ? "FAIL" : "PASS", bad, runs); return bad != 0;
+}
 int main(int argc, char** argv) {
   struct End { ~End() { if (d) d->final(); if (hon) printf("every clock: %016llx (%llu clocks of the chip)\n", (unsigned long long)hv, (unsigned long long)n_g); } } end; if (getenv("VDRAND")) { Verilated::randReset(2); Verilated::randSeed(atoi(getenv("VDRAND"))); }
+  static const char* va[] = {"tb", "+checks"}; Verilated::commandArgs(getenv("VDCHECKS") ? 2 : 1, va);
   std::string m = argc > 1 ? argv[1] : "", F = argc > 5 ? argv[5] : "tz"; if (m == "") { printf("see the head of tb_voodoo_bench.cpp\n"); return 2; } begin();
-  if (m == "order") return order(); if (m == "mesh") return mesh(argc > 2 ? atoi(argv[2]) : 40);
+  if (m == "order") return order(); if (m == "mesh") return mesh(argc > 2 ? atoi(argv[2]) : 40); if (m == "evict") return evict(argc > 2 ? atoi(argv[2]) : 200);
   if (m == "fill") { wr(0x110, 0x600 | 0x4000); wr(0x130, 0x1234); wr(0x148, 0x00FF00); S = Stat(); wr(0x124, 0); drain(); report("fast fill"); }
   else if (m == "quad") { scene(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), F); drain(); char n[80]; snprintf(n, 80, "quads %sx%s, %s of them, %s", argv[2], argv[3], argv[4], F.c_str()); report(n); if (argc > 6) ppm(argv[6], 0x96000, 640, 480, 1280); }
   else if (m == "trace") { trace(argv[2], argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 0, argc > 6 ? atoi(argv[6]) : 99); return 0; }

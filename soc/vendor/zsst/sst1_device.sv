@@ -98,6 +98,7 @@ module sst1_device #(
     logic tmu_texture_cmd_ready;
     logic tmu_texture_cmd_valid;
     logic fbi_render_cmd_valid;
+    logic render_cmd_follows, fbi_follow_valid, fbi_follow_ready, render_is_triangle;
     logic fbi_lfb_cmd_valid;
     sst1_texture_command_t texture_cmd;
     logic texture_sample_valid, texture_sample_ready;
@@ -120,8 +121,13 @@ module sst1_device #(
                               render_cmd.kind == SST1_COMMAND_SWAPBUFFER ?
                               (video_swap_ready && fbi_idle && tmu_idle &&
                                memory_writes_idle) :
+                              render_is_triangle ? (fbi_render_cmd_ready || fbi_follow_ready) :
                               (fbi_render_cmd_ready && tmu_idle &&
                                memory_writes_idle);
+    // (ku5p-x86) A triangle does not wait for the memory (our queue keeps the order of reads and writes) nor for the texture unit: a row of texels that
+    // is still being gathered there goes out before the first sample. If only its parameters are new it does not wait for the triangle before it, either.
+    assign render_is_triangle = render_cmd.kind inside {SST1_COMMAND_TRIANGLE_FIXED, SST1_COMMAND_TRIANGLE_FLOAT};
+    assign fbi_follow_valid = render_cmd_valid && render_cmd_follows && swaps_pending == 0;
     assign lfb_cmd_ready = fbi_lfb_cmd_ready && tmu_idle && swaps_pending == 0;
     assign texture_cmd_ready = tmu_texture_cmd_ready && fbi_idle;
 
@@ -131,7 +137,7 @@ module sst1_device #(
     // head on every cycle while the frontend correctly waited to pop it.
     assign fbi_render_cmd_valid = render_cmd_valid &&
                                   render_cmd.kind != SST1_COMMAND_SWAPBUFFER &&
-                                  tmu_idle && memory_writes_idle &&
+                                  (render_is_triangle || (tmu_idle && memory_writes_idle)) &&
                                   swaps_pending == 0;
     assign fbi_lfb_cmd_valid = lfb_cmd_valid && tmu_idle && swaps_pending == 0;
     assign tmu_texture_cmd_valid = texture_cmd_valid && fbi_idle;
@@ -170,6 +176,7 @@ module sst1_device #(
         .render_cmd_valid,
         .render_cmd_ready,
         .render_cmd,
+        .render_cmd_follows,
         .lfb_cmd_valid,
         .lfb_cmd_ready,
         .lfb_cmd,
@@ -221,6 +228,8 @@ module sst1_device #(
         .command_valid(fbi_render_cmd_valid),
         .command_ready(fbi_render_cmd_ready),
         .command(render_cmd),
+        .command_follow_valid(fbi_follow_valid),
+        .command_follow_ready(fbi_follow_ready),
         .lfb_valid(fbi_lfb_cmd_valid),
         .lfb_ready(fbi_lfb_cmd_ready),
         .lfb(lfb_cmd),

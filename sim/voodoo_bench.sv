@@ -49,6 +49,35 @@ module voodoo_bench (
   assign p_norow = dut.u_sst1.fbi.stream_step && !dut.u_sst1.fbi.stream_issue;       // (a position outside)
 `else
   assign p_norow = dut.u_sst1.fbi.state == dut.u_sst1.fbi.ST_TRI_STREAM && !dut.u_sst1.fbi.walk_valid;
-  assign p_tri = dut.u_sst1.fbi.state == dut.u_sst1.fbi.ST_TRI_SETUP; assign p_held = 1'b0;          // (nothing is held back: triangles do not overlap)
+  assign p_tri = dut.u_sst1.fbi.accept_triangle || dut.u_sst1.fbi.accept_follow; assign p_held = dut.u_sst1.fbi.held_back;
+  // Every pixel of a triangle reads its place (colour, depth) as all pixels before it have left it, in whatever order things happen inside. A copy of the frame buffer
+  // is written when a pixel leaves the pipeline: at that moment it has to say what the pixel has read, thirty clocks or more before.
+  `define F dut.u_sst1.fbi
+  logic [15:0] copy_c [0:(1<<21)-1], copy_a [0:(1<<21)-1], used_c [0:63], used_a [0:63]; int age_c [0:(1<<21)-1], age_a [0:(1<<21)-1]; int age = 1, n_read = 0, n_follow = 0, n_held = 0, n_wait = 0, n_same = 0;      // (age: a fast fill and a new layout make the copy worthless)
+  wire [20:0] at_c = `F.color_combiner_update_address[21:1], at_a = `F.aux_combiner_update_address[21:1], from_c = 21'({`F.retire_place.color_high, `F.retire_place.low} >> 1), from_a = 21'({`F.retire_place.aux_high, `F.retire_place.low} >> 1);
+  always @(posedge gclk) if (dut.dev_rst_n) begin
+    if (`F.fb_invalidate_all) age <= age + 1;
+    if (`F.stream_texture_pop) begin used_c[`F.stream_join_head] <= `F.pipeline_destination_color; used_a[`F.stream_join_head] <= `F.pipeline_destination_aux; end
+    if (`F.stream_output && `F.stream_retire_fire) begin
+      if (`F.need_color_read && age_c[from_c] == age) begin n_read <= n_read + 1; if (copy_c[from_c] !== used_c[`F.stream_fifo_head]) $fatal(1, "colour at %h: a pixel read %h, the ones before it had written %h", {from_c, 1'b0}, used_c[`F.stream_fifo_head], copy_c[from_c]); end
+      if (`F.need_aux_read && age_a[from_a] == age) begin n_read <= n_read + 1; if (copy_a[from_a] !== used_a[`F.stream_fifo_head]) $fatal(1, "depth at %h: a pixel read %h, the ones before it had written %h", {from_a, 1'b0}, used_a[`F.stream_fifo_head], copy_a[from_a]); end
+    end
+    if (`F.color_combiner_update_valid && `F.color_update_ready && (`F.stream_retire_fire || !`F.stream_output)) begin copy_c[at_c] <= `F.color_combiner_update_data; age_c[at_c] <= age; end
+    if (`F.aux_combiner_update_valid && `F.aux_update_ready && (`F.stream_retire_fire || !`F.stream_output)) begin copy_a[at_a] <= `F.aux_combiner_update_data; age_a[at_a] <= age; end
+    n_follow <= n_follow + 32'(`F.accept_follow); n_held <= n_held + 32'(`F.stream_issue_valid && `F.held_back); n_wait <= n_wait + 32'(`F.color_write_combiner.drain_known && !`F.color_write_combiner.drain_offered && `F.color_fetching) + 32'(`F.aux_write_combiner.drain_known && !`F.aux_write_combiner.drain_offered && `F.aux_fetching);
+  end
+  // a line stands in front of the memory while the cache fetches the same one: how often is it needed that it waits?
+  function automatic logic fetches(input logic [23:5] line, input logic [3:0] given, answered, input logic [7:0][18:0] lines); fetches = 0; for (int i = 0; i < 8; i++) if (3'(i) - answered[2:0] < 4'(given - answered) && lines[i] == line) fetches = 1; endfunction
+  logic [7:0][18:0] fills_c, fills_a; always_comb for (int i = 0; i < 8; i++) begin fills_c[i] = `F.color_read_cache.fill_line[i]; fills_a[i] = `F.aux_read_cache.fill_line[i]; end
+  always @(posedge gclk) n_same <= n_same + 32'(`F.color_write_combiner.drain_known && !`F.color_write_combiner.drain_offered && fetches(`F.color_drain_line[23:5], `F.color_read_cache.fill_given, `F.color_read_cache.fill_answered, fills_c))
+                                        + 32'(`F.aux_write_combiner.drain_known && !`F.aux_write_combiner.drain_offered && fetches(`F.aux_drain_line[23:5], `F.aux_read_cache.fill_given, `F.aux_read_cache.fill_answered, fills_a));
+  int still = 0; always @(posedge gclk) begin
+    still <= !dut.dev_rst_n || `F.state == `F.ST_IDLE || `F.stream_step || `F.stream_leave || `F.stream_retire_fire || (`F.mem_req_valid && `F.mem_req_ready) || `F.accept_follow ? 0 : still + 1;
+    if (still == 20000) $fatal(1, "the engine stands still: state %0d walker %b rows %b own %b next %b busy %b issue %b held %b flush %b%b low %b, tickets next %0d retired %0d first %0d safe %0d mark %0d lines %b pending %b, join %0d fifo %0d pending %0d, ready tex %b col %b aux %b, answers tex %b col %b aux %b, combiners %b%b hold %b%b, caches wait %0d %0d fills %0d-%0d %0d-%0d sweep %b%b, memory %b %b source %0d recent %b",
+      `F.state, `F.walk_valid, `F.spans_valid, `F.rows_own, `F.next_started, `F.spans_busy, `F.stream_issue_valid, `F.held_back, `F.flush_held, `F.flush_old, `F.tickets_low, `F.ticket_next, `F.ticket_retired, `F.ticket_first, `F.ticket_safe, `F.ticket_mark, `F.lines_marked, `F.lines_pending,
+      `F.stream_join_count, `F.stream_fifo_count, `F.stream_pending_count, `F.texture_sample_ready, `F.fb_color_lookup_ready, `F.fb_aux_lookup_ready, `F.texture_result_valid, `F.fb_color_response_valid, `F.fb_aux_response_valid, `F.color_mem_req_valid, `F.aux_mem_req_valid, `F.color_fetching, `F.aux_fetching,
+      `F.color_read_cache.wait_count, `F.aux_read_cache.wait_count, `F.color_read_cache.fill_given, `F.color_read_cache.fill_answered, `F.aux_read_cache.fill_given, `F.aux_read_cache.fill_answered, `F.color_read_cache.sweeping, `F.aux_read_cache.sweeping, `F.mem_req_valid, `F.mem_req_ready, `F.mem_source, `F.sample_recent);
+  end
+  final if ($test$plusargs("checks")) $display("reads of pixels compared %0d, triangles behind another %0d, clocks held back %0d, clocks in which a line waited for a fill of its set %0d, for a fill of itself %0d", n_read, n_follow, n_held, n_wait, n_same);
 `endif
 endmodule
