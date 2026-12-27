@@ -67,7 +67,8 @@ def add(s, o):
         for n in APPS: m('mcopy', A, '-s', '-n', '-m', '::/' + n, t + '/D/', off=off)
         shutil.copy(labpath.W + '/tools/lab/guest/APPS.BAT', t + '/D/')
         for f in ('GDICHK.EXE', 'X87SUM.COM', 'MOUSE.REG', 'COLORS.EXE', 'SNAP.EXE', 'MODECHK.EXE'): shutil.copy(f'{L}/guest/{f}', t + '/T/')
-        for f, x in (('T0.BAT', T0), ('T1.BAT', T1), ('T2.BAT', T2), ('LOGON.REG', LOGON)): open(f'{t}/T/{f}', 'w', newline='').write(x.replace('\n', '\r\n'))
+        win = 'WINDOWS' if m('mdir', w, '-b', '::/WINDOWS/EXPLORER.EXE', bad=True) else 'WINNT'          # (XP has another directory)
+        for f, x in (('T0.BAT', T0), ('T1.BAT', T1.replace('WINNT', win)), ('T2.BAT', T2), ('LOGON.REG', LOGON)): open(f'{t}/T/{f}', 'w', newline='').write(x.replace('\n', '\r\n'))
         m('mcopy', w, '-s', '-o', '-m', t + '/D', t + '/T', '::/'); print(m('mdir', w, '::/').strip().split('\n')[-1].strip()); os.replace(w, o); print(o)
     finally: shutil.rmtree(t); os.path.exists(w) and os.remove(w)
 if __name__ == '__main__':

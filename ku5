@@ -15,7 +15,8 @@
 默认位流是 release/current；默认镜像是 .build/lab/board/img/win98.img（第一次从 lab.img 克隆），
 对它的修改保存在旁边的 win98.cow 里，下次启动还在。
 --image 也可以只写名字：lab（星际、红警、暗黑、Quake…）、games_a、games_c（两批游戏试玩版）、
-games_d（泰伯利亚之日、虚幻竞技场）、apps（应用程序）、w2k（Windows 2000，登录 Administrator，密码留空），
+games_d（泰伯利亚之日、虚幻竞技场）、apps（应用程序）、w2k（Windows 2000，登录 Administrator，密码留空）、
+xp（Windows XP SP3，自动登录；w2k 和 xp 的 DOS 窗口要 vd13 以后的位流），
 第一次用时克隆一份 my_<名字>.img 给你，不动原来的。桌面上每个能跑的游戏有一个图标，双击启动。
 盘里已装好 3dfx Voodoo 的官方驱动；用 3D 显卡的游戏图标带“3D”：games_d 的 Unreal Tournament 3D、games_a 的 Unreal 3D。
 --fresh：重新克隆一份干净的盘（例如旧的盘还没有图标或 3D 驱动）；你原来的那份改名为 *_old，不删除。"""
