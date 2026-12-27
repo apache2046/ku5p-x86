@@ -97,7 +97,7 @@ footer{background:var(--deep);color:#cfe6e5;padding:28px max(5vw,16px);font-size
   <div class="in">
     <div>
       <h1>一片 FPGA 里的 Windows 98 电脑</h1>
-      <p>三发射乱序 x86 处理器、S3 Trio64V+ 与 3dfx Voodoo 两块显卡，加上硬盘、光驱、声卡和网络，全部在一片 XCKU5P 里。图中按布线后占用的逻辑，画出发布版 vd9 里每个部件的大小。</p>
+      <p>三发射乱序 x86 处理器、S3 Trio64V+ 与 3dfx Voodoo 两块显卡，加上硬盘、光驱和声卡，全部在一片 XCKU5P 里。图中按布线后占用的逻辑，画出发布版 vd9 里每个部件的大小。</p>
       <p>这份文档说明它怎样搭成、改了什么、快了多少，以及每个数字从哪里来。</p>
     </div>
     <svg id="chip" viewBox="0 0 640 520" role="img" aria-label="芯片面积按部件划分"></svg>
@@ -108,7 +108,7 @@ footer{background:var(--deep);color:#cfe6e5;padding:28px max(5vw,16px);font-size
 <main>
 <section class="band" id="results">
   <h2>同一块板、同一套脚本，大多数程序快了三分之一到一倍多</h2>
-  <p class="lead">左边是起点 v6.4（160 MHz），右边是 s34i（164.4 MHz），加 3D 显卡之前的版本；加上以后又整套测过一遍，各组平均的差别都在重复误差之内。时钟只贡献 2.7 %，其余来自结构。每项都先核对画面或校验和，再记时间 <b class="l m">板上测量</b>。</p>
+  <p class="lead">左边是起点 v6.4（160 MHz），右边是 s34i（164.4 MHz），加 3D 显卡之前的版本；加上以后（vd6，发布版的前一版）又把这八组测过一遍，各组平均的差别都在重复误差之内。时钟只贡献 2.7 %，其余来自结构。每项都先核对画面或校验和，再记时间 <b class="l m">板上测量</b>。</p>
   <div id="groups"></div>
   <p class="sm mut" id="groupnote"></p>
   <h3 style="margin-top:34px">逐项对比</h3>
@@ -140,14 +140,14 @@ footer{background:var(--deep);color:#cfe6e5;padding:28px max(5vw,16px);font-size
 
 <section class="band" id="core">
   <h2>处理器：每拍三条微指令，乱序执行，精确异常</h2>
-  <p class="lead">点一级看参数；括号里是起点 v6.4 的值，没有括号表示没变。参数都从 RTL 读出，不是从注释抄的。</p>
+  <p class="lead">点一级看参数；括号里是起点 v6.4 的值，没有括号表示没变，或原版没有单独量过。结构参数来自 RTL，标“仿真”的延迟是用小程序量的。一拍是一个时钟周期。</p>
   <div class="scroll"><div class="pipe" id="pipe"></div></div>
   <dl class="detail" id="pdetail"></dl>
 </section>
 
 <section class="band alt" id="soc">
   <h2>整机：所有部件共用一条 DDR4，按急迫程度排队</h2>
-  <p class="lead">处理器和视频轮流读，写操作见缝插针，3D 显卡和磁盘让路，但各有等待上限，谁也不会饿死。</p>
+  <p class="lead">处理器和视频轮流读；3D 显卡排在它们的读之后，最多等 16 拍；磁盘最后，最多等 64 拍；处理器和视频的写在没有读等着时进行。</p>
   <div class="sys" id="sys"></div>
   <h3 style="margin-top:34px">DDR4 里放了什么</h3>
   <div class="map" id="ddr"></div>
@@ -179,7 +179,7 @@ footer{background:var(--deep);color:#cfe6e5;padding:28px max(5vw,16px);font-size
 
 <section class="band alt" id="area">
   <h2 id="areatitle"></h2>
-  <p class="lead">可用 LUT 216,960、块 RAM 480、URAM 64、DSP 1,824。没有 Voodoo 时用到约 77 % 还能收敛，带 Voodoo 的 vd9 到了 85.4 %，再多 4,000 个就布不通；关键路径里七八成是走线 <b class="l">时序报告</b>。</p>
+  <p class="lead">可用 LUT 216,960、块 RAM 480、URAM 64、DSP 1,824。按布线前（优化后）的数字算：没有 Voodoo 时约 77 % 能收敛，79.7 % 布不通；带 Voodoo 的 vd9 是 87.0 %，加上三角形重叠到 88.2 % 就布不通。表里是布线后的数字，要小一些。关键路径里大半是走线 <b class="l">时序报告</b>。</p>
   <div class="scroll"><table class="stack" id="rel"></table></div>
 </section>
 
@@ -234,7 +234,7 @@ $('realnote').textContent=D.realnote;table('real',[['程序'],['本机',1],['相
  $('vdsteps').addEventListener('pointermove',e=>{const t=e.target.closest('[data-t]');t?show(e,E(t.dataset.t)):hide()});$('vdsteps').addEventListener('pointerleave',hide);
  $('vdstepnote').textContent=v.stepnote;table('vdboard',v.board.head.map((h,i)=>[h,i>0&&i<v.board.head.length-1]),v.board.rows.map(r=>r.map(E)));$('vdchain').innerHTML=v.chain.map(c=>`<li${c.new?' class="n"':''}><b>${E(c.n)}</b><span>${E(c.d)}</span></li>`).join('');$('vddone').innerHTML=v.done.map(x=>`<li>${x}</li>`).join('');$('vdcheck').innerHTML=v.check.map(x=>`<li>${x}</li>`).join('');$('shots').innerHTML=v.shots.map(s=>`<figure><img src="${s.src}" alt="${E(s.alt)}" loading="lazy"><figcaption>${E(s.alt)}</figcaption></figure>`).join('')}
 /* core */
-{const P=D.pipe,f=i=>{[...$('pipe').children].forEach((b,j)=>b.setAttribute('aria-pressed',i===j));$('pdetail').innerHTML=P[i].items.map(q=>`<div><dt>${E(q.n)}</dt><dd>${E(q.v)}${q.o?` <small>（${E(q.o)}）</small>`:''}</dd></div>`).join('')};$('pipe').innerHTML=P.map(p=>`<button><strong>${E(p.n)}</strong><span>${E(p.s)}</span></button>`).join('');$('pipe').onclick=e=>{const b=e.target.closest('button');if(b)f([...$('pipe').children].indexOf(b))};f(0)}
+{const P=D.pipe,f=i=>{[...$('pipe').children].forEach((b,j)=>b.setAttribute('aria-pressed',i===j));$('pdetail').innerHTML=P[i].items.map(q=>`<div><dt>${E(q.n)}${lab(q.l)}</dt><dd>${E(q.v)}${q.o?` <small>（${E(q.o)}）</small>`:''}</dd></div>`).join('')};$('pipe').innerHTML=P.map(p=>`<button><strong>${E(p.n)}</strong><span>${E(p.s)}</span></button>`).join('');$('pipe').onclick=e=>{const b=e.target.closest('button');if(b)f([...$('pipe').children].indexOf(b))};f(0)}
 /* system */
 $('sys').innerHTML=D.sys.map(b=>`<div class="${b.c||''}" style="${b.w?`grid-column:span ${b.w}`:''}"><strong>${E(b.n)}</strong><span>${E(b.d)}</span></div>`).join('');
 $('ddr').innerHTML=D.ddr.map(d=>`<i style="flex:${d.w};background:${d.c};color:${d.t||'#fff'}">${E(d.n)}</i>`).join('');$('ddrnote').textContent=D.ddrnote;

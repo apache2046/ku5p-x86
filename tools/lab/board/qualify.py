@@ -3,7 +3,7 @@ mouse, reference benchmarks, the newer games. Log res64/<tag>_qual.txt; a step t
 DISKS=vd_ in the environment: the disks with the driver of the 3D card (img/vd_<name>.img; without it Windows looks for a driver some seconds after the start and may lose movements of the mouse)"""
 import os, labpath; labpath.cd('board')
 import subprocess, sys, time
-bit, tag = os.path.abspath(sys.argv[1]), sys.argv[2]; first = int(sys.argv[3]) if len(sys.argv) > 3 else 0; PY = labpath.LAB + '/venv/bin/python'; G = labpath.LAB + '/guest/'; I = labpath.LAB + '/board/img/'; F = open(f'res64/{tag}_qual.txt', 'a')
+bit, tag = labpath.arg(sys.argv[1]), sys.argv[2]; first = int(sys.argv[3]) if len(sys.argv) > 3 else 0; PY = labpath.LAB + '/venv/bin/python'; G = labpath.LAB + '/guest/'; I = labpath.LAB + '/board/img/'; F = open(f'res64/{tag}_qual.txt', 'a')
 S = labpath.W + '/tools/lab/sim/'
 V = os.environ.get('DISKS', ''); disk = lambda img: I + (V if os.path.exists(I + V + img) else '') + img; start = lambda img, *a: ('start.py', bit, '--image', disk(img), '--fresh', *a)
 Q = [('checksums', [start('lab.img', '--put', G + 'X87SUM.COM', 'X87SUM.COM'), (S + 'x87sum.py', 'n=3000', 'board')]),

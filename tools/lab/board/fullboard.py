@@ -1,10 +1,10 @@
 """fullboard.py <bit> <tag> [parts]: the whole set of board tests for a bitstream, unattended. Every part starts Windows from a fresh copy of its image. Log: res64/<tag>_full.txt (one block per part, with
 the number of late answers of the disk server: figures of a part with late answers do not count). Pictures of every step must be looked at before the figures are used.
 parts (default: all): check = desktop, GDI pixel checks, VGA window speed | kern = Windows kernels (Quake, Quake II, 7-Zip, nbench, Super PI) | dos = DOS games | sc = StarCraft replays and battles
-ra = Red Alert battle | diablo = Diablo timedemo | era = SPEC95-like programs | win = Windows games"""
+ra = Red Alert battle | diablo = Diablo timedemo | era = SPEC95-like programs | win = Windows games; not in the default: colors,kern2,scroll,copy,apps"""
 import os, labpath; labpath.cd('board')
 import subprocess, sys, time
-PY = '../venv/bin/python'; bit, tag = sys.argv[1:3]; bit = os.path.abspath(bit); want = sys.argv[3].split(',') if len(sys.argv) > 3 else ['check', 'win', 'cpu', 'sc', 'kern', 'dos', 'ra', 'era', 'diablo']; T0 = time.time()
+PY = '../venv/bin/python'; bit, tag = sys.argv[1:3]; bit = labpath.arg(bit); want = sys.argv[3].split(',') if len(sys.argv) > 3 else ['check', 'win', 'cpu', 'sc', 'kern', 'dos', 'ra', 'era', 'diablo']; T0 = time.time()
 LOG = open(f'res64/{tag}_full.txt', 'a', buffering=1)
 def out(*a): s = ' '.join(map(str, a)); print(s, flush=True); LOG.write(s + '\n')
 def run(*a, to=40000):

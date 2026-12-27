@@ -579,7 +579,7 @@
      {
       "name": "整数加法延迟",
       "value": 1.13,
-      "unit": "拍/次（相关链实测，含循环开销）",
+      "unit": "拍/次（相关链，含循环开销）",
       "label": "[仿]",
       "source": "tests/baselines/r15.json:u_alu_dep",
       "release": "s34i"

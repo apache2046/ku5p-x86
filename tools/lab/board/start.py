@@ -7,7 +7,7 @@ import os, labpath; labpath.cd('board')
 import json, subprocess, sys, time
 sys.path.insert(0, '.'); from hostip import hostip
 from netup import BOARD, IF, linked, way
-W = labpath.W; PROBE = W + '/tools/ku5_jtag_probe.py'; A = sys.argv[1:]; bit = A.pop(0); assert os.path.exists(bit), bit; img = None; put = []; fresh = False; desk = True; more = []
+W = labpath.W; PROBE = W + '/tools/ku5_jtag_probe.py'; A = sys.argv[1:]; bit = labpath.arg(A.pop(0)); assert os.path.exists(bit), bit; img = None; put = []; fresh = False; desk = True; more = []
 def run(*a): return subprocess.run(a, capture_output=True, text=True)
 class Tee:
     def __init__(s, *f): s.f = f

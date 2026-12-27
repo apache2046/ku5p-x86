@@ -54,7 +54,7 @@ for b, s in zip(A['core'], short):
     items = []
     for i in b['items']:
         o = i.get('v64'); o = dict(o, unit=re.sub(r'（.*）$', '', o.get('unit') or '')) if o and o.get('unit') == i.get('unit') else o; o = text(o) if o and o.get('value') not in (None, i['value']) else ''; o = '没有' if o.startswith('0 ') or o == '0' else o
-        items.append(dict(n=i['name'], v=text(i), o=('原来 ' + o) if o else ''))
+        items.append(dict(n=i['name'], v=text(i), o=('原来 ' + o) if o else '', l='' if i['label'] == '[RTL]' else i['label']))
     D['pipe'].append(dict(n=b['block'], s=s, items=items))
 
 # ---- the system ----
