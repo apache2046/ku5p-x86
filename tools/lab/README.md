@@ -26,6 +26,7 @@
 | `cdcheck.py` | cdcheck.py <bitstream> [image]: the CD-ROM drive in Windows 98 on the board. Two discs made of folders (a big file of random numbers, small files with long names, folders); Windows copies the first one to D: in a DOS box, the host compares what arrived byte by … |
 | `clk.py` | clk.py <png> <x> <y> [double]: click at a screen position, photograph |
 | `colorshd.py` | colorshd.py [again] [hold=1200]: COLORS on the board against what a monitor must get, bit by bit: every dot of every mode; how many are exact, and the error of each colour |
+| `colorsloop.py` | colorsloop.py <n>: colorshd.py again and again on the Windows that runs, until a mode is not exact; then the palette that was really shown is worked out from the picture (8 bits: every index 0..255 has its own place) and kept: hdmi/colors_bad.json (December 27 … |
 | `copycheck.py` | copycheck.py [rounds] [kill]: is what Windows writes really on the disk? Windows runs. Each round: a DOS box copies a big file (StarCraft's BROODAT.MPQ, 23.5 MB; D: of the test image has 90 MB free) and a tree of small ones, compares them itself (FC), then the … |
 | `cowfiles.py` | cowfiles.py <image> [cow] [--text FILE]: which files the PC has changed since the image was made: every record of the .cow file (in the order of the writes) is assigned to a file of C: or D:. --text: print this file as it is with the changes |
 | `cowfrom.py` | cowfrom.py <image that failed> <image that ran before>: do the sectors written to the first one belong to the second one? |
@@ -36,7 +37,7 @@
 | `curhd.py` | curhd.py [seconds] [again]: the hardware cursor on the HDMI output: the mouse moves in circles over the empty part of the desktop; EVERY HDMI picture must be the background plus one whole cursor at one place. A picture whose upper part shows the cursor at one  … |
 | `ddb.py` | ddb.py <n>: the same on the board |
 | `demover.py` | demover.py <tag> [doom,heretic,hexen,strife]: pictures of the DOS games on the board against the complete reference sequences (QEMU); a DOS box is open |
-| `deskicons.py` | deskicons.py list <image> what gets an icon on the desktop of that image (lab, games_a, games_c, games_d, apps) deskicons.py make <bitstream> <image>... board: a copy of the image, Windows makes the shortcuts itself (MKLNK.EXE), shut down, the changes are writ … |
+| `deskicons.py` | deskicons.py list <image> what gets an icon on the desktop of that image (lab, games_a, games_c, games_d, apps; vd_<name>: the same with the driver of the 3D card) deskicons.py make <bitstream> <image>... board: a copy of the image, Windows makes the shortcuts … |
 | `deskwait.py` | deskwait.py [max_s]: wait until the board shows the 800x600 desktop (teal), then 5 s more |
 | `dgcmp.py` | dgcmp.py <tag> [reference tag]: results of dosgames.py side by side (realtics: smaller is better; fps: larger is better) |
 | `diskab.py` | diskab.py <bitstream> <image>...: times of file operations in a DOS box of Windows for each image (DT.BAT: read a big file, copy, many small files, directory of C:, delete) |
@@ -95,6 +96,7 @@
 | `modeboard.py` | modeboard.py <tag>: run MODECHK.EXE on the board, capture every mode, fetch its log from the disk and verify all pictures exactly |
 | `moregames.py` | moregames.py <bit> <tag> [game,...]: the other games, each from a fresh start of Windows: Shadow Warrior and Destruction Derby (need the single-step trap), Duke Nukem 3D, GTA, WarCraft II demo, ZSNES (MMX). Pictures frames/mg_<tag>_<game>_<n>.png and one sheet … |
 | `mousechk.py` | mousechk.py [n]: the virtual mouse on the board (link version 2): n moves to random places, is the hardware cursor there? time for a move; then relative movements that must add up; text typed at full speed into a DOS box is read back from a file |
+| `mousediag.py` | mousediag.py [n] [seed]: like the first part of mousechk.py, but every move is written down: where to, where the cursor is after it has come to rest, how the error changes, and the counters of the link; then 5 s without any input: does the cursor stay? |
 | `netup.py` | netup.py check\|on\|off: direct cable to the board on the USB network port, without touching any other network. The host gets an address in a small range of its own (192.168.246.1/30). The board's address is fixed in its bitstream (10.10.23.246, inside the wired … |
 | `newgames.py` | newgames.py <tag> [game,...]: the games of games_a.img, games_b.img, games_c.img and games_d.img (tsfull, ut, ut512) that have a batch file D:\NAME.BAT, one after the other from the desktop, with the same actions every time (the older games: wingames.py, moreg … |
 | `offfile.py` | offfile.py <image> <file on D:>... [--c] [--ls dir] [--df]: files of an image that is not being served (with the changes in its .cow file); --c: partition C:. As a module: Off(image, part).read(path) |
@@ -183,6 +185,7 @@
 
 | File | What it does |
 |---|---|
+| `adoptroute.py` | adoptroute.py <tag> <directive>: the result of routeone.py (out_<directive>) becomes the result of the build (out_pc_soc), where mkrelease.py and the checks look for it. Files that are there already (of another routing) stop it |
 | `area.py` | area.py <tag> [<tag2>] [report]: LUT / FF / memory by module of one or two builds (opt_hier.rpt by default) |
 | `bld2.py` | bld2.py <tree> <name>: both simulators of a tree at the same time: ck/<name> and reg/tb_k62_<name> |
 | `bldclean.py` | bldclean.py <tag>...: an old build keeps its bitstream, reports, REV.txt and logs (.build/archive/builds/<tag>), checkpoints and copies of the sources go (the sources are the commit in REV.txt) |
@@ -326,13 +329,14 @@
 | `utvar.py` | utvar.py <tag> <batch>[,<batch>...] [profile seconds]: the demo of Unreal Tournament with each batch file: profile, counters, picture (board/vd_<tag>_<batch>.png), result of the game |
 | `vdall.py` | vdall.py <bitstream> <tag> [ut,unreal,gdi]: a bitstream with the Voodoo on the board: GDI pixel check, Unreal Tournament (demo, twice) and Unreal (time demo, two laps) with Glide, pictures every few seconds (board/vdall_<tag>_ut_NN.png, ..._un_NN.png; a sheet  … |
 | `vdcdc.py` | vdcdc.py <vd3\|vd3b> <vm>: our own timing check on the reports of a routed build, area, and the skew of the Voodoo's queues between two clocks (vd_cdc.tcl) |
-| `vdicons.py` | a start file on the desktop of the two disks with the Voodoo driver: Unreal Tournament (img/vd_games_d.img) and Unreal (img/vd_games_a.img) with the 3D card |
+| `vdicons.py` | start files on the desktop for the games that use the 3D card, on the disks with its driver (img/vd_<name>.img, made by vdprep.py): Unreal Tournament (games_d), Unreal (games_a), Half-Life Uplink and Diablo II (games_c). C: of all these disks is th … |
 | `vdparam.py` | vdparam.py <name>:<file>:<old>=><new>[;<file>:<old>=><new>] ...: variants of the Voodoo (text replaced in a copy of .build/wt/vd), each built and run over the recorded frames; one line each. Variants from a file: @<file>, one a line |
 | `vdprep.py` | vdprep.py [other images, e.g. games_a lab]: finishes the test disk with the driver (img/vd_games_d.img): marks of a clean shutdown, no 3dfx logo at the start of every program (only on this disk), Unreal Tournament with Glide (UTGL.INI, UTGLBEN.BAT: same demo a … |
 | `vdref.py` | vdref.py [tree]: the frames that the RTL drew from the recorded commands (vdtrace.py) against those of the software renderer (trace/vdtdraw.c, written on its own): colour and depth; a sheet with both and the difference x 8 |
 | `vdtdraw.c` | a small software Voodoo Graphics (one TMU) that replays a .vdt file: proves that the trace is complete, gives reference pictures and exact pixel counts. Written from the SST-1 specification; independent of the RTL. Not claimed to be exact in the las … |
 | `vdtrace.py` | vdtrace.py <tree>[,<tree>] [windows\|all] [think] [-v]: replays recorded frames of games in the Voodoo bench of the work trees (.build/wt/<tree>); one line a frame, checksums compared between the trees; -v: where the clocks go |
 | `vdunreal.py` | the Glide driver of Unreal (from its own disc) onto img/vd_games_a.img; the batch file waits for no refresh, as in the test of Unreal Tournament |
+| `vduplink.py` | vduplink.py <tag> [seconds of the first start] [options of the game]: the timedemo of Half-Life Uplink (ku1, three times) with the renderer chosen in its own menu (OpenGL, "3Dfx Mini Driver"); board: Windows shows the desktop, disk vd_games_c. Pictures frames/ … |
 
 ## `vid/`：Pictures and video（linked into `.build/lab/vid/`）
 

@@ -29,7 +29,7 @@
 | `games_d` | 泰伯利亚之日完整版（带烈焰风暴）、虚幻竞技场：用桌面图标 |
 | `apps` | winamp、vdub、second（Second Reality），另有 MPlayer、LAME、Xvid、Crafty、Prime95 等测试程序 |
 
-3D 游戏用另外两张盘，里面已装好 3dfx 的官方驱动：`./ku5 start --image vd_games_d`（虚幻竞技场，桌面图标 Unreal Tournament 3D）和 `./ku5 start --image vd_games_a`（Unreal，图标 Unreal 3D）。驱动和游戏都不在仓库里。
+用 3D 显卡（3dfx Voodoo）的游戏，桌面图标带“3D”：`games_d` 的 Unreal Tournament 3D，`games_a` 的 Unreal 3D，`games_c` 的 Half-Life Uplink 3D 和 Diablo II 3D。这些盘里已装好 3dfx 的官方驱动；以前克隆的盘没有，用 `--fresh` 换一份（原来的改名保留）。TF 卡上的盘也还没有这个驱动。驱动和游戏都不在仓库里。
 
 每张盘第一次用时克隆一份给你（`my_<名字>.img`），改动都在自己的那份里；测试用的原件不变。
 

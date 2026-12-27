@@ -60,6 +60,12 @@ def icons(img):
     return sum(l.lower().endswith('.lnk') for l in r.stdout.split('\n')) if r else 0
 
 
+def driver(img):
+    """has Windows in this image the driver of the 3D card? (the file as it was cloned)"""
+    r = subprocess.run(['mdir', '-b', '-i', img + '@@32256', '::/WINDOWS/SYSTEM/GLIDE2X.DLL'], capture_output=True, text=True, env=dict(os.environ, MTOOLS_SKIP_CHECK='1')) if shutil.which('mdir') else None
+    return not r or r.returncode == 0
+
+
 def clone(name, img, fresh):
     """img = your own copy of the disk <name>: with the driver of the 3D card (vd_) and the icons on the desktop (desk_) if those versions are there"""
     src = next((x for x in (f'{B}/img/desk_vd_{name}.img', f'{B}/img/desk_{name}.img', f'{B}/img/{name}.img') if os.path.exists(x)), None)
@@ -71,7 +77,8 @@ def clone(name, img, fresh):
             if os.path.exists(img[:-4] + e): os.rename(img[:-4] + e, f'{img[:-4]}_old{n}{e}')
         print(f'原来的盘改名为 {img[:-4]}_old{n}.img')
     if not os.path.exists(img): subprocess.run(['cp', '-c', src, img], check=True)
-    elif os.path.basename(src).startswith('desk_') and icons(img) < icons(src): print('提示：这份盘是图标做好之前克隆的，桌面上可能没有游戏图标（也没有 3D 显卡的驱动）；要新的一份：./ku5 start --fresh')
+    elif os.path.basename(src).startswith('desk_') and icons(img) < icons(src): print('提示：这份盘是图标做好之前克隆的，桌面上可能没有游戏图标；要新的一份：--fresh（原来的改名保留）')
+    elif driver(src) and not driver(img): print('提示：这份盘里没有 3D 显卡（3dfx Voodoo）的驱动，不影响其他程序；要装好驱动的一份：--fresh（原来的改名保留）')
 
 
 def bitfile(v):

@@ -72,7 +72,7 @@ open(W + '/docs/RESULTS.md', 'w').write(f'''# ku5p-x86-claude：结果总结
 ## 3. 新功能
 
 - **TF 卡当硬盘**（s34i 起）：`./ku5 card [编号]` 从板上卡槽里的卡启动；开机菜单，最多 16 张盘（每张不超过 1792 MB），整张盘读进 DDR4，写入只留在内存里，卡从不被写。做卡：`tools/mkcard.py`，写卡：`tools/ku5_card.py`（要先烧写卡工具的位流）。
-- **3D 显卡**：3dfx Voodoo Graphics（zSST，PCI 0:3.0，100 MHz，4 MB 帧缓冲＋8 MB 纹理），Windows 98 自动识别；`./ku5 start --image vd_games_d`（虚幻竞技场）、`--image vd_games_a`（Unreal），桌面有图标。
+- **3D 显卡**：3dfx Voodoo Graphics（zSST，PCI 0:3.0，100 MHz，4 MB 帧缓冲＋8 MB 纹理），Windows 98 自动识别；`./ku5 start --image games_d`（虚幻竞技场）、`games_a`（Unreal）、`games_c`（半条命、暗黑 II），桌面图标带“3D”。
 - **Linux**：Debian 9 桌面（4.9 内核），见 [research/linux.md](research/linux.md)。
 - **光驱**：`./ku5 start --cd 光盘`，运行中 `./ku5 cd 另一张`、`./ku5 eject`；光盘可以是 ISO、BIN/CUE 或本机的一个目录。Windows 98 自带驱动直接识别。
 - **虚拟键盘和滚轮鼠标**：不经过模拟的 PS/2 导线，绝对定位，100 字符/秒打字不丢；画面窗口 KU5View 里可以直接用本机键鼠控制。
