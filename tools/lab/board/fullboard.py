@@ -15,7 +15,7 @@ def run(*a, to=40000):
 def boot(img, *put):
     p = [x for s, d in put for x in ('--put', s, d)]
     for i in range(3):
-        if run('start.py', bit, '--image', f'img/{img}.img', '--fresh', *p) == 0: return True
+        if run('start.py', bit, '--image', 'img/' + (os.environ.get('DISKS', '') if os.path.exists(f"img/{os.environ.get('DISKS', '')}{img}.img") else '') + img + '.img', '--fresh', *p) == 0: return True
     return False
 GU = labpath.W + '/tools/lab/guest/'; EX = labpath.LAB + '/guest/'              # batch files; programs made by tools/lab/guest/build.py
 # part: image (board/img), files that are copied to D: first, scripts. lab = StarCraft, Red Alert, ERA, ERAG, test programs; apps = applications, the demo of Diablo; games_c = the Windows games of wingames.py and newgames.py
