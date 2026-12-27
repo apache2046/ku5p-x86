@@ -3764,5 +3764,37 @@
     "fault_cnt_q == 2'd1"
    ]
   ]
+ },
+ {
+  "name": "v86_iret_eip_limit",
+  "bug": "v6.4 to vd9: IRETD to V86 mode with something in the upper half of EIP gave #GP(0) as the manual says; Windows 2000 does that when it runs the video BIOS: STOP 7Fh (0Dh) at the first logon",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys",
+   "test_w20.*"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "                begin\n                  logic [31:0] ne;\n                  ne = mask_eflags_update(cur_eflags, new_efl_q, 1'b1, 1'b1,",
+    "                if (tgt_eip_q[31:16] != 16'd0) begin\n                  vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;\n                  in_fault_q <= 1'b1; last_faulted_q <= 1'b1;\n                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;\n                  st_q <= S_VEC_START;\n                end else begin\n                  logic [31:0] ne;\n                  ne = mask_eflags_update(cur_eflags, new_efl_q, 1'b1, 1'b1,"
+   ]
+  ]
+ },
+ {
+  "name": "v86_iret_eip_kept",
+  "bug": "the upper half of EIP must be gone behind an IRETD to V86 mode, not only be allowed",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys",
+   "test_w20.*"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "                  fin_eip_q     <= {16'd0, tgt_eip_q[15:0]};",
+    "                  fin_eip_q     <= tgt_eip_q;"
+   ]
+  ]
  }
 ]

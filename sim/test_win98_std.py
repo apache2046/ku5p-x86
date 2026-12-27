@@ -3142,7 +3142,7 @@ idtr:
 # [W20] Batch #5 Standard IA-32 / Win98 Regression Suite:
 #   (A) Sticky to_v86_q guard: PM->V86 IRETD -> #GP trap -> Ring-0->Ring-3 RETF
 #       (NO intervening PM->PM IRETD; must enter Ring-3 PM, NOT bogus V86!)
-#   (B) V86 IRETD with tempEIP > 0xFFFF -> #GP(0) at CPL=0 (atomic, VM stays 0)
+#   (B) V86 IRETD with tempEIP > 0xFFFF: the upper half is dropped, no #GP (Windows 2000 needs it)
 #   (C) Atomic cross-page CMPXCHG8B: RO upper page -> #PF(CR2=p1), lower dword untouched
 #   (D) Cross-page ENTER alloc, nest=3: zero sq_xpage deadlock, exact display + frame
 #   (E) Dynamic hammock at CS.limit boundary: #GP(0) at slot 1 without BPU corruption
@@ -3225,9 +3225,9 @@ after_part_a:
     jne fail_20_a_flag
 
     ; ========================================================================
-    ; (B) V86 IRETD with tempEIP > 0xFFFF -> #GP(0) at CPL=0 (VM stays 0!)
+    ; (B) V86 IRETD with tempEIP > 0xFFFF: the upper half is dropped (Windows 2000 returns to the video BIOS with C00056C6h)
     ; ========================================================================
-    mov dword [0x2C700], 2          ; phase = 2 (expect #GP(0) on v86_bad_eip_site)
+    mov dword [0x2C700], 2          ; phase = 2 (expect #GP(0) of the INT at 4000:0000)
     mov dword [0x2C708], 0
     mov ebp, esp
     push dword 0x5003               ; GS
@@ -3238,12 +3238,11 @@ after_part_a:
     push dword 0x0200               ; SP
     push dword 0x00020002           ; EFLAGS: VM=1
     push dword 0x4000               ; CS
-    push dword 0x00010010           ; EIP > 0xFFFF -> MUST #GP(0)!
-v86_bad_eip_site:
+    push dword 0xC0010000           ; EIP > 0xFFFF -> goes on at 4000:0000
     iretd
     jmp fail_20_b_nofault
 after_part_b:
-    add esp, 36                     ; clean up the 9-dword V86 frame left intact on stack
+    add esp, 36                     ; the 9 dwords of the V86 frame
     cmp esp, ebp
     jne fail_20_b_esp
     cmp dword [0x2C708], 1
@@ -3475,15 +3474,19 @@ gp_isr20:
     retf
 
 .gp_phase2:
-    ; V86 IRETD with tempEIP > 0xFFFF -> #GP(0) at v86_bad_eip_site!
+    ; from V86: INT 0x21 with IOPL=0 at 4000:0000 -> #GP(0), nothing left of the upper half of EIP
     cmp dword [esp + 0], 0
     jne fail_20_b_err
-    cmp dword [esp + 4], v86_bad_eip_site
+    cmp dword [esp + 4], 0
+    jne fail_20_b_eip
+    cmp word  [esp + 8], 0x4000
     jne fail_20_b_eip
     inc dword [0x2C708]
-    mov dword [esp + 4], after_part_b
-    add esp, 4
-    iretd
+    mov ax, 0x0010
+    mov fs, ax
+    mov gs, ax
+    lea esp, [ebp - 36]             ; the stack of before (EBP goes through V86 mode unchanged)
+    jmp after_part_b
 
 .gp_phase4:
     ; Hammock at CS.limit: #GP(0) at 0x30:0x100
@@ -3650,7 +3653,7 @@ idtr:
 """
     regs, _, _ = run_asm("w20_batch5_v86_retf_cx8_enter_ins", asm, max_cycles=400000)
     assert regs["EDX"] == 0 and regs["EAX"] == 0xCAFE0020, f"W20 failed: {regs}"
-    print("  PASS  [W20] Sticky to_v86_q + V86 EIP>#GP + atomic cross-page CMPXCHG8B + ENTER + CS.limit hammock + REP INSW IOPB")
+    print("  PASS  [W20] Sticky to_v86_q + V86 IRETD drops EIP[31:16] + atomic cross-page CMPXCHG8B + ENTER + CS.limit hammock + REP INSW IOPB")
 
 
 def test_w21_mmio_smc_ordering():

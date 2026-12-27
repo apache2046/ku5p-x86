@@ -3212,13 +3212,8 @@ module sys_unit #(
                 if (m_got2_q) begin m_rdata_q <= m_rdata2_q; m_got2_q <= 1'b0; end
                 else          st_q <= S_POP_WAIT;
               end
-              default: begin // 8: GS popped -> enter V86 mode (#GP(0) if EIP > 0xFFFF)
-                if (tgt_eip_q[31:16] != 16'd0) begin
-                  vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
-                  in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
-                  st_q <= S_VEC_START;
-                end else begin
+              default: begin // 8: GS popped -> enter V86 mode. The upper half of EIP is dropped, no #GP: Windows 2000 returns to the video BIOS with C00056C6h (STOP 7Fh, 0Dh otherwise)
+                begin
                   logic [31:0] ne;
                   ne = mask_eflags_update(cur_eflags, new_efl_q, 1'b1, 1'b1, 1'b0, 2'd0, iopl_w, 1'b1);
                   eflags_q      <= ne;
