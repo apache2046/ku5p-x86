@@ -1,6 +1,6 @@
 # ku5p-x86-claude
 
-一台做在 FPGA 开发板上的 PC：自己设计的乱序执行 x86 处理器，加上 S3 与 3dfx Voodoo 两块显卡、IDE 硬盘、声卡、键盘鼠标，能运行 Windows 98 和那个年代的游戏、应用程序。
+一台做在 FPGA 开发板上的 PC：自己设计的乱序执行 x86 处理器，加上 S3 与 3dfx Voodoo 两块显卡、IDE 硬盘、声卡、键盘鼠标，能运行 Windows 98、2000、XP 和那个年代的游戏、应用程序。
 这是 Gemini 的 `ku5p-x86`（v6.4）的优化版；原目录没有改动。
 
 - 板子：正点原子 ATK-KU5（Xilinx Kintex UltraScale+ `xcku5p-ffvb676-2-i`，2 GB DDR4），HDMI 输出 720p60。
@@ -13,10 +13,11 @@
 ```sh
 ./ku5 capture                 # 采集卡驱动怎么启动（要在自己的终端里输入密码，一直开着）
 ./ku5 start                   # 启动磁盘和键鼠服务，烧写当前正式版，启动 Windows 98，打开画面窗口
-./ku5 stop                    # 正常关闭 Windows（98 或 2000），停止服务
+./ku5 stop                    # 正常关闭 Windows（98、2000 或 XP），停止服务
 ./ku5 start --cd 游戏.iso      # 带一张光盘；运行中 ./ku5 cd 另一张.iso，./ku5 eject
 ./ku5 start --image games_c   # 换一张磁盘：lab（默认）、games_a、games_c、games_d、apps
 ./ku5 start --image w2k       # Windows 2000（约一分钟到登录画面；登录名 Administrator，密码留空）
+./ku5 start --image xp        # Windows XP SP3（自动登录）
 ./ku5 card                    # 从板上卡槽里的 TF 卡启动（开机菜单；./ku5 card 4 直接进第 4 张盘）
 ```
 
@@ -30,14 +31,15 @@
 | `games_d` | 泰伯利亚之日完整版（带烈焰风暴）、虚幻竞技场：用桌面图标 |
 | `apps` | winamp、vdub、second（Second Reality），另有 MPlayer、LAME、Xvid、Crafty、Prime95 等测试程序 |
 
-用 3D 显卡（3dfx Voodoo）的游戏，桌面图标带“3D”：`games_d` 的 Unreal Tournament 3D，`games_a` 的 Unreal 3D，`games_c` 的 Half-Life Uplink 3D 和 Diablo II 3D。这些盘里已装好 3dfx 的官方驱动；以前克隆的盘没有，用 `--fresh` 换一份（原来的改名保留）。TF 卡上的盘也还没有这个驱动。驱动和游戏都不在仓库里。
+用 3D 显卡（3dfx Voodoo）的游戏，桌面图标带“3D”：`games_d` 的 Unreal Tournament 3D，`games_a` 的 Unreal 3D，`games_c` 的 Half-Life Uplink 3D 和 Diablo II 3D。这些盘里已装好 3dfx 的官方驱动；以前克隆的盘没有，用 `--fresh` 换一份（原来的改名保留）。TF 卡上的盘也有。驱动和游戏都不在仓库里。
 
 每张盘第一次用时克隆一份给你（`my_<名字>.img`），改动都在自己的那份里；测试用的原件不变。
 
-TF 卡：开机后菜单等 10 秒，然后启动第 1 张盘；没有电脑也能从卡启动，但位流仍要先由电脑烧写。整张盘读进板上内存，之后的写入只留在内存里，断电或重新烧写就恢复原样，卡本身从不被写。现在的卡：1 Windows 98、2 和 3 留给 Windows 2000 和 XP（空）、4 Linux（用户名和密码都是 ku5）、5 games_a、6 games_c、7 games_d、8 apps。换卡的内容见 `tools/mkcard.py` 和 `tools/ku5_card.py`。
+**不接电脑启动**：板上的配置闪存里已写入 vd15，TF 卡里有 8 张盘。上电后 2 秒内出现菜单，用板上的 KEY1 换下一张、KEY0 启动；什么都不按，10 秒后启动第 1 张。盘：1 Windows 98、2 Windows 2000、3 Windows XP、4 Linux（用户名和密码都是 ku5）、5 games_a、6 games_c、7 games_d、8 apps。整张盘读进板上内存，之后的写入只留在内存里，断电或按 KEY_RST 就恢复原样，卡本身从不被写。键盘和鼠标仍然经网线来自电脑（`./ku5 card` 会启动键鼠服务）。
+换卡的内容：整张卡用 `tools/mkcard.py` 和 `tools/ku5_card.py`，只换一张盘用 `tools/cardslot.py`；XP 这样的 FAT32 盘先用 `tools/lab/nt5/shrink32.py` 缩到 1792 MB。
 
 `./ku5` 不带参数列出全部命令。画面窗口（KU5View）里 ⌘K 开始或结束用本机键鼠控制板子，⌘G 是游戏模式（锁定指针）。
-位流只写进 FPGA 的 SRAM，断电就没有了；板上闪存从不改动。
+`./ku5 start` 只把位流写进 FPGA 的 SRAM，断电后又从闪存启动。闪存里出厂时的内容备份在 `.build/flash/original_a.bin`（SHA-256 6dd901b2…），写回：`openFPGALoader -c digilent_hs2 --fpga-part xcku5p-ffvb676 -f --verify --file-type bin 文件`。换成新版本：`fpga/flash_bit.tcl` 生成闪存用的位流，再用同一条命令写入。
 
 需要的东西：
 

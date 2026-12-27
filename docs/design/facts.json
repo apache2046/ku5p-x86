@@ -1,11 +1,11 @@
 {
  "meta": {
   "title": "FPGA 上的 PC：事实与数字",
-  "made": "2026-12-27",
+  "made": "2026-12-28",
   "repository": "/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude",
   "branch": "claude-perf（d19b717）",
   "original": "release v6.4，提交 80144b0",
-  "current_release": "vd9，提交 d535812，164.4 MHz（处理器和 2D 部分的测量多来自 s34i，提交 94aa53e）",
+  "current_release": "vd15，提交 967a40e，166.7 MHz（处理器和 2D 部分的逐项测量多来自 s34i，提交 94aa53e；vd15 上重测过，各组快 1～2 %）",
   "labels": {
    "[板]": "实板测量",
    "[仿]": "RTL 仿真",
@@ -2982,7 +2982,7 @@
   "totals": {
    "original_v64": {
     "value": 24,
-    "unit": "个，在 vd9 里都已修复；第 25 个（V86 返回）在 RTL 里已改正，还没有进入发布的位流",
+    "unit": "个，都已修复；第 25 个（V86 返回）自 vd13 起",
     "label": "[仓库]",
     "source": "docs/RESULTS.md:4；docs/results-more.json:bugs",
     "release": "v6.4"
@@ -10052,22 +10052,22 @@
    "name": "Windows 2000 Professional SP4",
    "kind": "操作系统",
    "mode": "640×480×8、800×600×16",
-   "state": "桌面、应用；DOS 窗口不能用",
-   "remark": "以用户自己的光盘在 QEMU 里装好，再搬到板上；自带的 S3 与 IDE 驱动，应用校验和 31/33（同 Windows 98）。vd9 上要换一段引导代码",
+   "state": "桌面、应用、DOS 窗口",
+   "remark": "以用户自己的光盘在 QEMU 里装好，再搬到板上；自带的 S3 与 IDE 驱动，应用校验和 31/33（同 Windows 98）",
    "disk": "w2k",
    "label": "[板]",
-   "release": "vd9",
+   "release": "vd13、vd15",
    "source": "tools/lab/nt5/；docs/research/win2000-xp.md"
   },
   {
    "name": "Windows XP Professional SP3",
    "kind": "操作系统",
-   "mode": "—",
-   "state": "安装中，结果未定",
-   "remark": "文本阶段在 QEMU 里完成，图形阶段在板上能启动",
-   "disk": null,
-   "label": "[状态]",
-   "release": null,
+   "mode": "800×600×16",
+   "state": "桌面、应用、DOS 窗口",
+   "remark": "图形安装在板上完成，密钥由用户输入；自带的 S3 与 IDE 驱动；应用校验和 28/33，其中 VirtualDub 的三个与 QEMU 里的 XP 相同；Quake II 21 帧/秒",
+   "disk": "xp",
+   "label": "[板]",
+   "release": "vd14",
    "source": "docs/research/win2000-xp.md"
   }
  ],

@@ -298,36 +298,37 @@
   "跨越内存和设备边界的一次装载，设备部分从内存读（没有遇到这样的程序）。",
   "显卡：没有 24 位压缩色、叠加层的混合与源色键、多边形和短笔画命令。超过 1024×768 的模式在 HDMI 上只显示左上角。",
   "主频接近极限：关键路径 70%～80% 是走线，且分散在一百多组路径里。",
-  "3D 显卡：vd9 里，半透明的四边形（例如半条命的生命值图标）对角线上的像素画了两次，看得见一条亮线；修正已写好并通过仿真，还没有布通。没有装 3dfx 驱动的盘，开机约 10 秒后 Windows 会搜一遍驱动，那几秒鼠标可能丢位移。Direct3D 游戏没有试过。"
+  "3D 显卡：没有装 3dfx 驱动的盘，开机约 10 秒后 Windows 会搜一遍驱动，那几秒鼠标可能丢位移。Direct3D 游戏没有试过；Windows 2000 和 XP 下没有驱动。",
+  "先跑 Need for Speed 再跑怪物卡车，后者只有 22～23 帧或不出窗口（Windows 98 的 DOS 窗口继续接收定时器中断；不出窗口的原因没有查明），重启 Windows 后正常。"
  ],
  "games3d": [
   {
    "name": "虚幻竞技场，固定录像 309 帧，640×480×16，3 次平均",
    "soft": 8.7,
    "first": 10.09,
-   "new": 14.16,
-   "source": "WIN98-NOTES.md 3.10；.build/lab/voodoo/vdall_base.txt、vdall_vd6.txt"
+   "new": 14.18,
+   "source": "vd15：.build/lab/voodoo/vdall_vd15.txt，board/ulgl_vd15.png，res64/vd15_full.txt；其余见 WIN98-NOTES.md 3.10"
   },
   {
    "name": "Unreal，时间演示，640×480×16，两圈平均",
    "soft": 10.45,
    "first": 13.74,
-   "new": 29.78,
-   "source": "WIN98-NOTES.md 3.10；.build/lab/voodoo/vdall_base.txt、vdall_vd6.txt"
+   "new": 30.03,
+   "source": "vd15：.build/lab/voodoo/vdall_vd15.txt，board/ulgl_vd15.png，res64/vd15_full.txt；其余见 WIN98-NOTES.md 3.10"
   },
   {
    "name": "半条命 Uplink，固定录像 382 帧，640×480×16（3dfx 的小 OpenGL）",
    "soft": 22.4,
    "first": null,
-   "new": 40.8,
-   "source": ".build/lab/board/frames/ulgl_*、res64/vd9_cg.txt、vd6_cg.txt；WIN98-NOTES.md 3.10"
+   "new": 50.63,
+   "source": "vd15：.build/lab/voodoo/vdall_vd15.txt，board/ulgl_vd15.png，res64/vd15_full.txt；其余见 WIN98-NOTES.md 3.10"
   },
   {
    "name": "Starsiege Tribes，同一视角，640×480×16",
    "soft": 20.1,
    "first": null,
-   "new": 39.6,
-   "source": ".build/lab/board/frames/ulgl_*、res64/vd9_cg.txt、vd6_cg.txt；WIN98-NOTES.md 3.10"
+   "new": 39.67,
+   "source": "vd15：.build/lab/voodoo/vdall_vd15.txt，board/ulgl_vd15.png，res64/vd15_full.txt；其余见 WIN98-NOTES.md 3.10"
   },
   {
    "name": "暗黑破坏神 II 试玩版，罗格营地（Glide 3；游戏自己限速 25）",

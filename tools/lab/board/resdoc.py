@@ -51,7 +51,7 @@ open(W + '/docs/RESULTS.md', 'w').write(f'''# ku5p-x86-claude：结果总结
 
 {table(['', '软件渲染', 'Voodoo 第一版', fin], [[x['name'], x['soft'], x['first'], x['new']] for x in M['games3d']])}
 
-显卡是开源的 zSST，填充通路重做过（笔记 3.10）：仿真里画一帧从 64.5 到 18.8 毫秒，除了修掉的两处画错，像素逐位不变。虚幻竞技场现在受处理器限制（像素少 36 % 只快 7 %）；半条命受显卡填充率限制（像素少 36 % 快 52 %，512×384 时 62.0 帧）。
+显卡是开源的 zSST，填充通路重做过（笔记 3.10）：仿真里画一帧从 64.5 到 14.0 毫秒，除了修掉的几处画错，像素逐位不变。几个游戏现在都主要受处理器限制：虚幻竞技场像素少 36 % 只快 7 %，半条命只快 14 %（512×384 时 57.6 帧）。换页都不等垂直同步；驱动默认要等，半条命就是 45 帧。
 
 ### 1.4 有公开成绩的参考基准（可以和真机比，见 [research/cpu2000.md](research/cpu2000.md)）
 
@@ -74,7 +74,9 @@ open(W + '/docs/RESULTS.md', 'w').write(f'''# ku5p-x86-claude：结果总结
 ## 3. 新功能
 
 - **TF 卡当硬盘**（s34i 起）：`./ku5 card [编号]` 从板上卡槽里的卡启动；开机菜单，最多 16 张盘（每张不超过 1792 MB），整张盘读进 DDR4，写入只留在内存里，卡从不被写。做卡：`tools/mkcard.py`，写卡：`tools/ku5_card.py`（要先烧写卡工具的位流）。
-- **3D 显卡**：3dfx Voodoo Graphics（zSST，PCI 0:3.0，100 MHz，4 MB 帧缓冲＋4 MB 纹理），Windows 98 自动识别；`./ku5 start --image games_d`（虚幻竞技场）、`games_a`（Unreal）、`games_c`（半条命、暗黑 II），桌面图标带“3D”。
+- **3D 显卡**：3dfx Voodoo Graphics（zSST，PCI 0:3.0，125 MHz，4 MB 帧缓冲＋4 MB 纹理），Windows 98 自动识别；`./ku5 start --image games_d`（虚幻竞技场）、`games_a`（Unreal）、`games_c`（半条命、暗黑 II），桌面图标带“3D”。
+- **不接电脑启动**：位流可以放进板上的配置闪存（`fpga/flash_bit.tcl`、`openFPGALoader -f`），上电后从闪存和 TF 卡启动，用板上的 KEY0/KEY1 选盘；键盘和鼠标仍要经网线。
+- **Windows 2000 SP4、Windows XP SP3**：`./ku5 start --image w2k`、`xp`，见 [research/win2000-xp.md](research/win2000-xp.md)。
 - **Linux**：Debian 9 桌面（4.9 内核），见 [research/linux.md](research/linux.md)。
 - **光驱**：`./ku5 start --cd 光盘`，运行中 `./ku5 cd 另一张`、`./ku5 eject`；光盘可以是 ISO、BIN/CUE 或本机的一个目录。Windows 98 自带驱动直接识别。
 - **虚拟键盘和滚轮鼠标**：不经过模拟的 PS/2 导线，绝对定位，100 字符/秒打字不丢；画面窗口 KU5View 里可以直接用本机键鼠控制。

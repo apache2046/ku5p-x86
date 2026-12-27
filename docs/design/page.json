@@ -568,7 +568,7 @@
    "how_found": "从页面文件里的小型转储读出内核栈上的 IRETD 帧。用改过的引导扇区把向量的段地址变成 0 以后不再蓝屏，证实了原因。",
    "fix": "丢弃高 16 位；原来固定住错误行为的测试改正，另加一个用例和两个植入缺陷",
    "origin": "原版",
-   "affected": "v6.4～vd9；还没有进入发布的位流"
+   "affected": "v6.4～vd9；vd13 起改正"
   },
   {
    "id": "nested",
@@ -588,7 +588,7 @@
    "how_found": "放大板上的画面看出。帧率、校验和、“与改动前相同”都发现不了，因为参考模型同源，带着同样的错误。",
    "fix": "右边和下边不包含在内：常数减 1，一次进位；新测试画随机三角形网，每个像素必须恰好一次",
    "origin": "zSST",
-   "affected": "vd3b～vd9；修正还没有进入发布的位流"
+   "affected": "vd3b～vd9；vd13 起改正"
   },
   {
    "id": "vd_lost",
@@ -726,6 +726,33 @@
    402,
    252,
    0.021
+  ],
+  [
+   "vd13",
+   "V86 返回、公共边；3D 单元减面积；发布版",
+   164.384,
+   169284,
+   417.5,
+   268,
+   0.041
+  ],
+  [
+   "vd14",
+   "3D 125 MHz、三角形重叠；发布版",
+   164.384,
+   169264,
+   420.5,
+   267,
+   0.067
+  ],
+  [
+   "vd15",
+   "同一网表，更快的主时钟；发布版",
+   166.667,
+   169816,
+   420.5,
+   267,
+   0.025
   ]
  ],
  "tree": [
@@ -776,6 +803,10 @@
    "./ku5 start --image w2k"
   ],
   [
+   "启动 Windows XP（自动登录）",
+   "./ku5 start --image xp"
+  ],
+  [
    "正常关闭正在运行的 Windows 98 或 2000，并停止服务",
    "./ku5 stop"
   ],
@@ -784,7 +815,7 @@
    "./ku5 start --image games_d"
   ],
   [
-   "从板上的 TF 卡启动，第 1 张盘",
+   "从板上的 TF 卡启动第 1 张盘，键盘鼠标经网线（不接电脑时上电即可，由板上的 KEY0、KEY1 选盘）",
    "./ku5 card 1"
   ],
   [
@@ -793,12 +824,24 @@
   ],
   [
    "布线：三种布局各试一次，取最好的（先用 tools/lab/sim/build.py 综合）",
-   "python3 tools/lab/sim/trials.py vd9 vivado:3 ExtraTimingOpt,Explore,AltSpreadLogic_high over=0.08 threads=6 route"
+   "python3 tools/lab/sim/trials.py vd15 vivado:3 ExtraTimingOpt,Explore,AltSpreadLogic_high over=0.30 threads=6 route"
   ],
   [
    "整套板测",
-   "python3 tools/lab/board/fullboard.py release/vd9/ku5p_x86_pc_soc.bit vd9 check,colors,sc,cpu,win,dos,ra,era,kern,diablo,apps"
+   "python3 tools/lab/board/fullboard.py release/vd15/ku5p_x86_pc_soc.bit vd15 check,colors,sc,cpu,win,dos,ra,era,kern,diablo,apps"
+  ],
+  [
+   "只更新 TF 卡上的第 3 张盘（先装入写卡工具的位流）",
+   "python3 tools/cardslot.py 3 xp.img"
+  ],
+  [
+   "生成写进板上闪存的位流（只改配置选项，不重新布线）",
+   "VM=vivado NOSNAP=1 TCL=flash_bit.tcl LOG=flash sh fpga/snap_build.sh vd15"
+  ],
+  [
+   "把它写进闪存并校验（先用 --dump-flash 备份原来的内容）",
+   "openFPGALoader -c digilent_hs2 --fpga-part xcku5p-ffvb676 -f --verify --file-type bin ku5p_x86_flash.bin"
   ]
  ],
- "foot": "由 docs/design/build.py 从 facts.json、page.json 和 parts/*.md 生成。过程记录见 docs/WIN98-NOTES.md，结果表见 docs/RESULTS.md。2026 年 12 月 27 日。"
+ "foot": "由 docs/design/build.py 从 facts.json、page.json 和 parts/*.md 生成。过程记录见 docs/WIN98-NOTES.md，结果表见 docs/RESULTS.md。2026 年 12 月 28 日。"
 }

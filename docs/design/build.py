@@ -69,7 +69,7 @@ def d_area():
     o = []; tot = 216960
     for p in ('soc', 'cpu', 'g2d', 'g3d'):
         A = V['area'][p]; o += [f'<tr class="gr" style="--c:var(--{p})"><td>{chip(p)} {V["part_names"][p]}</td><td class="r">{A["total"]:,}</td><td class="r">{100 * A["total"] / tot:.1f} %</td><td class="r">{A["ff"]}</td><td class="r">{A["ram"]}</td><td class="r">{A["uram"]}</td><td class="r">{A["dsp"]}</td></tr>'] + [f'<tr><td class="in">{E(q[0])}</td><td class="r">{q[1]:,}</td><td class="r">{100 * q[1] / tot:.1f} %</td>' + ''.join(f'<td class="r">{x}</td>' for x in (q[3] if len(q) > 3 else [''] * 4)) + '</tr>' for q in A['parts']]
-    o.append('<tr class="gr" style="--c:var(--mut)"><td>整个器件</td><td class="r">185,251</td><td class="r">85.4 %</td><td class="r">107,379</td><td class="r">371 / 62</td><td class="r">64</td><td class="r">252</td></tr>')
+    o.append('<tr class="gr" style="--c:var(--mut)"><td>整个器件</td><td class="r">{lut:,}</td><td class="r">{p:.1f} %</td><td class="r">{ff:,}</td><td class="r">{ram}</td><td class="r">{uram}</td><td class="r">{dsp}</td></tr>'.format(p=100 * V['area']['all']['lut'] / tot, **V['area']['all']))
     return '<div class="tw"><table class="ar"><thead><tr><th>模块</th><th class="r">LUT</th><th class="r">占器件</th><th class="r">FF</th><th class="r">RAMB36 / 18</th><th class="r">URAM</th><th class="r">DSP</th></tr></thead><tbody>' + ''.join(o) + '</tbody></table></div>'
 def d_releases():
     R = [[r['release'], r['what'], val(r['clock']), val(r['LUT']), val(r['BRAM']), val(r['DSP']), val(r['timing']['WNS'])] for r in J['resources_timing']['releases']] + V['releases']
