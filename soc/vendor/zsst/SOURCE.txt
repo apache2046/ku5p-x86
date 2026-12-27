@@ -11,5 +11,13 @@ Changes for speed (December 27th, 2026; what is drawn is the same, bit for bit, 
   frontend/sst1_frontend.sv           queue of 16384 commands; pixels of the host, texels and tables wait for the command before them (triangles could get lost)
   frontend/sst1_pci_fifo.sv           commands packed to 58 bits
 
+Changes for area (December 27th, 2026; the same results in the same clocks, the card alone: 29,457 -> 14,964 LUT, 28,668 -> 11,253 FF, 66 -> 81.5 RAMB36, 150 -> 166 DSP). Checked with the checksum of every clock (VDHASH=1 of
+sim/tb_voodoo_bench.cpp) against the card before, and the netlist beside the source (sim/ut/gate.py voodoo_card): with the memory of the registers inside sst1_regfile.sv Vivado 2025.2 left out three of four bytes of every register, which
+no simulation of the source shows. So: memories written by bytes only through sst1_byte_ram.sv, and the netlist is to be checked after every change here.
+  tmu/                                tags, palette, NCC tables, logarithm and reciprocal in block RAM; the constants of a triangle are not carried through the pipeline; sums behind products in the DSP blocks
+  fbi/sst1_fbi.sv, sst1_pixel_pipeline.sv, sst1_fb_write_combine.sv    one copy of the registers; fog table in block RAM; lines of the combiners change their parts instead of being copied
+  fbi/sst1_spans.sv                   edge values without the four bits that never change, the 24 sums of a clock in DSP blocks
+  frontend/                           no marks for registers that were never written: 256 clocks after a reset write zeros
+
 Tried and left out: triangles with the same state that overlap in the pipeline, with read caches that follow the writes (branch agent/voodoo-overlap): 12 % less time a frame in simulation, but 2,926 LUT more, and the
 whole design could not be routed at 164.4 MHz any more (88 % of the LUTs, WNS -0.45 ns).

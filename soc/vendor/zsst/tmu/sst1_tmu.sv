@@ -5,6 +5,8 @@
 // a reorder entry before entering the fixed-latency perspective/LOD front end.
 // Cache requests and responses carry that entry ID, allowing resident hits to
 // run at one sample per clock while delayed misses remain correctly ordered.
+// (ku5p-x86) Area: nothing of an entry is in registers any more. Up to the cache the samples stay in order, so three pointers say how far each one is; every
+// table has one place that writes it (LUT RAM), or is read a clock ahead (block RAM).
 module sst1_tmu #(
     parameter integer ROB_DEPTH = 64
 ) (
@@ -43,63 +45,53 @@ module sst1_tmu #(
     logic [31:0] layout_data;
     logic [3:0] layout_enable;
 
-    logic [31:0] ncc_words [0:1][0:11];
-    logic [7:0] decode_ncc_y [0:15];
-    logic [26:0] decode_ncc_i [0:3];
-    logic [26:0] decode_ncc_q [0:3];
+    // The registers of the texture unit stay as they are from the first sample of a triangle to its last result: the FBI takes no command before
+    wire [8:0][31:0] tmu_state = sample.state.tmu_state;
 
-    logic rob_valid [0:ROB_DEPTH-1];
-    logic rob_front_ready [0:ROB_DEPTH-1];
-    logic rob_issued [0:ROB_DEPTH-1];
-    logic rob_done [0:ROB_DEPTH-1];
-    logic rob_address_error [0:ROB_DEPTH-1];
-    // Register state is fixed for every sample emitted by one triangle
-    // command.  Keeping a 288-bit copy in every ROB entry wastes more than
-    // 18 Kbits of flops and builds large state-selection muxes.  A new command
-    // cannot be accepted until the ROB and cache are idle, so one active copy
-    // is sufficient; only genuinely per-pixel values remain in the ROB.
-    logic [8:0][31:0] active_tmu_state;
-    logic [23:0] rob_other_rgb [0:ROB_DEPTH-1];
-    logic [7:0] rob_other_alpha [0:ROB_DEPTH-1];
-    logic [11:0] rob_lod [0:ROB_DEPTH-1];
-    logic [3:0] rob_ds [0:ROB_DEPTH-1];
-    logic [3:0] rob_dt [0:ROB_DEPTH-1];
-    logic rob_bilinear [0:ROB_DEPTH-1];
-    logic [21:0] rob_address [0:ROB_DEPTH-1][0:3];
-    sst1_texture_result_t rob_result [0:ROB_DEPTH-1];
+    // One more bit than an entry's number: which round
+    logic [ROB_BITS:0] allocate_pointer, front_pointer, issue_pointer, retire_pointer;
+    logic [ROB_BITS:0] issue_next;
+    logic sample_fire, retire_fire, issue_advance;
+    wire rob_empty = allocate_pointer == retire_pointer;
+    wire rob_full = allocate_pointer == {!retire_pointer[ROB_BITS], retire_pointer[ROB_BITS-1:0]};
 
-    logic [ROB_BITS-1:0] allocate_pointer, issue_pointer, retire_pointer;
-    logic [ROB_BITS:0] rob_count;
-    logic sample_fire, retire_fire, issue_fire, issue_skip;
+    // Per sample: its addresses for the cache; what the filter and the combine unit need; the result
+    typedef struct packed {
+        logic error;
+        logic bilinear;
+        logic [3:0][21:0] address;                   // {tag, set, byte}: see sst1_texture_cache
+    } lookup_t;
+    (* ram_style = "distributed" *) logic [$bits(lookup_t)-1:0] rob_lookup [0:ROB_DEPTH-1];
+    lookup_t lookup_new, lookup_next, lookup;
+    (* ram_style = "distributed" *) logic rob_error [0:ROB_DEPTH-1];
+    (* ram_style = "block" *) logic [31:0] rob_other [0:ROB_DEPTH-1];
+    (* ram_style = "block" *) logic [20:0] rob_filter [0:ROB_DEPTH-1];           // bilinear, dt, ds, lod
+    (* ram_style = "distributed" *) logic [31:0] rob_result [0:ROB_DEPTH-1];
+    // A sample is done when its two bits differ: "sent" becomes equal on the way into the cache, "finished" different behind the filter
+    (* ram_style = "distributed" *) logic rob_sent [0:ROB_DEPTH-1];
+    (* ram_style = "distributed" *) logic rob_finished [0:ROB_DEPTH-1];
 
     logic front_start, front_busy, front_done;
     logic signed [17:0] front_s, front_t;
     logic [11:0] front_lod;
     logic [3:0] front_lod_level;
     logic front_magnification, front_clamp_to_zero;
-    // The front end's fixed latency (sst1_tmu_front_staged's LATENCY)
-    localparam integer FRONT_LATENCY = 13;
-    logic [ROB_BITS-1:0] front_id_pipe [0:FRONT_LATENCY-1];
-    logic [ROB_BITS-1:0] front_output_id;
 
     sst1_render_state_t address_state;
     logic address_bilinear;
     logic [3:0] address_ds, address_dt;
     logic [21:0] address_value [0:3];
     logic address_valid;
-    logic [ROB_BITS-1:0] address_id;
-    logic [11:0] address_lod;
-    logic [3:0] address_ds_reg, address_dt_reg;
-    logic address_bilinear_reg;
-    logic address_error;
-    logic [21:0] address_value_reg [0:3];
+    logic [20:0] address_filter;
 
-    logic cache_lookup_ready, cache_response_valid, cache_response_ready;
+    logic cache_lookup_ready, cache_response_valid;
     logic [15:0] cache_texel [0:3];
     logic [7:0] cache_response_id;
     logic cache_response_error;
     logic cache_mem_req_valid, cache_mem_req_ready, cache_mem_rsp_ready;
-    logic cache_idle;
+    logic cache_idle, initializing;
+    logic [7:0] init_index;
+    logic [21:0] next_address [0:3], lookup_address [0:3];
     sst1_cache_perf_events_t cache_perf_events;
     sst1_mem_req_t cache_mem_req;
 
@@ -123,37 +115,20 @@ module sst1_tmu #(
     logic decode0_valid, decode1_valid, filter_valid;
     logic [ROB_BITS-1:0] decode0_id, decode1_id, filter_id;
     logic [15:0] decode0_raw [0:3];
-    logic [23:0] decode0_palette_rgb [0:3];
-    wire palette_write = command_valid && command_ready && command.table_write &&
-                         !command_table_number && command_table_index >= 4 &&
-                         command.data[31];
-    for (genvar p = 0; p < 4; p++) begin : palette_ports
-        sst1_palette_ram palette_ram (
-            .clk, .reset_n, .write_enable(palette_write),
-            .write_address({command.data[30:24], command_table_index[0]}),
-            .write_data(command.data[23:0]),
-            .read_enable(cache_response_valid && cache_response_ready),
-            .read_address(cache_texel[p][7:0]),
-            .read_data(decode0_palette_rgb[p])
-        );
-    end
-    logic decode0_error;
+    logic [20:0] decode0_filter;
+    logic [11:0] decode1_lod, filter_lod;
     logic [23:0] decode_rgb_comb [0:3];
     logic [7:0] decode_alpha_comb [0:3];
     logic [23:0] decode1_rgb [0:3];
     logic [7:0] decode1_alpha [0:3];
-    logic decode1_error;
-    logic [8:0] filter_weight [0:3];
+    logic [3:0][8:0] filter_weight;
     logic [19:0] filter_sum_rgb [0:2];
     logic [19:0] filter_sum_alpha;
-    logic [23:0] filtered_rgb_comb, filtered_rgb;
-    logic [7:0] filtered_alpha_comb, filtered_alpha;
-    logic filter_error;
+    logic [23:0] filtered_rgb;
+    logic [7:0] filtered_alpha;
+    logic [31:0] filter_other;
     logic [23:0] combined_rgb;
     logic [7:0] combined_alpha;
-
-    integer byte_index, ncc_texel, filter_channel, seq_texel;
-    integer reset_table, reset_index, reset_rob;
 
     initial begin
         if (ROB_DEPTH < 8 || (ROB_DEPTH & (ROB_DEPTH - 1)) != 0)
@@ -161,6 +136,10 @@ module sst1_tmu #(
         if (ROB_DEPTH > 256)
             $error("ROB_DEPTH must fit in the cache lookup ID");
     end
+
+    function automatic logic [21:0] fold(input logic [21:0] address);
+        return {address[21:14], address[13:6] ^ address[21:14], address[5:0]};
+    endfunction
 
     sst1_texture_layout layout (
         .aperture_offset(command.aperture_offset),
@@ -175,8 +154,7 @@ module sst1_tmu #(
         (command.register_address -
          (command_table_number ? 12'h354 : 12'h324)) >> 2;
 
-    assign sample_ready = !command_valid && !upload_pending && !gather_valid &&
-                          rob_count < ROB_DEPTH;
+    assign sample_ready = !command_valid && !upload_pending && !gather_valid && !rob_full;
     assign sample_fire = sample_valid && sample_ready;
     assign front_start = sample_fire;
 
@@ -188,16 +166,15 @@ module sst1_tmu #(
         .dtdx(sample.dtdx), .dsdy(sample.dsdy), .dtdy(sample.dtdy),
         .dwdx(sst1_pkg::tmu_w_parameter(sample.state, 1)),
         .dwdy(sst1_pkg::tmu_w_parameter(sample.state, 2)),
-        .texture_mode(sample.state.tmu_state[0]), .tlod(sample.state.tmu_state[1]),
+        .texture_mode(tmu_state[0]), .tlod(tmu_state[1]),
         .tex_s(front_s), .tex_t(front_t), .lod(front_lod),
         .lod_level(front_lod_level), .magnification(front_magnification),
         .clamp_to_zero(front_clamp_to_zero)
     );
 
-    assign front_output_id = front_id_pipe[FRONT_LATENCY-1];
     always_comb begin
         address_state = '0;
-        address_state.tmu_state = active_tmu_state;
+        address_state.tmu_state = tmu_state;
     end
 
     sst1_texture_address address (
@@ -209,153 +186,220 @@ module sst1_tmu #(
         .address2(address_value[2]), .address3(address_value[3])
     );
 
-    assign issue_skip = rob_valid[issue_pointer] &&
-                        rob_front_ready[issue_pointer] &&
-                        !rob_issued[issue_pointer] &&
-                        rob_address_error[issue_pointer];
-    assign issue_fire = rob_valid[issue_pointer] &&
-                        rob_front_ready[issue_pointer] &&
-                        !rob_issued[issue_pointer] &&
-                        !rob_address_error[issue_pointer] &&
-                        cache_lookup_ready;
+    // The addresses of the front end pass through a register (address_valid)
+    // into the reorder buffer.  The sample for the cache is in a register as
+    // well; the one that follows it is known a clock ahead, for the tags in
+    // block RAM: from the buffer, or the one that is just written there.
+    wire lookup_present = issue_pointer != front_pointer;
+    assign issue_advance = lookup_present && (lookup.error || cache_lookup_ready);
+    assign issue_next = issue_pointer + (ROB_BITS+1)'(issue_advance);
+    assign lookup_next = issue_next == front_pointer ? lookup_new : rob_lookup[issue_next[ROB_BITS-1:0]];
+    for (genvar p = 0; p < 4; p++) begin : lookup_addresses
+        assign next_address[p] = lookup_next.address[p];
+        assign lookup_address[p] = lookup.address[p];
+    end
 
     sst1_texture_cache cache (
         .clk, .reset_n, .memory_enable, .memory_base, .memory_size,
-        .lookup_valid(rob_valid[issue_pointer] &&
-                      rob_front_ready[issue_pointer] &&
-                      !rob_issued[issue_pointer] &&
-                      !rob_address_error[issue_pointer]),
+        .next_address,
+        .lookup_valid(lookup_present && !lookup.error),
         .lookup_ready(cache_lookup_ready),
-        .lookup_mask(rob_bilinear[issue_pointer] ? 4'hf : 4'h1),
-        .lookup_address(rob_address[issue_pointer]),
-        .lookup_id(8'(issue_pointer)),
-        .response_valid(cache_response_valid),
-        .response_ready(cache_response_ready), .response_texel(cache_texel),
+        .lookup_mask(lookup.bilinear ? 4'hf : 4'h1),
+        .lookup_address,
+        .lookup_id(8'(issue_pointer[ROB_BITS-1:0])),
+        .response_valid(cache_response_valid), .response_texel(cache_texel),
         .response_id(cache_response_id),
         .response_error(cache_response_error),
         .invalidate_valid(upload_fire),
-        .invalidate_address({upload_row[21:4], 4'd0}),
+        .invalidate_set(upload_row[13:6] ^ upload_row[21:14]),
         .mem_req_valid(cache_mem_req_valid),
         .mem_req_ready(cache_mem_req_ready), .mem_req(cache_mem_req),
         .mem_rsp_valid, .mem_rsp_ready(cache_mem_rsp_ready), .mem_rsp,
+        .initializing, .init_index,
         .idle(cache_idle), .perf_events(cache_perf_events)
     );
 
-    assign cache_response_ready = 1'b1;
-
-    always_comb begin
-        for (ncc_texel = 0; ncc_texel < 16; ncc_texel = ncc_texel + 1)
-            decode_ncc_y[ncc_texel] =
-                ncc_words[active_tmu_state[0][5]][ncc_texel >> 2]
-                         [(ncc_texel & 3)*8 +: 8];
-        for (ncc_texel = 0; ncc_texel < 4; ncc_texel = ncc_texel + 1) begin
-            decode_ncc_i[ncc_texel] =
-                ncc_words[active_tmu_state[0][5]][ncc_texel + 4][26:0];
-            decode_ncc_q[ncc_texel] =
-                ncc_words[active_tmu_state[0][5]][ncc_texel + 8][26:0];
-        end
+    // Palette and NCC tables, one copy for each neighbor, read together with
+    // the texel. Zero after a reset.
+    wire command_fire = command_valid && command_ready;
+    wire palette_entry = !command_table_number && command_table_index >= 4 && command.data[31];
+    wire [3:0] ncc_enable = initializing ? 4'hf :
+        command_fire && command.table_write && !palette_entry && command_table_index < 12 ? command.byte_enable : 4'h0;
+    wire [2:0] ncc_address = initializing ? init_index[2:0] : {command_table_number, command_table_index[1:0]};
+    wire [31:0] table_data = initializing ? 32'd0 : command.data;
+    for (genvar p = 0; p < 4; p++) begin : g_decode
+        logic [31:0] palette_word, ncc_y_word, ncc_i_word, ncc_q_word;
+        sst1_byte_ram #(.ADDRESS_BITS(8)) palette (
+            .clk, .write_enable({4{initializing || (command_fire && command.table_write && palette_entry)}}),
+            .write_address(initializing ? init_index : {command.data[30:24], command_table_index[0]}), .write_data(table_data),
+            .read_enable(1'b1), .read_address(cache_texel[p][7:0]), .read_data(palette_word)
+        );
+        sst1_byte_ram #(.ADDRESS_BITS(3)) ncc_y (
+            .clk, .write_enable(ncc_enable & {4{initializing || command_table_index[3:2] == 2'd0}}), .write_address(ncc_address), .write_data(table_data),
+            .read_enable(1'b1), .read_address({tmu_state[0][5], cache_texel[p][7:6]}), .read_data(ncc_y_word)
+        );
+        sst1_byte_ram #(.ADDRESS_BITS(3)) ncc_i (
+            .clk, .write_enable(ncc_enable & {4{initializing || command_table_index[3:2] == 2'd1}}), .write_address(ncc_address), .write_data(table_data),
+            .read_enable(1'b1), .read_address({tmu_state[0][5], cache_texel[p][3:2]}), .read_data(ncc_i_word)
+        );
+        sst1_byte_ram #(.ADDRESS_BITS(3)) ncc_q (
+            .clk, .write_enable(ncc_enable & {4{initializing || command_table_index[3:2] == 2'd2}}), .write_address(ncc_address), .write_data(table_data),
+            .read_enable(1'b1), .read_address({tmu_state[0][5], cache_texel[p][1:0]}), .read_data(ncc_q_word)
+        );
+        sst1_texel_decode decoder (
+            .raw_texel(decode0_raw[p]), .format(tmu_state[0][11:8]),
+            .ncc_y(ncc_y_word[decode0_raw[p][5:4]*8 +: 8]), .ncc_i(ncc_i_word[26:0]), .ncc_q(ncc_q_word[26:0]),
+            .palette_rgb(palette_word[23:0]),
+            .rgb(decode_rgb_comb[p]), .alpha(decode_alpha_comb[p])
+        );
     end
 
-    generate
-        genvar decoder_number;
-        for (decoder_number = 0; decoder_number < 4; decoder_number++) begin : g_decode
-            sst1_texel_decode decoder (
-                .raw_texel(decode0_raw[decoder_number]),
-                .format(active_tmu_state[0][11:8]),
-                .ncc_y(decode_ncc_y), .ncc_i(decode_ncc_i),
-                .ncc_q(decode_ncc_q),
-                .palette_rgb(decode0_palette_rgb[decoder_number]),
-                .rgb(decode_rgb_comb[decoder_number]),
-                .alpha(decode_alpha_comb[decoder_number])
-            );
-        end
-    endgenerate
+    // The weights of the four neighbors, from a table; one texel alone has
+    // the weight 256, so it passes the filter unchanged.
+    (* rom_style = "block" *) logic [35:0] weight_rom [0:511];
+    initial
+        for (int i = 0; i < 512; i++)
+            weight_rom[i] = !i[8] ? 36'd256 :
+                {9'(int'(i[3:0]) * int'(i[7:4])), 9'((16 - int'(i[3:0])) * int'(i[7:4])),
+                 9'(int'(i[3:0]) * (16 - int'(i[7:4]))), 9'((16 - int'(i[3:0])) * (16 - int'(i[7:4])))};
 
     always_comb begin
-        filter_weight[0] = 9'(5'(16 - rob_ds[decode1_id]) *
-                              5'(16 - rob_dt[decode1_id]));
-        filter_weight[1] = 9'(5'(rob_ds[decode1_id]) *
-                              5'(16 - rob_dt[decode1_id]));
-        filter_weight[2] = 9'(5'(16 - rob_ds[decode1_id]) *
-                              5'(rob_dt[decode1_id]));
-        filter_weight[3] = 9'(5'(rob_ds[decode1_id]) *
-                              5'(rob_dt[decode1_id]));
-        filtered_rgb_comb = decode1_rgb[0];
-        filtered_alpha_comb = decode1_alpha[0];
-        for (filter_channel = 0; filter_channel < 3;
-             filter_channel = filter_channel + 1)
-            filter_sum_rgb[filter_channel] = 20'd0;
-        filter_sum_alpha = 20'd0;
-        if (rob_bilinear[decode1_id]) begin
-            for (filter_channel = 0; filter_channel < 3;
-                 filter_channel = filter_channel + 1) begin
-                filter_sum_rgb[filter_channel] =
-                    decode1_rgb[0][filter_channel*8 +: 8] * filter_weight[0] +
-                    decode1_rgb[1][filter_channel*8 +: 8] * filter_weight[1] +
-                    decode1_rgb[2][filter_channel*8 +: 8] * filter_weight[2] +
-                    decode1_rgb[3][filter_channel*8 +: 8] * filter_weight[3];
-                filtered_rgb_comb[filter_channel*8 +: 8] =
-                    filter_sum_rgb[filter_channel][15:8];
-            end
-            filter_sum_alpha = decode1_alpha[0] * filter_weight[0] +
-                               decode1_alpha[1] * filter_weight[1] +
-                               decode1_alpha[2] * filter_weight[2] +
-                               decode1_alpha[3] * filter_weight[3];
-            filtered_alpha_comb = filter_sum_alpha[15:8];
-        end
+        for (int channel = 0; channel < 3; channel++)
+            filter_sum_rgb[channel] =
+                decode1_rgb[0][channel*8 +: 8] * filter_weight[0] +
+                decode1_rgb[1][channel*8 +: 8] * filter_weight[1] +
+                decode1_rgb[2][channel*8 +: 8] * filter_weight[2] +
+                decode1_rgb[3][channel*8 +: 8] * filter_weight[3];
+        filter_sum_alpha = decode1_alpha[0] * filter_weight[0] +
+                           decode1_alpha[1] * filter_weight[1] +
+                           decode1_alpha[2] * filter_weight[2] +
+                           decode1_alpha[3] * filter_weight[3];
     end
 
     sst1_texture_combine combine (
         .local_rgb(filtered_rgb), .local_alpha(filtered_alpha),
-        .other_rgb(rob_other_rgb[filter_id]),
-        .other_alpha(rob_other_alpha[filter_id]),
-        .lod(rob_lod[filter_id]),
-        .texture_mode(active_tmu_state[0]),
-        .tdetail(active_tmu_state[2]),
+        .other_rgb(filter_other[31:8]), .other_alpha(filter_other[7:0]),
+        .lod(filter_lod),
+        .texture_mode(tmu_state[0]),
+        .tdetail(tmu_state[2]),
         .result_rgb(combined_rgb), .result_alpha(combined_alpha)
     );
 
-    assign result_valid = rob_valid[retire_pointer] && rob_done[retire_pointer];
-    assign result = rob_result[retire_pointer];
+    // An entry without memory behind it is ready, and black, as soon as it has its address
+    wire retire_error = rob_error[retire_pointer[ROB_BITS-1:0]];
+    assign result_valid = retire_pointer != front_pointer &&
+        (retire_error || (retire_pointer != issue_pointer &&
+                          rob_finished[retire_pointer[ROB_BITS-1:0]] != rob_sent[retire_pointer[ROB_BITS-1:0]]));
+    always_comb begin
+        result = '0;                                 // (nobody looks at the lod)
+        result.error = retire_error;
+        if (!retire_error)
+            {result.rgb, result.alpha} = rob_result[retire_pointer[ROB_BITS-1:0]];
+    end
     assign retire_fire = result_valid && result_ready;
 
-    assign command_ready = rob_count == 0 && !front_busy && !address_valid &&
-                           !upload_pending && cache_idle;
+    assign command_ready = rob_empty && !upload_pending && cache_idle;
     assign upload_fire = upload_pending && mem_req_valid && mem_req_ready;
     assign idle = command_ready && !gather_valid;
     always_comb begin
         perf_events = '0;
         perf_events.sample_accept = sample_fire;
         perf_events.result_retire = retire_fire;
-        perf_events.rob_occupancy = 7'(rob_count);
+        perf_events.rob_occupancy = 7'(allocate_pointer - retire_pointer);
         perf_events.cache = cache_perf_events;
     end
 
     always_comb begin
         mem_req_valid = upload_pending || cache_mem_req_valid;
-        mem_req = '0;
-        mem_req.beats = 8'd1;
-        mem_req.order_class = SST1_ORDER_SOURCE;
+        mem_req = cache_mem_req;
+        mem_req.wdata = upload_data;                 // (only looked at in a write)
+        mem_req.wstrb = upload_enable;
         if (upload_pending) begin
             mem_req.addr = memory_base + {17'd0, upload_row, 4'd0};
-            mem_req.wdata = upload_data;
-            mem_req.wstrb = upload_enable;
+            mem_req.beats = 8'd1;
+            mem_req.order_class = SST1_ORDER_SOURCE;
             mem_req.tag = 8'h80;
             mem_req.source = SST1_MEM_TEX_UPLOAD;
             mem_req.write = 1'b1;
-        end else
-            mem_req = cache_mem_req;
+        end
         cache_mem_req_ready = mem_req_ready && !upload_pending;
         mem_rsp_ready = cache_mem_rsp_ready;
+    end
+
+    // ---- tables and pipeline registers: no reset ----
+    always_ff @(posedge clk) begin
+        if (sample_fire)
+            rob_other[allocate_pointer[ROB_BITS-1:0]] <= {sample.other_rgb, sample.other_alpha};
+
+        if (front_done) begin
+            address_filter <= {address_bilinear, address_dt, address_ds, front_lod};
+            lookup_new.bilinear <= address_bilinear;
+            lookup_new.error <= !memory_enable ||
+                                address_value[0] + 2 > memory_size;
+            for (int texel = 0; texel < 4; texel++)
+                lookup_new.address[texel] <= fold(address_value[texel]);
+        end
+        if (address_valid) begin
+            rob_lookup[front_pointer[ROB_BITS-1:0]] <= lookup_new;
+            rob_error[front_pointer[ROB_BITS-1:0]] <= lookup_new.error;
+            rob_filter[front_pointer[ROB_BITS-1:0]] <= address_filter;
+        end
+        lookup <= lookup_next;
+        if (issue_advance)
+            rob_sent[issue_pointer[ROB_BITS-1:0]] <= rob_finished[issue_pointer[ROB_BITS-1:0]];
+
+        // texel and filter parameters; decoded texel and weights; filtered
+        // color, with the FBI's color for the combine unit
+        decode0_id <= cache_response_id[ROB_BITS-1:0];
+        decode0_raw <= cache_texel;
+        decode0_filter <= rob_filter[cache_response_id[ROB_BITS-1:0]];
+        decode1_id <= decode0_id;
+        decode1_rgb <= decode_rgb_comb;
+        decode1_alpha <= decode_alpha_comb;
+        decode1_lod <= decode0_filter[11:0];
+        filter_weight <= weight_rom[decode0_filter[20:12]];
+        filter_id <= decode1_id;
+        filter_lod <= decode1_lod;
+        filter_other <= rob_other[decode1_id];
+        filtered_rgb <= {filter_sum_rgb[2][15:8], filter_sum_rgb[1][15:8], filter_sum_rgb[0][15:8]};
+        filtered_alpha <= filter_sum_alpha[15:8];
+        if (filter_valid) begin
+            rob_result[filter_id] <= {combined_rgb, combined_alpha};
+            rob_finished[filter_id] <= !rob_sent[filter_id];
+        end
+    end
+
+    // ---- a texture write goes into its row, wherever it begins ----
+    logic [15:0] word_enable;
+    logic [31:0] word;
+    wire same_row = gather_valid && gather_row == layout_offset[22:4];
+    wire texel_write = command_fire && !command.table_write && layout_valid &&
+                       memory_enable && layout_offset + 4 <= memory_size;
+    always_comb begin
+        word_enable = 16'(layout_enable) << layout_offset[3:0];
+        for (int b = 0; b < 4; b++)
+            word[8*b +: 8] = layout_data[8*2'(b - int'(layout_offset[1:0])) +: 8];
+    end
+    always_ff @(posedge clk) begin
+        if (texel_write) begin
+            gather_row <= layout_offset[22:4];
+            for (int b = 0; b < 16; b++)
+                if (word_enable[b])
+                    gather_data[8*b +: 8] <= word[8*(b & 3) +: 8];
+        end
+        if (!upload_pending) begin                   // (what has to go out stays here from the clock in which upload_pending rises)
+            upload_row <= gather_row;
+            upload_data <= gather_data;
+            upload_enable <= gather_enable;
+        end
     end
 
     always_ff @(posedge clk) begin
         if (!reset_n) begin
             allocate_pointer <= '0;
+            front_pointer <= '0;
             issue_pointer <= '0;
             retire_pointer <= '0;
-            rob_count <= '0;
-            active_tmu_state <= '0;
             upload_pending <= 1'b0;
             gather_valid <= 1'b0;
             gather_enable <= '0;
@@ -364,210 +408,36 @@ module sst1_tmu #(
             decode1_valid <= 1'b0;
             filter_valid <= 1'b0;
             address_valid <= 1'b0;
-            for (reset_rob = 0; reset_rob < ROB_DEPTH; reset_rob = reset_rob + 1) begin
-                rob_valid[reset_rob] <= 1'b0;
-                rob_front_ready[reset_rob] <= 1'b0;
-                rob_issued[reset_rob] <= 1'b0;
-                rob_done[reset_rob] <= 1'b0;
-                rob_address_error[reset_rob] <= 1'b0;
-                rob_result[reset_rob] <= '0;
-            end
-            for (reset_table = 0; reset_table < 2; reset_table = reset_table + 1)
-                for (reset_index = 0; reset_index < 12; reset_index = reset_index + 1)
-                    ncc_words[reset_table][reset_index] <= '0;
-            for (reset_index = 0; reset_index < FRONT_LATENCY; reset_index = reset_index + 1)
-                front_id_pipe[reset_index] <= '0;
         end else begin
-            case ({sample_fire, retire_fire})
-                2'b10: rob_count <= rob_count + 1'b1;
-                2'b01: rob_count <= rob_count - 1'b1;
-                default: rob_count <= rob_count;
-            endcase
-
-            for (reset_index = FRONT_LATENCY - 1; reset_index > 0; reset_index = reset_index - 1)
-                front_id_pipe[reset_index] <= front_id_pipe[reset_index - 1];
-            if (sample_fire)
-                front_id_pipe[0] <= allocate_pointer;
-
-            if (sample_fire) begin
-                rob_valid[allocate_pointer] <= 1'b1;
-                rob_front_ready[allocate_pointer] <= 1'b0;
-                rob_issued[allocate_pointer] <= 1'b0;
-                rob_done[allocate_pointer] <= 1'b0;
-                rob_address_error[allocate_pointer] <= 1'b0;
-                active_tmu_state <= sample.state.tmu_state;
-                rob_other_rgb[allocate_pointer] <= sample.other_rgb;
-                rob_other_alpha[allocate_pointer] <= sample.other_alpha;
-                allocate_pointer <= allocate_pointer + 1'b1;
-            end
-
-            // Register the address-generator result before its dynamically
-            // selected ROB write.  Without this boundary, LOD selection and
-            // all four address calculations fed both the 64-way write decode
-            // and the error-result enable in one cycle.  This stage changes
-            // latency only; one completed address set can still enter the ROB
-            // every clock.
+            allocate_pointer <= allocate_pointer + (ROB_BITS+1)'(sample_fire);
+            front_pointer <= front_pointer + (ROB_BITS+1)'(address_valid);
+            issue_pointer <= issue_next;
+            retire_pointer <= retire_pointer + (ROB_BITS+1)'(retire_fire);
             address_valid <= front_done;
-            if (front_done) begin
-                address_id <= front_output_id;
-                address_lod <= front_lod;
-                address_ds_reg <= address_ds;
-                address_dt_reg <= address_dt;
-                address_bilinear_reg <= address_bilinear;
-                address_error <= !memory_enable ||
-                                 address_value[0] + 2 > memory_size;
-                for (seq_texel = 0; seq_texel < 4; seq_texel = seq_texel + 1)
-                    address_value_reg[seq_texel] <= address_value[seq_texel];
-            end
-
-            if (address_valid) begin
-                rob_front_ready[address_id] <= 1'b1;
-                rob_lod[address_id] <= address_lod;
-                rob_ds[address_id] <= address_ds_reg;
-                rob_dt[address_id] <= address_dt_reg;
-                rob_bilinear[address_id] <= address_bilinear_reg;
-                for (seq_texel = 0; seq_texel < 4; seq_texel = seq_texel + 1)
-                    rob_address[address_id][seq_texel] <= address_value_reg[seq_texel];
-                if (address_error) begin
-                    rob_address_error[address_id] <= 1'b1;
-                    rob_done[address_id] <= 1'b1;
-                    rob_result[address_id] <= '0;
-                    rob_result[address_id].lod <= address_lod;
-                    rob_result[address_id].error <= 1'b1;
-                end
-            end
-
-            if (issue_fire || issue_skip) begin
-                rob_issued[issue_pointer] <= 1'b1;
-                issue_pointer <= issue_pointer + 1'b1;
-            end
-
-            decode0_valid <= cache_response_valid && cache_response_ready;
-            if (cache_response_valid && cache_response_ready) begin
-                decode0_id <= cache_response_id[ROB_BITS-1:0];
-                decode0_error <= cache_response_error;
-                for (seq_texel = 0; seq_texel < 4; seq_texel = seq_texel + 1) begin
-                    decode0_raw[seq_texel] <= cache_texel[seq_texel];
-                end
-            end
-
+            decode0_valid <= cache_response_valid;
             decode1_valid <= decode0_valid;
-            if (decode0_valid) begin
-                decode1_id <= decode0_id;
-                decode1_error <= decode0_error;
-                for (seq_texel = 0; seq_texel < 4; seq_texel = seq_texel + 1) begin
-                    decode1_rgb[seq_texel] <= decode_rgb_comb[seq_texel];
-                    decode1_alpha[seq_texel] <= decode_alpha_comb[seq_texel];
-                end
-            end
-
             filter_valid <= decode1_valid;
-            if (decode1_valid) begin
-                filter_id <= decode1_id;
-                filter_error <= decode1_error;
-                filtered_rgb <= filtered_rgb_comb;
-                filtered_alpha <= filtered_alpha_comb;
-            end
-
-            if (filter_valid) begin
-                rob_done[filter_id] <= 1'b1;
-                rob_result[filter_id].rgb <= combined_rgb;
-                rob_result[filter_id].alpha <= combined_alpha;
-                rob_result[filter_id].lod <= rob_lod[filter_id];
-                rob_result[filter_id].error <= filter_error;
-            end
-
-            if (retire_fire) begin
-                rob_valid[retire_pointer] <= 1'b0;
-                rob_front_ready[retire_pointer] <= 1'b0;
-                rob_issued[retire_pointer] <= 1'b0;
-                rob_done[retire_pointer] <= 1'b0;
-                retire_pointer <= retire_pointer + 1'b1;
-            end
 
             if (upload_fire)
                 upload_pending <= 1'b0;
 
             // (no command this clock: out when full, for a sample, or idle)
-            if (gather_valid && !upload_pending && !(command_valid && command_ready)) begin
+            if (gather_valid && !upload_pending && !command_fire) begin
                 gather_idle <= gather_idle + 1'b1;
                 if (&gather_enable || sample_valid || &gather_idle) begin
-                    upload_row <= gather_row;
-                    upload_data <= gather_data;
-                    upload_enable <= gather_enable;
                     upload_pending <= 1'b1;
                     gather_valid <= 1'b0;
                     gather_enable <= '0;
                 end
             end
-
-            if (command_valid && command_ready) begin
-                if (command.table_write) begin
-                    if (!command_table_number && command_table_index >= 4 &&
-                        command.data[31]) begin
-                        // Palette RAM write is handled by the replicated ports.
-                    end else if (command_table_index < 12) begin
-                        for (byte_index = 0; byte_index < 4; byte_index = byte_index + 1)
-                            if (command.byte_enable[byte_index])
-                                ncc_words[command_table_number][command_table_index]
-                                         [byte_index*8 +: 8] <=
-                                    command.data[byte_index*8 +: 8];
-                    end
-                end else if (layout_valid && memory_enable &&
-                             layout_offset + 4 <= memory_size) begin
-                    // Into the row; another row sends this one on first
-                    logic [127:0] word;
-                    logic [15:0] word_enable;
-                    logic same_row;
-                    word = 128'(layout_data) << (layout_offset[3:0] * 8);
-                    word_enable = 16'(layout_enable) << layout_offset[3:0];
-                    same_row = gather_valid && gather_row == layout_offset[22:4];
-                    if (gather_valid && !same_row) begin
-                        upload_row <= gather_row;
-                        upload_data <= gather_data;
-                        upload_enable <= gather_enable;
-                        upload_pending <= 1'b1;
-                    end
-                    gather_valid <= 1'b1;
-                    gather_row <= layout_offset[22:4];
-                    gather_idle <= '0;
-                    gather_enable <= (same_row ? gather_enable : 16'd0) | word_enable;
-                    for (int b = 0; b < 16; b++)
-                        if (word_enable[b])
-                            gather_data[8 * b +: 8] <= word[8 * b +: 8];
-                end
+            if (texel_write) begin
+                // Another row sends this one on first
+                if (gather_valid && !same_row)
+                    upload_pending <= 1'b1;
+                gather_valid <= 1'b1;
+                gather_idle <= '0;
+                gather_enable <= (same_row ? gather_enable : 16'd0) | word_enable;
             end
         end
     end
-endmodule
-
-// One synchronous read per bilinear neighbor, preserving decode0 latency.
-// Reset only validity, not RAM data, so this infers block RAM. Same-address
-// read/write returns the old value (including zero before the first write).
-module sst1_palette_ram (
-    input logic clk, reset_n, write_enable, read_enable,
-    input logic [7:0] write_address, read_address,
-    input logic [23:0] write_data,
-    output wire [23:0] read_data
-);
-    (* ram_style = "block" *) logic [23:0] data [0:255];
-    logic [255:0] valid;
-    logic [23:0] read_raw;
-    logic read_valid;
-    always_ff @(posedge clk) begin
-        if (reset_n && write_enable)
-            data[write_address] <= write_data;
-        if (read_enable)
-            read_raw <= data[read_address];
-    end
-    always_ff @(posedge clk) begin
-        if (!reset_n) begin
-            valid <= '0;
-            read_valid <= 1'b0;
-        end else begin
-            if (write_enable) valid[write_address] <= 1'b1;
-            if (read_enable) read_valid <= valid[read_address];
-        end
-    end
-    assign read_data = read_valid ? read_raw : 24'd0;
 endmodule

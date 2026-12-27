@@ -149,10 +149,9 @@ package sst1_pkg;
         logic [31:0] za_color;
         logic [31:0] chroma_key;
         logic [31:0] stipple;
-        logic [31:0] stipple_generation;
+        logic stipple_fresh;                // (ku5p-x86) written since the engine has taken its last command
         logic [31:0] color0;
         logic [31:0] color1;
-        logic [31:0][31:0] fog_table;
         logic [31:0] fbi_init1;
         logic [31:0] fbi_init2;
         logic [31:0] video_dimensions;

@@ -8,6 +8,8 @@
 //   tb_voodoo_bench random <seed> <n>             n random operations: states, triangles of all kinds, fills, writes of the frame buffer and of textures; only checksums (two versions must agree)
 //   tb_voodoo_bench trace <file.vdt> <textures> <out | -> [think] [frames]   a recorded command stream of a game (.build/lab/voodoo/trace): each frame <out>_<n>.ppm and .raw, checksums;
 //                                                think 0: the chip alone, idle between the frames; think > 0: the CPU needs that many clocks of the bus between two writes, the frames follow each other as in the game
+// VDHASH=1 (environment): also a checksum of what is on the pins of the card and of what its engine does in every single clock: equal = the same, clock by clock (from the first idle clock on).
+// VDRAND=<n>: registers and memories without a reset start with random contents (built with --x-initial unique).
 // Printed: clocks of the chip by what its engine did. The checksum of the frame buffer has to stay the same when only the speed changes.
 // ============================================================================
 #include <cstdint>
@@ -26,11 +28,14 @@ static uint32_t rnd() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (u
 static uint32_t jit() { static uint32_t x = 2463534242u; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x >> 8; }                 // (the memory has its own: the operations must not depend on the timing)
 struct W { uint32_t a, v; uint8_t be; }; static std::deque<W> q;
 static void wr(uint32_t a, uint32_t v, uint8_t be = 15) { q.push_back({a, v, be}); }
+static uint64_t hv = 0xcbf29ce484222325ull; static const bool hon = getenv("VDHASH") != nullptr;
+static inline void mix(uint64_t v) { hv = (hv ^ v) * 0x100000001b3ull; hv ^= hv >> 29; }
 // ---- what the engine does ----
 static const char* SN[] = {"idle", "lfb_write", "lfb_read_req", "lfb_read_wait", "lfb_read_rsp", "lfb_pipe", "fill", "tri_setup", "test", "prefetch", "evaluate", "pipe_wait", "write_color", "write_aux", "finish", "stream", "drain", "write_drain"};
 struct Stat { uint64_t st[32] = {}, held = 0, pix = 0, out = 0, tri = 0, retire = 0, pass = 0, full = 0, s_tex = 0, s_col = 0, s_aux = 0, s_pipe = 0, w_tex = 0, w_col = 0, w_aux = 0, idle_cmd = 0, idle_empty = 0, idle_tex = 0, idle_swap = 0, clocks = 0, rd = 0, wrn = 0; } S;
 static FILE* texlog = nullptr;                                                     // VDTEX=<file>: every texture sample, 8 words of 16 bits: base (2), x0, x1, y0, y1, width, format
 static void probe() {
+  if (hon) mix((uint64_t)d->p_state | (uint64_t)d->p_issue << 5 | (uint64_t)d->p_disp << 6 | (uint64_t)d->p_retire << 7 | (uint64_t)d->p_pass << 8 | (uint64_t)d->p_tex_r << 9 | (uint64_t)d->p_col_r << 10 | (uint64_t)d->p_aux_r << 11 | (uint64_t)d->p_busy << 12 | (uint64_t)d->p_tcmd << 13 | (uint64_t)d->p_trow << 14 | (uint64_t)d->p_cmd << 15 | (uint64_t)d->p_pend << 16 | (uint64_t)d->p_join << 24);
   if (texlog && d->p_tx) { uint16_t w[8] = {(uint16_t)d->p_tx_base, (uint16_t)(d->p_tx_base >> 16), d->p_tx_x0, d->p_tx_x1, d->p_tx_y0, d->p_tx_y1, d->p_tx_w, d->p_tx_f}; fwrite(w, 2, 8, texlog); }
   S.clocks++; int s = d->p_state; S.st[s]++; S.tri += d->p_tri; S.retire += d->p_retire; S.pass += d->p_pass;
   if (s == 0) { if (d->p_swap) S.idle_swap++; else if (d->p_cmd) S.idle_cmd++; else if (d->p_tcmd) S.idle_tex++; else if (d->p_fifo_e) S.idle_empty++; }
@@ -53,6 +58,7 @@ static void report(const char* n) {
 struct R { uint8_t b[32]; uint64_t at; }; static std::deque<R> rq; static int busy = 0;
 static void ui_edge() {
   bool take = d->g_valid && d->g_ready; uint32_t a = (uint32_t)d->g_addr * 32 - BASE; bool w = d->g_wr; uint8_t b[32]; uint32_t be = d->g_be; memcpy(b, &d->g_data[0], 32); if (take && a >= SIZE) { printf("address outside of the card: %x\n", a); exit(1); }
+  if (hon) { mix((uint64_t)d->g_valid | (uint64_t)d->g_ready << 1); if (d->g_valid) { mix((uint64_t)a << 8 | w); if (w) { mix(be); for (int i = 0; i < 32; i++) if (be >> i & 1) mix((uint64_t)i << 8 | b[i]); } } }
   d->ui_clk = 1; d->eval(); n_ui++;
   if (take) { if (w) { for (int i = 0; i < 32; i++) if (be >> i & 1) mem[a + i] = b[i]; busy = 2; S.wrn++; } else { R r; memcpy(r.b, &mem[a], 32); r.at = n_ui + 29 + jit() % 7; if (!rq.empty() && r.at <= rq.back().at) r.at = rq.back().at + 1; rq.push_back(r); busy = 1; S.rd++; } }
   else if (busy) busy--;
@@ -63,6 +69,8 @@ static void ui_edge() {
 static bool can_post = false; static bool rd_on = false, rd_done = false; static uint32_t rd_a, rd_v; static uint64_t n_bus = 0; static int gap = 0, think = 0;
 static bool pv = false; static int pgap = 0;                                                                  // (the CPU's store queue: a write a clock while there is room)
 static void clk_edge() {
+  if (hon) { mix((uint64_t)d->done | (uint64_t)d->post_rdy << 1 | (uint64_t)d->video_active << 2 | (uint64_t)d->ce << 3); if (d->done && d->req && !d->we) mix(d->rdata); static int lines = 0; static bool was = false; if (d->ce) { if (d->hs && !was) lines++; was = d->hs; }   // (the first line of all has not been read from memory)
+    if (d->ce) mix((uint64_t)(lines > 1 && !d->blank ? d->rgb : 0) | (uint64_t)d->hs << 24 | (uint64_t)d->vs << 25 | (uint64_t)d->blank << 26); }
   if (can_post) { bool rdy = d->post_rdy; d->clk = 1; d->eval(); n_c++; d->post_v = 0; bool dn = d->done && d->req; if (dn) { d->req = 0; rd_done = true; rd_v = d->rdata; }
     if (pgap) pgap--; else if (!q.empty()) { if (rdy) { d->post_v = 1; d->post_addr = (q.front().a & 0xFFFFFC) >> 2; d->post_wdata = q.front().v; d->post_be = q.front().be; q.pop_front(); n_bus++; pgap = think; } }
     else if (rd_on && !rd_done && !d->req) { d->req = 1; d->we = 0; d->be = 15; d->mem_addr = 0xE4000000u + rd_a; }
@@ -86,8 +94,9 @@ static uint32_t crc(uint32_t a, uint32_t n) { uint32_t c = 0x811C9DC5; for (uint
 static void ppm(const std::string& f, uint32_t base, int w, int h, int stride) { FILE* o = fopen(f.c_str(), "wb"); fprintf(o, "P6\n%d %d\n255\n", w, h); for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { uint16_t p; memcpy(&p, &mem[base + y * stride + x * 2], 2); fputc((p >> 11) * 255 / 31, o); fputc((p >> 5 & 63) * 255 / 63, o); fputc((p & 31) * 255 / 31, o); } fclose(o); }
 static void cfg(int a, int v) { while (d->clk) step(); d->cfg_a = a; d->cfg_wdata = v; d->cfg_wr = 1; run_c(1); while (d->clk) step(); d->cfg_wr = 0; run_c(1); }
 static void begin() {
-  d = new D; for (auto& b : mem) b = 0; d->rst = 1; d->ui_rst = 1; d->eval(); run_c(60); d->ui_rst = 0; run_c(40); d->rst = 0; run_c(400); cfg(0x13, 0xE4); cfg(0x04, 2); cfg(0x40, 1); run_c(100); can_post = d->post_rdy && !getenv("VDNOPOST");
-  wr(0x20c, (480u << 16) | 639); wr(0x214, 0x0a0); wr(0x218, 150u << 11); wr(0x118, 640); wr(0x11c, 480); drain();
+  d = new D; for (auto& b : mem) b = 0; d->clk = d->gclk = d->ui_clk = 0; d->cfg_wr = 0; d->cfg_a = d->cfg_wdata = 0; d->req = d->we = 0; d->be = 0; d->mem_addr = d->wdata = 0; d->post_v = 0; d->post_addr = d->post_wdata = 0; d->post_be = 0; d->g_ready = d->gd_valid = 0; memset(&d->gd_data[0], 0, 32);
+  d->rst = 1; d->ui_rst = 1; d->eval(); run_c(60); d->ui_rst = 0; run_c(40); d->rst = 0; run_c(400); cfg(0x13, 0xE4); cfg(0x04, 2); cfg(0x40, 1); run_c(100); can_post = d->post_rdy && !getenv("VDNOPOST");
+  wr(0x20c, (480u << 16) | 639); wr(0x214, 0x0a0); wr(0x218, 150u << 11); wr(0x118, 640); wr(0x11c, 480); drain(); hv = 0xcbf29ce484222325ull;
 }
 // ---- scenes ----
 static void par(float ax, float ay, float bx, float by, float cx, float cy, int32_t s0, int32_t t0, int32_t dsdx, int32_t dtdy) {
@@ -213,6 +222,7 @@ static int mesh(int nets) {
   printf("%s: %d of %d nets of triangles wrong; pixels drawn more than once %ld, left out %ld, outside %ld\n", bad ? "FAIL" : "PASS", bad, nets, doubles, holes, outside); return bad != 0;
 }
 int main(int argc, char** argv) {
+  struct End { ~End() { if (d) d->final(); if (hon) printf("every clock: %016llx (%llu clocks of the chip)\n", (unsigned long long)hv, (unsigned long long)n_g); } } end; if (getenv("VDRAND")) { Verilated::randReset(2); Verilated::randSeed(atoi(getenv("VDRAND"))); }
   std::string m = argc > 1 ? argv[1] : "", F = argc > 5 ? argv[5] : "tz"; if (m == "") { printf("see the head of tb_voodoo_bench.cpp\n"); return 2; } begin();
   if (m == "order") return order(); if (m == "mesh") return mesh(argc > 2 ? atoi(argv[2]) : 40);
   if (m == "fill") { wr(0x110, 0x600 | 0x4000); wr(0x130, 0x1234); wr(0x148, 0x00FF00); S = Stat(); wr(0x124, 0); drain(); report("fast fill"); }

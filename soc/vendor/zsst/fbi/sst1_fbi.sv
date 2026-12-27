@@ -46,12 +46,17 @@ module sst1_fbi #(
     output logic [31:0]                     afunc_fail,
     output logic [31:0]                     pixels_out,
     output logic [31:0]                     current_stipple,
-    output logic [31:0]                     current_stipple_generation,
+    output logic                            state_taken,            // a command has been taken
+    input  logic                            register_write_valid,   // every write of a register (for the fog table)
+    input  logic [11:0]                     register_write_address,
+    input  logic [31:0]                     register_write_data,
+    input  logic [3:0]                      register_write_be,
     output logic [31:0]                     last_alpha,
     output logic [31:0]                     last_w,
     output sst1_pkg::sst1_fbi_perf_events_t perf_events
 );
     import sst1_pkg::*;
+    import sst1_regs_pkg::ZSST1_REG_FOGTABLE00;
 
     typedef enum logic [4:0] {
         ST_IDLE,
@@ -75,25 +80,43 @@ module sst1_fbi #(
     } state_t;
 
     state_t state;
-    sst1_render_state_t work;
+    // (ku5p-x86) The registers as they are now, and as they were when the command at work was given. The front end writes those of the first group in the block
+    // below only while nothing is under way (zsst1_reg_sync), so there is no copy of them; the parameters of a triangle do not matter to a pixel of the host.
+    sst1_render_state_t now, taken, work;
+    assign now = lfb.state;
+    always_comb begin
+        work = now;                                  // fbzMode, lfbMode, clip, colors, chroma key, stipple
+        work.triangle_parameters = taken.triangle_parameters;
+        work.stw_high = taken.stw_high;
+        work.stw_extended = taken.stw_extended;
+        work.tmu_w = taken.tmu_w;
+        work.tmu_w_high = taken.tmu_w_high;
+        work.tmu_w_extended = taken.tmu_w_extended;
+        work.tmu_state = taken.tmu_state;
+        work.fbz_color_path = taken.fbz_color_path;
+        work.fog_mode = taken.fog_mode;
+        work.alpha_mode = taken.alpha_mode;
+        work.fbi_init1 = taken.fbi_init1;
+        work.fbi_init2 = taken.fbi_init2;
+        work.video_dimensions = taken.video_dimensions;
+    end
     logic [2:0] lfb_step;
-    logic [1:0] lfb_write_color;
-    logic [1:0] lfb_write_aux;
-    logic [15:0] lfb_color [0:1];
-    logic [15:0] lfb_aux [0:1];
-    logic [23:0] lfb_pipeline_rgb [0:1];
-    logic [7:0] lfb_pipeline_alpha [0:1];
-    logic [15:0] lfb_pipeline_depth [0:1];
-    logic [1:0] lfb_pipeline_valid;
+    // A write of the host: its word after the swaps, one or two pixels; lfb_step[0] says which one is at work
+    logic [31:0] lfb_word;
+    logic [3:0] lfb_enable;
+    logic [15:0] lfb_half, lfb_565_value;
+    logic [23:0] lfb_rgb;
+    logic [7:0] lfb_alpha;
+    logic [15:0] lfb_depth, lfb_aux_value;
+    logic lfb_one_pixel, lfb_pixel_valid, lfb_color_valid, lfb_aux_valid;
     logic [9:0] lfb_pixel_x;
     logic [9:0] lfb_pixel_y;
     logic pixel_source_lfb;
     logic pixel_input_ready;
     logic pixel_output_valid;
-    logic [23:0] lfb_color_address;
-    logic [23:0] lfb_aux_address;
-    logic [23:0] lfb_read_address;
-    logic [3:0] lfb_read_lane;
+    // Color and depth of a pixel are at the same place of their buffers, which begin at multiples of 4 KB: only the upper halves of the addresses differ
+    logic [11:0] lfb_place_low, lfb_color_high, lfb_aux_high;
+    logic [23:0] lfb_color_address, lfb_aux_address;
 
     logic signed [16:0] ax, ay;
     logic signed [16:0] raster_x, raster_y;
@@ -104,7 +127,6 @@ module sst1_fbi #(
     logic [15:0] destination_color;
     logic [15:0] destination_aux;
     logic [31:0] stipple_value;
-    logic [31:0] observed_stipple_generation;
     logic stipple_candidate;
     logic pixel_stipple_latched;
     logic pixel_accepted;
@@ -115,8 +137,6 @@ module sst1_fbi #(
     logic pixel_aux_write;
     logic [15:0] pixel_color_value;
     logic [15:0] pixel_aux_value;
-    logic [23:0] triangle_color_address;
-    logic [23:0] triangle_aux_address;
     logic triangle_aux_request_pending;
     logic triangle_aux_done;
     logic triangle_color_request_pending;
@@ -137,9 +157,7 @@ module sst1_fbi #(
     logic [23:0] draw_base;
 
     logic [23:0] active_write_address;
-    logic [15:0] active_write_data;
     logic active_write_valid;
-    logic request_in_range;
     logic request_fire;
     logic read_request_valid;
     sst1_mem_req_t read_request;
@@ -150,17 +168,18 @@ module sst1_fbi #(
     logic [23:0] aux_combiner_update_address;
     logic [15:0] color_combiner_update_data;
     logic [15:0] aux_combiner_update_data;
+    logic color_drain_index, aux_drain_index;
+    logic [23:4] color_drain_line, aux_drain_line;
+    logic [7:0] color_drain_strobe, aux_drain_strobe;
+    logic [1:0][127:0] color_line_data, aux_line_data;
     logic active_write_aux;
     logic write_flush_valid;
     logic write_combiner_idle;
     logic color_write_idle, aux_write_idle;
     logic color_mem_req_valid, color_mem_req_ready;
     logic aux_mem_req_valid, aux_mem_req_ready;
-    sst1_mem_req_t color_mem_req, aux_mem_req;
     logic [23:0] color_probe_address, aux_probe_address;
-    logic [1:0] write_probe_hit;
-    logic [15:0] write_probe_data;
-    logic [1:0] color_probe_hit, aux_probe_hit;
+    logic color_probe_hit, aux_probe_hit;
     logic [15:0] color_probe_data, aux_probe_data;
     logic color_span_valid, aux_span_valid;
     logic [23:4] color_span_line, aux_span_line;
@@ -168,6 +187,8 @@ module sst1_fbi #(
     logic color_span_hit, aux_span_hit;
     logic color_value_ready, aux_value_ready;
     logic [15:0] cached_color_value, cached_aux_value;
+    logic [31:0] response_word;
+    logic [15:0] response_half;
     logic need_color_read, need_aux_read;
 
     logic fb_color_lookup_valid, fb_color_lookup_ready;
@@ -193,9 +214,8 @@ module sst1_fbi #(
         MEM_ARB_COLOR_READ,
         MEM_ARB_LEGACY_READ
     } mem_arb_source_t;
-    mem_arb_source_t mem_arb_select, mem_hold_source;
+    mem_arb_source_t mem_arb_select, mem_hold_source, mem_source;
     logic mem_arb_select_valid, mem_hold_valid;
-    sst1_mem_req_t mem_arb_request, mem_hold_request;
     logic legacy_mem_req_ready, legacy_mem_rsp_ready;
 
     // Sixty-four entries cover the measured ~28-cycle DDR latency plus
@@ -211,14 +231,16 @@ module sst1_fbi #(
     logic stream_stipple;
     logic [23:0] stream_iter_rgb;
     logic [7:0] stream_iter_alpha;
-    logic signed [47:0] stream_iter_z;
+    logic [15:0] stream_iter_z;                      // as depth
     logic signed [63:0] stream_iter_w;
+    logic [15:0] stream_w_depth;
     logic signed [63:0] stream_iter_tw;
     logic signed [63:0] stream_iter_s, stream_iter_t;
-    logic [23:0] stream_color_address;
-    logic [23:0] stream_address_pipe [0:5];
-    logic [23:0] stream_aux_address;
-    logic [23:0] stream_aux_address_pipe [0:5];
+    typedef struct packed { logic [11:0] aux_high, color_high, low; } place_t;      // see lfb_place_low
+    place_t stream_place, join_place, retire_place;
+    (* ram_style = "distributed" *) logic [35:0] stream_places [0:STREAM_FIFO_DEPTH-1];  // of the pixels under way, up to their retirement
+    logic [23:0] stream_place_next;
+    logic [23:0] stream_color_address, stream_aux_address;
     logic [5:0] stream_address_valid;
     logic [STREAM_FIFO_BITS-1:0] stream_fifo_head, stream_fifo_tail;
     logic [STREAM_FIFO_BITS:0] stream_fifo_count, stream_pending_count;
@@ -228,37 +250,33 @@ module sst1_fbi #(
     logic stream_fifo_alpha_failed [0:STREAM_FIFO_DEPTH-1];
     logic stream_fifo_color_write [0:STREAM_FIFO_DEPTH-1];
     logic [15:0] stream_fifo_color_value [0:STREAM_FIFO_DEPTH-1];
-    logic [23:0] stream_fifo_address [0:STREAM_FIFO_DEPTH-1];
     logic stream_fifo_aux_write [0:STREAM_FIFO_DEPTH-1];
     logic [15:0] stream_fifo_aux_value [0:STREAM_FIFO_DEPTH-1];
-    logic [23:0] stream_fifo_aux_address [0:STREAM_FIFO_DEPTH-1];
     logic stream_output, stream_retire_valid, stream_retire_fire;
 
     logic [STREAM_FIFO_BITS-1:0] stream_join_head, stream_join_tail;
     logic [STREAM_FIFO_BITS:0] stream_join_count;
-    logic [9:0] stream_join_x [0:STREAM_FIFO_DEPTH-1];
-    logic [9:0] stream_join_y [0:STREAM_FIFO_DEPTH-1];
+    logic [1:0] stream_join_x [0:STREAM_FIFO_DEPTH-1];
+    logic [1:0] stream_join_y [0:STREAM_FIFO_DEPTH-1];
     logic stream_join_stipple [0:STREAM_FIFO_DEPTH-1];
     logic [23:0] stream_join_rgb [0:STREAM_FIFO_DEPTH-1];
     logic [7:0] stream_join_alpha [0:STREAM_FIFO_DEPTH-1];
-    logic signed [47:0] stream_join_z [0:STREAM_FIFO_DEPTH-1];
-    logic signed [63:0] stream_join_w [0:STREAM_FIFO_DEPTH-1];
-    logic [23:0] stream_join_address [0:STREAM_FIFO_DEPTH-1];
-    logic [23:0] stream_join_aux_address [0:STREAM_FIFO_DEPTH-1];
-    logic stream_texture_push, stream_texture_pop;
+    logic [15:0] stream_join_z [0:STREAM_FIFO_DEPTH-1];
+    logic [15:0] stream_join_w [0:STREAM_FIFO_DEPTH-1];
+    logic stream_texture_push, stream_texture_pop, stream_leave;
 
-    logic [9:0] pipeline_pixel_x, pipeline_pixel_y;
-    logic pipeline_stipple;
+    logic [9:0] lfb_x;
+    logic [1:0] pipeline_pixel_x, pipeline_pixel_y;
+    logic pipeline_stipple, pipeline_clip;
     logic [23:0] pipeline_iter_rgb;
     logic [7:0] pipeline_iter_alpha;
-    logic signed [47:0] pipeline_iter_z;
-    logic signed [63:0] pipeline_iter_w;
+    logic [15:0] pipeline_iter_z, pipeline_iter_w;
     logic [23:0] pipeline_texture_rgb;
     logic [7:0] pipeline_texture_alpha;
     logic [15:0] pipeline_destination_color, pipeline_destination_aux;
 
     assign current_stipple = stipple_value;
-    assign current_stipple_generation = observed_stipple_generation;
+    assign state_taken = (lfb_valid && lfb_ready) || (command_valid && command_ready);
 
     sst1_spans spans (
         .clk, .reset_n, .start(state == ST_TRI_SETUP),
@@ -331,20 +349,23 @@ module sst1_fbi #(
         .output_valid(pixel_output_valid),
         .pixel_x(pipeline_pixel_x),
         .pixel_y(pipeline_pixel_y),
+        .clip_pass(pipeline_clip),
         .lfb_pixel(pixel_source_lfb),
         .stipple_pass(pipeline_stipple),
-        .lfb_rgb(lfb_pipeline_rgb[lfb_step[0]]),
-        .lfb_alpha(lfb_pipeline_alpha[lfb_step[0]]),
-        .lfb_depth(lfb_pipeline_depth[lfb_step[0]]),
+        .lfb_rgb, .lfb_alpha, .lfb_depth,
         .iter_rgb(pipeline_iter_rgb),
         .iter_alpha(pipeline_iter_alpha),
-        .iter_z(pipeline_iter_z),
-        .iter_w(pipeline_iter_w),
+        .iter_z_depth(pipeline_iter_z),
+        .iter_w_depth(pipeline_iter_w),
         .texture_rgb(pipeline_texture_rgb),
         .texture_alpha(pipeline_texture_alpha),
         .destination_color(pipeline_destination_color),
         .destination_aux(pipeline_destination_aux),
         .state(work),
+        .fog_write(register_write_valid && register_write_address >= ZSST1_REG_FOGTABLE00 &&
+                   register_write_address < ZSST1_REG_FOGTABLE00 + 12'h080),
+        .fog_address(5'((register_write_address - ZSST1_REG_FOGTABLE00) >> 2)),
+        .fog_byte_enable(register_write_be), .fog_data(register_write_data),
         .accepted(pixel_accepted),
         .chroma_failed(pixel_chroma_failed),
         .depth_failed(pixel_depth_failed),
@@ -357,18 +378,20 @@ module sst1_fbi #(
         .depth_value(), .w_depth()
     );
 
+    // Between two commands the combiners' lines hold the colors of a fast fill, which then only sends them
+    wire fill_colors = state == ST_IDLE && write_combiner_idle;
     sst1_fb_write_combine color_write_combiner (
         .clk, .reset_n,
         .update_valid(color_combiner_update_valid),
         .update_ready(color_update_ready),
         .update_address(color_combiner_update_address),
-        .update_data(color_combiner_update_data), .update_enable(2'b11),
-        .update_source(SST1_MEM_FB_COLOR),
-        .flush_valid(write_flush_valid), .flush_ready(),
+        .update_data(color_combiner_update_data), .fill(fill_colors),
+        .flush_valid(write_flush_valid),
         .probe_address(color_probe_address), .probe_hit(color_probe_hit),
-        .probe_data(color_probe_data), .memory_base,
-        .mem_req_valid(color_mem_req_valid),
-        .mem_req_ready(color_mem_req_ready), .mem_req(color_mem_req),
+        .probe_data(color_probe_data),
+        .drain_valid(color_mem_req_valid), .drain_ready(color_mem_req_ready),
+        .drain_index(color_drain_index), .drain_line(color_drain_line),
+        .drain_strobe(color_drain_strobe), .line_data(color_line_data),
         .idle(color_write_idle)
     );
 
@@ -377,13 +400,13 @@ module sst1_fbi #(
         .update_valid(aux_combiner_update_valid),
         .update_ready(aux_update_ready),
         .update_address(aux_combiner_update_address),
-        .update_data(aux_combiner_update_data), .update_enable(2'b11),
-        .update_source(SST1_MEM_FB_AUX),
-        .flush_valid(write_flush_valid), .flush_ready(),
+        .update_data(aux_combiner_update_data), .fill(fill_colors),
+        .flush_valid(write_flush_valid),
         .probe_address(aux_probe_address), .probe_hit(aux_probe_hit),
         .probe_data(aux_probe_data),
-        .memory_base, .mem_req_valid(aux_mem_req_valid),
-        .mem_req_ready(aux_mem_req_ready), .mem_req(aux_mem_req),
+        .drain_valid(aux_mem_req_valid), .drain_ready(aux_mem_req_ready),
+        .drain_index(aux_drain_index), .drain_line(aux_drain_line),
+        .drain_strobe(aux_drain_strobe), .line_data(aux_line_data),
         .idle(aux_write_idle)
     );
 
@@ -439,6 +462,41 @@ module sst1_fbi #(
         return {value[23:19], value[15:10], value[7:3]};
     endfunction
 
+    // 1/W as floating depth 4.12
+    function automatic logic [15:0] compute_w_depth(input logic signed [63:0] value);
+        logic [63:0] normalized;
+        logic [15:0] upper;
+        logic [4:0] leading;
+        logic [16:0] encoded;
+        logic [63:0] mantissa_shifted;
+        integer bit_index;
+        begin
+            normalized = $unsigned(value <<< 2);
+            if (|normalized[47:32])
+                return 16'h0000;
+            upper = normalized[31:16];
+            if (upper == 0)
+                return 16'hf001;
+            leading = 5'd16;
+            for (bit_index = 15; bit_index >= 0; bit_index = bit_index - 1)
+                if (upper[bit_index] && leading == 16)
+                    leading = 5'(15 - bit_index);
+            mantissa_shifted = ~normalized >> (19 - leading);
+            encoded = {leading, 12'd0} | {5'd0, mantissa_shifted[11:0]};
+            encoded = encoded + 1'b1;
+            return encoded[16] ? 16'hffff : encoded[15:0];
+        end
+    endfunction
+
+    // The iterated Z (20.12) as depth. Its upper byte is also the alpha that is made of Z.
+    function automatic logic [15:0] clamp_depth(input logic signed [47:0] value);
+        if (value < 0)
+            return 16'd0;
+        if (|value[46:28])
+            return 16'hffff;
+        return value[27:12];
+    endfunction
+
     function automatic logic [7:0] clamp_color(input logic signed [47:0] value);
         logic signed [47:0] integer_value;
         begin
@@ -450,6 +508,54 @@ module sst1_fbi #(
             return integer_value[7:0];
         end
     endfunction
+
+    // ---- a word of the host as the pixel lfb_step[0] ----
+    always_comb begin
+        lfb_half = lfb_step[0] ? lfb_word[31:16] : lfb_word[15:0];
+        lfb_one_pixel = now.lfb_mode[3:0] inside {4'd4, 4'd5, 4'd12, 4'd13, 4'd14};
+        lfb_565_value = now.lfb_mode[3:0] inside {4'd0, 4'd12} ?
+            (now.lfb_mode[9] ? {lfb_half[4:0], lfb_half[10:5], lfb_half[15:11]} : lfb_half) :
+            lfb_565(lfb_half, now.lfb_mode[10:9], 1'b0);
+        lfb_rgb = expand_rgb565(lfb_565_value);
+        lfb_alpha = now.za_color[31:24];
+        lfb_depth = now.za_color[15:0];
+        case (now.lfb_mode[3:0])
+            4'd2, 4'd14: lfb_alpha = {8{lfb_half[now.lfb_mode[10] ? 0 : 15]}};
+            4'd4: lfb_rgb = lfb_rgb888(lfb_word, now.lfb_mode[10:9]);
+            4'd5: begin
+                lfb_rgb = lfb_rgb888(lfb_word, now.lfb_mode[10:9]);
+                lfb_alpha = now.lfb_mode[10] ? lfb_word[7:0] : lfb_word[31:24];
+            end
+            4'd15: lfb_rgb = now.color1[23:0];
+            default: begin end
+        endcase
+        if (now.lfb_mode[3:0] inside {4'd12, 4'd13, 4'd14})
+            lfb_depth = lfb_word[31:16];
+        else if (now.lfb_mode[3:0] == 4'd15)
+            lfb_depth = lfb_half;
+        // A pixel past the pipeline: its color, and depth or alpha
+        lfb_aux_value = now.fbz_mode[18] && now.lfb_mode[3:0] inside {4'd2, 4'd5, 4'd14} ? {8'd0, lfb_alpha} : lfb_depth;
+        lfb_pixel_valid = lfb_one_pixel ? !lfb_step[0] && |lfb_enable :
+                          now.lfb_mode[3:0] inside {4'd0, 4'd1, 4'd2, 4'd15} && |(lfb_step[0] ? lfb_enable[3:2] : lfb_enable[1:0]);
+        lfb_color_valid = 1'b0;
+        lfb_aux_valid = 1'b0;
+        case (now.lfb_mode[3:0])
+            4'd0, 4'd1, 4'd4: lfb_color_valid = lfb_pixel_valid;
+            4'd2, 4'd5: begin
+                lfb_color_valid = lfb_pixel_valid;
+                lfb_aux_valid = lfb_pixel_valid && now.fbz_mode[18];
+            end
+            4'd12, 4'd13, 4'd14: begin
+                lfb_color_valid = !lfb_step[0] && |lfb_enable[1:0];
+                lfb_aux_valid = !lfb_step[0] && |lfb_enable[3:2];
+            end
+            4'd15: lfb_aux_valid = lfb_pixel_valid;
+            default: begin end
+        endcase
+        // (two pixels of a word begin at a multiple of four)
+        lfb_color_address = {lfb_color_high, lfb_place_low[11:2], lfb_place_low[1] | lfb_step[0], 1'b0};
+        lfb_aux_address = {lfb_aux_high, lfb_color_address[11:0]};
+    end
 
     always_comb begin
         row_width = {20'd0, work.fbi_init1[7:4]} << 7;
@@ -480,6 +586,12 @@ module sst1_fbi #(
         spans_ready = state == ST_TRI_STREAM &&
                       (!walk_valid || (stream_step && raster_x == walk_last));
         stream_texture_push = stream_dispatch && stream_needs_join;
+        stream_leave = stream_output && stream_issue_valid && stream_issue_slot_ready;
+        join_place = stream_places[stream_join_head];
+        retire_place = stream_places[stream_fifo_head];
+        stream_color_address = {stream_place.color_high, stream_place.low};
+        stream_aux_address = {stream_place.aux_high, stream_place.low};
+        stream_w_depth = compute_w_depth(stream_iter_w);
         stream_texture_pop = stream_output && stream_needs_join &&
             stream_join_count != 0 && pixel_input_ready &&
             (!stream_textured || texture_result_valid) &&
@@ -492,14 +604,15 @@ module sst1_fbi #(
             (!stream_fifo_color_write[stream_fifo_head] || color_update_ready) &&
             (!stream_fifo_aux_write[stream_fifo_head] || aux_update_ready);
 
-        pipeline_pixel_x = pixel_source_lfb ? lfb_pixel_x + lfb_step[0] :
-                           stream_output && stream_needs_join ?
-                               stream_join_x[stream_join_head] :
-                           stream_output ? stream_pixel_x : raster_x[9:0];
-        pipeline_pixel_y = pixel_source_lfb ? lfb_pixel_y :
-                           stream_output && stream_needs_join ?
-                               stream_join_y[stream_join_head] :
-                           stream_output ? stream_pixel_y : raster_y[9:0];
+        lfb_x = {lfb_pixel_x[9:1], lfb_pixel_x[0] | lfb_step[0]};
+        pipeline_pixel_x = pixel_source_lfb ? lfb_x[1:0] :
+                           stream_needs_join ? stream_join_x[stream_join_head] : stream_pixel_x[1:0];
+        pipeline_pixel_y = pixel_source_lfb ? lfb_pixel_y[1:0] :
+                           stream_needs_join ? stream_join_y[stream_join_head] : stream_pixel_y[1:0];
+        // (the rows of a triangle are cut at the clip rectangle by sst1_spans)
+        pipeline_clip = !pixel_source_lfb || !work.fbz_mode[0] ||
+            (lfb_x >= work.clip_left_right[25:16] && lfb_x < work.clip_left_right[9:0] &&
+             lfb_pixel_y >= work.clip_low_y_high_y[25:16] && lfb_pixel_y < work.clip_low_y_high_y[9:0]);
         pipeline_stipple = stream_output && stream_needs_join ?
                                stream_join_stipple[stream_join_head] :
                            stream_output ? stream_stipple :
@@ -507,32 +620,24 @@ module sst1_fbi #(
         // (a pixel written by the host has none of these)
         pipeline_iter_rgb = !stream_output ? 24'd0 : stream_needs_join ? stream_join_rgb[stream_join_head] : stream_iter_rgb;
         pipeline_iter_alpha = !stream_output ? 8'd0 : stream_needs_join ? stream_join_alpha[stream_join_head] : stream_iter_alpha;
-        pipeline_iter_z = !stream_output ? 48'sd0 : stream_needs_join ? stream_join_z[stream_join_head] : stream_iter_z;
-        pipeline_iter_w = !stream_output ? 64'sd0 : stream_needs_join ? stream_join_w[stream_join_head] : stream_iter_w;
+        pipeline_iter_z = !stream_output ? 16'd0 : stream_needs_join ? stream_join_z[stream_join_head] : stream_iter_z;
+        pipeline_iter_w = !stream_output ? 16'hf001 : stream_needs_join ? stream_join_w[stream_join_head] : stream_w_depth;
         pipeline_texture_rgb = stream_output && stream_textured ? texture_result.rgb : 24'd0;
         pipeline_texture_alpha = stream_output && stream_textured ? texture_result.alpha : 8'd0;
         pipeline_destination_color = stream_output && need_color_read ?
                                      fb_color_response_data : destination_color;
         pipeline_destination_aux = stream_output && need_aux_read ?
                                    fb_aux_response_data : destination_aux;
-        if (stream_output && need_color_read) begin
-            if (color_probe_hit[0])
-                pipeline_destination_color[7:0] = color_probe_data[7:0];
-            if (color_probe_hit[1])
-                pipeline_destination_color[15:8] = color_probe_data[15:8];
-        end
-        if (stream_output && need_aux_read) begin
-            if (aux_probe_hit[0])
-                pipeline_destination_aux[7:0] = aux_probe_data[7:0];
-            if (aux_probe_hit[1])
-                pipeline_destination_aux[15:8] = aux_probe_data[15:8];
-        end
+        if (stream_output && need_color_read && color_probe_hit)
+            pipeline_destination_color = color_probe_data;
+        if (stream_output && need_aux_read && aux_probe_hit)
+            pipeline_destination_aux = aux_probe_data;
         if (!work.fbz_mode[2])
             stipple_candidate = 1'b1;
         else if (work.fbz_mode[12])
             stipple_candidate = stipple_value[
                 {pixel_source_lfb ? lfb_pixel_y[1:0] : raster_y[1:0],
-                 ~(pixel_source_lfb ? lfb_pixel_x[2:0] + lfb_step[0] :
+                 ~(pixel_source_lfb ? lfb_x[2:0] :
                                       raster_x[2:0])}];
         else
             stipple_candidate = stipple_value[31];
@@ -589,48 +694,17 @@ module sst1_fbi #(
             (!stream_textured || texture_result_valid) &&
             (!need_color_read || fb_color_response_valid);
 
-        active_write_valid = 1'b0;
-        active_write_address = 24'd0;
-        active_write_data = 16'd0;
-        if (state == ST_LFB_WRITE) begin
-            case (lfb_step)
-                3'd0: begin
-                    active_write_valid = lfb_write_color[0];
-                    active_write_address = lfb_color_address;
-                    active_write_data = lfb_color[0];
-                end
-                3'd1: begin
-                    active_write_valid = lfb_write_color[1];
-                    active_write_address = lfb_color_address + 2'd2;
-                    active_write_data = lfb_color[1];
-                end
-                3'd2: begin
-                    active_write_valid = lfb_write_aux[0];
-                    active_write_address = lfb_aux_address;
-                    active_write_data = lfb_aux[0];
-                end
-                default: begin
-                    active_write_valid = lfb_write_aux[1];
-                    active_write_address = lfb_aux_address + 2'd2;
-                    active_write_data = lfb_aux[1];
-                end
-            endcase
-        end else if (state == ST_TRI_WRITE_COLOR) begin
-            active_write_valid = pixel_color_write;
-            active_write_address = triangle_color_address;
-            active_write_data = pixel_color_value;
-        end else if (state == ST_TRI_WRITE_AUX) begin
-            active_write_valid = pixel_aux_write;
-            active_write_address = triangle_aux_address;
-            active_write_data = pixel_aux_value;
-        end
-
         active_write_aux = state == ST_TRI_WRITE_AUX ||
-                           (state == ST_LFB_WRITE && lfb_step >= 3'd2);
+                           (state == ST_LFB_WRITE && lfb_step[1]);
+        active_write_address = active_write_aux ? lfb_aux_address : lfb_color_address;
+        active_write_valid =
+            state == ST_LFB_WRITE ? (lfb_step[1] ? lfb_aux_valid : lfb_color_valid) :
+            state == ST_TRI_WRITE_COLOR ? pixel_color_write :
+            state == ST_TRI_WRITE_AUX && pixel_aux_write;
         write_update_ready = active_write_aux ? aux_update_ready :
                                                 color_update_ready;
         write_update_valid = active_write_valid && memory_enable &&
-                             active_write_address + 2 <= memory_size;
+                             active_write_address < memory_size;       // (both even)
         write_update_fire = write_update_valid && write_update_ready;
         color_combiner_update_valid = stream_output ?
             stream_retire_valid &&
@@ -640,13 +714,15 @@ module sst1_fbi #(
             stream_retire_valid && stream_fifo_aux_write[stream_fifo_head] :
             write_update_valid && active_write_aux;
         color_combiner_update_address = stream_output ?
-            stream_fifo_address[stream_fifo_head] : active_write_address;
+            {retire_place.color_high, retire_place.low} : lfb_color_address;
         aux_combiner_update_address = stream_output ?
-            stream_fifo_aux_address[stream_fifo_head] : active_write_address;
-        color_combiner_update_data = stream_output ?
-            stream_fifo_color_value[stream_fifo_head] : active_write_data;
-        aux_combiner_update_data = stream_output ?
-            stream_fifo_aux_value[stream_fifo_head] : active_write_data;
+            {retire_place.aux_high, retire_place.low} : lfb_aux_address;
+        color_combiner_update_data = stream_output ? stream_fifo_color_value[stream_fifo_head] :
+            state == ST_IDLE ? rgb888_to_565(now.color1[23:0]) :
+            pixel_source_lfb ? pixel_color_value : rgb888_to_565(lfb_rgb);
+        aux_combiner_update_data = stream_output ? stream_fifo_aux_value[stream_fifo_head] :
+            state == ST_IDLE ? now.za_color[15:0] :
+            pixel_source_lfb ? pixel_aux_value : lfb_aux_value;
         // A triangle visits a pixel only once. Keep its fetched 64-byte lines
         // resident while adjacent pixels consume the other lanes; both read
         // caches are cleared before accepting the next render command.
@@ -654,44 +730,23 @@ module sst1_fbi #(
                                     !active_write_aux;
         fb_aux_invalidate_valid = !stream_output && write_update_fire &&
                                   active_write_aux;
-        fb_color_invalidate_address = stream_output ?
-            stream_fifo_address[stream_fifo_head] : active_write_address;
-        fb_aux_invalidate_address = stream_output ?
-            stream_fifo_aux_address[stream_fifo_head] : active_write_address;
+        fb_color_invalidate_address = lfb_color_address;
+        fb_aux_invalidate_address = lfb_aux_address;
         write_flush_valid = state == ST_WRITE_DRAIN;
-        color_probe_address = stream_output && stream_needs_join ?
-                              stream_join_address[stream_join_head] :
-                              state == ST_TRI_PREFETCH ?
-                                  triangle_color_address : lfb_read_address;
-        aux_probe_address = stream_output && stream_needs_join ?
-                            stream_join_aux_address[stream_join_head] :
-                            triangle_aux_address;
-        if (state == ST_TRI_PREFETCH && mem_rsp.tag == 8'h20) begin
-            write_probe_hit = aux_probe_hit;
-            write_probe_data = aux_probe_data;
-        end else begin
-            write_probe_hit = color_probe_hit;
-            write_probe_data = color_probe_data;
-        end
+        color_probe_address = stream_output ? {join_place.color_high, join_place.low} : lfb_color_address;
+        aux_probe_address = stream_output ? {join_place.aux_high, join_place.low} : lfb_aux_address;
 
+        // Pixels of the host that are blended or tested: the line read last is kept, once for each plane
         color_span_hit = color_span_valid &&
-                         color_span_line == triangle_color_address[23:4];
+                         color_span_line == lfb_color_address[23:4];
         aux_span_hit = aux_span_valid &&
-                       aux_span_line == triangle_aux_address[23:4];
-        cached_color_value = color_span_hit ?
-            16'(color_span_data >> (triangle_color_address[3:0] * 8)) : 16'd0;
-        cached_aux_value = aux_span_hit ?
-            16'(aux_span_data >> (triangle_aux_address[3:0] * 8)) : 16'd0;
-        if (color_probe_hit[0])
-            cached_color_value[7:0] = color_probe_data[7:0];
-        if (color_probe_hit[1])
-            cached_color_value[15:8] = color_probe_data[15:8];
-        if (aux_probe_hit[0])
-            cached_aux_value[7:0] = aux_probe_data[7:0];
-        if (aux_probe_hit[1])
-            cached_aux_value[15:8] = aux_probe_data[15:8];
-        color_value_ready = color_span_hit || &color_probe_hit;
-        aux_value_ready = aux_span_hit || &aux_probe_hit;
+                       aux_span_line == lfb_aux_address[23:4];
+        response_word = mem_rsp.rdata[lfb_color_address[3:2]*32 +: 32];
+        response_half = lfb_color_address[1] ? response_word[31:16] : response_word[15:0];
+        cached_color_value = color_probe_hit ? color_probe_data : color_span_data[lfb_color_address[3:1]*16 +: 16];
+        cached_aux_value = aux_probe_hit ? aux_probe_data : aux_span_data[lfb_aux_address[3:1]*16 +: 16];
+        color_value_ready = color_span_hit || color_probe_hit;
+        aux_value_ready = aux_span_hit || aux_probe_hit;
 
         read_request = '0;
         read_request.beats = 8'd1;
@@ -705,82 +760,76 @@ module sst1_fbi #(
         if (state == ST_FILL) begin
             read_request_valid = fill_plane_on && |fill_lanes;
             read_request.write = 1'b1;
-            read_request.addr = memory_base + {16'd0, fill_address};
-            read_request.wdata = {8{fill_aux ? work.za_color[15:0] : rgb888_to_565(work.color1[23:0])}};
+            read_request.addr = {16'd0, fill_address};
             for (int lane = 0; lane < 8; lane++)
                 read_request.wstrb[2*lane +: 2] = {2{fill_lanes[lane]}};
             read_request.tag = 8'h01;
             read_request.source = SST1_MEM_FB_WRITE;
         end else if (state == ST_LFB_READ_REQ) begin
             read_request_valid = 1'b1;
-            read_request.addr = memory_base +
-                                {16'd0, lfb_read_address[23:4], 4'd0};
+            read_request.addr = {16'd0, lfb_color_address[23:4], 4'd0};
             read_request.tag = 8'h10;
             read_request.source = SST1_MEM_FB_COLOR;
         end else if (state == ST_TRI_PREFETCH &&
                      triangle_aux_request_pending && !aux_value_ready) begin
             read_request_valid = 1'b1;
-            read_request.addr = memory_base +
-                                {16'd0, triangle_aux_address[23:4], 4'd0};
+            read_request.addr = {16'd0, lfb_aux_address[23:4], 4'd0};
             read_request.tag = 8'h20;
             read_request.source = SST1_MEM_FB_AUX;
-        end else if (state == ST_TRI_PREFETCH &&
-                     triangle_color_request_pending && !color_value_ready) begin
-            read_request_valid = 1'b1;
-            read_request.addr = memory_base +
-                                {16'd0, triangle_color_address[23:4], 4'd0};
+        end else begin
+            read_request_valid = state == ST_TRI_PREFETCH &&
+                                 triangle_color_request_pending && !color_value_ready;
+            read_request.addr = {16'd0, lfb_color_address[23:4], 4'd0};
             read_request.tag = 8'h21;
             read_request.source = SST1_MEM_FB_COLOR;
         end
-        request_in_range = (read_request.addr >= memory_base) &&
-                           ((read_request.addr - memory_base) <
-                            {16'd0, memory_size});
-        if (!request_in_range)
+        if (read_request.addr[23:0] >= memory_size)
             read_request_valid = 1'b0;
 
+        // Who may ask. A request that is not taken at once stays (every source
+        // keeps its own as it is until then).
         mem_arb_select_valid = 1'b1;
-        mem_arb_select = MEM_ARB_COLOR_WRITE;
-        mem_arb_request = color_mem_req;
-        if (!color_mem_req_valid) begin
+        if (color_mem_req_valid)
+            mem_arb_select = MEM_ARB_COLOR_WRITE;
+        else if (aux_mem_req_valid)
             mem_arb_select = MEM_ARB_AUX_WRITE;
-            mem_arb_request = aux_mem_req;
-            if (!aux_mem_req_valid) begin
-                mem_arb_select = MEM_ARB_AUX_READ;
-                mem_arb_request = fb_aux_cache_mem_req;
-                if (!fb_aux_cache_mem_req_valid) begin
-                    mem_arb_select = MEM_ARB_COLOR_READ;
-                    mem_arb_request = fb_color_cache_mem_req;
-                    if (!fb_color_cache_mem_req_valid) begin
-                        mem_arb_select = MEM_ARB_LEGACY_READ;
-                        mem_arb_request = read_request;
-                        mem_arb_select_valid = read_request_valid;
-                    end
-                end
-            end
+        else if (fb_aux_cache_mem_req_valid)
+            mem_arb_select = MEM_ARB_AUX_READ;
+        else if (fb_color_cache_mem_req_valid)
+            mem_arb_select = MEM_ARB_COLOR_READ;
+        else begin
+            mem_arb_select = MEM_ARB_LEGACY_READ;
+            mem_arb_select_valid = read_request_valid;
         end
+        mem_source = mem_hold_valid ? mem_hold_source : mem_arb_select;
 
         mem_req_valid = mem_hold_valid || mem_arb_select_valid;
-        mem_req = mem_hold_valid ? mem_hold_request : mem_arb_request;
-        color_mem_req_ready = mem_req_ready &&
-            ((mem_hold_valid && mem_hold_source == MEM_ARB_COLOR_WRITE) ||
-             (!mem_hold_valid && mem_arb_select_valid &&
-              mem_arb_select == MEM_ARB_COLOR_WRITE));
-        aux_mem_req_ready = mem_req_ready &&
-            ((mem_hold_valid && mem_hold_source == MEM_ARB_AUX_WRITE) ||
-             (!mem_hold_valid && mem_arb_select_valid &&
-              mem_arb_select == MEM_ARB_AUX_WRITE));
-        fb_aux_cache_mem_req_ready = mem_req_ready &&
-            ((mem_hold_valid && mem_hold_source == MEM_ARB_AUX_READ) ||
-             (!mem_hold_valid && mem_arb_select_valid &&
-              mem_arb_select == MEM_ARB_AUX_READ));
-        fb_color_cache_mem_req_ready = mem_req_ready &&
-            ((mem_hold_valid && mem_hold_source == MEM_ARB_COLOR_READ) ||
-             (!mem_hold_valid && mem_arb_select_valid &&
-              mem_arb_select == MEM_ARB_COLOR_READ));
-        legacy_mem_req_ready = mem_req_ready &&
-            ((mem_hold_valid && mem_hold_source == MEM_ARB_LEGACY_READ) ||
-             (!mem_hold_valid && mem_arb_select_valid &&
-              mem_arb_select == MEM_ARB_LEGACY_READ));
+        case (mem_source)
+            MEM_ARB_AUX_READ: mem_req = fb_aux_cache_mem_req;
+            MEM_ARB_COLOR_READ: mem_req = fb_color_cache_mem_req;
+            default: begin
+                mem_req = read_request;
+                mem_req.addr = memory_base + read_request.addr;
+            end
+        endcase
+        if (mem_source inside {MEM_ARB_COLOR_WRITE, MEM_ARB_AUX_WRITE}) begin
+            mem_req.addr = memory_base + {16'd0, mem_source == MEM_ARB_AUX_WRITE ? aux_drain_line : color_drain_line, 4'd0};
+            for (int lane = 0; lane < 8; lane++)
+                mem_req.wstrb[2*lane +: 2] = {2{mem_source == MEM_ARB_AUX_WRITE ? aux_drain_strobe[lane] : color_drain_strobe[lane]}};
+            mem_req.beats = 8'd1;
+            mem_req.tag = 8'h01;
+            mem_req.source = mem_source == MEM_ARB_AUX_WRITE ? SST1_MEM_FB_AUX : SST1_MEM_FB_COLOR;
+            mem_req.order_class = SST1_ORDER_SOURCE;
+            mem_req.write = 1'b1;
+        end
+        // (what a read has here does not matter; a fill finds its color in either line)
+        mem_req.wdata = mem_source == MEM_ARB_AUX_WRITE || (mem_source == MEM_ARB_LEGACY_READ && fill_aux) ?
+                        aux_line_data[aux_drain_index] : color_line_data[color_drain_index];
+        color_mem_req_ready = mem_req_ready && mem_req_valid && mem_source == MEM_ARB_COLOR_WRITE;
+        aux_mem_req_ready = mem_req_ready && mem_req_valid && mem_source == MEM_ARB_AUX_WRITE;
+        fb_aux_cache_mem_req_ready = mem_req_ready && mem_req_valid && mem_source == MEM_ARB_AUX_READ;
+        fb_color_cache_mem_req_ready = mem_req_ready && mem_req_valid && mem_source == MEM_ARB_COLOR_READ;
+        legacy_mem_req_ready = mem_req_ready && mem_req_valid && mem_source == MEM_ARB_LEGACY_READ;
         request_fire = read_request_valid && legacy_mem_req_ready;
 
         perf_events = '0;
@@ -806,45 +855,67 @@ module sst1_fbi #(
         perf_events.color_drain = color_mem_req_valid && color_mem_req_ready;
         perf_events.aux_drain = aux_mem_req_valid && aux_mem_req_ready;
         perf_events.color_forward = stream_texture_pop && need_color_read &&
-                                    |color_probe_hit;
+                                    color_probe_hit;
         perf_events.aux_forward = stream_texture_pop && need_aux_read &&
-                                  |aux_probe_hit;
+                                  aux_probe_hit;
         perf_events.pending_occupancy = 7'(stream_pending_count);
         perf_events.join_occupancy = 7'(stream_join_count);
         perf_events.color_cache = fb_color_cache_perf;
         perf_events.aux_cache = fb_aux_cache_perf;
     end
 
-    // (ku5p-x86) Address of a read of the linear frame buffer, in LUTs: from the same sums behind the state Vivado 2025.2 makes a DSP cascade that adds -1
-    wire [10:0] lfb_read_y0   = {1'b0, lfb.offset[20:11]};
-    wire        lfb_read_flip = lfb.state.lfb_mode[8] ? lfb.state.fbz_mode[17] : lfb.state.lfb_mode[13];
-    wire [10:0] lfb_read_y    = lfb_read_flip ? {1'b0, lfb.state.video_dimensions[25:16]} - 11'd1 - lfb_read_y0 : lfb_read_y0;
-    wire [23:0] lfb_read_dist = {3'd0, lfb.state.fbi_init2[19:11], 12'd0};
-    wire [23:0] lfb_read_base = lfb.state.lfb_mode[7:6] == 2'd1 ? (displayed_buffer[0] ? 24'd0 : lfb_read_dist) :
-                                lfb.state.lfb_mode[7:6] == 2'd2 ? {lfb_read_dist[22:0], 1'b0} :
-                                                                  (displayed_buffer[0] ? lfb_read_dist : 24'd0);
-    (* use_dsp = "no" *) wire [23:0] lfb_read_row;
-    (* use_dsp = "no" *) wire [23:0] lfb_read_sum;
+    // (ku5p-x86) Where an access of the host goes: one address for reads and writes, in LUTs: from the same sums behind the state Vivado 2025.2 makes a DSP
+    // cascade that adds -1. In a write of 32 bits a pixel the addresses are twice as far apart.
+    wire        lfb_wide = lfb.write && now.lfb_mode[3:0] inside {4'd4, 4'd5, 4'd12, 4'd13, 4'd14};
+    wire [21:0] lfb_mapped     = lfb_wide ? lfb.offset >> 1 : lfb.offset;
+    wire        lfb_flip       = !lfb.write && now.lfb_mode[8] ? now.fbz_mode[17] : now.lfb_mode[13];
+    wire [10:0] lfb_y          = lfb_flip ? {1'b0, now.video_dimensions[25:16]} - 11'd1 - {1'b0, lfb_mapped[20:11]} : {1'b0, lfb_mapped[20:11]};
+    wire [1:0]  lfb_buffer     = lfb.write ? now.lfb_mode[5:4] : now.lfb_mode[7:6];
+    (* use_dsp = "no" *) wire [23:0] lfb_row;
+    (* use_dsp = "no" *) wire [23:0] lfb_place;
+    assign lfb_row   = {13'd0, lfb_y} * {13'd0, now.fbi_init1[7:4], 7'd0};
+    assign lfb_place = lfb_row + {13'd0, lfb_mapped[10:1], 1'b0};
     // The address of a group of eight pixels of a fast fill
     wire [23:0] fill_address = (fill_aux ? aux_base : draw_base) + 24'(fill_y * row_width) + {12'd0, fill_group, 4'd0};
-    assign lfb_read_row = {13'd0, lfb_read_y} * {13'd0, lfb.state.fbi_init1[7:4], 7'd0};
-    assign lfb_read_sum = lfb_read_base + lfb_read_row + {13'd0, lfb.offset[10:1], 1'b0};
+
+    // The place of the pixel in its buffer (24 bits, as the sums with the bases)
+    assign stream_place_next = (work.fbz_mode[17] ?
+                                (work.video_dimensions[25:16] - 1'b1 - raster_y) :
+                                raster_y) * row_width + raster_x * 2;
+
+    // Registers without a reset: nobody looks before they are written
+    always_ff @(posedge clk) begin
+        if (state == ST_IDLE) begin
+            lfb_enable <= lfb.byte_enable;
+            for (int b = 0; b < 4; b++)
+                lfb_word[8*b +: 8] <= lfb.data[8*(2'(b) ^ {now.lfb_mode[11] && !(now.lfb_mode[3:0] inside {4'd4, 4'd5}), 1'b0} ^ {2{now.lfb_mode[12]}}) +: 8];
+            lfb_place_low <= lfb_place[11:0];
+            lfb_color_high <= lfb_place[23:12] + (!lfb.write && lfb_buffer == 2'd2 ? {2'd0, now.fbi_init2[19:11], 1'b0} :
+                                                  (lfb_buffer == 2'd1) != displayed_buffer[0] ? {3'd0, now.fbi_init2[19:11]} : 12'd0);
+            lfb_aux_high <= lfb_place[23:12] + {2'd0, now.fbi_init2[19:11], 1'b0};
+            lfb_pixel_x <= lfb_mapped[10:1];
+            lfb_pixel_y <= lfb_y[9:0];
+        end
+        if (stream_step) begin
+            stream_place.low <= stream_place_next[11:0];
+            stream_place.color_high <= stream_place_next[23:12] + draw_base[23:12];
+            stream_place.aux_high <= stream_place_next[23:12] + aux_base[23:12];
+        end
+        if (stream_leave)
+            stream_places[stream_join_tail] <= stream_place;
+        if (mem_rsp_valid && mem_rsp_ready && mem_rsp.tag == 8'h20) begin
+            aux_span_line <= lfb_aux_address[23:4];
+            aux_span_data <= mem_rsp.rdata;
+        end else if (write_update_fire && active_write_aux && aux_span_hit)
+            aux_span_data[lfb_aux_address[3:1]*16 +: 16] <= aux_combiner_update_data;
+        if (mem_rsp_valid && mem_rsp_ready && mem_rsp.tag == 8'h21) begin
+            color_span_line <= lfb_color_address[23:4];
+            color_span_data <= mem_rsp.rdata;
+        end else if (write_update_fire && !active_write_aux && color_span_hit)
+            color_span_data[lfb_color_address[3:1]*16 +: 16] <= color_combiner_update_data;
+    end
 
     always_ff @(posedge clk) begin : engine
-        logic [31:0] transformed;
-        logic [21:0] mapped_offset;
-        logic [10:0] x_byte;
-        logic [10:0] y_value;
-        logic [3:0] format;
-        logic [15:0] low_pixel;
-        logic [15:0] high_pixel;
-        logic [23:0] low_rgb;
-        logic [23:0] high_rgb;
-        logic [7:0] low_alpha;
-        logic [7:0] high_alpha;
-        logic [15:0] low_depth;
-        logic [15:0] high_depth;
-        logic [1:0] pipeline_valid;
         logic signed [47:0] red_value;
         logic signed [47:0] green_value;
         logic signed [47:0] blue_value;
@@ -857,11 +928,10 @@ module sst1_fbi #(
         logic signed [17:0] dx_subpixel;
         logic signed [17:0] dy_subpixel;
         logic [31:0] read_word;
-        integer stream_index;
 
         if (!reset_n) begin
             state <= ST_IDLE;
-            work <= '0;
+            taken <= '0;
             lfb_read_rsp_data <= '0;
             lfb_read_rsp_error <= 1'b0;
             pixels_in <= '0;
@@ -870,9 +940,7 @@ module sst1_fbi #(
             afunc_fail <= '0;
             pixels_out <= '0;
             stipple_value <= '0;
-            observed_stipple_generation <= '0;
             pixel_source_lfb <= 1'b0;
-            lfb_pipeline_valid <= '0;
             destination_color <= '0;
             destination_aux <= '0;
             pixel_stipple_latched <= 1'b1;
@@ -885,13 +953,8 @@ module sst1_fbi #(
             triangle_color_done <= 1'b0;
             mem_hold_valid <= 1'b0;
             mem_hold_source <= MEM_ARB_LEGACY_READ;
-            mem_hold_request <= '0;
             color_span_valid <= 1'b0;
             aux_span_valid <= 1'b0;
-            color_span_line <= '0;
-            aux_span_line <= '0;
-            color_span_data <= '0;
-            aux_span_data <= '0;
             stream_issue_valid <= 1'b0;
             stream_address_valid <= '0;
             stream_fifo_head <= '0;
@@ -908,18 +971,10 @@ module sst1_fbi #(
             stream_iter_tw <= '0;
             stream_iter_s <= '0;
             stream_iter_t <= '0;
-            stream_color_address <= '0;
-            stream_aux_address <= '0;
             stream_join_head <= '0;
             stream_join_tail <= '0;
             stream_join_count <= '0;
             fb_invalidate_all <= 1'b0;
-            for (stream_index = 0; stream_index < 6;
-                 stream_index = stream_index + 1)
-                stream_address_pipe[stream_index] <= '0;
-            for (stream_index = 0; stream_index < 6;
-                 stream_index = stream_index + 1)
-                stream_aux_address_pipe[stream_index] <= '0;
         end else begin
             // A newly accepted render command cannot issue framebuffer reads
             // until after setup.  Register the command-boundary invalidation
@@ -930,37 +985,17 @@ module sst1_fbi #(
                 stream_issue_valid <= stream_issue;
             stream_address_valid <= {stream_address_valid[4:0],
                                      stream_pipeline_fire};
-            stream_address_pipe[5] <= stream_address_pipe[4];
-            stream_address_pipe[4] <= stream_address_pipe[3];
-            stream_address_pipe[3] <= stream_address_pipe[2];
-            stream_address_pipe[2] <= stream_address_pipe[1];
-            stream_address_pipe[1] <= stream_address_pipe[0];
-            stream_aux_address_pipe[5] <= stream_aux_address_pipe[4];
-            stream_aux_address_pipe[4] <= stream_aux_address_pipe[3];
-            stream_aux_address_pipe[3] <= stream_aux_address_pipe[2];
-            stream_aux_address_pipe[2] <= stream_aux_address_pipe[1];
-            stream_aux_address_pipe[1] <= stream_aux_address_pipe[0];
-            if (stream_pipeline_fire)
-                stream_address_pipe[0] <= stream_needs_join ?
-                    stream_join_address[stream_join_head] :
-                    stream_color_address;
-            if (stream_pipeline_fire)
-                stream_aux_address_pipe[0] <= stream_needs_join ?
-                    stream_join_aux_address[stream_join_head] :
-                    stream_aux_address;
-
             if (stream_texture_push) begin
-                stream_join_x[stream_join_tail] <= stream_pixel_x;
-                stream_join_y[stream_join_tail] <= stream_pixel_y;
+                stream_join_x[stream_join_tail] <= stream_pixel_x[1:0];
+                stream_join_y[stream_join_tail] <= stream_pixel_y[1:0];
                 stream_join_stipple[stream_join_tail] <= stream_stipple;
                 stream_join_rgb[stream_join_tail] <= stream_iter_rgb;
                 stream_join_alpha[stream_join_tail] <= stream_iter_alpha;
                 stream_join_z[stream_join_tail] <= stream_iter_z;
-                stream_join_w[stream_join_tail] <= stream_iter_w;
-                stream_join_address[stream_join_tail] <= stream_color_address;
-                stream_join_aux_address[stream_join_tail] <= stream_aux_address;
-                stream_join_tail <= stream_join_tail + 1'b1;
+                stream_join_w[stream_join_tail] <= stream_w_depth;
             end
+            if (stream_leave)                        // (also of the pixels that wait for nothing: the number of their place)
+                stream_join_tail <= stream_join_tail + 1'b1;
             if (stream_texture_pop)
                 stream_join_head <= stream_join_head + 1'b1;
             case ({stream_texture_push, stream_texture_pop})
@@ -981,12 +1016,8 @@ module sst1_fbi #(
                     pixel_color_write;
                 stream_fifo_color_value[stream_fifo_tail] <=
                     pixel_color_value;
-                stream_fifo_address[stream_fifo_tail] <=
-                    stream_address_pipe[5];
                 stream_fifo_aux_write[stream_fifo_tail] <= pixel_aux_write;
                 stream_fifo_aux_value[stream_fifo_tail] <= pixel_aux_value;
-                stream_fifo_aux_address[stream_fifo_tail] <=
-                    stream_aux_address_pipe[5];
                 stream_fifo_tail <= stream_fifo_tail + 1'b1;
             end
             if (stream_retire_fire) begin
@@ -1018,195 +1049,40 @@ module sst1_fbi #(
             if (!mem_hold_valid && mem_arb_select_valid && !mem_req_ready) begin
                 mem_hold_valid <= 1'b1;
                 mem_hold_source <= mem_arb_select;
-                mem_hold_request <= mem_arb_request;
             end else if (mem_hold_valid && mem_req_ready) begin
                 mem_hold_valid <= 1'b0;
             end
-            if (write_update_fire) begin
-                if (active_write_aux && aux_span_valid &&
-                    aux_span_line == active_write_address[23:4]) begin
-                    aux_span_data[active_write_address[3:0]*8 +: 8] <=
-                        active_write_data[7:0];
-                    aux_span_data[(active_write_address[3:0]+1'b1)*8 +: 8] <=
-                        active_write_data[15:8];
-                end else if (!active_write_aux && color_span_valid &&
-                             color_span_line == active_write_address[23:4]) begin
-                    color_span_data[active_write_address[3:0]*8 +: 8] <=
-                        active_write_data[7:0];
-                    color_span_data[(active_write_address[3:0]+1'b1)*8 +: 8] <=
-                        active_write_data[15:8];
-                end
-            end
             case (state)
                 ST_IDLE: begin
+                    if (state_taken && now.stipple_fresh)
+                        stipple_value <= now.stipple;
                     if (lfb_valid && lfb_ready) begin
-                        work <= lfb.state;
-                        if (lfb.state.stipple_generation != observed_stipple_generation) begin
-                            stipple_value <= lfb.state.stipple;
-                            observed_stipple_generation <= lfb.state.stipple_generation;
-                        end
-                        if (!lfb.write) begin
-                            x_byte = lfb.offset[10:0] & 11'h7fe;
-                            lfb_read_address <= lfb_read_sum;
-                            lfb_read_lane <= x_byte[3:0];
-                            state <= ST_LFB_READ_REQ;
-                        end else begin
-                            transformed = lfb.state.lfb_mode[12] ?
-                                {lfb.data[7:0], lfb.data[15:8], lfb.data[23:16], lfb.data[31:24]} :
-                                lfb.data;
-                            if (lfb.state.lfb_mode[11] &&
-                                !(lfb.state.lfb_mode[3:0] inside {4'd4, 4'd5}))
-                                transformed = {transformed[15:0], transformed[31:16]};
-                            format = lfb.state.lfb_mode[3:0];
-                            mapped_offset = format inside {4'd4, 4'd5, 4'd12, 4'd13, 4'd14} ?
-                                            (lfb.offset >> 1) : lfb.offset;
-                            x_byte = mapped_offset[10:0] & 11'h7fe;
-                            y_value = mapped_offset[20:11];
-                            if (lfb.state.lfb_mode[13])
-                                y_value = lfb.state.video_dimensions[25:16] - 1'b1 - y_value;
-                            lfb_color_address <=
-                                ((lfb.state.lfb_mode[5:4] == 2'd1) != displayed_buffer[0] ?
-                                 ({15'd0, lfb.state.fbi_init2[19:11]} << 12) : 24'd0) +
-                                y_value * ({16'd0, lfb.state.fbi_init1[7:4]} << 7) + x_byte;
-                            lfb_aux_address <=
-                                ({14'd0, lfb.state.fbi_init2[19:11]} << 13) +
-                                y_value * ({16'd0, lfb.state.fbi_init1[7:4]} << 7) + x_byte;
-                            lfb_color[0] <= transformed[15:0];
-                            lfb_color[1] <= transformed[31:16];
-                            lfb_aux[0] <= transformed[15:0];
-                            lfb_aux[1] <= transformed[31:16];
-                            lfb_write_color <= 2'b00;
-                            lfb_write_aux <= 2'b00;
-                            low_pixel = transformed[15:0];
-                            high_pixel = transformed[31:16];
-                            low_rgb = 24'd0;
-                            high_rgb = 24'd0;
-                            low_alpha = lfb.state.za_color[31:24];
-                            high_alpha = lfb.state.za_color[31:24];
-                            low_depth = lfb.state.za_color[15:0];
-                            high_depth = lfb.state.za_color[15:0];
-                            pipeline_valid = 2'b00;
-                            case (format)
-                                4'd0: begin
-                                    if (lfb.state.lfb_mode[9]) begin
-                                        lfb_color[0] <= {transformed[4:0], transformed[10:5], transformed[15:11]};
-                                        lfb_color[1] <= {transformed[20:16], transformed[26:21], transformed[31:27]};
-                                        low_pixel = {transformed[4:0], transformed[10:5], transformed[15:11]};
-                                        high_pixel = {transformed[20:16], transformed[26:21], transformed[31:27]};
-                                    end
-                                    lfb_write_color <= {(|lfb.byte_enable[3:2]), (|lfb.byte_enable[1:0])};
-                                    low_rgb = expand_rgb565(low_pixel);
-                                    high_rgb = expand_rgb565(high_pixel);
-                                    pipeline_valid = {(|lfb.byte_enable[3:2]), (|lfb.byte_enable[1:0])};
-                                end
-                                4'd1, 4'd2: begin
-                                    lfb_color[0] <= lfb_565(transformed[15:0], lfb.state.lfb_mode[10:9], 1'b0);
-                                    lfb_color[1] <= lfb_565(transformed[31:16], lfb.state.lfb_mode[10:9], 1'b0);
-                                    low_pixel = lfb_565(transformed[15:0], lfb.state.lfb_mode[10:9], 1'b0);
-                                    high_pixel = lfb_565(transformed[31:16], lfb.state.lfb_mode[10:9], 1'b0);
-                                    low_rgb = expand_rgb565(low_pixel);
-                                    high_rgb = expand_rgb565(high_pixel);
-                                    lfb_write_color <= {(|lfb.byte_enable[3:2]), (|lfb.byte_enable[1:0])};
-                                    pipeline_valid = {(|lfb.byte_enable[3:2]), (|lfb.byte_enable[1:0])};
-                                    if (format == 4'd2) begin
-                                        low_alpha = transformed[lfb.state.lfb_mode[10] ? 0 : 15] ? 8'hff : 8'h00;
-                                        high_alpha = transformed[lfb.state.lfb_mode[10] ? 16 : 31] ? 8'hff : 8'h00;
-                                    end
-                                    if (format == 4'd2 && lfb.state.fbz_mode[18]) begin
-                                        lfb_aux[0] <= transformed[lfb.state.lfb_mode[10] ? 0 : 15] ? 16'h00ff : 16'h0000;
-                                        lfb_aux[1] <= transformed[lfb.state.lfb_mode[10] ? 16 : 31] ? 16'h00ff : 16'h0000;
-                                        lfb_write_aux <= {(|lfb.byte_enable[3:2]), (|lfb.byte_enable[1:0])};
-                                    end
-                                end
-                                4'd4, 4'd5: begin
-                                    low_rgb = lfb_rgb888(transformed, lfb.state.lfb_mode[10:9]);
-                                    lfb_color[0] <= rgb888_to_565(
-                                        lfb_rgb888(transformed, lfb.state.lfb_mode[10:9]));
-                                    lfb_write_color <= {1'b0, |lfb.byte_enable};
-                                    pipeline_valid = {1'b0, |lfb.byte_enable};
-                                    if (format == 4'd5)
-                                        low_alpha = lfb.state.lfb_mode[10] ?
-                                                    transformed[7:0] : transformed[31:24];
-                                    if (format == 4'd5 && lfb.state.fbz_mode[18]) begin
-                                        lfb_aux[0] <= {8'd0, lfb.state.lfb_mode[10] ?
-                                            transformed[7:0] : transformed[31:24]};
-                                        lfb_write_aux <= {1'b0, |lfb.byte_enable};
-                                    end
-                                end
-                                4'd12: begin
-                                    low_pixel = transformed[15:0];
-                                    low_depth = transformed[31:16];
-                                    pipeline_valid = {1'b0, |lfb.byte_enable};
-                                    if (lfb.state.lfb_mode[9])
-                                        low_pixel = {transformed[4:0], transformed[10:5], transformed[15:11]};
-                                    low_rgb = expand_rgb565(low_pixel);
-                                    lfb_color[0] <= low_pixel;
-                                    lfb_write_color <= {1'b0, |lfb.byte_enable[1:0]};
-                                    lfb_write_aux <= {1'b0, |lfb.byte_enable[3:2]};
-                                    lfb_aux[0] <= transformed[31:16];
-                                end
-                                4'd13, 4'd14: begin
-                                    low_pixel = lfb_565(transformed[15:0], lfb.state.lfb_mode[10:9], 1'b0);
-                                    low_rgb = expand_rgb565(low_pixel);
-                                    low_depth = transformed[31:16];
-                                    pipeline_valid = {1'b0, |lfb.byte_enable};
-                                    if (format == 4'd14)
-                                        low_alpha = transformed[lfb.state.lfb_mode[10] ? 0 : 15] ? 8'hff : 8'h00;
-                                    lfb_color[0] <= lfb_565(transformed[15:0], lfb.state.lfb_mode[10:9], 1'b0);
-                                    lfb_write_color <= {1'b0, |lfb.byte_enable[1:0]};
-                                    lfb_write_aux <= {1'b0, |lfb.byte_enable[3:2]};
-                                    lfb_aux[0] <= format == 4'd14 && lfb.state.fbz_mode[18] ?
-                                                  (transformed[lfb.state.lfb_mode[10] ? 0 : 15] ? 16'h00ff : 16'h0000) :
-                                                  transformed[31:16];
-                                end
-                                4'd15: begin
-                                    low_rgb = lfb.state.color1[23:0];
-                                    high_rgb = lfb.state.color1[23:0];
-                                    low_depth = transformed[15:0];
-                                    high_depth = transformed[31:16];
-                                    pipeline_valid = {(|lfb.byte_enable[3:2]), (|lfb.byte_enable[1:0])};
-                                    lfb_write_aux <= {(|lfb.byte_enable[3:2]), (|lfb.byte_enable[1:0])};
-                                end
-                                default: begin end
-                            endcase
-                            lfb_pipeline_rgb[0] <= low_rgb;
-                            lfb_pipeline_rgb[1] <= high_rgb;
-                            lfb_pipeline_alpha[0] <= low_alpha;
-                            lfb_pipeline_alpha[1] <= high_alpha;
-                            lfb_pipeline_depth[0] <= low_depth;
-                            lfb_pipeline_depth[1] <= high_depth;
-                            lfb_pipeline_valid <= pipeline_valid;
-                            lfb_pixel_x <= x_byte[10:1];
-                            lfb_pixel_y <= y_value[9:0];
-                            lfb_step <= 3'd0;
-                            if (lfb.state.lfb_mode[8]) begin
-                                pixel_source_lfb <= 1'b1;
-                                state <= ST_LFB_PIPE_SETUP;
-                            end else begin
-                                pixel_source_lfb <= 1'b0;
-                                state <= ST_LFB_WRITE;
-                            end
-                        end
+                        taken.fbz_color_path <= now.fbz_color_path;
+                        taken.fog_mode <= now.fog_mode;
+                        taken.alpha_mode <= now.alpha_mode;
+                        taken.fbi_init1 <= now.fbi_init1;
+                        taken.fbi_init2 <= now.fbi_init2;
+                        taken.video_dimensions <= now.video_dimensions;
+                        lfb_step <= 3'd0;
+                        pixel_source_lfb <= lfb.write && now.lfb_mode[8];
+                        state <= !lfb.write ? ST_LFB_READ_REQ :
+                                 now.lfb_mode[8] ? ST_LFB_PIPE_SETUP : ST_LFB_WRITE;
                     end else if (command_valid && command_ready) begin
-                        work <= command.state;
-                        if (command.state.stipple_generation != observed_stipple_generation) begin
-                            stipple_value <= command.state.stipple;
-                            observed_stipple_generation <= command.state.stipple_generation;
-                        end
+                        taken <= command.state;
                         if (command.kind == SST1_COMMAND_FASTFILL) begin
-                            fill_left <= command.state.clip_left_right[25:16];
-                            fill_right <= command.state.clip_left_right[9:0];
-                            if (command.state.fbz_mode[17]) begin
+                            fill_left <= now.clip_left_right[25:16];
+                            fill_right <= now.clip_left_right[9:0];
+                            if (now.fbz_mode[17]) begin
                                 fill_high <= command.state.video_dimensions[25:16] -
-                                             command.state.clip_low_y_high_y[25:16];
+                                             now.clip_low_y_high_y[25:16];
                             end else begin
-                                fill_high <= command.state.clip_low_y_high_y[9:0];
+                                fill_high <= now.clip_low_y_high_y[9:0];
                             end
-                            fill_group <= {1'b0, command.state.clip_left_right[25:19]};
-                            fill_y <= command.state.fbz_mode[17] ?
+                            fill_group <= {1'b0, now.clip_left_right[25:19]};
+                            fill_y <= now.fbz_mode[17] ?
                                       command.state.video_dimensions[25:16] -
-                                      command.state.clip_low_y_high_y[9:0] :
-                                      command.state.clip_low_y_high_y[25:16];
+                                      now.clip_low_y_high_y[9:0] :
+                                      now.clip_low_y_high_y[25:16];
                             fill_aux <= 1'b0;
                             color_span_valid <= 1'b0;
                             aux_span_valid <= 1'b0;
@@ -1237,7 +1113,7 @@ module sst1_fbi #(
                 end
                 ST_LFB_READ_REQ: if (request_fire) state <= ST_LFB_READ_WAIT;
                 ST_LFB_READ_WAIT: if (mem_rsp_valid && mem_rsp_ready) begin
-                    read_word = 32'(mem_rsp.rdata >> (lfb_read_lane * 8));
+                    read_word = response_word;
                     if (work.lfb_mode[15])
                         read_word = {read_word[15:0], read_word[31:16]};
                     if (work.lfb_mode[16])
@@ -1250,11 +1126,7 @@ module sst1_fbi #(
                 ST_LFB_READ_RSP: if (lfb_read_rsp_ready) state <= ST_IDLE;
 
                 ST_LFB_PIPE_SETUP: begin
-                    if (lfb_pipeline_valid[lfb_step[0]]) begin
-                        triangle_color_address <= lfb_color_address +
-                                                  (lfb_step[0] ? 2 : 0);
-                        triangle_aux_address <= lfb_aux_address +
-                                                (lfb_step[0] ? 2 : 0);
+                    if (lfb_pixel_valid) begin
                         pixel_stipple_latched <= stipple_candidate;
                         if (!work.fbz_mode[12])
                             stipple_value <= {stipple_value[30:0], stipple_value[31]};
@@ -1344,19 +1216,11 @@ module sst1_fbi #(
                                                 clamp_color(green_value),
                                                 clamp_color(blue_value)};
                             stream_iter_alpha <= clamp_color(alpha_value);
-                            stream_iter_z <= z_value;
+                            stream_iter_z <= clamp_depth(z_value);
                             stream_iter_w <= w_value;
                             stream_iter_tw <= tw_value;
                             stream_iter_s <= s_value;
                             stream_iter_t <= t_value;
-                            stream_color_address <= draw_base +
-                                (work.fbz_mode[17] ?
-                                 (work.video_dimensions[25:16] - 1'b1 - raster_y) :
-                                 raster_y) * row_width + raster_x * 2;
-                            stream_aux_address <= aux_base +
-                                (work.fbz_mode[17] ?
-                                 (work.video_dimensions[25:16] - 1'b1 - raster_y) :
-                                 raster_y) * row_width + raster_x * 2;
                             pixels_in <= {8'd0, pixels_in[23:0] + 1'b1};
                             last_alpha <= alpha_value[31:0];
                             last_w <= w_value[31:0];
@@ -1403,25 +1267,11 @@ module sst1_fbi #(
                     if (mem_rsp_valid && mem_rsp_ready) begin
                         if (mem_rsp.tag == 8'h20) begin
                             aux_span_valid <= !mem_rsp.error;
-                            aux_span_line <= triangle_aux_address[23:4];
-                            aux_span_data <= mem_rsp.rdata;
-                            destination_aux <= 16'(mem_rsp.rdata >>
-                                                   (triangle_aux_address[3:0] * 8));
-                            if (write_probe_hit[0])
-                                destination_aux[7:0] <= write_probe_data[7:0];
-                            if (write_probe_hit[1])
-                                destination_aux[15:8] <= write_probe_data[15:8];
+                            destination_aux <= aux_probe_hit ? aux_probe_data : response_half;
                             triangle_aux_done <= 1'b1;
                         end else if (mem_rsp.tag == 8'h21) begin
                             color_span_valid <= !mem_rsp.error;
-                            color_span_line <= triangle_color_address[23:4];
-                            color_span_data <= mem_rsp.rdata;
-                            destination_color <= 16'(mem_rsp.rdata >>
-                                                     (triangle_color_address[3:0] * 8));
-                            if (write_probe_hit[0])
-                                destination_color[7:0] <= write_probe_data[7:0];
-                            if (write_probe_hit[1])
-                                destination_color[15:8] <= write_probe_data[15:8];
+                            destination_color <= color_probe_hit ? color_probe_data : response_half;
                             triangle_color_done <= 1'b1;
                         end
                     end
@@ -1484,7 +1334,8 @@ module sst1_fbi #(
 `ifndef SYNTHESIS
     property p_memory_request_stable;
         @(posedge clk) disable iff (!reset_n)
-            mem_req_valid && !mem_req_ready |=> mem_req_valid && $stable(mem_req);
+            mem_req_valid && !mem_req_ready |=> mem_req_valid && $stable(mem_req.addr) && $stable(mem_req.tag) && $stable(mem_req.beats) &&
+                $stable(mem_req.write) && (!mem_req.write || ($stable(mem_req.wdata) && $stable(mem_req.wstrb)));
     endproperty
     assert property (p_memory_request_stable);
 

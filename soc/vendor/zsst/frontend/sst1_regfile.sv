@@ -14,8 +14,8 @@ module sst1_regfile (
     input  logic                          read_enable,
     input  logic [11:0]                   read_address,
     output logic [31:0]                   read_data,
-    output logic                          read_initialized,
     output logic                          remap_enable,
+    input  logic                          state_taken,           // the engine has taken a command (and the stipple pattern with it)
     output sst1_pkg::sst1_render_state_t  render_state
 );
     import sst1_regs_pkg::*;
@@ -26,10 +26,11 @@ module sst1_regfile (
     // those jobs in one 256-word flip-flop array built a very large 32-bit
     // asynchronous read mux.  Keep the actively interpreted state explicit
     // and mirror all writes into one synchronous byte-write BRAM instead.
-    (* ram_style = "block" *)
-    logic [31:0] readback [0:255];
-    logic [255:0] initialized;
-    integer byte_index;
+    // (ku5p-x86) After a reset the front end writes 0 to all of it; the fog table is in the pixel pipeline.
+    sst1_byte_ram #(.ADDRESS_BITS(8)) readback (
+        .clk, .write_enable({4{write_valid}} & write_byte_enable), .write_address(write_address[9:2]), .write_data,
+        .read_enable, .read_address(read_address[9:2]), .read_data
+    );
     integer state_index;
 
     function automatic logic [31:0] merge_bytes(
@@ -50,25 +51,12 @@ module sst1_regfile (
 
     always_ff @(posedge clk) begin
         if (!reset_n) begin
-            initialized <= '0;
-            read_data <= '0;
-            read_initialized <= 1'b0;
             remap_enable <= 1'b0;
             render_state <= '0;
         end else begin
-            if (read_enable) begin
-                read_initialized <= initialized[read_address[9:2]];
-                read_data <= initialized[read_address[9:2]] ?
-                             readback[read_address[9:2]] : 32'd0;
-            end
-
+            if (state_taken)
+                render_state.stipple_fresh <= 1'b0;
             if (write_valid) begin
-                for (byte_index = 0; byte_index < 4; byte_index = byte_index + 1)
-                    if (write_byte_enable[byte_index])
-                        readback[write_address[9:2]][byte_index*8 +: 8] <=
-                            write_data[byte_index*8 +: 8];
-                initialized[write_address[9:2]] <= 1'b1;
-
                 for (state_index = 0; state_index < 30; state_index = state_index + 1)
                     if (write_address == 12'h008 + 12'(state_index * 4)) begin
                         // W by chip: the FBI's here, the TREX's below
@@ -95,12 +83,6 @@ module sst1_regfile (
                                 write_extended_data[63:32];
                         end
                     end
-
-                for (state_index = 0; state_index < 32; state_index = state_index + 1)
-                    if (write_address == 12'(ZSST1_REG_FOGTABLE00 + state_index * 4))
-                        render_state.fog_table[state_index] <=
-                            merge_bytes(render_state.fog_table[state_index],
-                                        write_data, write_byte_enable);
 
                 for (state_index = 0; state_index < 9; state_index = state_index + 1)
                     if (write_address == 12'h300 + 12'(state_index * 4))
@@ -153,8 +135,7 @@ module sst1_regfile (
                         render_state.stipple <= merge_bytes(
                             render_state.stipple, write_data,
                             write_byte_enable);
-                        render_state.stipple_generation <=
-                            render_state.stipple_generation + 1'b1;
+                        render_state.stipple_fresh <= 1'b1;
                     end
                     ZSST1_REG_COLOR0:
                         render_state.color0 <= merge_bytes(

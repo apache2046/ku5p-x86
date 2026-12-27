@@ -3511,8 +3511,8 @@
   ]
  },
  {
-  "name": "vd_rows_33_instead_of_32",
-  "bug": "planted: rows: 33 instead of 32",
+  "name": "vd_rows_40_instead_of_32",
+  "bug": "planted: rows: 40 columns left out instead of 32",
   "fixed": "",
   "tests": [
    "voodoo_random"
@@ -3520,8 +3520,8 @@
   "edits": [
    [
     "soc/vendor/zsst/fbi/sst1_spans.sv",
-    "x <= x + 17'sd32;",
-    "x <= x + 17'sd33;"
+    "+ (next_row ? 14'd0 : skip ? 14'd4 : 14'd1)",
+    "+ (next_row ? 14'd0 : skip ? 14'd5 : 14'd1)"
    ]
   ]
  },
@@ -3535,8 +3535,8 @@
   "edits": [
    [
     "soc/vendor/zsst/fbi/sst1_spans.sv",
-    "x_high <= $signed({7'd0, clip_right}) - 17'sd1;",
-    "x_high <= $signed({7'd0, clip_right});"
+    "$signed({3'd0, bound}) - 13'sd1 : p",
+    "$signed({3'd0, bound}) : p"
    ]
   ]
  },
@@ -3550,8 +3550,8 @@
   "edits": [
    [
     "soc/vendor/zsst/fbi/sst1_spans.sv",
-    "less[k] <= right[k];",
-    "less[k] <= 1'b0;"
+    "less[k]  <= right[k];",
+    "less[k]  <= 1'b0;"
    ]
   ]
  },
@@ -3565,8 +3565,8 @@
   "edits": [
    [
     "soc/vendor/zsst/fbi/sst1_spans.sv",
-    "less[k] <= right[k];",
-    "less[k] <= !right[k];"
+    "less[k]  <= right[k];",
+    "less[k]  <= !right[k];"
    ]
   ]
  },
@@ -3580,8 +3580,8 @@
   "edits": [
    [
     "soc/vendor/zsst/fbi/sst1_spans.sv",
-    "right[k]  = dy[k] == 0 ? (turn ? dx[k] <= 0 : dx[k] >= 0) :",
-    "right[k]  = dy[k] == 0 ? 1'b0 :"
+    "right[k]   = dy[k] == 0 ? dx[k] >= 0 : ",
+    "right[k]   = dy[k] == 0 ? 1'b0 : "
    ]
   ]
  },
@@ -3610,8 +3610,8 @@
   "edits": [
    [
     "soc/vendor/zsst/tmu/sst1_texture_cache.sv",
-    "            tag_write_enable[allocation_way] = 1'b1;\n        end\n    end\n    assign fill_ends",
-    "        end\n    end\n    assign fill_ends"
+    "tag_write_enable = {2'b11, allocation_way, !allocation_way};",
+    "tag_write_enable = 4'b1100;"
    ]
   ]
  },
@@ -3747,6 +3747,51 @@
     "soc/vendor/zsst/frontend/sst1_frontend.sv",
     "popped_lfb && pop_allowed && !render_cmd_valid) ||",
     "popped_lfb && pop_allowed) ||"
+   ]
+  ]
+ },
+ {
+  "name": "vd_texture_tag_written_while_read",
+  "bug": "planted: texture: a tag written in the clock in which it is read (block RAM gives the old one) is not looked at",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/tmu/sst1_texture_cache.sv",
+    "port_same_set[p] <= tag_write_set == port_next[p][13:6];",
+    "port_same_set[p] <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "vd_lod_of_the_x_gradient_only",
+  "bug": "planted: texture: the LOD of a triangle without its Y gradient",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/tmu/sst1_tmu_front_staged.sv",
+    "axis_log[0] > axis_log[1] ? axis_log[0] : axis_log[1]",
+    "axis_log[0]"
+   ]
+  ]
+ },
+ {
+  "name": "vd_coordinates_of_the_next_pixel",
+  "bug": "planted: texture: the way past the exact LOD one clock too short",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/tmu/sst1_tmu_front_staged.sv",
+    "carry_ring[ring_place + 3'd1]",
+    "carry_ring[ring_place + 3'd2]"
    ]
   ]
  },

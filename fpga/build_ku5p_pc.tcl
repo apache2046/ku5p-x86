@@ -92,6 +92,7 @@ if {$resume_opt && [file exists "${outdir}/post_opt.dcp"]} {
   read_verilog -sv "${repo}/soc/vendor/zsst/sst1_core.sv"
   read_verilog -sv "${repo}/soc/vendor/zsst/sst1_device.sv"
   read_verilog -sv "${repo}/soc/vendor/zsst/sst1_perf_counters.sv"
+  read_verilog -sv "${repo}/soc/vendor/zsst/sst1_byte_ram.sv"
   read_verilog -sv "${repo}/soc/vendor/zsst/frontend/sst1_addr_decode.sv"
   read_verilog -sv "${repo}/soc/vendor/zsst/frontend/sst1_float_to_fixed.sv"
   read_verilog -sv "${repo}/soc/vendor/zsst/frontend/sst1_frontend.sv"

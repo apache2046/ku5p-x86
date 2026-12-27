@@ -1,29 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 `timescale 1ns/1ps
 
-// One asynchronous tag read and one synchronous update. The texture cache
-// replicates this small distributed RAM for each logical lookup port. That is
-// much cheaper, and easier to route, than implementing many asynchronous reads
-// from one flip-flop array with a separate 64:1 mux on every port.
-module sst1_texture_tag_ram #(
-    parameter integer INDEX_BITS = 6,
-    parameter integer TAG_BITS = 10
-) (
-    input  logic                    clk,
-    input  logic                    write_enable,
-    input  logic [INDEX_BITS-1:0]   write_address,
-    input  logic [TAG_BITS:0]       write_data,
-    input  logic [INDEX_BITS-1:0]   read_address,
-    output logic [TAG_BITS:0]       read_data
+// (ku5p-x86) What the texture cache knows of one set, in block RAM: read one clock ahead (the address of the lookup that comes next), written in four parts.
+// Read and written in the same clock: the old contents, the cache then looks at the write itself.
+module sst1_texture_tag_ram (
+    input  logic        clk,
+    input  logic [3:0]  write_enable,             // way 0, way 1, being filled, next victim
+    input  logic [7:0]  write_address,
+    input  logic [35:0] write_data,
+    input  logic [7:0]  read_address,
+    output logic [35:0] read_data
 );
-    (* ram_style = "distributed" *) logic [TAG_BITS:0]
-        storage [0:(1<<INDEX_BITS)-1];
+    (* ram_style = "block" *) logic [35:0] storage [0:255];
 
-    assign read_data = storage[read_address];
-
-    always_ff @(posedge clk)
-        if (write_enable)
-            storage[write_address] <= write_data;
+    always_ff @(posedge clk) begin
+        for (int part = 0; part < 4; part++)
+            if (write_enable[part])
+                storage[write_address][part*9 +: 9] <= write_data[part*9 +: 9];
+        read_data <= storage[read_address];
+    end
 endmodule
 
 // Two-way, four-read texture cache with coalescing miss contexts.  A
@@ -35,9 +30,10 @@ endmodule
 // 0.8 .. 1.8). At most two of the four lines of a bilinear sample share a set: tried for every base, width, height and texel size.
 // Without the prefetch of zSST and without its second look at the waiting lookups: neither made any of the recorded frames faster, both cost tag ports.
 // The tag of a line that is replaced is cleared at once, so nothing has to look at the fills under way to know what is resident.
+// (ku5p-x86) Area: the tags are in block RAM, one for each of the eight addresses that are looked at. The caller therefore shows the addresses of its next lookup
+// (next_address) one clock ahead, and all addresses come folded: {tag, set, byte of the line}. "Being filled" is a bit of the set (one fill of a set at a time),
+// so no address is compared with those of the fills. voodoo_mem never reports an error, so there is nothing for failed fills.
 module sst1_texture_cache #(
-    parameter integer INDEX_BITS = 8,
-    parameter integer LINE_BITS = 6,
     parameter integer MSHR_COUNT = 8,
     parameter integer WAIT_COUNT = 64
 ) (
@@ -46,64 +42,58 @@ module sst1_texture_cache #(
     input  logic                    memory_enable,
     input  logic [39:0]             memory_base,
     input  logic [23:0]             memory_size,
+    input  logic [21:0]             next_address [0:3],
     input  logic                    lookup_valid,
     output logic                    lookup_ready,
     input  logic [3:0]              lookup_mask,
     input  logic [21:0]             lookup_address [0:3],
     input  logic [7:0]              lookup_id,
     output logic                    response_valid,
-    input  logic                    response_ready,
     output logic [15:0]             response_texel [0:3],
     output logic [7:0]              response_id,
     output logic                    response_error,
     input  logic                    invalidate_valid,
-    input  logic [21:0]             invalidate_address,
+    input  logic [7:0]              invalidate_set,
     output logic                    mem_req_valid,
     input  logic                    mem_req_ready,
     output sst1_pkg::sst1_mem_req_t mem_req,
     input  logic                    mem_rsp_valid,
     output logic                    mem_rsp_ready,
     input  sst1_pkg::sst1_mem_rsp_t mem_rsp,
+    output logic                    initializing,    // 256 clocks after a reset: the caller clears its tables with the same count
+    output logic [7:0]              init_index,
     output logic                    idle,
     output sst1_pkg::sst1_cache_perf_events_t perf_events
 );
     import sst1_pkg::*;
 
-    localparam integer LINE_BYTES = 1 << LINE_BITS;
-    localparam integer LINE_COUNT = 1 << INDEX_BITS;
-    localparam integer TAG_BITS = 22 - LINE_BITS - INDEX_BITS;
-    localparam integer BEATS_PER_LINE = LINE_BYTES / 16;
-    localparam integer BEAT_BITS = $clog2(BEATS_PER_LINE);
-    localparam integer RAM_ADDRESS_BITS = INDEX_BITS + LINE_BITS - 4;
+    localparam integer LINE_BITS = 6;
+    localparam integer BEATS_PER_LINE = 4;
     localparam integer MSHR_BITS = $clog2(MSHR_COUNT);
     localparam integer WAIT_BITS = $clog2(WAIT_COUNT);
     localparam integer WAIT_PAYLOAD_BITS = 101;
-    localparam integer WAY_COUNT = 2;
-    localparam integer WAY_BITS = $clog2(WAY_COUNT);
-    localparam integer TAG_LIVE_BASE = 0;
-    localparam integer TAG_HEAD_BASE = 4;
-    localparam integer TAG_LOOKUP_COUNT = 8;
 
-    (* ram_style = "distributed" *) logic [WAY_BITS-1:0] replacement_way [0:LINE_COUNT-1];
-    logic [INDEX_BITS-1:0] tag_lookup_address [0:TAG_LOOKUP_COUNT-1];
-    logic [TAG_BITS:0] tag_lookup_data [0:TAG_LOOKUP_COUNT-1]
-                                          [0:WAY_COUNT-1];
-    logic [TAG_BITS:0] allocation_tag_data [0:WAY_COUNT-1];
-    logic tag_write_enable [0:WAY_COUNT-1];
-    logic [INDEX_BITS-1:0] tag_write_address;
-    logic [TAG_BITS:0] tag_write_data [0:WAY_COUNT-1];
-    logic cache_initializing;
-    logic [INDEX_BITS-1:0] cache_init_index;
+    typedef struct packed { logic valid; logic [7:0] tag; } way_t;
 
-    // Keep the active and prefetched heads in registers. Requests behind
-    // them use a synchronous simple-dual-port memory, allowing one enqueue
-    // and one replay dequeue per clock without an asynchronous 64-way mux.
-    // Vivado maps this shallow 64 x 101 store efficiently into RAM64M LUTRAM;
-    // forcing a K26 block RAM would waste most of a much deeper primitive.
-    logic [WAIT_PAYLOAD_BITS-1:0] wait_memory [0:WAIT_COUNT-1];
-    logic [WAIT_PAYLOAD_BITS-1:0] wait_front_payload;
-    logic [WAIT_PAYLOAD_BITS-1:0] wait_prefetch_payload;
+    // Eight addresses: 0-3 the lookup that arrives, 4-7 the oldest one that waits
+    logic [21:0] port_next [0:7], port_address [0:7];
+    logic [35:0] tag_data [0:7];
+    logic [7:0] port_fill, port_victim, port_same_set, port_same_tag;
+    logic [1:0] port_hit [0:7], port_resident [0:7];
+
+    logic [3:0] tag_write_enable;
+    logic [7:0] tag_write_set, tag_write_tag;
+    logic tag_write_resident, tag_write_fill, tag_write_victim;
+    logic [3:0] written_part;                        // the write of the clock before
+    logic written_resident, written_fill, written_victim;
+
+    // The oldest waiting lookup and the one behind it are in registers (the
+    // second either straight from the caller or from the block RAM with the rest)
+    (* ram_style = "block" *) logic [WAIT_PAYLOAD_BITS-1:0] wait_memory [0:WAIT_COUNT-1];
+    logic [WAIT_PAYLOAD_BITS-1:0] wait_front_payload, wait_front_next;
+    logic [WAIT_PAYLOAD_BITS-1:0] wait_second_direct, wait_second_stored, wait_second;
     logic [WAIT_PAYLOAD_BITS-1:0] wait_push_payload;
+    logic wait_second_is_stored, wait_take_new, wait_take_second, wait_read;
     logic wait_front_error;
     logic [3:0] wait_front_mask;
     logic [21:0] wait_front_address [0:3];
@@ -111,61 +101,44 @@ module sst1_texture_cache #(
     logic [WAIT_BITS-1:0] wait_head, wait_tail;
     logic [WAIT_BITS:0] wait_count;
     logic [3:0] head_hit;
-    logic [WAY_BITS-1:0] head_way [0:3];
-    logic [WAY_BITS:0] head_lookup [0:3];
-    logic head_all_hit, head_line_error;
+    logic head_all_hit;
     logic wait_push, wait_pop;
 
     logic mshr_valid [0:MSHR_COUNT-1];
     logic mshr_issued [0:MSHR_COUNT-1];
-    logic mshr_error [0:MSHR_COUNT-1];
-    logic [21:0] mshr_line [0:MSHR_COUNT-1];
-    logic [BEAT_BITS-1:0] mshr_beat [0:MSHR_COUNT-1];
-    logic [WAY_BITS-1:0] mshr_way [0:MSHR_COUNT-1];
-    logic [INDEX_BITS-1:0] mshr_set [0:MSHR_COUNT-1];
+    (* ram_style = "distributed" *) logic [16:0] mshr_line [0:MSHR_COUNT-1];   // way, tag, set
+    logic [16:0] issue_line, response_line;
+    logic [1:0] response_beat;                       // the beats of a line come one after the other
     logic allocate, tag_port_free, fill_ends;
 
     logic [3:0] live_hit;
-    logic [WAY_BITS-1:0] live_way [0:3];
-    logic [WAY_BITS:0] live_lookup [0:3];
     logic live_all_hit, live_range_error;
     logic free_mshr_found;
     logic [MSHR_BITS-1:0] free_mshr;
     logic issue_mshr_found;
     logic [MSHR_BITS-1:0] issue_mshr;
+    logic [7:0] allocation_wanted, allocation_select;
     logic allocation_found;
-    logic [21:0] allocation_line;
-    logic allocation_line_active;
-    logic demand_allocation_found;
-    logic [21:0] demand_allocation_line;
-    logic live_allocation_found;
-    logic [21:0] live_allocation_line;
-    logic live_line_active;
-    logic response_slot_ready;
+    logic [15:0] allocation_line;
+    logic [1:0] allocation_resident;
+    logic allocation_victim, allocation_way;
     logic schedule_live, schedule_replay;
     logic scheduled_error;
     logic [7:0] scheduled_id;
     logic [21:0] scheduled_address [0:3];
-    logic [WAY_BITS-1:0] scheduled_way [0:3];
-    logic [WAY_BITS-1:0] allocation_way;
-    logic [INDEX_BITS-1:0] allocation_index;
+    logic [3:0] scheduled_way;
 
     logic cache_read_enable, cache_write_enable;
-    logic [RAM_ADDRESS_BITS:0] cache_read_address [0:3];
-    logic [RAM_ADDRESS_BITS:0] cache_write_address;
-    logic [127:0] cache_read_data [0:3];
-    logic [3:0] response_byte_offset [0:3];
-    logic [127:0] shifted_read_data [0:3];
+    logic [15:0] cache_read_data [0:3];
+    logic [3:0] response_odd;
     logic response_valid_reg, response_error_reg;
     logic [7:0] response_id_reg;
 
     logic [MSHR_BITS-1:0] response_mshr;
-    logic response_mshr_valid;
     logic any_wait, any_mshr;
     logic [4:0] mshr_occupancy;
 
-    integer comb_port, comb_mshr, busy_mshr, busy_way;
-    integer seq_port, reset_mshr, reset_way, tag_comb_way;
+    integer comb_port, comb_mshr, seq_port, reset_mshr;
 
     initial begin
         if ((MSHR_COUNT & (MSHR_COUNT - 1)) != 0 || MSHR_COUNT > 16)
@@ -174,117 +147,104 @@ module sst1_texture_cache #(
             $error("WAIT_COUNT must be a power of two");
     end
 
-    function automatic logic [INDEX_BITS-1:0] set_of(input logic [21:0] address);
-        return address[LINE_BITS +: INDEX_BITS] ^ INDEX_BITS'(address[21 -: TAG_BITS]);
-    endfunction
-
-    // Return the resident indication and way from one tag-array lookup.  Keep
-    // these together: separate hit and way helpers duplicate every tag compare
-    // for the live and replay ports and create a congested high-fanout cone.
-    function automatic logic [WAY_BITS:0] address_lookup(
-        input logic [TAG_BITS:0] way0_entry,
-        input logic [TAG_BITS:0] way1_entry,
-        input logic [21:0] address
-    );
-        logic [TAG_BITS-1:0] address_tag;
-        logic [TAG_BITS:0] active_entry;
-        integer active_way;
-        begin
-            address_tag = address[21 -: TAG_BITS];
-            address_lookup = '0;
-            for (active_way = 0; active_way < WAY_COUNT;
-                 active_way = active_way + 1) begin
-                active_entry = active_way == 0 ? way0_entry : way1_entry;
-                if (active_entry[TAG_BITS] &&
-                    active_entry[TAG_BITS-1:0] == address_tag) begin
-                    address_lookup[WAY_BITS-1:0] = WAY_BITS'(active_way);
-                    address_lookup[WAY_BITS] = 1'b1;
-                end
-            end
-        end
-    endfunction
-
-    generate
-        genvar tag_port, tag_way;
-        for (tag_port = 0; tag_port < TAG_LOOKUP_COUNT;
-             tag_port = tag_port + 1) begin : g_tag_port
-            for (tag_way = 0; tag_way < WAY_COUNT;
-                 tag_way = tag_way + 1) begin : g_tag_way
-                sst1_texture_tag_ram #(.INDEX_BITS(INDEX_BITS),
-                    .TAG_BITS(TAG_BITS)) tag_ram (
-                    .clk,
-                    .write_enable(tag_write_enable[tag_way]),
-                    .write_address(tag_write_address),
-                    .write_data(tag_write_data[tag_way]),
-                    .read_address(tag_lookup_address[tag_port]),
-                    .read_data(tag_lookup_data[tag_port][tag_way])
-                );
-            end
-        end
-
-        for (tag_way = 0; tag_way < WAY_COUNT;
-             tag_way = tag_way + 1) begin : g_allocation_tag_way
-            sst1_texture_tag_ram #(.INDEX_BITS(INDEX_BITS),
-                .TAG_BITS(TAG_BITS)) tag_ram (
-                .clk,
-                .write_enable(tag_write_enable[tag_way]),
-                .write_address(tag_write_address),
-                .write_data(tag_write_data[tag_way]),
-                .read_address(allocation_index),
-                .read_data(allocation_tag_data[tag_way])
-            );
-        end
-
-        genvar tag_request_port;
-        for (tag_request_port = 0; tag_request_port < 4;
-             tag_request_port = tag_request_port + 1) begin : g_tag_address
-            assign tag_lookup_address[TAG_LIVE_BASE + tag_request_port] =
-                set_of(lookup_address[tag_request_port]);
-            assign tag_lookup_address[TAG_HEAD_BASE + tag_request_port] =
-                set_of(wait_front_address[tag_request_port]);
-        end
-    endgenerate
-
+    // ---- tags ----
     always_comb
-        for (busy_mshr = 0; busy_mshr < MSHR_COUNT; busy_mshr = busy_mshr + 1)
-            mshr_set[busy_mshr] = set_of(mshr_line[busy_mshr]);
+        for (int p = 0; p < 4; p++) begin
+            port_next[p] = next_address[p];
+            port_next[p + 4] = wait_front_next[12 + p*22 +: 22];
+            port_address[p] = lookup_address[p];
+            port_address[p + 4] = wait_front_address[p];
+        end
 
+    for (genvar p = 0; p < 8; p++) begin : tag_ports
+        sst1_texture_tag_ram tag_ram (
+            .clk, .write_enable(tag_write_enable), .write_address(tag_write_set),
+            .write_data({8'd0, tag_write_victim, 8'd0, tag_write_fill, {2{tag_write_resident, tag_write_tag}}}),
+            .read_address(port_next[p][13:6]), .read_data(tag_data[p])
+        );
+        always_ff @(posedge clk) begin
+            port_same_set[p] <= tag_write_set == port_next[p][13:6];
+            port_same_tag[p] <= tag_write_tag == port_next[p][21:14];
+        end
+        always_comb begin
+            for (int w = 0; w < 2; w++) begin
+                automatic way_t entry = way_t'(tag_data[p][w*9 +: 9]);
+                port_resident[p][w] = port_same_set[p] && written_part[w] ? written_resident : entry.valid;
+                port_hit[p][w] = port_same_set[p] && written_part[w] ? written_resident && port_same_tag[p] :
+                                 entry.valid && entry.tag == port_address[p][21:14];
+            end
+            port_fill[p] = port_same_set[p] && written_part[2] ? written_fill : tag_data[p][18];
+            port_victim[p] = port_same_set[p] && written_part[3] ? written_victim : tag_data[p][27];
+        end
+    end
+    always_ff @(posedge clk) begin
+        written_part <= tag_write_enable;
+        written_resident <= tag_write_resident;
+        written_fill <= tag_write_fill;
+        written_victim <= tag_write_victim;
+    end
+
+    // One write of a set in a clock: cleared after a reset, an upload of
+    // texels (nothing is under way then), the end of a fill, or a line given
+    // to a new fill.
+    always_comb begin
+        tag_write_enable = 4'b0000;
+        tag_write_set = allocation_line[7:0];
+        tag_write_tag = response_line[15:8];
+        tag_write_resident = 1'b0;
+        tag_write_fill = 1'b0;
+        tag_write_victim = 1'b0;
+        if (initializing) begin
+            tag_write_set = init_index;
+            tag_write_enable = 4'b1111;
+        end else if (invalidate_valid) begin
+            tag_write_set = invalidate_set;
+            tag_write_enable = 4'b0011;
+        end else if (fill_ends) begin
+            tag_write_set = response_line[7:0];
+            tag_write_enable = {2'b01, response_line[16], !response_line[16]};
+            tag_write_resident = 1'b1;
+        end else if (allocate) begin
+            tag_write_enable = {2'b11, allocation_way, !allocation_way};
+            tag_write_fill = 1'b1;
+            tag_write_victim = !allocation_way;
+        end
+    end
+    assign fill_ends = mem_rsp_valid && mem_rsp_ready &&
+                       (mem_rsp.last || response_beat == 2'(BEATS_PER_LINE-1));
+    assign tag_port_free = !initializing && !invalidate_valid && !fill_ends;
+    assign allocate = allocation_found && free_mshr_found && tag_port_free;
+
+    // ---- data: four copies, one halfword of each in a clock ----
+    for (genvar p = 0; p < 4; p++) begin : g_cache_ram
+        sst1_texture_cache_ram ram (
+            .clk, .write_enable(cache_write_enable),
+            .write_address({response_line[16], response_line[7:0], response_beat}), .write_data(mem_rsp.rdata),
+            .read_enable(cache_read_enable),
+            .read_address({scheduled_way[p], scheduled_address[p][13:1]}),
+            .read_data(cache_read_data[p])
+        );
+        // (the upper byte only matters for 16-bit texels, and these are even)
+        assign response_texel[p] = response_error_reg ? 16'd0 :
+            {cache_read_data[p][15:8], response_odd[p] ? cache_read_data[p][15:8] : cache_read_data[p][7:0]};
+    end
+
+    // ---- the lookup that arrives, and the oldest one that waits ----
     assign wait_front_id = wait_front_payload[7:0];
     assign wait_front_mask = wait_front_payload[11:8];
-    assign wait_front_address[0] = wait_front_payload[33:12];
-    assign wait_front_address[1] = wait_front_payload[55:34];
-    assign wait_front_address[2] = wait_front_payload[77:56];
-    assign wait_front_address[3] = wait_front_payload[99:78];
+    for (genvar p = 0; p < 4; p++) begin : g_wait_address
+        assign wait_front_address[p] = wait_front_payload[12 + p*22 +: 22];
+    end
     assign wait_front_error = wait_front_payload[100];
-
-    generate
-        genvar ram_port;
-        for (ram_port = 0; ram_port < 4; ram_port = ram_port + 1) begin : g_cache_ram
-            sst1_texture_cache_ram #(.ADDRESS_BITS(RAM_ADDRESS_BITS + 1)) ram (
-                .clk, .write_enable(cache_write_enable),
-                .write_address(cache_write_address), .write_data(mem_rsp.rdata),
-                .read_enable(cache_read_enable),
-                .read_address(cache_read_address[ram_port]),
-                .read_data(cache_read_data[ram_port])
-            );
-        end
-    endgenerate
 
     always_comb begin
         live_range_error = !memory_enable;
         for (comb_port = 0; comb_port < 4; comb_port = comb_port + 1) begin
-            live_lookup[comb_port] =
-                address_lookup(
-                    tag_lookup_data[TAG_LIVE_BASE + comb_port][0],
-                    tag_lookup_data[TAG_LIVE_BASE + comb_port][1],
-                    lookup_address[comb_port]);
-            live_hit[comb_port] = !lookup_mask[comb_port] ||
-                                  live_lookup[comb_port][WAY_BITS];
-            live_way[comb_port] =
-                live_lookup[comb_port][WAY_BITS-1:0];
+            live_hit[comb_port] = !lookup_mask[comb_port] || |port_hit[comb_port];
             if (lookup_mask[comb_port] &&
-                ({2'd0, lookup_address[comb_port][21:LINE_BITS],
-                  {LINE_BITS{1'b0}}} + LINE_BYTES > memory_size))
+                ({2'd0, lookup_address[comb_port][21:14],
+                  lookup_address[comb_port][13:6] ^ lookup_address[comb_port][21:14],
+                  {LINE_BITS{1'b0}}} + 24'd64 > memory_size))
                 live_range_error = 1'b1;
         end
         live_all_hit = &live_hit;
@@ -294,27 +254,10 @@ module sst1_texture_cache #(
 
         any_wait = wait_count != 0;
         head_all_hit = 1'b1;
-        head_line_error = 1'b0;
         for (comb_port = 0; comb_port < 4; comb_port = comb_port + 1) begin
-            head_lookup[comb_port] =
-                address_lookup(
-                    tag_lookup_data[TAG_HEAD_BASE + comb_port][0],
-                    tag_lookup_data[TAG_HEAD_BASE + comb_port][1],
-                    wait_front_address[comb_port]);
-            head_hit[comb_port] = !any_wait ||
-                                  !wait_front_mask[comb_port] ||
-                                  head_lookup[comb_port][WAY_BITS];
-            head_way[comb_port] =
-                head_lookup[comb_port][WAY_BITS-1:0];
+            head_hit[comb_port] = !wait_front_mask[comb_port] ||
+                                  |port_hit[comb_port + 4];
             head_all_hit = head_all_hit && head_hit[comb_port];
-            for (comb_mshr = 0; comb_mshr < MSHR_COUNT;
-                 comb_mshr = comb_mshr + 1)
-                if (any_wait && mshr_valid[comb_mshr] &&
-                    mshr_error[comb_mshr] &&
-                    wait_front_mask[comb_port] &&
-                    mshr_line[comb_mshr][21:LINE_BITS] ==
-                    wait_front_address[comb_port][21:LINE_BITS])
-                    head_line_error = 1'b1;
         end
 
         free_mshr_found = 1'b0;
@@ -332,110 +275,61 @@ module sst1_texture_cache #(
                 free_mshr = MSHR_BITS'(comb_mshr);
             end
             if (mshr_valid[comb_mshr] && !mshr_issued[comb_mshr] &&
-                !mshr_error[comb_mshr] &&
                 !issue_mshr_found) begin
                 issue_mshr_found = 1'b1;
                 issue_mshr = MSHR_BITS'(comb_mshr);
             end
         end
 
-        demand_allocation_found = 1'b0;
-        demand_allocation_line = '0;
-        allocation_line_active = 1'b0;
+        // A line to fetch: first those the oldest waiting lookup needs. Once
+        // they are under way the lookup that arrives, already on its way into
+        // the replay queue in this clock, shows independent lines.  Only one
+        // fill of a set (two ways) is in flight at a time: an older response
+        // could overwrite the newer line or its tag.
         for (comb_port = 0; comb_port < 4; comb_port = comb_port + 1) begin
-            if (any_wait && !wait_front_error && !head_line_error &&
-                wait_front_mask[comb_port] && !head_hit[comb_port] &&
-                !demand_allocation_found) begin
-                allocation_line_active = 1'b0;
-                for (comb_mshr = 0; comb_mshr < MSHR_COUNT;
-                     comb_mshr = comb_mshr + 1)
-                    // Only one fill of a set (two ways) is in flight at a time:
-                    // an older response could overwrite the newer line or
-                    // its tag.
-                    if (mshr_valid[comb_mshr] &&
-                        (mshr_line[comb_mshr][21:LINE_BITS] ==
-                         wait_front_address[comb_port][21:LINE_BITS] ||
-                         mshr_set[comb_mshr] == set_of(wait_front_address[comb_port])))
-                        allocation_line_active = 1'b1;
-                if (!allocation_line_active) begin
-                    demand_allocation_found = 1'b1;
-                    demand_allocation_line =
-                        wait_front_address[comb_port];
-                end
-            end
+            allocation_wanted[comb_port] =
+                any_wait && !wait_front_error && wait_front_mask[comb_port] &&
+                port_hit[comb_port + 4] == 2'b00 && !port_fill[comb_port + 4];
+            allocation_wanted[comb_port + 4] =
+                !initializing && lookup_valid && !live_range_error && lookup_mask[comb_port] &&
+                port_hit[comb_port] == 2'b00 && !port_fill[comb_port];
         end
-
-        // Once the oldest replay dependency has a fill in flight, use the
-        // currently arriving lookup to discover later independent lines.
-        // The request is already captured in the replay queue this cycle, so
-        // launching one of its fills early is safe and raises useful MSHR
-        // occupancy on 2-D texture walks.
-        live_allocation_found = 1'b0;
-        live_allocation_line = '0;
-        live_line_active = 1'b0;
-        for (comb_port = 0; comb_port < 4; comb_port = comb_port + 1) begin
-            if (!cache_initializing && lookup_valid && !live_range_error &&
-                lookup_mask[comb_port] &&
-                !live_hit[comb_port] && !live_allocation_found) begin
-                live_line_active = 1'b0;
-                for (comb_mshr = 0; comb_mshr < MSHR_COUNT;
-                     comb_mshr = comb_mshr + 1)
-                    if (mshr_valid[comb_mshr] &&
-                        (mshr_line[comb_mshr][21:LINE_BITS] ==
-                         lookup_address[comb_port][21:LINE_BITS] ||
-                         mshr_set[comb_mshr] == set_of(lookup_address[comb_port])))
-                        live_line_active = 1'b1;
-                if (!live_line_active) begin
-                    live_allocation_found = 1'b1;
-                    live_allocation_line = lookup_address[comb_port];
-                end
+        allocation_select = allocation_wanted & (~allocation_wanted + 8'd1);
+        allocation_found = |allocation_wanted;
+        allocation_line = '0;
+        allocation_resident = '0;
+        allocation_victim = 1'b0;
+        for (comb_port = 0; comb_port < 8; comb_port = comb_port + 1)
+            if (allocation_select[comb_port]) begin
+                allocation_line = allocation_line | port_address[comb_port ^ 4][21:LINE_BITS];
+                allocation_resident = allocation_resident | port_resident[comb_port ^ 4];
+                allocation_victim = allocation_victim | port_victim[comb_port ^ 4];
             end
-        end
+        allocation_way = allocation_resident[0] && (!allocation_resident[1] || allocation_victim);
 
-        allocation_found = demand_allocation_found || live_allocation_found;
-        response_slot_ready = !response_valid_reg || response_ready;
-        schedule_replay = !cache_initializing && response_slot_ready && any_wait &&
-                          (wait_front_error || head_line_error || head_all_hit);
-        schedule_live = !cache_initializing && response_slot_ready && !schedule_replay &&
+        // (the caller always takes the answer)
+        schedule_replay = !initializing && any_wait &&
+                          (wait_front_error || head_all_hit);
+        schedule_live = !initializing && !schedule_replay &&
                         lookup_valid && live_all_hit;
-        lookup_ready = !cache_initializing &&
-                       (live_all_hit ?
-                            (response_slot_ready && !schedule_replay) :
-                            wait_count < WAIT_COUNT);
+        lookup_ready = !initializing &&
+                       (live_all_hit ? !schedule_replay :
+                                       wait_count < WAIT_COUNT);
         wait_push = lookup_valid && lookup_ready && !live_all_hit;
         wait_pop = schedule_replay;
 
-        scheduled_error = 1'b0;
-        scheduled_id = lookup_id;
+        scheduled_error = schedule_replay && wait_front_error;
+        scheduled_id = schedule_replay ? wait_front_id : lookup_id;
         for (comb_port = 0; comb_port < 4; comb_port = comb_port + 1) begin
-            scheduled_address[comb_port] = lookup_address[comb_port];
-            scheduled_way[comb_port] = live_way[comb_port];
+            scheduled_address[comb_port] = schedule_replay ? wait_front_address[comb_port] : lookup_address[comb_port];
+            scheduled_way[comb_port] = schedule_replay ? port_hit[comb_port + 4][1] : port_hit[comb_port][1];
         end
-        if (schedule_replay) begin
-            scheduled_error = wait_front_error || head_line_error;
-            scheduled_id = wait_front_id;
-            for (comb_port = 0; comb_port < 4; comb_port = comb_port + 1) begin
-                scheduled_address[comb_port] = wait_front_address[comb_port];
-                scheduled_way[comb_port] = head_way[comb_port];
-            end
-        end
-
         cache_read_enable = (schedule_live || schedule_replay) && !scheduled_error;
-        for (comb_port = 0; comb_port < 4; comb_port = comb_port + 1) begin
-            cache_read_address[comb_port] =
-                {scheduled_way[comb_port],
-                 set_of(scheduled_address[comb_port]),
-                 scheduled_address[comb_port][LINE_BITS-1:4]};
-            shifted_read_data[comb_port] = cache_read_data[comb_port] >>
-                                           (response_byte_offset[comb_port] * 8);
-            response_texel[comb_port] = response_error_reg ? 16'd0 :
-                                                               shifted_read_data[comb_port][15:0];
-        end
 
         mem_req_valid = issue_mshr_found;
         mem_req = '0;
         mem_req.addr = memory_base +
-                       {18'd0, mshr_line[issue_mshr][21:LINE_BITS],
+                       {18'd0, issue_line[15:8], issue_line[7:0] ^ issue_line[15:8],
                         {LINE_BITS{1'b0}}};
         mem_req.beats = 8'(BEATS_PER_LINE);
         mem_req.tag = 8'h90 | 8'(issue_mshr);
@@ -443,73 +337,87 @@ module sst1_texture_cache #(
         mem_req.order_class = SST1_ORDER_RELAXED;
 
         response_mshr = mem_rsp.tag[MSHR_BITS-1:0];
-        response_mshr_valid = mshr_valid[response_mshr] &&
-                              mshr_issued[response_mshr] &&
-                              !mshr_error[response_mshr];
-        mem_rsp_ready = response_mshr_valid;
-        cache_write_enable = mem_rsp_valid && mem_rsp_ready && !mem_rsp.error;
-        cache_write_address =
-            {mshr_way[response_mshr],
-             mshr_set[response_mshr],
-             mshr_beat[response_mshr]};
+        mem_rsp_ready = mshr_valid[response_mshr] && mshr_issued[response_mshr];
+        cache_write_enable = mem_rsp_valid && mem_rsp_ready;
 
         response_valid = response_valid_reg;
         response_error = response_error_reg;
         response_id = response_id_reg;
-        idle = !cache_initializing && !any_wait && !any_mshr &&
+        idle = !initializing && !any_wait && !any_mshr &&
                !response_valid_reg;
     end
+    assign issue_line = mshr_line[issue_mshr];
+    assign response_line = mshr_line[response_mshr];
 
-    always_comb begin
-        allocation_line = demand_allocation_found ? demand_allocation_line : live_allocation_line;
-        allocation_index = set_of(allocation_line);
-    end
+    // ---- the queue of waiting lookups ----
+    assign wait_take_new = wait_push && (wait_count == 0 || (wait_pop && wait_count == 1));
+    assign wait_take_second = wait_pop && wait_count >= 2;
+    assign wait_read = wait_pop && wait_count >= 3;
+    assign wait_second = wait_second_is_stored ? wait_second_stored : wait_second_direct;
+    assign wait_front_next = wait_take_new ? wait_push_payload : wait_take_second ? wait_second : wait_front_payload;
 
-    always_comb begin
-        allocation_way = replacement_way[allocation_index];
-        if (!allocation_tag_data[0][TAG_BITS])
-            allocation_way = '0;
-        else if (!allocation_tag_data[1][TAG_BITS])
-            allocation_way = WAY_BITS'(1);
-    end
-
-    // Distributed RAM has no fabric reset. Clear one set per cycle after
-    // reset, then use its single write port for invalidations or completed
-    // fills. Invalidation wins over a simultaneous fill; dropping that tag is
-    // safe because the line will simply be fetched again on its next use.
-    always_comb begin
-        for (tag_comb_way = 0; tag_comb_way < WAY_COUNT;
-             tag_comb_way = tag_comb_way + 1) begin
-            tag_write_enable[tag_comb_way] = 1'b0;
-            tag_write_data[tag_comb_way] = '0;
+    always_ff @(posedge clk) begin
+        wait_front_payload <= wait_front_next;
+        if (wait_count == (wait_pop ? 2 : 1))
+            wait_second_direct <= wait_push_payload;
+        wait_memory[wait_tail] <= wait_push_payload;
+        if (wait_read)
+            wait_second_stored <= wait_memory[wait_head];
+        if (wait_read)
+            wait_second_is_stored <= 1'b1;
+        else if (wait_push && wait_count == (wait_pop ? 2 : 1))
+            wait_second_is_stored <= 1'b0;
+        if (allocate)
+            mshr_line[free_mshr] <= {allocation_way, allocation_line};
+        if (schedule_live || schedule_replay) begin
+            response_error_reg <= scheduled_error;
+            response_id_reg <= scheduled_id;
+            for (seq_port = 0; seq_port < 4; seq_port = seq_port + 1)
+                response_odd[seq_port] <= scheduled_address[seq_port][0];
         end
-        tag_write_address = cache_init_index;
-        if (cache_initializing) begin
-            for (tag_comb_way = 0; tag_comb_way < WAY_COUNT;
-                 tag_comb_way = tag_comb_way + 1)
-                tag_write_enable[tag_comb_way] = 1'b1;
-        end else if (invalidate_valid) begin
-            tag_write_address =
-                set_of(invalidate_address);
-            for (tag_comb_way = 0; tag_comb_way < WAY_COUNT;
-                 tag_comb_way = tag_comb_way + 1)
-                tag_write_enable[tag_comb_way] = 1'b1;
-        end else if (fill_ends) begin
-            tag_write_address = mshr_set[response_mshr];
-            tag_write_enable[mshr_way[response_mshr]] = 1'b1;
-            tag_write_data[mshr_way[response_mshr]] = {
-                !mshr_error[response_mshr] && !mem_rsp.error,
-                mshr_line[response_mshr][21 -: TAG_BITS]
-            };
-        end else if (allocate) begin
-            tag_write_address = allocation_index;
-            tag_write_enable[allocation_way] = 1'b1;
+
+        if (!reset_n) begin
+            initializing <= 1'b1;
+            init_index <= '0;
+            response_valid_reg <= 1'b0;
+            response_beat <= '0;
+            wait_head <= '0;
+            wait_tail <= '0;
+            wait_count <= '0;
+            for (reset_mshr = 0; reset_mshr < MSHR_COUNT; reset_mshr = reset_mshr + 1) begin
+                mshr_valid[reset_mshr] <= 1'b0;
+                mshr_issued[reset_mshr] <= 1'b0;
+            end
+        end else begin
+            if (initializing) begin
+                init_index <= init_index + 1'b1;
+                if (&init_index)
+                    initializing <= 1'b0;
+            end
+
+            response_valid_reg <= schedule_live || schedule_replay;
+
+            wait_count <= wait_count + (WAIT_BITS+1)'(wait_push) - (WAIT_BITS+1)'(wait_pop);
+            if (wait_push && !(wait_count == 0 || wait_count == (wait_pop ? 2 : 1) || (wait_pop && wait_count == 1)))
+                wait_tail <= wait_tail + 1'b1;
+            if (wait_read)
+                wait_head <= wait_head + 1'b1;
+
+            if (allocate) begin
+                mshr_valid[free_mshr] <= 1'b1;
+                mshr_issued[free_mshr] <= 1'b0;
+            end
+            if (mem_req_valid && mem_req_ready)
+                mshr_issued[issue_mshr] <= 1'b1;
+            if (mem_rsp_valid && mem_rsp_ready)
+                response_beat <= response_beat + 1'b1;
+            if (fill_ends) begin
+                mshr_valid[response_mshr] <= 1'b0;
+                mshr_issued[response_mshr] <= 1'b0;
+                response_beat <= '0;
+            end
         end
     end
-    assign fill_ends = mem_rsp_valid && mem_rsp_ready &&
-                       (mem_rsp.last || mshr_beat[response_mshr] == BEAT_BITS'(BEATS_PER_LINE-1));
-    assign tag_port_free = !cache_initializing && !invalidate_valid && !fill_ends;
-    assign allocate = allocation_found && free_mshr_found && tag_port_free;
 
     // Keep instrumentation out of the request-selection cone. In particular,
     // invalidate_valid is derived from an accepted upload request; placing it
@@ -530,123 +438,14 @@ module sst1_texture_cache #(
         perf_events.mshr_occupancy = mshr_occupancy;
     end
 
+`ifndef SYNTHESIS
+    logic [MSHR_BITS-1:0] line_mshr;
     always_ff @(posedge clk)
-        if (cache_initializing) replacement_way[cache_init_index] <= '0;
-        else if (allocate)      replacement_way[allocation_index] <= allocation_way + 1'b1;
-
-    always_ff @(posedge clk) begin
-        if (!reset_n) begin
-            cache_initializing <= 1'b1;
-            cache_init_index <= '0;
-            response_valid_reg <= 1'b0;
-            response_error_reg <= 1'b0;
-            response_id_reg <= '0;
-            wait_front_payload <= '0;
-            wait_prefetch_payload <= '0;
-            wait_head <= '0;
-            wait_tail <= '0;
-            wait_count <= '0;
-            for (reset_mshr = 0; reset_mshr < MSHR_COUNT; reset_mshr = reset_mshr + 1) begin
-                mshr_valid[reset_mshr] <= 1'b0;
-                mshr_issued[reset_mshr] <= 1'b0;
-                mshr_error[reset_mshr] <= 1'b0;
-                mshr_beat[reset_mshr] <= '0;
-                mshr_way[reset_mshr] <= '0;
-            end
-        end else begin
-            if (cache_initializing) begin
-                if (cache_init_index == INDEX_BITS'(LINE_COUNT-1))
-                    cache_initializing <= 1'b0;
-                else
-                    cache_init_index <= cache_init_index + 1'b1;
-            end
-
-            if (response_valid_reg && response_ready)
-                response_valid_reg <= 1'b0;
-
-            if (schedule_live || schedule_replay) begin
-                response_valid_reg <= 1'b1;
-                response_error_reg <= scheduled_error;
-                response_id_reg <= scheduled_id;
-                for (seq_port = 0; seq_port < 4; seq_port = seq_port + 1)
-                    response_byte_offset[seq_port] <= scheduled_address[seq_port][3:0];
-            end
-
-            case ({wait_push, wait_pop})
-                2'b10: begin
-                    wait_count <= wait_count + 1'b1;
-                    if (wait_count == 0)
-                        wait_front_payload <= wait_push_payload;
-                    else if (wait_count == 1)
-                        wait_prefetch_payload <= wait_push_payload;
-                    else begin
-                        wait_memory[wait_tail] <= wait_push_payload;
-                        wait_tail <= wait_tail + 1'b1;
-                    end
-                end
-                2'b01: begin
-                    wait_count <= wait_count - 1'b1;
-                    if (wait_count >= 2)
-                        wait_front_payload <= wait_prefetch_payload;
-                    if (wait_count >= 3) begin
-                        wait_prefetch_payload <= wait_memory[wait_head];
-                        wait_head <= wait_head + 1'b1;
-                    end
-                end
-                2'b11: begin
-                    if (wait_count == 1)
-                        wait_front_payload <= wait_push_payload;
-                    else if (wait_count == 2) begin
-                        wait_front_payload <= wait_prefetch_payload;
-                        wait_prefetch_payload <= wait_push_payload;
-                    end else begin
-                        wait_front_payload <= wait_prefetch_payload;
-                        wait_prefetch_payload <= wait_memory[wait_head];
-                        wait_memory[wait_tail] <= wait_push_payload;
-                        wait_head <= wait_head + 1'b1;
-                        wait_tail <= wait_tail + 1'b1;
-                    end
-                end
-                default: begin end
-            endcase
-
-            if (allocate) begin
-                mshr_valid[free_mshr] <= 1'b1;
-                mshr_issued[free_mshr] <= 1'b0;
-                mshr_error[free_mshr] <= 1'b0;
-                mshr_beat[free_mshr] <= '0;
-                mshr_line[free_mshr] <=
-                    {allocation_line[21:LINE_BITS], {LINE_BITS{1'b0}}};
-                mshr_way[free_mshr] <= allocation_way;
-            end
-
-            if (mem_req_valid && mem_req_ready)
-                mshr_issued[issue_mshr] <= 1'b1;
-
-            if (mem_rsp_valid && mem_rsp_ready) begin
-                mshr_error[response_mshr] <=
-                    mshr_error[response_mshr] || mem_rsp.error;
-                if (mem_rsp.last ||
-                    mshr_beat[response_mshr] == BEAT_BITS'(BEATS_PER_LINE-1)) begin
-                    mshr_valid[response_mshr] <=
-                        mshr_error[response_mshr] || mem_rsp.error;
-                    mshr_issued[response_mshr] <=
-                        mshr_error[response_mshr] || mem_rsp.error;
-                    mshr_beat[response_mshr] <= '0;
-                end else
-                    mshr_beat[response_mshr] <= mshr_beat[response_mshr] + 1'b1;
-            end
-
-            // Failed line records remain long enough to mark every queued
-            // dependent lookup, then release their MSHRs at the command gap.
-            if (wait_count == 0)
-                for (reset_mshr = 0; reset_mshr < MSHR_COUNT;
-                     reset_mshr = reset_mshr + 1)
-                    if (mshr_error[reset_mshr]) begin
-                        mshr_valid[reset_mshr] <= 1'b0;
-                        mshr_issued[reset_mshr] <= 1'b0;
-                        mshr_error[reset_mshr] <= 1'b0;
-                    end
+        if (reset_n) begin
+            if (invalidate_valid && any_mshr) $error("texels change while a line is under way");
+            if (mem_rsp_valid && mem_rsp_ready && mem_rsp.error) $error("the memory has reported an error");
+            if (mem_rsp_valid && mem_rsp_ready) line_mshr <= response_mshr;
+            if (mem_rsp_valid && mem_rsp_ready && response_beat != 0 && response_mshr != line_mshr) $error("the beats of two lines are mixed");
         end
-    end
+`endif
 endmodule

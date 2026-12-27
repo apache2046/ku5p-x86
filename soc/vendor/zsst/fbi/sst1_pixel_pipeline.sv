@@ -13,8 +13,9 @@ module sst1_pixel_pipeline (
     output logic                        input_ready,
     output logic                        output_valid,
 
-    input  logic [9:0]                  pixel_x,
-    input  logic [9:0]                  pixel_y,
+    input  logic [1:0]                  pixel_x,         // place in the dither matrix
+    input  logic [1:0]                  pixel_y,
+    input  logic                        clip_pass,
     input  logic                        lfb_pixel,
     input  logic                        stipple_pass,
     input  logic [23:0]                 lfb_rgb,
@@ -22,13 +23,17 @@ module sst1_pixel_pipeline (
     input  logic [15:0]                 lfb_depth,
     input  logic [23:0]                 iter_rgb,
     input  logic [7:0]                  iter_alpha,
-    input  logic signed [47:0]          iter_z,
-    input  logic signed [63:0]          iter_w,
+    input  logic [15:0]                 iter_z_depth,    // both depths as 16 bits
+    input  logic [15:0]                 iter_w_depth,
     input  logic [23:0]                 texture_rgb,
     input  logic [7:0]                  texture_alpha,
     input  logic [15:0]                 destination_color,
     input  logic [15:0]                 destination_aux,
     input  sst1_pkg::sst1_render_state_t state,
+    input  logic                        fog_write,       // the fog table; only while no pixel is under way
+    input  logic [4:0]                  fog_address,
+    input  logic [3:0]                  fog_byte_enable,
+    input  logic [31:0]                 fog_data,
 
     output logic                        accepted,
     output logic                        chroma_failed,
@@ -45,8 +50,8 @@ module sst1_pixel_pipeline (
     output logic [15:0]                 w_depth
 );
     typedef struct packed {
-        logic [9:0] pixel_x;
-        logic [9:0] pixel_y;
+        logic [1:0] pixel_x;
+        logic [1:0] pixel_y;
         logic lfb_pixel;
         logic stipple_pass;
         logic clip_ok;
@@ -70,8 +75,8 @@ module sst1_pixel_pipeline (
     } stage0_t;
 
     typedef struct packed {
-        logic [9:0] pixel_x;
-        logic [9:0] pixel_y;
+        logic [1:0] pixel_x;
+        logic [1:0] pixel_y;
         logic stipple_pass;
         logic clip_ok;
         logic chroma_ok;
@@ -90,8 +95,8 @@ module sst1_pixel_pipeline (
     } stage1_t;
 
     typedef struct packed {
-        logic [9:0] pixel_x;
-        logic [9:0] pixel_y;
+        logic [1:0] pixel_x;
+        logic [1:0] pixel_y;
         logic stipple_pass;
         logic clip_ok;
         logic chroma_ok;
@@ -113,8 +118,8 @@ module sst1_pixel_pipeline (
     } fog_lookup_t;
 
     typedef struct packed {
-        logic [9:0] pixel_x;
-        logic [9:0] pixel_y;
+        logic [1:0] pixel_x;
+        logic [1:0] pixel_y;
         logic stipple_pass;
         logic clip_ok;
         logic chroma_ok;
@@ -135,8 +140,8 @@ module sst1_pixel_pipeline (
     } stage2_t;
 
     typedef struct packed {
-        logic [9:0] pixel_x;
-        logic [9:0] pixel_y;
+        logic [1:0] pixel_x;
+        logic [1:0] pixel_y;
         logic stipple_pass;
         logic clip_ok;
         logic chroma_ok;
@@ -164,6 +169,13 @@ module sst1_pixel_pipeline (
     stage2_t s2_next, s2;
     stage3_t s3_next, s3;
     logic s0_valid, s1_valid, fog_valid, s2_valid, s3_valid;
+
+    // (ku5p-x86) The fog table: one copy, in block RAM, read with the depth that goes into F1
+    logic [31:0] fog_entry;
+    sst1_byte_ram #(.ADDRESS_BITS(5)) fog_table (
+        .clk, .write_enable({4{fog_write}} & fog_byte_enable), .write_address(fog_address), .write_data(fog_data),
+        .read_enable(1'b1), .read_address(s1_next.w_depth[15:11]), .read_data(fog_entry)
+    );
 
     function automatic logic [7:0] clamp8(input logic signed [47:0] value);
         if (value < 0)
@@ -213,31 +225,6 @@ module sst1_pixel_pipeline (
             3'd6: return source >= destination;
             default: return 1'b1;
         endcase
-    endfunction
-
-    function automatic logic [15:0] compute_w_depth(input logic signed [63:0] value);
-        logic [63:0] normalized;
-        logic [15:0] upper;
-        logic [4:0] leading;
-        logic [16:0] encoded;
-        logic [63:0] mantissa_shifted;
-        integer bit_index;
-        begin
-            normalized = $unsigned(value <<< 2);
-            if (|normalized[47:32])
-                return 16'h0000;
-            upper = normalized[31:16];
-            if (upper == 0)
-                return 16'hf001;
-            leading = 5'd16;
-            for (bit_index = 15; bit_index >= 0; bit_index = bit_index - 1)
-                if (upper[bit_index] && leading == 16)
-                    leading = 5'(15 - bit_index);
-            mantissa_shifted = ~normalized >> (19 - leading);
-            encoded = {leading, 12'd0} | {5'd0, mantissa_shifted[11:0]};
-            encoded = encoded + 1'b1;
-            return encoded[16] ? 16'hffff : encoded[15:0];
-        end
     endfunction
 
     function automatic logic [7:0] blend_scale(
@@ -320,17 +307,17 @@ module sst1_pixel_pipeline (
         s0_next.stipple_pass = stipple_pass;
         s0_next.texture_a = texture_alpha;
         s0_next.fog_alpha = iter_alpha;
-        s0_next.iter_z_a = clamp8(iter_z >>> 20);
+        s0_next.iter_z_a = iter_z_depth[15:8];
         s0_next.destination_color = destination_color;
         s0_next.destination_aux = destination_aux;
 
         s0_next.w_depth = lfb_pixel ?
             (state.lfb_mode[14] ? state.za_color[15:0] : lfb_depth) :
-            compute_w_depth(iter_w);
+            iter_w_depth;
         if (lfb_pixel) begin
             z_depth = lfb_depth;
         end else begin
-            z_depth = clamp16(iter_z >>> 12);
+            z_depth = iter_z_depth;
             if (state.fbz_mode[3])
                 z_depth = s0_next.w_depth;
             // The depth bias applies to the selected depth, W or Z (as
@@ -343,11 +330,7 @@ module sst1_pixel_pipeline (
         s0_next.depth = z_depth;
         s0_next.compare_depth = state.fbz_mode[20] ?
                                 state.za_color[15:0] : z_depth;
-        s0_next.clip_ok = !state.fbz_mode[0] ||
-            (pixel_x >= state.clip_left_right[25:16] &&
-             pixel_x < state.clip_left_right[9:0] &&
-             pixel_y >= state.clip_low_y_high_y[25:16] &&
-             pixel_y < state.clip_low_y_high_y[9:0]);
+        s0_next.clip_ok = clip_pass;
 
         if (lfb_pixel) begin
             {s0_next.other_r, s0_next.other_g, s0_next.other_b} = lfb_rgb;
@@ -559,7 +542,7 @@ module sst1_pixel_pipeline (
             end else begin
                 fog_index = s1.w_depth[15:10];
                 fog_fraction = s1.w_depth[9:2];
-                fog_word = state.fog_table[fog_index[5:1]];
+                fog_word = fog_entry;
                 if (fog_index[0]) begin
                     fog_delta = fog_word[23:16];
                     fog_base = fog_word[31:24];
