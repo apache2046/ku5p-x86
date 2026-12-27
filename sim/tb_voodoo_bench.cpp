@@ -4,6 +4,7 @@
 //   tb_voodoo_bench quad <w> <h> <n> [flags]     n cells of w x h dots, 2 triangles each; flags: t textured, m mip-mapped, z depth, b a second pass that multiplies (light map), s small state change per cell
 //   tb_voodoo_bench fill                         one fast fill of 640 x 480, colour and depth
 //   tb_voodoo_bench order                        a triangle and something directly behind it that must not overtake it
+//   tb_voodoo_bench mesh [n]                      n nets of triangles that cover a rectangle, drawn with addition: every pixel in it exactly once, none outside
 //   tb_voodoo_bench random <seed> <n>             n random operations: states, triangles of all kinds, fills, writes of the frame buffer and of textures; only checksums (two versions must agree)
 //   tb_voodoo_bench trace <file.vdt> <textures> <out | -> [think] [frames]   a recorded command stream of a game (.build/lab/voodoo/trace): each frame <out>_<n>.ppm and .raw, checksums;
 //                                                think 0: the chip alone, idle between the frames; think > 0: the CPU needs that many clocks of the bus between two writes, the frames follow each other as in the game
@@ -196,9 +197,24 @@ static int order() {
   }
   printf("%s: %d of 40 cases in the wrong order\n", bad ? "FAIL" : "PASS", bad); return bad != 0;
 }
+// nets of triangles with common edges (corners often exactly on the centres of pixels, both directions, either diagonal), blended by addition: each pixel of the rectangle once
+static int mesh(int nets) {
+  int bad = 0; long doubles = 0, holes = 0, outside = 0; auto px = [&](int x, int y) { uint16_t p; memcpy(&p, &mem[0x96000 + y * 1280 + x * 2], 2); return p & 31; };
+  auto tri = [&](const int* a, const int* b, const int* c) { const int* v[3] = {a, b, c}; int o = rnd() % 6, i = o % 3, j = (i + (o < 3 ? 1 : 2)) % 3, k = 3 - i - j; const int s[3] = {i, j, k}; for (int m = 0; m < 3; m++) { wr(0x08 + 8 * m, v[s[m]][0] & 0xFFFF); wr(0x0c + 8 * m, v[s[m]][1] & 0xFFFF); }
+    int64_t ar = (int64_t)(v[j][0] - v[i][0]) * (v[k][1] - v[i][1]) - (int64_t)(v[k][0] - v[i][0]) * (v[j][1] - v[i][1]); wr(0x80, ar < 0 ? 0x80000000u : 0); };
+  for (int n = 0; n < nets; n++) {
+    wr(0x110, 0x4200); wr(0x118, 640); wr(0x11c, 480); wr(0x10c, 0); wr(0x148, 0); wr(0x124, 0); drain(); wr(0x104, 2); wr(0x148, 0x080808); wr(0x10c, 0x10 | 4 << 8 | 4 << 12);                        // colour 1/31, source and destination times one
+    int half = n == 0 ? 8 : 0, C = n < 2 ? 1 : 1 + rnd() % 8, R = n < 2 ? 1 : 1 + rnd() % 6, cw = n < 2 ? 10 : 3 + rnd() % 40, ch = n < 2 ? 10 : 3 + rnd() % 30, x0 = 20 + rnd() % 200, y0 = 20 + rnd() % 150, grid = "\x01\x04\x08\x10"[rnd() % 4]; static int p[8][10][2];
+    for (int r = 0; r <= R; r++) for (int c = 0; c <= C; c++) { int jx = cw * 4 - 1, jy = ch * 4 - 1; p[r][c][0] = (x0 + c * cw) * 16 + half + (c && c < C ? rr(-jx, jx) / grid * grid + (rnd() % 2 ? 8 : 0) : 0); p[r][c][1] = (y0 + r * ch) * 16 + half + (r && r < R ? rr(-jy, jy) / grid * grid + (rnd() % 2 ? 8 : 0) : 0); }
+    for (int r = 0; r < R; r++) for (int c = 0; c < C; c++) { int *a = p[r][c], *b = p[r][c + 1], *e = p[r + 1][c + 1], *f = p[r + 1][c]; if (rnd() % 2) { tri(a, b, e); tri(a, e, f); } else { tri(a, b, f); tri(b, e, f); } }
+    drain(); long was = doubles + holes + outside; for (int y = 0; y < 480; y++) for (int x = 0; x < 640; x++) { bool in = x >= x0 && x < x0 + C * cw && y >= y0 && y < y0 + R * ch; int v = px(x, y); if (in && !v) holes++; else if (in && v > 1) doubles++; else if (!in && v) outside++; }
+    if (doubles + holes + outside != was) bad++;
+  }
+  printf("%s: %d of %d nets of triangles wrong; pixels drawn more than once %ld, left out %ld, outside %ld\n", bad ? "FAIL" : "PASS", bad, nets, doubles, holes, outside); return bad != 0;
+}
 int main(int argc, char** argv) {
   std::string m = argc > 1 ? argv[1] : "", F = argc > 5 ? argv[5] : "tz"; if (m == "") { printf("see the head of tb_voodoo_bench.cpp\n"); return 2; } begin();
-  if (m == "order") return order();
+  if (m == "order") return order(); if (m == "mesh") return mesh(argc > 2 ? atoi(argv[2]) : 40);
   if (m == "fill") { wr(0x110, 0x600 | 0x4000); wr(0x130, 0x1234); wr(0x148, 0x00FF00); S = Stat(); wr(0x124, 0); drain(); report("fast fill"); }
   else if (m == "quad") { scene(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), F); drain(); char n[80]; snprintf(n, 80, "quads %sx%s, %s of them, %s", argv[2], argv[3], argv[4], F.c_str()); report(n); if (argc > 6) ppm(argv[6], 0x96000, 640, 480, 1280); }
   else if (m == "trace") { trace(argv[2], argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 0, argc > 6 ? atoi(argv[6]) : 99); return 0; }

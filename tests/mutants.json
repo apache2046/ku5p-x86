@@ -3541,6 +3541,51 @@
   ]
  },
  {
+  "name": "vd_common_edge_twice",
+  "bug": "a centre on the common edge of two triangles drawn by both (zSST as it came; bright lines across blended signs, found on the board in Half-Life)",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_spans.sv",
+    "less[k] <= right[k];",
+    "less[k] <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "vd_common_edge_wrong_side",
+  "bug": "planted: right and lower edges drawn instead of left and upper ones",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_spans.sv",
+    "less[k] <= right[k];",
+    "less[k] <= !right[k];"
+   ]
+  ]
+ },
+ {
+  "name": "vd_level_edge_not_ruled",
+  "bug": "planted: the rule forgets level edges",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_spans.sv",
+    "right[k]  = dy[k] == 0 ? (turn ? dx[k] <= 0 : dx[k] >= 0) :",
+    "right[k]  = dy[k] == 0 ? 1'b0 :"
+   ]
+  ]
+ },
+ {
   "name": "vd_fill_last_group_left_out",
   "bug": "planted: fill: last group left out",
   "fixed": "",
