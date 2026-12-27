@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """test_voodoo_random.py [--seeds a:n] [--tb <bench>] [--make]: random operations on the Voodoo (sim/tb_voodoo_bench.cpp: every kind of state, runs of overlapping triangles, fills, pixels of the host, texels, tables): the
 whole memory, the pixel counters and what the host read must be those of tests/voodoo_random.json. The answers there come from zSST as it first ran on the board, before any change for speed (two inputs that it left
-undefined set to 0, the order of the host's pixels behind a triangle put right, and the common edge of two triangles given to one of them); --make writes them anew with the given bench. Also: the order of what directly
+undefined set to 0, the order of the host's pixels behind a triangle put right, and the common edge of two triangles given to one of them: branch agent/voodoo-reference); --make writes them anew with the given bench. Also: the order of what directly
 follows a triangle ('order'); nets of triangles, every pixel once ('mesh')."""
 import argparse, concurrent.futures as cf, json, os, re, subprocess, sys
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); G = R + '/tests/voodoo_random.json'
