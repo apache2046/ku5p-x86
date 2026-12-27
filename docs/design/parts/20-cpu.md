@@ -14,7 +14,7 @@
 | 缓存 | 微指令缓存 4,096 行；L1I 64 KB；L1D 128 KB；L2 1 MB；行均为 32 字节 |
 | 地址转换 | L1 TLB 指令、数据各 128 项；L2 TLB 8,192 项；页表遍历器 1 个 |
 | 面积 [时序] | 121,660 LUT，43,175 FF，230 RAMB36＋37 RAMB18，32 UltraRAM，75 DSP |
-!src `rtl/x86_k62_pkg.sv:9-46`、`rtl/x86_k62_top.sv`；面积取自 vd9 的 `route_hier.rpt`
+!src `rtl/x86_k62_pkg.sv:9-46`、`rtl/x86_k62_top.sv`；面积取自 vd15 的 `route_hier.rpt`
 
 ## 流水线 {pipe}
 微指令缓存命中时，从取指到执行 5 级；经译码器时 8 级。微指令缓存的行在 F2 直接写入微指令队列，不经过译码流水线末端的寄存器。
@@ -194,7 +194,7 @@ FSINCOS 与 FPTAN 利用同一次运行同时得到的正弦和余弦。最近�
 | ENTER | 不检查最终栈顶是否可写 |
 | 跨边界装载 | 一次装载跨越内存与设备时，设备部分从内存读取 |
 | MSR | RDMSR/WRMSR 只实现 10h（时间戳），CPUID 不报告 MSR |
-| V86 返回 | vd9 及以前：EIP 高 16 位不为 0 时 IRETD 报 #GP(0)，影响 Windows 2000 的显卡 BIOS 调用与 DOS 窗口；RTL 已改正（{{sec:os}}） |
+| V86 返回 | 自 vd13 起与真实处理器一致：IRETD 返回 V86 时丢弃 EIP 的高 16 位。手册的伪代码写的是报 #GP(0)，以前照此实现，Windows 2000 因此不能用（{{sec:os}}） |
 !src `rtl/sys_unit.sv`、`sim/test_isa_sys.py` 的 OPEN 表、`docs/RESULTS.md` 第 6 节
 
 ## 性能分析 {perf}
