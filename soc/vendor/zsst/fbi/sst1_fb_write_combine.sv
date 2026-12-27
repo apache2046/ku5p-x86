@@ -5,6 +5,10 @@
 // One active line absorbs pixels while a completed/partial older line drains.
 // The probe interface exposes newest pending bytes for read-after-write
 // forwarding; it does not consume either queue entry.
+// (ku5p-x86) Area: a line is not copied when it goes out, the two change their parts. A pixel is offered to all eight places of a line and stored in one;
+// what stands in the places that were not written does not matter (they are neither written to memory nor forwarded). Addresses are even. The two lines go to
+// the memory request of the FBI unselected (line_data, drain_index), which has one multiplexer for all its sources. fill: both lines take the color of a fast
+// fill in all places; only between two commands.
 module sst1_fb_write_combine (
     input  logic                     clk,
     input  logic                     reset_n,
@@ -13,172 +17,107 @@ module sst1_fb_write_combine (
     output logic                     update_ready,
     input  logic [23:0]              update_address,
     input  logic [15:0]              update_data,
-    input  logic [1:0]               update_enable,
-    input  sst1_pkg::sst1_mem_source_t update_source,
+    input  logic                     fill,
 
     input  logic                     flush_valid,
-    output logic                     flush_ready,
 
     input  logic [23:0]              probe_address,
-    output logic [1:0]               probe_hit,
+    output logic                     probe_hit,
     output logic [15:0]              probe_data,
 
-    input  logic [39:0]              memory_base,
-    output logic                     mem_req_valid,
-    input  logic                     mem_req_ready,
-    output sst1_pkg::sst1_mem_req_t  mem_req,
+    output logic                     drain_valid,
+    input  logic                     drain_ready,
+    output logic                     drain_index,
+    output logic [23:4]              drain_line,
+    output logic [7:0]               drain_strobe,   // a bit for 16
+    output logic [1:0][127:0]        line_data,
     output logic                     idle
 );
-    import sst1_pkg::*;
+    logic active_valid, active_index;
+    logic [23:4] line_number [0:1];
+    logic [7:0] line_strobe [0:1];
+    (* ram_style = "distributed" *) logic [15:0] forward_data [0:15];   // the same pixels, for the probe
 
-    logic active_valid;
-    logic [23:4] active_line;
-    logic [127:0] active_data;
-    logic [15:0] active_strobe;
-    sst1_mem_source_t active_source;
-
-    logic drain_valid;
-    logic [23:4] drain_line;
-    logic [127:0] drain_data;
-    logic [15:0] drain_strobe;
-    sst1_mem_source_t drain_source;
-
-    logic [23:4] update_line;
-    logic [3:0] update_lane;
-    logic active_match;
-    logic drain_fire, drain_available;
-    logic [127:0] update_mask;
-    logic [127:0] merged_active_data;
-    logic [15:0] merged_active_strobe;
-    logic merged_active_full;
-    logic accept_update;
-    integer byte_number;
+    logic [2:0] update_lane;
+    logic active_match, active_full, drain_available, accept_update;
+    logic hand_over, update_index;
+    logic [7:0] update_place;
+    logic [1:0] probe_match;
+    logic probe_index;
 
     always_comb begin
-        update_line = update_address[23:4];
-        update_lane = update_address[3:0];
-        active_match = active_valid && active_line == update_line;
-        drain_fire = drain_valid && mem_req_ready;
-        drain_available = !drain_valid || drain_fire;
-
-        update_mask = '0;
-        if (update_enable[0])
-            update_mask[(update_lane * 8) +: 8] = 8'hff;
-        if (update_enable[1])
-            update_mask[((update_lane + 1'b1) * 8) +: 8] = 8'hff;
-        merged_active_data = (active_data & ~update_mask) |
-                             ((128'(update_data) << (update_lane * 8)) &
-                              update_mask);
-        merged_active_strobe = active_strobe |
-                               (16'(update_enable) << update_lane);
-        merged_active_full = &merged_active_strobe;
+        drain_index = !active_index;
+        update_lane = update_address[3:1];
+        update_place = 8'd1 << update_lane;
+        active_match = active_valid && line_number[active_index] == update_address[23:4];
+        active_full = &(line_strobe[active_index] | update_place);
+        drain_available = !drain_valid || drain_ready;
 
         // A new line can replace the active line only when the old line has a
         // drain slot. A full matching update needs the same slot so it can be
         // handed off immediately instead of blocking the following line.
         update_ready = !flush_valid &&
-                       (!active_valid ||
-                        (active_match && (!merged_active_full ||
-                                          drain_available)) ||
-                        (!active_match && drain_available));
+                       (!active_valid || drain_available ||
+                        (active_match && !active_full));
         accept_update = update_valid && update_ready;
-        flush_ready = !active_valid || drain_available;
+        hand_over = active_valid && (flush_valid ? drain_available :
+                                     accept_update && (!active_match || active_full));
+        update_index = active_valid && !active_match ? drain_index : active_index;
 
-        mem_req_valid = drain_valid;
-        mem_req = '0;
-        mem_req.addr = memory_base + {16'd0, drain_line, 4'd0};
-        mem_req.wdata = drain_data;
-        mem_req.wstrb = drain_strobe;
-        mem_req.beats = 8'd1;
-        mem_req.tag = 8'h01;
-        mem_req.source = drain_source;
-        mem_req.order_class = SST1_ORDER_SOURCE;
-        mem_req.write = 1'b1;
+        drain_line = line_number[drain_index];
+        drain_strobe = line_strobe[drain_index];
         idle = !active_valid && !drain_valid;
 
-        probe_hit = 2'b00;
-        probe_data = 16'd0;
-        for (byte_number = 0; byte_number < 2; byte_number = byte_number + 1) begin
-            if (drain_valid && drain_line == probe_address[23:4] &&
-                drain_strobe[probe_address[3:0] + byte_number]) begin
-                probe_hit[byte_number] = 1'b1;
-                probe_data[byte_number*8 +: 8] =
-                    drain_data[(probe_address[3:0] + byte_number)*8 +: 8];
-            end
-            if (active_valid && active_line == probe_address[23:4] &&
-                active_strobe[probe_address[3:0] + byte_number]) begin
-                probe_hit[byte_number] = 1'b1;
-                probe_data[byte_number*8 +: 8] =
-                    active_data[(probe_address[3:0] + byte_number)*8 +: 8];
-            end
-        end
+        for (int index = 0; index < 2; index++)
+            probe_match[index] = (index == int'(active_index) ? active_valid : drain_valid) &&
+                                 line_number[index] == probe_address[23:4] &&
+                                 line_strobe[index][probe_address[3:1]];
+        probe_hit = |probe_match;
+        probe_index = probe_match[active_index] ? active_index : drain_index;
     end
+    assign probe_data = forward_data[{probe_index, probe_address[3:1]}];
 
     always_ff @(posedge clk) begin
+        if (accept_update)
+            forward_data[{update_index, update_lane}] <= update_data;
+        for (int index = 0; index < 2; index++) begin
+            for (int lane = 0; lane < 8; lane++)
+                if (fill || (accept_update && update_index == index[0] && update_place[lane]))
+                    line_data[index][lane*16 +: 16] <= update_data;
+            if (accept_update && update_index == index[0]) begin
+                line_number[index] <= update_address[23:4];
+                line_strobe[index] <= active_match ? line_strobe[index] | update_place : update_place;
+            end
+        end
+
         if (!reset_n) begin
             active_valid <= 1'b0;
-            active_line <= '0;
-            active_data <= '0;
-            active_strobe <= '0;
-            active_source <= SST1_MEM_FB_WRITE;
+            active_index <= 1'b0;
             drain_valid <= 1'b0;
-            drain_line <= '0;
-            drain_data <= '0;
-            drain_strobe <= '0;
-            drain_source <= SST1_MEM_FB_WRITE;
         end else begin
-            if (drain_fire)
-                drain_valid <= 1'b0;
-
-            if (flush_valid && flush_ready && active_valid) begin
+            if (hand_over) begin
                 drain_valid <= 1'b1;
-                drain_line <= active_line;
-                drain_data <= active_data;
-                drain_strobe <= active_strobe;
-                drain_source <= active_source;
+                active_index <= !active_index;
+            end else if (drain_ready)
+                drain_valid <= 1'b0;
+            // (a full line leaves nothing behind, another line takes its place)
+            if (accept_update)
+                active_valid <= !(active_match && active_full);
+            else if (hand_over)
                 active_valid <= 1'b0;
-            end
-
-            if (accept_update) begin
-                if (!active_valid) begin
-                    active_valid <= 1'b1;
-                    active_line <= update_line;
-                    active_data <= (128'(update_data) << (update_lane * 8));
-                    active_strobe <= 16'(update_enable) << update_lane;
-                    active_source <= update_source;
-                end else if (active_match) begin
-                    if (merged_active_full) begin
-                        drain_valid <= 1'b1;
-                        drain_line <= active_line;
-                        drain_data <= merged_active_data;
-                        drain_strobe <= merged_active_strobe;
-                        drain_source <= active_source;
-                        active_valid <= 1'b0;
-                    end else begin
-                        active_data <= merged_active_data;
-                        active_strobe <= merged_active_strobe;
-                    end
-                end else begin
-                    drain_valid <= 1'b1;
-                    drain_line <= active_line;
-                    drain_data <= active_data;
-                    drain_strobe <= active_strobe;
-                    drain_source <= active_source;
-                    active_valid <= 1'b1;
-                    active_line <= update_line;
-                    active_data <= 128'(update_data) << (update_lane * 8);
-                    active_strobe <= 16'(update_enable) << update_lane;
-                    active_source <= update_source;
-                end
-            end
         end
     end
 
 `ifndef SYNTHESIS
+    always_ff @(posedge clk)
+        if (reset_n) begin
+            if (update_valid && update_address[0]) $error("a pixel at an odd address");
+            if (fill && !idle) $error("a fill color over a line that is not written yet");
+        end
+    wire [127:0] drain_data = line_data[drain_index];
     property p_request_stable;
         @(posedge clk) disable iff (!reset_n)
-            mem_req_valid && !mem_req_ready |=> mem_req_valid &&
-                                                $stable(mem_req);
+            drain_valid && !drain_ready |=> drain_valid && $stable(drain_line) && $stable(drain_strobe) && $stable(drain_data);
     endproperty
     assert property (p_request_stable);
 `endif

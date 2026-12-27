@@ -19,7 +19,7 @@ module sst1_frontend (
     input  logic [31:0]                       fbi_afunc_fail,
     input  logic [31:0]                       fbi_pixels_out,
     input  logic [31:0]                       fbi_current_stipple,
-    input  logic [31:0]                       fbi_current_stipple_generation,
+    input  logic                              fbi_state_taken,
 
     input  logic                              host_req_valid,
     output logic                              host_req_ready,
@@ -83,7 +83,6 @@ module sst1_frontend (
 
     logic remap_enable;
     logic [31:0] reg_read_data;
-    logic reg_read_initialized;
     sst1_render_state_t current_render_state;
 
     logic fifo_push_valid;
@@ -129,6 +128,9 @@ module sst1_frontend (
     logic [31:0] status_value;
     logic [31:0] transaction_id;
     logic [FIFO_COUNT_BITS-1:0] raw_fifo_free;
+    // (ku5p-x86) The first 256 clocks after a reset: 0 is written to all registers (their copy in block RAM, the fog table), the host waits
+    logic starting;
+    logic [7:0] start_index;
     logic lfb_read_request;
     logic lfb_read_pending;
     logic render_capture;
@@ -197,8 +199,8 @@ module sst1_frontend (
         .read_enable(regfile_read_enable),
         .read_address(decoded_register),
         .read_data(reg_read_data),
-        .read_initialized(reg_read_initialized),
         .remap_enable,
+        .state_taken(fbi_state_taken),
         .render_state(current_render_state)
     );
 
@@ -207,6 +209,15 @@ module sst1_frontend (
     assign register_read_allowed = decoded_access inside {ZSST1_REG_RO, ZSST1_REG_RW};
     assign response_slot_available = !host_rsp_valid || host_rsp_ready;
     assign fifo_empty = fifo_occupancy == 0;
+
+    always_ff @(posedge clk)
+        if (!reset_n) begin
+            starting <= 1'b1;
+            start_index <= '0;
+        end else if (starting) begin
+            starting <= start_index != 8'hff;
+            start_index <= start_index + 1'b1;
+        end
 
     always_comb begin
         host_req_ready = response_slot_available && !lfb_read_pending &&
@@ -231,11 +242,13 @@ module sst1_frontend (
                              !register_read_pending &&
                              fifo_empty && pipeline_idle && !render_cmd_valid;
         end
+        if (starting)
+            host_req_ready = 1'b0;
     end
     assign request_fire = host_req_valid && host_req_ready;
     assign regfile_read_enable = request_fire && !host_req.write && register_region;
 
-    assign fifo_push_valid = host_req_valid && response_slot_available && host_req.write &&
+    assign fifo_push_valid = !starting && host_req_valid && response_slot_available && host_req.write &&
                              ((register_region && register_write_allowed && decoded_fifo) ||
                               (decoded_region == SST1_REGION_LFB) ||
                               (decoded_region inside {SST1_REGION_TEXTURE0,
@@ -295,11 +308,13 @@ module sst1_frontend (
                                      fifo_pop_entry.register_address,
         fifo_pop_entry.float_alias ? converted_float : fifo_pop_entry.data);
 
-    assign regfile_write_valid = direct_write_valid || dispatch_write_valid;
-    assign regfile_write_address = direct_write_valid ? decoded_register : dispatch_write_address;
+    // (what comes out of the empty queue while starting is 0)
+    assign regfile_write_valid = starting || direct_write_valid || dispatch_write_valid;
+    assign regfile_write_address = starting ? {2'b00, start_index, 2'b00} :
+                                   direct_write_valid ? decoded_register : dispatch_write_address;
     assign regfile_write_data = direct_write_valid ? host_req.wdata : dispatch_write_data;
     assign regfile_write_be = direct_write_valid ? host_req.be :
-                              (fifo_pop_entry.float_alias ? 4'hf : fifo_pop_entry.byte_enable);
+                              fifo_pop_entry.byte_enable | {4{starting || fifo_pop_entry.float_alias}};
     assign register_write_valid = regfile_write_valid;
     assign register_write_address = regfile_write_address;
     assign register_write_data = regfile_write_data;
@@ -353,7 +368,7 @@ module sst1_frontend (
         end
     end
 
-    assign lfb_read_request = host_req_valid && !host_req.write &&
+    assign lfb_read_request = !starting && host_req_valid && !host_req.write &&
                               decoded_region == SST1_REGION_LFB &&
                               response_slot_available &&
                               !lfb_read_pending && fifo_empty && pipeline_idle &&
@@ -429,8 +444,7 @@ module sst1_frontend (
             // calculate it yet, but it must not leak the stored fbiInit3 value.
             read_result = 32'd0;
         else if (register_region && decoded_register == ZSST1_REG_STIPPLE &&
-                 fbi_current_stipple_generation ==
-                 current_render_state.stipple_generation)
+                 !current_render_state.stipple_fresh)
             read_result = fbi_current_stipple;
         else if (register_region && register_read_allowed)
             register_read_override = 1'b0;
@@ -564,6 +578,6 @@ module sst1_frontend (
 `endif
 
     logic unused;
-    assign unused = reg_read_initialized ^ float_overflow ^ float_invalid;
+    assign unused = float_overflow ^ float_invalid;
 
 endmodule

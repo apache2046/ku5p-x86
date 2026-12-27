@@ -222,7 +222,7 @@ static int mesh(int nets) {
   printf("%s: %d of %d nets of triangles wrong; pixels drawn more than once %ld, left out %ld, outside %ld\n", bad ? "FAIL" : "PASS", bad, nets, doubles, holes, outside); return bad != 0;
 }
 int main(int argc, char** argv) {
-  struct End { ~End() { if (hon) printf("every clock: %016llx (%llu clocks of the chip)\n", (unsigned long long)hv, (unsigned long long)n_g); } } end; if (getenv("VDRAND")) { Verilated::randReset(2); Verilated::randSeed(atoi(getenv("VDRAND"))); }
+  struct End { ~End() { if (d) d->final(); if (hon) printf("every clock: %016llx (%llu clocks of the chip)\n", (unsigned long long)hv, (unsigned long long)n_g); } } end; if (getenv("VDRAND")) { Verilated::randReset(2); Verilated::randSeed(atoi(getenv("VDRAND"))); }
   std::string m = argc > 1 ? argv[1] : "", F = argc > 5 ? argv[5] : "tz"; if (m == "") { printf("see the head of tb_voodoo_bench.cpp\n"); return 2; } begin();
   if (m == "order") return order(); if (m == "mesh") return mesh(argc > 2 ? atoi(argv[2]) : 40);
   if (m == "fill") { wr(0x110, 0x600 | 0x4000); wr(0x130, 0x1234); wr(0x148, 0x00FF00); S = Stat(); wr(0x124, 0); drain(); report("fast fill"); }

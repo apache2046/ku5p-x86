@@ -61,7 +61,7 @@ module sst1_tmu #(
         logic bilinear;
         logic [3:0][21:0] address;                   // {tag, set, byte}: see sst1_texture_cache
     } lookup_t;
-    (* ram_style = "distributed" *) lookup_t rob_lookup [0:ROB_DEPTH-1];
+    (* ram_style = "distributed" *) logic [$bits(lookup_t)-1:0] rob_lookup [0:ROB_DEPTH-1];
     lookup_t lookup_new, lookup_next, lookup;
     (* ram_style = "distributed" *) logic rob_error [0:ROB_DEPTH-1];
     (* ram_style = "block" *) logic [31:0] rob_other [0:ROB_DEPTH-1];
@@ -229,22 +229,22 @@ module sst1_tmu #(
     wire [31:0] table_data = initializing ? 32'd0 : command.data;
     for (genvar p = 0; p < 4; p++) begin : g_decode
         logic [31:0] palette_word, ncc_y_word, ncc_i_word, ncc_q_word;
-        sst1_texel_table #(.ADDRESS_BITS(8)) palette (
+        sst1_byte_ram #(.ADDRESS_BITS(8)) palette (
             .clk, .write_enable({4{initializing || (command_fire && command.table_write && palette_entry)}}),
             .write_address(initializing ? init_index : {command.data[30:24], command_table_index[0]}), .write_data(table_data),
-            .read_address(cache_texel[p][7:0]), .read_data(palette_word)
+            .read_enable(1'b1), .read_address(cache_texel[p][7:0]), .read_data(palette_word)
         );
-        sst1_texel_table #(.ADDRESS_BITS(3)) ncc_y (
+        sst1_byte_ram #(.ADDRESS_BITS(3)) ncc_y (
             .clk, .write_enable(ncc_enable & {4{initializing || command_table_index[3:2] == 2'd0}}), .write_address(ncc_address), .write_data(table_data),
-            .read_address({tmu_state[0][5], cache_texel[p][7:6]}), .read_data(ncc_y_word)
+            .read_enable(1'b1), .read_address({tmu_state[0][5], cache_texel[p][7:6]}), .read_data(ncc_y_word)
         );
-        sst1_texel_table #(.ADDRESS_BITS(3)) ncc_i (
+        sst1_byte_ram #(.ADDRESS_BITS(3)) ncc_i (
             .clk, .write_enable(ncc_enable & {4{initializing || command_table_index[3:2] == 2'd1}}), .write_address(ncc_address), .write_data(table_data),
-            .read_address({tmu_state[0][5], cache_texel[p][3:2]}), .read_data(ncc_i_word)
+            .read_enable(1'b1), .read_address({tmu_state[0][5], cache_texel[p][3:2]}), .read_data(ncc_i_word)
         );
-        sst1_texel_table #(.ADDRESS_BITS(3)) ncc_q (
+        sst1_byte_ram #(.ADDRESS_BITS(3)) ncc_q (
             .clk, .write_enable(ncc_enable & {4{initializing || command_table_index[3:2] == 2'd2}}), .write_address(ncc_address), .write_data(table_data),
-            .read_address({tmu_state[0][5], cache_texel[p][1:0]}), .read_data(ncc_q_word)
+            .read_enable(1'b1), .read_address({tmu_state[0][5], cache_texel[p][1:0]}), .read_data(ncc_q_word)
         );
         sst1_texel_decode decoder (
             .raw_texel(decode0_raw[p]), .format(tmu_state[0][11:8]),
@@ -439,25 +439,5 @@ module sst1_tmu #(
                 gather_enable <= (same_row ? gather_enable : 16'd0) | word_enable;
             end
         end
-    end
-endmodule
-
-// 256 or 8 words of a table for the texels, written by bytes, read a clock
-// later (written and read are never in the same clock: see command_ready).
-module sst1_texel_table #(
-    parameter integer ADDRESS_BITS = 8
-) (
-    input  logic                    clk,
-    input  logic [3:0]              write_enable,
-    input  logic [ADDRESS_BITS-1:0] write_address, read_address,
-    input  logic [31:0]             write_data,
-    output logic [31:0]             read_data
-);
-    (* ram_style = "block" *) logic [31:0] data [0:(1<<ADDRESS_BITS)-1];
-    always_ff @(posedge clk) begin
-        for (int b = 0; b < 4; b++)
-            if (write_enable[b])
-                data[write_address][8*b +: 8] <= write_data[8*b +: 8];
-        read_data <= data[read_address];
     end
 endmodule

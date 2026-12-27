@@ -92,7 +92,7 @@ module sst1_device #(
     logic [3:0] video_register_write_be;
     logic video_swap_valid, video_swap_ready;
     logic [31:0] current_stipple;
-    logic [31:0] current_stipple_generation;
+    logic fbi_state_taken;
     logic texture_cmd_valid;
     logic texture_cmd_ready;
     logic tmu_texture_cmd_ready;
@@ -160,7 +160,7 @@ module sst1_device #(
         .fbi_afunc_fail(afunc_fail),
         .fbi_pixels_out(pixels_out),
         .fbi_current_stipple(current_stipple),
-        .fbi_current_stipple_generation(current_stipple_generation),
+        .fbi_state_taken,
         .host_req_valid,
         .host_req_ready,
         .host_req,
@@ -248,7 +248,11 @@ module sst1_device #(
         .afunc_fail,
         .pixels_out,
         .current_stipple,
-        .current_stipple_generation,
+        .state_taken(fbi_state_taken),
+        .register_write_valid(video_register_write_valid),
+        .register_write_address(video_register_write_address),
+        .register_write_data(video_register_write_data),
+        .register_write_be(video_register_write_be),
         .last_alpha,
         .last_w,
         .perf_events(fbi_perf_events)

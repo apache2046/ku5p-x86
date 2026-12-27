@@ -103,7 +103,7 @@ module sst1_pci_fifo #(
     (* ram_style = "block" *) logic [RAW_WIDTH-1:0] storage [0:DEPTH-1];
     logic [RAW_WIDTH-1:0]     next_entry;
     logic [ENTRY_WIDTH-1:0]   head_entry;
-    logic                     next_valid, head_valid;
+    logic                     next_valid, head_valid, seen;
     logic [POINTER_WIDTH:0]   read_pointer, write_pointer;
     wire                      push_fire = push_valid && push_ready;
     wire                      pop_fire  = pop_valid && pop_ready;
@@ -119,10 +119,11 @@ module sst1_pci_fifo #(
     always_ff @(posedge clk) begin
         if (push_fire && !direct) storage[write_pointer[POINTER_WIDTH-1:0]] <= pack(push_entry);
         if (read) next_entry <= storage[read_pointer[POINTER_WIDTH-1:0]];
-        if (head_free) head_entry <= unpack(next_valid ? next_entry : pack(push_entry));
+        if (head_free && (seen || push_fire)) head_entry <= unpack(next_valid ? next_entry : pack(push_entry));    // (0 until the first entry: the front end counts on it after a reset)
         if (!reset_n) begin
-            read_pointer <= '0; write_pointer <= '0; next_valid <= 1'b0; head_valid <= 1'b0; occupancy <= '0;
+            read_pointer <= '0; write_pointer <= '0; next_valid <= 1'b0; head_valid <= 1'b0; occupancy <= '0; head_entry <= '0; seen <= 1'b0;
         end else begin
+            if (push_fire) seen <= 1'b1;
             if (push_fire && !direct) write_pointer <= write_pointer + 1'b1;
             if (read) read_pointer <= read_pointer + 1'b1;
             if (read) next_valid <= 1'b1; else if (head_free) next_valid <= 1'b0;

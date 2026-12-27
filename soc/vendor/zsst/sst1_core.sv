@@ -23,7 +23,7 @@ module sst1_core (
     input  logic [31:0]                       fbi_afunc_fail,
     input  logic [31:0]                       fbi_pixels_out,
     input  logic [31:0]                       fbi_current_stipple,
-    input  logic [31:0]                       fbi_current_stipple_generation,
+    input  logic                              fbi_state_taken,
 
     input  logic                              host_req_valid,
     output logic                              host_req_ready,
