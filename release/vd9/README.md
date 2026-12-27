@@ -6,6 +6,8 @@
 - 位流 SHA-256：`0052af38e51892228c635fc0c4761d39c63cc9273bc016cc795d52448be15408`（文件不在 git 里）。
 - 比 s34i 多一块 3D 显卡：3dfx Voodoo Graphics（开源 zSST，PCI 0:3.0，100 MHz，4 MB 帧缓冲＋8 MB 纹理，在 DDR4 里），填充通路重做过。Windows 98 里要装 3dfx 的官方驱动；`./ku5 start` 用的盘已经装好。
 - 另外修了第 24 号原版缺陷（投递异常途中再出错一律变成 #DF），复位键现在同时清显卡队列的两侧。
+- 已知：半透明的四边形（例如半条命的生命值图标）对角线上有一条亮一倍的斜线，两个三角形都画了公共边；修正已写好（`soc/vendor/zsst/fbi/sst1_spans.sv`），等下一个位流。
+- 板上验收（2026-12-27）：见 [../../docs/WIN98-NOTES.md](../../docs/WIN98-NOTES.md) 3.10。
 - 性能与缺陷修复：[../../docs/RESULTS.md](../../docs/RESULTS.md)。
 
 ## 使用
