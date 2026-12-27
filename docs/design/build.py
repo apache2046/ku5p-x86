@@ -40,9 +40,9 @@ def d_results():
             if r['status'] in ('doubtful', 'not_comparable'): continue
             a, b = val(r.get('v64')), val(r.get('s34i'))
             if b is None: continue
-            g = V['group_names'].get(r['group'], r['group']); g in G or G.append(g); low = r['lower_is_better']; u = r['s34i'].get('unit') or ''; u = {'s': '秒', 'fps': '帧/秒'}.get(u, u); tm = r['status'] == 'timer_limited'; q = None if a is None or tm else (a / b if low else b / a)
+            g = V['group_names'].get(r['group'], r['group']); g in G or G.append(g); low = r['lower_is_better']; u = r['s34i'].get('unit') or ''; u = {'s': '秒', 'fps': '帧/秒'}.get(u, u); tm = r['status'] == 'timer_limited'; bad = r['status'] == 'v64_wrong'; q = None if a is None or tm or bad else (a / b if low else b / a)
             name = re.sub(r'(, fps|, s$|, MIPS|（秒）|（fps）|(?<=[秒级])（fps，3 次平均）|（不同画面/秒）)', '', r['name']); note = '帧率由游戏自己的定时器限制' if tm else r.get('note') or ''
-            rows.append(f'<tr data-g="{E(g)}"><td>{E(name)}' + (f'<small>{E(note)}</small>' if note else '') + f'</td><td class="r" data-l="v6.4">{"—" if a is None else num(round(a, 2))}</td><td class="r" data-l="s34i">{num(round(b, 2))}</td><td data-l="单位">{E(u)}</td><td class="r" data-l="速度比">{"—" if q is None else f"×{q:.2f}"}</td></tr>')
+            rows.append(f'<tr data-g="{E(g)}"><td>{E(name)}' + (f'<small>{E(note)}</small>' if note else '') + f'</td><td class="r" data-l="v6.4">{"—" if a is None else num(round(a, 2))}</td><td class="r" data-l="s34i">{num(round(b, 2))}</td><td data-l="单位">{E(u)}</td><td class="r" data-l="速度比">{"不计" if bad and a is not None else "—" if q is None else f"×{q:.2f}"}</td></tr>')
     return pick('res', G, G[0]) + '<div class="tw"><table class="fl" id="res"><thead><tr><th>项目</th><th class="r">v6.4</th><th class="r">s34i</th><th>单位</th><th class="r">速度比</th></tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div>'
 def d_changes():
     L = [(V['part_of'][c['id']], c) for c in J['optimisations']] + [(c['part'], c) for c in V['changes']]; o = []; order = ['soc', 'cpu', 'g2d', 'g3d', 'ev']

@@ -42,15 +42,19 @@ for c, T in (('v64', ('v64n', 'v64n2')), ('s23d', ('s23dn', 's23dn2'))):
     X = merged(*T); X.pop(('Windows games', 'caesar3, fps'), None) if c == 'v64' else None          # (looked at the picture: the map had reached its corner and stood still)
     for r in R:
         if r['group'] == 'Windows 游戏': q = X.get(key(r)); r[c] = q[0] if q and q[0] else None
-f = lambda v: '–' if v is None else v if isinstance(v, str) else f'{v:.1f}'; G = {}; last = None
+WRONG64 = {'hydro2d, s': '校验和 EA20F5E6，应为 6729CD98', 'tomcatv, s': '937A8749，应为 DFD71B4E，s31 起 567D1C8F'}          # v6.4 computed these two wrongly (docs/WIN98-NOTES.md 4.2e): its times are shown but not compared
+f = lambda v: '–' if v is None else v if isinstance(v, str) else f'{v:.1f}'; G = {}; ONE = {}; last = None
 print(f'| | 原版 v6.4 | s23d | {tag} | {tag} 比 v6.4 | {tag} 比 s23d |\n|---|---|---|---|---|---|')
 for r in R:
     if r['group'] != last: print(f"| **{r['group']}** | | | | | |"); last = r['group']
     q = N.get(key(r)); v = q[0] if q else None; P = []
-    for o in (r['v64'], r['s23d']):
-        if v and isinstance(o, float): s = o / v if r['lower'] else v / o; P.append(f'{100 * (s - 1):+.0f}%'); G.setdefault((len(P), r['group']), []).append(s) if o is not r['s23d'] or len(P) == 2 else None
+    for j, o in ((1, r['v64']), (2, r['s23d'])):
+        if j == 1 and r['name'] in WRONG64: P.append('不计')
+        elif v and isinstance(o, float): s = o / v if r['lower'] else v / o; P.append(f'{100 * (s - 1):+.0f}%'); G.setdefault((j, r['group']), []).append(s); ONE[j, r['name']] = s
         else: P.append('')
     print(f"| {r['name']} | {f(r['v64'])} | {f(r['s23d'])} | {f(v)} | {P[0]} | {P[1]} |")
 for i, n in ((1, 'v6.4'), (2, 's23d')): print(f'\n比 {n}（几何平均，括号里是项数）：' + '，'.join(f'{g} {100 * (math.exp(sum(map(math.log, x)) / len(x)) - 1):+.0f}% ({len(x)})' for (j, g), x in G.items() if j == i))
-if report.WRONG: print('\n算错的结果：' + '；'.join(report.WRONG))
+gm = lambda x: f'{100 * (math.exp(sum(map(math.log, x)) / len(x)) - 1):+.0f}% ({len(x)})'
+print('\n比 v6.4，两组的另一种算法：Windows 游戏里不受自身定时器限制的半条命、Tribes、怪物卡车 ' + gm([s for (j, n), s in ONE.items() if j == 1 and n.startswith(('半条命', 'Tribes', '怪物卡车'))]) + '；应用程序去掉计时只有 10 秒一档的 MPlayer 三项基准 ' + gm([s for (j, n), s in ONE.items() if j == 1 and next(r['group'] for r in R if r['name'] == n) == '应用程序' and not n.startswith('MPlayer 三项')]))
+print('\n算错的结果：原版 v6.4 的 ' + '、'.join(f'{n[:-3]}（{w}）' for n, w in WRONG64.items()) + '；这两项不计入比 v6.4 的平均' + ''.join('；' + x for x in report.WRONG))
 print('\n没有对上的原始结果：', [k for k in N if k not in [key(r) for r in R]])

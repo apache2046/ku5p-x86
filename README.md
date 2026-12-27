@@ -13,9 +13,10 @@
 ```sh
 ./ku5 capture                 # 采集卡驱动怎么启动（要在自己的终端里输入密码，一直开着）
 ./ku5 start                   # 启动磁盘和键鼠服务，烧写当前正式版，启动 Windows 98，打开画面窗口
-./ku5 stop                    # 正常关闭 Windows，停止服务
+./ku5 stop                    # 正常关闭 Windows（98 或 2000），停止服务
 ./ku5 start --cd 游戏.iso      # 带一张光盘；运行中 ./ku5 cd 另一张.iso，./ku5 eject
 ./ku5 start --image games_c   # 换一张磁盘：lab（默认）、games_a、games_c、games_d、apps
+./ku5 start --image w2k       # Windows 2000（约一分钟到登录画面；登录名 Administrator，密码留空）
 ./ku5 card                    # 从板上卡槽里的 TF 卡启动（开机菜单；./ku5 card 4 直接进第 4 张盘）
 ```
 

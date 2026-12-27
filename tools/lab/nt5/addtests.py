@@ -17,7 +17,7 @@ T1 = '''cd \\t
 echo start %date% %time% > C:\\T\\TIMES.TXT
 GDICHK.EXE 3000 C:\\T\\GDI1.TXT 1
 echo gdi, the mode of the desktop %time% >> C:\\T\\TIMES.TXT
-GDICHK.EXE 1500 C:\\T\\GDI2.TXT 2 640 480 8
+GDICHK.EXE 1500 C:\\T\\GDI2.TXT 2 640 480 16
 GDICHK.EXE 1500 C:\\T\\GDI3.TXT 3 1024 768 16
 echo gdi, two other modes %time% >> C:\\T\\TIMES.TXT
 X87SUM.COM > C:\\T\\X87.TXT
@@ -48,7 +48,7 @@ def results(img, d=None):
     with open(w, 'r+b') as f:
         for i in range(len(b) // 516): f.seek(struct.unpack('<I', b[i * 516:i * 516 + 4])[0] * 512); f.write(b[i * 516 + 4:i * 516 + 516])
     d = d or f'{L}/nt5/res_' + os.path.basename(img)[:-4]; os.makedirs(d, exist_ok=True)
-    for x in ('TIMES', 'GDI1', 'GDI2', 'GDI3', 'X87', 'FC', 'VER'): m('mcopy', w, '-o', '-n', f'::/T/{x}.TXT', d + '/', bad=True)
+    m('mcopy', w, '-o', '-n', '::/T/*.TXT', d + '/', bad=True)
     c = lambda x: dict(re.findall(r'(\S+)\s+size \d+\s+crc32 ([0-9a-f]{8})', x)); ok = tot = 0; m('mcopy', w, '-o', '-n', '::/D/APPSLOG.TXT', d + '/', bad=True)
     for n in APPS:
         for f in ('RESULT.TXT', 'MD5.LOG', 'BENCH.LOG', 'LL.TXT', 'SELFTEST.TXT', 'XB0.TXT'):

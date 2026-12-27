@@ -15,7 +15,7 @@
 默认位流是 release/current；默认镜像是 .build/lab/board/img/win98.img（第一次从 lab.img 克隆），
 对它的修改保存在旁边的 win98.cow 里，下次启动还在。
 --image 也可以只写名字：lab（星际、红警、暗黑、Quake…）、games_a、games_c（两批游戏试玩版）、
-games_d（泰伯利亚之日、虚幻竞技场）、apps（应用程序），
+games_d（泰伯利亚之日、虚幻竞技场）、apps（应用程序）、w2k（Windows 2000，登录 Administrator，密码留空），
 第一次用时克隆一份 my_<名字>.img 给你，不动原来的。桌面上每个能跑的游戏有一个图标，双击启动。
 盘里已装好 3dfx Voodoo 的官方驱动；用 3D 显卡的游戏图标带“3D”：games_d 的 Unreal Tournament 3D、games_a 的 Unreal 3D。
 --fresh：重新克隆一份干净的盘（例如旧的盘还没有图标或 3D 驱动）；你原来的那份改名为 *_old，不删除。"""
@@ -64,6 +64,12 @@ def driver(img):
     """has Windows in this image the driver of the 3D card? (the file as it was cloned)"""
     r = subprocess.run(['mdir', '-b', '-i', img + '@@32256', '::/WINDOWS/SYSTEM/GLIDE2X.DLL'], capture_output=True, text=True, env=dict(os.environ, MTOOLS_SKIP_CHECK='1')) if shutil.which('mdir') else None
     return not r or r.returncode == 0
+
+
+def nt(img):
+    """Windows 2000 or XP in this image?"""
+    r = subprocess.run(['mdir', '-b', '-a', '-i', img + '@@32256', '::/ntldr'], capture_output=True, text=True, env=dict(os.environ, MTOOLS_SKIP_CHECK='1')) if shutil.which('mdir') else None
+    return bool(r) and r.returncode == 0
 
 
 def clone(name, img, fresh):
@@ -121,6 +127,7 @@ def start(a):
     if img == IMG: name = 'lab'
     if name: clone(name, img, fresh)
     print('位流', os.path.relpath(os.path.realpath(bit), W), '\n镜像', img)
+    if nt(img): more.append('--no-desktop'); print('NT 系统：约一分钟到登录画面')
     r = subprocess.run([PY, '-B', 'start.py', bit, '--image', img, *more], cwd=B)
     if r.returncode: sys.exit('没有启动成功。网线和网口：' + run(PY, '-B', 'netup.py', 'check', cwd=B).stdout.strip()[-300:])
     view()
@@ -128,7 +135,7 @@ def start(a):
 
 def stop():
     if not server(): print('服务没有在运行'); return
-    o = run(PY, '-B', 'down.py', 'noexit', cwd=B).stdout.strip(); print(o)
+    d = server()[0]; n = '--disk ' in d and nt(d.split('--disk ')[1].split(' --')[0]); o = run(PY, '-B', *([W + '/tools/lab/nt5/ntdown.py'] if n else ['down.py', 'noexit']), cwd=B).stdout.strip(); print(o)
     if 'safe to turn off' not in o and all('--no-disk' in l for l in server()):
         for l in server(): subprocess.run(['kill', l.split()[0]])
         print('盘在 TF 卡上，写入的内容本来就不保留：服务已停止，板子上的系统还开着，可以直接断电'); return

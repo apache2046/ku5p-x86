@@ -30,6 +30,15 @@ enum { DDB_COPY, DDB_AND, DDB_OR, DDB_XOR, DDB_NOTCOPY, SCR_COPY, SCR_XOR, MONO,
 static const char *N[] = { "bitmap->screen SRCCOPY", "bitmap->screen SRCAND", "bitmap->screen SRCPAINT", "bitmap->screen SRCINVERT", "bitmap->screen NOTSRCCOPY", "screen->screen SRCCOPY", "screen->screen SRCINVERT", "mono bitmap->screen", "solid fill", "pattern fill", "invert", "text transparent", "text opaque", "line", "DIB section->screen", "screen->bitmap->screen", "mask and image (icon)" };
 /* Does a line pass exactly between two pixels? There the S3 driver (8514/A error term: 2 * min - max - (dx > 0)) and GDI's software lines round differently when dx < 0.
    And the driver takes the clipped end of a line that leaves the screen for its slope. Both cases are left out: every difference is an error of the engine */
+int WINAPI GetRandomRgn(HDC, HRGN, INT);
+/* what of the window can be seen: 'whole' or the rectangles (another window in front of it cuts the operations into pieces) */
+static void seen(char *o)
+{
+    static char b[4096]; RGNDATA *g = (RGNDATA *)b; HRGN h = CreateRectRgn(0, 0, 0, 0); int i, n; RECT *q = (RECT *)g->Buffer; *o = 0;
+    if (GetRandomRgn(hs, h, 4) != 1 || !GetRegionData(h, sizeof b, g)) { strcpy(o, "?"); DeleteObject(h); return; }
+    n = g->rdh.nCount; if (n < 2) strcpy(o, "whole"); else for (i = 0; i < n && i < 8; i++) o += sprintf(o, "%ld,%ld-%ld,%ld ", q[i].left, q[i].top, q[i].right, q[i].bottom);
+    DeleteObject(h);
+}
 static int tie(int dx, int dy) { int M = dx > dy ? dx : dy, m = dx + dy - M, a = M, b = m, c; while (b) { c = a % b; a = b; b = c; } return m && (M / a) % 2 == 0; }
 static void op(HDC d, int s, int k, int x, int y, int w, int h, int sx, int sy, int z)       /* s: 1 = screen, 0 = software copy */
 {
@@ -72,7 +81,7 @@ int main(int argc, char **argv)
         x0 = x - 12 < 0 ? 0 : x - 12; y0 = y - 4 < 0 ? 0 : y - 4; x1 = x + ww + 32 > W ? W : x + ww + 32; y1 = y + hh + 16 > H ? H : y + hh + 16;
         BitBlt(hr, x0, y0, x1 - x0, y1 - y0, hs, x0, y0, SRCCOPY); GdiFlush();
         for (e = y0; e < y1; e++) for (j = x0; j < x1; j++) if (px(rp, e * W + j) != px(dp, e * W + j)) { if (!m++) { fx = j; fy = e; a0 = px(rp, e * W + j); b0 = px(dp, e * W + j); gp = GetPixel(hs, j, e); } if (j < cl) cl = j; if (j > cr) cr = j; }
-        if (m) { if (bad[k]++ < 3) { fprintf(f, "WRONG %s: dst %d,%d size %dx%d src %d,%d z %d: %d pixels, columns %d..%d (relative %d..%d), first at %d,%d: %04x instead of %04x (GetPixel %06x)\n    %s\n    line:", N[k], x, y, ww, hh, sx, sy, z, m, cl, cr, cl - x, cr - x, fx, fy, a0, b0, gp, rg);
+        if (m) { if (bad[k]++ < 12) { char c[400]; seen(c); fprintf(f, "#%d, visible: %s; source on the screen %d,%d\n", i, c, sx * 3 % (W - ww), sy * 2 % (H - hh)); fprintf(f, "WRONG %s: dst %d,%d size %dx%d src %d,%d z %d: %d pixels, columns %d..%d (relative %d..%d), first at %d,%d: %04x instead of %04x (GetPixel %06x)\n    %s\n    line:", N[k], x, y, ww, hh, sx, sy, z, m, cl, cr, cl - x, cr - x, fx, fy, a0, b0, gp, rg);
                 for (j = cl - 6 < x0 ? x0 : cl - 6; j < cl + 14 && j < x1; j++) fprintf(f, " %04x/%04x", px(rp, fy * W + j), px(dp, fy * W + j)); fprintf(f, "\n"); fflush(f); }
             BitBlt(hs, x0, y0, x1 - x0, y1 - y0, hd, x0, y0, SRCCOPY); GdiFlush();
             BitBlt(hr, x0, y0, x1 - x0, y1 - y0, hs, x0, y0, SRCCOPY); GdiFlush(); for (m = 0, e = y0; e < y1; e++) for (j = x0; j < x1; j++) m += px(rp, e * W + j) != px(dp, e * W + j); if (m && bad[k] < 4) fprintf(f, "    (still %d wrong after a copy from memory)\n", m); }
