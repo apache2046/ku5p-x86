@@ -809,6 +809,8 @@ s31 停在引导程序（IDENTIFY 里每扇区字节数为 0）。Windows 2000 �
   - **半条命 Uplink（3dfx 的小 OpenGL，`gldrv/3dfxgl.dll`）**：640×480×16，录像 ku1 382 帧，**40.8 帧/秒**（40.79 / 40.83 / 40.86），软件渲染 22.4；512×384 时 62.0。像素比 1.56、帧率比 1.52：**受显卡填充率限制**，与 UT 相反。画面与软件渲染逐场景对照过（红色梯形是受击方向提示）。
     设置：菜单 Configuration → Video → Video modes → OpenGL、“3Dfx Mini Driver”、640×480；写在 `HKCU\Software\Valve\HLDemo\Settings`（`EngineType`=2、`EngineGLDriver`=3dfxgl.dll），我们用 `D:\REG\HL3D.REG`。`-sw` 不起作用；`-vid_mode 3` 在 OpenGL 下是 512×384。脚本 `t/vduplink.py`。
   - **暗黑破坏神 II 试玩版（Glide 3）**：`diablo~1.exe -3dfx`，菜单 800×600、游戏 640×480，游戏自己显示“Video: Glide”、25 帧/秒（它的上限）；光照、阴影、雨都正确；退出干净。
+  - **Starsiege Tribes（Glide，自动）**：盘里装了 3dfx 驱动，不用设置就走 3D 卡：同一视角 39.6 帧/秒（IPC 1.00），软件渲染 20.1（IPC 1.43）。同一时刻的画面对照过。以后用 `vd_` 盘测 Tribes 得到的是 3D 卡的成绩，不能和以前的软件渲染比。
+  - 以上三个游戏都是 vd9、2026-12-27 上午测的；原始输出：`frames/ulgl_*`、`frames/cg_vd9_*`、`res64/vd9_cg.txt`、`vd_d2*.png`。
   - 坑：用 GRUN 到时强行结束 Glide 程序，它来不及把卡关掉，屏幕上一直是最后一帧（真 Voodoo 也这样）；让游戏自己 `quit`。
 - **没有装 3dfx 驱动的盘 `[板]`**：开机后约 10 秒 Windows 反复搜驱动（多读约 9,000 个扇区），那几秒鼠标可能丢位移：vd6 验收时 200 次定位错 172 次就是这样来的（一次丢失以后全部带着同一个偏差）。
   同一位流交替试：没有驱动的 lab.img 5 次里丢 3 次，装了驱动的 vd_lab.img 5 次全对，s34i 3 次全对。所以 `./ku5 start` 现在优先用 `desk_vd_<名字>.img`（驱动＋图标）。(−16, −16) 的“误差”是沙漏指针的热点，不是错。工具 `mousediag.py`、`t/mouseab.py`。

@@ -19,7 +19,8 @@ G = {
  'mtm':      ('mtm', 'monsterx.exe', 25, ['Enter', 10, 'Enter', 5, 'Enter', 6, '@548,355', 20, 'ControlLeft+Digit3', 0.5, 'KeyK', 2], 8, []),
 }
 # (Half-Life changes the acceleration of the pointer; ended by GRUN it does not put it back, and clicks go astray afterwards: not in the usual list, cpugames.py measures it)
-what = sys.argv[2].split(',') if len(sys.argv) > 2 else [g for g in G if g != 'uplink']; R = {}; k = 0; cur = ''
+what = sys.argv[2].split(',') if len(sys.argv) > 2 else [g for g in G if g != 'uplink' and not (g == 'tribes' and os.environ.get('DISKS'))]          # (disks with the driver of the 3D card: Tribes uses it, and ended by GRUN it leaves its last picture on the screen; cpugames.py measures it)
+R = {}; k = 0; cur = ''
 def shot():
     global k
     f = f'frames/wg_{tag}_{cur}_{k}.png'; k += 1; return f, b.snap(f)
