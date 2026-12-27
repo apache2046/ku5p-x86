@@ -6,9 +6,9 @@
 module sst1_texel_decode (
     input  logic [15:0] raw_texel,
     input  logic [3:0]  format,
-    input  logic [7:0]  ncc_y [0:15],
-    input  logic [26:0] ncc_i [0:3],
-    input  logic [26:0] ncc_q [0:3],
+    input  logic [7:0]  ncc_y,                       // the entries of the NCC table for this texel
+    input  logic [26:0] ncc_i,
+    input  logic [26:0] ncc_q,
     input  logic [23:0] palette_rgb,
     output logic [23:0] rgb,
     output logic [7:0]  alpha
@@ -29,13 +29,13 @@ module sst1_texel_decode (
 
     always_comb begin
         texel8 = raw_texel[7:0];
-        yiq_y = ncc_y[texel8[7:4]];
-        yiq_ir = $signed(ncc_i[texel8[3:2]][26:18]);
-        yiq_ig = $signed(ncc_i[texel8[3:2]][17:9]);
-        yiq_ib = $signed(ncc_i[texel8[3:2]][8:0]);
-        yiq_qr = $signed(ncc_q[texel8[1:0]][26:18]);
-        yiq_qg = $signed(ncc_q[texel8[1:0]][17:9]);
-        yiq_qb = $signed(ncc_q[texel8[1:0]][8:0]);
+        yiq_y = ncc_y;
+        yiq_ir = $signed(ncc_i[26:18]);
+        yiq_ig = $signed(ncc_i[17:9]);
+        yiq_ib = $signed(ncc_i[8:0]);
+        yiq_qr = $signed(ncc_q[26:18]);
+        yiq_qg = $signed(ncc_q[17:9]);
+        yiq_qb = $signed(ncc_q[8:0]);
         yiq_r = $signed({3'b000, yiq_y}) +
                 $signed({{2{yiq_ir[8]}}, yiq_ir}) +
                 $signed({{2{yiq_qr[8]}}, yiq_qr});
