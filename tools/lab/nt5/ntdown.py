@@ -10,7 +10,7 @@ def end():
     b.snap('nd.png'); a = np.asarray(Image.open('nd.png').convert('RGB')).astype(int); e = np.r_[a[:20].reshape(-1, 3), a[-60:].reshape(-1, 3), a[:, :100].reshape(-1, 3)] if a.shape[:2] == (480, 640) else None      # one colour around the message
     return e is not None and (np.abs(e - e[0]).max() < 4) and e[0].sum() > 60 and (a[180:300, 160:480] > 190).all(-1).mean() > 0.3
 for _ in range(45):
-    if end(): time.sleep(2); print('safe to turn off') if end() else None; break
-    time.sleep(2)
+    ok = end(); time.sleep(2)
+    if ok and end(): print('safe to turn off'); break
 else: print('NOT DOWN: see board/nd.png, the dialog in board/nd_dialog.png')
 s = b.stat(); time.sleep(3); print('disk idle' if s == b.stat() else 'disk busy')

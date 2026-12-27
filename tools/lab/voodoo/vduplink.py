@@ -1,13 +1,14 @@
-"""vduplink.py <tag> [seconds of the first start] [options of the game]: the timedemo of Half-Life Uplink (ku1, three times) with the renderer chosen in its own menu (OpenGL, "3Dfx Mini Driver"); board: Windows shows the desktop, disk vd_games_c.
+"""vduplink.py <tag> [seconds of the first start] [options of the game]: the timedemo of Half-Life Uplink (ku1, three times; option sw: the game's own renderer) with the renderer chosen in its own menu (OpenGL, "3Dfx Mini Driver"); board: Windows shows the desktop, disk vd_games_c or desk_vd_games_c. D:\\REG\\HL3D.REG (vdicons.py) chooses the 3D card; without it the game draws by itself: big square texels, half the width, and by chance the same frame rate (seen with vd13).
 Pictures frames/ulgl_<tag>_*.png and one sheet; the game's own results from its console log"""
 import os, sys, labpath; labpath.cd('board'); sys.path[:0] = ['.', labpath.W + '/tools/lab/board']
 import re, subprocess, time
 import dosbox, gfile
 from bd import B
+from PIL import Image
 tag = sys.argv[1]; first = int(sys.argv[2]) if len(sys.argv) > 2 else 45; opt = ' '.join(sys.argv[3:]); b = B(); F = []
 def shot(w): f = f'frames/ulgl_{tag}_{w}.png'; s = b.snap(f); F.append(f); print(w, s, flush=True)
 if not dosbox.open_box(b): sys.exit('no DOS box')
-T = first + 3 * 32 + 20; b.type('d:\ncd \\uplink\ndel qconsole.log\ndel valve\\qconsole.log\ncls\n', 0.03); time.sleep(1); t0 = time.time()
+T = first + 3 * 32 + 20; SW = 'sw' in sys.argv[3:]; opt = opt.replace('sw', '', 1).strip() if SW else opt; b.type('d:\n' + ('' if SW else 'regedit /s d:\\reg\\hl3d.reg\n') + 'cd \\uplink\ndel qconsole.log\ndel valve\\qconsole.log\ncls\n', 0.03); time.sleep(1); t0 = time.time()
 b.type(f'\\grun {T} hldemo.exe -nosierra -console -condebug {opt} +map hldemo3 +timedemo ku1\n', 0.03); time.sleep(first - 8); shot('a')
 for i in range(3):
     b.type('timedemo ku1\n', 0.03)
@@ -19,4 +20,5 @@ for d in ('UPLINK', 'UPLINK/VALVE'):
     try: t += g.read(d + '/QCONSOLE.LOG').decode('latin1')
     except (FileNotFoundError, KeyError, OSError): pass
 print('\n'.join(l for l in t.replace('\r', '').split('\n') if re.search(r'GL_|frames .*fps|3dfx|glide|error|fail', l, re.I))[:1500]); print(re.findall(r'(\d+) frames\s+([\d.]+) seconds\s+([\d.]+) fps', t))
+sizes = {Image.open(f).size for f in F[1:-1]}; print('pictures', sizes, '' if SW or sizes == {(640, 480)} else '!!! NOT the picture of the 3D card (640 x 480): these numbers do not count')
 subprocess.run([sys.executable, '-B', '../t/sheet.py', f'ulgl_{tag}.png', '4', *F])
