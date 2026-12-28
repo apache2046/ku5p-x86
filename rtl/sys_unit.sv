@@ -3697,6 +3697,7 @@ module sys_unit #(
               push_err_q  <= 1'b0;
               vec_ext_q   <= 1'b1;
               save_eip_q  <= next_pc_q;
+              pc_q        <= next_pc_q;                                      // (HLT is over: a fault while the interrupt is delivered returns behind it, too)
               if (nmi_latched_q) begin
                 nmi_latched_q <= 1'b0;
                 vec_num_q     <= 8'd2;

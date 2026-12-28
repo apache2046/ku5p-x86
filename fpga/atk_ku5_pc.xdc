@@ -154,18 +154,19 @@ set_max_delay -datapath_only \
     -from [get_clocks -of_objects [get_pins u_ddr4_0/c0_ddr4_ui_clk]] \
     -to   [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT0]] 6.000
 # 2. Tight <= 2.5 ns datapath + <= 2.0 ns bus-skew on all 6 Gray-coded pointer crossings!
+#    (The synthesis may join the top bit of a Gray code with that of the binary pointer: the names on the sender's side fit both, or that bit would be without a limit, as in vd15)
 set_max_delay -datapath_only \
-    -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/*_gray_soc_reg*}] \
+    -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/*ptr*_soc_reg*}] \
     -to   [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/*_s1_ui_reg*}] 2.500
 set_max_delay -datapath_only \
-    -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/*_gray_ui_reg*}] \
+    -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/*ptr*_ui_reg*}] \
     -to   [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/*_s1_soc_reg*}] 2.500
-set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_wptr_gray_soc_reg*}]     -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_wptr_g_s1_ui_reg*}]     2.000
-set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_rptr_gray_ui_reg*}]      -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_rptr_g_s1_soc_reg*}]    2.000
-set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_req_wptr_gray_soc_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_req_wptr_g_s1_ui_reg*}] 2.000
-set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_req_rptr_gray_ui_reg*}]  -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_req_rptr_g_s1_soc_reg*}] 2.000
-set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_resp_wptr_gray_ui_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_resp_wptr_g_s1_soc_reg*}] 2.000
-set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_resp_rptr_gray_soc_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_resp_rptr_g_s1_ui_reg*}] 2.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_wptr*_soc_reg*}]     -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_wptr_g_s1_ui_reg*}]     2.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_rptr*_ui_reg*}]      -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_rptr_g_s1_soc_reg*}]    2.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_req_wptr*_soc_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_req_wptr_g_s1_ui_reg*}] 2.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_req_rptr*_ui_reg*}]  -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_req_rptr_g_s1_soc_reg*}] 2.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_resp_wptr*_ui_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_resp_wptr_g_s1_soc_reg*}] 2.000
+set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_resp_rptr*_soc_reg*}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/rf_resp_rptr_g_s1_ui_reg*}] 2.000
 # 3. The FIFOs of u_vid_mem (writes, reads, data that comes back). The cap of 6 ns is enough for their data (the reader takes it two of its clocks after the pointer at the earliest:
 #    8 ns) but not for the pointers in Gray code: all their bits within one clock of the sender, 6 ns (PC) or 4 ns (memory). Their top bit is that of the binary pointer (one register, wp or rp)
 set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && (NAME =~ u_vid_mem/u_wq/wg_reg* || NAME =~ u_vid_mem/u_wq/wp_reg*)}] -to [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_vid_mem/u_wq/wg1_reg*}] 5.000

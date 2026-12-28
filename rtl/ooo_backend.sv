@@ -5664,9 +5664,13 @@ module ooo_backend #(
       end
 
       // (for the count of instructions only: a jump over one instruction that was taken: that instruction does not count)
+`ifdef SIMULATION
       if (ex0_q.valid) ham_skip_q[ex0_q.u.rob_idx] <= ex0_q.u.is_pred && !eval_cc(ex0_q.u.cc, ex0_flg);
       if (ex1_q.valid) ham_skip_q[ex1_q.u.rob_idx] <= ex1_q.u.is_pred && !eval_cc(ex1_q.u.cc, ex1_flg);
       if (ex2_q.valid) ham_skip_q[ex2_q.u.rob_idx] <= ex2_q.u.is_pred && !eval_cc(ex2_q.u.cc, ex2_flg);
+`else
+      ham_skip_q <= '0;                                       // (only the count of instructions of the simulator needs it)
+`endif
 
       // ---- D. Retirement in Two Stages ----
       // Stage D1: entries at the head -> ret_q[0..2]

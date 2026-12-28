@@ -294,8 +294,11 @@ module ku5p_ddr4_bridge (
   logic [31:0]  own_vid, own_k, own_g, own_dead;
   logic [3:0]   g_age_q;
   logic [4:0]   own_wp, own_rp;
-  wire  [4:0]   own_cnt  = own_wp - own_rp;
-  wire          own_room = (own_cnt < 5'd28);
+  logic [4:0]   own_cnt;                 // = own_wp - own_rp
+  logic         own_room;                // = own_cnt < 28; both from flip-flops, worked out a clock ahead: who is late must see a free place in the same clock as everybody else
+  wire          own_put  = app_rdy && ((ui_state == UI_RD_CMD) || (ui_state == UI_VR_CMD) || (ui_state == UI_KR_CMD) || (ui_state == UI_GR_CMD));
+  wire  [4:0]   own_cnt_n  = own_cnt + {4'd0, own_put} - {4'd0, app_rd_data_valid};
+  wire          own_room_n = (own_cnt_n < 5'd28);
   logic         turn_rd, turn_wr;       // the video side is next when both wait
   logic [31:0]  ui_cur_mask_q;
   logic         wr_aborted_ui;
@@ -336,7 +339,7 @@ module ku5p_ddr4_bridge (
       rf_resp_wptr_ui      <= 3'd0;
       rf_resp_wptr_gray_ui <= 3'd0;
       rd_inflight_ui       <= 3'd0;
-      own_vid <= '0; own_k <= '0; own_g <= '0; g_age_q <= '0; own_dead <= '0; k_age_q <= '0; w_age_q <= '0; w_late <= 1'b0; w_n_q <= '0; k_late <= 1'b0; g_late <= 1'b0; late_q <= '0; r_turn <= 1'b0; r_ok_q <= 1'b0; own_wp <= '0; own_rp <= '0; turn_rd <= 1'b0; turn_wr <= 1'b0; ui_cur_mask_q <= '0;
+      own_vid <= '0; own_k <= '0; own_g <= '0; g_age_q <= '0; own_dead <= '0; k_age_q <= '0; w_age_q <= '0; w_late <= 1'b0; w_n_q <= '0; k_late <= 1'b0; g_late <= 1'b0; late_q <= '0; r_turn <= 1'b0; r_ok_q <= 1'b0; own_wp <= '0; own_rp <= '0; own_cnt <= '0; own_room <= 1'b1; turn_rd <= 1'b0; turn_wr <= 1'b0; ui_cur_mask_q <= '0;
       wr_aborted_ui        <= 1'b0;
       ui_state             <= UI_IDLE;
       ui_cur_addr_q        <= 26'd0;
@@ -352,11 +355,13 @@ module ku5p_ddr4_bridge (
       kr_cmd_fire  = (ui_state == UI_KR_CMD) && app_rdy;
       gr_cmd_fire  = (ui_state == UI_GR_CMD) && app_rdy;
       if (!g_valid || g_ready) begin g_age_q <= '0; g_late <= 1'b0; end
-      else begin if (!(&g_age_q)) g_age_q <= g_age_q + 4'd1; g_late <= &g_age_q && (g_wr || own_room); end
-      r_ok_q <= own_room && (vq_valid || (!rf_req_empty_ui && rd_slot_avail));
+      else begin if (!(&g_age_q)) g_age_q <= g_age_q + 4'd1; g_late <= &g_age_q && (g_wr || own_room_n); end
+      r_ok_q <= own_room_n && (vq_valid || (!rf_req_empty_ui && (rd_total_out_ui < 4'd4)));
+      own_cnt  <= own_cnt_n;
+      own_room <= own_room_n;
       rd_ret_live  = app_rd_data_valid && !own_vid[own_rp] && !own_k[own_rp] && !own_g[own_rp] && !own_dead[own_rp];
       if (!k_valid || k_ready) begin k_age_q <= '0; k_late <= 1'b0; end
-      else begin if (!(&k_age_q)) k_age_q <= k_age_q + 6'd1; k_late <= &k_age_q && (k_wr || own_room); end
+      else begin if (!(&k_age_q)) k_age_q <= k_age_q + 6'd1; k_late <= &k_age_q && (k_wr || own_room_n); end
       if (!(vw_valid || !wf_empty_ui)) begin w_age_q <= '0; w_late <= 1'b0; w_n_q <= '0; end
       else if (((ui_state == UI_VW_CMD) || (ui_state == UI_WR_CMD)) && app_rdy) begin
         w_age_q <= '0;
