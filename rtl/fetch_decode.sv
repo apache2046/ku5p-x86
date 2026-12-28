@@ -975,7 +975,7 @@ module fetch_decode #(
       end else if (rep_use_4x && rep_is_copy) begin
         // MOVSD 4x: 12 micro-ops for 4 dwords (st 0: check for overlap, once; then st 1 -> 2 -> 3 -> 1)
         if (rep_st_q == 2'd0) begin
-          // The guard compares linear addresses, so any pair of segments may use the fast path
+          // The guard looks at the linear distance modulo 4096 (int_alu.sv), so any pair of segments may use the fast path, and pages that are one in memory
           d2_push_u[0] = mk_rep_base(UOP_ADD, FU_ALU, d2_p0.pc, d2_p0.next_pc);
           d2_push_u[0].has_base = 1'b1; d2_push_u[0].use_imm = 1'b1; d2_push_u[0].rs1 = REG_EDI; d2_push_u[0].seg_id = SEG_ES; d2_push_u[0].rd = REG_T2;
 
@@ -1095,6 +1095,7 @@ module fetch_decode #(
         // Hammock: a short forward Jcc over one ALU instruction becomes one predicated ALU micro-op
         ham_u             = d2_u1[0];
         ham_u.is_pred     = 1'b1;
+        ham_u.is_ham      = 1'b1;
         ham_u.cc          = d2_u0[0].cc ^ 4'd1;
         ham_u.pc          = d2_p0.pc;
         ham_u.next_pc     = d2_p1.next_pc;

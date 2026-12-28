@@ -1,5 +1,35 @@
 [
  {
+  "name": "opl3_samples_without_handshake",
+  "bug": "v6.4 to vd15: the mixer took the samples of the OPL3 from another clock as they were: by the routed delays of vd15 one to four times in a second a mixture of the bits of two samples",
+  "fixed": "this commit",
+  "tests": [
+   "audio_cdc"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/sound/sound.v",
+    "assign {sample_opl_l, sample_opl_r} = opl_q;",
+    "assign {sample_opl_l, sample_opl_r} = {opl_l, opl_r};"
+   ]
+  ]
+ },
+ {
+  "name": "sb_samples_through_the_audio_clock",
+  "bug": "v6.4 to vd15: the samples of the Sound Blaster went into the clock of the OPL3 (with a handshake) and back into that of the mixer without one",
+  "fixed": "this commit",
+  "tests": [
+   "audio_cdc"
+  ],
+  "edits": [
+   [
+    "soc/vendor/pc_chipset/sound/sound.v",
+    "assign {sample_sb_l, sample_sb_r, sample_cms_l, sample_cms_r} = {dsp_value_l, dsp_value_r, cms_l, cms_r};",
+    "cdc_vector_handshake_continuous #(.DATA_WIDTH(50)) audio_cdc (.clk_in(clk), .clk_out(clk_audio), .data_in({dsp_value_l, dsp_value_r, cms_l, cms_r}), .data_out({sample_sb_l, sample_sb_r, sample_cms_l, sample_cms_r}));"
+   ]
+  ]
+ },
+ {
   "name": "l1d_victim_copy_without_store",
   "bug": "v6.4: a store that hit the victim line in the clock in which the line was read for its write-back was lost",
   "fixed": "5fd713f",
@@ -4019,6 +4049,126 @@
     "rtl/sys_unit.sv",
     "                  fin_eip_q     <= {16'd0, tgt_eip_q[15:0]};",
     "                  fin_eip_q     <= tgt_eip_q;"
+   ]
+  ]
+ },
+ {
+  "name": "rep_movsd_overlap_only_linear",
+  "bug": "v6.0 to vd15: REP MOVSD with source and destination 1 to 15 bytes apart in one physical page at two linear addresses copied wrong data: the fast path only compared linear addresses",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/int_alu.sv",
+    "4'd3: br_taken = (src1_full[11:4] == 8'd0) && (src1_full[3:0] != 4'd0);",
+    "4'd3: br_taken = (src1_full[31:4] == 28'd0);"
+   ]
+  ]
+ },
+ {
+  "name": "cmpxchg8b_reads_without_write_intent",
+  "bug": "to vd15: CMPXCHG8B whose comparison fails raised no #PF on a read-only page, and changed EAX and EDX; on an absent page the error code said read",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "wire             m_rmw_c    = (mem_ret_q == S_CX8_RD_LO) || (mem_ret_q == S_CX8_RD_HI);",
+    "wire             m_rmw_c    = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "rdmsr_halves_of_two_clocks",
+  "bug": "to vd15: RDMSR 10h read the upper half of the time stamp counter one clock after the lower one",
+  "fixed": "this commit",
+  "tests": [
+   "test_w51_sti_tsc_count"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "(arch_gpr[1] == 32'h0000_0010) ? gdt_lo_tmp_q : 32'd0;",
+    "(arch_gpr[1] == 32'h0000_0010) ? tsc_q[63:32] : 32'd0;"
+   ]
+  ]
+ },
+ {
+  "name": "every_sti_holds_interrupts_back",
+  "bug": "to vd15: each of several STI held interrupts back for one more instruction, so that STI, STI, CLI never took one",
+  "fixed": "this commit",
+  "tests": [
+   "test_w51_sti_tsc_count"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "if ((op_q == SYS_STI) && !eflags_q[9]) int_shadow_q <= 2'd2;",
+    "if (op_q == SYS_STI) int_shadow_q <= 2'd2;"
+   ]
+  ]
+ },
+ {
+  "name": "cmov_counted_as_two",
+  "bug": "to vd15: the simulator's count of instructions took CMOVcc for a jump and a move",
+  "fixed": "this commit",
+  "tests": [
+   "test_w51_sti_tsc_count"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "is_fused: (du.is_fused || du.is_ham),",
+    "is_fused: (du.is_fused || du.is_pred),"
+   ]
+  ]
+ },
+ {
+  "name": "memory_writes_wait_without_limit",
+  "bug": "to vd15: reads and the Voodoo went before the writes of the processor and of the video side for as long as they liked (8,776 clocks in the test)",
+  "fixed": "this commit",
+  "tests": [
+   "vid-port"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_ddr4_bridge.sv",
+    "        if (&w_age_q) w_late <= 1'b1;\n",
+    "        if (&w_age_q) w_late <= 1'b0;\n"
+   ]
+  ]
+ },
+ {
+  "name": "disk_store_goes_before_the_voodoo",
+  "bug": "to vd15: with nothing else to do the disk store always went before the Voodoo, which waited until the store stopped",
+  "fixed": "this commit",
+  "tests": [
+   "vid-port"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_ddr4_bridge.sv",
+    "(k_late || (!g_valid && (soc_rst_ui_sync[1] ||",
+    "(k_late || ((soc_rst_ui_sync[1] ||"
+   ]
+  ]
+ },
+ {
+  "name": "server_late_packet_is_a_new_start",
+  "bug": "up to vd15: a packet of the FPGA that came late or twice was taken for a new start of the FPGA; the old contents of its sector were written over newer ones (only in a network that doubles or reorders packets)",
+  "fixed": "this commit",
+  "tests": [
+   "ut5_server"
+  ],
+  "edits": [
+   [
+    "tools/ku5_server.py",
+    "                s.whose(time.monotonic()); return\n",
+    "                s.next = t\n"
    ]
   ]
  }

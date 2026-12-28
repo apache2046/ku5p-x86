@@ -122,6 +122,14 @@ vid-port-4:
 vid-port-5:
 	sim/tb_scaler 3
 
+# The samples of the Sound Blaster and of the OPL3 on their way into the mixer, two real clocks and wires of different lengths (tb_audio_cdc: milliseconds)
+SND := soc/vendor/pc_chipset
+audio-cdc:
+	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module audio_cdc_wrap -Mdir sim/obj_audio_cdc -o tb_audio_cdc \
+		$(SND)/sound/opl3/opl3_pkg.sv $(SND)/common/synchronizer.sv $(SND)/common/cdc_vector_handshake_continuous.sv $(SND)/common/simple_fifo.v $(SND)/sound/opl3/dac_prep.sv \
+		$(SND)/sound/sound_dsp.v $(SND)/sound/sound.v soc/pc_audio_mixer.sv sim/audio_cdc_wrap.sv sim/tb_audio_cdc.cpp > /dev/null
+	sim/obj_audio_cdc/tb_audio_cdc 10
+
 # The link to the host: network, disk store in the DDR4, input packets (tb_link: seed, milliseconds, packets lost of 1000)
 link-build:
 	verilator --cc --exe --build -j 4 -O3 --x-assign fast -CFLAGS "-O2" -Wno-fatal -Wno-lint -DSIMULATION --timescale-override 1ns/1ps --top-module link_wrap -Mdir sim/obj_link -o ../tb_link \
@@ -244,14 +252,16 @@ test-soc: soc-build
 perf-sys: build
 	python3 sim/perf_sys_probes.py
 
+FMAX ?= 166.667      # MHz of the processor in the bitstream (vd15); the baseline v5.6 ran at 192.2: compare clocks, not seconds
+
 probes: build
-	python3 sim/run_perf_suite.py --mode probes --ddr-lat 25 --fmax 192.20 --compare tests/baselines/v5.6.json
+	python3 sim/run_perf_suite.py --mode probes --ddr-lat 25 --fmax $(FMAX) --compare tests/baselines/v5.6.json
 
 bench: build
-	python3 sim/run_perf_suite.py --mode fast --ddr-lat 25 --fmax 192.20 --compare tests/baselines/v5.6.json
+	python3 sim/run_perf_suite.py --mode fast --ddr-lat 25 --fmax $(FMAX) --compare tests/baselines/v5.6.json
 
 bench-full: build
-	python3 sim/run_perf_suite.py --mode full --ddr-lat 25 --fmax 192.20 --compare tests/baselines/v5.6.json
+	python3 sim/run_perf_suite.py --mode full --ddr-lat 25 --fmax $(FMAX) --compare tests/baselines/v5.6.json
 
 clean:
 	rm -rf sim/obj_dir sim/obj_len_dec sim/obj_ddr4_br sim/obj_link sim/obj_hdmi sim/obj_ata sim/obj_rtc \

@@ -137,7 +137,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["probes", "fast", "full"], default="fast")
     ap.add_argument("--ddr-lat", type=int, default=25)
-    ap.add_argument("--fmax", type=float, default=192.23)
+    ap.add_argument("--fmax", type=float, default=166.667, help="MHz for the results in seconds and indexes (vd15: 166.667)")
     ap.add_argument("--compare", help="Path to baseline JSON")
     ap.add_argument("--save", help="Path to save JSON snapshot")
     ap.add_argument("--tb", help="simulator (default: sim/tb_k62)")

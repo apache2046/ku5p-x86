@@ -514,7 +514,7 @@ module int_alu #(
               4'd0: br_taken = ecx_zero;                        // REP zero guard (internal)
               4'd1: br_taken = !ecx_zero;                       // REP NZ loop back (internal)
               4'd2: br_taken = (src1_full[31:2] == 30'd0);      // ECX < 4 (4x REP guard, internal)
-              4'd3: br_taken = (src1_full[31:4] == 28'd0);      // |EDI-ESI| < 16 (4x MOVSD overlap, internal)
+              4'd3: br_taken = (src1_full[11:4] == 8'd0) && (src1_full[3:0] != 4'd0);   // 4x MOVSD overlap (internal): 1 .. 15 bytes ahead, or 1 .. 15 in another page, which can be the same one in memory
               4'd4: br_taken =  old_flags[3];                   // REPNE CMPS/SCAS ZF==1 exit (internal)
               4'd5: br_taken = !old_flags[3];                   // REPE  CMPS/SCAS ZF==0 exit (internal)
               4'd8: br_taken = ecx_zero;                        // JCXZ / JECXZ (E3, architectural)

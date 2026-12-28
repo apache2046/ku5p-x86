@@ -165,6 +165,8 @@ wire opl_cs = (           address[2:1] == 0 && sb_cs)  //220-221,228-229
            || (fm_mode &&   address[1] == 1 && fm_cs); //38A-38B
 
 wire opl_wr = write && !cms_wr;
+wire opl_valid;
+wire [15:0] opl_l, opl_r;
 wire opl_rd = read;
 
 opl3 opl
@@ -179,9 +181,9 @@ opl3 opl
 	.address(address[1:0]),
 	.din(writedata),
 	.dout(opl_dout),
-	.sample_valid(),
-	.sample_l(sample_opl_l),
-	.sample_r(sample_opl_r),
+	.sample_valid(opl_valid),
+	.sample_l(opl_l),
+	.sample_r(opl_r),
 	.led(),
 	.irq_n()
 );
@@ -402,14 +404,25 @@ always @(posedge clk) begin
 	endcase
 end
 
-cdc_vector_handshake_continuous #(
-	.DATA_WIDTH(16*2 + 9*2)
-) audio_cdc (
-	.clk_in(clk),
-	.clk_out(clk_audio),
-	.data_in({dsp_value_l, dsp_value_r, cms_l, cms_r}),
-	.data_out({sample_sb_l, sample_sb_r, sample_cms_l, sample_cms_r})
-);
+//------------------------------------------------------------------------------ samples for the mixer
+
+// ku5p-x86: all in the domain of clk, which is that of pc_audio_mixer.sv. (Before, they were in that of clk_audio and the mixer took them as they were:
+// a sample at the wrong moment was a mixture of the bits of two. sim/tb_audio_cdc.cpp)
+assign {sample_sb_l, sample_sb_r, sample_cms_l, sample_cms_r} = {dsp_value_l, dsp_value_r, cms_l, cms_r};
+
+// The OPL3's: it shows each one for 494 clocks. A bit that changes one clock after them tells this side to take them
+reg opl_new = 0;
+always @(posedge clk_audio) if(opl_valid) opl_new <= ~opl_new;
+
+(* ASYNC_REG = "TRUE" *) reg [1:0] opl_new_s = 0;
+reg        opl_new_d = 0;
+reg [31:0] opl_q = 0;
+always @(posedge clk) begin
+	opl_new_s <= {opl_new_s[0], opl_new};
+	opl_new_d <= opl_new_s[1];
+	if(opl_new_d != opl_new_s[1]) opl_q <= {opl_l, opl_r};
+end
+assign {sample_opl_l, sample_opl_r} = opl_q;
 
 endmodule
 

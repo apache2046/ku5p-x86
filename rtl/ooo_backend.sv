@@ -3608,7 +3608,7 @@ module ooo_backend #(
 
       // What the ROB keeps of the micro-op
       disp_rob_info[k] = '{
-        is_last_uop: du.is_last_uop, is_fused: (du.is_fused || du.is_pred),
+        is_last_uop: du.is_last_uop, is_fused: (du.is_fused || du.is_ham),
         is_ld: (du.fu == FU_LD), is_st: (du.fu == FU_ST) && (du.cc != 4'd15),
         is_branch: du.is_branch, br_tag: du.pred_br_tag, has_ckpt: p_ckpt[k], ckpt_id: ru.ckpt_id,
         is_sys: (du.fu == FU_SYS) || p_cpy[k], op: du.op, width: du.width,

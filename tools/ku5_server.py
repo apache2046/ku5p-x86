@@ -389,6 +389,7 @@ class Link:
         if s.trace: s.trace.write(struct.pack('<dBI', s.t0, 0, 0))
         # writes: number of the next one, of the first one the FPGA still has; the last ones (number, sector, data)
         s.next = s.tail = None; s.past = {}; s.ack = False; s.n_want = s.n_write = s.n_again = s.n_piece = 0
+        s.n_run = int.from_bytes(os.urandom(2), 'little'); s.t_run = s.low = s.held = None         # the question whose numbers these are (see whose): its own number, when it was asked; s.tail then; what the PC wanted meanwhile
         # what the FPGA has been sent: a byte for each KB; pieces sent and pieces it has counted, those since the last moment when none was missing; what the PC waits for and what follows it; what has to be sent again
         s.there = bytearray(disk.size // 2 + 64); s.own = {}; s.back = None; s.n_sent = 0; s.n_seen = None; s.t_prog = 0.0; s.t_want = 0.0; s.l_want = -1; s.preload = preload; s.jobs = None; s.done = False; s.t_link = None
         s.fly = collections.deque(maxlen=8192); s.soon = collections.deque(); s.redo = collections.deque(); s.t_ask = 0.0; s.most = 2000
@@ -509,7 +510,7 @@ class Link:
 
     def settle_up(s, now):
         """have all pieces come? A look into the memory takes its turn behind them (ku5_store.sv has one queue for both), so the first report after its answer has counted them all: see state. The time until the next step"""
-        if s.n_mark != s.n_sent: s.n_mark = s.n_sent; s.mark = 0x8000 | s.mark + 1 & 0x7FFF; s.marked = False; s.t_mark = 0.0; s.tries = 0
+        if s.n_mark != s.n_sent: s.n_mark = s.n_sent; s.mark = 0x8000 | s.mark + 1 & 0x3FFF; s.marked = False; s.t_mark = 0.0; s.tries = 0
         if now - s.t_mark > 0.003: s.t_mark = now; s.tries += 1; s.marked |= s.tries > 300; s.send(ASK, 0, 0, 0, 0) if s.marked else s.send(LOOK, 0, s.mark, 0, 0)
         return 0.0005
 
@@ -525,7 +526,7 @@ class Link:
 
     def again(s):
         """the FPGA has started again, or has another disk now: its memory is empty, its numbers begin anywhere"""
-        s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = s.n_seen = s.n_mark = s.next = s.tail = None; s.l_want = -1; s.done = s.based = False; s.fly.clear(); s.redo.clear(); s.soon.clear(); s.stream.clear(); s.runs.clear(); s.watch = None
+        s.there = bytearray(len(s.there)); s.own = {}; s.jobs = s.back = s.n_seen = s.n_mark = s.next = s.tail = s.t_run = None; s.l_want = -1; s.done = s.based = False; s.fly.clear(); s.redo.clear(); s.soon.clear(); s.stream.clear(); s.runs.clear(); s.watch = None
 
     def packet(s, d, a):
         m, ty, sub, seq, lba, fl = HDR.unpack_from(d)
@@ -536,7 +537,9 @@ class Link:
         if ty in (WANT, WRITE):
             if fl >> 16 != s.disk.id & 0xFFFF: return                                      # still about another disk
             t = fl & 0xFFFF
-            if s.next is None or t != s.tail and (c16(t - s.next) > 0 or c16(t - s.tail) < 0): s.next = t      # a new run of this program, or of the FPGA
+            if s.next is None or c16(t - s.next) > 0 or c16(t - s.tail) < 0:               # a new run of this program or of the FPGA, or a packet that comes late: see whose. (A write comes again)
+                if ty == WANT: s.held = lba, seq
+                s.whose(time.monotonic()); return
             if ty == WRITE and c16(seq - s.next) < 0 and s.past.get(seq & 255) != (seq, lba, d[16:528]): s.next = t       # this number was another sector: a new run, whatever the numbers say. To confirm it would be to lose it
             s.tail = t
             if ty == WANT: s.wanted(lba, seq)
@@ -547,6 +550,17 @@ class Link:
         elif ty == STATE: s.state(seq, d[16:80])
         elif ty == CONSOLE: aside(show, d[16:16 + sub].decode('latin1'))
         elif ty == LOOKED and seq == s.mark: s.marked = True; s.t_mark = 0.0
+        elif ty == LOOKED and s.t_run is not None and seq == s.n_run and fl >> 16 == s.disk.id & 0xFFFF:
+            t = fl & 0xFFFF; q, s.held, s.t_run = s.held, None, None
+            if s.next is None or s.low is None or c16(t - s.low) < 0 or c16(t - s.next) > 0:
+                s.next = s.tail = t
+                if q: s.wanted(*q)
+
+    def whose(s, now):
+        """the numbers of a packet do not go on from those before. After a new start of the FPGA (or of this program) they begin anywhere; but a network that doubles packets, or lets one overtake another, may also bring an old one, and to
+        write its sector would put old data over newer. So the FPGA is asked: its answer to this very question has the number of the first write it still has, never smaller than one that came before in the same run"""
+        if s.t_run is None: s.n_run = 0xC000 | s.n_run + 1 & 0x3FFF; s.low = s.tail; s.t_run = -1.0
+        if now - s.t_run > 0.004: s.t_run = now; s.send(LOOK, 0, s.n_run, 0, 0)
 
     def record(s, ty, lba):
         try: s.trace.write(struct.pack('<dBI', time.monotonic() - s.t0, 1 if ty == WANT else 2, lba))
@@ -576,7 +590,7 @@ class Link:
         elif s.t_card is None: s.t_card = now
         elif 3 < now - s.t_card < 1e9: s.t_card = -1e10; say('[DISK] The PC runs from the card in the slot of the board, not from this disk. To change that: python3 tools/ku5_jtag_probe.py --card nocard (what the PC has written is gone then)')
         if n['id'] == s.disk.id:
-            if s.next is None: s.next = s.tail = n['tail']                                  # (its numbers begin anywhere)
+            if s.next is None: s.whose(now)                                                # (its numbers begin anywhere)
             if s.n_seen is None: s.n_sent = n['piece']; s.t_link = now
             if n['piece'] != s.n_seen: s.t_prog = now
             s.n_seen = n['piece']
@@ -598,7 +612,7 @@ class Link:
         """one step: 8 KB; the time until the next one"""
         now = time.monotonic()
         more = s.preload and not s.done
-        if s.n_seen is None or not more and not s.stream: return 0.05
+        if s.n_seen is None or s.next is None or not more and not s.stream: return 0.05    # (without the number of the writes it would refuse the pieces)
         if now - s.st_t > 0.1: return 0.02                                                 # nobody answers: the cable is out, or the FPGA is being configured
         full = s.n_sent - s.n_seen >= (48 if now - s.t_want < 0.03 else 96)                         # (96 KB are 0.8 ms on the line, which is always busy then: 0.3 ms there and back)
         if len(s.fly) >= s.most or not s.based or full and now - s.t_prog > 0.004: return s.settle_up(now)                   # (every 2000 pieces, more often after a loss; and at the beginning)
@@ -724,10 +738,12 @@ class Link:
                         if d[4] == LOOKED and d[7] < 128: s.look.put(d)                    # (the answers to settle_up have larger numbers)
                         else: s.packet(d, a)
                 if s.look.new: s.look.tell()
-            if s.ack and s.disk.flush(): s.ack = s.send(WRITTEN, 0, s.next, 0, s.tag()) is False
+            if s.ack and s.disk.flush(): s.ack = s.next is not None and s.send(WRITTEN, 0, s.next, 0, s.tag()) is False
+            if s.t_run is not None: s.whose(now)
             if s.watch: s.watched(now)
             s.pump(now); wait = s.deliver() if s.cd and s.cd.out else s.urgent() if s.soon else 0.002 if s.look.busy else s.fill()             # (the FPGA's queue for packets is short)
             if now - t_info >= 0.25: t_info = now; s.send(INFO, int(s.cd is not None), 0, s.disk.size, s.disk.id); s.send(ASK, 0, 0, 0, 0)
+            if s.t_run is not None: wait = min(wait, 0.004)
             if s.air: wait = min(wait, 0.004)
             elif s.mouse and s.ver == 2: wait = min(wait, max(0.0002, s.t_step - now))
             if s.watch: wait = min(wait, max(0.0001, s.watch - now))

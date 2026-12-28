@@ -399,7 +399,8 @@ package x86_k62_pkg;
     logic [31:0] next_pc;      // fall-through PC (pc + len)
     logic        is_last_uop;  // 1 for the final uop of an x86 instruction (counts toward retired_insns)
     logic        is_fused;     // ALU operation + Jcc in one micro-op (counts as 2 instructions)
-    logic        is_pred;      // predicated ALU operation of a hammock (keeps src1 and flags if !cc)
+    logic        is_pred;      // predicated ALU operation of a hammock or CMOVcc (keeps src1 and flags if !cc)
+    logic        is_ham;       // hammock: a jump over one instruction and that instruction in one micro-op (counts as 2 instructions)
     logic [15:0] fuse_imm;     // 16-bit signed immediate (-32768..+32767) for fused ALU/CMP/TEST + JCC
     logic [2:0]  seg_id;       // segment selector index (0=ES..5=GS, 6=FLAT)
     logic        addr16;       // 1 -> 16-bit effective address wrap before seg_base

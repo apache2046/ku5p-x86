@@ -56,7 +56,8 @@ static void ui_drive() {
 }
 
 // ---- clients (all outputs of the design are sampled before the clock edge, inputs change after it) ----
-struct Guest { bool req = false, wr = false; uint32_t a = 0; std::deque<std::pair<uint32_t, std::vector<uint8_t>>> rd; uint8_t w[32]; } g;
+struct Guest { bool req = false, wr = false; uint32_t a = 0; uint64_t t0 = 0; std::deque<std::pair<uint32_t, std::vector<uint8_t>>> rd; uint8_t w[32]; } g;
+static int g_gap = 6, g_wr = 3; static uint64_t g_worst[2] = {0, 0}, g_n[2] = {0, 0};      // (the guest: how often, how many of them writes; the longest wait of reads and writes until the bridge takes them)
 struct Eng { int st = 0, n = 0, dir = 1, gap = 0; uint32_t src = 0, dst = 0; uint8_t buf[8]; bool copy = false; uint64_t t0 = 0; } e;
 static uint64_t vm_last[1 << 17];                                      // time of the last write of a line
 struct Scan { bool on = false, cur = false, cur_seen = false; uint32_t line = 0, cl = 0; int beats = 0, seen = 0, bank = 0; uint64_t t0 = 0, done = 0; std::vector<bool> got; } s, o;                                          // (o: the overlay's line)
@@ -71,7 +72,7 @@ static void clear_models() {
 }
 static void check_soc() {                                              // before the edge
   if (d->ram_rd_valid) { if (g.rd.empty()) BAD("guest data without a request"); else { if (std::memcmp(&d->ram_rdata[0], g.rd.front().second.data(), 32)) BAD("guest read %x", g.rd.front().first); g.rd.pop_front(); c_g++; } }
-  if (d->ram_cmd_ack && g.req) { if (g.wr) std::memcpy(&guest[g.a], g.w, 32); else g.rd.push_back({g.a, std::vector<uint8_t>(&guest[g.a], &guest[g.a] + 32)}); g.req = false; }
+  if (d->ram_cmd_ack && g.req) { g_n[g.wr]++; if (now_soc - g.t0 > g_worst[g.wr]) g_worst[g.wr] = now_soc - g.t0; if (g.wr) std::memcpy(&guest[g.a], g.w, 32); else g.rd.push_back({g.a, std::vector<uint8_t>(&guest[g.a], &guest[g.a] + 32)}); g.req = false; }
   if (d->vr_done) {
     if (!d->vr_req) BAD("vr_done without a request");
     else { uint64_t q = d->vr_q; if (std::memcmp(&q, &vram[d->vr_row * 8u], 8)) BAD("video read row %x: %016llx, expected %016llx", d->vr_row, (unsigned long long)q, (unsigned long long)*(uint64_t*)&vram[d->vr_row * 8u]); }
@@ -89,13 +90,15 @@ static void check_soc() {                                              // before
       if (std::memcmp(&d->fr_d[0], &fstore[((f.line + f.k) & 0x7FFFF) * 32u], 32)) BAD("frame store line %x", f.line + f.k); if (++f.k == f.n) { f.on = false; c_fr++; c_frt += now_soc - f.t0; } } }
   if (d->fw_v && d->fw_rdy) { uint32_t l = f.w.front().first; std::memcpy(&fstore[l * 32u], f.w.front().second.data(), 32); fs_last[l] = now_soc; f.w.pop_front(); }
 }
-static bool quiet(const uint64_t* t, uint32_t l0, int n, uint32_t m = 0x1FFFF) { for (int i = 0; i < n; i++) if (now_soc - t[(l0 + i) & m] < 600) return false; return true; }
+static const uint64_t QUIET = 5000;                                    // (after so many clocks a write of the video side has reached the memory, whatever the others do)
+static bool quiet(const uint64_t* t, uint32_t l0, int n, uint32_t m = 0x1FFFF) { for (int i = 0; i < n; i++) if (now_soc - t[(l0 + i) & m] < QUIET) return false; return true; }
 static void write_row(uint32_t row, const uint8_t* b, uint8_t be) {
   d->vm_go = 1; d->vm_row = row; d->vm_be = be; std::memcpy(&d->vm_wd, b, 8); for (int i = 0; i < 8; i++) if (be >> i & 1) vram[row * 8u + i] = b[i]; vm_last[row >> 2] = now_soc;
 }
 static void drive_soc() {                                              // after the edge
   // guest
-  if (!g.req && g.rd.size() < 8 && one_in(6)) { g.req = true; g.wr = one_in(3); g.a = (rnd() % (guest.size() / 32)) * 32; if (one_in(2)) g.a &= 0xFFF; for (auto& x : g.w) x = rnd(); }
+  if (one_in(3000)) { g_gap = 1 + rnd() % 8; g_wr = 1 + rnd() % 5; }
+  if (!g.req && g.rd.size() < 8 && one_in(g_gap)) { g.req = true; g.t0 = now_soc; g.wr = one_in(g_wr); g.a = (rnd() % (guest.size() / 32)) * 32; if (one_in(2)) g.a &= 0xFFF; for (auto& x : g.w) x = rnd(); }
   d->ram_req = g.req && !d->ram_cmd_ack; d->ram_wr = g.wr; d->ram_line_addr = g.a >> 5; std::memcpy(&d->ram_wdata[0], g.w, 32);
   // drawing engine: runs of rows written, read or copied; it stops when there is no room (but finishes up to 4 writes)
   d->vm_go = 0; room_low = d->vm_room ? 0 : room_low + 1;
@@ -160,7 +163,7 @@ int main(int argc, char** argv) {
   quiesce(); d->soc_rst = d->ui_rst = 1; d->init_calib_complete = 0; d->eval(); run(40, true); d->ui_rst = 0; run(20, true); d->init_calib_complete = 1; run(200, true); clear_models(); d->soc_rst = 0; run(10, true);
   int resets = 0; uint64_t left = N;
   while (left) {
-    uint64_t n = left > 200000 ? 60000 + rnd() % 120000 : left; stall = rnd() % 4 ? 2 + rnd() % 6 : 0; run(n, false); left -= n; if (!left) { run(1, true); break; }   // (one more clock: the inputs set last)
+    uint64_t n = left > 200000 ? 60000 + rnd() % 120000 : left; stall = rnd() % 4 ? 2 + rnd() % 6 : 0; run(n, false); left -= n; if (!left) { if (d->fw_v && d->fw_rdy) std::memcpy(&fstore[f.w.front().first * 32u], f.w.front().second.data(), 32); run(1, true); break; }   // (one more clock: the inputs set last)
     if (one_in(2)) { run(1, true); quiesce(); d->soc_rst = 1; d->eval(); run(400, true); clear_models(); d->soc_rst = 0; d->eval(); run(4, true); resets++; }
   }
   // drain and compare all of the memory
@@ -169,9 +172,10 @@ int main(int argc, char** argv) {
   uint64_t dv = 0, df = 0; for (uint32_t i = 0; i < vram.size(); i++) dv += vram[i] != dram[(1u << 27) + i]; for (uint32_t i = 0; i < fstore.size(); i++) df += fstore[i] != dram[(1u << 27) + (16u << 20) + i];
   ks.p = gs.p = 1 << 30; uint64_t dk = 0; for (uint32_t i = 0; i < store.size(); i++) dk += store[i] != dram[KA + i]; if (dk > (ks.req && ks.wr ? 32 : 0)) BAD("%llu bytes of the disk store differ", (unsigned long long)dk); if (ks.n < N / 100) BAD("only %llu accesses of the store", (unsigned long long)ks.n);
   uint64_t dg = 0; for (uint32_t i = 0; i < voo.size(); i++) dg += voo[i] != dram[GA + i]; if (dg > (gs.req && gs.wr ? 32 : 0)) BAD("%llu bytes of the Voodoo's memory differ", (unsigned long long)dg); if (gs.n < N / 100) BAD("only %llu accesses of the Voodoo", (unsigned long long)gs.n);
-  if (gs.worst > 2000) BAD("the Voodoo waited %llu clocks", (unsigned long long)gs.worst); std::printf("Voodoo: %llu accesses, the longest wait %llu clocks\n", (unsigned long long)gs.n, (unsigned long long)gs.worst);
+  if (gs.worst > 300) BAD("the Voodoo waited %llu clocks", (unsigned long long)gs.worst); std::printf("Voodoo: %llu accesses, the longest wait %llu clocks\n", (unsigned long long)gs.n, (unsigned long long)gs.worst);
+  if (g_worst[1] > 400) BAD("a write of the processor waited %llu clocks", (unsigned long long)g_worst[1]); std::printf("processor: %llu reads, the longest wait %llu clocks, %llu writes, the longest wait %llu clocks\n", (unsigned long long)g_n[0], (unsigned long long)g_worst[0], (unsigned long long)g_n[1], (unsigned long long)g_worst[1]);
   std::printf("disk store: %llu accesses, the longest wait %llu clocks\n", (unsigned long long)ks.n, (unsigned long long)ks.worst);
-  if (dv) BAD("%llu bytes of the video memory differ", (unsigned long long)dv); if (df) BAD("%llu bytes of the frame store differ", (unsigned long long)df);
+  if (dv) BAD("%llu bytes of the video memory differ", (unsigned long long)dv); if (df) BAD("%llu bytes of the frame store differ", (unsigned long long)df); if (df) for (uint32_t i = 0; i < fstore.size(); i += 32) if (std::memcmp(&fstore[i], &dram[(1u << 27) + (16u << 20) + i], 32)) std::printf("  frame store line %x: written last at %llu, still waiting %zu\n", i / 32, (unsigned long long)fs_last[i / 32], f.w.size());
   std::printf("%s seed %llu: %llu clocks, %d resets, controller %llu reads %llu writes | guest reads %llu | video rows read %llu, avg %.1f clocks | display lines %llu, avg %.0f clocks | overlay lines %llu, avg %.0f clocks | frame store rows %llu, avg %.0f clocks\n", errors ? "FAIL" : "PASS",
               (unsigned long long)seed, (unsigned long long)N, resets, (unsigned long long)n_rd, (unsigned long long)n_wr, (unsigned long long)c_g, (unsigned long long)c_vr, c_vr ? (double)c_vrt / c_vr : 0, (unsigned long long)c_sc, c_sc ? (double)c_sct / c_sc : 0, (unsigned long long)c_ov, c_ov ? (double)c_ovt / c_ov : 0, (unsigned long long)c_fr, c_fr ? (double)c_frt / c_fr : 0);
   return errors != 0;

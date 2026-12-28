@@ -376,8 +376,6 @@ module sys_unit #(
     S_CX8_MIS_HI    = 7'd60, // CMPXCHG8B mismatch write EDX & set ZF=0
     S_INTA          = 7'd61, // the vector is taken in the clock in which the interrupt controller sees ext_inta
     S_RETF_FIN      = 7'd62, // RETF / IRET: everything changes together, behind the writes of the A bits of CS and SS
-    S_CX8_CHK_LO    = 7'd63, // CMPXCHG8B across two pages: may the first one be written
-    S_CX8_CHK_HI    = 7'd64, // ... the second one
     S_ENTER_SEQ     = 7'd65, // ENTER alloc16, nest >= 2
     S_ENTER_RD      = 7'd66, // ENTER display read continuation
     S_FBCD          = 7'd67, // FBLD / FBSTP
@@ -586,6 +584,8 @@ module sys_unit #(
   logic [19:0]     tl_pfn [0:TL_N-1];
   logic [1:0]      tl_rr_q;
   wire             m_user_c   = !m_supv_q && (cpl_q == 2'd3);
+  // CMPXCHG8B always writes, also when the values differ: its reads ask for pages that may be written, so a page fault comes before a register or the memory changes
+  wire             m_rmw_c    = (mem_ret_q == S_CX8_RD_LO) || (mem_ret_q == S_CX8_RD_HI);
   wire             m_xpage_c  = m_cross_c && (m_addr_q[11:2] == 10'h3FF);
   logic [TL_N-1:0] tl_same;
   logic            tl_hit;
@@ -594,7 +594,7 @@ module sys_unit #(
     tl_hit = 1'b0; tl_pfn_c = 20'd0;
     for (int e = 0; e < TL_N; e++) begin
       tl_same[e] = tl_v[e] && (tl_vpn[e] == m_addr_q[31:12]);   // at most one entry per page
-      if (tl_same[e] && (!m_wr_q || tl_wr[e]) && (!m_user_c || tl_us[e])) tl_hit = 1'b1;
+      if (tl_same[e] && (!(m_wr_q || m_rmw_c) || tl_wr[e]) && (!m_user_c || tl_us[e])) tl_hit = 1'b1;
       tl_pfn_c |= tl_same[e] ? tl_pfn[e] : 20'd0;
     end
   end
@@ -1146,7 +1146,7 @@ module sys_unit #(
                 end else begin
                   eflags_q[9] <= (op_q == SYS_STI);
                   // (STI does not flush: its own retirement counts 2 -> 1, that of the next instruction 1 -> 0)
-                  if (op_q == SYS_STI) int_shadow_q <= 2'd2;
+                  if ((op_q == SYS_STI) && !eflags_q[9]) int_shadow_q <= 2'd2;       // (only when it changes IF: of several STI the first one)
                   st_q <= S_FINISH;
                 end
               end
@@ -1940,7 +1940,7 @@ module sys_unit #(
             end else begin
               mmu_sys_req   <= 1'b1;
               mmu_sys_vaddr <= m_addr_q;
-              mmu_sys_wr    <= m_wr_q;
+              mmu_sys_wr    <= m_wr_q || m_rmw_c;
               mmu_sys_user  <= !m_supv_q && (cpl_q == 2'd3);
               st_q          <= S_MEM_TR;
             end
@@ -1968,7 +1968,7 @@ module sys_unit #(
               tl_v[tl_i]   <= 1'b1;
               tl_vpn[tl_i] <= m_addr_q[31:12];
               tl_pfn[tl_i] <= mmu_sys_paddr[31:12];
-              tl_wr[tl_i]  <= m_wr_q;
+              tl_wr[tl_i]  <= m_wr_q || m_rmw_c;
               tl_us[tl_i]  <= m_user_c;
               if (!(|tl_same)) tl_rr_q <= tl_rr_q + 2'd1;
               mmu_sys_req  <= 1'b0;
@@ -2072,7 +2072,7 @@ module sys_unit #(
             end else begin
               mmu_sys_req   <= 1'b1;
               mmu_sys_vaddr <= {m_addr_q[31:2] + 30'd1, 2'b00};
-              mmu_sys_wr    <= 1'b0;
+              mmu_sys_wr    <= m_rmw_c;
               mmu_sys_user  <= !m_supv_q && (cpl_q == 2'd3);
               st_q          <= S_MEM_HI_TR;
             end
@@ -2546,10 +2546,11 @@ module sys_unit #(
             if (seq_step_q == 5'd0) begin
               wb_gpr_idx  <= 3'd0;
               wb_gpr_data <= tsc_q[31:0];
+              gdt_lo_tmp_q <= tsc_q[63:32];             // (of the same clock)
               seq_step_q  <= 5'd1;
             end else begin
               wb_gpr_idx  <= 3'd2;
-              wb_gpr_data <= tsc_q[63:32];
+              wb_gpr_data <= gdt_lo_tmp_q;
               st_q        <= S_FINISH;
             end
           end
@@ -2560,10 +2561,11 @@ module sys_unit #(
             if (seq_step_q == 5'd0) begin
               wb_gpr_idx  <= 3'd0;
               wb_gpr_data <= (arch_gpr[1] == 32'h0000_0010) ? tsc_q[31:0] : 32'd0;
+              gdt_lo_tmp_q <= tsc_q[63:32];
               seq_step_q  <= 5'd1;
             end else begin
               wb_gpr_idx  <= 3'd2;
-              wb_gpr_data <= (arch_gpr[1] == 32'h0000_0010) ? tsc_q[63:32] : 32'd0;
+              wb_gpr_data <= (arch_gpr[1] == 32'h0000_0010) ? gdt_lo_tmp_q : 32'd0;
               st_q        <= S_FINISH;
             end
           end
@@ -2585,82 +2587,17 @@ module sys_unit #(
             ea   = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
             lin0 = seg_q[mseg_q].base + ea;
             if ((gdt_lo_tmp_q == arch_gpr[0]) && (m_rdata_q == arch_gpr[2])) begin
-              if (pg_w && (lin0[11:0] >= 12'hFF9)) begin
-                // Across two pages: both must be writable before the first one is changed
-                mmu_sys_req   <= 1'b1;
-                mmu_sys_vaddr <= lin0;
-                mmu_sys_wr    <= 1'b1;
-                mmu_sys_user  <= (cpl_q == 2'd3);
-                st_q          <= S_CX8_CHK_LO;
-              end else begin
-                m_wr_q    <= 1'b1;
-                m_addr_q  <= lin0;
-                m_wdata_q <= arch_gpr[3]; // EBX -> low dword
-                m_size_q  <= 3'd4;
-                mem_ret_q <= S_CX8_WR_LO;
-                st_q      <= S_MEM_GO;
-              end
+              m_wr_q    <= 1'b1;
+              m_addr_q  <= lin0;
+              m_wdata_q <= arch_gpr[3]; // EBX -> low dword
+              m_size_q  <= 3'd4;
+              mem_ret_q <= S_CX8_WR_LO;
+              st_q      <= S_MEM_GO;
             end else begin
               wb_gpr_we   <= 1'b1;
               wb_gpr_idx  <= 3'd0; // EAX <= mem[31:0]
               wb_gpr_data <= gdt_lo_tmp_q;
               st_q        <= S_CX8_MIS_HI;
-            end
-          end
-
-          S_CX8_CHK_LO: begin
-            logic [31:0] ea, lin0;
-            ea   = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
-            lin0 = seg_q[mseg_q].base + ea;
-            if (mmu_sys_fault) begin
-              mmu_sys_req <= 1'b0;
-              cr2_q       <= mmu_sys_pf_cr2;
-              vec_num_q   <= {3'd0, EXC_PF};
-              vec_err_q   <= mmu_sys_pf_err;
-              push_err_q  <= 1'b1;
-              save_eip_q  <= pc_q;
-              in_fault_q  <= 1'b1;
-              if (!last_faulted_q) begin
-                last_faulted_q <= 1'b1;
-                last_fvec_q    <= EXC_PF;
-                last_ferr_q    <= mmu_sys_pf_err;
-              end
-              st_q <= S_VEC_START;
-            end else if (mmu_sys_ack) begin
-              mmu_sys_req   <= 1'b1;
-              mmu_sys_vaddr <= {lin0[31:12] + 20'd1, 12'h000};
-              mmu_sys_wr    <= 1'b1;
-              mmu_sys_user  <= (cpl_q == 2'd3);
-              st_q          <= S_CX8_CHK_HI;
-            end
-          end
-
-          S_CX8_CHK_HI: begin
-            logic [31:0] ea, lin0;
-            ea   = ma16_q ? {16'd0, v1_q[15:0]} : v1_q;
-            lin0 = seg_q[mseg_q].base + ea;
-            if (mmu_sys_fault) begin
-              mmu_sys_req <= 1'b0;
-              cr2_q       <= mmu_sys_pf_cr2;
-              vec_num_q   <= {3'd0, EXC_PF};
-              vec_err_q   <= mmu_sys_pf_err;
-              push_err_q  <= 1'b1;
-              save_eip_q  <= pc_q;
-              in_fault_q  <= 1'b1;
-              if (!last_faulted_q) begin
-                last_faulted_q <= 1'b1;
-                last_fvec_q    <= EXC_PF;
-                last_ferr_q    <= mmu_sys_pf_err;
-              end
-              st_q <= S_VEC_START;
-            end else if (mmu_sys_ack) begin
-              mmu_sys_req <= 1'b0;
-              m_wr_q      <= 1'b1;
-              m_addr_q    <= lin0;
-              m_wdata_q   <= arch_gpr[3]; // EBX -> low dword
-              m_size_q    <= 3'd4;
-              mem_ret_q   <= S_CX8_WR_LO;
-              st_q        <= S_MEM_GO;
             end
           end
 

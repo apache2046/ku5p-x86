@@ -8936,13 +8936,107 @@ idtr:
     print("  PASS  [W50] fault inside a fault: #UD -> #NP and #GP -> #PF one after the other, #GP -> #NP and #PF -> #NP as #DF")
 
 
+
+# ============================================================================
+# [W51] a: only the first of several STI holds interrupts back for one more instruction (SDM volume 2, STI); to vd15 each of them did, and STI, STI, CLI never took one. b: both halves of the time stamp counter
+# that RDMSR 10h and RDTSC return belong to the same clock (to vd15 RDMSR read the upper half one clock later). c: the simulator's count of instructions: CMOVcc is one (it counted as two), a compare and its
+# jump are two, a jump over one instruction and that instruction are two
+# ============================================================================
+def test_w51_sti_tsc_count():
+    for seq, want in (("", None), ("nop", 2), ("sti", 2), ("sti\n nop", 2), ("sti\n sti\n nop", 2)):
+        regs, _, _ = run_asm("w51_sti", PM32_PROLOG + f"""
+start:
+    ENTER_PM32
+    mov eax, isr
+    mov [0x20110], ax
+    mov dword [0x20112], 0x8E000008
+    shr eax, 16
+    mov [0x20116], ax
+    xor esi, esi
+    xor edi, edi
+    mov al, 1
+    out 0xF3, al
+    mov al, 0x22
+    out 0xF0, al
+    times 8 nop
+    align 16
+window:
+    sti
+    {seq}
+    cli
+    times 8 nop
+    sub edi, window
+    mov eax, 0xCAFE0051
+    EXIT_OK
+isr:
+    inc esi
+    mov edi, [esp]
+    iretd
+align 8
+gdt:
+    dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdtr:
+    dw 23
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+""")
+        got = regs["EDI"] if regs["ESI"] else None
+        assert regs["EAX"] == 0xCAFE0051 and regs["ESI"] == (want is not None) and got == want, f"W51: STI, {seq!r}, CLI: {regs['ESI']} interrupts, at +{got}, want +{want}"
+    print("  PASS  [W51] several STI: the interrupt comes behind the second instruction")
+    for op in ("rdmsr", "rdtsc"):
+        regs, _, _ = run_asm("w51_tsc", PM32_PROLOG + f"""
+start:
+    ENTER_PM32
+    mov ebp, 0xFFFFFFFF                 ; the counter begins 0 .. 159 clocks before its lower half overflows
+.l: mov ecx, 0x10
+    mov edx, 5
+    mov eax, ebp
+    wrmsr
+    {op}
+    sub eax, ebp
+    sbb edx, 5
+    jnz .bad
+    cmp eax, 1000
+    ja .bad
+    dec ebp
+    cmp ebp, 0xFFFFFFFF - 160
+    jne .l
+    mov eax, 0xCAFE0051
+    EXIT_OK
+.bad:
+    mov ebx, eax
+    mov eax, 0xBAD00051
+    EXIT_OK
+align 8
+gdt:
+    dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdtr:
+    dw 23
+    dd gdt
+idtr:
+    dw 256*8 - 1
+    dd 0x20000
+""")
+        assert regs["EAX"] == 0xCAFE0051, f"W51: {op}: the halves do not belong together at counter 5:{regs['EBP']:08x} + {regs['EBX']:x} (upper half off by {regs['EDX']:x})"
+    print("  PASS  [W51] RDMSR 10h, RDTSC: both halves of one clock, 160 places around the overflow")
+    n = {}
+    for name, c in (("mov", "mov eax, ebx"), ("cmov", "cmovz eax, ebx"), ("cmovm", "cmovnz eax, [0x3000]"), ("cmpjcc", "cmp eax, ebx\n jz fail"), ("over", "jz $+4\n mov eax, ebx"), ("cx", "cmpxchg ecx, ebx")):
+        _, _, out = run_asm("w51_count", f"BITS 32\nORG 0x1000\n mov eax, 1\n mov ebx, 2\n mov edx, 3\nl:\n or ecx, 1\n%rep 64\n {c}\n%endrep\n dec edx\n jnz l\nfail:\n out 0xF4, al\n", mode16=False)
+        n[name] = int(re.search(r"INSNS=(\d+)", out)[1])
+    want = dict(mov=1, cmov=1, cmovm=1, cmpjcc=2, over=2, cx=1); got = {k: (v - n["mov"]) / 192 + 1 for k, v in n.items()}
+    assert got == want, f"W51: instructions counted for each: {got}, want {want}"
+    print("  PASS  [W51] instructions counted: CMOVcc 1, compare and jump 2, jump over one instruction 2")
+
+
 def main():
     if not os.path.exists(TB):
         print(f"Building {TB}...", flush=True)
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W50) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W51) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -8995,6 +9089,7 @@ def main():
     test_w48_load_behind_a_copy_of_the_system_unit()
     test_w49_dma_while_halted()
     test_w50_fault_inside_a_fault()
+    test_w51_sti_tsc_count()
     print("=== ALL 49/49 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 

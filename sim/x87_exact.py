@@ -506,7 +506,7 @@ def main():
     if not a.only: transcendental(a, r, bad, opened, tot)
     for o, L in opened.items(): print(f'open defect, {len(L)} cases: {OPEN[o]}\n      e.g. {L[0]}')
     for k, L in sorted(bad.items()): print(f'{k}: {len(L)}/{tot[k]} wrong'); [print('   ', t) for t in L[:30 if a.v else 4]]
-    print('other results with 80-bit denormals or invalid encodings (known limit):', dict(known)); nb = sum(map(len, bad.values())); print(f'=== x87 exact: {sum(tot.values()) - nb}/{sum(tot.values())} right ==='); sys.exit(nb != 0)
+    print('other results with 80-bit denormals or invalid encodings (known limit):', dict(known)); nb = sum(map(len, bad.values())); no, nk, n = sum(map(len, opened.values())), sum(known.values()), sum(tot.values()); print(f'=== x87 exact: {n - nb - no - nk}/{n} right, {nb} wrong, {no} open defects, {nk} at known limits ==='); sys.exit(nb != 0)
 
 
 if __name__ == '__main__': main()

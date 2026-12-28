@@ -301,6 +301,9 @@ module ku5p_ddr4_bridge (
   logic         wr_aborted_ui;
   logic [25:0]  ui_cur_addr_q;           // line in the 2 GB
   logic [5:0]   k_age_q;                 // how long the disk store has been waiting
+  logic [5:0]   w_age_q;                 // how long the writes of the PC and of the video side have been waiting: reads and the Voodoo go before them, but not for ever:
+  logic         w_late;                  // after 64 clocks it is their turn,
+  logic         w_n_q;                   // two of them (one of each, when both wait)
   logic [255:0] ui_cur_wdata_q;
 
   // At most 4 reads of the PC, in the controller or in rf_resp, so that rf_resp cannot overflow
@@ -324,7 +327,7 @@ module ku5p_ddr4_bridge (
       rf_resp_wptr_ui      <= 3'd0;
       rf_resp_wptr_gray_ui <= 3'd0;
       rd_inflight_ui       <= 3'd0;
-      own_vid <= '0; own_k <= '0; own_g <= '0; g_age_q <= '0; own_dead <= '0; k_age_q <= '0; own_wp <= '0; own_rp <= '0; turn_rd <= 1'b0; turn_wr <= 1'b0; ui_cur_mask_q <= '0;
+      own_vid <= '0; own_k <= '0; own_g <= '0; g_age_q <= '0; own_dead <= '0; k_age_q <= '0; w_age_q <= '0; w_late <= 1'b0; w_n_q <= '0; own_wp <= '0; own_rp <= '0; turn_rd <= 1'b0; turn_wr <= 1'b0; ui_cur_mask_q <= '0;
       wr_aborted_ui        <= 1'b0;
       ui_state             <= UI_IDLE;
       ui_cur_addr_q        <= 26'd0;
@@ -343,6 +346,15 @@ module ku5p_ddr4_bridge (
       rd_ret_live  = app_rd_data_valid && !own_vid[own_rp] && !own_k[own_rp] && !own_g[own_rp] && !own_dead[own_rp];
       if (!k_valid || k_ready)  k_age_q <= '0;
       else if (!k_late)         k_age_q <= k_age_q + 6'd1;
+      if (!(vw_valid || !wf_empty_ui)) begin w_age_q <= '0; w_late <= 1'b0; w_n_q <= '0; end
+      else if (((ui_state == UI_VW_CMD) || (ui_state == UI_WR_CMD)) && app_rdy) begin
+        w_age_q <= '0;
+        w_n_q   <= w_late && !w_n_q;
+        if (w_n_q) w_late <= 1'b0;
+      end else begin
+        w_age_q <= w_age_q + 6'd1;
+        if (&w_age_q) w_late <= 1'b1;
+      end
       if (rd_cmd_fire || vr_cmd_fire || kr_cmd_fire || gr_cmd_fire) begin
         own_g[own_wp]    <= gr_cmd_fire;
         own_vid[own_wp]  <= vr_cmd_fire;
@@ -393,27 +405,27 @@ module ku5p_ddr4_bridge (
         end
       end
 
-      // Commands: reads before writes
+      // Commands: reads before writes, but not for more than 64 clocks when some wait
       case (ui_state)
         UI_IDLE: begin
           if (init_calib_complete && k_valid && (k_wr || own_room) &&
-              (k_late || soc_rst_ui_sync[1] || !(vq_valid || vw_valid || !rf_req_empty_ui || !wf_empty_ui))) begin
+              (k_late || (!g_valid && (soc_rst_ui_sync[1] || !(vq_valid || vw_valid || !rf_req_empty_ui || !wf_empty_ui))))) begin
             ui_cur_addr_q  <= k_addr;
             ui_cur_wdata_q <= k_data;
             ui_cur_mask_q  <= 32'd0;
             ui_state       <= k_wr ? UI_KW_WDF : UI_KR_CMD;
-          end else if (init_calib_complete && g_valid && (g_wr || own_room) && ((&g_age_q) || soc_rst_ui_sync[1] || !(vq_valid || !rf_req_empty_ui))) begin
+          end else if (init_calib_complete && g_valid && (g_wr || own_room) && (soc_rst_ui_sync[1] || (!w_late && ((&g_age_q) || !(vq_valid || !rf_req_empty_ui))))) begin
             ui_cur_addr_q  <= g_addr;
             ui_cur_wdata_q <= g_data;
             ui_cur_mask_q  <= ~g_be;
             ui_state       <= g_wr ? UI_GW_WDF : UI_GR_CMD;
           end else if (!soc_rst_ui_sync[1] && init_calib_complete) begin
-            if (vq_valid && own_room && (turn_rd || rf_req_empty_ui || !rd_slot_avail)) begin
+            if (!w_late && vq_valid && own_room && (turn_rd || rf_req_empty_ui || !rd_slot_avail)) begin
               wr_aborted_ui <= 1'b0;
               turn_rd       <= 1'b0;
               ui_cur_addr_q <= {6'b000100, vq_addr};
               ui_state      <= UI_VR_CMD;
-            end else if (!rf_req_empty_ui && rd_slot_avail) begin
+            end else if (!w_late && !rf_req_empty_ui && rd_slot_avail) begin
               wr_aborted_ui <= 1'b0;
               turn_rd       <= vq_valid;
               ui_cur_addr_q <= {4'd0, rf_req_addr[rf_req_rptr_ui[1:0]]};

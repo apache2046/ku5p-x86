@@ -12,7 +12,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 REF = {'int_alu': '5b61700', 'uop_dec': '1c25a9c', 'x87_expand': '5b61700', 'x87_rem': '5b61700'}
 # Repairs that change the function on purpose: (text in REF, text now, how often). They are made in the reference before the comparison, so that everything else is
 # still compared; empty the list when REF moves on.
-REPAIRS = {'uop_dec': [
+REPAIRS = {'int_alu': [
+    # the overlap check of the fast REP MOVSD: two linear pages can be one page in memory
+    ('''4'd3: br_taken = (src1_full[31:4] == 28'd0);      // |EDI-ESI| < 16 (4x MOVSD overlap, internal)''', '''4'd3: br_taken = (src1_full[11:4] == 8'd0) && (src1_full[3:0] != 4'd0);   // 4x MOVSD overlap (internal): 1 .. 15 bytes ahead, or 1 .. 15 in another page, which can be the same one in memory''', 1)], 'uop_dec': [
     # MOVQ mm, mm is done by the renaming (UOP_FP_CPY)
     ('''            end else if ((op == 8'h6E) || (op == 8'h6F)) begin // MOVD mm, r/m32 / MOVQ mm, mm/m64
 ''', '''            end else if (((op == 8'h6F) || (op == 8'h7F)) && !is_mem) begin // MOVQ mm, mm (load and store form)

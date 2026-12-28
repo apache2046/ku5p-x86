@@ -88,6 +88,7 @@ def tasks(tier, py, tb, seed, jobs):
     T.append(('module', 's3_model', ['make', '-C', ROOT, 's3-model'], 'drawing engine against a software model: line ends, bases, colours'))
     T.append(('module', 'vid_scaler', ['make', '-C', ROOT, 'vid-scaler'], 'HDMI scaler: every kind of source mode, no torn picture, sync positions'))
     T.append(('module', 's3_cursor', ['make', '-C', ROOT, 's3-cursor'], 'hardware cursor in one piece when it is moved while it is displayed'))
+    T.append(('module', 'audio_cdc', ['make', '-C', ROOT, 'audio-cdc'], 'samples of the sound card from one clock to the other: no mixture of the bits of two'))
     if os.path.exists(ROOT + '/tools/lab/names.py'): T.append(('module', 'script_names', [py, '-B', ROOT + '/tools/lab/names.py'], 'no script uses a name that is defined nowhere (a forgotten import shows only when the line runs)'))
     T.append(('module', 'link', ['make', '-C', ROOT, 'link'], 'network, disk store, input packets: a host that loses, repeats, damages and overtakes packets, is restarted, brings another disk'))
     T.append(('module', 'card', ['make', '-C', ROOT, 'card', f'CARD_SEED={seed}'], 'disk from the microSD card: every kind of card, pulled out, exchanged, damaged; menu, host or card; a written sector is never lost or old again'))
@@ -184,7 +185,7 @@ def mutants(py, only, jobs, seed):
             for d in ('rtl', 'sim', 'tests'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'out', '__pycache__', 'tb_*[!p]'), symlinks=True)
             for d in ('soc/vendor', 'soc/firmware', 'soc/net', 'soc/cardtool', 'soc/sim/win_post', 'soc/sim/s3_accel_cmp', 'soc/sim/s3_big', 'soc/sim/s3_crtc'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'tb_win_post', 'tb_s3_accel', 'tb_s3_big', 'tb_s3_crtc'))
             for f in glob.glob(ROOT + '/soc/*.sv'): shutil.copy(f, D + '/soc/')
-            shutil.copytree(ROOT + '/soc/voodoo', D + '/soc/voodoo'); os.makedirs(D + '/fpga'); shutil.copy(ROOT + '/fpga/build_ku5p_pc.tcl', D + '/fpga/'); shutil.copy(ROOT + '/Makefile', D); os.makedirs(D + '/tools', exist_ok=True); [shutil.copy(ROOT + '/tools/' + x, D + '/tools/') for x in ('ku5_atapi.py', 'ku5_card.py', 'mkcard.py', 'ku5_jtag_probe.py')]
+            shutil.copytree(ROOT + '/soc/voodoo', D + '/soc/voodoo'); os.makedirs(D + '/fpga'); shutil.copy(ROOT + '/fpga/build_ku5p_pc.tcl', D + '/fpga/'); shutil.copy(ROOT + '/Makefile', D); os.makedirs(D + '/tools', exist_ok=True); [shutil.copy(f, D + '/tools/') for f in glob.glob(ROOT + '/tools/*.py')]
             for f in glob.glob(SIM + '/tb_*.cpp'): shutil.copy(f, D + '/sim/')
             for f, x, y in m['edits']:
                 t = open(f'{D}/{f}').read()
@@ -194,13 +195,13 @@ def mutants(py, only, jobs, seed):
             if any(n.startswith('caches') for n in m['tests']): r = subprocess.run(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), cwd=D, capture_output=True, text=True)
             if any(n.startswith('muldiv') for n in m['tests']): r = subprocess.run(verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'), cwd=D, capture_output=True, text=True)
             if any(n.startswith('trans_') for n in m['tests']): r = subprocess.run(verilate('trans_wrap', TRANS, 'trans', 'sim/obj_trans', RANDOM), cwd=D, capture_output=True, text=True)
-            if r.returncode == 0 and not all(re.match('caches|muldiv|trans_|win_post|s3_model|vid_scaler|s3_cursor|link|vhid|ut5d_atapi|card|mkcard|pins|voodoo', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
+            if r.returncode == 0 and not all(re.match('caches|muldiv|trans_|audio_cdc|win_post|s3_model|vid_scaler|s3_cursor|link|vhid|vid-port|ut5_server|ut5d_atapi|card|mkcard|pins|voodoo', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
             if r.returncode: return m, None, 'build: ' + (r.stdout + r.stderr)[-400:], time.time() - t0
             found = []
             for n in m['tests']:
                 f = nk = 0
                 for i in range(m.get('repeat', 1)):              # (a rare one: more seeds until it is found)
-                    k = [t for t in tasks('quick', py, D + '/sim/tb_k62', seed + 100 * i, 2) if re.fullmatch(n, t[1])]
+                    k = [t for t in tasks('quick', py, D + '/sim/tb_k62', seed + 100 * i, 2) + soc_tasks(py) if re.fullmatch(n, t[1])]
                     if not k: return m, None, f'no test {n}', time.time() - t0
                     for g, name, c, w in k:
                         c = [x if x == py else x.replace(ROOT, D) for x in c]; nk += 1

@@ -26,7 +26,7 @@ class Fpga:
 
     def __init__(s, port):
         s.k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.k.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20); s.k.bind(('127.0.0.1', port + 1)); s.k.setblocking(False); s.host = ('127.0.0.1', port)
-        s.loss = s.slow = s.line = s.t_line = 0.0; s.ram = None; s.n_look = 0; s.away = s.still = False; s.first = None; s.known = -9; s.deaf = 0; s.reset()                                  # away: the cable is out; still: no reports of the state; ram: what the DDR4 has; slow: seconds for one look into it
+        s.loss = s.slow = s.line = s.t_line = 0.0; s.ram = None; s.n_look = 0; s.away = s.still = False; s.first = None; s.known = -9; s.deaf = 0; s.kept = None; s.reset()                    # kept: a list for the packets sent; away: the cable is out; still: no reports of the state; ram: what the DDR4 has; slow: seconds for one look into it
 
     def reset(s):                                                                          # configured: everything is forgotten
         s.id = s.size = 0; s.clear(); s.piece = s.miss = s.waits = s.drop = s.short = s.n_rd = s.n_wr = 0; s.in_no = 0; s.input = []; s.rd_no = 0; s.mouse_on = True; s.cd_on = s.cmd = s.ans = None; s.cd_no = s.med = s.twice = s.cd_waits = 0
@@ -35,7 +35,13 @@ class Fpga:
         s.mem = {}; s.cds = {}; s.own = {}; s.q = collections.deque(); s.head = s.tail = s.sent = s.old = R.randrange(65536) if s.first is None else s.first; s.t_wr = 0.0
 
     def tx(s, ty, sub, seq, lba, fl, d=b''):
-        if not s.away and R.random() >= s.loss: s.k.sendto(H.pack(M, ty, sub, seq & 0xFFFF, lba, fl) + d, s.host)
+        p = H.pack(M, ty, sub, seq & 0xFFFF, lba, fl) + d
+        if s.kept is not None: s.kept.append(p)
+        if not s.away and R.random() >= s.loss: s.k.sendto(p, s.host)
+
+    def copy(s, *p):
+        """packets sent before (kept) come once more, late: what a network may do that doubles packets or lets one overtake another, with the number of confirmed writes they had"""
+        for x in p: s.k.sendto(x, s.host)
 
     def fl(s): return (s.id & 0xFFFF) << 16 | s.tail & 0xFFFF
 
@@ -89,7 +95,7 @@ class Fpga:
         elif ty == 0x42:
             a = lba * 32 % len(s.ram) if s.ram else 0; s.n_look += seq < 0x8000; e = time.monotonic() + s.slow
             while time.monotonic() < e: pass
-            s.tx(0x43, 2, seq, lba, fl, bytes(s.ram[a:a + 512]) if s.ram else bytes(512))
+            s.tx(0x43, 2, seq, lba, s.fl(), bytes(s.ram[a:a + 512]) if s.ram else bytes(512))
         elif ty == 0x12:
             if seq == s.in_no + 1 & 0xFFFF: s.in_no = seq; s.input.append(d)
             s.state()
@@ -282,6 +288,43 @@ def again():
     k = b''.join(d[8:8 + d[6]] for d in F.input); assert k == bytes.fromhex('21 f0 21'), f'keys after the FPGA was configured again: {k.hex()}'
     F.input = []; F.away = True; F.poll(0.05); view(v, k='KeyD', d=1); F.poll(0.1); F.in_no += 7; F.away = False; view(v, k='KeyD', d=0); F.poll(0.5); k = b''.join(d[8:8 + d[6]] for d in F.input); assert k == bytes.fromhex('23 f0 23'), f'keys after the numbers were out of step: {k.hex()}'
     stop(p); F.k.close(); v.close(); print('PASS FPGA configured again after the first writes, during input: no write lost, keys go on')
+
+
+def overtaken():
+    """a network that doubles packets and lets one overtake another (not the direct cable: the FPGA sends in order, and a sector it repeats has the numbers of that moment): the late copy of a packet is not taken for a new start of the
+    FPGA. A sector written twice keeps the second contents, for each kind of late packet; then every packet comes again, up to 40 ms late, while the PC writes, the server is killed, the FPGA configured again"""
+    F = Fpga(P); a = T + '/o.img'; img, _ = image(a, 8, 41); c = Pc(F, img); cow = T + '/o.cow'; p = start(a, '--no-preload'); linked(F); F.poll(0.3); kind = lambda k: [x for x in F.kept if x[4] == k]; wrong = []
+    def write(l): d = R.randbytes(512); F.write(l, d); c.new[l] = d; F.drain(); return d
+    for what in ('the write', 'a question, then the write', 'the state, then the write', 'an old write, 300 writes later'):
+        F.kept = []; l = 5000 + len(wrong) + R.randrange(1000); F.mem.clear(); F.own.clear(); F.read(l ^ 512); F.state(); write(l); old = kind(3)[:1]; first = {'a': kind(1)[:1], 't': kind(0x41)[:1]}; first = first['a'] if 'question' in what else first['t'] if 'state' in what else []
+        for i in range(300 if '300' in what else 3): write(l + 1 + i % 7)
+        write(l); F.kept = None; F.poll(0.02); F.copy(*first, *old); F.poll(0.1); write(l + 9); F.poll(0.1)
+        if changed(cow)[l] != c.new[l]: wrong.append(what)
+        c.new[l] = changed(cow)[l]                                                         # (so that the next one is looked at by itself)
+    assert not wrong, 'the image has the old contents of a sector again after a late copy of: ' + '; '.join(wrong)
+    # everything twice
+    Q = []; send = F.k.sendto; n = [0, 0]
+    class Net:                                                                             # (the socket of the model: each packet again some time later)
+        def sendto(s, d, h): Q.append((time.monotonic() + R.random() ** 3 * 0.04, d, h)); n[0] += 1; return send(d, h)
+        def recvfrom(s, k):
+            now = time.monotonic()
+            for x in [x for x in Q if x[0] <= now]: Q.remove(x); send(*x[1:]); n[1] += 1
+            return real.recvfrom(k)
+        def __getattr__(s, k): return getattr(real, k)
+    real = F.k; F.k = Net(); l0 = 7000
+    for r in range(8):
+        for i in range(250):
+            l = l0 + R.randrange(12); d = R.randbytes(512); F.write(l, d); c.new[l] = d
+            if i % 9 == 0: F.drain()
+            if i % 5 == 0: q = l0 + 20 + R.randrange(5000); assert F.read(q) == c.right(q), q
+        F.drain()
+        if r % 3 == 1: stop(p, signal.SIGKILL); p = start(a, '--no-preload')               # (what is late comes to the next server)
+        if r % 3 == 2:
+            e = time.monotonic() + 0.06
+            while time.monotonic() < e: F.poll(0.005)
+            F.reset(); F.still = r > 4; write(l0); F.still = False
+        c.saved(cow, f'everything twice, round {r}')
+    F.poll(0.1); stop(p); c.saved(cow, 'everything twice, at the end'); real.close(); print(f'PASS late copies of packets: {n[1]} of {n[0]} came twice, no sector has old contents again')
 
 
 def disc(name, n, seed, first=0):
@@ -996,7 +1039,7 @@ def onward():
     print(f'PASS reading on and on over a slow line: {A[0]:.2f} pieces sent for each one read, {4 / A[1]:.1f} of {1e-3 / F.line:.1f} MB/s; two files {B[0]:.2f}; 2 % loss {C[0]:.2f}, {2 / C[1]:.1f} MB/s'); stop(p)
 
 
-PARTS = [basic, cdrom, without, discs, displaced, slow, killed, again, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, onward, asking, looks, aside, sticks, strangers, page, pointer, owner, older, chaos]
+PARTS = [basic, cdrom, without, discs, displaced, slow, killed, again, overtaken, two, rivals, full, stopped, torn, ends, runs, holes, queue, numbers, late, onward, asking, looks, aside, sticks, strangers, page, pointer, owner, older, chaos]
 
 
 def together():
