@@ -52,6 +52,7 @@ package sst1_pkg;
         sst1_mem_source_t  source;
         sst1_mem_order_t   order_class;
         logic              write;
+        logic              twice;         // (ku5p-x86) a write whose 16 bytes also belong into the upper half of the line of 32: addr[4] is 0
     } sst1_mem_req_t;
 
     typedef struct packed {

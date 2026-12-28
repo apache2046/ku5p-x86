@@ -10,6 +10,7 @@
 //     look   packets 42 and 43 (a check, no bug known)
 //     disk   another disk; pieces of the one before come late (a check of the rule)
 //     full   the host is away: as many writes as the queue has places are taken at once, the next one waits; when the host is back it gets all of them in order (trials = places)
+//     ver    a few sectors written again and again while the queue waits: every packet, first or repeated, has what was written under its number. The host does not answer; nothing leaves the FPGA; 100 Mbit/s; the answers are lost
 //     old    a piece the host read before a write, arriving after the sector's place was taken by others (a check of the rule, no bug known)
 // ============================================================================
 #include <array>
@@ -42,7 +43,7 @@ static void ui_edge() {
 }
 // ---- frames ----
 static uint32_t crc32(const uint8_t* b, size_t n) { uint32_t c = ~0u; for (size_t i = 0; i < n; i++) { c ^= b[i]; for (int k = 0; k < 8; k++) c = c & 1 ? c >> 1 ^ 0xEDB88320u : c >> 1; } return ~c; }
-struct Fr { uint64_t at; V b; }; static std::deque<Fr> net; static V rxc, txc; static size_t rxp = 0; static int gap = 0;
+struct Fr { uint64_t at; V b; }; static std::deque<Fr> net; static V rxc, txc; static size_t rxp = 0; static int gap = 0; static unsigned slow = 1, nslow = 0;         // slow: a byte leaves every so many clocks (10: 100 Mbit/s, 0: none)
 static void send(uint8_t type, uint8_t sub, uint16_t seq, uint32_t lba, uint32_t fl, const V& pl = {}, uint64_t delay = 0) {
   static const uint8_t H[42] = {2, 0x4B, 0x55, 0x35, 0x50, 0x86, 0xAA, 0xBB, 0xCC, 1, 2, 3, 8, 0, 0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 17, 0, 0, 192, 168, 246, 1, 10, 10, 23, 246, 0x21, 0xCA, 0x21, 0xCA, 0, 0, 0, 0};
   V b(58 + pl.size(), 0); std::memcpy(&b[0], H, 42); std::memcpy(&b[42], "KU5P", 4); b[46] = type; b[47] = sub; std::memcpy(&b[48], &seq, 2); std::memcpy(&b[50], &lba, 4); std::memcpy(&b[54], &fl, 4); if (!pl.empty()) std::memcpy(&b[58], pl.data(), pl.size());
@@ -66,7 +67,8 @@ static void gmii_edge() {
   if (gap) { gap--; d->gmii_rx_dv = 0; }
   else if (rxc.empty() && !net.empty() && net.front().at <= t) { V& b = net.front().b; uint32_t c = crc32(b.data(), b.size()); rxc.assign(7, 0x55); rxc.push_back(0xD5); rxc.insert(rxc.end(), b.begin(), b.end()); for (int i = 0; i < 4; i++) rxc.push_back(c >> 8 * i); rxp = 0; net.pop_front(); }
   if (!rxc.empty()) { d->gmii_rx_dv = 1; d->gmii_rxd = rxc[rxp++]; if (rxp == rxc.size()) { rxc.clear(); gap = 12; } } else d->gmii_rx_dv = 0;
-  if (d->gmii_tx_en) txc.push_back(d->gmii_txd); else if (!txc.empty()) { V b(txc.begin() + 8, txc.end() - 4); txc.clear(); host_frame(b); }
+  d->gmii_tx_step = slow && ++nslow % slow == 0; d->eval();
+  if (!d->gmii_tx_step) {} else if (d->gmii_tx_en) txc.push_back(d->gmii_txd); else if (!txc.empty()) { V b(txc.begin() + 8, txc.end() - 4); txc.clear(); host_frame(b); }
   d->gmii_clk = 1; d->eval();
 }
 // ---- the guest ----
@@ -176,6 +178,19 @@ static int t_disk() {        // another disk: pieces of the one before that come
   std::printf("disk: %d of 64 pairs of sectors with the data of the disk before\n", bad); std::printf(bad ? "disk: BUG\n" : "disk: ok\n"); return bad;
 }
 
+static int t_ver(int trials) {
+  std::map<uint16_t, std::pair<uint32_t, Sec>> w; uint16_t no = d->q_head; int bad = 0, stuck = 0; const uint32_t a = 0xE000; std::map<uint32_t, Sec> last; h.got.clear();
+  for (int k = 0; k < trials; k++) {
+    int how = k % 4, m = 3 + rnd() % 6; h.ack = how != 0; slow = how == 1 ? 0 : how == 2 ? 10 : 1; h.away = false;
+    for (int i = 0; i < m; i++) { uint32_t l = a + rnd() % 3; Sec s = pattern(rnd()); w[no++] = {l, s}; last[l] = s; wr_now(l, s); if (how == 0 || how == 3) run(rnd() % 12 * US); if (how == 3) h.ack = rnd() % 3 == 0; }
+    if (how == 0) until([&] { return h.got.size() && h.got.back().seq == (uint16_t)(no - 1) && d->q_tail != d->q_head && h.again > 0; }, 3 * RETRY);
+    if (how == 1) run(rnd() % 40 * US); if (how != 2) slow = 1; h.ack = true; if (how == 0) ack(); if (!until([] { return d->q_tail == d->q_head; }, 60 * RETRY)) stuck++; slow = 1; run(20 * US);
+    for (auto& x : last) if (rd_now(x.first) != x.second || img(x.first) != x.second) { if (bad++ < 5) std::printf("  trial %d: sector %x is not what was written last\n", k, x.first); }
+  }
+  uint64_t rep = 0; std::map<uint16_t, int> seen; for (auto& g : h.got) { rep += seen[g.seq]++ > 0; auto i = w.find(g.seq); if (i == w.end() || i->second.first != g.lba || i->second.second != g.s) { if (bad++ < 5) std::printf("  number %u (sector %x): packet %d of this number has contents the guest did not write under it\n", g.seq, g.lba, seen[g.seq]); } }
+  std::printf("ver: %zu writes of 3 sectors, %zu packets, %llu of them repeats; %d wrong, %d trials not finished\n", w.size(), h.got.size(), (unsigned long long)rep, bad, stuck); bad += stuck; std::printf(bad ? "ver: BUG\n" : "ver: ok\n"); return bad;
+}
+
 static int t_full(int n) {
   const uint32_t a = 0xC000; int bad = 0, slow = 0; h.away = true;
   for (int i = 0; i < n; i++) { uint64_t t0 = t; if (!wr_now(a + i, pattern(i))) { std::printf("full: write %d of %d is not taken\n", i, n); bad++; break; } if (t - t0 > 60 * US) slow++; }
@@ -187,5 +202,5 @@ static int t_full(int n) {
 
 int main(int argc, char** argv) {
   std::string w = argc > 1 ? argv[1] : ""; int n = argc > 2 ? atoi(argv[2]) : 400; if (argc > 3) rs ^= strtoull(argv[3], 0, 0) * 0xD1342543DE82EF95ULL; d = new Vlink_wrap; start();
-  int r = w == "ack" ? t_ack(n) : w == "wake" ? t_wake(n) : w == "late" ? t_late(n > 60 ? 60 : n) : w == "abort" ? t_abort() : w == "reset" ? t_reset() : w == "look" ? t_look() : w == "again" ? t_again() : w == "old" ? t_old() : w == "disk" ? t_disk() : w == "full" ? t_full(n) : (std::printf("ack | wake | late | abort | again | reset | look | old | disk | full\n"), 2); return r ? 1 : 0;
+  int r = w == "ack" ? t_ack(n) : w == "wake" ? t_wake(n) : w == "late" ? t_late(n > 60 ? 60 : n) : w == "abort" ? t_abort() : w == "reset" ? t_reset() : w == "look" ? t_look() : w == "again" ? t_again() : w == "old" ? t_old() : w == "disk" ? t_disk() : w == "ver" ? t_ver(n) : w == "full" ? t_full(n) : (std::printf("ack | wake | late | abort | again | reset | look | old | disk | ver | full\n"), 2); return r ? 1 : 0;
 }

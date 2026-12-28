@@ -858,6 +858,36 @@ c8_smc_nop:
 
     mov esi, msg_s3_wc
     call puts_e9_32
+    ; COM1: line status (3FDh) before every character. The line is slow (--com) and must not lose any; then until all have left
+.com_rest:
+    mov dx, 0x3FD
+    in  al, dx
+    test al, 0x40
+    jz .com_rest
+    mov al, 10
+    mov dx, 0x3F8
+    out dx, al
+    mov esi, msg_com
+.com_next:
+    lodsb
+    test al, al
+    jz .com_end
+    mov ah, al
+.com_wait:
+    mov dx, 0x3FD
+    in  al, dx
+    test al, 0x20
+    jz .com_wait
+    mov dx, 0x3F8
+    mov al, ah
+    out dx, al
+    jmp .com_next
+.com_end:
+    mov dx, 0x3FD
+    in  al, dx
+    and al, 0x60
+    cmp al, 0x60
+    jne .com_end
     mov esi, msg_pass
     call puts_e9_32
 halt32:
@@ -1106,6 +1136,7 @@ msg_fdc:     db "FDC_IRQ6_OK", 10, 0
 msg_s3:      db "S3_2D_RECT_OK", 10, 0
 msg_s3_mmio: db "S3_MMIO_SMC_OK", 10, 0
 msg_s3_wc:   db "S3_WC_FIFO_OK", 10, 0
+msg_com:     db "COM1_0123456789abcdefghijklmnopqrstuvwxyz_OK", 10, 0
 msg_pass:    db "PC_CHIPSET_STD_PASS", 10, 0
 msg_fpit:    db "FAIL_PIT_PIC", 10, 0
 msg_frtc:    db "FAIL_RTC", 10, 0
@@ -1156,17 +1187,17 @@ def main():
         r = subprocess.run([
             TB_SOC, "--disk", img, "--dump-wav", wav,
             "--mouse", "15500000:09", "--mouse", "15520000:10", "--mouse", "15540000:f8",
-            "--max-cycles", "25000000", "--report-every", "10000000", "--no-post",
+            "--com", "3000", "--max-cycles", "25000000", "--report-every", "10000000", "--no-post",
         ], cwd=ROOT, capture_output=True, text=True)
         dt = time.time() - t0
         for line in (r.stdout + "\n" + r.stderr).splitlines():
-            if any(k in line for k in ["[CON]", "[AUDIO]", "[VIDEO]", "[DONE]", "[STALL]"]):
+            if any(k in line for k in ["[CON]", "[AUDIO]", "[VIDEO]", "[DONE]", "[STALL]", "[COM] COM1"]):
                 print(" ", line)
 
         ok = True
         for tag in ["PIT_PIC_OK", "CMOS_RTC_OK", "PS2_IRQ12_OK", "SB16_DMA_IRQ5_OK",
                     "PIC_COLLISION_OK", "FDC_IRQ6_OK", "S3_2D_RECT_OK", "S3_MMIO_SMC_OK",
-                    "S3_WC_FIFO_OK", "PC_CHIPSET_STD_PASS"]:
+                    "S3_WC_FIFO_OK", "[COM] COM1_0123456789abcdefghijklmnopqrstuvwxyz_OK", "PC_CHIPSET_STD_PASS"]:
             if tag not in r.stdout:
                 print(f"!!! MISSING console marker: {tag}")
                 ok = False
@@ -1179,7 +1210,7 @@ def main():
 
         if not ok:
             sys.exit(1)
-        print(f"+++ PASSED [STD-PC] 9/9 Standard PC-AT/Win98 Chipset Tests ({dt:.1f}s)")
+        print(f"+++ PASSED [STD-PC] 10/10 Standard PC-AT/Win98 Chipset Tests ({dt:.1f}s)")
 
 
 if __name__ == "__main__":

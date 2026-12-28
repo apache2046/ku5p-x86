@@ -364,7 +364,7 @@ int main(int argc, char** argv) {
   uint32_t ddr_lat     = 25; // realistic DDR4 miss latency @ 200 MHz (~125 ns)
   uint64_t max_cycles  = 100000000ULL;
   uint64_t trace_limit = 0;
-  bool     sys_mode_en = false;
+  bool     sys_mode_en = false, sys_faulted = false;
   bool     mmio_test_en = false;
   LfbCard  card;
   RepIoPort  riop;
@@ -891,6 +891,7 @@ int main(int argc, char** argv) {
       break;
     }
 
+    if (dut->dbg_sys_done) sys_faulted = dut->dbg_sys_faulted;
     if (dut->halted || (sys_exit_req && dut->dbg_sq_empty)) break;
   }
 
@@ -908,9 +909,10 @@ int main(int argc, char** argv) {
                 dut->dbg_f1_pc, dut->dbg_fb_cnt, dut->dbg_uq_cnt,
                 dut->dbg_rob_cnt, dut->dbg_rob_head_pc, dut->dbg_rob_head_op);
   }
-  bool clean_halt = (dut->halted != 0) || sys_exit_req;
+  bool shutdown = dut->halted && sys_faulted && !sys_exit_req;                 // halted by an exception that could not be delivered, not by HLT
+  bool clean_halt = !shutdown && ((dut->halted != 0) || sys_exit_req);
   std::printf("STATUS=%s CYCLES=%u INSNS=%u UOPS=%u IPC=%.4f UPC=%.4f\n",
-              clean_halt ? "HALT" : (deadlock ? "DEADLOCK" : "TIMEOUT"),
+              clean_halt ? "HALT" : shutdown ? "SHUTDOWN" : (deadlock ? "DEADLOCK" : "TIMEOUT"),
               cyc, insns, uops, ipc, upc);
   if (card.on) card.report();
   if (riop.n || riop.wn) std::printf("REPIO reads=%u writes=%u sum=%08x\n", riop.n, riop.wn, riop.sum);
@@ -963,7 +965,7 @@ int main(int argc, char** argv) {
                 k_end_l1dm - k_start_l1dm, k_end_l2h - k_start_l2h, k_end_l2m - k_start_l2m);
   }
 
-  int rc = clean_halt ? 0 : 2;
+  int rc = clean_halt ? 0 : shutdown ? 3 : 2;
   delete dut;
   return rc;
 }

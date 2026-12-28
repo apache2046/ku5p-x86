@@ -5,7 +5,8 @@
 // Guest: runs of sectors read and written, many of them in places that belong to several parts of the disk; every sector read is compared with what was
 // written last (or with the image). Host: answers late, sends more than was asked for, loses, repeats, damages and overtakes packets in both
 // directions, is restarted with the same disk, and brings another disk. The PC is reset in the middle of everything. At the end the host's image has
-// to be what the guest has written, sector by sector.
+// to be what the guest has written, sector by sector. Every sector that goes out, the first time or again, has to be what the guest had written under this
+// number, also when it has written the sector again since.
 // ============================================================================
 #include <algorithm>
 #include <array>
@@ -30,13 +31,17 @@ static int errors = 0;
 typedef std::array<uint8_t, 512> Sec; typedef std::vector<uint8_t> V;
 static int loss = 20;                                                           // in 1/1000
 
+// ---- which write has which number: q_head moves when one is in the queue ----
+typedef std::pair<uint32_t, Sec> Wr; static std::unordered_map<uint16_t, Wr> w_log; static Wr w_cur; static uint16_t w_head = 0; static bool w_new = true; static uint64_t c_chk = 0, c_rew = 0;      // (w_new: the next change is another disk's first number)
+static void number() { if (d->q_head == w_head) return; if (!w_new && (uint16_t)(d->q_head - w_head) == 1) w_log[w_head] = w_cur; else w_log.clear(); w_new = false; w_head = d->q_head; }
+
 // ---- memory controller ----
 typedef std::array<uint8_t, 32> Line;
 static std::unordered_map<uint32_t, Line> dram;
 static Line& mem(uint32_t l) { auto i = dram.find(l); if (i == dram.end()) { Line x; uint32_t h = l * 2654435761u; for (auto& b : x) { h = h * 1664525 + 1013904223; b = h >> 24; } i = dram.emplace(l, x).first; } return i->second; }
 struct Rd { Line b; uint64_t at; }; static std::deque<Rd> rq; static bool wd_v = false; static Line wd_b; static uint32_t wd_m; static uint64_t now_ui = 0; static int stall = 4;
 static void ui_sample() {
-  now_ui++; bool en = d->app_en && d->app_rdy, wd = d->app_wdf_wren && d->app_wdf_rdy;
+  number(); now_ui++; bool en = d->app_en && d->app_rdy, wd = d->app_wdf_wren && d->app_wdf_rdy;
   if (wd) { if (wd_v) BAD("second write data without a command"); wd_v = true; wd_m = d->app_wdf_mask; std::memcpy(wd_b.data(), &d->app_wdf_data[0], 32); }
   if (en) {
     uint32_t a = d->app_addr; if (a & 7) BAD("address %x", a); a >>= 3; if (a >= (1u << 26)) BAD("line %x beyond 2 GB", a);
@@ -70,37 +75,49 @@ static void send_raw(V b, uint64_t delay) {
 static Sec image_sector(uint32_t id, uint32_t lba) { Sec s; uint64_t h = (uint64_t)id * 0x9E3779B97F4A7C15ULL ^ (lba * 0xD6E8FEB86659FD93ULL); for (int i = 0; i < 512; i++) { if (i % 8 == 0) { h ^= h >> 31; h *= 0xBF58476D1CE4E5B9ULL; } s[i] = h >> 8 * (i % 8); } return s; }
 struct Host {
   uint32_t id = 0; bool up = true; std::map<uint32_t, Sec> cow; bool known = false; uint16_t next = 0; uint64_t ack_at = 0, info_at = 0; uint32_t sectors = 0;
+  // the numbers of a packet do not go on from those before (as in ku5_server.py, whose()): the FPGA is asked, by a look into its memory with a number of its own. To believe the packet would be wrong: a new host may get a write
+  // again whose answer from the host before is still on its way, and what was written after it is in the image already
+  uint16_t tail = 0, run = 0xC000; bool asking = false, low = false; uint64_t ask_at = 0; int64_t held = -1;
+  bool strange(uint16_t f) { if (known && (int16_t)(f - next) <= 0 && (int16_t)(f - tail) >= 0) { tail = f; return false; } if (!asking) { asking = true; run++; ask_at = 0; low = known; } return true; }
+  void down() { up = known = asking = false; ack_at = 0; held = -1; }
   Sec get(uint32_t l) { auto i = cow.find(l); return i != cow.end() ? i->second : image_sector(id, l); }
 } h;
-static uint64_t c_want = 0, c_write = 0, c_piece = 0, c_state = 0, c_resent = 0; static uint16_t in_seq = 1000; static bool in_out = false; static uint64_t in_at = 0; static V in_pl; struct In { V p; bool sure; }; static std::deque<In> in_sent; static bool in_synced = false;
+static uint64_t c_want = 0, c_write = 0, c_piece = 0, c_state = 0, c_resent = 0; static uint16_t in_seq = 1000; static bool in_out = false; static uint64_t in_at = 0; static V in_pl; struct In { V p; bool sure; }; static std::deque<In> in_sent; static bool in_synced = false; static uint64_t in_from = 0;
 static std::string con_got, con_sent; static uint16_t st_seq = 0; static V st_last;
 static void piece(uint32_t lba, bool rep, uint64_t delay) {
   lba &= ~1u; if (lba + 1 >= h.sectors) return; V p(1024); Sec a = h.get(lba), b = h.get(lba + 1); std::memcpy(&p[0], a.data(), 512); std::memcpy(&p[512], b.data(), 512);
   send_raw(ku5(6, rep, rnd(), lba, h.id << 16 | h.next, p), delay); c_piece++;
 }
 static uint32_t want_last = 0;
+static void answer(uint32_t lba, uint64_t dl) { piece(lba, true, dl); int n = one_in(3) ? 0 : rnd() % 12; for (int i = 1; i <= n; i++) piece(lba + 2 * i, true, dl); }
 static void host_frame(const V& f) {
   if (f.size() < 60) BAD("frame of %zu bytes", f.size());
   if (std::memcmp(&f[0], HM, 6) || std::memcmp(&f[6], FM, 6)) { BAD("Ethernet addresses"); return; }
   if (f[12] == 8 && f[13] == 6) { if (f[21] != 2 || std::memcmp(&f[22], FM, 6) || std::memcmp(&f[28], FI, 4) || std::memcmp(&f[32], HM, 6) || std::memcmp(&f[38], HI, 4)) BAD("ARP answer"); return; }
   if (f[13] != 0 || ipsum(&f[14]) || f[23] != 17 || std::memcmp(&f[26], FI, 4) || std::memcmp(&f[30], HI, 4) || std::memcmp(&f[42], "KU5P", 4)) { BAD("IP header"); return; }
   uint16_t il = f[16] << 8 | f[17], ul = f[38] << 8 | f[39]; if (il != ul + 20 || (size_t)il + 14 > f.size()) BAD("lengths %d %d %zu", il, ul, f.size());
-  if (!h.up) return; if ((int)(rnd() % 1000) < loss) { c_lost++; return; }       // (lost on the way to the host)
   uint8_t type = f[46], sub = f[47]; uint16_t seq; uint32_t lba, fl; std::memcpy(&seq, &f[48], 2); std::memcpy(&lba, &f[50], 4); std::memcpy(&fl, &f[54], 4);
+  if (type == 3 && (fl >> 16) == (h.id & 0xFFFF)) {
+    auto i = w_log.find(seq); c_chk++; if (i == w_log.end()) BAD("write number %d goes out, and the guest never made it", seq); else if (i->second.first != lba || std::memcmp(&f[58], i->second.second.data(), 512)) BAD("write number %d goes out with contents the guest did not write under it (sector %x, %x)", seq, lba, i->second.first);
+  }
+  if (!h.up) return; if ((int)(rnd() % 1000) < loss) { c_lost++; return; }       // (lost on the way to the host)
   uint64_t dl = one_in(20) ? 60000000 + rnd() % 60000000 : 1000000 + rnd() % 8000000;                                                                    // 1 .. 9 us, sometimes 60 .. 120 (behind it everything waits: the queue keeps its order)
   if (type == 1) {                                                              // sector wanted
-    c_want++; if (sub != 2) BAD("version %d", sub); if (il != 44) BAD("request of %d bytes", il); if ((fl >> 16) != (h.id & 0xFFFF)) return; want_last = lba; if (!h.known || (int16_t)((uint16_t)fl - h.next) > 0) { h.next = fl; h.known = true; }
+    c_want++; if (sub != 2) BAD("version %d", sub); if (il != 44) BAD("request of %d bytes", il); if ((fl >> 16) != (h.id & 0xFFFF)) return; want_last = lba; if (h.strange(fl)) { h.held = lba; return; }
     if (one_in(12)) for (int i = rnd() % 4; i >= 0; i--) piece(rnd() % h.sectors, false, dl);                                                              // something else first
-    piece(lba, true, dl); int n = one_in(3) ? 0 : rnd() % 12; for (int i = 1; i <= n; i++) piece(lba + 2 * i, true, dl);
+    answer(lba, dl);
   } else if (type == 3) {                                                       // sector written
     if (ul != 24 + 512) BAD("write of %d bytes", ul); if ((fl >> 16) != (h.id & 0xFFFF)) return; c_write++;
-    if (!h.known || (int16_t)((uint16_t)fl - h.next) > 0) { h.next = fl; h.known = true; }     // (a new host goes on from the first write the FPGA still has)
+    if (h.strange(fl)) return;                                                 // (it comes again)
     if (seq == h.next) { Sec s; std::memcpy(s.data(), &f[58], 512); h.cow[lba] = s; h.next++; } else c_resent++;
     if (!h.ack_at) h.ack_at = t + (one_in(8) ? 70000000 + rnd() % 200000000 : dl / 4);                                                                     // (RETRY is 100 us here)
+  } else if (type == 0x43) {                                                    // the first write the FPGA still has
+    if (ul != 24 + 512) BAD("look of %d bytes", ul); if ((fl >> 16) != (h.id & 0xFFFF) || !h.asking || seq != h.run) return;
+    uint16_t n = fl; h.asking = false; if (!h.low || (int16_t)(n - h.tail) < 0 || (int16_t)(n - h.next) > 0) { h.next = h.tail = n; h.known = true; if (h.held >= 0) answer(h.held, dl); } h.held = -1;
   } else if (type == 0x20) { if (ul != 24 + sub) BAD("console length"); con_got.append((const char*)&f[58], sub); }
   else if (type == 0x41) {
     if (ul != 24 + 64) BAD("state of %d bytes", ul); c_state++; st_seq = seq; st_last.assign(f.begin() + 58, f.begin() + 122);
-    if (!in_synced) { in_synced = true; in_seq = seq + 1; }
+    if (!in_synced) { if (t >= in_from) { in_synced = true; in_seq = seq + 1; } }              // (not from a report made before the last packet of the host before was taken: it may have waited behind many sectors)
     else if (in_out && seq == in_seq) { in_out = false; in_seq++; }
     uint32_t id; std::memcpy(&id, &st_last[8], 4); if (id != 0 && id != h.id && id != h.id - 1) BAD("state: disk %x", id);
     for (int i = 0; i < 28; i++) if (st_last[36 + i] != (uint8_t)(0x5A + 7 * i)) { BAD("state: byte %d of the PC is %02x", i, st_last[36 + i]); break; }
@@ -109,6 +126,8 @@ static void host_frame(const V& f) {
 static uint64_t next_pre = 0;
 static void host_tick() {
   if (!h.up) return;
+  if (h.asking && t >= h.ask_at) { h.ask_at = t + 40000000; send_raw(ku5(0x42, 0, h.run, 0, 0), 0); }
+  if (h.ack_at && !h.known) h.ack_at = 0;
   if (h.ack_at && t >= h.ack_at) { h.ack_at = 0; send_raw(ku5(7, 0, h.next, 0, h.id << 16 | h.next), 0); }
   if (t >= h.info_at) { h.info_at = t + 200000000; send_raw(ku5(5, 0, 0, h.sectors, h.id), 0); if (one_in(2)) send_raw(ku5(0x40, 0, 0, 0, 0), 0); }
   if (h.known && t >= next_pre && to_fpga.q.size() < 12) { next_pre = t + 20000000 + rnd() % 60000000; uint32_t l = one_in(2) ? want_last + rnd() % 64 : rnd() % h.sectors; for (int i = rnd() % 10; i >= 0; i--) piece(l + 2 * i, false, 0); }
@@ -118,6 +137,7 @@ static void host_tick() {
 }
 
 // ---- guest: the disk controller's side ----
+static uint32_t hot = 0; static uint64_t c_waitw = 0;                            // (the last run of sectors written: often written again at once)
 static std::unordered_map<uint32_t, Sec> truth; static std::unordered_map<uint32_t, std::vector<Sec>> maybe;                                              // written last; after a reset: one of these
 struct G { int st = 0; bool wr = false; uint32_t lba = 0; int n = 0; uint32_t buf[128]; uint64_t t0 = 0; int gap = 0; } g; static uint64_t c_rd = 0, c_wr = 0, c_wait = 0, c_max = 0, c_rst = 0;
 static uint32_t pick() {
@@ -129,7 +149,7 @@ static void guest_after() {                                                     
   if (d->blk_done) {
     if (g.st != 1) { BAD("done without a request"); return; }
     uint64_t w = t - g.t0; c_wait += w; if (w > c_max) c_max = w;
-    if (g.wr) { Sec s; std::memcpy(s.data(), g.buf, 512); truth[g.lba] = s; maybe.erase(g.lba); c_wr++; }
+    if (g.wr) { c_waitw += w; Sec s; std::memcpy(s.data(), g.buf, 512); truth[g.lba] = s; maybe.erase(g.lba); c_wr++; }
     else {
       c_rd++; Sec s; std::memcpy(s.data(), g.buf, 512); auto m = maybe.find(g.lba);
       if (m != maybe.end()) { bool ok = false; for (auto& x : m->second) if (x == s) ok = true; if (!ok) BAD("sector %x is neither the old nor the new one after a reset", g.lba); truth[g.lba] = s; maybe.erase(m); }
@@ -139,8 +159,8 @@ static void guest_after() {                                                     
   }
   if (!h.up) up_since = t; if (g.st == 1 && t - g.t0 > 6000000000ull && t - up_since > 6000000000ull) { BAD("the guest waits for %.0f us (%s sector %x)", (t - g.t0) / 1e6, g.wr ? "writing" : "reading", g.lba); g.t0 = t; }
   if (g.st == 2 && --g.gap <= 0) g.st = g.n > 0 ? 3 : 0;
-  if (g.st == 0 && !stop) { g.lba = pick(); g.wr = one_in(3); g.n = one_in(3) ? 1 + rnd() % 64 : g.wr && one_in(40) ? 300 + rnd() % 400 : 1 + rnd() % 8; g.st = 3; }
-  if (g.st == 3) { g.st = 1; g.t0 = t; if (g.wr) for (auto& x : g.buf) x = rnd(); d->blk_lba = g.lba; d->blk_rd_req = !g.wr; d->blk_wr_req = g.wr; }
+  if (g.st == 0 && !stop) { g.lba = pick(); g.wr = one_in(3); g.n = one_in(3) ? 1 + rnd() % 64 : g.wr && one_in(40) ? 300 + rnd() % 400 : 1 + rnd() % 8; g.st = 3; if (hot && one_in(3)) { g.lba = hot; g.wr = !one_in(4); g.n = 1 + rnd() % 8; c_rew += g.wr; } else if (g.wr) hot = g.lba; }
+  if (g.st == 3) { g.st = 1; g.t0 = t; if (g.wr) { for (auto& x : g.buf) x = rnd(); w_cur.first = g.lba; std::memcpy(w_cur.second.data(), g.buf, 512); } d->blk_lba = g.lba; d->blk_rd_req = !g.wr; d->blk_wr_req = g.wr; }
 }
 
 // ---- other traffic ----
@@ -189,7 +209,7 @@ static void compare_image(const char* when) {
 static void reset_pc(uint64_t us) {
   // a write on its way may or may not have been taken: both are right afterwards
   if (g.st == 1 && g.wr) { Sec s; std::memcpy(s.data(), g.buf, 512); auto& m = maybe[g.lba]; if (m.empty()) { auto i = truth.find(g.lba); m.push_back(i != truth.end() ? i->second : image_sector(h.id, g.lba)); } m.push_back(s); }
-  d->soc_rst = 1; d->blk_rd_req = 0; d->blk_wr_req = 0; d->ram_req = 0; d->con_we = 0; g = G(); run(us); ram.clear(); d->soc_rst = 0; c_rst++;
+  d->soc_rst = 1; d->in_ack = 0; d->blk_rd_req = 0; d->blk_wr_req = 0; d->ram_req = 0; d->con_we = 0; g = G(); run(us); ram.clear(); d->soc_rst = 0; c_rst++;
 }
 
 int main(int argc, char** argv) {
@@ -202,10 +222,10 @@ int main(int argc, char** argv) {
     if (t > ev && !calm) {
       ev = t + 200000000 + rnd() % 900000000; int k = rnd() % 10;
       if (k < 4) reset_pc(1 + rnd() % 4);
-      else if (k < 7) { h.up = false; h.known = false; h.ack_at = 0; run(one_in(4) ? rnd() % 2500 : rnd() % 400); h.up = true; h.info_at = 0; restarts++; if (one_in(2)) { in_synced = false; in_out = false; for (auto& x : in_sent) x.sure = false; for (auto& x : to_fpga.q) if (x.b.size() > 46 && x.b[46] == 0x12) x.bad = true; run(5); send_raw(ku5(0x40, 0, 0, 0, 0), 0); } }
+      else if (k < 7) { h.down(); run(one_in(4) ? rnd() % 2500 : rnd() % 400); h.up = true; h.info_at = 0; restarts++; if (one_in(2)) { in_synced = false; in_from = t + 1000000000; in_out = false; for (auto& x : in_sent) x.sure = false; for (auto& x : to_fpga.q) if (x.b.size() > 46 && x.b[46] == 0x12) x.bad = true; run(5); send_raw(ku5(0x40, 0, 0, 0, 0), 0); } }
       else if (k < 8 && t < t_end - 2000000000ull) {                             // another disk: the PC is reset, the old host gone; writes it did not get are lost
-        d->soc_rst = 1; d->blk_rd_req = 0; d->blk_wr_req = 0; d->ram_req = 0; d->con_we = 0; g = G(); run(1); bool was = drained(); if (was) compare_image("before the disk is changed"); to_fpga.q.clear();
-        truth.clear(); maybe.clear(); h.cow.clear(); h.id++; h.sectors = 0x900000 + rnd() % 1000 * 8; h.known = false; h.info_at = 0; h.ack_at = 0; run(rnd() % 300); ram.clear();
+        d->soc_rst = 1; d->in_ack = 0; d->blk_rd_req = 0; d->blk_wr_req = 0; d->ram_req = 0; d->con_we = 0; g = G(); run(1); bool was = drained(); if (was) compare_image("before the disk is changed"); to_fpga.q.clear();
+        truth.clear(); maybe.clear(); h.cow.clear(); hot = 0; w_new = true; h.id++; h.sectors = 0x900000 + rnd() % 1000 * 8; h.down(); h.up = true; h.info_at = 0; run(rnd() % 300); ram.clear();
         for (int i = 0; i < 40 && !(st_last.size() == 64 && !std::memcmp(&st_last[8], &h.id, 4)); i++) { send_raw(ku5(5, 0, 0, h.sectors, h.id), 0); send_raw(ku5(0x40, 0, 0, 0, 0), 0); run(100); }
         run(400); d->soc_rst = 0; disks++;
       }
@@ -218,6 +238,7 @@ int main(int argc, char** argv) {
   std::printf("seed %llu, %.0f ms, loss %d/1000: %llu sectors read, %llu written, wait %.1f us mean, %.0f us longest; host: %llu requests, %llu writes (%llu again), %llu pieces (%u refused), %llu states, %llu input packets; %llu lost, %llu damaged, %llu twice, %llu overtaken; %llu resets, %d restarts, %d disks\n",
     (unsigned long long)seed, ms, loss, (unsigned long long)c_rd, (unsigned long long)c_wr, c_wait / 1e6 / (c_rd + c_wr + 1), c_max / 1e6, (unsigned long long)c_want, (unsigned long long)c_write, (unsigned long long)c_resent, (unsigned long long)c_piece, d->n_drop,
     (unsigned long long)c_state, (unsigned long long)c_in, (unsigned long long)c_lost, (unsigned long long)c_bad, (unsigned long long)c_dup, (unsigned long long)c_ooo, (unsigned long long)c_rst, restarts, disks);
+  std::printf("  %llu sectors on the wire compared with what was written under their number, %llu runs written again at once; a write takes %.2f us on average\n", (unsigned long long)c_chk, (unsigned long long)c_rew, c_waitw / 1e6 / (c_wr + 1));
   std::printf("  met: %u waits for the queue before a place is taken, %u places taken, %u old pieces, %u times the queue full, %u answers ahead of the sender, %u pieces half known, %u times no room for a packet\n", d->v_block, d->v_taken, d->v_old, d->v_full, d->v_ahead, d->v_half, d->v_ring);
   std::printf(errors ? "tb_link: FAILED (%d)\n" : "tb_link: PASS\n", errors); return errors ? 1 : 0;
 }

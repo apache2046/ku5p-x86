@@ -835,7 +835,7 @@ module sys_unit #(
     // IOPL(13:12): updated ONLY if Real Mode or (PM && !VM && CPL == 0)
     if (!pe || (!vm && (cpl == 2'd0))) r[13:12] = new_e[13:12];
     if (is_32) begin
-      r[16] = allow_vm_set ? new_e[16] : 1'b0; // RF: POPF clears, IRET loads
+      r[16] = 1'b0;                              // RF: POPF clears it. IRET loads it, and the instruction behind clears it: it only holds back breakpoints at instructions, which are not there
       r[17] = (allow_vm_set && pe && !vm && (cpl == 2'd0)) ? new_e[17] : old_e[17];
       r[18] = new_e[18]; // AC
       r[21] = new_e[21]; // ID
@@ -2975,7 +2975,7 @@ module sys_unit #(
                   end
                 end
               end
-              5'd7: begin stk_val_q <= cur_eflags; stk_val2_q <= {16'd0, old_cs_sel_q}; stk2_q <= 1'b1; seq_step_q <= 5'd9; st_q <= S_PUSH_WAIT; end   // EFLAGS, CS
+              5'd7: begin stk_val_q <= cur_eflags | {15'd0, in_fault_q && (vec_num_q != {3'd0, EXC_DB}), 16'd0}; stk_val2_q <= {16'd0, old_cs_sel_q}; stk2_q <= 1'b1; seq_step_q <= 5'd9; st_q <= S_PUSH_WAIT; end   // EFLAGS (RF = 1 for a fault: the instruction comes again), CS
               5'd8: begin                  // CALL: CS, EIP
                 stk_val_q  <= {16'd0, old_cs_sel_q};
                 stk_val2_q <= save_eip_q;
@@ -3763,6 +3763,8 @@ module sys_unit #(
                 freg_done_q  <= 1'b0;
                 st_q         <= S_FREG_SEQ;
               end else begin
+                wb_fpcw_we   <= 1'b1;                          // FNSTENV: all is stored; from now on the exceptions are masked
+                wb_fpcw_data <= arch_fpcw | 16'h003F;
                 st_q <= S_FINISH;
               end
             end else begin

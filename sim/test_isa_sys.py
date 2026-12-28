@@ -11,6 +11,7 @@ TSS): the expected result is written down from the manual, or is that of the sam
   flags     POPF for every CPL and IOPL                                        priv     privileged instructions in ring 3 and V86, V86-only #UD, IOPL
   restart   every instruction that writes memory on read-only and absent pages (inside one page and across two), repaired by the handler (--full: all, else 1 of 12)
   smc       every kind of store changes the next instruction of its own line   ud       undefined opcodes raise #UD, defined ones do not
+  rf        RF in the frames of faults, traps and interrupts and behind IRETD; FNSTENV masks the exceptions when everything is stored
   alias     one physical page at three linear addresses: REP MOVSD over every small distance, random loads, stores and string instructions against a model
   x87       #NM / #UD by CR0, control word through FLDENV / FRSTOR / FNSAVE    debug    INT1, breakpoints in DR0..DR3
 
@@ -22,7 +23,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); SYS = 0x2000
 GPR, SEG = ['eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi'], ['es', 'cs', 'ss', 'ds', 'fs', 'gs']
 OPEN = {'tasks .*': 'no hardware task switches: IRET ignores NT, task gates and JMP / CALL to a TSS raise #GP (rtl/sys_unit.sv S_VEC_IDT_CHK, S_FAR_DESC_CHK, SYS_IRET)',
         'debug .*breakpoint.*': 'breakpoints in DR0..DR3 never fire',
-        'restart code (?!.cmpxchg8b).*': 'an instruction that reads and then writes an absent page: the error code says "read" (the micro-op of the load meets the page first). CMPXCHG8B is right',
         'limits CR.*': 'CR0 with NW = 1 and CD = 0, and reserved bits of CR4, are taken without #GP (no program is known that tries it)', 'limits DR.*': 'DR4 and DR5 are registers of their own, not DR6 and DR7, and no #UD with CR4.DE = 1',
         'limits FXAM.*': 'FXAM of an empty register looks at the old value instead of reporting "empty": the tags exist only where instructions retire',  'stack enter 0x20,0': 'ENTER does not check the final ESP'}
 
@@ -125,8 +125,8 @@ class Suite:
         s.check('gates INT, 16-bit TSS', r(asm('int 0x30'), cpl=3, tr=(0x28, SYS + 0x3800, 0x2B, 0x3100), idt={0x30: gate(0x10, 0x10800, 14)}, mem={0x10800: F4, SYS + 0x3802: 0x00189000}), eip=0x10800, esp=0x9000 - 20, ss=0x18)
         s.check('gates CALL, 16-bit gate, 2 parameters', r(asm('call 0x40:0'), cpl=3, gdt={8: gate(0x10, 0x4000, 4, 2)}, mem={0x4000: F4, 0x80000: 0x22221111}), eip=0x4000, cs=0x10, esp=SYS + 0x4000 - 12, f1=0x00330000, f2=0x22221111, f3=0x00230007)
         s.check('gates CALL, 32-bit gate, 3 parameters', r(asm('call 0x40:0'), cpl=3, gdt={8: gate(0x10, 0x10800, 12, 3)}, mem={0x10800: F4, 0x80000: 1, 0x80004: 2, 0x80008: 3}), eip=0x10800, esp=SYS + 0x4000 - 28, f1=0x33, f2=0x80000, f3=3, f4=2, f5=1, f6=0x23, f7=0x10007)
-        s.check('gates IRETD to V86', r(asm('iretd'), mem={0x80000 + 4 * i: v for i, v in enumerate((0x100, 0x1000, 0x23202, 0xFFF0, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000))} | {0x10100: F4}), vec=13, f1=0x6000, f2=0x5000, f3=0x4000, f4=0x3000, f5=0x2000, f6=0xFFF0, f7=0x23202, f8=0x1000, f9=0x100, f10=0)
-        s.check('gates IRETD to V86, the upper half of EIP is dropped', r(asm('iretd'), mem={0x80000 + 4 * i: v for i, v in enumerate((0xC0000100, 0x1000, 0x23202, 0xFFF0, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000))} | {0x10100: F4}), vec=13, f5=0x2000, f6=0xFFF0, f7=0x23202, f8=0x1000, f9=0x100, f10=0)
+        s.check('gates IRETD to V86', r(asm('iretd'), mem={0x80000 + 4 * i: v for i, v in enumerate((0x100, 0x1000, 0x23202, 0xFFF0, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000))} | {0x10100: F4}), vec=13, f1=0x6000, f2=0x5000, f3=0x4000, f4=0x3000, f5=0x2000, f6=0xFFF0, f7=0x33202, f8=0x1000, f9=0x100, f10=0)
+        s.check('gates IRETD to V86, the upper half of EIP is dropped', r(asm('iretd'), mem={0x80000 + 4 * i: v for i, v in enumerate((0xC0000100, 0x1000, 0x23202, 0xFFF0, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000))} | {0x10100: F4}), vec=13, f5=0x2000, f6=0xFFF0, f7=0x33202, f8=0x1000, f9=0x100, f10=0)
         s.check('gates RETF 4 with 16 bits to ring 3, stack with B = 0', r(asm('o16 retf 4'), gdt={9: dsc(2), 10: dsc(10)}, mem={0x80000: 0x00534000, 0x80004: 0, 0x80008: 0x004B9000, 0x4000: b'\xCD\x30', 0x10800: F4}, idt={0x30: gate(0x10, 0x10800, 14)}), eip=0x10800, f1=0x4B, f2=0x89004, f4=0x53, f5=0x4002)
 
     def strings(s):
@@ -218,16 +218,35 @@ class Suite:
         for o, k in O:
             for a in ((0x1000 - k, 0x1000 - (k + 1) // 2) if k > 1 else (0xFFF,)):
                 if a == 0x1000 - k and k > 16: continue
-                for p in ({0x30: 5, 0x31: 5}, {0x30: 6, 0x31: 6}) + (({0x31: 5}, {0x31: 6}) if a != 0x1000 - k else ()):
+                for p in ({0x30: 5, 0x31: 5}, {0x30: 6, 0x31: 6}, {0x30: 3, 0x31: 3}) + (({0x31: 5}, {0x31: 6}, {0x30: 5, 0x31: 6}) if a != 0x1000 - k else ()):                  # (5: read-only, 6: absent, 3: for the system only)
                     for cf in (0, 1):
                         i += 1
                         if not s.a.full and i % 12: continue
                         A = D + a; fl = 0x3002 | (0x811 if cf else 0x40); c = o.replace('X', f'0x{A:x}'); f87 = o[0] == 'f' and o[1] != 'n'; c = ('fninit\nfld1\nfldpi\n' if o[0] == 'f' else 'movd mm0, edx\n' if 'mm0' in o else '') + c
                         run = lambda p: s.t.run(asm(c), cpl=3, cr0=0x80010011, cr3=PD, fl=fl, mem=pages(p) | {SYS + 0x3000: H, SYS + 0x3F00: 0, SYS + 0x3F04: 0, D + 0xFC0: data}, regs=dict(eax=0x12345678, ecx=3, edx=0x9ABCDEF1, ebx=0x55667788, edi=A, esi=D + 0xFD0, ebp=7), idt={14: gate}, chk=[D + 0xFC0 + i for i in range(128)] + [SYS + 0x3F00, SYS + 0x3F04])
-                        x, y = run({}), run(p); s.n += 1; e = [] if x['ok'] and y['ok'] and y['vec'] == 13 else ['no clean end']; e += [f'{r} {y[r]:x} want {x[r]:x}' for r in GPR if x[r] != y[r]] + [f'frame {[hex(v) for v in y["frame"][-6:]]} want {[hex(v) for v in x["frame"][-6:]]}'] * (tuple(v & ~0x10000 for v in x['frame'][-6:]) != tuple(v & ~0x10000 for v in y['frame'][-6:])) + ['memory'] * (x['mem'][:128] != y['mem'][:128])
-                        if 'push' not in o: e += ['no page fault'] * (not y['mem'][128]); w = 6 | p[0x31] & 1; s.report(f'restart code {o!r} at {A:x}, pages {p}', [f'{y["mem"][129]} want {w}'] * ('movs' not in o and y['mem'][129] != w))      # (MOVS may stop at its source, PUSH only reads here)
+                        x, y = run({}), run(p); s.n += 1; e = [] if x['ok'] and y['ok'] and y['vec'] == 13 else ['no clean end']; e += [f'{r} {y[r]:x} want {x[r]:x}' for r in GPR if x[r] != y[r]] + [f'frame {[hex(v) for v in y["frame"][-6:]]} want {[hex(v) for v in x["frame"][-6:]]}'] * (x['frame'][-6:] != y['frame'][-6:]) + ['memory'] * (x['mem'][:128] != y['mem'][:128])
+                        if 'push' not in o: e += ['no page fault'] * (not y['mem'][128]); w = 6 | p.get(0x30, p[0x31]) & 1; g = y['mem'][129]; s.report(f'restart code {o!r} at {A:x}, pages {p}', [f'{g} want {w}'] * ('movs' not in o and g != w))      # (MOVS may stop at its source, PUSH only reads here)
                         s.report(f'restart {o!r} at {A:x}, pages {p}, CF={cf}', e)
 
+
+    def rf(s):
+        r = s.t.run; g = SYS >> 16 << 48 | 0xEE00 << 32 | 0x10 << 16 | 0x830; hs = SYS + 0x801
+        for n, c, v in (('UD2', '0f0b', 6), ('CLI', 'fa', 13), ('MOV EAX, CR0', '0f20c0', 13), ('DIV', 'f7f1', 0), ('a write to an absent page', 'a300000090', 14)):                      # a fault: RF = 1 in the frame; TF and the others as they were
+            for fl in (0x297, 0x3246): s.check(f'rf {n}, flags {fl:x}', r(bytes.fromhex(c), cpl=3, fl=fl if n != 'CLI' else fl & ~0x3000, cr0=0x80010011, cr3=0x2100000, mem=s.flat()), vec=v, f3=fl & (~0x3000 if n == 'CLI' else ~0) | 0x10000)
+        s.check('rf INT 30h', r(b'\xCD\x30', cpl=3, fl=0x297, idt={0x30: g}), f3=0x297, f5=0x10002); s.check('rf INT3', r(b'\xCC', cpl=3, fl=0x297, idt={3: g}), f3=0x297, f5=0x10001)
+        s.check('rf single step', r(asm('pushfd\nor dword [esp], 0x100\npopfd\nnop\nnop'), cpl=3, fl=0x216), vec=1, f3=0x316, f5=0x1000A)
+        for v in (0x202, 0x10202):
+            for c, w in (('90cd30', 0x10103), ('cd30', 0x10102)): s.check(f'rf IRETD with flags {v:x}, {c}', r(b'\xCF', idt={0x30: g}, mem={0x80000: 0x10100, 0x80004: 0x23, 0x80008: v, 0x8000C: 0x7C000, 0x80010: 0x33, 0x10100: bytes.fromhex(c)}), f3=0x202, f5=w)
+        for n in ('fnstenv', 'fstenv', 'o16 fnstenv'):                                                                                    # the old control word is stored, then every exception is masked; not when the last word cannot be stored
+            for cw in (0x37F, 0x37B, 0x740):
+                for gap in ('', 'nop\nnop\n', 'fld1\nfstp st0\n'):
+                    o = r(asm(f'fninit\nmov word [0x30000], {cw}\nfldcw [0x30000]\n{n} [0x30020]\n{gap}fnstcw [0x30060]\n{"o16 " if "16" in n else ""}fldenv [0x30020]\nfnstcw [0x30064]'), chk=[0x30020, 0x30021, 0x30060, 0x30061, 0x30064, 0x30065]); o['cw'] = o['mem'].hex(); le = lambda x: struct.pack('<H', x).hex(); s.check(f'rf {n} {cw:x} {gap!r}', o, cw=le(cw) + le(cw | 0x3F) + le(cw))
+        H = asm('mov ax, 0x18\nmov ds, ax\nfnstcw [0x30070]\nhlt', org=SYS + 0x3000); G14 = (SYS + 0x3000 >> 16) << 48 | 0x8E00 << 32 | 0x10 << 16 | SYS + 0x3000 & 0xFFFF
+        for a in (0x30FE4, 0x30FE8, 0x30FFE): o = r(asm(f'fninit\nmov word [0x30000], 0x340\nfldcw [0x30000]\nfnstenv [{a}]\nnop'), cr0=0x80010011, cr3=0x2100000, mem=s.flat() | {0x2101000 + 4 * 0x31: 0x31006, SYS + 0x3000: H}, idt={14: G14}, chk=[0x30070, 0x30071]); o['cw'] = o['mem'].hex(); s.check(f'rf FNSTENV at {a:x}, the next page is absent', o, vec=14 if a > 0x30FE4 else None, cw='4003' if a > 0x30FE4 else '0000')
+        o = r(asm('fninit\nfld1\nmov word [0x30000], 0x340\nfldcw [0x30000]\nfnsave [0x30020]\nfnstcw [0x30000]'), chk=[0x30000, 0x30001]); o['cw'] = o['mem'].hex(); s.check('rf FNSAVE', o, cw='7f03')
+
+    def flat(s):
+        PD, PT = 0x2100000, 0x2101000; return {PD: PT | 7, PD + 32: PT + 0x1007, **{PT + 4 * i: i << 12 | 7 for i in range(0x90)}, **{PT + 0x1000 + 4 * i: 0x2000 + i << 12 | 7 for i in range(0x110)}}
 
     def limits(s):
         r = s.t.run; s.check('limits CR0 NW = 1, CD = 0', r(asm('mov eax, 0x20000011\nmov cr0, eax')), vec=13); s.check('limits CR4 bit 31', r(asm('mov eax, 0x80000000\nmov cr4, eax')), vec=13)
@@ -280,7 +299,7 @@ class Suite:
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument('--tb', default=ROOT + '/sim/tb_k62'); ap.add_argument('--only', default=''); ap.add_argument('--full', action='store_true'); ap.add_argument('--open', action='store_true'); a = ap.parse_args(); s = Suite(a)
-    for g in ('lock', 'length', 'tasks', 'gates', 'strings', 'stack', 'flags', 'priv', 'debug', 'x87', 'smc', 'ud', 'restart', 'limits', 'alias'):
+    for g in ('lock', 'length', 'tasks', 'gates', 'strings', 'stack', 'flags', 'priv', 'debug', 'x87', 'smc', 'ud', 'restart', 'rf', 'limits', 'alias'):
         if not a.only or re.search(a.only, g): n, b = s.n, s.bad; getattr(s, g)(); print(f'{g}: {s.n - n} cases, {s.bad - b} wrong', flush=True)
     for k, L in s.opened.items(): print(f'open defect ({len(L)} cases): {OPEN[k]}')
     print(f'=== system side of the instruction set: {s.n - s.bad - sum(map(len, s.opened.values()))}/{s.n} right, {sum(map(len, s.opened.values()))} open ==='); sys.exit(s.bad != 0)

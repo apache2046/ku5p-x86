@@ -24,6 +24,17 @@ REPAIRS = {'int_alu': [
               u[0].fp_dst_en    = 1'b1; u[0].fp_dst_st  = op[4] ? rm : reg_f; u[0].fp_pop = 2'd3;
               u_cnt             = 3'd1;
             end else if ((op == 8'h6E) || (op == 8'h6F)) begin // MOVD mm, r/m32 / MOVQ mm, m64
+''', 1),
+    # the load of an instruction that writes the same place says so
+    ('''      if (!SIMPLE_ONLY && pre_v) begin
+        for (int i = 6; i > 0; i--) u[i] = u[i-1];
+''', '''      // The same place is written behind the load: when the page is not in the TLB, the walk is that of a write (error code, right to write, D bit)
+      if (is_0f ? ((op inside {8'hA4, 8'hA5, 8'hAB, 8'hAC, 8'hAD, 8'hB0, 8'hB1, 8'hB3, 8'hBB, 8'hC0, 8'hC1}) || ((op == 8'hBA) && (reg_f >= 3'd5)))
+                : (((op < 8'h38) && (op[2:1] == 2'b00)) || ((op[7:2] == 6'b100000) && (reg_f != 3'd7)) || (op[7:1] == 7'h43) || (op[7:1] == 7'h60) || (op[7:2] == 6'b110100) ||
+                   ((op[7:1] == 7'h7B) && (reg_f[2:1] == 2'b01)) || ((op[7:1] == 7'h7F) && (reg_f[2:1] == 2'b00))))
+        for (int i = 0; i < (SIMPLE_ONLY ? 2 : 7); i++) if (u[i].op == UOP_LD) u[i].cc[3] = 1'b1;
+      if (!SIMPLE_ONLY && pre_v) begin
+        for (int i = 6; i > 0; i--) u[i] = u[i-1];
 ''', 1)]}
 FILE = {'int_alu': 'rtl/int_alu.sv', 'uop_dec': 'rtl/x86_uop_dec.sv', 'x87_expand': 'rtl/x87_expand.sv', 'x87_rem': 'rtl/x87_fpu.sv'}
 CPP = '''#include "Vtop.h"

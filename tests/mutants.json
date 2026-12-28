@@ -3625,8 +3625,8 @@
   "edits": [
    [
     "soc/vendor/zsst/fbi/sst1_fbi.sv",
-    "fill_row_end = {fill_group, 3'd7} + 12'd1 >= {1'b0, fill_right};",
-    "fill_row_end = {fill_group, 3'd7} + 12'd9 >= {1'b0, fill_right};"
+    "(fill_twice ? 12'd16 : 12'd8) >= {1'b0, fill_right};",
+    "(fill_twice ? 12'd24 : 12'd16) >= {1'b0, fill_right};"
    ]
   ]
  },
@@ -3685,7 +3685,7 @@
   "edits": [
    [
     "soc/voodoo/voodoo_mem.sv",
-    "assign g_be    = q_a[4] ? {q_be, 16'd0} : {16'd0, q_be};",
+    "assign g_be    = {(q_a[4] || q_tw) ? q_be : 16'd0, q_a[4] ? 16'd0 : q_be};",
     "assign g_be    = {16'd0, q_be};"
    ]
   ]
@@ -4152,8 +4152,8 @@
   "edits": [
    [
     "soc/ku5p_ddr4_bridge.sv",
-    "(k_late || (!g_valid && (soc_rst_ui_sync[1] ||",
-    "(k_late || ((soc_rst_ui_sync[1] ||"
+    "(!g_valid && (soc_rst_ui_sync[1] || !(vq_valid || vw_valid",
+    "((soc_rst_ui_sync[1] || !(vq_valid || vw_valid"
    ]
   ]
  },
@@ -4169,6 +4169,276 @@
     "tools/ku5_server.py",
     "                s.whose(time.monotonic()); return\n",
     "                s.next = t\n"
+   ]
+  ]
+ },
+ {
+  "name": "reads_starve_when_the_memory_is_slow",
+  "bug": "first version of the limit for waiting writes (49987f6): with a memory that is slow for a while the store, the Voodoo and the writes were late in turn, and no read was served",
+  "fixed": "this commit",
+  "tests": [
+   "vid-port"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_ddr4_bridge.sv",
+    "wire       r_first = r_turn && r_ok_q;",
+    "wire       r_first = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "fnstenv_does_not_mask",
+  "bug": "to vd15: FNSTENV left the masks of the exceptions as they were",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "wb_fpcw_data <= arch_fpcw | 16'h003F;",
+    "wb_fpcw_data <= arch_fpcw;"
+   ]
+  ]
+ },
+ {
+  "name": "frame_of_a_fault_without_rf",
+  "bug": "to vd15: EFLAGS in the frame of a fault had RF = 0",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "cur_eflags | {15'd0, in_fault_q && (vec_num_q != {3'd0, EXC_DB}), 16'd0};",
+    "cur_eflags;"
+   ]
+  ]
+ },
+ {
+  "name": "read_and_write_walks_as_a_read",
+  "bug": "to vd15: an instruction that reads and writes an absent page reported a read, and walked a clean page twice (41 clocks)",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "rob_mmu_wr[eff_exc_rob] || rob_mmu_rmw[eff_exc_rob];",
+    "rob_mmu_wr[eff_exc_rob];"
+   ]
+  ]
+ },
+ {
+  "name": "jump_over_an_instruction_always_two",
+  "bug": "to 49987f6: the simulator's count: a jump that was taken over one instruction counted as two",
+  "fixed": "this commit",
+  "tests": [
+   "test_w51_sti_tsc_count"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "is_fused: re.is_fused && !ham_skip_q[ridx],",
+    "is_fused: re.is_fused,"
+   ]
+  ]
+ },
+ {
+  "name": "written_sector_sent_from_its_place",
+  "bug": "to vd15: a sector that waited for the host was read from its place when it was sent: written again meanwhile, it went out with the newer contents under the older number. After a loss of power the host had a disk that never was",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "(job == J_SEND) ? log_line(send_q, ln[3:0]) : {c_line[25:4], ln[3:0]};",
+    "(job == J_SEND) ? {(mod7(c_lba[27:19]) + 3'd1), c_lba[18:0], ln[3:0]} : {c_line[25:4], ln[3:0]};"
+   ]
+  ]
+ },
+ {
+  "name": "log_slot_of_the_write_before",
+  "bug": "planted: a written sector goes into the slot of the number before",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "ln[4] ? log_line(q_head, ln[3:0])",
+    "ln[4] ? log_line(q_head - 16'd1, ln[3:0])"
+   ]
+  ]
+ },
+ {
+  "name": "write_counted_before_its_copy",
+  "bug": "planted: the number is given out when the sector is in its place, before the copy for the host is made",
+  "fixed": "this commit",
+  "tests": [
+   "link"
+  ],
+  "edits": [
+   [
+    "soc/net/ku5_store.sv",
+    "if (ln[3:0] == 4'd15 && (ln[4] || keep)) begin",
+    "if (ln[3:0] == 4'd15) begin"
+   ]
+  ]
+ },
+ {
+  "name": "server_takes_every_repeat_for_a_new_start",
+  "bug": "planted: a write that is sent again puts the server back to the first number that waits",
+  "fixed": "this commit",
+  "tests": [
+   "ut5_server"
+  ],
+  "edits": [
+   [
+    "tools/ku5_server.py",
+    "if ty == WRITE and c16(seq - s.next) < 0 and s.past.get(seq & 255) != (seq, lba, d[16:528]): s.next = t",
+    "if ty == WRITE and c16(seq - s.next) < 0: s.next = t"
+   ]
+  ]
+ },
+ {
+  "name": "vd_fast_fill_of_nothing",
+  "bug": "zSST, to vd15: a fast fill whose rectangle has no row (Glide makes 480,480 of a window below the picture) wrote one row, in the next buffer",
+  "fixed": "this commit",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "if (fill_y >= fill_high || fill_left >= fill_right) begin",
+    "if ((fill_y >= fill_high && fill_y != 11'd480) || fill_left >= fill_right) begin"
+   ]
+  ]
+ },
+ {
+  "name": "vd_fast_fill_without_columns",
+  "bug": "planted: fast fill: a rectangle without columns is counted",
+  "fixed": "this commit",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "if (fill_y >= fill_high || fill_left >= fill_right) begin",
+    "if (fill_y >= fill_high) begin"
+   ]
+  ]
+ },
+ {
+  "name": "vd_fast_fill_row_flag_stays",
+  "bug": "planted: fast fill: the flag of the row stays set behind a fill, the next one begins with the old row",
+  "fixed": "this commit",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "                            fill_row_ready <= 1'b0;\n                            state <= ST_WRITE_DRAIN;",
+    "                            state <= ST_WRITE_DRAIN;"
+   ]
+  ]
+ },
+ {
+  "name": "vd_fast_fill_beyond_the_right_edge",
+  "bug": "planted: fast fill: a whole line is written although the rectangle ends in it",
+  "fixed": "this commit",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "fill_twice = !fill_address[4] && &fill_lanes && {fill_group, 3'd0} + 12'd16 <= {1'b0, fill_right};",
+    "fill_twice = !fill_address[4] && &fill_lanes;"
+   ]
+  ]
+ },
+ {
+  "name": "vd_fast_fill_line_from_its_middle",
+  "bug": "planted: fast fill: a write of two halves that begins with the upper one",
+  "fixed": "this commit",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "fill_twice = !fill_address[4] && &fill_lanes",
+    "fill_twice = &fill_lanes"
+   ]
+  ]
+ },
+ {
+  "name": "vd_mem_second_half_not_written",
+  "bug": "planted: the memory path of the Voodoo forgets the second half of a write of a whole line",
+  "fixed": "this commit",
+  "tests": [
+   "voodoo_card"
+  ],
+  "edits": [
+   [
+    "soc/voodoo/voodoo_mem.sv",
+    "assign g_be    = {(q_a[4] || q_tw) ? q_be : 16'd0,",
+    "assign g_be    = {q_a[4] ? q_be : 16'd0,"
+   ]
+  ]
+ },
+ {
+  "name": "com1_line_status_always_empty",
+  "bug": "v6.4 to vd15: the line status register of COM1 said \"room\" and \"all sent\" always: what did not fit into the 64 places of the serial line was lost although the program had asked",
+  "fixed": "this commit",
+  "tests": [
+   "test_pc_chipset_std"
+  ],
+  "edits": [
+   [
+    "soc/pc_soc_top.sv",
+    "com1_rdata_c = {1'b0, !(dbg_char_busy || dbg_char_full || dbg_char_we), !dbg_char_full, 5'd0};",
+    "com1_rdata_c = 8'h60;"
+   ]
+  ]
+ },
+ {
+  "name": "com1_line_never_full",
+  "bug": "planted: the queue of the serial line does not say when it is full",
+  "fixed": "this commit",
+  "tests": [
+   "console_uart"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_pc_top.sv",
+    "    full <= 6'(wr_q - rd_q) >= 6'd60;\n",
+    "    full <= 1'b0;\n"
+   ]
+  ]
+ },
+ {
+  "name": "com1_divider_not_changed_with_the_clock",
+  "bug": "to vd15: the baud rate followed the clock of the synthesis, not the one chosen after routing (1.46 % too fast at 166.7 MHz)",
+  "fixed": "this commit",
+  "tests": [
+   "console_uart"
+  ],
+  "edits": [
+   [
+    "fpga/soc_clock.tcl",
+    "  set_konst u_k_uart 12 [expr {($rate + 57600) / 115200}]\n",
+    ""
    ]
   ]
  }

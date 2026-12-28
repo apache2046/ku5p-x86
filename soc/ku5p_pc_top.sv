@@ -431,7 +431,7 @@ module ku5p_pc_top #(
   logic [191:0] in_d;
   logic [31:0]  hid_state;
   logic [24:0]  cur_pos;
-  logic         dbg_char_we;
+  logic         dbg_char_we, dbg_char_full, dbg_char_busy;
   logic [7:0]   dbg_char_data;
   logic [7:0]   udp_rx_ok_cnt, udp_tx_cnt, udp_retry_cnt, udp_crc_err_cnt, udp_bad_seq_cnt;
 
@@ -659,6 +659,8 @@ module ku5p_pc_top #(
     .bm_q, .bm_we, .bm_d,
     .dbg_char_we            (dbg_char_we),
     .dbg_char_data          (dbg_char_data),
+    .dbg_char_full          (dbg_char_full),
+    .dbg_char_busy          (dbg_char_busy),
     .dbg_post_code          (dbg_post_code),
     .dbg_post_we            (),
     .dbg_cpu_halted         (dbg_cpu_halted),
@@ -740,50 +742,9 @@ module ku5p_pc_top #(
   // ==========================================================================
   // 9. UART, Output Only: Console of the PC
   // ==========================================================================
-  localparam int UART_DIV = SOC_CLK_RATE / 115200;
-  logic [7:0]  utx_fifo [0:63];
-  logic [5:0]  utx_wr_q, utx_rd_q;
-  logic [15:0] utx_cnt_q;
-  logic [3:0]  utx_bit_q;
-  logic [9:0]  utx_shf_q;
-  logic        utx_busy_q;
-
-  wire [5:0] utx_wr_next = utx_wr_q + 6'd1;
-  always_ff @(posedge clk_soc) begin
-    if (soc_rst) begin
-      utx_wr_q   <= 6'd0;
-      utx_rd_q   <= 6'd0;
-      utx_cnt_q  <= 16'd0;
-      utx_bit_q  <= 4'd0;
-      utx_shf_q  <= 10'h3FF;
-      utx_busy_q <= 1'b0;
-    end else begin
-      if (dbg_char_we && (utx_wr_next != utx_rd_q)) begin
-        utx_fifo[utx_wr_q] <= dbg_char_data;
-        utx_wr_q           <= utx_wr_next;
-      end
-      if (!utx_busy_q) begin
-        if (utx_rd_q != utx_wr_q) begin
-          utx_shf_q  <= {1'b1, utx_fifo[utx_rd_q], 1'b0};
-          utx_rd_q   <= utx_rd_q + 6'd1;
-          utx_bit_q  <= 4'd0;
-          utx_cnt_q  <= 16'(UART_DIV - 1);
-          utx_busy_q <= 1'b1;
-        end
-      end else if (utx_cnt_q != 16'd0) begin
-        utx_cnt_q <= utx_cnt_q - 16'd1;
-      end else begin
-        utx_shf_q <= {1'b1, utx_shf_q[9:1]};
-        if (utx_bit_q == 4'd9) begin
-          utx_busy_q <= 1'b0;
-        end else begin
-          utx_bit_q <= utx_bit_q + 4'd1;
-          utx_cnt_q <= 16'(UART_DIV - 1);
-        end
-      end
-    end
-  end
-  assign uart_txd = utx_busy_q ? utx_shf_q[0] : 1'b1;
+  wire [11:0] k_uart;
+  konst #(12, 12'((SOC_CLK_RATE + 57_600) / 115_200)) u_k_uart (.clk(clk_soc), .q(k_uart));
+  console_uart u_uart (.clk(clk_soc), .rst(soc_rst), .bit_clocks(k_uart), .we(dbg_char_we), .data(dbg_char_data), .full(dbg_char_full), .busy(dbg_char_busy), .txd(uart_txd));
 
   // ==========================================================================
   // 10. LEDs and Fan (25 kHz, 30 %)
@@ -1168,5 +1129,38 @@ module ku5p_pc_top #(
         end
       end
     end
+  end
+endmodule
+
+// ============================================================================
+// console_uart: 64 characters wait for the serial line (8N1, output only). It sends whether anybody listens or not, so full never lasts longer than a character.
+// Port E9h does not ask and loses what does not fit; COM1 has full and busy in its line status register (3FDh)
+// ============================================================================
+module console_uart (
+  input  logic        clk, rst,
+  input  logic [11:0] bit_clocks,
+  input  logic        we, input logic [7:0] data,
+  output logic        full, busy, txd                    // full: three places are left
+);
+  logic [7:0]  fifo [0:63];
+  logic [5:0]  wr_q, rd_q;
+  logic [11:0] cnt_q;
+  logic [3:0]  bit_q;
+  logic [9:0]  shf_q;
+  logic        send_q;
+  wire  [5:0]  wr_next = wr_q + 6'd1;
+  assign txd = send_q ? shf_q[0] : 1'b1;
+  always_ff @(posedge clk) begin
+    full <= 6'(wr_q - rd_q) >= 6'd60;
+    busy <= send_q || (wr_q != rd_q) || we;
+    if (we && (wr_next != rd_q)) begin fifo[wr_q] <= data; wr_q <= wr_next; end
+    if (!send_q) begin
+      if (rd_q != wr_q) begin shf_q <= {1'b1, fifo[rd_q], 1'b0}; rd_q <= rd_q + 6'd1; bit_q <= 4'd0; cnt_q <= bit_clocks; send_q <= 1'b1; end
+    end else if (cnt_q > 12'd1) cnt_q <= cnt_q - 12'd1;
+    else begin
+      shf_q <= {1'b1, shf_q[9:1]}; bit_q <= bit_q + 4'd1; cnt_q <= bit_clocks;
+      if (bit_q == 4'd9) send_q <= 1'b0;
+    end
+    if (rst) begin wr_q <= '0; rd_q <= '0; cnt_q <= '0; bit_q <= '0; shf_q <= '1; send_q <= 1'b0; full <= 1'b0; busy <= 1'b0; end
   end
 endmodule

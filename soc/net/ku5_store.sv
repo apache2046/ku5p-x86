@@ -10,6 +10,8 @@
 //              in lets the controller's request look again.
 //   Write      into the memory and into the queue of sectors to send (2^QB numbers): the PC goes on at once. The queue is sent in order, up to
 //              WINDOW sectors on the way, and again from the first one without an acknowledgement after RETRY clocks.
+//              The queue has its own copy of the 512 bytes (the log, 224 .. 232 MB): a number always means the same contents, however late or often it is sent.
+//              So what the host has is at any moment the disk as it was after one of the guest's writes, also when the guest writes a sector again meanwhile.
 //   Pieces     of 1 KB from the host never replace a sector that is here: what the guest has written is newer.
 //   Place      taken by other 64 KB: only when the queue is empty (so the host has everything); pieces the host read before that time are refused
 //              afterwards (they carry the number of writes the host had when it read them).
@@ -64,7 +66,7 @@ module ku5_store #(
   output logic [31:0]  n_rd, n_wr, n_miss, n_piece, n_drop, n_wait, n_again          // (n_piece: all that came, so the host knows how many are on their way)
 );
   // --------------------------------------------------------------------------
-  // Where a sector is: 256 MB parts 1..7 of the DDR4 (part number of the disk modulo 7), the table at 240 MB
+  // Where a sector is: 256 MB parts 1..7 of the DDR4 (part number of the disk modulo 7), the table at 240 MB, the log of the writes at 224 MB
   // --------------------------------------------------------------------------
   function automatic logic [2:0] mod7(input logic [8:0] u);
     logic [4:0] a; logic [3:0] b; logic [2:0] c;
@@ -77,6 +79,7 @@ module ku5_store #(
   localparam int CDS    = 1024;                      // places only for the CD-ROM drive (keep)
   localparam logic [14:0] NIL = 15'(PLACES + CDS);   // a row that is never used: zeros
   function automatic logic [25:0] table_line(input logic [14:0] s); return {3'b000, 4'b1111, 4'b0000, s}; endfunction
+  function automatic logic [25:0] log_line(input logic [15:0] n, input logic [3:0] l); return {3'b000, 4'b1110, 1'b0, 14'(n[QB-1:0]), l}; endfunction      // write number n
   typedef struct packed { logic [15:0] med; logic used; logic [20:0] no; logic [127:0] here; } row_t;
 
   typedef enum logic [4:0] { S_START, S_CLEAR, S_IDLE, S_RX, S_PLACE, S_ROW, S_ROWW, S_CMP, S_DO, S_WR, S_PIECE, S_ROWS, S_RD, S_DQ, S_DQ2, S_END } st_t;
@@ -99,7 +102,7 @@ module ku5_store #(
   logic [1:0]  pv; logic [4:0] pl0, pl1;             // lines of the packet on their way out of its memory
 
   // --------------------------------------------------------------------------
-  // Queue of sectors to send: numbers count the writes, the lower QB bits are the place in the memory. 8 MB: what Windows writes in the background while the
+  // Queue of sectors to send: numbers count the writes, the lower QB bits are the place in this memory and in the log. 8 MB: what Windows writes in the background while the
   // host is away for a while. (When it is full the disk is busy; a BIOS or driver gives up after some seconds.)
   // --------------------------------------------------------------------------
   (* ram_style = "block" *) logic [27:0] dq [0:(1 << QB) - 1];
@@ -213,7 +216,7 @@ module ku5_store #(
 
       // ---- is the sector here? ----
       S_PLACE: begin
-        c_s <= (keep && c_lba[27]) ? {5'b11100, c_lba[16:7]} : {mod7(c_lba[27:19]), c_lba[18:7]}; c_med <= (job == J_IDE) ? b_med : rx_fl[15:0]; st <= (job == J_SEND) ? S_RD : S_ROW;
+        c_s <= (keep && c_lba[27]) ? {5'b11100, c_lba[16:7]} : {mod7(c_lba[27:19]), c_lba[18:7]}; c_med <= (job == J_IDE) ? b_med : rx_fl[15:0]; st <= S_ROW;
         if (keep && job == J_IDE && !c_lba[27] && c_lba[26:0] >= sectors[26:0]) begin zero <= 1'b1; asked <= 1'b0; st <= b_wr ? S_END : S_RD; end
       end
       S_ROW:
@@ -250,11 +253,11 @@ module ku5_store #(
         end
       end
 
-      // ---- a sector of the guest: memory, table, queue ----
+      // ---- a sector of the guest: memory, log, table, queue ----
       S_WR:
         if (kq_ok) begin
-          c_v <= 1'b1; c_wr <= 1'b1; c_a <= {c_line[25:4], ln[3:0]}; c_d <= wb_q; ln <= ln + 6'd1;
-          if (ln[3:0] == 4'd15) begin
+          c_v <= 1'b1; c_wr <= 1'b1; c_a <= ln[4] ? log_line(q_head, ln[3:0]) : {c_line[25:4], ln[3:0]}; c_d <= wb_q; ln <= ln + 6'd1;
+          if (ln[3:0] == 4'd15 && (ln[4] || keep)) begin
             row.here[c_lba[6:0]] <= 1'b1; dq_we <= !keep; n_wr <= n_wr + 32'd1; st <= (row_chg || !e_h0) ? S_ROWS : S_END;
           end
         end
@@ -274,7 +277,7 @@ module ku5_store #(
 
       // ---- 16 lines from the memory: to the controller, or into a packet ----
       S_RD: begin
-        if (kq_ok && !ln[4]) begin c_v <= 1'b1; c_wr <= 1'b0; c_a <= zero ? table_line(NIL) : (job == J_LOOK) ? {c_lba[25:4], ln[3:0]} : {c_line[25:4], ln[3:0]}; ln <= ln + 6'd1; end
+        if (kq_ok && !ln[4]) begin c_v <= 1'b1; c_wr <= 1'b0; c_a <= zero ? table_line(NIL) : (job == J_LOOK) ? {c_lba[25:4], ln[3:0]} : (job == J_SEND) ? log_line(send_q, ln[3:0]) : {c_line[25:4], ln[3:0]}; ln <= ln + 6'd1; end
         if (kd_valid) begin
           rn <= rn + 6'd1;
           if (rn[3:0] == 4'd15) begin
@@ -285,7 +288,7 @@ module ku5_store #(
         end
       end
       S_DQ:  st <= S_DQ2;                            // (dq_q has the number two clocks after send_q changed)
-      S_DQ2: begin c_lba <= dq_q; st <= S_PLACE; end
+      S_DQ2: begin c_lba <= dq_q; st <= S_RD; end
 
       S_END: begin
         if (job == J_IDE && b_req && !dead) b_ack <= 1'b1;

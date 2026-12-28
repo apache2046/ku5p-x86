@@ -201,7 +201,7 @@ module lsu (
     logic                 is_fp;
     logic [ROB_BITS-1:0]  rob_idx;
     width_t               width;
-    logic [3:0]           cc;       // int: cc[0]=sext; fp: cc[2:0]=format (0=f32, 1=f64, 2=i32, 3=i16, 4=i64, 5/6=MMX 64/32 bits)
+    logic [3:0]           cc;       // int: cc[0]=sext, cc[3]=written by the same instruction (not looked at here); fp: cc[2:0]=format (0=f32, 1=f64, 2=i32, 3=i16, 4=i64, 5/6=MMX 64/32 bits)
     logic [PRF_BITS-1:0]  prd;
     logic                 prd_en;
     logic [FPRF_BITS-1:0] fprd;

@@ -7,6 +7,8 @@
 //   tb_voodoo_bench mesh [n]                      n nets of triangles that cover a rectangle, drawn with addition: every pixel in it exactly once, none outside
 //   tb_voodoo_bench evict [n]                     n runs of small triangles in turns at places that push each other out of the read caches, blended and with depth: drawn without a pause the picture has to be
 //                                                the one of the same triangles drawn one by one
+//   tb_voodoo_bench clear [n]                     n fast fills (edges anywhere, nothing in them, from below, colour, depth or both, either buffer), each with a triangle directly behind it: all of the memory and the
+//                                                count of pixels, as the specification of the SST-1 has it (5.21, 5.23: left and low belong to it, right and high do not)
 //   tb_voodoo_bench random <seed> <n>             n random operations: states, triangles of all kinds, fills, writes of the frame buffer and of textures; only checksums (two versions must agree)
 //   tb_voodoo_bench trace <file.vdt> <textures> <out | -> [think] [frames]   a recorded command stream of a game (.build/lab/voodoo/trace): each frame <out>_<n>.ppm and .raw, checksums;
 //                                                think 0: the chip alone, idle between the frames; think > 0: the CPU needs that many clocks of the bus between two writes, the frames follow each other as in the game
@@ -249,11 +251,29 @@ static int evict(int runs) {
   }
   printf("%s: %d of %d runs of triangles that push each other out of the read caches wrong\n", bad ? "FAIL" : "PASS", bad, runs); return bad != 0;
 }
+static int clear(int n) {
+  int bad = 0, none = 0; uint64_t want_px = 0; for (uint32_t i = 0; i < SIZE; i++) mem[i] = rnd(); wr(0x120, 1); drain(); std::vector<uint8_t> m = mem; auto put = [&](uint32_t a, uint32_t v) { m[a] = v; m[a + 1] = v >> 8; };
+  for (int k = 0; k < n; k++) {
+    int e = k % 4 ? rnd() % 6 : 6 + k / 4 % 6, l = rnd() % 640, r = l + 1 + rnd() % (640 - l), a = rnd() % 480, b = a + 1 + rnd() % (rnd() % 3 ? 4 : 480 - a); if (b > 480) b = 480; if (rnd() % 3 == 0) { l &= ~7; r = (r + 7) & ~7; } if (rnd() % 5 == 0) l = 0, r = 640;
+    switch (e) { case 6: b = a; break; case 7: b = rnd() % (a + 1); break; case 8: a = b = 480; break; case 9: r = l; break; case 10: r = rnd() % (l + 1); break; case 11: a = b = 0; break; }               // Glide makes 480,480 of a window that is below the picture (grClipWindow)
+    uint32_t f = (rnd() % 4 ? rnd() % 3 + 1 : 3) << 9 | (rnd() % 2 ? 0x4000 : 0) | (rnd() % 3 ? 0 : 0x20000), c = rnd(), z = rnd() & 0xFFFF, fb = f & 0x4000 ? 0x96000 : 0; none += r <= l || b <= a; c &= 0xF8FCF8;
+    wr(0x110, f); wr(0x118, l << 16 | r); wr(0x11c, a << 16 | b); wr(0x130, z); wr(0x148, c); wr(0x124, 0);
+    for (int y = a; y < b; y++) for (int x = l; x < r; x++) { uint32_t o = ((f & 0x20000 ? 479 - y : y) * 640 + x) * 2; if (f & 0x200) put(fb + o, (c >> 19 & 31) << 11 | (c >> 10 & 63) << 5 | (c >> 3 & 31)); if (f & 0x400) put(0x12C000 + o, z); want_px++; }
+    // a small triangle over it, without a pause: what it writes comes later
+    int X = rnd() % 600, Y = rnd() % 460; wr(0x118, 640); wr(0x11c, 480); wr(0x110, 0x4200); wr(0x10c, 0); wr(0x104, 2); wr(0x148, 0x00FF00); wr(0x08, X * 16); wr(0x0c, Y * 16); wr(0x10, (X + 4) * 16); wr(0x14, Y * 16); wr(0x18, X * 16); wr(0x1c, (Y + 4) * 16); wr(0x80, 0);
+    for (int y = 0; y < 4; y++) for (int x = 0; x + y < 4; x++) if (2 * x + 2 * y + 2 < 8) { put(0x96000 + ((Y + y) * 640 + X + x) * 2, 0x07E0); want_px++; }
+    if (k % 8 && k + 1 < n) continue;                                               // (several without a pause)
+    drain(); if (m == mem) continue;
+    if (bad++ < 5) { uint32_t i = 0; while (m[i] == mem[i]) i++; uint32_t w = 0; for (uint32_t j = 0; j < SIZE; j++) w += m[j] != mem[j]; printf("fills to number %d (x %d..%d y %d..%d mode %05x): %u bytes wrong, the first in plane %u at x %u y %u\n", k, l, r, a, b, f, w, i / 0x96000, i % 0x96000 % 1280 / 2, i % 0x96000 / 1280); } m = mem;
+  }
+  uint32_t px = rd(0x15c); if (px != (want_px & 0xFFFFFF)) { bad++; printf("fbiPixelsOut %u, not %llu\n", px, (unsigned long long)(want_px & 0xFFFFFF)); }
+  printf("%s: %d fast fills, %d of them of nothing, %d groups wrong\n", bad ? "FAIL" : "PASS", n, none, bad); return bad != 0;
+}
 int main(int argc, char** argv) {
   struct End { ~End() { if (d) d->final(); if (hon) printf("every clock: %016llx (%llu clocks of the chip)\n", (unsigned long long)hv, (unsigned long long)n_g); } } end; if (getenv("VDRAND")) { Verilated::randReset(2); Verilated::randSeed(atoi(getenv("VDRAND"))); }
   static const char* va[] = {"tb", "+checks"}; Verilated::commandArgs(getenv("VDCHECKS") ? 2 : 1, va);
   std::string m = argc > 1 ? argv[1] : "", F = argc > 5 ? argv[5] : "tz"; if (m == "") { printf("see the head of tb_voodoo_bench.cpp\n"); return 2; } begin();
-  if (m == "order") return order(); if (m == "mesh") return mesh(argc > 2 ? atoi(argv[2]) : 40); if (m == "evict") return evict(argc > 2 ? atoi(argv[2]) : 200);
+  if (m == "order") return order(); if (m == "clear") return clear(argc > 2 ? atoi(argv[2]) : 600); if (m == "mesh") return mesh(argc > 2 ? atoi(argv[2]) : 40); if (m == "evict") return evict(argc > 2 ? atoi(argv[2]) : 200);
   if (m == "fill") { wr(0x110, 0x600 | 0x4000); wr(0x130, 0x1234); wr(0x148, 0x00FF00); S = Stat(); wr(0x124, 0); drain(); report("fast fill"); }
   else if (m == "quad") { scene(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), F); drain(); char n[80]; snprintf(n, 80, "quads %sx%s, %s of them, %s", argv[2], argv[3], argv[4], F.c_str()); report(n); if (argc > 6) ppm(argv[6], 0x96000, 640, 480, 1280); }
   else if (m == "trace") { trace(argv[2], argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 0, argc > 6 ? atoi(argv[6]) : 99); return 0; }

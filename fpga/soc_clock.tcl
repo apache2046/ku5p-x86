@@ -20,6 +20,7 @@ proc set_soc_clock {div} {
   set_property CLKOUT0_DIVIDE_F $div [get_cells u_soc_mmcm]
   set n [set_konst u_k_rate 28 $rate]
   set_konst u_k_mhz 16 [expr {$rate / 100000}]
+  set_konst u_k_uart 12 [expr {($rate + 57600) / 115200}]
   foreach {k mhz w} {u_k_et0 25.175 32 u_k_et1 28.322 32 u_k_ref 14.31818 38} { set_konst $k $w [expr {entier(floor($mhz * 1.0e6 / $f * 4294967296.0 + 0.5))}] }
   puts [format ">>> [clock format [clock seconds]] SoC clock 1500 MHz / %s = %d Hz (%d copies of the rate), period %s" $div $rate $n [get_property PERIOD [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT0]]]]
 }

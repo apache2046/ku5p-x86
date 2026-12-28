@@ -1085,7 +1085,7 @@ module ooo_backend #(
   logic [15:0] exm_st_sbase_hi_p1_q;
   logic [31:0] exm_st_sbase_p3_q;
   // Faults and TLB misses found by the address units, one clock later (rare; keeps them out of the path to rob_done_v)
-  logic                agu_ld_exc_v_q, agu_ld_exc_tlb_q, agu_ld_exc_cross_q;
+  logic                agu_ld_exc_v_q, agu_ld_exc_tlb_q, agu_ld_exc_cross_q, agu_ld_exc_rmw_q;
   logic [ROB_BITS-1:0] agu_ld_exc_rob_q;
   logic [1:0]          agu_ld_exc_code_q;
   logic [31:0]         agu_ld_exc_va_q;
@@ -1411,6 +1411,7 @@ module ooo_backend #(
   logic                 smc_inval_pend_q;
   logic                 smc_hot_q;
   logic                 mid_insn_q;
+  logic [ROB_SIZE-1:0]  ham_skip_q;
   // A device read cannot be taken back: once it has left for the bus its instruction counts as begun and retires before an interrupt is taken
   // or changed code is fetched again; otherwise the instruction would start again and read the device twice.
   // A REP INS / OUTS that the system unit has sent back counts as begun, too (from the clock of its flush, rio_1x_q): it does its element, or the fault is
@@ -1466,7 +1467,7 @@ module ooo_backend #(
   // Addresses of TLB misses, one RAM for loads and one for stores
   (* ram_style = "distributed" *) logic [31:0] rob_mmu_ld_va [0:ROB_SIZE-1];
   (* ram_style = "distributed" *) logic [31:0] rob_mmu_st_va [0:ROB_SIZE-1];
-  logic [ROB_SIZE-1:0] rob_mmu_wr, rob_mmu_cross;
+  logic [ROB_SIZE-1:0] rob_mmu_wr, rob_mmu_cross, rob_mmu_rmw;   // (rmw: a load whose place is written by the same instruction)
   logic        mmu_dw_req_q, mmu_dw_wr_q, mmu_dw_cross_q;
   logic [31:0] mmu_dw_vaddr_q;
   logic [31:0] sys_u_req_pf_cr2_q;
@@ -4066,6 +4067,7 @@ module ooo_backend #(
       scan_exc_rob_q     <= '0;
       rob_mmu_wr         <= '0;
       rob_mmu_cross      <= '0;
+      rob_mmu_rmw        <= '0;
       mmu_dw_req_q       <= 1'b0;
       mmu_dw_wr_q        <= 1'b0;
       mmu_dw_cross_q     <= 1'b0;
@@ -4175,7 +4177,7 @@ module ooo_backend #(
       exm_ld_imm_p16_q <= 32'd0; exm_st_imm_p3_q <= 32'd0;
       exm_ld_sbase_q   <= 32'd0; exm_ld_sbase_hi_p1_q <= 16'd0; exm_ld_sbase_p16_q <= 32'd0;
       exm_st_sbase_q   <= 32'd0; exm_st_sbase_hi_p1_q <= 16'd0; exm_st_sbase_p3_q  <= 32'd0;
-      agu_ld_exc_v_q   <= 1'b0;  agu_ld_exc_tlb_q <= 1'b0; agu_ld_exc_cross_q <= 1'b0;
+      agu_ld_exc_v_q   <= 1'b0;  agu_ld_exc_tlb_q <= 1'b0; agu_ld_exc_cross_q <= 1'b0; agu_ld_exc_rmw_q <= 1'b0;
       agu_ld_exc_rob_q <= '0;    agu_ld_exc_code_q <= 2'd0; agu_ld_exc_va_q <= 32'd0;
       agu_st_exc_v_q   <= 1'b0;  agu_st_exc_is_exc_q <= 1'b0; agu_st_exc_tlb_q <= 1'b0;
       agu_st_exc_cross_q <= 1'b0; agu_st_exc_rob_q <= '0; agu_st_exc_code_q <= 2'd0; agu_st_exc_va_q <= 32'd0;
@@ -4553,6 +4555,7 @@ module ooo_backend #(
         agu_ld_exc_rob_q   <= spk ? spec_ld_q.u.rob_idx : exm_ld_q.u.rob_idx;
         agu_ld_exc_tlb_q   <= spk || agu_ld_tlb_miss;
         agu_ld_exc_cross_q <= !spk && agu_ld_cross;
+        agu_ld_exc_rmw_q   <= spk ? (spec_ld_q.u.op == UOP_LD) && spec_ld_q.u.cc[3] : (exm_ld_q.u.op == UOP_LD) && exm_ld_q.u.cc[3];
         agu_ld_exc_code_q  <= (!spk && agu_ld_fault) ? (exm_ld_is_ss_q ? 2'd1 : 2'd2) : 2'd3;
         agu_ld_exc_va_q    <= spk ? spec_ld_va_q        : agu_ld_lin_w;
 
@@ -4683,6 +4686,7 @@ module ooo_backend #(
         if (agu_ld_exc_tlb_q) begin
           rob_mmu_wr[agu_ld_exc_rob_q]    <= 1'b0;
           rob_mmu_cross[agu_ld_exc_rob_q] <= agu_ld_exc_cross_q;
+          rob_mmu_rmw[agu_ld_exc_rob_q]   <= agu_ld_exc_rmw_q;
         end
       end
       if (ex0_q.valid && br_res_c.valid && br_res_c.is_internal && br_res_c.taken &&
@@ -4699,6 +4703,7 @@ module ooo_backend #(
         if (agu_st_exc_tlb_q) begin
           rob_mmu_wr[agu_st_exc_rob_q]    <= 1'b1;
           rob_mmu_cross[agu_st_exc_rob_q] <= agu_st_exc_cross_q;
+          rob_mmu_rmw[agu_st_exc_rob_q]   <= 1'b0;
         end
       end
       if (sys_mode && muldiv_wb.valid && muldiv_wb.exc_valid && !(do_flush && rob_fl(flush_rng, muldiv_wb.rob_idx))) begin
@@ -4793,7 +4798,7 @@ module ooo_backend #(
       if (mmu_dw_launch) begin
         mmu_dw_req_q   <= 1'b1;
         mmu_dw_vaddr_q <= rob_mmu_wr[eff_exc_rob] ? rob_mmu_st_va[eff_exc_rob] : rob_mmu_ld_va[eff_exc_rob];
-        mmu_dw_wr_q    <= rob_mmu_wr[eff_exc_rob];
+        mmu_dw_wr_q    <= rob_mmu_wr[eff_exc_rob] || rob_mmu_rmw[eff_exc_rob];
         mmu_dw_cross_q <= rob_mmu_cross[eff_exc_rob];
       end
       if (init_we) begin
@@ -5657,6 +5662,11 @@ module ooo_backend #(
         end
       end
 
+      // (for the count of instructions only: a jump over one instruction that was taken: that instruction does not count)
+      if (ex0_q.valid) ham_skip_q[ex0_q.u.rob_idx] <= ex0_q.u.is_pred && !eval_cc(ex0_q.u.cc, ex0_flg);
+      if (ex1_q.valid) ham_skip_q[ex1_q.u.rob_idx] <= ex1_q.u.is_pred && !eval_cc(ex1_q.u.cc, ex1_flg);
+      if (ex2_q.valid) ham_skip_q[ex2_q.u.rob_idx] <= ex2_q.u.is_pred && !eval_cc(ex2_q.u.cc, ex2_flg);
+
       // ---- D. Retirement in Two Stages ----
       // Stage D1: entries at the head -> ret_q[0..2]
       begin
@@ -5678,7 +5688,7 @@ module ooo_backend #(
             ret_rep_kind_q[k] <= 2'd0;
           ret_rep_pc_q[k] <= re.pc;
           ret_q[k] <= '{
-            valid: go, is_last_uop: rob_last_v[ridx], is_fused: re.is_fused,
+            valid: go, is_last_uop: rob_last_v[ridx], is_fused: re.is_fused && !ham_skip_q[ridx],
             prd_en: re.prd_en, arch_rd: re.arch_rd, prd: re.prd, old_prd: re.old_prd,
             writes_flags: re.writes_flags, pflg_dst: re.pflg_dst, old_pflg: re.old_pflg,
             writes_cf: re.writes_cf, pcf_dst: re.pcf_dst, old_pcf: re.old_pcf,

@@ -214,7 +214,12 @@ def check_case_result(t, res_line, chk_ram, strict_86box=False):
 
     # 4. RAM bytes
     ram_diffs = []
+    # Quirk D: 86Box pushes RF = 0 for a fault; the manual (SDM volume 3, 17.3.1.1) wants 1 for every fault. Only this bit of the EFLAGS in the frame, and only when there was a fault
+    rf_at = got_segs["ss"]["base"] + got_gprs["esp"] + (4 if fvec in (8, 10, 11, 12, 13, 14) else 0) + 8 + 2 if saw_fault else None
     for i, (addr, exp_b) in enumerate(chk_ram):
+        if not strict_86box and rf_at is not None and int(addr) == rf_at and got_ram[i] == (int(exp_b) & 0xFF) ^ 1 and got_ram[i] & 1:
+            quirk_hits += 1
+            continue
         if got_ram[i] != (int(exp_b) & 0xFF):
             ram_diffs.append(f"[0x{int(addr):x}]:exp=0x{int(exp_b)&0xFF:02x}/got=0x{got_ram[i]:02x}")
     if ram_diffs:

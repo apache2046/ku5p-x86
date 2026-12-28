@@ -304,12 +304,20 @@ module ku5p_ddr4_bridge (
   logic [5:0]   w_age_q;                 // how long the writes of the PC and of the video side have been waiting: reads and the Voodoo go before them, but not for ever:
   logic         w_late;                  // after 64 clocks it is their turn,
   logic         w_n_q;                   // two of them (one of each, when both wait)
+  // Who has waited too long goes before the reads: the store, the Voodoo, the writes. A memory that is slow for a while makes all three late all the time, so they take turns,
+  // and behind each of them a read that can go goes first: whatever the memory does, everybody is served within a few commands
+  logic         k_late, g_late;
+  logic [1:0]   late_q;                  // who went last: 0 the writes, 1 the store, 2 the Voodoo
+  logic         r_turn, r_ok_q;          // the next one is a read; there is one that can go (a clock old)
   logic [255:0] ui_cur_wdata_q;
 
   // At most 4 reads of the PC, in the controller or in rf_resp, so that rf_resp cannot overflow
   wire [3:0] rd_total_out_ui = {1'b0, rd_inflight_ui} + {1'b0, rf_resp_cnt_ui};
   wire       rd_slot_avail   = (rd_total_out_ui < 4'd4) && own_room;
-  wire       k_late          = &k_age_q;
+  wire       sel_k = k_late && ((late_q == 2'd0) || ((late_q == 2'd1) ? !(g_late || w_late) : !w_late));
+  wire       sel_g = g_late && ((late_q == 2'd1) || ((late_q == 2'd2) ? !(w_late || k_late) : !k_late));
+  wire       sel_w = w_late && ((late_q == 2'd2) || ((late_q == 2'd0) ? !(k_late || g_late) : !g_late));
+  wire       r_first = r_turn && r_ok_q;
 
   always_ff @(posedge ui_clk) begin
     if (ui_rst) begin
@@ -327,7 +335,7 @@ module ku5p_ddr4_bridge (
       rf_resp_wptr_ui      <= 3'd0;
       rf_resp_wptr_gray_ui <= 3'd0;
       rd_inflight_ui       <= 3'd0;
-      own_vid <= '0; own_k <= '0; own_g <= '0; g_age_q <= '0; own_dead <= '0; k_age_q <= '0; w_age_q <= '0; w_late <= 1'b0; w_n_q <= '0; own_wp <= '0; own_rp <= '0; turn_rd <= 1'b0; turn_wr <= 1'b0; ui_cur_mask_q <= '0;
+      own_vid <= '0; own_k <= '0; own_g <= '0; g_age_q <= '0; own_dead <= '0; k_age_q <= '0; w_age_q <= '0; w_late <= 1'b0; w_n_q <= '0; k_late <= 1'b0; g_late <= 1'b0; late_q <= '0; r_turn <= 1'b0; r_ok_q <= 1'b0; own_wp <= '0; own_rp <= '0; turn_rd <= 1'b0; turn_wr <= 1'b0; ui_cur_mask_q <= '0;
       wr_aborted_ui        <= 1'b0;
       ui_state             <= UI_IDLE;
       ui_cur_addr_q        <= 26'd0;
@@ -342,10 +350,12 @@ module ku5p_ddr4_bridge (
       vr_cmd_fire  = (ui_state == UI_VR_CMD) && app_rdy;
       kr_cmd_fire  = (ui_state == UI_KR_CMD) && app_rdy;
       gr_cmd_fire  = (ui_state == UI_GR_CMD) && app_rdy;
-      if (!g_valid || g_ready) g_age_q <= '0; else if (!(&g_age_q)) g_age_q <= g_age_q + 4'd1;
+      if (!g_valid || g_ready) begin g_age_q <= '0; g_late <= 1'b0; end
+      else begin g_age_q <= g_age_q + 4'd1; if (&g_age_q) g_late <= 1'b1; end
+      r_ok_q <= own_room && (vq_valid || (!rf_req_empty_ui && rd_slot_avail));
       rd_ret_live  = app_rd_data_valid && !own_vid[own_rp] && !own_k[own_rp] && !own_g[own_rp] && !own_dead[own_rp];
-      if (!k_valid || k_ready)  k_age_q <= '0;
-      else if (!k_late)         k_age_q <= k_age_q + 6'd1;
+      if (!k_valid || k_ready) begin k_age_q <= '0; k_late <= 1'b0; end
+      else begin k_age_q <= k_age_q + 6'd1; if (&k_age_q) k_late <= 1'b1; end
       if (!(vw_valid || !wf_empty_ui)) begin w_age_q <= '0; w_late <= 1'b0; w_n_q <= '0; end
       else if (((ui_state == UI_VW_CMD) || (ui_state == UI_WR_CMD)) && app_rdy) begin
         w_age_q <= '0;
@@ -409,28 +419,33 @@ module ku5p_ddr4_bridge (
       case (ui_state)
         UI_IDLE: begin
           if (init_calib_complete && k_valid && (k_wr || own_room) &&
-              (k_late || (!g_valid && (soc_rst_ui_sync[1] || !(vq_valid || vw_valid || !rf_req_empty_ui || !wf_empty_ui))))) begin
+              ((sel_k && !r_first) || (!g_valid && (soc_rst_ui_sync[1] || !(vq_valid || vw_valid || !rf_req_empty_ui || !wf_empty_ui))))) begin
+            late_q <= 2'd1; r_turn <= 1'b1;
             ui_cur_addr_q  <= k_addr;
             ui_cur_wdata_q <= k_data;
             ui_cur_mask_q  <= 32'd0;
             ui_state       <= k_wr ? UI_KW_WDF : UI_KR_CMD;
-          end else if (init_calib_complete && g_valid && (g_wr || own_room) && (soc_rst_ui_sync[1] || (!w_late && ((&g_age_q) || !(vq_valid || !rf_req_empty_ui))))) begin
+          end else if (init_calib_complete && g_valid && (g_wr || own_room) && (soc_rst_ui_sync[1] || (sel_g && !r_first) || (!sel_w && !(vq_valid || !rf_req_empty_ui)))) begin
+            late_q <= 2'd2; r_turn <= 1'b1;
             ui_cur_addr_q  <= g_addr;
             ui_cur_wdata_q <= g_data;
             ui_cur_mask_q  <= ~g_be;
             ui_state       <= g_wr ? UI_GW_WDF : UI_GR_CMD;
           end else if (!soc_rst_ui_sync[1] && init_calib_complete) begin
-            if (!w_late && vq_valid && own_room && (turn_rd || rf_req_empty_ui || !rd_slot_avail)) begin
+            if ((!sel_w || r_first) && vq_valid && own_room && (turn_rd || rf_req_empty_ui || !rd_slot_avail)) begin
+              r_turn        <= 1'b0;
               wr_aborted_ui <= 1'b0;
               turn_rd       <= 1'b0;
               ui_cur_addr_q <= {6'b000100, vq_addr};
               ui_state      <= UI_VR_CMD;
-            end else if (!w_late && !rf_req_empty_ui && rd_slot_avail) begin
+            end else if ((!sel_w || r_first) && !rf_req_empty_ui && rd_slot_avail) begin
+              r_turn        <= 1'b0;
               wr_aborted_ui <= 1'b0;
               turn_rd       <= vq_valid;
               ui_cur_addr_q <= {4'd0, rf_req_addr[rf_req_rptr_ui[1:0]]};
               ui_state      <= UI_RD_CMD;
             end else if (vw_valid && (turn_wr || wf_empty_ui)) begin
+              late_q <= 2'd0; r_turn <= 1'b1;
               wr_aborted_ui  <= 1'b0;
               turn_wr        <= 1'b0;
               ui_cur_addr_q  <= {6'b000100, vw_addr};
@@ -438,6 +453,7 @@ module ku5p_ddr4_bridge (
               ui_cur_mask_q  <= ~vw_be;
               ui_state       <= UI_VW_WDF;
             end else if (!wf_empty_ui) begin
+              late_q <= 2'd0; r_turn <= 1'b1;
               wr_aborted_ui  <= 1'b0;
               turn_wr        <= vw_valid;
               ui_cur_mask_q  <= 32'd0;
@@ -494,7 +510,7 @@ module ku5p_ddr4_bridge (
     end
   end
 
-  // the guest's 128 MiB at 0, the video side's 32 MiB (line numbers of 20 bits) right above them, with the Voodoo's 12 MiB from 132 MiB on among them; the disk store: 160 .. 224 MiB (sectors of a CD) and from 240 MiB on
+  // the guest's 128 MiB at 0, the video side's 32 MiB (line numbers of 20 bits) right above them, with the Voodoo's 12 MiB from 132 MiB on among them; the disk store: 160 .. 224 MiB (sectors of a CD), 224 .. 232 MiB (log of the writes that the host does not have yet) and from 240 MiB on
   // (app_addr[28:0] counts 4 bytes: 8 for a line)
   wire ui_is_wr = (ui_state == UI_WR_CMD) || (ui_state == UI_VW_CMD) || (ui_state == UI_KW_CMD) || (ui_state == UI_GW_CMD);
   assign app_addr     = {ui_cur_addr_q, 3'b000};

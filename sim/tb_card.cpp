@@ -53,7 +53,7 @@ static Card* slot = nullptr;
 static std::unordered_map<uint32_t, Line> dram;
 static Line& mem(uint32_t l) { auto i = dram.find(l); if (i == dram.end()) { Line x; uint32_t h = l * 2654435761u; for (auto& b : x) { h = h * 1664525 + 1013904223; b = h >> 24; } i = dram.emplace(l, x).first; } return i->second; }
 struct Rd { Line b; uint64_t at; }; static std::deque<Rd> rq; static bool wd_v = false; static Line wd_b; static uint32_t wd_m; static uint64_t now_ui = 0;
-static bool allowed(uint32_t l) { uint32_t mb = l >> 15; return l < 4096 || (mb >= 160 && mb < 224) || (mb == 240) || mb >= 256; }      // the guest's few lines, the CD-ROM's part, the table, the disk
+static bool allowed(uint32_t l) { uint32_t mb = l >> 15; return l < 4096 || (mb >= 160 && mb < 224) || (mb >= 224 && mb < 232 && !d->v_keep) || (mb == 240) || mb >= 256; }      // the guest's few lines, the CD-ROM's part, the log of the writes (only for a host: with the card nothing waits), the table, the disk
 static void ui_sample() {
   now_ui++; bool en = d->app_en && d->app_rdy, wd = d->app_wdf_wren && d->app_wdf_rdy;
   if (wd) { wd_v = true; wd_m = d->app_wdf_mask; std::memcpy(wd_b.data(), &d->app_wdf_data[0], 32); }

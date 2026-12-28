@@ -2,7 +2,7 @@
 // the claim are shorter than on the board; SLOW is a parameter: 640 as on the board, less for the long random runs.
 module card_wrap #(parameter int RETRY = 25000, parameter int QB = 9, parameter int SLOW = 40, parameter int CLAIM = 1_000_000, parameter int AHEAD = 64) (
   input  logic soc_clk, soc_rst, ui_clk, ui_rst, init_calib_complete, gmii_clk, gmii_rst,
-  output logic [27:0] disk_sectors,
+  output logic v_keep, output logic [27:0] disk_sectors,
   input  logic blk_rd_req, blk_wr_req, input logic [27:0] blk_lba, output logic blk_buf_we, output logic [6:0] blk_buf_waddr, output logic [31:0] blk_buf_wdata,
   output logic [6:0] blk_buf_raddr, input logic [31:0] blk_buf_rdata, output logic blk_done, blk_err,
   output logic in_req, output logic [191:0] in_d, input logic in_ack,
@@ -29,6 +29,7 @@ module card_wrap #(parameter int RETRY = 25000, parameter int QB = 9, parameter 
     .gmii_rx_valid(1'b1), .gmii_rx_er(1'b0), .gmii_tx_step(1'b1), .cd_req(1'b0), .cd_c('0), .con_we(1'b0), .con_data(8'd0), .pc_state('0));
   ku5p_ddr4_bridge u_br (.*, .g_valid(1'b0), .g_wr(1'b0), .g_addr(26'd0), .g_data(256'd0), .g_be(32'd0), .g_ready(), .gd_valid(), .gd_data(), .ram_pipe_en(1'b1), .vw_valid(1'b0), .vw_addr(20'd0), .vw_data(256'd0), .vw_be(32'd0), .vq_valid(1'b0), .vq_addr(20'd0));
   assign n_wr = u_link.u_store.n_wr;
+  assign v_keep = u_link.u_store.keep;
   assign n_miss = u_link.u_store.n_miss;
   assign n_piece = u_link.u_store.n_piece;
   assign q_len = u_link.u_store.q_head - u_link.u_store.q_tail;

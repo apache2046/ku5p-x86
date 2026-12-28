@@ -1,7 +1,7 @@
 // ============================================================================
 // voodoo_mem.sv — the Voodoo's way to the DDR4: one queue, in order
 //
-//   gclk     requests of the chip (128-bit beats: writes of one beat, reads of several) and of the scanout (8 beats, first in line)
+//   gclk     requests of the chip (128-bit beats: writes of one beat, or of the same one for both halves of a line; reads of several) and of the scanout (8 beats, first in line)
 //   ui_clk   whole lines of 32 bytes for ku5p_ddr4_bridge (client g); reads come back in order
 //
 // The memory controller keeps the order of accesses to one address and everything goes through one queue, so a read never passes a write before it:
@@ -32,18 +32,18 @@ module voodoo_mem #(
   input  logic [255:0]             gd_data
 );
   // ---- gclk: into the queue ----
-  localparam int CW = 1 + 20 + 5 + 9 + 128 + 16;
+  localparam int CW = 1 + 1 + 20 + 5 + 9 + 128 + 16;
   logic [CW-1:0] c_wd, c_rd;
   logic          c_full, c_empty, c_re;
   logic [4:0]    c_cnt;
   wire           take = req_valid && req_ready;
   assign scan_ack  = scan_go && !c_full;
   assign req_ready = !scan_go && !c_full;
-  assign c_wd = scan_go ? {1'b0, scan_addr, 5'd8, 9'h100, 144'd0} : {req.write, req.addr[23:4], req.beats[4:0], 1'b0, req.tag, req.wdata, req.wstrb};
+  assign c_wd = scan_go ? {2'b00, scan_addr, 5'd8, 9'h100, 144'd0} : {req.twice, req.write, req.addr[23:4], req.beats[4:0], 1'b0, req.tag, req.wdata, req.wstrb};
   vid_afifo #(.W(CW), .LD(4)) u_cq (.wclk(gclk), .wrst(grst), .we(take || scan_ack), .wd(c_wd), .full(c_full), .wcnt(c_cnt), .rclk(ui_clk), .rrst(ui_rst), .re(c_re), .rd(c_rd), .empty(c_empty));
 
   // ---- ui_clk: one line after the other ----
-  logic          q_v, q_wr;                              // the request at work
+  logic          q_v, q_wr, q_tw;                        // the request at work; q_tw: a write of both halves
   logic [23:4]   q_a;
   logic [4:0]    q_n;
   logic [8:0]    q_tag;
@@ -59,14 +59,14 @@ module voodoo_mem #(
   assign g_wr    = q_wr;
   assign g_addr  = BASE + 26'(q_a[23:5]);
   assign g_data  = {2{q_d}};
-  assign g_be    = q_a[4] ? {q_be, 16'd0} : {16'd0, q_be};
+  assign g_be    = {(q_a[4] || q_tw) ? q_be : 16'd0, q_a[4] ? 16'd0 : q_be};
   // what comes back: which halves, the end of the request, the tag
   logic [11:0]   i_mem [0:15];
   logic [3:0]    i_w, i_r;
   always_ff @(posedge ui_clk) begin
     if (g_ready && !q_wr) i_mem[i_w] <= {last, two, q_a[4], q_tag};
     room <= (fly + a_cnt) < 5'd13;                       // (two may be granted before this is seen)
-    if (c_re) {q_wr, q_a, q_n, q_tag, q_d, q_be} <= c_rd;
+    if (c_re) {q_tw, q_wr, q_a, q_n, q_tag, q_d, q_be} <= c_rd;
     else if (g_ready && !q_wr) begin q_a <= {q_a[23:5] + 19'd1, 1'b0}; q_n <= n_nx; end
     if (ui_rst) begin q_v <= 1'b0; q_wr <= 1'b0; fly <= '0; i_w <= '0; i_r <= '0; room <= 1'b0; end
     else begin

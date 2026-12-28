@@ -28,3 +28,8 @@ smaller card, needs 963 LUT less than the card without it.
   fbi/sst1_fb_write_combine.sv        gives no pixels to readers any more (they wait until these are in the cache); a line waits while the cache fetches from its set
   tmu/sst1_tmu_front_staged.sv        unchanged, but its inputs may now change eight clocks after the last pixel of a triangle
 A triangle that is wider than a row of the frame buffer (fbiInit1) meets its own pixels again; what it then reads was a matter of timing before, and is still.
+
+Repaired (December 28th, 2026): fbi/sst1_fbi.sv, a fast fill whose rectangle has no row wrote one all the same, and at 480,480, which Glide makes of a window below the picture (grClipWindow), it was the first row of the
+next buffer. Found by a review. sim/tb_voodoo_bench.cpp clear.
+For speed (the same pictures, 14.01 -> 13.56 ms a frame in the recorded frames of games): a fast fill writes both halves of a line of 32 bytes in one request where the rectangle has all of it (sst1_pkg.sv: twice).
+Not as the specification has it (5.23, 6.21): the colour of a fast fill is cut to 16 bits, not dithered when fbzMode has bit 8.

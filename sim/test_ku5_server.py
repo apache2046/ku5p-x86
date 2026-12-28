@@ -21,7 +21,7 @@ def READ(b, n): return 0x28, 0, *b.to_bytes(4, 'big'), 0, *n.to_bytes(2, 'big')
 
 
 class Fpga:
-    """the FPGA as the host sees it, with the rules of soc/net/ku5_store.sv and ku5_net.sv: sectors (mem) in places of 64 KB, the queue of writes with its window, both repeats after 16 ms, pieces that are refused, input packets"""
+    """the FPGA as the host sees it, with the rules of soc/net/ku5_store.sv and ku5_net.sv: sectors (mem) in places of 64 KB, the queue of writes with its window (a number always has the contents it got when the PC wrote, as the log in the DDR4 keeps them), both repeats after 16 ms, pieces that are refused, input packets"""
     PLACES, WINDOW, AGAIN = 7 * 4096, 64, 0.016
 
     def __init__(s, port):
@@ -301,6 +301,10 @@ def overtaken():
         write(l); F.kept = None; F.poll(0.02); F.copy(*first, *old); F.poll(0.1); write(l + 9); F.poll(0.1)
         if changed(cow)[l] != c.new[l]: wrong.append(what)
         c.new[l] = changed(cow)[l]                                                         # (so that the next one is looked at by itself)
+    F.kept = []; l = 6500; F.poll(0.02)                                                    # three writes at once, all confirmed, and nothing newer has come since: the late copy names the same first write as all the others
+    for x in (l, l + 1, l): d = R.randbytes(512); F.write(x, d); c.new[x] = d
+    F.drain(); old = kind(3)[:1]; F.kept = None; F.copy(*old); F.poll(0.1)
+    if changed(cow)[l] != c.new[l]: wrong.append('the write, whose number the server still takes for the first one that waits')
     assert not wrong, 'the image has the old contents of a sector again after a late copy of: ' + '; '.join(wrong)
     # everything twice
     Q = []; send = F.k.sendto; n = [0, 0]

@@ -2,7 +2,8 @@
 """test_voodoo_random.py [--seeds a:n] [--tb <bench>] [--make]: random operations on the Voodoo (sim/tb_voodoo_bench.cpp: every kind of state, runs of overlapping triangles, fills, pixels of the host, texels, tables): the
 whole memory, the pixel counters and what the host read must be those of tests/voodoo_random.json. The answers there come from zSST as it first ran on the board, before any change for speed (two inputs that it left
 undefined set to 0, the order of the host's pixels behind a triangle put right, and the common edge of two triangles given to one of them: branch agent/voodoo-reference); --make writes them anew with the given bench. Also: the order of what directly
-follows a triangle ('order'); nets of triangles, every pixel once ('mesh'); triangles that push each other out of the read caches, overlapping and one by one ('evict')."""
+follows a triangle ('order'); nets of triangles, every pixel once ('mesh'); triangles that push each other out of the read caches, overlapping and one by one ('evict'); fast fills of every kind of rectangle, also of nothing, against a
+model ('clear')."""
 import argparse, concurrent.futures as cf, json, os, re, subprocess, sys
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); G = R + '/tests/voodoo_random.json'
 def build_list():
@@ -24,4 +25,4 @@ if __name__ == '__main__':
     for s, v in V.items():
         if v != J['answers'][str(s)]: bad += 1; print('seed', s, 'differs:', v[-230:], '\n   expected', J['answers'][str(s)][-230:]) if bad < 4 else 0
     if L := build_list(): bad += 1; print('not in both the build list and the directory:', *L)
-    o = subprocess.run([a.tb, 'order'], capture_output=True, text=True, timeout=600); print(o.stdout.strip()[-600:]); e = subprocess.run([a.tb, 'mesh'], capture_output=True, text=True, timeout=600); print(e.stdout.strip()[-600:]); o.returncode |= e.returncode; e = subprocess.run([a.tb, 'evict'], capture_output=True, text=True, timeout=600); print((e.stdout + e.stderr).strip()[-600:]); o.returncode |= e.returncode; print(f'{"FAIL" if bad or o.returncode else "PASS"}: {k - bad} of {k} programs of random operations right'); sys.exit(bool(bad or o.returncode))
+    o = subprocess.run([a.tb, 'order'], capture_output=True, text=True, timeout=600); print(o.stdout.strip()[-600:]); e = subprocess.run([a.tb, 'mesh'], capture_output=True, text=True, timeout=600); print(e.stdout.strip()[-600:]); o.returncode |= e.returncode; e = subprocess.run([a.tb, 'evict'], capture_output=True, text=True, timeout=600); print((e.stdout + e.stderr).strip()[-600:]); o.returncode |= e.returncode; e = subprocess.run([a.tb, 'clear'], capture_output=True, text=True, timeout=600); print((e.stdout + e.stderr).strip()[-600:]); o.returncode |= e.returncode; print(f'{"FAIL" if bad or o.returncode else "PASS"}: {k - bad} of {k} programs of random operations right'); sys.exit(bool(bad or o.returncode))

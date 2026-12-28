@@ -26,7 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TB = os.path.join(ROOT, "sim", "tb_k62")
 
 
-def run_asm(name, asm_src, load=0x1000, entry=0x1000, esp=0x7000, mode16=True, dump_mem=None, max_cycles=300000, extra_args=None):
+def run_asm(name, asm_src, load=0x1000, entry=0x1000, esp=0x7000, mode16=True, dump_mem=None, max_cycles=300000, extra_args=None, sys_mode=True):
     with tempfile.TemporaryDirectory() as td:
         asm_p = os.path.join(td, f"{name}.asm")
         bin_p = os.path.join(td, f"{name}.bin")
@@ -36,7 +36,7 @@ def run_asm(name, asm_src, load=0x1000, entry=0x1000, esp=0x7000, mode16=True, d
         if r_asm.returncode != 0:
             raise RuntimeError(f"nasm failed for {name}:\n{r_asm.stderr}")
         cmd = [
-            TB, "--sys-mode",
+            TB, *(["--sys-mode"] if sys_mode else []),
             "--bin", bin_p,
             "--load", f"{load:x}",
             "--entry", f"{entry:x}",
@@ -8940,7 +8940,7 @@ idtr:
 # ============================================================================
 # [W51] a: only the first of several STI holds interrupts back for one more instruction (SDM volume 2, STI); to vd15 each of them did, and STI, STI, CLI never took one. b: both halves of the time stamp counter
 # that RDMSR 10h and RDTSC return belong to the same clock (to vd15 RDMSR read the upper half one clock later). c: the simulator's count of instructions: CMOVcc is one (it counted as two), a compare and its
-# jump are two, a jump over one instruction and that instruction are two
+# jump are two, a jump over one instruction and that instruction are two, or one when the jump is taken. d: a triple fault is reported as SHUTDOWN, not as the end of the program
 # ============================================================================
 def test_w51_sti_tsc_count():
     for seq, want in (("", None), ("nop", 2), ("sti", 2), ("sti\n nop", 2), ("sti\n sti\n nop", 2)):
@@ -9022,12 +9022,17 @@ idtr:
         assert regs["EAX"] == 0xCAFE0051, f"W51: {op}: the halves do not belong together at counter 5:{regs['EBP']:08x} + {regs['EBX']:x} (upper half off by {regs['EDX']:x})"
     print("  PASS  [W51] RDMSR 10h, RDTSC: both halves of one clock, 160 places around the overflow")
     n = {}
-    for name, c in (("mov", "mov eax, ebx"), ("cmov", "cmovz eax, ebx"), ("cmovm", "cmovnz eax, [0x3000]"), ("cmpjcc", "cmp eax, ebx\n jz fail"), ("over", "jz $+4\n mov eax, ebx"), ("cx", "cmpxchg ecx, ebx")):
-        _, _, out = run_asm("w51_count", f"BITS 32\nORG 0x1000\n mov eax, 1\n mov ebx, 2\n mov edx, 3\nl:\n or ecx, 1\n%rep 64\n {c}\n%endrep\n dec edx\n jnz l\nfail:\n out 0xF4, al\n", mode16=False)
-        n[name] = int(re.search(r"INSNS=(\d+)", out)[1])
-    want = dict(mov=1, cmov=1, cmovm=1, cmpjcc=2, over=2, cx=1); got = {k: (v - n["mov"]) / 192 + 1 for k, v in n.items()}
+    for name, c in (("mov", "mov eax, ebx"), ("cmov", "cmovz eax, ebx"), ("cmovm", "cmovnz eax, [0x3000]"), ("cmpjcc", "cmp eax, ebx\n jz fail"), ("over", "jz $+4\n mov eax, ebx"), ("skip", "jnz $+4\n mov eax, ebx"), ("cx", "cmpxchg ecx, ebx")):
+        _, _, out = run_asm("w51_count", f"BITS 32\nORG 0x1000\n mov eax, 1\n mov ebx, 2\n mov edx, 3\nl:\n or ecx, 1\n%rep 64\n {c}\n%endrep\n dec edx\n jnz l\nfail:\n hlt\n", mode16=False, sys_mode=False)        # (flat 32 bits: in real mode a jump is never joined with what it jumps over)
+        n[name] = int(re.search(r"INSNS=(\d+)", out)[1]); uops = int(re.search(r"UOPS=(\d+)", out)[1]); assert name not in ("over", "skip") or uops < 300, f"W51: {name}: two instructions are not joined any more ({uops} micro-operations): this counts nothing"
+    want = dict(mov=1, cmov=1, cmovm=1, cmpjcc=2, over=2, skip=1, cx=1); got = {k: (v - n["mov"]) / 192 + 1 for k, v in n.items()}
     assert got == want, f"W51: instructions counted for each: {got}, want {want}"
-    print("  PASS  [W51] instructions counted: CMOVcc 1, compare and jump 2, jump over one instruction 2")
+    print("  PASS  [W51] instructions counted: CMOVcc 1, compare and jump 2, jump over one instruction 2, or 1 when it is taken")
+
+    try: run_asm("w51_shutdown", PM32_PROLOG + "\nstart:\n ENTER_PM32\n lidt [none]\n ud2\n EXIT_OK\nnone: dw 0\n dd 0\nalign 8\ngdt: dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF\ngdtr: dw 23\n dd gdt\nidtr: dw 2047\n dd 0x20000\n")
+    except AssertionError as e: assert "STATUS=SHUTDOWN" in str(e), f"W51: triple fault: {str(e)[:300]}"
+    else: raise AssertionError("W51: a triple fault looks like the end of the program")
+    print("  PASS  [W51] a triple fault is told apart from HLT")
 
 
 def main():

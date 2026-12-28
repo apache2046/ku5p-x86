@@ -275,10 +275,12 @@ int main(int argc, char **argv) {
     std::vector<MouseMove> mouse_on;
     std::deque<MouseMove> mouse_moves;                 // to be sent
     std::vector<AtLine> at_lines;
+    int com_clocks = 0, com_n = 0, com_t = 0; unsigned com_lost = 0; std::string com_line;       // --com: the serial line sends a character in so many clocks, eight can wait
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--disk" && i + 1 < argc) disk_path = argv[++i];
+        else if (a == "--com" && i + 1 < argc) com_clocks = std::atoi(argv[++i]);
         else if (a == "--dump-dir" && i + 1 < argc) dump_dir = argv[++i];
         else if (a == "--dump-wav" && i + 1 < argc) wav_path = argv[++i];
         else if (a == "--max-cycles" && i + 1 < argc) max_cycles = std::strtoull(argv[++i], nullptr, 0);
@@ -844,6 +846,18 @@ int main(int argc, char **argv) {
                              (unsigned long long)cyc, last_pc);
                 s3_io_cnt++;
             }
+        }
+        if (com_clocks) {
+            if (com_n && --com_t == 0) { com_n--; com_t = com_clocks; }
+            if (dut->dbg_char_we) {
+                if (com_n == 8) com_lost++;
+                else {
+                    if (com_n++ == 0) com_t = com_clocks;
+                    if (dut->dbg_char_data == '\n') { std::fprintf(stdout, "[COM] %s (%u lost so far)\n", com_line.c_str(), com_lost); com_line.clear(); }
+                    else com_line.push_back(static_cast<char>(dut->dbg_char_data));
+                }
+            }
+            dut->dbg_char_full = com_n >= 5; dut->dbg_char_busy = com_n != 0;
         }
         if (dut->dbg_char_we) {
             char ch = static_cast<char>(dut->dbg_char_data);

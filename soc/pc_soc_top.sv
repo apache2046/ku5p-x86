@@ -143,6 +143,8 @@ module pc_soc_top #(
   output logic [7:0]  bm_d,
   output logic        dbg_char_we,
   output logic [7:0]  dbg_char_data,
+  input  logic        dbg_char_full    = 1'b0, // the serial line of COM1: no room for another one (with some to spare: what is on its way here fits)
+  input  logic        dbg_char_busy    = 1'b0, // something waits or is being sent
   output logic [7:0]  dbg_post_code,
   output logic        dbg_post_we,
   output logic        dbg_cpu_halted,
@@ -780,7 +782,7 @@ module pc_soc_top #(
       3'd2: com1_rdata_c = 8'h01; // No IRQ pending
       3'd3: com1_rdata_c = com1_lcr_q;
       3'd4: com1_rdata_c = com1_mcr_q;
-      3'd5: com1_rdata_c = 8'h60; // THR empty & Transmitter empty
+      3'd5: com1_rdata_c = {1'b0, !(dbg_char_busy || dbg_char_full || dbg_char_we), !dbg_char_full, 5'd0};       // transmitter empty, room for a character
       3'd6: com1_rdata_c = 8'h30; // CTS + DSR
       3'd7: com1_rdata_c = com1_scr_q;
     endcase

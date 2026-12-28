@@ -27,7 +27,7 @@ module voodoo_mem_tb;
   always_ff @(posedge gclk) begin
     if (scan_go && scan_ack) begin for (int i = 0; i < 8; i++) begin exp_t e; e.d = beat(scan_addr + 20'(i)); e.tag = 0; e.last = i == 7; es.push_back(e); end n_s = n_s + 1; end
     if (req_valid && req_ready) begin
-      if (req.write) begin logic [127:0] v; v = beat(req.addr[23:4]); for (int i = 0; i < 16; i++) if (req.wstrb[i]) v[8*i +: 8] = req.wdata[8*i +: 8]; m[req.addr[23:4]] = v; n_w = n_w + 1; end
+      if (req.write) for (int h = 0; h <= int'(req.twice); h++) begin logic [127:0] v; v = beat(req.addr[23:4] + 20'(h)); for (int i = 0; i < 16; i++) if (req.wstrb[i]) v[8*i +: 8] = req.wdata[8*i +: 8]; m[req.addr[23:4] + 20'(h)] = v; n_w = n_w + 1; end
       else begin for (int i = 0; i < int'(req.beats); i++) begin exp_t e; e.d = beat(req.addr[23:4] + 20'(i)); e.tag = req.tag; e.last = i == int'(req.beats) - 1; er.push_back(e); end n_r = n_r + 1; end
     end
     if (rsp_valid && rsp_ready) begin
@@ -41,12 +41,13 @@ module voodoo_mem_tb;
     rsp_ready <= $urandom_range(99) < p_rsp;
     if (!req_valid || req_ready) begin
       req_valid <= more && $urandom_range(9) != 0; req.write <= $urandom_range(2) == 0; req.addr <= {16'd0, 12'd0, 8'($urandom), 4'd0}; req.wdata <= {$urandom, $urandom, $urandom, $urandom}; req.wstrb <= $urandom_range(3) == 0 ? 16'($urandom) : 16'hFFFF; req.tag <= 8'($urandom);
-      req.beats <= 8'd1;
+      req.beats <= 8'd1; req.twice <= 1'b0;
     end
     if (!scan_go || scan_ack) begin scan_go <= more && $urandom_range(30) == 0; scan_addr <= {12'd0, 8'($urandom)}; end
   end
   // (reads of several beats only: the length is chosen behind the register so that writes keep one beat)
-  always @(negedge gclk) if (req_valid && !req.write && !seen) begin case ($urandom_range(3)) 0: req.beats = 8'd1; 1: req.beats = 8'd2; 2: req.beats = 8'd4; default: req.beats = 8'($urandom_range(8, 1)); endcase seen = 1; end
+  always @(negedge gclk) if (req_valid && req.write && !seen) begin req.twice = !req.addr[4] && $urandom_range(1) == 0; seen = 1; end
+    else if (req_valid && !req.write && !seen) begin case ($urandom_range(3)) 0: req.beats = 8'd1; 1: req.beats = 8'd2; 2: req.beats = 8'd4; default: req.beats = 8'($urandom_range(8, 1)); endcase seen = 1; end
   logic seen = 0; always_ff @(posedge gclk) if (!req_valid || req_ready) seen <= 0;
   task automatic phase(input string what, input int l, r, c, n); lat = l; p_rsp = r; p_cmd = c; more = 1; repeat (n) @(posedge gclk); more = 0; p_rsp = 100; repeat (6000) @(posedge gclk);
     if (er.size() != 0 || es.size() != 0 || !idle || !writes_idle) begin errors = errors + 1; $display("%s: %0d + %0d beats have not come, idle %0d %0d", what, er.size(), es.size(), idle, writes_idle); end endtask

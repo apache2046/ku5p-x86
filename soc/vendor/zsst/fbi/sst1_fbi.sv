@@ -158,7 +158,7 @@ module sst1_fbi (
     logic [10:0] fill_y;
     logic [7:0] fill_group;
     logic [10:0] fill_left, fill_right, fill_high;
-    logic fill_aux, fill_plane_on, fill_row_end;
+    logic fill_aux, fill_plane_on, fill_row_end, fill_twice;
     logic fill_row_ready;                            // fill_row belongs to fill_y
     logic [23:0] fill_row, fill_address;
     logic [7:0] fill_lanes;
@@ -785,11 +785,14 @@ module sst1_fbi (
         fill_plane_on = fill_aux ? work.fbz_mode[10] : work.fbz_mode[9];
         for (int lane = 0; lane < 8; lane++)
             fill_lanes[lane] = {fill_group, 3'(lane)} >= fill_left && {fill_group, 3'(lane)} < fill_right;
-        fill_row_end = {fill_group, 3'd7} + 12'd1 >= {1'b0, fill_right};
+        // a line of the memory has two groups: both in one write when all of them is filled
+        fill_twice = !fill_address[4] && &fill_lanes && {fill_group, 3'd0} + 12'd16 <= {1'b0, fill_right};
+        fill_row_end = {fill_group, 3'd0} + (fill_twice ? 12'd16 : 12'd8) >= {1'b0, fill_right};
         if (state == ST_FILL) begin
             read_request_valid = fill_row_ready && fill_plane_on && |fill_lanes;
             read_request.write = 1'b1;
             read_request.addr = {16'd0, fill_address};
+            read_request.twice = fill_twice;
             for (int lane = 0; lane < 8; lane++)
                 read_request.wstrb[2*lane +: 2] = {2{fill_lanes[lane]}};
             read_request.tag = 8'h01;
@@ -1180,20 +1183,22 @@ module sst1_fbi (
 
                 ST_FILL: begin
                     fill_row_ready <= 1'b1;
-                    if (fill_row_ready && (!read_request_valid || request_fire)) begin
+                    if (!fill_row_ready) begin
+                        // (fill_row is worked out) behind the last row; or there is nothing in the rectangle at all
+                        if (fill_y >= fill_high || fill_left >= fill_right) begin
+                            fill_row_ready <= 1'b0;
+                            state <= ST_WRITE_DRAIN;
+                        end
+                    end else if (!read_request_valid || request_fire) begin
                         if (fill_plane_on && !fill_row_end) begin
-                            fill_group <= fill_group + 8'd1;
+                            fill_group <= fill_group + (fill_twice ? 8'd2 : 8'd1);
                         end else begin
                             fill_group <= {1'b0, work.clip_left_right[25:19]};
                             fill_aux <= !fill_aux;
                             if (fill_aux) begin
-                                if (fill_right > fill_left)
-                                    pixels_out <= {8'd0, pixels_out[23:0] + 24'(fill_right - fill_left)};
+                                pixels_out <= {8'd0, pixels_out[23:0] + 24'(fill_right - fill_left)};
                                 fill_row_ready <= 1'b0;
-                                if (fill_y + 1'b1 >= fill_high)
-                                    state <= ST_WRITE_DRAIN;
-                                else
-                                    fill_y <= fill_y + 1'b1;
+                                fill_y <= fill_y + 1'b1;
                             end
                         end
                     end
@@ -1361,7 +1366,7 @@ module sst1_fbi (
 `ifndef SYNTHESIS
     property p_memory_request_stable;
         @(posedge clk) disable iff (!reset_n)
-            mem_req_valid && !mem_req_ready |=> mem_req_valid && $stable(mem_req.addr) && $stable(mem_req.tag) && $stable(mem_req.beats) &&
+            mem_req_valid && !mem_req_ready |=> mem_req_valid && $stable(mem_req.addr) && $stable(mem_req.tag) && $stable(mem_req.beats) && $stable(mem_req.twice) &&
                 $stable(mem_req.write) && (!mem_req.write || ($stable(mem_req.wdata) && $stable(mem_req.wstrb)));
     endproperty
     assert property (p_memory_request_stable);
