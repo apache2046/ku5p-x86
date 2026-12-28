@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """opt_runs.py - one line per build log found: clock, directives, WNS/TNS after place / phys_opt / first route pass / route end / final, congestion level, run times"""
 import re, os, gzip, glob, sys
-B = '/Volumes/ext_data/github/XCKU5P/ku5p-x86-claude/.build'
+B = __import__('os').path.dirname(__import__('os').path.abspath(__file__)) + '/../../../.build'
 logs = sorted(glob.glob(B + '/archive/*/vivado_build_ku5p_pc.log*') + glob.glob(B + '/archive/*/*pnr*.log*') + glob.glob(B + '/s2*/vivado_build_ku5p_pc.log'), key=lambda p: [int(x) if x.isdigit() else x for x in re.split(r'(\d+)', p)])
 def rd(p): return (gzip.open(p, 'rt', errors='replace') if p.endswith('.gz') else open(p, errors='replace')).read().split('\n')
 import time

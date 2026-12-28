@@ -1,22 +1,35 @@
 #!/usr/bin/env python3
-"""build.py: makes docs/index.html (one file; the pictures of docs/design/img are put into it).
+"""build.py: makes docs/index.html (home and technical report, Chinese) and docs/en/index.html (home, English). They use docs/style.css, docs/page.js (both written by hand) and docs/img (pictures.py).
+  home.py        the home: pictures, figures, how to begin, in both languages
   parts/*.md     the text, in the order of their names, in the small markup below
   facts.json     numbers with unit, label, source (results, changes, defects, list of programs)
   page.json      what exists only for this page: areas by part, groups, captions, commands
-  figures.py     drawings and charts          template.html  style, navigation, script
+  figures.py     drawings and charts          template.html  the shell of both pages
 Markup: "#part id|number|title|colour|remark" starts a part, "#lead ..." its abstract, "#keys a=b|..." its figures; "## title {id}" and "### title" are numbered here;
 "!table id|caption" followed by rows "| a | b |" (the first is the head; a head cell ending in ">" is aligned right), "!fig name id|caption", "!src text" (origin of the table or
-figure above), "!note text", "!data name" (tables made from the JSON files). In the text: **bold**, `code`, [板] [仿] [时序] [推导] [RTL] [估计] [通识] as labels, {{tab:id}} {{fig:id}} {{sec:id}} as references."""
-import base64, glob, html, json, os, re, sys
+figure above), "!note text", "!data name" (tables made from the JSON files). In the text: **bold**, `code`, [板] [仿] [时序] [推导] [RTL] [估计] [通识] as labels, {{tab:id}} {{fig:id}} {{sec:id}} as references.
+A `file` or `file:line` that is in the repository, and a commit that is in its history, become links to GitHub."""
+import glob, hashlib, html, json, os, re, subprocess, sys
 H = os.path.dirname(os.path.abspath(__file__)) + '/'; sys.path.insert(0, H); sys.dont_write_bytecode = True
-import figures
+import figures, home
 E = html.escape; J, V = json.load(open(H + 'facts.json')), json.load(open(H + 'page.json')); figures.J, figures.V = J, V
 LAB = {'板': ('b', '板上'), '仿': ('s', '仿真'), '时序': ('t', '时序报告'), '推导': ('d', '推导'), 'RTL': ('r', 'RTL'), '估计': ('d', '估计'), '通识': ('d', '通识'), '仓库': ('r', '仓库'), '状态': ('r', '状态')}
 refs, used = {}, []
+git = lambda *a: subprocess.run(['git', '-C', H, *a], capture_output=True, text=True).stdout.split('\n')
+FILES = {l for l in git('ls-files', '--full-name', H + '../..') if l}; DIRS = {'/'.join(f.split('/')[:i]) for f in FILES for i in range(1, f.count('/') + 1)}; NAMES = {}; COMMITS = [l for l in git('rev-list', 'HEAD') if l]
+for f in FILES: NAMES.setdefault(f.split('/')[-1], []).append(f)
+def link(t):
+    """the address on GitHub of `t`, or None"""
+    m = re.match(r'([\w./-]+?)/?(?::(\d+)(?:[-–](\d+))?)?$', t)
+    if not m: return None
+    f = m[1]; f = f if f in FILES or f in DIRS else NAMES[f][0] if len(NAMES.get(f, ())) == 1 and '.' in f else None
+    return f and f'{home.GH}/{"blob" if f in FILES else "tree"}/main/{f}' + (f'#L{m[2]}' + (f'-L{m[3]}' if m[3] else '') if m[2] else '')
+code = lambda t: f'<code><a href="{link(t)}">{E(t)}</a></code>' if link(t) else f'<code>{E(t)}</code>'
+commit = lambda c: f'<a href="{home.GH}/commit/{c}">{E(c)}</a>' if len(c) >= 7 and any(x.startswith(c) for x in COMMITS) else E(c)
 def lab(t): return ''.join(f'<b class="e {LAB[k][0]}">{LAB[k][1]}</b>' for k in re.findall(r'\[(板|仿|时序|推导|RTL|估计|通识|仓库|状态)\]', t))
 def inl(t):
     keep = []
-    def hold(m): keep.append(f'<code>{E(m[1])}</code>'); return f'\0{len(keep) - 1}\0'
+    def hold(m): keep.append(code(m[1])); return f'\0{len(keep) - 1}\0'
     t = E(re.sub(r'`([^`]+)`', hold, t), quote=False); t = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', t); t = re.sub(r'\s?\[(板|仿|时序|推导|RTL|估计|通识|仓库|状态)\]', lambda m: f'<b class="e {LAB[m[1]][0]}">{LAB[m[1]][1]}</b>', t)
     def ref(m): used.append(m[1]); return f'<a class="x" href="#{m[1][5:] if m[1][:5] == "part:" else m[1].replace(":", "-")}">{refs[m[1]]}</a>' if m[1] in refs else m[0]
     t = re.sub(r'\{\{([a-z]+:[\w-]+)\}\}', ref, t); return re.sub('\0(\\d+)\0', lambda m: keep[int(m[1])], t)
@@ -52,7 +65,7 @@ def d_changes():
             old, u, ch = x.get('old'), x.get('unit') or '', x.get('change'); u = '' if u == '文字' else u
             e.append(f'<li>{E(x["metric"])}：{(num(old) + " → ") if old is not None else ""}{num(x["value"])}{(" " + E(u)) if u and u[0] != "%" else E(u)}{f"（{E(ch)}）" if ch else ""} {lab(x["label"])}</li>')
         k = V['best'].get(c.get('id'), c.get('key', '')); kl = V['best_label'].get(c.get('id'), c.get('key_label', '[仿]'))
-        o.append(f'<details class="chg" data-g="{PN[p]}"><summary>{chip(p)}<span>{E(c["title"])}</span><em>{E(k)} {lab(kl)}</em></summary><div><p><strong>原状</strong>　{E(c["slow"])}</p><p><strong>改动</strong>　{E(c["done"])}</p>' + (f'<p class="sm">{E(c["note"])}</p>' if c.get('note') else '') + f'<ul>{"".join(e)}</ul><p class="sm">首次上板：{E(str(c["first_on_board"]))}；提交 {E("、".join(c["commits"]))}</p></div></details>')
+        o.append(f'<details class="chg" data-g="{PN[p]}"><summary>{chip(p)}<span>{E(c["title"])}</span><em>{E(k)} {lab(kl)}</em></summary><div><p><strong>原状</strong>　{E(c["slow"])}</p><p><strong>改动</strong>　{E(c["done"])}</p>' + (f'<p class="sm">{E(c["note"])}</p>' if c.get('note') else '') + f'<ul>{"".join(e)}</ul><p class="sm">首次上板：{E(str(c["first_on_board"]))}；提交 {"、".join(commit(x) for x in c["commits"])}</p></div></details>')
     return pick('chg', ['全部', 'SoC', 'CPU', '2D', '3D', '评估'], '全部') + f'<div id="chg">{"".join(o)}</div>'
 def d_bugs():
     X = {b['id']: b for b in J['bugs']['instructive']}; X.update({b['id']: b for b in V['bugs']}); o = []
@@ -94,7 +107,7 @@ def walk(emit):
         elif l.startswith('#keys '): o.append('<dl class="keys">' + ''.join(f'<div><dt>{inl(k.split("=", 1)[1])}</dt><dd>{inl(k.split("=", 1)[0])}</dd></div>' for k in l[6:].split('|')) + '</dl>')
         elif l.startswith('## '):
             m = re.match(r'## (.*?) \{([\w-]+)\}$', l); assert m, l
-            sec += 1; sub = 0; s = f'{P["k"]}.{sec}'; refs['sec:' + m[2]] = '§' + s; toc[-1][1].append((s, m[1], m[2])); o.append(f'<h3 id="sec-{m[2]}" data-s="{s} {E(m[1])}"><span>{s}</span>{inl(m[1])}</h3>')
+            sec += 1; sub = 0; s = f'{P["k"]}.{sec}'; refs['sec:' + m[2]] = '§' + s; toc[-1][1].append((s, m[1], m[2])); o.append(f'<h3 id="sec-{m[2]}"><a class="an" href="#sec-{m[2]}" aria-label="本节的链接">#</a><span>{s}</span>{inl(m[1])}</h3>')
         elif l.startswith('### '): o.append(f'<h4>{inl(l[4:])}</h4>')
         elif l.startswith('!table '):
             c = cap('tab', '表', l[7:]); T = []
@@ -115,9 +128,13 @@ walk(0); figures.Svg.ids = figures.itertools.count(1); used.clear(); body, toc =
 left = set(re.findall(r'\{\{.*?\}\}', body)); assert not left, left
 nav = ''.join(f'<div class="tg" style="--c:var(--{p["c"]})"><a class="tp" href="#{p["id"]}"><b>{E(p["no"])}</b>{E(p["title"])}</a>' + ''.join(f'<a href="#sec-{i}">{E(s)} {E(re.sub("[*`]", "", t))}</a>' for s, t, i in S) + '</div>' for p, S in toc)
 quick = ''.join(f'<a href="#{p["id"]}" style="--c:var(--{p["c"]})">{E(V["short"][p["id"]])}</a>' for p, S in toc)
-page = open(H + 'template.html').read()
-for k, v in dict(NAV=nav, QUICK=quick, BODY=body, CHIP=figures.fig_chip(), FOOT=E(V['foot'])).items(): assert page.count(f'<!--{k}-->') == 1, k; page = page.replace(f'<!--{k}-->', v)
-page = re.sub(r'(?<=\d) (?=(?:%|MHz|GB/s|MB/s|MB|KB|GB|ns|ms|LUT|DSP|µs|Hz|kHz|Mpixel/s)(?![A-Za-z]))', '\u00a0', page)          # a number stays with its unit
-page = re.sub(r'src="(design/img/[^"]+\.png)"', lambda m: 'src="data:image/png;base64,' + base64.b64encode(open(H + '../' + m[1], 'rb').read()).decode() + '"', page)
-open(H + '../index.html', 'w').write(page)
-print(f'{len(page.encode()) // 1024} KB; {len(toc)} parts, {sum(len(S) for _, S in toc)} sections, {sum(k[:3] == "tab" for k in refs)} tables, {sum(k[:3] == "fig" for k in refs)} figures')
+report = f'<div class="rep"><nav class="bar" aria-label="各篇">{quick}</nav><div class="wrap"><nav class="toc" aria-label="目录">{nav}</nav><main>{body}</main></div></div>'
+v = hashlib.sha256(b''.join(open(H + '../' + f, 'rb').read() for f in ('style.css', 'page.js'))).hexdigest()[:8]; shell = open(H + 'template.html').read()
+def write(f, lang, up, title, desc, rep, foot):
+    figures.Svg.ids = figures.itertools.count(1000); p = shell
+    for k, x in dict(HOME=home.home(lang), REPORT=rep, FOOT=foot, LANG='zh-CN' if lang == 'zh' else 'en', TITLE=E(title), DESC=E(desc), URL=home.SITE + f.replace('index.html', ''), SITE=home.SITE, UP=up, V=v).items(): assert f'<!--{k}-->' in p, k; p = p.replace(f'<!--{k}-->', x)
+    p = re.sub(r'(?<=\d) (?=(?:%|MHz|GB/s|MB/s|MB|KB|GB|ns|ms|LUT|DSP|µs|Hz|kHz|Mpixel/s)(?![A-Za-z]))', '\u00a0', p)          # a number stays with its unit
+    os.makedirs(os.path.dirname(H + '../' + f) or '.', exist_ok=True); open(H + '../' + f, 'w').write(p); return len(p.encode()) // 1024
+a = write('index.html', 'zh', '', 'KU5P x86 PC：单片 FPGA 上的乱序 x86 计算机', home.T['zh']['sub'], report, f'<p>{E(home.T["zh"]["foot"])}</p><p>{E(V["foot"])}</p>')
+c = write('en/index.html', 'en', '../', 'KU5P x86 PC: an out-of-order x86 computer in one FPGA', home.T['en']['sub'], '', f'<p>{E(home.T["en"]["foot"])}</p>')
+print(f'{a} KB, English {c} KB; {len(toc)} parts, {sum(len(S) for _, S in toc)} sections, {sum(k[:3] == "tab" for k in refs)} tables, {sum(k[:3] == "fig" for k in refs)} figures; links to GitHub {report.count(home.GH)}')

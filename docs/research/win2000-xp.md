@@ -377,7 +377,7 @@ python3 -B .build/wt/nt/tools/lab/board/rosstage.py .build/lab/ros/soc2.con.txt
 
 ## 10. Windows 2000 与 XP 上板（2026-12-27，vd9）
 
-光盘是用户自己的（`ms-media.md`）。工具在 `tools/lab/nt5/`，镜像在 `.build/lab/nt5/` 和 `.build/lab/board/img/w2k*.img`、`xp.img`。
+光盘由用户自己提供。工具在 `tools/lab/nt5/`，镜像在 `.build/lab/nt5/` 和 `.build/lab/board/img/w2k*.img`、`xp.img`。
 
 ### 10.1 做法
 

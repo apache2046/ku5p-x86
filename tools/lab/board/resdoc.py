@@ -8,7 +8,7 @@ sh = lambda x: f'{x:.0f}' if isinstance(x, float) and x >= 100 else f'{x:.2f}'.r
 def table(h, R): return '\n'.join(['| ' + ' | '.join(h) + ' |', '|---' * len(h) + '|'] + ['| ' + ' | '.join('–' if x is None else sh(x) for x in r) + ' |' for r in R])
 def pct(a, b, low): return '' if not (isinstance(a, (int, float)) and isinstance(b, (int, float)) and a and b) else f'{100 * ((a / b if low else b / a) - 1):+.0f}%'
 rows = lambda k: [[r['name'], r['v64'], r[tag] if tag in r else r.get('new'), pct(r['v64'], r[tag] if tag in r else r.get('new'), r.get('lower'))] for r in M[k]]
-open(W + '/docs/RESULTS.md', 'w').write(f'''# ku5p-x86-claude：结果总结
+open(W + '/docs/RESULTS.md', 'w').write(f'''# KU5P x86 PC：结果总结
 
 表里的数字由 `tools/lab/board/resdoc.py` 从原始结果文件生成（板上测量、Vivado 报告）；没有原始文件的放在 `docs/results-more.json` 并注明出处。细节、过程和坑见 [WIN98-NOTES.md](WIN98-NOTES.md)。
 

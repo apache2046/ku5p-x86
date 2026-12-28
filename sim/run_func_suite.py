@@ -75,7 +75,7 @@ def main():
     run_step("Tier F1c: x87 Transcendentals, FPREM1 IEEE & INS/OUTS", [sys.executable, "sim/test_x87_trans.py"])
     run_step("Tier F1d: M1.2 Protected-Mode & V86 End-to-End System Suite (8 cases)", [sys.executable, "sim/test_sys_m12.py"])
     run_step("Tier F1e: M1.3 2-Level Paging MMU End-to-End Suite (6 cases)", [sys.executable, "sim/test_paging_m13.py"])
-    if os.path.isdir("/Volumes/ext_data/github/XCKU5P/x86_graphics_reference_library/verification/80386-protected/v1"):
+    if os.path.isdir(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "x86_graphics_reference_library/verification/80386-protected/v1")):
         run_step("Tier F1f: 86Box 80386 Protected-Mode, V86 & Paging Suite (122 files / 6,100 cases)", [sys.executable, "sim/test_protected_mode.py", "--include-paging"])
 
     if args.mode == "fast":

@@ -20,7 +20,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TB = os.path.join(ROOT, "sim", "tb_k62")
-DEFAULT_SUITE = "/Volumes/ext_data/github/XCKU5P/x86_graphics_reference_library/verification/80386-protected/v1"
+DEFAULT_SUITE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "x86_graphics_reference_library/verification/80386-protected/v1")
 
 SEG_ORDER = ["es", "cs", "ss", "ds", "fs", "gs"]
 GPR_ORDER = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"]

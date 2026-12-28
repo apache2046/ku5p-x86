@@ -45,7 +45,11 @@ fpga/clockInfo.txt
 fpga/cong/
 fpga/iter_*_CongestedCLBsAndNets.txt
 fpga/tight_setup_hold_pins.txt
-fpga/ip/
+# (of the IP only its settings)
+fpga/ip/*
+!fpga/ip/ddr4_0/
+fpga/ip/ddr4_0/*
+!fpga/ip/ddr4_0/ddr4_0.xci
 *.dcp
 *.bit
 *.ltx
@@ -82,3 +86,4 @@ sim/tb_card
 sim/tb_card_640
 sim/tb_card_top
 sim/tb_voodoo_bench
+sim/trans_cmp/

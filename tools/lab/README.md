@@ -283,7 +283,6 @@
 | `timeproof.py` | timeproof.py <set> <commit> <commit> [insns]: spd.py says BYTES DIFFER for two versions of the core: is it only because the program reads the time (RDTSC)? Both versions are built with an RDTSC that always gives the same number (not a count of RDTSC: instructi … |
 | `trials.py` | trials.py <tag> <vm>[:<runs side by side>][,<vm>...] <directive>[,<directive>...] [over=0.08] [threads=4] [route] [stop=<ns>]: several placements of one netlist (.build/<tag>/fpga/out_pc_soc/post_opt.dcp, which may still be on its way), then the list of their  … |
 | `trlat.py` | trlat.py [tb_k62]: latency of the slow x87 instructions in clocks (dependent chains), and of the integer conversions of old C libraries; the values of a Pentium II (Fog's tables, from memory: check before quoting) |
-| `tscan.py` | tscan.py <regex> [max]: Bash commands of this session's transcript that match (own notes on how something was run) |
 | `violpc.py` | violpc.py <build> <scene> <insns>: which loads cause the order violations (from the trace of flushes, if the build prints them) |
 | `vtcl.py` | vtcl.py <tag> <vm> <file in .build/<tag>/fpga> [KEY=value...]: a Tcl script in Vivado 2025.2, in the foreground; prints the lines with >>> and the errors |
 | `wait4.py` | wait4.py <file> <regex> <max s>: wait until a line matches, print the last lines |

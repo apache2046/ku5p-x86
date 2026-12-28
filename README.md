@@ -1,89 +1,75 @@
-# ku5p-x86-claude
+# KU5P x86 PC
 
-一台做在 FPGA 开发板上的 PC：自己设计的乱序执行 x86 处理器，加上 S3 与 3dfx Voodoo 两块显卡、IDE 硬盘、声卡、键盘鼠标，能运行 Windows 98、2000、XP 和那个年代的游戏、应用程序。
-这是 Gemini 的 `ku5p-x86`（v6.4）的优化版；原目录没有改动。
+English | [中文](README.zh-CN.md)　·　[Project page](https://apache2046.github.io/ku5p-x86/en/)　·　[Technical report (Chinese)](https://apache2046.github.io/ku5p-x86/#top)
 
-- 板子：正点原子 ATK-KU5（Xilinx Kintex UltraScale+ `xcku5p-ffvb676-2-i`，2 GB DDR4），HDMI 输出 720p60。
-- 处理器：3 发射乱序 i686（P6 指令集加 MMX、80 位 x87），一级缓存 64 KB（指令）＋128 KB（数据），二级缓存 1 MB。
-- **先看这一页：[docs/index.html](docs/index.html)**（用浏览器打开）：结构、优化、缺陷、成绩和方法，数字都带出处。
-- 性能、修过的缺陷、已知限制：[docs/RESULTS.md](docs/RESULTS.md)。与 1997～2001 年真实处理器的比较：[docs/research/cpu2000.md](docs/research/cpu2000.md)。
+[![Windows XP desktop, taken from the HDMI output of the board](docs/img/winxp.webp)](https://apache2046.github.io/ku5p-x86/en/)
 
-## 使用
+A PC inside a single FPGA. The out-of-order x86 processor, the chipset, an S3 2D adapter and a 3dfx Voodoo 3D accelerator are all logic in one Kintex UltraScale+ `xcku5p-ffvb676-2-i` on the ALIENTEK ATK-KU5 board. It runs unmodified Windows 98 SE, Windows 2000 SP4, Windows XP SP3 and Linux, and the games and programs of that time.
 
-```sh
-./ku5 capture                 # 采集卡驱动怎么启动（要在自己的终端里输入密码，一直开着）
-./ku5 start                   # 启动磁盘和键鼠服务，烧写当前正式版，启动 Windows 98，打开画面窗口
-./ku5 stop                    # 正常关闭 Windows（98、2000 或 XP），停止服务
-./ku5 start --cd 游戏.iso      # 带一张光盘；运行中 ./ku5 cd 另一张.iso，./ku5 eject
-./ku5 start --image games_c   # 换一张磁盘：lab（默认）、games_a、games_c、games_d、apps
-./ku5 start --image w2k       # Windows 2000（约一分钟到登录画面；登录名 Administrator，密码留空）
-./ku5 start --image xp        # Windows XP SP3（自动登录）
-./ku5 card                    # 从板上卡槽里的 TF 卡启动（开机菜单；./ku5 card 4 直接进第 4 张盘）
-```
-
-桌面上每个能跑的游戏有一个图标，双击启动。也可以按 Win+R，输入 `d:\play` 列出这张盘上的游戏，`d:\play 名字` 启动：
-
-| 磁盘 | 上面有什么（`d:\play` 用的名字） |
-|---|---|
-| `lab` | starcraft、redalert、diablo、warcraft、warcraft2、pal、doom、heretic、hexen、strife、quake、quake2 |
-| `games_a` | aoe1、diablo2、worms2、alpha（半人马座阿尔法星）、unreal、fallout、tombraider、tombraider2、tiberian、mdk、baldur |
-| `games_c` | aoe2、diablo2、mdk、baldur、tribes、heroes3、caesar3、hospital、outpost2、halflife、nfs、trucks、gta、duke3d、shadow、derby、war2demo、zsnes，和 `lab` 里除星际以外的 |
-| `games_d` | 泰伯利亚之日完整版（带烈焰风暴）、虚幻竞技场：用桌面图标 |
-| `apps` | winamp、vdub、second（Second Reality），另有 MPlayer、LAME、Xvid、Crafty、Prime95 等测试程序 |
-
-用 3D 显卡（3dfx Voodoo）的游戏，桌面图标带“3D”：`games_d` 的 Unreal Tournament 3D，`games_a` 的 Unreal 3D，`games_c` 的 Half-Life Uplink 3D 和 Diablo II 3D。这些盘里已装好 3dfx 的官方驱动；以前克隆的盘没有，用 `--fresh` 换一份（原来的改名保留）。TF 卡上的盘也有。驱动和游戏都不在仓库里。
-
-每张盘第一次用时克隆一份给你（`my_<名字>.img`），改动都在自己的那份里；测试用的原件不变。
-
-**不接电脑启动**：板上的配置闪存里已写入 vd15，TF 卡里有 8 张盘。上电后 2 秒内出现菜单，用板上的 KEY1 换下一张、KEY0 启动；什么都不按，10 秒后启动第 1 张。盘：1 Windows 98、2 Windows 2000、3 Windows XP、4 Linux（用户名和密码都是 ku5）、5 games_a、6 games_c、7 games_d、8 apps。整张盘读进板上内存，之后的写入只留在内存里，断电或按 KEY_RST 就恢复原样，卡本身从不被写。键盘和鼠标仍然经网线来自电脑（`./ku5 card` 会启动键鼠服务）。
-换卡的内容：整张卡用 `tools/mkcard.py` 和 `tools/ku5_card.py`，只换一张盘用 `tools/cardslot.py`；XP 这样的 FAT32 盘先用 `tools/lab/nt5/shrink32.py` 缩到 1792 MB。
-
-`./ku5` 不带参数列出全部命令。画面窗口（KU5View）里 ⌘K 开始或结束用本机键鼠控制板子，⌘G 是游戏模式（锁定指针）。
-`./ku5 start` 只把位流写进 FPGA 的 SRAM，断电后又从闪存启动。闪存里出厂时的内容备份在 `.build/flash/original_a.bin`（SHA-256 6dd901b2…），写回：`openFPGALoader -c digilent_hs2 --fpga-part xcku5p-ffvb676 -f --verify --file-type bin 文件`。换成新版本：`fpga/flash_bit.tcl` 生成闪存用的位流，再用同一条命令写入。
-
-需要的东西：
+This is the second generation (branch `main`, release vd15). The first one, v6.4, is on branch [`v1`](https://github.com/apache2046/ku5p-x86/tree/v1).
 
 | | |
 |---|---|
-| 烧写 | Digilent HS2 接 JTAG，`openFPGALoader` |
-| 网线 | 板子的网口直连本机一个 USB 网口，千兆（磁盘、键盘、鼠标都走这根线）。地址由 `tools/lab/board/netup.py check\|on\|off` 设置，不碰其他网络 |
-| 画面 | HDMI 接显示器；要在本机看画面或截图，接 UGREEN 95348 采集卡，用自己写的驱动 `tools/hdmicap/uvcrgb.c`（逐位无损 RGB） |
-| 磁盘 | 一个原始磁盘镜像。镜像本身只读，Windows 的改动写进旁边的 `.cow` 文件 |
+| Processor | three-wide out-of-order i686 with 80-bit x87 and MMX, 64-entry reorder buffer, 64 + 128 KB L1, 1 MB L2 |
+| Clocks | 166.7 MHz processor and platform, 125 MHz 3D, 250 MHz memory side; all timing met after routing |
+| Platform | i440FX/PIIX3 class: 128 MB of memory, IDE disk and CD-ROM, SB16 and OPL3, HDMI 720p60, gigabit Ethernet, microSD |
+| Graphics | S3 Trio64V+ compatible, 4 MB; 3dfx Voodoo Graphics compatible, 4 + 4 MB |
+| Area | 169,816 LUTs (78.3 %), 420.5 block RAMs, 64 UltraRAMs, 267 DSPs |
 
-## 目录
+## Speed
 
-| 目录 | 内容 |
-|---|---|
-| `rtl/` | 处理器内核（SystemVerilog） |
-| `soc/` | 整机：缓存外的内存、S3 显卡（`vendor/s3`）、3dfx Voodoo（`voodoo/` 是接口，`vendor/zsst` 是芯片）、芯片组（`vendor/pc_chipset`）、IDE 硬盘和光驱、键鼠、网络上的磁盘（`net/`）、BIOS（`firmware/`） |
-| `fpga/` | 顶层约束和 Vivado 脚本 |
-| `sim/`、`tests/` | 仿真、单元测试、整机测试；`tests/mutants.json`：每个修过的缺陷都能放回去，检验测试抓得到它 |
-| `tools/` | `ku5_server.py`（磁盘、键鼠、光驱的主机端）、`hdmicap/`（采集和画面窗口）、`lab/`（板测、分析、构建脚本） |
-| `benches/` | 基准程序；`era95/` 是 SPEC95 同名程序的开源替代 |
-| `release/` | 正式版位流；`release/current` 指向当前版 |
-| `docs/` | 见下 |
-| `.build/` | 不进仓库：构建、`lab/`（镜像、板测原始结果）、`wt/`（工作树） |
+Measured on the board, against v6.4 on the same board at 160 MHz (geometric means):
 
-## 改代码之后
+| Work | Speed ratio |
+|---|--:|
+| Applications (6 and 7 programs; includes MMX and 32-bit disk access) | 2.12–2.40 |
+| SPEC95-class programs (12 open stand-ins) | 1.62 |
+| DOS games (13 tests) | 1.61 |
+| StarCraft battle replays (2) | 1.42–1.49 |
+| of which the clock | 1.04 |
+
+Compared with published results of real machines it is as fast as a Pentium II of about 250 to 450 MHz, depending on the program ([sources](docs/research/cpu2000.md), Chinese). With the Voodoo: Half-Life: Uplink 50.6 fps, Unreal 30.0 fps, Unreal Tournament 14.2 fps, all at 640×480.
+
+## Try it without a board
+
+Needs Verilator and Python 3.
 
 ```sh
-make regress                  # 快速回归，5～10 分钟（要有 unicorn、numpy：python3 tools/lab/setup.py 会建好环境）
-make regress-soc              # 整机（真 BIOS、硬盘、光驱、显卡模式）
-make regress-mutants          # 把已知缺陷逐个放回去，检验测试
-python3 tools/lab/sim/build.py <标签> <虚拟机> 8 prog=SYNTH_AREA     # 综合到 post_opt.dcp（Vivado 2025.2，约 1 小时，内存峰值 18 GB）
-python3 tools/lab/sim/trials.py <标签> <虚拟机>:3 ExtraTimingOpt,AltSpreadLogic_high,ExtraNetDelay_high route     # 几次布局挑最好的一次布线
-python3 tools/lab/board/fullboard.py <位流> <标签>                    # 整套板测，无人值守
-python3 tools/lab/board/report.py <旧标签> <新标签>                    # 对比表
+git clone https://github.com/apache2046/ku5p-x86.git
+cd ku5p-x86
+python3 tools/lab/setup.py      # Python environment (unicorn, numpy, pillow)
+make regress                    # lint, module tests, directed and random programs
 ```
 
-改动的规矩：先在仿真里和旧内核做同样的工作（写入逐字节一致）再比速度；先核对画面再看帧率；每个找到的缺陷都加一个测试和一条植入缺陷。
+## Build and start
 
-## 文档
+The repository has no bitstream, operating systems, games or 3dfx driver. With Vivado 2025.2:
 
-- [docs/index.html](docs/index.html)：设计与优化的网页，由 [docs/design/](docs/design/) 里的 `parts/*.md`（正文）、`figures.py`（图）、`facts.json` 和 `page.json`（数字和出处）、`template.html` 生成：`python3 docs/design/build.py`。
-- [docs/WIN98-NOTES.md](docs/WIN98-NOTES.md)：工作笔记：Windows 98 的习惯、每个缺陷和每项优化的来龙去脉、板测数据、方法与坑。**接着做之前先读它。**
-- [docs/RESULTS.md](docs/RESULTS.md)：结果总结。
-- [docs/research/](docs/research/)：调研报告：时序与优化方向、同类项目、测试应用和游戏的来源、同代处理器、Windows 2000/XP、DMA 与检查点。
-- [docs/v6.4/](docs/v6.4/)：原版 v6.4 的网页和说明（[中文](docs/v6.4/README-v6.4.zh-CN.md)），留作对照。
+```sh
+cd fpga
+vivado -mode batch -source regen_ddr4_2025.tcl      # the DDR4 controller, from the settings in ddr4_0.xci
+vivado -mode batch -source build_ku5p_pc.tcl        # the PC, 160 MHz by default; some hours, about 18 GB of memory
+```
 
-第三方的游戏、应用和基准的原始文件不在仓库里；来源在 `docs/research/apps.md`、`games.md`。许可证见 [LICENSE](LICENSE)，`soc/vendor/` 下各部分以各自文件头为准。
+The 166.7 MHz of the release come from the best of several placements of one netlist (`tools/lab/sim/build.py`, `trials.py`). These scripts were written for the author's environment; a complete build on another machine has not been tried yet.
+
+```sh
+./ku5 start                     # loads the bitstream over JTAG, serves disk, keyboard and mouse over Ethernet, starts Windows 98
+./ku5 start --image xp          # another disk image (you make them from your own installation media)
+./ku5 card                      # disks from a microSD card; with the bitstream in the flash memory the board starts without a computer
+```
+
+## Where things are
+
+| Directory | |
+|---|---|
+| `rtl/` | the processor core (SystemVerilog) |
+| `soc/` | the PC around it: memory, disk, network, both graphics cards, sound, BIOS |
+| `fpga/` | constraints and Vivado scripts |
+| `sim/`, `tests/` | test benches; `tests/mutants.json` puts every repaired defect back in to check that the tests find it |
+| `tools/` | host side: `ku5_server.py`, HDMI capture, board tests |
+| `docs/` | project page and report, [results](docs/RESULTS.md), [working notes](docs/WIN98-NOTES.md) (Chinese) |
+
+## Licence
+
+[MIT](LICENSE) for the project itself. Third-party parts keep their own licences: see [THIRD_PARTY.md](THIRD_PARTY.md).

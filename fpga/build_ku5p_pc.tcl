@@ -7,8 +7,7 @@
 #   - Pure-RTL Gigabit Ethernet RGMII UDP: disk image kept in DDR4 (or from a microSD card) + HID + Console
 #   - Physical J16 PS/2 Open-Drain Dual-Mux + 2 GB DDR4 MIG (128 MiB guest RAM)
 #
-# Run from /Volumes/ext_data/github/XCKU5P via:
-#   ./vivado2025_docker/run_vivado_2025.sh batch ku5p-x86-claude/fpga/build_ku5p_pc.tcl   (settings and copies of the tree: tools/lab/sim/build.py)
+# Run in fpga/, after regen_ddr4_2025.tcl:  vivado -mode batch -source build_ku5p_pc.tcl      (settings by environment variables; the releases: tools/lab/sim/build.py, trials.py)
 # ==============================================================================
 set part "xcku5p-ffvb676-2-i"
 set repo ".."

@@ -1,4 +1,4 @@
-# ku5p-x86-claude：结果总结
+# KU5P x86 PC：结果总结
 
 表里的数字由 `tools/lab/board/resdoc.py` 从原始结果文件生成（板上测量、Vivado 报告）；没有原始文件的放在 `docs/results-more.json` 并注明出处。细节、过程和坑见 [WIN98-NOTES.md](WIN98-NOTES.md)。
 

@@ -18,7 +18,7 @@ import argparse, concurrent.futures as cf, glob, importlib.util, json, os, rando
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIM, OUT, CORPUS = ROOT + '/sim', ROOT + '/sim/out/regress', ROOT + '/tests/corpus'
 ME = os.path.abspath(__file__)
-SILICON = os.environ.get('SILICON386', '/Volumes/ext_data/github/XCKU5P/x86_graphics_reference_library/verification/80386-silicon/v1_ex_real_mode')      # (20 files; all 941: github.com/SingleStepTests/80386)
+SILICON = os.environ.get('SILICON386', os.path.dirname(ROOT) + '/x86_graphics_reference_library/verification/80386-silicon/v1_ex_real_mode')      # (20 files; all 941: github.com/SingleStepTests/80386)
 CACHES = ['rtl/l1i_cache.sv', 'rtl/l1d_cache.sv', 'rtl/l2_uram_cache.sv', 'sim/ut/caches_wrap.sv', 'sim/ut/caches.cpp']
 MULDIV = ['rtl/x86_k62_pkg.sv', 'rtl/int_muldiv.sv', 'sim/ut/muldiv_wrap.sv', 'sim/ut/muldiv.cpp']
 TRANS = ['rtl/x87_trans_rom.sv', 'rtl/x87_trans.sv', 'sim/ut/trans_wrap.sv', 'sim/ut/trans.cpp']

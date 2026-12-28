@@ -3,7 +3,7 @@ import ast, os, re, shutil
 from ku import *
 D = W + '/tools/lab'; os.makedirs(D, exist_ok=True)
 SIM = '''ku build bld2 stopb ckb ckmany ckvar spd perturb mispl refill tdsum tdfull sysops hot hotw ckdis cptr2 cpview2 cpstat missprof missana cachebuild cachemany2 cachefind cachedbg cachehang fz ooc2 ooc_bpu pathdet pathsum
- pgrp dse hierlut merge16 soctier2 wait4 tscan ra95b ldport violpc segstat lines fields load status icp1 tg1 nli1 mutrate dcptim soctier3 mshr pgrp2 lmcov lmone guardmem mktree area getfile gdimode latsens ldiff cycdiff pcdiff profcommit keeplab'''.split()
+ pgrp dse hierlut merge16 soctier2 wait4 ra95b ldport violpc segstat lines fields load status icp1 tg1 nli1 mutrate dcptim soctier3 mshr pgrp2 lmcov lmone guardmem mktree area getfile gdimode latsens ldiff cycdiff pcdiff profcommit keeplab'''.split()
 def put(src, sub):
     d = f'{D}/{sub}'; os.makedirs(d, exist_ok=True); shutil.copy(src, d + '/' + os.path.basename(src)); return os.path.basename(src)
 def head(f):

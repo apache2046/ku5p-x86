@@ -639,19 +639,19 @@
  ],
  "shots": [
   {
-   "src": "design/img/ut.png",
+   "src": "img/ut.webp",
    "alt": "虚幻竞技场的片头，HDMI 采集的原始像素（640×480）"
   },
   {
-   "src": "design/img/unreal.png",
+   "src": "img/unreal.webp",
    "alt": "Unreal 的时间演示，左上角是游戏自己的帧率"
   },
   {
-   "src": "design/img/halflife.png",
+   "src": "img/halflife.webp",
    "alt": "半条命 Uplink，3dfx 的小 OpenGL"
   },
   {
-   "src": "design/img/diablo2.png",
+   "src": "img/diablo2.webp",
    "alt": "暗黑破坏神 II，Glide 模式，左上角是游戏自己的帧率"
   }
  ],
