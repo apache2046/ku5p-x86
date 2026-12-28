@@ -20,6 +20,16 @@ def games(img):
             x = get(img, D, a)
             if x is None: print('   no', a); continue
             x = x.decode('latin1'); y = re.sub(r'(?i)(unrealtournament\.exe|unreal\.exe)', lambda m: m[0] + f' ini={n.upper()[:6].lower()}gl.ini', x); assert y != x, x; put(img, D, o, y.encode('latin1')); print(y.replace('\r', ''))
+def names(img): return {x.strip().upper() for x in subprocess.run(['mdir', '-b', '-a', '-i', f'{img}@@{C}', '::/WINDOWS/SYSTEM/'], env=E, capture_output=True).stdout.decode('latin1').split('\n') if x.strip()}
+def carry(old, new):
+    """what the games of this disk had put on its own C: (Worms 2 ends with an error at the start of a game without its video decoder: file and line VIDC.MKVC in SYSTEM.INI)"""
+    x, y = (get(i, C, 'WINDOWS/SYSTEM.INI').decode('latin1') for i in (old, new)); sec = lambda t: re.search(r'(?is)\[drivers32\]\r?\n(.*?)(?=\r?\n\[|\Z)', t)[1]; have = {l.split('=')[0].strip().lower() for l in sec(y).splitlines() if '=' in l}
+    add = [l.strip() for l in sec(x).splitlines() if '=' in l and l.split('=')[0].strip().lower() not in have]
+    for l in add:
+        n = os.path.basename(l.split('=')[1].strip().replace('\\', '/')); d = get(old, C, 'WINDOWS/SYSTEM/' + n)
+        if d and get(new, C, 'WINDOWS/SYSTEM/' + n) is None: put(new, C, 'WINDOWS/SYSTEM/' + n, d)
+    if add: i = y.index('\n', y.lower().index('[drivers32]')) + 1; put(new, C, 'WINDOWS/SYSTEM.INI', (y[:i] + ''.join(l + '\r\n' for l in add) + y[i:]).encode('latin1')); print('   taken over:', add)
+    gone = sorted(n for n in names(old) - names(new) if n.endswith(('.DLL', '.OCX', '.DRV', '.AX', '.VXD', '.ACM'))); print('   program files of the old C: that are missing:', gone or 'none')
 b = I + 'vd_games_d.img'; assert not os.path.exists(b[:-4] + '.cow'), 'changes not merged'
 clean(b); a = get(b, C, 'AUTOEXEC.BAT') or b''
 if b'FX_GLIDE' not in a: put(b, C, 'AUTOEXEC.BAT', a.rstrip(b'\r\n\x1a') + b'\r\nSET FX_GLIDE_NO_SPLASH=1\r\n')
@@ -30,5 +40,5 @@ for n in sys.argv[1:]:
         left = D
         while left: x = s.read(min(left, 1 << 22)); h.write(x); left -= len(x)
     # (the master boot record belongs to C:'s disk; both images have the same partitions)
-    m = [open(x, 'rb').read(512)[446:510] for x in (f'{I}{n}.img', b)]; assert m[0] == m[1], 'other partitions'; games(o); print(subprocess.run(['python3', '-B', labpath.W + '/tools/lab/board/fsckimg.py', o], capture_output=True, text=True).stdout.strip())
+    m = [open(x, 'rb').read(512)[446:510] for x in (f'{I}{n}.img', b)]; assert m[0] == m[1], 'other partitions'; carry(f'{I}{n}.img', o); games(o); print(subprocess.run(['python3', '-B', labpath.W + '/tools/lab/board/fsckimg.py', o], capture_output=True, text=True).stdout.strip())
 print(subprocess.run(['python3', '-B', labpath.W + '/tools/lab/board/fsckimg.py', b], capture_output=True, text=True).stdout.strip())
