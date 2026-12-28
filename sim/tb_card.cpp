@@ -63,7 +63,8 @@ static void ui_sample() {
     else { Rd r; r.b = mem(a); r.at = now_ui + 18 + rnd() % 40; if (!rq.empty() && r.at <= rq.back().at) r.at = rq.back().at + 1; rq.push_back(r); }
   }
 }
-static void ui_drive() { d->app_rd_data_valid = 0; if (!rq.empty() && now_ui >= rq.front().at) { d->app_rd_data_valid = 1; std::memcpy(&d->app_rd_data[0], rq.front().b.data(), 32); rq.pop_front(); } d->app_rdy = !one_in(5); d->app_wdf_rdy = !one_in(5); }
+static bool blocked = false;                                                                                            // the memory takes nothing for a while (t_stall)
+static void ui_drive() { d->app_rd_data_valid = 0; if (!rq.empty() && now_ui >= rq.front().at) { d->app_rd_data_valid = 1; std::memcpy(&d->app_rd_data[0], rq.front().b.data(), 32); rq.pop_front(); } d->app_rdy = !one_in(5) && !blocked; d->app_wdf_rdy = !one_in(5) && !blocked; }
 
 // ---- the host ----
 static uint32_t crc32(const uint8_t* b, size_t n) { uint32_t c = ~0u; for (size_t i = 0; i < n; i++) { c ^= b[i]; for (int k = 0; k < 8; k++) c = c & 1 ? c >> 1 ^ 0xEDB88320u : c >> 1; } return ~c; }
@@ -83,7 +84,8 @@ struct Host {
 static std::deque<std::pair<uint64_t, V>> to_fpga; static V rx_cur, tx_cur; static size_t rx_pos = 0; static int rx_gap = 0; static bool tx_was = false;
 static void to(const V& b, uint64_t delay = 0) { if (cable) to_fpga.push_back({t + delay, b}); }
 static Sec cd_sector(uint32_t l) { return hash(0xCDCDCD, l); }
-static void piece(uint32_t l, bool rep) { l &= ~1u; V p(1024); for (int i = 0; i < 2; i++) { Sec s = l >> 27 ? cd_sector(l + i) : h.get(l + i); std::memcpy(&p[512 * i], s.data(), 512); } to(ku5(6, rep, rnd(), l, l >> 27 ? 0 : h.id << 16 | h.next, p), rnd() % 8000000); }
+// (two random numbers in one expression: every compiler has its own order, and the same seed was another test on another machine)
+static void piece(uint32_t l, bool rep) { l &= ~1u; uint16_t seq = rnd(); uint64_t late = rnd() % 8000000; V p(1024); for (int i = 0; i < 2; i++) { Sec s = l >> 27 ? cd_sector(l + i) : h.get(l + i); std::memcpy(&p[512 * i], s.data(), 512); } to(ku5(6, rep, seq, l, l >> 27 ? 0 : h.id << 16 | h.next, p), late); }
 static int src() { return d->card_st[0] & 3; } static int sel() { return d->card_st[0] >> 3 & 31; }
 static void host_frame(const V& f) {
   if (f.size() < 60 || f[13] || ipsum(&f[14]) || std::memcmp(&f[42], "KU5P", 4)) { if (!(f.size() >= 60 && f[13] == 6)) BAD("a frame that is none"); return; } if (!h.mode) return;
@@ -277,6 +279,14 @@ static void t_fill() {
     uint32_t gone = 0; for (uint32_t i = 0; i < c.disks[n].len; i++) gone += !c.reads.count(c.disks[n].start + i); CHECK(!gone, "disk %d: %u sectors were never read, but everything is said to be in the memory", n, gone); run(200); out(); for (int i = 0; i < 200; i++) rd(rnd() % c.disks[n].len); ends(c);
   }
 }
+// the memory takes nothing for 250 us, again and again while the disk is copied into it: both pages between card and store are full then, the clock of the card has to stand still, and no sector may be lost.
+// (The tests with random numbers come to this state only sometimes)
+static void t_stall() {
+  Card c = four(0x4450000, 1200); window(&c, 0); power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); menu(0xA0); if (!until([] { return started(2, 0); }, 20000)) BAD("no disk");
+  int n = 0, stood = 0; while (!(d->card_st[0] >> 14 & 1) && n < 200) { run(40 + n % 7 * 9); if (d->card_st[0] >> 14 & 1) break; blocked = true; run(200); uint64_t k = c.c.clocks; run(50); stood += k == c.c.clocks; blocked = false; n++; }
+  if (!until([] { return d->card_st[0] >> 14 & 1; }, 200000)) BAD("the memory is never full"); std::printf("  the memory took nothing for 250 us %d times, the clock of the card stood still in %d of them\n", n, stood); CHECK(n >= 10, "only %d stops", n); CHECK(stood >= n - 1, "the clock of the card goes on without room for a sector");
+  run(200); out(); for (uint32_t i = 0; i < c.disks[0].len; i++) rd(i); ends(c);
+}
 // sectors that cannot be read: an error for the PC, everything else goes on
 static void t_bad() {
   Card c = four(0x5550000, 1600); c.c.unreadable = [&](uint32_t l) { return l == c.disks[0].start + 700 || l == c.disks[0].start + 1501; }; window(&c, -1); power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); window(&c, 0); menu(0xA0); if (!until([] { return started(2, 0); }, 20000)) BAD("no disk");
@@ -312,8 +322,8 @@ static void t_mix(double ms, bool wide) {
   SdCard& s = c.c; if (!wide) { s.flip_data = one_in(2) ? 0 : 200; s.flip_cmd = one_in(2) ? 0 : 150; s.drop_cmd = one_in(2) ? 0 : 150; s.can_hs = !one_in(4); s.t_od = 6000 + rnd() % 8000; } s.long_one = one_in(3) ? 60 : 0; s.t_long = 2000000000ull; bool net = one_in(2) || wide;
   window(&c, -1); power(&c); h.mode = net ? 2 : 0; h.cd = net; h.flood = net ? wide ? 2 : 1 : 0; if (!until([] { return started(2, 16); }, 300000)) { BAD("no menu"); return; } int n = wide ? 0 : rnd() % 4; window(&c, n); menu(0xC0); run(2); menu(0xA0 | n); if (!until([&] { return started(2, n); }, 300000)) { BAD("no disk"); return; }
   uint32_t L = disk.len; pick = [L, wide]() -> uint32_t {
-    if (d->cd_on && one_in(8)) return 1u << 27 | (one_in(3) ? rnd() % (1u << 26) : rnd() % 4000); if (one_in(60)) return L + rnd() % 1000 + (one_in(2) ? (7u << 19) : 0);
-    if (wide) { static std::vector<uint32_t> old; if (!old.empty() && one_in(2)) return old[rnd() % old.size()]; uint32_t l = (rnd() % 7) << 19 | rnd() % (one_in(2) ? 1u << 19 : 3000); l = std::min(l, L - 1); old.push_back(l); return l; }
+    if (d->cd_on && one_in(8)) return 1u << 27 | (one_in(3) ? rnd() % (1u << 26) : rnd() % 4000); if (one_in(60)) { uint32_t l = L + rnd() % 1000; return l + (one_in(2) ? (7u << 19) : 0); }
+    if (wide) { static std::vector<uint32_t> old; if (!old.empty() && one_in(2)) return old[rnd() % old.size()]; uint32_t l = (rnd() % 7) << 19, m = one_in(2) ? 1u << 19 : 3000; l = std::min(l | rnd() % m, L - 1); old.push_back(l); return l; }
     return one_in(3) ? rnd() % std::min(L, 600u) : one_in(20) ? L - 1 - rnd() % 80 : rnd() % L; };
   guest_on = true; if (net) h.mode = one_in(2) ? 1 : 2; uint64_t e = t + (uint64_t)(ms * 1e9), ev = t + 500000000; int resets = 0, pulls = 0, swaps = 0;      // (with a disk of its own that nobody wants)
   while (t < e) {
@@ -329,7 +339,7 @@ static void t_mix(double ms, bool wide) {
 
 int main(int argc, char** argv) {
   std::string w = argc > 1 ? argv[1] : "all"; uint64_t seed = argc > 2 ? strtoull(argv[2], 0, 0) : 1; double ms = argc > 3 ? atof(argv[3]) : 60; trace = argc > 4; rs ^= seed * 0xD1342543DE82EF95ULL; for (int i = 0; i < 20; i++) rnd(); d = new D; d->soc_rst = d->ui_rst = d->gmii_rst = 1; d->sd_cmd_i = 1; d->sd_dat_i = 15; d->sd_cd_n = 1; d->app_rdy = d->app_wdf_rdy = 1; d->eval(); run(1); d->init_calib_complete = 1;
-  struct { const char* n; std::function<void()> f; } T[] = {{"places", t_places}, {"boot", t_boot}, {"claim", t_claim}, {"alien", t_alien}, {"fill", t_fill}, {"bad", t_bad}, {"kinds", t_kinds}, {"cable", t_cable}, {"mix", [&] { t_mix(ms, false); }}, {"wide", [&] { t_mix(ms, true); }}}; bool any = false;
+  struct { const char* n; std::function<void()> f; } T[] = {{"places", t_places}, {"boot", t_boot}, {"claim", t_claim}, {"alien", t_alien}, {"fill", t_fill}, {"stall", t_stall}, {"bad", t_bad}, {"kinds", t_kinds}, {"cable", t_cable}, {"mix", [&] { t_mix(ms, false); }}, {"wide", [&] { t_mix(ms, true); }}}; bool any = false;
   for (auto& x : T) if (w == "all" || w == x.n) { any = true; test = x.n; int e = errors; x.f(); if (d->v_lost) BAD("%u times a place was taken from sectors of the disk", d->v_lost); if (d->q_len && src() == 2) BAD("the queue for the host is not empty"); std::printf("%s %s (seed %llu, %.0f ms)\n", errors == e ? "ok   " : "WRONG", x.n, (unsigned long long)seed, t / 1e9); std::fflush(stdout); }
   if (!any) { std::printf("no test %s\n", w.c_str()); return 1; } std::printf(errors ? "tb_card: FAILED (%d)\n" : "tb_card: PASS\n", errors); return errors ? 1 : 0;
 }

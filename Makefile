@@ -186,6 +186,7 @@ card-1:
 card-2:
 	sim/tb_card alien
 card-3:
+	sim/tb_card stall
 	sim/tb_card kinds
 	sim/tb_card_640 boot
 card-4:
