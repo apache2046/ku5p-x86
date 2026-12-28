@@ -1,4 +1,4 @@
-// The S3 Trio64V+'s graphics engine (docs/M7.md of kr260-pc): the 8514/A-style
+// SPDX-License-Identifier: GPL-3.0-or-later. From kr260-pc (github.com/the-parts-bin/kr260-pc, rtl/video/s3/s3_accel.sv), changed here. The S3 Trio64V+'s graphics engine (docs/M7.md of kr260-pc): the 8514/A-style
 // drawing engine as 86Box has it (vid_s3.c: s3_accel_out_fifo,
 // s3_accel_start), in 8-, 16- and 32-bit colour, up to 8 bytes of a row in a step.
 //

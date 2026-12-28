@@ -16,6 +16,19 @@ This is the second generation (branch `main`, release vd15). The first one, v6.4
 | Graphics | S3 Trio64V+ compatible, 4 MB; 3dfx Voodoo Graphics compatible, 4 + 4 MB |
 | Area | 169,816 LUTs (78.3 %), 420.5 block RAMs, 64 UltraRAMs, 267 DSPs |
 
+## Compared with other open-source x86 PCs on FPGAs
+
+To our knowledge the fastest one that has been published. Phil's DOS benchmark pack, 320×200, frames a second:
+
+| | this project | [z86_pc 0.2](https://github.com/nand2mario/z86_pc) | [ao486 TetriumDX](https://github.com/ZbuntowanyKamulec/ao486_TetriumDX_MiSTer) | [open486](https://github.com/open486/open486_fpga) |
+|---|--:|--:|--:|--:|
+| 3DBench 1.0c | **370.9** | 154.7 | 110.7 | 95.6 |
+| PC Player Benchmark | **134.1** | 61.8 | 22.6 | 22.8 |
+| Doom demo3, maximum detail | **197.1** | 90.0 | 50.6 | 50.4 |
+| Quake demo1 | **94.6** | 37.8 | 16.5 | 17.0 |
+
+The figures of the other projects are from their own pages (28 December 2026), not measured again; devices and conditions differ. The out-of-order processor, a 2D engine and a Voodoo share one FPGA without an ARM core. z86 is the closest relative, and its out-of-order core was public first. Conditions, sources and what others do better: [peers.md](docs/research/peers.md) (Chinese).
+
 ## Speed
 
 Measured on the board, against v6.4 on the same board at 160 MHz (geometric means):
@@ -79,4 +92,4 @@ The 166.7 MHz of the release come from the best of several placements of one net
 
 ## Licence
 
-[MIT](LICENSE) for the project itself. Third-party parts keep their own licences: see [THIRD_PARTY.md](THIRD_PARTY.md).
+[MIT](LICENSE) for the files written here, the processor core among them. The PC also contains parts under the GPL 3.0 (S3 adapter, shell of the Voodoo card), so the whole PC and its bitstreams are passed on under the [GPL 3.0](LICENSES/GPL-3.0.txt). Origins and licences of all parts: [THIRD_PARTY.md](THIRD_PARTY.md).

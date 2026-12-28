@@ -97,7 +97,8 @@ def tasks(tier, py, tb, seed, jobs):
     T.append(('module', 'vhid', ['make', '-C', ROOT, 'vhid'], 'virtual keyboard and mouse: every byte, answer, movement and click as a BIOS, a DOS driver and Windows 98 read them; nothing hangs'))
     for m in ('test_win98_std', 'test_sys_m12', 'test_paging_m13', 'test_nt5'):
         for f in functions(m): T.append(('directed', f if m == 'test_win98_std' else m.split('_')[1] + f[4:], me + ['func', m, f], ''))
-    for f in ('unit_tests', 'func_conformance', 'test_mode16_seg', 'test_x87_trans', 'test_protected_mode', 'diff_unicorn'): T.append(('directed', f, [py, '-B', f'{SIM}/{f}.py'], ''))
+    for f in ('unit_tests', 'func_conformance', 'test_mode16_seg', 'test_x87_trans', 'test_protected_mode', 'diff_unicorn'):
+        if f != 'test_protected_mode' or os.path.isdir(os.path.dirname(ROOT) + '/x86_graphics_reference_library/verification/80386-protected/v1'): T.append(('directed', f, [py, '-B', f'{SIM}/{f}.py'], ''))      # (its cases are not in the repository)
     for f in sorted(glob.glob(CORPUS + '/*.asm')): T.append(('corpus', os.path.basename(f)[:-4], me + ['corpus', f], ''))
     cats = re.findall(r'^    "(\w+)":\s+\(gen_\w+,\s+(\d+)\)', open(SIM + '/fuzz_unicorn.py').read(), re.M); k = 1.5 if full else 0.15
     for i, (c, n) in enumerate(cats):

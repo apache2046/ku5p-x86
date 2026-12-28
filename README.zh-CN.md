@@ -8,6 +8,8 @@
 
 这是第二代设计（分支 `main`，发布版 vd15）。第一代 v6.4 在分支 [`v1`](https://github.com/apache2046/ku5p-x86/tree/v1)；同样的工作，现在快 1.4～2.4 倍。
 
+**据我们所知，这是成绩最高的开源 FPGA x86 PC**：同一个 DOS 测试包的四项（3DBench 370.9、PC Player 134.1、Doom 197.1、Quake 94.6 帧/秒）都是已公开的第二名 z86_pc 的 2.2～2.5 倍。别人的数字取自各自的说明，条件和出处见 [docs/research/peers.md](docs/research/peers.md)。
+
 - 板子：正点原子 ATK-KU5（Xilinx Kintex UltraScale+ `xcku5p-ffvb676-2-i`，2 GB DDR4），HDMI 输出 720p60。
 - 处理器：3 发射乱序 i686（P6 指令集加 MMX、80 位 x87），一级缓存 64 KB（指令）＋128 KB（数据），二级缓存 1 MB。
 - **先看[项目主页](https://apache2046.github.io/ku5p-x86/)**（源文件 [docs/index.html](docs/index.html)）：结构、优化、缺陷、成绩和方法，数字都带出处。
@@ -106,4 +108,4 @@ python3 tools/lab/board/report.py <旧标签> <新标签>                    # �
 - [docs/research/](docs/research/)：调研报告：时序与优化方向、同类项目、测试应用和游戏的来源、同代处理器、Windows 2000/XP、DMA 与检查点。
 - [docs/v6.4/](docs/v6.4/)：原版 v6.4 的网页和说明（[中文](docs/v6.4/README-v6.4.zh-CN.md)），留作对照。
 
-第三方的游戏、应用和基准的原始文件不在仓库里；来源在 `docs/research/apps.md`、`games.md`。项目自身以 [MIT 许可证](LICENSE)发布；第三方部分见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+第三方的游戏、应用和基准的原始文件不在仓库里；来源在 `docs/research/apps.md`、`games.md`。为本项目写的文件（包括处理器核）以 [MIT 许可证](LICENSE)发布。整机还包含 GPL 3.0 的部分（S3 显卡、Voodoo 卡的外壳），所以整机和位流按 [GPL 3.0](LICENSES/GPL-3.0.txt) 分发。各部分的来源和许可证见 [THIRD_PARTY.md](THIRD_PARTY.md)。

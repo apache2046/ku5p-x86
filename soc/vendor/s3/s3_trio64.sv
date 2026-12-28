@@ -1,4 +1,4 @@
-// The S3 Trio64V+ (86C765) as a PCI card (docs/M7.md of kr260-pc): its VGA core
+// SPDX-License-Identifier: GPL-3.0-or-later. From kr260-pc (github.com/the-parts-bin/kr260-pc, rtl/video/s3/s3_trio64.sv), changed here. The S3 Trio64V+ (86C765) as a PCI card (docs/M7.md of kr260-pc): its VGA core
 // (with the S3's extended registers) is ega.sv with S3 = 1, S3_MB megabytes of
 // video memory (4 on the board); here its PCI function, its decode of memory, the CPU's accesses
 // a doubleword at a time.

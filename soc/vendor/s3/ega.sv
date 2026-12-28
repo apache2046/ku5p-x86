@@ -1,4 +1,4 @@
-// IBM EGA, and with VGA = 1 the IBM VGA (docs/M3.md of kr260-pc), structured after the
+// SPDX-License-Identifier: GPL-3.0-or-later. From kr260-pc (github.com/the-parts-bin/kr260-pc, rtl/video/ega/ega.sv), changed here. IBM EGA, and with VGA = 1 the IBM VGA (docs/M3.md of kr260-pc), structured after the
 // EGA's chips: sequencer, CRTC, graphics controller (two chips on the card,
 // one unit here), attribute controller, with 256K of video RAM (four 64K
 // planes); the VGA adds the DAC.
