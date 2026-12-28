@@ -15,6 +15,9 @@
 
 ## 使用
 
+现成的位流在 [Releases](https://github.com/apache2046/ku5p-x86/releases)，只能用于装 `xcku5p-ffvb676-2-i` 的正点原子 ATK-KU5（别的板子引脚不同），下载后放到 `release/vd15/`。电脑一侧的程序按 macOS 编写。
+
+
 ```sh
 ./ku5 capture                 # 采集卡驱动怎么启动（要在自己的终端里输入密码，一直开着）
 ./ku5 start                   # 启动磁盘和键鼠服务，烧写当前正式版，启动 Windows 98，打开画面窗口
@@ -57,7 +60,7 @@
 
 ## 从源码构建
 
-位流、操作系统、游戏和 3dfx 驱动不在仓库里。用 Vivado 2025.2：
+操作系统、游戏和 3dfx 驱动不在仓库里，磁盘映像要用自己的安装介质制作。位流可以下载，也可以用 Vivado 2025.2 生成：
 
 ```sh
 cd fpga

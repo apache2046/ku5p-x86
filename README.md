@@ -41,9 +41,22 @@ python3 tools/lab/setup.py      # Python environment (unicorn, numpy, pillow)
 make regress                    # lint, module tests, directed and random programs
 ```
 
-## Build and start
+## Start it on the board
 
-The repository has no bitstream, operating systems, games or 3dfx driver. With Vivado 2025.2:
+Ready bitstreams are in the [releases](https://github.com/apache2046/ku5p-x86/releases). They are for the ALIENTEK ATK-KU5 with `xcku5p-ffvb676-2-i` only: other boards have other pins. The repository has no operating systems, games or 3dfx driver; disk images are made from your own installation media.
+
+```sh
+curl -L -o release/vd15/ku5p_x86_pc_soc.bit https://github.com/apache2046/ku5p-x86/releases/download/vd15/ku5p_x86_pc_soc.bit
+./ku5 start                     # loads the bitstream over JTAG, serves disk, keyboard and mouse over Ethernet, starts Windows 98
+./ku5 start --image xp          # another disk image
+./ku5 card                      # disks from a microSD card; with the bitstream in the flash memory the board starts without a computer
+```
+
+The host side is written for macOS and needs `openFPGALoader`.
+
+## Build from source
+
+With Vivado 2025.2:
 
 ```sh
 cd fpga
@@ -52,12 +65,6 @@ vivado -mode batch -source build_ku5p_pc.tcl        # the PC, 160 MHz by default
 ```
 
 The 166.7 MHz of the release come from the best of several placements of one netlist (`tools/lab/sim/build.py`, `trials.py`). These scripts were written for the author's environment; a complete build on another machine has not been tried yet.
-
-```sh
-./ku5 start                     # loads the bitstream over JTAG, serves disk, keyboard and mouse over Ethernet, starts Windows 98
-./ku5 start --image xp          # another disk image (you make them from your own installation media)
-./ku5 card                      # disks from a microSD card; with the bitstream in the flash memory the board starts without a computer
-```
 
 ## Where things are
 
