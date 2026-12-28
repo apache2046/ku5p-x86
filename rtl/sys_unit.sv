@@ -3338,15 +3338,21 @@ module sys_unit #(
                 d_flt_vec_q <= EXC_DF;
                 d_ext_bit_q <= 1'b1;
                 desc_ret_q  <= S_VEC_IDT_CHK;
-                st_q        <= pe_w ? S_DESC_LO : S_VEC_RM_LO;
+                st_q        <= S_DESC_LO;
+                if (!pe_w) begin
+                  m_wr_q <= 1'b0; m_addr_q <= idtr_base_q + 32'd32; m_size_q <= 3'd4;
+                  mem_ret_q <= S_VEC_RM_LO; st_q <= S_MEM_GO;
+                  if (idtr_lim_q < 16'd35) begin fin_halt_q <= 1'b1; st_q <= S_FINISH; end
+                end
               end else begin
                 fault_cnt_q <= 2'd1;
                 first_kind_q <= this_kind;
                 if (!pe_w) begin
                   logic [31:0] ivt_off;
                   ivt_off = {22'd0, vec_num_q, 2'b00};
-                  if ((ivt_off + 32'd3) > {16'd0, idtr_lim_q}) begin
-                    fin_halt_q <= 1'b1; st_q <= S_FINISH;
+                  if ((ivt_off + 32'd3) > {16'd0, idtr_lim_q}) begin       // #GP (then #DF, then the stop above)
+                    vec_num_q   <= {3'd0, EXC_GP}; vec_err_q <= {5'd0, vec_num_q, 3'b010};
+                    last_fvec_q <= EXC_GP; last_ferr_q <= {5'd0, vec_num_q, 3'b010};
                   end else begin
                     m_wr_q <= 1'b0; m_addr_q <= idtr_base_q + ivt_off; m_size_q <= 3'd4;
                     mem_ret_q <= S_VEC_RM_LO; st_q <= S_MEM_GO;
@@ -3364,7 +3370,9 @@ module sys_unit #(
               logic [31:0] ivt_off;
               ivt_off = {22'd0, vec_num_q, 2'b00};
               if ((ivt_off + 32'd3) > {16'd0, idtr_lim_q}) begin
-                fin_halt_q <= 1'b1; st_q <= S_FINISH;
+                vec_num_q   <= {3'd0, EXC_GP}; vec_err_q <= {5'd0, vec_num_q, 3'b010};
+                in_fault_q  <= 1'b1; last_faulted_q <= 1'b1;
+                last_fvec_q <= EXC_GP; last_ferr_q <= {5'd0, vec_num_q, 3'b010};
               end else begin
                 m_wr_q <= 1'b0; m_addr_q <= idtr_base_q + ivt_off; m_size_q <= 3'd4;
                 mem_ret_q <= S_VEC_RM_LO; st_q <= S_MEM_GO;

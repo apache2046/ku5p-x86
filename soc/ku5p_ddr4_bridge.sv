@@ -306,6 +306,7 @@ module ku5p_ddr4_bridge (
   logic         w_n_q;                   // two of them (one of each, when both wait)
   // Who has waited too long goes before the reads: the store, the Voodoo, the writes. A memory that is slow for a while makes all three late all the time, so they take turns,
   // and behind each of them a read that can go goes first: whatever the memory does, everybody is served within a few commands
+  // (late is only who can go now: with 28 reads on their way a read of the store must not hold back a write of the Voodoo)
   logic         k_late, g_late;
   logic [1:0]   late_q;                  // who went last: 0 the writes, 1 the store, 2 the Voodoo
   logic         r_turn, r_ok_q;          // the next one is a read; there is one that can go (a clock old)
@@ -351,11 +352,11 @@ module ku5p_ddr4_bridge (
       kr_cmd_fire  = (ui_state == UI_KR_CMD) && app_rdy;
       gr_cmd_fire  = (ui_state == UI_GR_CMD) && app_rdy;
       if (!g_valid || g_ready) begin g_age_q <= '0; g_late <= 1'b0; end
-      else begin g_age_q <= g_age_q + 4'd1; if (&g_age_q) g_late <= 1'b1; end
+      else begin if (!(&g_age_q)) g_age_q <= g_age_q + 4'd1; g_late <= &g_age_q && (g_wr || own_room); end
       r_ok_q <= own_room && (vq_valid || (!rf_req_empty_ui && rd_slot_avail));
       rd_ret_live  = app_rd_data_valid && !own_vid[own_rp] && !own_k[own_rp] && !own_g[own_rp] && !own_dead[own_rp];
       if (!k_valid || k_ready) begin k_age_q <= '0; k_late <= 1'b0; end
-      else begin k_age_q <= k_age_q + 6'd1; if (&k_age_q) k_late <= 1'b1; end
+      else begin if (!(&k_age_q)) k_age_q <= k_age_q + 6'd1; k_late <= &k_age_q && (k_wr || own_room); end
       if (!(vw_valid || !wf_empty_ui)) begin w_age_q <= '0; w_late <= 1'b0; w_n_q <= '0; end
       else if (((ui_state == UI_VW_CMD) || (ui_state == UI_WR_CMD)) && app_rdy) begin
         w_age_q <= '0;

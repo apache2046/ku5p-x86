@@ -633,6 +633,7 @@ module ooo_backend #(
     logic [15:0] hi_p1;    // base[31:16] + 1
     logic [31:0] lim;      // limit in bytes
     logic        bad;      // protected mode: this kind of access is not allowed
+    logic        ro;       // protected mode: must not be written (for a load whose place is written by the same instruction: #GP comes before the page is looked at)
     logic        ed;       // protected mode: expand-down data segment
     logic        big;      // D/B: upper bound of an expand-down segment
   } segf_m_t;
@@ -5198,7 +5199,7 @@ module ooo_backend #(
           endcase
         end
         exm_ld_raw_imm_q  <= pl_ld.imm;
-        exm_ld_seg_sflt_q <= ld_pm && ld_sf.bad;
+        exm_ld_seg_sflt_q <= ld_pm && (ld_sf.bad || (ld_sf.ro && (pl_ld.op == UOP_LD) && pl_ld.cc[3]));
         exm_ld_seg_ed_q   <= ld_pm && ld_sf.ed;
         exm_ld_seg_lim_q  <= ld_sf.lim;
         exm_ld_seg_max_q  <= {{16{ld_sf.big}}, 16'hFFFF};
@@ -6302,6 +6303,7 @@ module ooo_backend #(
       m.hi_p1   = segw_d_q.base[31:16] + 16'd1;
       m.lim     = seg_byte_limit(segw_d_q);
       m.bad     = !segw_d_q.flags[8] || !segw_d_q.flags[11] || (tp[3] && !tp[1]);
+      m.ro      = tp[3] || !tp[1];
       m.ed      = !tp[3] && tp[2];
       m.big     = segw_d_q.flags[7];
       segf_ld[segw_p_q] <= m;

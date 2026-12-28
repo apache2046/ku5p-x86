@@ -1184,8 +1184,8 @@ module sst1_fbi (
                 ST_FILL: begin
                     fill_row_ready <= 1'b1;
                     if (!fill_row_ready) begin
-                        // (fill_row is worked out) behind the last row; or there is nothing in the rectangle at all
-                        if (fill_y >= fill_high || fill_left >= fill_right) begin
+                        // (fill_row is worked out) behind the last row; or there is nothing in the rectangle at all (as it was given: turned upside down, 481..480 would be 2,047 rows)
+                        if (fill_y >= fill_high || fill_left >= fill_right || work.clip_low_y_high_y[25:16] >= work.clip_low_y_high_y[9:0]) begin
                             fill_row_ready <= 1'b0;
                             state <= ST_WRITE_DRAIN;
                         end
