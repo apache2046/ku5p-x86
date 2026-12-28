@@ -265,7 +265,9 @@ module uop_cache #(
     logic        is_last_uop;
     logic        is_fused;
     logic        is_pred;
+`ifdef SIMULATION
     logic        is_ham;
+`endif
     logic [2:0]  seg_id;
     logic        addr16;
   } uc_uop_t;
@@ -352,7 +354,9 @@ module uop_cache #(
     c.is_last_uop  = d.is_last_uop;
     c.is_fused     = d.is_fused;
     c.is_pred      = d.is_pred;
+`ifdef SIMULATION
     c.is_ham       = d.is_ham;
+`endif
     c.seg_id       = d.seg_id;
     c.addr16       = d.addr16;
     return c;
@@ -405,7 +409,9 @@ module uop_cache #(
     d.is_last_uop  = c.is_last_uop;
     d.is_fused     = c.is_fused;
     d.is_pred      = c.is_pred;
+`ifdef SIMULATION
     d.is_ham       = c.is_ham;
+`endif
     d.fuse_imm     = c.is_fused ? line_fuse_imm : 16'd0;
     d.seg_id       = c.seg_id;
     d.addr16       = c.addr16;

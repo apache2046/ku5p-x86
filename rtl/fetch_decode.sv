@@ -1095,7 +1095,9 @@ module fetch_decode #(
         // Hammock: a short forward Jcc over one ALU instruction becomes one predicated ALU micro-op
         ham_u             = d2_u1[0];
         ham_u.is_pred     = 1'b1;
+`ifdef SIMULATION                                             // (only for the count of instructions, which nothing on the board reads: not a bit of every micro-op there)
         ham_u.is_ham      = 1'b1;
+`endif
         ham_u.cc          = d2_u0[0].cc ^ 4'd1;
         ham_u.pc          = d2_p0.pc;
         ham_u.next_pc     = d2_p1.next_pc;
