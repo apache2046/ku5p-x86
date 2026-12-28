@@ -254,8 +254,8 @@ static int evict(int runs) {
 static int clear(int n) {
   int bad = 0, none = 0; uint64_t want_px = 0; for (uint32_t i = 0; i < SIZE; i++) mem[i] = rnd(); wr(0x120, 1); drain(); std::vector<uint8_t> m = mem; auto put = [&](uint32_t a, uint32_t v) { m[a] = v; m[a + 1] = v >> 8; };
   for (int k = 0; k < n; k++) {
-    int e = k % 4 ? rnd() % 6 : 6 + k / 4 % 6, l = rnd() % 640, r = l + 1 + rnd() % (640 - l), a = rnd() % 480, b = a + 1 + rnd() % (rnd() % 3 ? 4 : 480 - a); if (b > 480) b = 480; if (rnd() % 3 == 0) { l &= ~7; r = (r + 7) & ~7; } if (rnd() % 5 == 0) l = 0, r = 640;
-    switch (e) { case 6: b = a; break; case 7: b = rnd() % (a + 1); break; case 8: a = b = 480; break; case 9: r = l; break; case 10: r = rnd() % (l + 1); break; case 11: a = b = 0; break; }               // Glide makes 480,480 of a window that is below the picture (grClipWindow)
+    int e = k % 4 ? rnd() % 6 : 6 + k / 4 % 8, l = rnd() % 640, r = l + 1 + rnd() % (640 - l), a = rnd() % 480, b = a + 1 + rnd() % (rnd() % 3 ? 4 : 480 - a); if (b > 480) b = 480; if (rnd() % 3 == 0) { l &= ~7; r = (r + 7) & ~7; } if (rnd() % 5 == 0) l = 0, r = 640;
+    switch (e) { case 6: b = a; break; case 7: b = rnd() % (a + 1); break; case 8: a = b = 480; break; case 9: r = l; break; case 10: r = rnd() % (l + 1); break; case 11: a = b = 0; break; case 12: a = 481 + rnd() % 60; b = 480 - rnd() % 3; break; case 13: a = 482 + rnd() % 60; b = 481 + rnd() % (a - 481); break; }               // Glide makes 480,480 of a window that is below the picture (grClipWindow)
     uint32_t f = (rnd() % 4 ? rnd() % 3 + 1 : 3) << 9 | (rnd() % 2 ? 0x4000 : 0) | (rnd() % 3 ? 0 : 0x20000), c = rnd(), z = rnd() & 0xFFFF, fb = f & 0x4000 ? 0x96000 : 0; none += r <= l || b <= a; c &= 0xF8FCF8;
     wr(0x110, f); wr(0x118, l << 16 | r); wr(0x11c, a << 16 | b); wr(0x130, z); wr(0x148, c); wr(0x124, 0);
     for (int y = a; y < b; y++) for (int x = l; x < r; x++) { uint32_t o = ((f & 0x20000 ? 479 - y : y) * 640 + x) * 2; if (f & 0x200) put(fb + o, (c >> 19 & 31) << 11 | (c >> 10 & 63) << 5 | (c >> 3 & 31)); if (f & 0x400) put(0x12C000 + o, z); want_px++; }

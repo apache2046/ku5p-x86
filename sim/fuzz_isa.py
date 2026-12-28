@@ -163,6 +163,7 @@ class Forms:
             if 'a16' in m: return
             if r.random() < 0.6: s.e(f'mov eax, {m}', f'mov edx, {m2}')
             s.e(f'cmpxchg8b {m}'); s.flags(ZF)
+            s.e(*[f'set{c} byte [0x{HIGH + 0x1FE8 + i:x}]' for i, (c, x) in enumerate((('b', CF), ('p', PF), ('e', ZF), ('s', SF), ('o', OF))) if not s.U & x])      # (what follows seldom looks at CF, which has to be the old one; SETcc leaves the flags to it)
 
     def stack(s):
         r = s.r; k = r.randrange(11); w = r.choice([16, 32, 32]); o = 'o16 ' if w == 16 else ''; g = s.reg(w)
@@ -357,11 +358,23 @@ def pf_shim(seed, irq=True):
 
 
 # ---- run
+def reference(u, size, cx8):
+    """The program in Unicorn. Version 2.1.4 gives CMPXCHG8B flags that are not the ones of the instruction in front of it (the flags are computed only when somebody asks for them, and here it asks with the kind of
+    operation of an earlier block): CF, PF, AF, SF and OF are wrong afterwards. So a block has to end in front of each of them (cx8: their addresses), and it is executed by itself. The processor gets the same program as ever."""
+    end = 0x10010 + size; pc = 0x10010
+    if cx8: u.ctl_exits_enabled(True); u.ctl_set_exits([end, *sorted(cx8)])
+    while True:
+        u.emu_start(pc, end); at = u.reg_read(UC_X86_REG_EIP)
+        if at not in cx8: return
+        u.ctl_exits_enabled(False); u.emu_start(at, end, count=1); u.ctl_exits_enabled(True); u.ctl_remove_cache(at, at + 1); pc = u.reg_read(UC_X86_REG_EIP)
+        if pc == at: raise RuntimeError(f'reference: CMPXCHG8B at {at:x} is not executed')
+
+
 def one(a, text=None):
     tb, cat, mode, seed, keep = a; F.TB = tb; r = random.Random(seed); t = text or (gen_forms(r, mode == 'pf') if cat == 'forms' else F.CATEGORIES[cat][0](r))
     with tempfile.TemporaryDirectory() as td:
         def asm(n, s):
-            open(f'{td}/{n}.asm', 'w').write(s + '\n'); p = subprocess.run(['nasm', '-f', 'bin', '-w-all', f'{td}/{n}.asm', '-o', f'{td}/{n}'], capture_output=True, text=True); return p.stderr[:400] if p.returncode else None
+            open(f'{td}/{n}.asm', 'w').write(s + '\n'); p = subprocess.run(['nasm', '-f', 'bin', '-w-all', f'{td}/{n}.asm', '-l', f'{td}/{n}.lst', '-o', f'{td}/{n}'], capture_output=True, text=True); return p.stderr[:400] if p.returncode else None
         e = asm('u', t) or asm('p', t.rstrip()[:-3] + 'cli\nout 0xF4, al\nhlt\n' if mode != 'plain' else t)
         if e: return seed, 'nasm: ' + e, 0
         c = open(f'{td}/u', 'rb').read(); u = Uc(UC_ARCH_X86, UC_MODE_32); u.mem_map(0, 0x1000000); u.mem_write(0x10010, c); u.reg_write(UC_X86_REG_ESP, 0x90000); n = [0]
@@ -369,7 +382,7 @@ def one(a, text=None):
             n[0] += 1
             if n[0] > 300000 or bytes(m.mem_read(x, 1)) == b'\xF4': m.emu_stop()
         u.hook_add(UC_HOOK_CODE, h)
-        try: u.emu_start(0x10010, 0x10010 + len(c))
+        try: reference(u, len(c), {0x10010 + int(l.split()[1], 16) for l in open(f'{td}/u.lst') if re.search(r'\bcmpxchg8b\b', l)})
         except UcError as x: return seed, f'reference: {x} at {u.reg_read(UC_X86_REG_EIP):x}', n[0]
         if n[0] > 300000: return seed, 'reference: too long', n[0]
         want = [u.reg_read(x) for x in F.REG_IDS]; del u; gc.collect(); lat = str(5 if mode == 'plain' else 6 + seed % 37)

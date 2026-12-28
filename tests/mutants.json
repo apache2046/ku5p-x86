@@ -357,7 +357,7 @@
   "bug": "early read waits for a page-crossing store, that for a page walk, that for the read",
   "fixed": "0309bbc",
   "tests": [
-   "lfb_deadlock_page_crossing_store"
+   "test_w52_page_walk_and_younger_accesses"
   ],
   "edits": [
    [
@@ -402,7 +402,7 @@
   "bug": "pages of one D-TLB set push each other out between a page walk and its retry",
   "fixed": "6520c06",
   "tests": [
-   "dtlb_livelock.*"
+   "test_w52_page_walk_and_younger_accesses"
   ],
   "edits": [
    [
@@ -946,7 +946,7 @@
   "bug": "planted: the direction that selects the next address is only that of the counters, also for jumps, calls and returns",
   "fixed": "",
   "tests": [
-   "branch_rollback_plain_.*"
+   "test_w25_.*"
   ],
   "edits": [
    [
@@ -1283,7 +1283,7 @@
  },
  {
   "name": "link_place_taken_too_early",
-  "bug": "rule: sectors that are not yet with the host must not lose their place",
+  "bug": "rule: sectors that are not yet with the host must not lose their place (what is sent comes out of the log of writes and is right all the same; but the number that keeps old pieces out, old_q, is then ahead of the queue, the next confirmation puts it back, and the guest reads what the host still has: old data)",
   "fixed": "this commit",
   "tests": [
    "link"
@@ -2443,21 +2443,6 @@
     "rtl/x87_fpu.sv",
     "(g && (st || (fd ? m[11] : m[40])))",
     "g"
-   ]
-  ]
- },
- {
-  "name": "fetch_direction_without_the_loop_predictor",
-  "bug": "planted: the direction that selects the next address is only that of the counters",
-  "fixed": "",
-  "tests": [
-   "branch_rollback_plain_.*"
-  ],
-  "edits": [
-   [
-    "rtl/fetch_decode.sv",
-    "assign y = dir_known ? (dir_val ? if_tkn : if_not) : (dir_cnt ? if_tkn : if_not);",
-    "assign y = dir_cnt ? if_tkn : if_not;"
    ]
   ]
  },
@@ -4222,7 +4207,8 @@
   "bug": "to vd15: an instruction that reads and writes an absent page reported a read, and walked a clean page twice (41 clocks)",
   "fixed": "this commit",
   "tests": [
-   "isa_sys"
+   "isa_sys",
+   "speed_cpu"
   ],
   "edits": [
    [
@@ -4317,7 +4303,7 @@
   "edits": [
    [
     "soc/vendor/zsst/fbi/sst1_fbi.sv",
-    "if (fill_y >= fill_high || fill_left >= fill_right) begin",
+    "if (fill_y >= fill_high || fill_left >= fill_right || work.clip_low_y_high_y[25:16] >= work.clip_low_y_high_y[9:0]) begin",
     "if ((fill_y >= fill_high && fill_y != 11'd480) || fill_left >= fill_right) begin"
    ]
   ]
@@ -4332,8 +4318,8 @@
   "edits": [
    [
     "soc/vendor/zsst/fbi/sst1_fbi.sv",
-    "if (fill_y >= fill_high || fill_left >= fill_right) begin",
-    "if (fill_y >= fill_high) begin"
+    "if (fill_y >= fill_high || fill_left >= fill_right || work.clip_low_y_high_y[25:16] >= work.clip_low_y_high_y[9:0]) begin",
+    "if (fill_y >= fill_high || work.clip_low_y_high_y[25:16] >= work.clip_low_y_high_y[9:0]) begin"
    ]
   ]
  },
@@ -4439,6 +4425,243 @@
     "fpga/soc_clock.tcl",
     "  set_konst u_k_uart 12 [expr {($rate + 57600) / 115200}]\n",
     ""
+   ]
+  ]
+ },
+ {
+  "name": "page_looked_at_before_the_segment",
+  "bug": "1774bbd: a read-modify-write into a segment that must not be written raised #PF, or set the D bit, when the page was not in the TLB",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/ooo_backend.sv",
+    "(ld_sf.bad || (ld_sf.ro && (pl_ld.op == UOP_LD) && pl_ld.cc[3]))",
+    "ld_sf.bad"
+   ]
+  ]
+ },
+ {
+  "name": "read_that_cannot_go_holds_back_writes",
+  "bug": "49987f6, 1774bbd: with 28 reads on their way a late read of the disk store held back a write of the Voodoo until data came",
+  "fixed": "this commit",
+  "tests": [
+   "vid-port"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_ddr4_bridge.sv",
+    "k_late <= &k_age_q && (k_wr || own_room_n);",
+    "k_late <= &k_age_q;"
+   ],
+   [
+    "soc/ku5p_ddr4_bridge.sv",
+    "g_late <= &g_age_q && (g_wr || own_room_n);",
+    "g_late <= &g_age_q;"
+   ]
+  ]
+ },
+ {
+  "name": "real_mode_vector_beyond_the_limit_stops",
+  "bug": "to 1774bbd: an INT whose vector is beyond the limit of the IDT stopped the processor in real mode instead of raising #GP",
+  "fixed": "this commit",
+  "tests": [
+   "test_w51_sti_tsc_count"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "                in_fault_q  <= 1'b1; last_faulted_q <= 1'b1;\n                last_fvec_q <= EXC_GP; last_ferr_q <= {5'd0, vec_num_q, 3'b010};\n",
+    "                fin_halt_q <= 1'b1; st_q <= S_FINISH;\n"
+   ]
+  ]
+ },
+ {
+  "name": "shutdown_counted_as_hlt",
+  "bug": "to 1774bbd: the simulator reported a triple fault as HLT",
+  "fixed": "this commit",
+  "tests": [
+   "test_w51_sti_tsc_count"
+  ],
+  "edits": [
+   [
+    "sim/tb_k62.cpp",
+    "bool shutdown = dut->halted && sys_faulted && !sys_exit_req;",
+    "bool shutdown = false;"
+   ]
+  ]
+ },
+ {
+  "name": "shutdown_ends_a_case_well",
+  "bug": "to 1774bbd: in the batch mode of the simulator a triple fault was the good end of a case",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "sim/tb_k62.cpp",
+    "      if (dut->halted && last_flt) break; ",
+    "      if (dut->halted && last_flt) { done_ok = true; break; } "
+   ]
+  ]
+ },
+ {
+  "name": "vd_fill_of_nothing_upside_down",
+  "bug": "to 1774bbd: a fast fill whose rows are given in the wrong order and beyond the picture wrote 2,047 rows when y is counted from below",
+  "fixed": "this commit",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    " || work.clip_low_y_high_y[25:16] >= work.clip_low_y_high_y[9:0]) begin",
+    ") begin"
+   ]
+  ]
+ },
+ {
+  "name": "slow_jump_is_not_joined",
+  "bug": "planted, only slower: a short jump over one instruction is never joined with it",
+  "fixed": "",
+  "tests": [
+   "speed_cpu"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "wire        d1_hammock         = d1_v0 && s0_is_jcc2 && s1_ham_ok2 && !tf_q;",
+    "wire        d1_hammock         = 1'b0 && d1_v0 && s0_is_jcc2 && s1_ham_ok2 && !tf_q;"
+   ]
+  ]
+ },
+ {
+  "name": "slow_fill_of_half_lines",
+  "bug": "planted, only slower: a fast fill writes 16 bytes at a time",
+  "fixed": "",
+  "tests": [
+   "voodoo_random"
+  ],
+  "edits": [
+   [
+    "soc/vendor/zsst/fbi/sst1_fbi.sv",
+    "fill_twice = !fill_address[4] && &fill_lanes && ",
+    "fill_twice = 1'b0 && !fill_address[4] && &fill_lanes && "
+   ]
+  ]
+ },
+ {
+  "name": "late_read_sees_a_free_place_too_late",
+  "bug": "dd7e937: whether a late read can go was a clock old; with all places taken every free one went to the display or the processor first",
+  "fixed": "this commit",
+  "tests": [
+   "vid-port"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_ddr4_bridge.sv",
+    "k_late <= &k_age_q && (k_wr || own_room_n);",
+    "k_late <= &k_age_q && (k_wr || own_room);"
+   ],
+   [
+    "soc/ku5p_ddr4_bridge.sv",
+    "g_late <= &g_age_q && (g_wr || own_room_n);",
+    "g_late <= &g_age_q && (g_wr || own_room);"
+   ]
+  ]
+ },
+ {
+  "name": "fault_behind_hlt_returns_to_hlt",
+  "bug": "to dd7e937: when the interrupt that ends HLT could not be delivered, the fault had the address of HLT: its handler returned there and the processor slept again",
+  "fixed": "this commit",
+  "tests": [
+   "test_w51_sti_tsc_count"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "              pc_q        <= next_pc_q;",
+    "              pc_q        <= pc_q;"
+   ]
+  ]
+ },
+ {
+  "name": "com1_divider_only_a_comment",
+  "bug": "never in a bitstream (review 3, S3): the line that gives COM1 its divider after routing is a comment; the old test looked only for the name in the text",
+  "fixed": "this commit",
+  "tests": [
+   "console_uart"
+  ],
+  "edits": [
+   [
+    "fpga/soc_clock.tcl",
+    "  set_konst u_k_uart 12 [expr {($rate + 57600) / 115200}]\n",
+    "  # set_konst u_k_uart 12 [expr {($rate + 57600) / 115200}]\n"
+   ]
+  ]
+ },
+ {
+  "name": "com1_divider_for_57600_baud",
+  "bug": "never in a bitstream (review 3, S3): soc_clock.tcl gives COM1 the divider for half of the baud rate; the old test computed the number itself",
+  "fixed": "this commit",
+  "tests": [
+   "console_uart"
+  ],
+  "edits": [
+   [
+    "fpga/soc_clock.tcl",
+    "[expr {($rate + 57600) / 115200}]",
+    "[expr {($rate + 57600) / 57600}]"
+   ]
+  ]
+ },
+ {
+  "name": "dot_clock_not_changed_with_the_clock",
+  "bug": "never in a bitstream (review 3, S3): one of the dot clocks of the S3 keeps the number of the synthesis when the clock is chosen after routing",
+  "fixed": "this commit",
+  "tests": [
+   "console_uart"
+  ],
+  "edits": [
+   [
+    "fpga/soc_clock.tcl",
+    " u_k_et1 28.322 32",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "best_clock_without_its_numbers",
+  "bug": "never in a bitstream (review 3, S3): best_soc_clock changes only the divider of the MMCM, the numbers that depend on the clock stay",
+  "fixed": "this commit",
+  "tests": [
+   "console_uart"
+  ],
+  "edits": [
+   [
+    "fpga/soc_clock.tcl",
+    "  set_soc_clock $d\n  while",
+    "  set_property CLKOUT0_DIVIDE_F $d [get_cells u_soc_mmcm]\n  while"
+   ]
+  ]
+ },
+ {
+  "name": "cmpxchg8b_loses_cf",
+  "bug": "never in a bitstream (review 3, S7): CMPXCHG8B that finds another value clears CF; shows that the reference of fuzz_isa.py, which now stops in front of this instruction, still sees such a loss",
+  "fixed": "this commit",
+  "tests": [
+   "isa_forms_sys",
+   "isa_sys"
+  ],
+  "repeat": 6,
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "wb_flg_data <= {arch_spazo_cf[5:4], 1'b0, arch_spazo_cf[2:0]}; // ZF=0",
+    "wb_flg_data <= {arch_spazo_cf[5:4], 1'b0, arch_spazo_cf[2:1], 1'b0}; wb_cf_we <= 1'b1; // ZF=0"
    ]
   ]
  }

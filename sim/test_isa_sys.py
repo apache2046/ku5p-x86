@@ -11,19 +11,22 @@ TSS): the expected result is written down from the manual, or is that of the sam
   flags     POPF for every CPL and IOPL                                        priv     privileged instructions in ring 3 and V86, V86-only #UD, IOPL
   restart   every instruction that writes memory on read-only and absent pages (inside one page and across two), repaired by the handler (--full: all, else 1 of 12)
   smc       every kind of store changes the next instruction of its own line   ud       undefined opcodes raise #UD, defined ones do not
+  order     segment before page: an instruction that may not write its segment raises #GP whatever the page is, warm or cold
   rf        RF in the frames of faults, traps and interrupts and behind IRETD; FNSTENV masks the exceptions when everything is stored
   alias     one physical page at three linear addresses: REP MOVSD over every small distance, random loads, stores and string instructions against a model
   x87       #NM / #UD by CR0, control word through FLDENV / FRSTOR / FNSAVE    debug    INT1, breakpoints in DR0..DR3
 
 OPEN: known defects, printed but not counted as errors (--open: counted). Take an entry out when the RTL is repaired.
 """
-import argparse, os, random, re, struct, subprocess, sys, tempfile
+import argparse, os, random, re, struct, subprocess, sys, tempfile, zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); SYS = 0x2000000; D = 0x30000
 GPR, SEG = ['eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi'], ['es', 'cs', 'ss', 'ds', 'fs', 'gs']
 OPEN = {'tasks .*': 'no hardware task switches: IRET ignores NT, task gates and JMP / CALL to a TSS raise #GP (rtl/sys_unit.sv S_VEC_IDT_CHK, S_FAR_DESC_CHK, SYS_IRET)',
         'debug .*breakpoint.*': 'breakpoints in DR0..DR3 never fire',
         'limits CR.*': 'CR0 with NW = 1 and CD = 0, and reserved bits of CR4, are taken without #GP (no program is known that tries it)', 'limits DR.*': 'DR4 and DR5 are registers of their own, not DR6 and DR7, and no #UD with CR4.DE = 1',
+        'limits RF of a single step inside REP': 'a single step or an interrupt between two elements of REP stores RF = 0 (the manual: 1). RF only holds back breakpoints at instructions, which are not there',
+        'limits ARPL.*': 'ARPL reports a read, not a write, when its page is absent (it reads first, and writes only when RPL changes)',
         'limits FXAM.*': 'FXAM of an empty register looks at the old value instead of reporting "empty": the tags exist only where instructions retire',  'stack enter 0x20,0': 'ENTER does not check the final ESP'}
 
 
@@ -221,7 +224,7 @@ class Suite:
                 for p in ({0x30: 5, 0x31: 5}, {0x30: 6, 0x31: 6}, {0x30: 3, 0x31: 3}) + (({0x31: 5}, {0x31: 6}, {0x30: 5, 0x31: 6}) if a != 0x1000 - k else ()):                  # (5: read-only, 6: absent, 3: for the system only)
                     for cf in (0, 1):
                         i += 1
-                        if not s.a.full and i % 12: continue
+                        if not s.a.full and zlib.crc32(f'{o} {a} {sorted(p.items())} {cf}'.encode()) % 12: continue                     # (not every 12th: that was always the same carry, and never an absent page)
                         A = D + a; fl = 0x3002 | (0x811 if cf else 0x40); c = o.replace('X', f'0x{A:x}'); f87 = o[0] == 'f' and o[1] != 'n'; c = ('fninit\nfld1\nfldpi\n' if o[0] == 'f' else 'movd mm0, edx\n' if 'mm0' in o else '') + c
                         run = lambda p: s.t.run(asm(c), cpl=3, cr0=0x80010011, cr3=PD, fl=fl, mem=pages(p) | {SYS + 0x3000: H, SYS + 0x3F00: 0, SYS + 0x3F04: 0, D + 0xFC0: data}, regs=dict(eax=0x12345678, ecx=3, edx=0x9ABCDEF1, ebx=0x55667788, edi=A, esi=D + 0xFD0, ebp=7), idt={14: gate}, chk=[D + 0xFC0 + i for i in range(128)] + [SYS + 0x3F00, SYS + 0x3F04])
                         x, y = run({}), run(p); s.n += 1; e = [] if x['ok'] and y['ok'] and y['vec'] == 13 else ['no clean end']; e += [f'{r} {y[r]:x} want {x[r]:x}' for r in GPR if x[r] != y[r]] + [f'frame {[hex(v) for v in y["frame"][-6:]]} want {[hex(v) for v in x["frame"][-6:]]}'] * (x['frame'][-6:] != y['frame'][-6:]) + ['memory'] * (x['mem'][:128] != y['mem'][:128])
@@ -235,6 +238,9 @@ class Suite:
             for fl in (0x297, 0x3246): s.check(f'rf {n}, flags {fl:x}', r(bytes.fromhex(c), cpl=3, fl=fl if n != 'CLI' else fl & ~0x3000, cr0=0x80010011, cr3=0x2100000, mem=s.flat()), vec=v, f3=fl & (~0x3000 if n == 'CLI' else ~0) | 0x10000)
         s.check('rf INT 30h', r(b'\xCD\x30', cpl=3, fl=0x297, idt={0x30: g}), f3=0x297, f5=0x10002); s.check('rf INT3', r(b'\xCC', cpl=3, fl=0x297, idt={3: g}), f3=0x297, f5=0x10001)
         s.check('rf single step', r(asm('pushfd\nor dword [esp], 0x100\npopfd\nnop\nnop'), cpl=3, fl=0x216), vec=1, f3=0x316, f5=0x1000A)
+        for f0 in range(0, 64):                                                                                                            # CMPXCHG8B changes ZF only
+            fl = (f0 & 1) | (f0 >> 1 & 1) << 2 | (f0 >> 2 & 1) << 4 | (f0 >> 3 & 1) << 6 | (f0 >> 4 & 1) << 7 | (f0 >> 5 & 1) << 11
+            for eq in (0, 1): s.check(f'rf flags {fl:x} over CMPXCHG8B, equal {eq}', r(asm('cmpxchg8b [0x30000]\npushfd\npop esi'), fl=fl | 2, mem={0x30000: 5, 0x30004: 6}, regs=dict(eax=4 + eq, edx=6)), esi=fl & ~0x40 | 0x40 * eq | 2)
         for v in (0x202, 0x10202):
             for c, w in (('90cd30', 0x10103), ('cd30', 0x10102)): s.check(f'rf IRETD with flags {v:x}, {c}', r(b'\xCF', idt={0x30: g}, mem={0x80000: 0x10100, 0x80004: 0x23, 0x80008: v, 0x8000C: 0x7C000, 0x80010: 0x33, 0x10100: bytes.fromhex(c)}), f3=0x202, f5=w)
         for n in ('fnstenv', 'fstenv', 'o16 fnstenv'):                                                                                    # the old control word is stored, then every exception is masked; not when the last word cannot be stored
@@ -245,10 +251,27 @@ class Suite:
         for a in (0x30FE4, 0x30FE8, 0x30FFE): o = r(asm(f'fninit\nmov word [0x30000], 0x340\nfldcw [0x30000]\nfnstenv [{a}]\nnop'), cr0=0x80010011, cr3=0x2100000, mem=s.flat() | {0x2101000 + 4 * 0x31: 0x31006, SYS + 0x3000: H}, idt={14: G14}, chk=[0x30070, 0x30071]); o['cw'] = o['mem'].hex(); s.check(f'rf FNSTENV at {a:x}, the next page is absent', o, vec=14 if a > 0x30FE4 else None, cw='4003' if a > 0x30FE4 else '0000')
         o = r(asm('fninit\nfld1\nmov word [0x30000], 0x340\nfldcw [0x30000]\nfnsave [0x30020]\nfnstcw [0x30000]'), chk=[0x30000, 0x30001]); o['cw'] = o['mem'].hex(); s.check('rf FNSAVE', o, cw='7f03')
 
+    def order(s):
+        """an instruction that writes looks at its segment before the page: #GP, no page fault, no D or A bit; the same whether the page is in the TLB or not"""
+        PT = 0x2101000; O = ['mov {S}[X], edx', 'mov {S}[X], dl', 'xchg {S}[X], edx', 'lock inc dword {S}[X]', 'cmpxchg8b {S}[X]', 'cmpxchg {S}[X], edx', 'xadd {S}[X], edx', 'bts dword {S}[X], 3', 'btc {S}[X], edx', 'shld {S}[X], edx, 4', 'rol dword {S}[X], 1', 'neg byte {S}[X]', 'dec word {S}[X]'] + [x + ' dword {S}[X], 5' for x in ('add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor')]
+        for o in O:
+            for seg, S in (('cs', 'cs:'), ('ds', '')):                                                                                       # a code segment that may be read, a data segment that may not be written
+                for a in (0x100, 0xFFE) if not o.startswith(('neg', 'mov {S}[X], dl')) else (0x100, 0xFFF):
+                    for p in (7, 5, 6, 3):
+                        for warm in (0, 1):
+                            if warm and p in (6, 3): continue
+                            if not s.a.full and zlib.crc32(f'{o} {seg} {a} {p} {warm}'.encode()) % 3: continue
+                            c = f'mov eax, {S}[{0x30000 + a & ~3}]\n' * warm + 'mov eax, 1\nmov edx, 0x25\n' + ('@:\n' + o).replace('{S}', S).replace('X', f'0x{0x30000 + a:x}').replace('@', 'here'); code = asm(c); at = 0x10000 + len(asm(c[:c.index('here:')]))
+                            z = s.t.run(code, cpl=3, cr0=0x80010011, cr3=0x2100000, mem=s.flat() | {PT + 4 * v: v << 12 | p for v in (0x30, 0x31)}, segs={'ds': (0x33, 0, 0xFFFFF, 0x1FE0)} if seg == 'ds' else {}, chk=[PT + 4 * v for v in (0x30, 0x31)])
+                            z['bits'] = z['mem'].hex(); want = {7: 0x07, 5: 5, 6: 6, 3: 3}[p]; acc = lambda v: want | 0x20 * (warm and (v == 0x30)); s.check(f'order {o} {S or "read-only ds"} at {a:x}, page {p}, {"warm" if warm else "cold"}', z, vec=13, err=0, f5=at, bits=bytes([acc(0x30), acc(0x31)]).hex())
+
     def flat(s):
         PD, PT = 0x2100000, 0x2101000; return {PD: PT | 7, PD + 32: PT + 0x1007, **{PT + 4 * i: i << 12 | 7 for i in range(0x90)}, **{PT + 0x1000 + 4 * i: 0x2000 + i << 12 | 7 for i in range(0x110)}}
 
     def limits(s):
+        o = s.t.run(b'\x0F\x0B', idt={6: 0, 8: 0, 13: 0}); s.n += 1; s.report('limits an exception that cannot be delivered', ['the processor stopped, but that counts as the end of the program'] * o['ok'])
+        o = s.t.run(asm('pushfd\nor dword [esp], 0x100\npopfd\nmov esi, 0x30000\nmov edi, 0x30100\nmov ecx, 3\nrep movsd'), idt={1: SYS >> 16 << 48 | 0x8E00 << 32 | 0x10 << 16 | 0x3000}, mem={SYS + 0x3000: b'\x81\xF9\x02\x00\x00\x00\x74\x01\xCF\x8B\x5C\x24\x08\xF4'}); s.check('limits RF of a single step inside REP', o, ecx=2, ebx=0x10302)
+        s.check('limits ARPL on an absent page', s.t.run(asm('arpl [0x30010], ax'), cpl=3, cr0=0x80010011, cr3=0x2100000, regs=dict(eax=2), mem=s.flat() | {0x2101000 + 4 * 0x30: 0}), vec=14, err=6)
         r = s.t.run; s.check('limits CR0 NW = 1, CD = 0', r(asm('mov eax, 0x20000011\nmov cr0, eax')), vec=13); s.check('limits CR4 bit 31', r(asm('mov eax, 0x80000000\nmov cr4, eax')), vec=13)
         s.check('limits DR4 is DR6', r(asm('mov eax, 1\nmov dr6, eax\nmov ebx, dr4\nand ebx, 1')), ebx=1); s.check('limits DR5, DE = 1', r(asm('mov eax, 8\nmov cr4, eax\nmov eax, dr5')), vec=6)
         for c in ('ffree st0', 'fninit', 'emms'): s.check(f'limits FXAM behind {c}', r(asm(f'fninit\nfld1\n{c}\nfxam\nfnstsw ax\nand eax, 0x4500')), eax=0x4100)
@@ -299,7 +322,7 @@ class Suite:
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument('--tb', default=ROOT + '/sim/tb_k62'); ap.add_argument('--only', default=''); ap.add_argument('--full', action='store_true'); ap.add_argument('--open', action='store_true'); a = ap.parse_args(); s = Suite(a)
-    for g in ('lock', 'length', 'tasks', 'gates', 'strings', 'stack', 'flags', 'priv', 'debug', 'x87', 'smc', 'ud', 'restart', 'rf', 'limits', 'alias'):
+    for g in ('lock', 'length', 'tasks', 'gates', 'strings', 'stack', 'flags', 'priv', 'debug', 'x87', 'smc', 'ud', 'restart', 'order', 'rf', 'limits', 'alias'):
         if not a.only or re.search(a.only, g): n, b = s.n, s.bad; getattr(s, g)(); print(f'{g}: {s.n - n} cases, {s.bad - b} wrong', flush=True)
     for k, L in s.opened.items(): print(f'open defect ({len(L)} cases): {OPEN[k]}')
     print(f'=== system side of the instruction set: {s.n - s.bad - sum(map(len, s.opened.values()))}/{s.n} right, {sum(map(len, s.opened.values()))} open ==='); sys.exit(s.bad != 0)

@@ -29,35 +29,41 @@ static int errors = 0;
 
 // ---- memory controller: commands in order, data of a write before or with its command, read data in order ----
 struct Rd { uint8_t b[32]; uint64_t at; };
-static std::deque<Rd> rq; static bool wd_v = false; static uint8_t wd_b[32]; static uint32_t wd_m; static int stall = 3, slow = 0; static uint64_t n_rd = 0, n_wr = 0;      // (slow: write data are taken in every n-th clock only, whoever they are from)
-struct Store { bool req = false, wr = false; uint32_t a = 0; uint8_t w[32]; std::deque<std::pair<uint32_t, std::vector<uint8_t>>> rd; uint64_t t0 = 0, worst = 0, n = 0; int p = 3; uint32_t be = 0; } ks, gs;
+static std::deque<Rd> rq; static bool wd_v = false; static uint8_t wd_b[32]; static uint32_t wd_m; static int stall = 3, slow = 0, far_ = 0, rgap = 1; static uint64_t rd_next = 0, late_rd[2] = {0, 0}, far_t = 0, far_left = 0, far_worst = 0;      // far_t: last clock in which a read of the far time was still on its way; far_worst: the longest wait of the store or the Voodoo that began before
+static uint64_t idle_n = 0, idle_worst = 0;      // (far_: reads take so many clocks more, and their data come only every rgap clocks: all places for reads are taken. late_rd: reads of others that went while a read of the store, of the Voodoo had waited for its time already. idle: clocks in a row in which the memory takes commands and data, a write of the store or the Voodoo waits, and nothing is sent)
+static int g_out = 0; static uint64_t n_rd = 0, n_wr = 0, n_room = 0, g_cmd = 0; static std::deque<uint64_t> g_c0;      // (g_out: reads of the processor in the memory, four at most; n_room: commands that went while another one could; g_c0: that number when a read of the processor was taken. slow: write data are taken in every n-th clock only, whoever they are from)
+struct Store { bool req = false, wr = false; uint32_t a = 0; uint8_t w[32]; std::deque<std::pair<uint32_t, std::vector<uint8_t>>> rd; uint64_t t0 = 0, worst = 0, n = 0, r0 = 0; int p = 3; uint32_t be = 0; } ks, gs;
 static void ui_sample() {
-  now_ui++;
+  now_ui++; if (far_) far_left = rq.size(); if (far_ || far_left) far_t = now_ui;
+  for (int i = 0; i < 2; i++) { Store& x = i ? gs : ks; uint64_t lim = i ? 20 : 70; if (!x.req || x.wr) continue; if (now_ui - x.t0 == lim) x.r0 = n_rd; else if (now_ui - x.t0 > lim && n_rd - x.r0 > late_rd[i]) late_rd[i] = n_rd - x.r0; }
   if (d->kd_valid) { if (ks.rd.empty()) BAD("store data without a request"); else { if (std::memcmp(&d->kd_data[0], ks.rd.front().second.data(), 32)) BAD("store read %x", ks.rd.front().first); ks.rd.pop_front(); } }
-  if (d->k_valid && d->k_ready) { if (ks.wr) std::memcpy(&store[ks.a], ks.w, 32); else ks.rd.push_back({ks.a, std::vector<uint8_t>(&store[ks.a], &store[ks.a] + 32)}); ks.req = false; ks.n++; if (!slow && now_ui - ks.t0 > ks.worst) ks.worst = now_ui - ks.t0; }
+  if (d->k_valid && d->k_ready) { if (ks.wr) std::memcpy(&store[ks.a], ks.w, 32); else ks.rd.push_back({ks.a, std::vector<uint8_t>(&store[ks.a], &store[ks.a] + 32)}); ks.req = false; ks.n++; uint64_t w = now_ui - ks.t0; uint64_t& m = ks.t0 <= far_t ? far_worst : ks.worst; if (!slow && w > m) m = w; }
   if (d->gd_valid) { if (gs.rd.empty()) BAD("Voodoo data without a request"); else { if (std::memcmp(&d->gd_data[0], gs.rd.front().second.data(), 32)) BAD("Voodoo read %x", gs.rd.front().first); gs.rd.pop_front(); } }
-  if (d->g_valid && d->g_ready) { if (gs.wr) { for (int i = 0; i < 32; i++) if (gs.be >> i & 1) voo[gs.a + i] = gs.w[i]; } else gs.rd.push_back({gs.a, std::vector<uint8_t>(&voo[gs.a], &voo[gs.a] + 32)}); gs.req = false; gs.n++; if (!slow && now_ui - gs.t0 > gs.worst) gs.worst = now_ui - gs.t0; }
+  if (d->g_valid && d->g_ready) { if (gs.wr) { for (int i = 0; i < 32; i++) if (gs.be >> i & 1) voo[gs.a + i] = gs.w[i]; } else gs.rd.push_back({gs.a, std::vector<uint8_t>(&voo[gs.a], &voo[gs.a] + 32)}); gs.req = false; gs.n++; uint64_t w = now_ui - gs.t0; uint64_t& m = gs.t0 <= far_t ? far_worst : gs.worst; if (!slow && w > m) m = w; }
   bool en = d->app_en && d->app_rdy, wd = d->app_wdf_wren && d->app_wdf_rdy;
+  if (d->app_rdy && d->app_wdf_rdy && !en && !wd && ((ks.req && ks.wr) || (gs.req && gs.wr))) { if (++idle_n > idle_worst) idle_worst = idle_n; } else idle_n = 0;
   if (wd) { if (wd_v) BAD("second write data without a command"); wd_v = true; wd_m = d->app_wdf_mask; std::memcpy(wd_b, &d->app_wdf_data[0], 32); }
   if (en) {
     uint32_t a = (uint32_t)d->app_addr << 2; if (a & 31) BAD("address %x", a); if (a >= MEM) { BAD("address %x beyond the memory", a); a &= MEM - 1; }
+    if (d->app_cmd && a < (1u << 27) && !g_c0.empty()) { if (n_room - g_c0.front() > g_cmd) g_cmd = n_room - g_c0.front(); g_c0.pop_front(); g_out++; }
+    n_room += rq.size() < 26 && g_out < 4;                                          // (with 28 reads on their way no other can go)
     if (d->app_cmd == 0) { if (!wd_v) BAD("write command without data"); for (int i = 0; i < 32; i++) if (!(wd_m >> i & 1)) dram[a + i] = wd_b[i]; wd_v = false; n_wr++; }
-    else { Rd r; std::memcpy(r.b, &dram[a], 32); r.at = now_ui + 18 + rnd() % 40; if (!rq.empty() && r.at <= rq.back().at) r.at = rq.back().at + 1; rq.push_back(r); n_rd++; }
+    else { Rd r; std::memcpy(r.b, &dram[a], 32); r.at = now_ui + 18 + far_ + rnd() % 40; if (!rq.empty() && r.at <= rq.back().at) r.at = rq.back().at + 1; rq.push_back(r); n_rd++; }
   }
 }
 static void ui_drive() {
   d->app_rd_data_valid = 0;
-  if (!rq.empty() && now_ui >= rq.front().at) { d->app_rd_data_valid = 1; std::memcpy(&d->app_rd_data[0], rq.front().b, 32); rq.pop_front(); }
+  if (!rq.empty() && now_ui >= rq.front().at && now_ui >= rd_next) { rd_next = now_ui + rgap; if (far_left) far_left--; d->app_rd_data_valid = 1; std::memcpy(&d->app_rd_data[0], rq.front().b, 32); rq.pop_front(); }
   d->app_rdy = stall == 0 || !one_in(stall); d->app_wdf_rdy = slow ? now_ui % slow == 0 : stall == 0 || !one_in(stall);
-  if (d->init_calib_complete && !ks.req && ks.rd.size() < 8 && (slow || one_in(ks.p))) { if (one_in(500)) ks.p = one_in(3) ? 1 : 1 + rnd() % 40; ks.req = true; ks.wr = rnd() % 5 != 0; ks.a = (rnd() % (store.size() / 32)) * 32; if (one_in(2)) ks.a &= 0xFFF; for (auto& x : ks.w) x = rnd(); ks.t0 = now_ui; }
-  if (d->init_calib_complete && !gs.req && gs.rd.size() < 13 && (slow || one_in(gs.p))) { if (one_in(500)) gs.p = one_in(3) ? 1 : 1 + rnd() % 40; gs.req = true; gs.wr = rnd() % 5 < 2; gs.a = (rnd() % (voo.size() / 32)) * 32; if (one_in(2)) gs.a &= 0xFFF; for (auto& x : gs.w) x = rnd(); gs.be = one_in(3) ? rnd() : one_in(2) ? 0xFFFF0000u : 0xFFFFu; gs.t0 = now_ui; }
+  if (d->init_calib_complete && !ks.req && ks.rd.size() < 8 && (slow || far_ || one_in(ks.p))) { if (one_in(500)) ks.p = one_in(3) ? 1 : 1 + rnd() % 40; ks.req = true; ks.wr = rnd() % 5 != 0; ks.a = (rnd() % (store.size() / 32)) * 32; if (one_in(2)) ks.a &= 0xFFF; for (auto& x : ks.w) x = rnd(); ks.t0 = now_ui; }
+  if (d->init_calib_complete && !gs.req && gs.rd.size() < 13 && (slow || far_ || one_in(gs.p))) { if (one_in(500)) gs.p = one_in(3) ? 1 : 1 + rnd() % 40; gs.req = true; gs.wr = rnd() % 5 < 2; gs.a = (rnd() % (voo.size() / 32)) * 32; if (one_in(2)) gs.a &= 0xFFF; for (auto& x : gs.w) x = rnd(); gs.be = one_in(3) ? rnd() : one_in(2) ? 0xFFFF0000u : 0xFFFFu; gs.t0 = now_ui; }
   d->g_valid = gs.req; d->g_wr = gs.wr; d->g_addr = (GA + gs.a) >> 5; d->g_be = gs.be; std::memcpy(&d->g_data[0], gs.w, 32); if (gs.req && now_ui - gs.t0 > 20000) { BAD("Voodoo request stuck"); std::exit(1); }
   d->k_valid = ks.req; d->k_wr = ks.wr; d->k_addr = (KA + ks.a) >> 5; std::memcpy(&d->k_data[0], ks.w, 32); if (ks.req && now_ui - ks.t0 > 20000) { BAD("store request stuck"); std::exit(1); }
 }
 
 // ---- clients (all outputs of the design are sampled before the clock edge, inputs change after it) ----
 struct Guest { bool req = false, wr = false; uint32_t a = 0; uint64_t t0 = 0; std::deque<std::pair<uint32_t, std::vector<uint8_t>>> rd; uint8_t w[32]; } g;
-static int g_gap = 6, g_wr = 3; static uint64_t g_worst[2] = {0, 0}, g_n[2] = {0, 0}, g_cmd = 0; static std::deque<uint64_t> g_c0;      // (the guest: how often, how many of them writes; the longest wait of reads and writes until the bridge takes them)
+static int g_gap = 6, g_wr = 3; static uint64_t g_worst[2] = {0, 0}, g_n[2] = {0, 0};      // (the guest: how often, how many of them writes; the longest wait of reads and writes until the bridge takes them)
 struct Eng { int st = 0, n = 0, dir = 1, gap = 0; uint32_t src = 0, dst = 0; uint8_t buf[8]; bool copy = false; uint64_t t0 = 0; } e;
 static uint64_t vm_last[1 << 17];                                      // time of the last write of a line
 struct Scan { bool on = false, cur = false, cur_seen = false; uint32_t line = 0, cl = 0; int beats = 0, seen = 0, bank = 0; uint64_t t0 = 0, done = 0; std::vector<bool> got; } s, o;                                          // (o: the overlay's line)
@@ -67,12 +73,12 @@ static int room_low = 0;
 
 static void clear_models() {
   // after a reset: everything that was on the way may or may not be in memory: take the memory as it is
-  g = Guest(); g_c0.clear(); e = Eng(); s = Scan(); o = Scan(); f = Fst();
+  g = Guest(); g_c0.clear(); g_out = 0; e = Eng(); s = Scan(); o = Scan(); f = Fst();
   std::memcpy(guest.data(), &dram[0], guest.size()); std::memcpy(vram.data(), &dram[1u << 27], vram.size()); std::memcpy(fstore.data(), &dram[(1u << 27) + (16u << 20)], fstore.size());
 }
 static void check_soc() {                                              // before the edge
-  if (d->ram_rd_valid) { if (g.rd.empty()) BAD("guest data without a request"); else { if (std::memcmp(&d->ram_rdata[0], g.rd.front().second.data(), 32)) BAD("guest read %x", g.rd.front().first); g.rd.pop_front(); c_g++; if (n_rd + n_wr - g_c0.front() > g_cmd) g_cmd = n_rd + n_wr - g_c0.front(); g_c0.pop_front(); } }
-  if (d->ram_cmd_ack && g.req) { g_n[g.wr]++; if (!slow && now_soc - g.t0 > g_worst[g.wr]) g_worst[g.wr] = now_soc - g.t0; if (!g.wr) g_c0.push_back(n_rd + n_wr); if (g.wr) std::memcpy(&guest[g.a], g.w, 32); else g.rd.push_back({g.a, std::vector<uint8_t>(&guest[g.a], &guest[g.a] + 32)}); g.req = false; }
+  if (d->ram_rd_valid) { if (g.rd.empty()) BAD("guest data without a request"); else { if (std::memcmp(&d->ram_rdata[0], g.rd.front().second.data(), 32)) BAD("guest read %x", g.rd.front().first); g.rd.pop_front(); c_g++; g_out--; } }
+  if (d->ram_cmd_ack && g.req) { g_n[g.wr]++; if (!slow && !far_ && now_soc - g.t0 > g_worst[g.wr]) g_worst[g.wr] = now_soc - g.t0; if (!g.wr) g_c0.push_back(n_room); if (g.wr) std::memcpy(&guest[g.a], g.w, 32); else g.rd.push_back({g.a, std::vector<uint8_t>(&guest[g.a], &guest[g.a] + 32)}); g.req = false; }
   if (d->vr_done) {
     if (!d->vr_req) BAD("vr_done without a request");
     else { uint64_t q = d->vr_q; if (std::memcmp(&q, &vram[d->vr_row * 8u], 8)) BAD("video read row %x: %016llx, expected %016llx", d->vr_row, (unsigned long long)q, (unsigned long long)*(uint64_t*)&vram[d->vr_row * 8u]); }
@@ -165,7 +171,7 @@ int main(int argc, char** argv) {
   int resets = 0; uint64_t left = N;
   while (left) {
     uint64_t n = left > 200000 ? 60000 + rnd() % 120000 : left; stall = rnd() % 4 ? 2 + rnd() % 6 : 0;
-    if (left > 60000 && one_in(2)) { slow = 8 + rnd() % 57; run(10000, false); slow = 0; slow_end = now_soc; run(5000, false); left -= 15000; n = left < n ? left : n; }
+    if (left > 60000 && one_in(2)) { (one_in(2) ? slow : far_) = 8 + rnd() % 57; if (far_) far_ *= 12, stall = 0, rgap = 1 + rnd() % 8; run(10000, false); slow = far_ = 0; rgap = 1; slow_end = now_soc; run(5000, false); left -= 15000; n = left < n ? left : n; }
     run(n, false); left -= n; if (!left) { if (d->fw_v && d->fw_rdy) std::memcpy(&fstore[f.w.front().first * 32u], f.w.front().second.data(), 32); run(1, true); break; }   // (one more clock: the inputs set last)
     if (one_in(2)) { run(1, true); quiesce(); d->soc_rst = 1; d->eval(); run(400, true); clear_models(); d->soc_rst = 0; d->eval(); run(4, true); resets++; }
   }
@@ -176,7 +182,10 @@ int main(int argc, char** argv) {
   ks.p = gs.p = 1 << 30; uint64_t dk = 0; for (uint32_t i = 0; i < store.size(); i++) dk += store[i] != dram[KA + i]; if (dk > (ks.req && ks.wr ? 32 : 0)) BAD("%llu bytes of the disk store differ", (unsigned long long)dk); if (ks.n < N / 100) BAD("only %llu accesses of the store", (unsigned long long)ks.n);
   uint64_t dg = 0; for (uint32_t i = 0; i < voo.size(); i++) dg += voo[i] != dram[GA + i]; if (dg > (gs.req && gs.wr ? 32 : 0)) BAD("%llu bytes of the Voodoo's memory differ", (unsigned long long)dg); if (gs.n < N / 100) BAD("only %llu accesses of the Voodoo", (unsigned long long)gs.n);
   if (gs.worst > 300) BAD("the Voodoo waited %llu clocks", (unsigned long long)gs.worst); std::printf("Voodoo: %llu accesses, the longest wait %llu clocks\n", (unsigned long long)gs.n, (unsigned long long)gs.worst);
-  if (g_cmd > 80) BAD("%llu commands of others between a read of the processor and its data", (unsigned long long)g_cmd); std::printf("reads of the processor: at most %llu commands until the data come\n", (unsigned long long)g_cmd);
+  if (idle_worst > 90) BAD("the memory was idle for %llu clocks while a write waited", (unsigned long long)idle_worst); std::printf("memory idle while a write waits: at most %llu clocks\n", (unsigned long long)idle_worst);
+  std::printf("with all places for reads taken: the store and the Voodoo wait %llu clocks at most\n", (unsigned long long)far_worst); if (far_worst > 1400) BAD("the store or the Voodoo waited %llu clocks while the memory was far", (unsigned long long)far_worst);
+  std::printf("reads of others behind the time of a read of the store: %llu, of the Voodoo: %llu\n", (unsigned long long)late_rd[0], (unsigned long long)late_rd[1]); if (late_rd[0] > 12 || late_rd[1] > 12) BAD("a late read is overtaken again and again");
+  if (g_cmd > 40) BAD("%llu commands of others went before a read of the processor that had room", (unsigned long long)g_cmd); std::printf("reads of the processor: at most %llu commands of others go before one\n", (unsigned long long)g_cmd);
   if (g_worst[1] > 400) BAD("a write of the processor waited %llu clocks", (unsigned long long)g_worst[1]); std::printf("processor: %llu reads, the longest wait %llu clocks, %llu writes, the longest wait %llu clocks\n", (unsigned long long)g_n[0], (unsigned long long)g_worst[0], (unsigned long long)g_n[1], (unsigned long long)g_worst[1]);
   std::printf("disk store: %llu accesses, the longest wait %llu clocks\n", (unsigned long long)ks.n, (unsigned long long)ks.worst);
   if (dv) BAD("%llu bytes of the video memory differ", (unsigned long long)dv); if (df) BAD("%llu bytes of the frame store differ", (unsigned long long)df); if (df) for (uint32_t i = 0; i < fstore.size(); i += 32) if (std::memcmp(&fstore[i], &dram[(1u << 27) + (16u << 20) + i], 32)) std::printf("  frame store line %x: written last at %llu, still waiting %zu\n", i / 32, (unsigned long long)fs_last[i / 32], f.w.size());

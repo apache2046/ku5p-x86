@@ -9024,15 +9024,117 @@ idtr:
     n = {}
     for name, c in (("mov", "mov eax, ebx"), ("cmov", "cmovz eax, ebx"), ("cmovm", "cmovnz eax, [0x3000]"), ("cmpjcc", "cmp eax, ebx\n jz fail"), ("over", "jz $+4\n mov eax, ebx"), ("skip", "jnz $+4\n mov eax, ebx"), ("cx", "cmpxchg ecx, ebx")):
         _, _, out = run_asm("w51_count", f"BITS 32\nORG 0x1000\n mov eax, 1\n mov ebx, 2\n mov edx, 3\nl:\n or ecx, 1\n%rep 64\n {c}\n%endrep\n dec edx\n jnz l\nfail:\n hlt\n", mode16=False, sys_mode=False)        # (flat 32 bits: in real mode a jump is never joined with what it jumps over)
-        n[name] = int(re.search(r"INSNS=(\d+)", out)[1]); uops = int(re.search(r"UOPS=(\d+)", out)[1]); assert name not in ("over", "skip") or uops < 300, f"W51: {name}: two instructions are not joined any more ({uops} micro-operations): this counts nothing"
+        br = int(re.search(r"BRANCHES=(\d+)", out)[1]); n[name] = int(re.search(r"INSNS=(\d+)", out)[1]); uops = int(re.search(r"UOPS=(\d+)", out)[1]); assert name not in ("over", "skip") or (uops < 300 and br < 40), f"W51: {name}: two instructions are not joined any more ({uops} micro-operations, {br} branches): this counts nothing"
     want = dict(mov=1, cmov=1, cmovm=1, cmpjcc=2, over=2, skip=1, cx=1); got = {k: (v - n["mov"]) / 192 + 1 for k, v in n.items()}
     assert got == want, f"W51: instructions counted for each: {got}, want {want}"
     print("  PASS  [W51] instructions counted: CMOVcc 1, compare and jump 2, jump over one instruction 2, or 1 when it is taken")
 
     try: run_asm("w51_shutdown", PM32_PROLOG + "\nstart:\n ENTER_PM32\n lidt [none]\n ud2\n EXIT_OK\nnone: dw 0\n dd 0\nalign 8\ngdt: dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF\ngdtr: dw 23\n dd gdt\nidtr: dw 2047\n dd 0x20000\n")
-    except AssertionError as e: assert "STATUS=SHUTDOWN" in str(e), f"W51: triple fault: {str(e)[:300]}"
+    except AssertionError as e: assert "STATUS=SHUTDOWN" in str(e) and "rc=3" in str(e), f"W51: triple fault: {str(e)[:300]}"
     else: raise AssertionError("W51: a triple fault looks like the end of the program")
+    # real mode: a vector beyond the limit of the IDT is #GP; when that is beyond it, too, the processor stops
+    rm = "BITS 16\nORG 0x1000\n mov ax, 0x1234\n mov word [13*4], gp\n mov word [13*4+2], 0\n lidt [d]\n%s\n mov ax, 0xBAD0\n out 0xF4, al\ngp:\n mov bp, sp\n mov bx, [bp]\n mov ax, 0x600D\n out 0xF4, al\nd: dw %s\n dd 0\n"
+    for ins in ("int 0x30", "int3", "ud2"):
+        try: run_asm("w51_ivt0", rm % (ins, "0"))
+        except AssertionError as e: assert "STATUS=SHUTDOWN" in str(e) and "rc=3" in str(e), f"W51: real mode without vectors, {ins}: {str(e)[:300]}"
+        else: raise AssertionError(f"W51: real mode without vectors, {ins}: the stop looks like the end of the program")
+    regs, _, _ = run_asm("w51_ivt", rm % ("int 0x30", "0x3F")); assert regs["EAX"] & 0xFFFF == 0x600D and regs["EBX"] & 0xFFFF == 0x1014, f"W51: real mode, INT 30h with 16 vectors: {regs}"
+    regs, _, _ = run_asm("w51_hlt", rm % ("mov al, 40\n out 0xF3, al\n mov al, 0x30\n sti\n out 0xF0, al\n hlt", "0x3F")); assert regs["EAX"] & 0xFFFF == 0x600D and regs["EBX"] & 0xFFFF == 0x101E, f"W51: HLT ended by an interrupt that has no vector: the handler must return behind HLT (101e): {regs}"
     print("  PASS  [W51] a triple fault is told apart from HLT")
+
+
+# ============================================================================
+# [W52] A page walk for the oldest instruction, while younger accesses have gone ahead (frame buffer mapped with 4 MB pages, display card of the simulator: --card)
+# a: An early read R of the frame buffer has its first part, the line with the second one is on its way. Now the address of an older store S that crosses a page gets known, and X, older than S, needs a page walk (its
+#    address comes out of two divisions): the walk waits until the frame buffer is quiet. R must go on; when it waited for S to leave: deadlock. S gets its address d clocks after a fixed moment, d = 0..27: that covers
+#    the time the line needs. The first pass brings the code into the caches; S stays inside a page there (across a page it has R repeated, and from then on R waits for S).
+# b: H reads a register of the card (slow) and writes across a page. Such a write is not parked: it takes the page walk at the ROB head, and all begins again at H. The loads behind it, of the same D-TLB set, go ahead, are
+#    filled from the second-level TLB and must not push the page of H out before H has used it: else walk, flush, walk, ... without end.
+# ============================================================================
+def test_w52_page_walk_and_younger_accesses():
+    prolog = PM32_PROLOG + """
+start:
+    ENTER_PM32
+    mov edi, 0x60000                ; page directory: 4 MB as they are, 4 MB more (each page of them is 100000h), the frame buffer, the registers of the card
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+    mov dword [0x60000], 0x61007
+    mov dword [0x60004], 0x62007
+    mov dword [0x60000+0x380*4], 0xE0000087
+    mov dword [0x60000+0x384*4], 0xE1000087
+    mov edi, 0x61000
+    mov eax, 7
+    mov ecx, 1024
+.p0: stosd
+    add eax, 4096
+    loop .p0
+    mov eax, 0x100007
+    mov ecx, 1024
+    rep stosd
+    mov eax, cr4
+    or eax, 0x10
+    mov cr4, eax
+    mov eax, 0x60000
+    mov cr3, eax
+    mov eax, cr0
+    or eax, 0x80010000
+    mov cr0, eax
+    jmp .pg
+.pg:
+    xor ebx, ebx
+    xor ebp, ebp
+"""
+    end = "\n    EXIT_OK\nalign 8\ngdt: dq 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF\ngdtr: dw 23\n dd gdt\nidtr: dw 2047\n dd 0x20000\n"
+
+    N = 28; a = prolog + f"""
+    mov edi, 0xE0000000
+    xor eax, eax
+    mov ecx, {32 * N + 16}
+.f: mov [edi], eax
+    add edi, 4
+    add eax, 4
+    dec ecx
+    jnz .f
+    mov dword [0x100000], 0
+    mov ebx, 0x400000 - {0x87654321 // 7 // 7}
+    mov edi, 0xE0000000
+    mov dword [0x30000], -0x100
+.pass:
+"""
+    for d in range(N):
+        a += f"""    mov [0x30FFE], ecx              ; (the translation of S)
+    mov eax, [edi+0x18]             ; (the first part of R is in the buffer)
+    mov ecx, 40
+.w{d}: dec ecx
+    jnz .w{d}
+    mov esi, [0x30000]
+    mov eax, 0x87654321
+    xor edx, edx
+    mov ecx, 7
+    div ecx
+    xor edx, edx
+    div ecx
+    add eax, [ebx+eax]              ; X: a new page each time
+    times {d} add esi, 0
+    mov [esi+0x30FFE], ecx          ; S
+    add ebp, [edi+0x1E]             ; R
+    add ebx, 4096
+    add edi, 64
+"""
+    a += "    add dword [0x30000], 0x100\n    jz near .pass\n" + end
+    want = sum((64 * n + 0x1C >> 16) | ((64 * n + 0x20) & 0xFFFF) << 16 for n in range(2 * N)) & 0xFFFFFFFF
+    for seed in range(1, 5):
+        regs, _, _ = run_asm("w52_lfb", a, max_cycles=600000, extra_args=["--card", str(seed)]); assert regs["EBP"] == want, f"W52: frame buffer reads ahead of a page walk (card {seed}): sum {regs['EBP']:08x}, want {want:08x}"
+    print("  PASS  [W52] a frame buffer read under way does not wait for a store that waits for a page walk")
+
+    P = [0x109000 + n * 0x1000 for n in range(8)]
+    for seed, younger, pad in ((1, 2, 0), (2, 3, 0), (3, 3, 3), (4, 4, 0)):
+        a = prolog + "    mov eax, [0xE1009AE8]\n" + "".join(f"    mov dword [0x{x + 0x40000 * k:x}], 0\n" for x in P + [0x111000] for k in range(younger + 1))
+        for x in P:
+            a += f"    mov esi, 0xE1009AE8\n    mov edi, 0x{x + 0xFFE:x}\n    movsd                           ; H\n" + "    nop\n" * pad + "".join(f"    add ebp, [0x{x + 0x40000 * (k + 1):x}]\n" for k in range(younger)) + f"    add ebx, [0x{x + 0xFFE:x}]\n"
+        regs, _, _ = run_asm("w52_dtlb", a + end, max_cycles=600000, extra_args=["--card", str(seed)]); assert regs["EBX"] == 0 and regs["EBP"] == 0, f"W52: {younger} loads of one D-TLB set behind a store across a page: {regs}"
+    print("  PASS  [W52] the page of the oldest instruction stays in the D-TLB until it has been used")
 
 
 def main():
@@ -9041,7 +9143,7 @@ def main():
         r = subprocess.run(["make", "build"], cwd=ROOT)
         if r.returncode != 0:
             sys.exit(r.returncode)
-    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W51) ===")
+    print("\n=== Standard x86 / Windows 98 SE Compatibility UT Suite (W1..W52) ===")
     test_w1_v86_monitor()
     test_w2_ldt_callgate_nullseg()
     test_w3_guard_page_stack()
@@ -9095,7 +9197,8 @@ def main():
     test_w49_dma_while_halted()
     test_w50_fault_inside_a_fault()
     test_w51_sti_tsc_count()
-    print("=== ALL 49/49 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
+    test_w52_page_walk_and_younger_accesses()
+    print("=== ALL 50/50 STANDARD X86 / WINDOWS 98 SE COMPATIBILITY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

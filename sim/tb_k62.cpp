@@ -229,7 +229,7 @@ static int run_pm_stdin(bool to_halt) {
     bool     mem_is_w   = false;
     uint32_t mem_line   = 0;
     uint32_t mem_wbuf[8]= {0};
-    bool     saw_fault  = false;
+    bool     saw_fault  = false, last_flt = false;
     uint32_t fault_vec  = 0;
     uint32_t fault_err  = 0;
     bool     done_ok    = false;
@@ -299,12 +299,14 @@ static int run_pm_stdin(bool to_halt) {
         for (int w = 0; w < 8; ++w) mem_wbuf[w] = wdata_now[w];
       }
 
+      if (dut->dbg_sys_done) last_flt = dut->dbg_sys_faulted;
       if (dut->dbg_sys_done && dut->dbg_sys_faulted) {
         saw_fault = true;
         fault_vec = dut->dbg_sys_fault_vec;
         fault_err = dut->dbg_sys_fault_err;
       }
 
+      if (dut->halted && last_flt) break;              // stopped by an exception that cannot be delivered: that is not the end of the case (ok = 0)
       if (to_halt) {
         ret_idle = (dut->cnt_retired_uops == ret_last && !mem_busy && dut->dbg_sq_empty) ? ret_idle + 1 : 0;
         ret_last = dut->cnt_retired_uops;

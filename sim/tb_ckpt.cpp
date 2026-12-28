@@ -340,7 +340,7 @@ int main(int argc, char** argv) {
   struct Ctr { uint64_t v[24]; } c0{}, c{}; std::memset(&c, 0, sizeof c);
   enum { C_INS, C_UOP, C_BR, C_MISP, C_L1IH, C_L1IM, C_L1DLM, C_L1DSM, C_L2H, C_L2M, C_SQF, P_L1DM, P_HUM, P_L2M, P_TLBW, P_UC, P_FL, F0, F1, F2, F3, F4, F5, F6 };
   uint32_t prev[11] = {0};
-  uint64_t hash = 1469598103934665603ULL; uint32_t last_pc = 0; uint64_t user_ins = 0, halt_cyc = 0, c0_user = 0, c0_halt = 0;
+  uint64_t hash = 1469598103934665603ULL; uint32_t last_pc = 0; uint64_t user_ins = 0, halt_cyc = 0, c0_user = 0, c0_events = 0, c0_halt = 0;
   std::vector<uint64_t> pc_hashes, st_hashes, st_cycs; uint64_t st_hash = 1469598103934665603ULL;
   std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> prof;   // pc -> {cycles at the ROB head, retired insns}
   FILE* pcf = pc_f.empty() ? nullptr : std::fopen(pc_f.c_str(), "wb");
@@ -445,7 +445,7 @@ int main(int argc, char** argv) {
     }
     if (cyb) { uint32_t w[4] = {dut->cnt_retired_uops, dut->cnt_branches, dut->cnt_mispredicts, last_pc}; std::fwrite(w, 4, 4, cyb); }
     if (dut->cnt_retired_uops != last_uops) { last_uops = dut->cnt_retired_uops; last_ret_cyc = cyc; }
-    if (!measuring && insns >= n_warm) { measuring = true; pp_on = 1; base_cyc = cyc; c0 = c; c0_user = user_ins; c0_halt = halt_cyc; }
+    if (!measuring && insns >= n_warm) { measuring = true; pp_on = 1; base_cyc = cyc; c0 = c; c0_user = user_ins; c0_events = insns; c0_halt = halt_cyc; }
     if (e9_ready && !dump_f.empty()) { std::ofstream f(dump_f, std::ios::binary); f.write((char*)mem.data(), (std::streamsize)mem.size()); std::printf("memory written after %llu instructions, %llu cycles\n", (unsigned long long)insns, (unsigned long long)cyc); break; }
     if (insns >= end_ins) break;
     if (cyc - last_ret_cyc > 3'000'000) { status = "STUCK";
@@ -465,8 +465,9 @@ int main(int argc, char** argv) {
   if (cyb) std::fclose(cyb);
   if (!hash_f.empty()) { std::ofstream h(hash_f); for (size_t i = 0; i < pc_hashes.size(); ++i) h << "P " << i << " " << std::hex << pc_hashes[i] << std::dec << "\n"; for (size_t i = 0; i < st_hashes.size(); ++i) h << "S " << i << " " << std::hex << st_hashes[i] << std::dec << " " << st_cycs[i] << "\n"; }
   uint64_t dc = cyc - base_cyc, di = c.v[C_INS] - c0.v[C_INS]; auto D = [&](int i) { return (double)(c.v[i] - c0.v[i]); };
-  double ki = di / 1000.0;
-  std::printf("CKPT %s insns=%llu cyc=%llu IPC=%.4f upi=%.3f user=%.1f%% halt=%.1f%% lastpc=%08x cpl=%d hash=%016llx\n", status, (unsigned long long)di, (unsigned long long)dc, di / (double)dc, D(C_UOP) / di, 100.0 * (user_ins - c0_user) / di, 100.0 * (halt_cyc - c0_halt) / dc, last_pc, dut->arch_cpl, (unsigned long long)hash);
+  double ki = di / 1000.0; const double events = std::max<double>(1.0, (double)(insns - c0_events));  // (reports of the retirement, one for an entry of the ROB that ends an instruction: --insns, --warm,
+                                                                                                              //  the hashes and user% count these; insns=, IPC and "/kI" count instructions: a fused pair is one report)
+  std::printf("CKPT %s insns=%llu cyc=%llu IPC=%.4f upi=%.3f user=%.1f%% halt=%.1f%% lastpc=%08x cpl=%d hash=%016llx\n", status, (unsigned long long)di, (unsigned long long)dc, di / (double)dc, D(C_UOP) / di, 100.0 * (user_ins - c0_user) / events, 100.0 * (halt_cyc - c0_halt) / dc, last_pc, dut->arch_cpl, (unsigned long long)hash);
   if (!quiet) {
     std::printf("  flush/kI=%.2f cond=%.2f ret=%.2f ind=%.2f rep=%.2f mmu=%.2f viol=%.2f sys=%.2f | br/kI=%.1f misp=%.2f%%\n", D(P_FL) / ki, D(F0) / ki, D(F1) / ki, D(F2) / ki, D(F3) / ki, D(F4) / ki, D(F5) / ki, D(F6) / ki, D(C_BR) / ki, 100 * D(C_MISP) / std::max(1.0, D(C_BR)));
     std::printf("  per-cycle%%: UC=%.1f L1Dbusy=%.1f L2mem=%.1f TLBwalk=%.1f | /kI: L1Imiss=%.2f L1Dldmiss=%.2f L1Dstmiss=%.2f L2miss=%.2f SQfwd=%.1f\n", 100 * D(P_UC) / dc, 100 * D(P_L1DM) / dc, 100 * D(P_L2M) / dc, 100 * D(P_TLBW) / dc, D(C_L1IM) / ki, D(C_L1DLM) / ki, D(C_L1DSM) / ki, D(C_L2M) / ki, D(C_SQF) / ki);

@@ -21,7 +21,8 @@ python3 sim/regress.py quick --only 'w3[0-9]|caches'     # 只跑名字匹配的
 | directed（91 项） | `test_win98_std.py` W1～W49、`test_sys_m12.py`、`test_paging_m13.py`、`test_nt5.py`（只有 Windows 2000/XP 才会做的事：大页、全局页、只读页里的 IDT、时钟校准）、`func_conformance.py`、`diff_unicorn.py` 等；`test_isa_sys.py`：LOCK、门、段界限、特权、未定义操作码、缺页重做；`silicon386.py`：与真实 80386 的结果逐条比较（实模式、V86、16/32 位保护模式、段界限边界；完整的 941 个文件用环境变量 `SILICON386` 指定） | 每个修过的缺陷都有一个会在旧模型上失败的定向测试；参考模拟器自己的错误（Unicorn 2.1.4 在 LOOPE/LOOPNE 之后丢失 CF） |
 | corpus（16 项） | `tests/corpus/*.asm`（同名 `.shell` 是外层的分页/中断代码） | 随机测试中真正失败过的程序，原样保存；时序窗口很窄，所以外壳也要一起存 |
 | random（56 项） | `fuzz_unicorn.py` 18 类 ×（平坦 / 分页＋中断 / 全程单步，其中 5 类的单步只在 full 档跑）、`fuzz_lfb.py` 显存读缓冲、`fuzz_tags.py` 标记字、`fuzz_rep_io.py` 端口串指令（REP INS/OUTS）对模型、`fuzz_isa.py` 其他生成器从不产生的指令形式（`--mode pf`：ring 3 程序的页随时缺失或只读，任何指令都可能缺页重做） | 新问题。种子每天变化：**同样的种子跑再多遍也不会发现新问题** |
-| speed（1 项） | `run_perf_suite.py` 探针，对比 `tests/baselines/r*.json` 里编号最大的一份，慢 2% 以上报错 | 不小心变慢 |
+| speed（2 项） | `run_perf_suite.py` 探针，对比 `tests/baselines/r*.json` 里编号最大的一份，慢 2% 以上报错；**`test_speed.py cpu`**：操作系统常做的事（页表遍历、干净页上的第一次写、缺页重做、中断、段寄存器、标志）和 10 个编译好的程序，对比 `tests/baselines/speed.json`，单项慢 1% 或整组平均慢 0.3% 报错，**任何一拍的变化都会打印** | 不小心变慢 |
+| 其他性能门槛 | `voodoo_random` 里的 `test_speed.py voodoo`（清屏和 8 个场景的拍数，画面校验和必须相同）；`link` 里的 `time`（磁盘读写一个扇区的时间上限）；`vid-port`（各方最长等待、存储器空闲却有写在等、处理器读被插队的次数）；`soc` 档的 `vgawr`（写显存窗口的拍数） | 3D 卡、磁盘、内存仲裁、显存变慢 |
 
 项数是快速档的，以 `--list` 为准。已知未修的缺陷列在 `x87_exact.py`、`test_isa_sys.py` 的 `OPEN` 表和 `silicon386.py` 的说明里，不算失败；修好 RTL 后删掉对应项。
 
@@ -29,7 +30,8 @@ python3 sim/regress.py quick --only 'w3[0-9]|caches'     # 只跑名字匹配的
 1. 写一个旧模型失败、新模型通过的测试：能在模块级重现就写进 `sim/ut/`，否则写定向测试；随机测试抓到的程序存进 `tests/corpus/`（首行 `; corpus {...}` 注明防的是什么、哪个提交修复）。
 2. 在 `tests/mutants.json` 加一条：怎样用一处文字替换把缺陷植回去、哪个测试必须发现它；跑 `python3 sim/regress.py mutants --only 名字` 确认。
 3. 记进 `docs/WIN98-NOTES.md`。
-4. 功能有意改变后，把 `sim/ut/eq.py` 里的 `REF` 改成通过完整回归的提交；性能有意改变后存新的 `tests/baselines/r*.json`。
+4. 功能有意改变后，把 `sim/ut/eq.py` 里的 `REF` 改成通过完整回归的提交；性能有意改变后存新的 `tests/baselines/r*.json`，并运行 `test_speed.py cpu --save`、`test_speed.py voodoo --save`，提交说明里写原因。
+5. **性能修改也要有门槛**：为提速做的改动，在上面几处之一加一个数，并在 `mutants.json` 加一条“功能不变、只是变慢”的植入（如 `slow_jump_is_not_joined`），确认退回去会报错。
 
 ## 1. 原项目的测试（历史，v5.x）
 

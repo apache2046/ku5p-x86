@@ -150,7 +150,7 @@ link-4:
 	sim/tb_link 4 400 80
 # (single races, found by a review; the real PHY module at 1000 and 100 Mbit/s)
 link-5:
-	for t in ack wake late abort again reset look old disk ver; do sim/tb_link_rev $$t || exit 1; done
+	for t in ack wake late abort again reset look old disk place ver time; do sim/tb_link_rev $$t || exit 1; done
 	sim/tb_link_rev full 512
 	sim/tb_link_phy
 

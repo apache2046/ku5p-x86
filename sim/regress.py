@@ -6,14 +6,15 @@ One command for the regression after a change of the SystemVerilog code.
   make regress-full        the same with many more random programs and the long comparisons
   make regress-soc         the PC around the core: chipset, disk, network, VESA modes, drawing engine, video memory (builds the SoC simulator); the drawing
                            engine also as Vivado's netlist (sim/ut/gate.py, needs the Vivado container)
-  make regress-mutants     puts every known defect back into a copy of the RTL, one at a time: the named tests have to find it (checks the tests)
+  make regress-mutants     puts every known defect back into a copy of the sources, one at a time: the named tests have to find it (checks the tests). Before that each
+                           of these tests has to pass in an unchanged copy; what cannot be built or cannot run is an ERROR, never "found"
 
   python3 sim/regress.py [quick|full|soc|mutants] [--only REGEX] [--list] [--jobs N] [--seed N] [--tb FILE] [--no-build]
 
 The simulator is built when a source is newer. Every task is a process of its own; output of failed ones: sim/out/regress/<task>.log. Random programs use new
 seeds every day (--seed repeats a run). A new defect gets a directed test, a module bench or a program in tests/corpus, and an entry in tests/mutants.json.
 """
-import argparse, concurrent.futures as cf, glob, importlib.util, json, os, random, re, shutil, subprocess, sys, tempfile, time
+import argparse, concurrent.futures as cf, glob, importlib.util, json, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIM, OUT, CORPUS = ROOT + '/sim', ROOT + '/sim/out/regress', ROOT + '/tests/corpus'
@@ -123,6 +124,7 @@ def tasks(tier, py, tb, seed, jobs):
         for mode in ('real', 'v86', 'pm16', 'pm32r3', 'limit'): T.append(('directed', f'silicon386_{mode}', [py, '-B', SIM + '/silicon386.py', SILICON, '--tb', tb, '--mode', mode, '--per-file', '200' if full else '25' if mode != 'limit' else '6', '--jobs', '2'], 'results of a real 80386'))
     b = sorted(glob.glob(ROOT + '/tests/baselines/r*.json'), key=lambda p: int(re.findall(r'\d+', os.path.basename(p))[0]))
     T.append(('speed', 'probes', [py, '-B', SIM + '/run_perf_suite.py', '--tb', tb, '--mode', 'fast' if full else 'probes', '--ddr-lat', '25', '--fmax', '160', *(['--compare', b[-1], '--fail-on-regress', '2.0'] if b else [])], 'no probe slower than the last baseline'))
+    T.append(('speed', 'speed_cpu', [py, '-B', SIM + '/test_speed.py', 'cpu', '--tb', tb, '--jobs', '4'], 'page walks, faults, interrupts, segment loads, ten programs: no clock more than in tests/baselines/speed.json'))
     return T
 
 
@@ -175,48 +177,155 @@ def build(py, tb, jobs, soc=False):
     print(f'  ok   build     lint{", simulators" if B else ""} ({time.time() - t0:.0f} s)', flush=True)
 
 
-def mutants(py, only, jobs, seed):
-    """every known defect, one at a time, in a copy of the sources; the tests named in tests/mutants.json must fail"""
-    M = json.load(open(ROOT + '/tests/mutants.json')); M = [m for m in M if not only or re.search(only, m['name'])]
-    os.environ['GIT_DIR'] = subprocess.run(['git', 'rev-parse', '--absolute-git-dir'], cwd=ROOT, capture_output=True, text=True).stdout.strip()        # (for benches that compare with an earlier revision)
+def evidence(o):
+    """the line of an output that says what is wrong"""
+    L = [l.strip() for l in o.split('\n') if l.strip()]; L = [l for l in L if not re.match(r'make|verilator -|guards against|.*(\b0 (wrong|failed|differ|errors)|\bPASS)\b', l)] or L or ['no output']
+    for x in (r'AssertionError: .', r'!!! |REGRESS', r'%Error|ERROR|FAIL.{5}|WRONG|HANG|DEADLOCK|MISSING|BUG', r'[Ee]rror|differ|want|\bwrong\b'):
+        H = [l for l in L if re.search(x, l)]
+        if H: return H[0][:150]
+    return L[-1][:150]
 
-    def go(m):
-        t0 = time.time(); D = tempfile.mkdtemp(prefix='mut_' + m['name'][:20] + '_')
-        try:
-            for d in ('rtl', 'sim', 'tests'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'out', '__pycache__', 'tb_*[!p]'), symlinks=True)
-            for d in ('soc/vendor', 'soc/firmware', 'soc/net', 'soc/cardtool', 'soc/sim/win_post', 'soc/sim/s3_accel_cmp', 'soc/sim/s3_big', 'soc/sim/s3_crtc'): shutil.copytree(f'{ROOT}/{d}', f'{D}/{d}', ignore=shutil.ignore_patterns('obj_*', 'tb_win_post', 'tb_s3_accel', 'tb_s3_big', 'tb_s3_crtc'))
-            for f in glob.glob(ROOT + '/soc/*.sv'): shutil.copy(f, D + '/soc/')
-            shutil.copytree(ROOT + '/soc/voodoo', D + '/soc/voodoo'); os.makedirs(D + '/fpga'); [shutil.copy(ROOT + '/fpga/' + x, D + '/fpga/') for x in ('build_ku5p_pc.tcl', 'soc_clock.tcl')]; shutil.copy(ROOT + '/Makefile', D); os.makedirs(D + '/tools', exist_ok=True); [shutil.copy(f, D + '/tools/') for f in glob.glob(ROOT + '/tools/*.py')]
-            for f in glob.glob(SIM + '/tb_*.cpp'): shutil.copy(f, D + '/sim/')
-            for f, x, y in m['edits']:
-                t = open(f'{D}/{f}').read()
-                if t.count(x) != 1: return m, None, f'the text to change is there {t.count(x)} times: {x[:90]}', time.time() - t0
-                open(f'{D}/{f}', 'w').write(t.replace(x, y))
-            r = subprocess.CompletedProcess([], 0, '', '')
-            if any(n.startswith('caches') for n in m['tests']): r = subprocess.run(verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), cwd=D, capture_output=True, text=True)
-            if any(n.startswith('muldiv') for n in m['tests']): r = subprocess.run(verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'), cwd=D, capture_output=True, text=True)
-            if any(n.startswith('trans_') for n in m['tests']): r = subprocess.run(verilate('trans_wrap', TRANS, 'trans', 'sim/obj_trans', RANDOM), cwd=D, capture_output=True, text=True)
-            if r.returncode == 0 and not all(re.match('caches|muldiv|trans_|audio_cdc|console_uart|win_post|s3_model|vid_scaler|s3_cursor|link|vhid|vid-port|ut5_server|ut5d_atapi|card|mkcard|pins|voodoo', n) for n in m['tests']): r = subprocess.run(['make', 'build'], cwd=D, capture_output=True, text=True)
-            if r.returncode: return m, None, 'build: ' + (r.stdout + r.stderr)[-400:], time.time() - t0
-            found = []
-            for n in m['tests']:
-                f = nk = 0
-                for i in range(m.get('repeat', 1)):              # (a rare one: more seeds until it is found)
-                    k = [t for t in tasks('quick', py, D + '/sim/tb_k62', seed + 100 * i, 2) + soc_tasks(py) if re.fullmatch(n, t[1])]
-                    if not k: return m, None, f'no test {n}', time.time() - t0
-                    for g, name, c, w in k:
-                        c = [x if x == py else x.replace(ROOT, D) for x in c]; nk += 1
-                        try: f += subprocess.run(c, cwd=D, stdin=subprocess.DEVNULL, capture_output=True, timeout=900).returncode != 0
-                        except subprocess.TimeoutExpired: f += 1
-                    if f: break
-                found.append((n, f, nk))
-            return m, all(f for _, f, _ in found), ', '.join(f'{n} {f}/{k}' for n, f, k in found), time.time() - t0
+
+REAL_TIME = 'ut5_server|card_tool'                                       # programs that talk to each other over UDP with time limits: on a busy computer they can fail without any defect
+ALIVE = set()                                                           # process groups of the tests that are running
+LEAVE_OUT = ('docs/', 'release/', 'synth/reports/')                     # no test reads them
+NO_K62 = r'caches|muldiv|trans_|eq_|ut\d|audio_cdc|console_uart|win_post|s3_|vid_scaler|link|vhid|vid-port|card|mkcard|pins|voodoo|script_names|x87_trans_rom|test_pc_chipset_std'      # tests that do not use the simulator of the core
+PROGRAMS = {'tb_k62': ('sim/tb_k62', ['make', 'build'], r'rtl/|sim/[^/]+\.(cpp|h)$|Makefile$'), 'caches': ('sim/obj_caches/caches', verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), '|'.join(CACHES)),
+            'muldiv': ('sim/obj_muldiv/muldiv', verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'), '|'.join(MULDIV)), 'trans': ('sim/obj_trans/trans', verilate('trans_wrap', TRANS, 'trans', 'sim/obj_trans', RANDOM), '|'.join(TRANS + ['sim/ut/trans_hard.h']))}
+VERILATOR = '''#!%s
+# verilator for the copies: not more threads than allowed; writes down that something could not be built (the test that needed it has then not said anything about the circuit)
+import os, subprocess, sys
+a = sys.argv[1:]; j = int(os.environ['COPY_JOBS'])
+for i, x in enumerate(a[:-1]):
+    if x == '-j': a[i + 1] = str(min(int(a[i + 1]) or j, j))
+p = subprocess.run([%r, *a], stderr=subprocess.PIPE, text=True, errors='replace'); sys.stderr.write(p.stderr)
+if p.returncode: L = p.stderr.split('\\n'); open(os.environ['COPY_BROKEN'], 'a').write('verilator: ' + next((l for l in L if 'rror' in l), ' '.join(a)[-200:]) + '\\n')
+sys.exit(p.returncode != 0)
+'''
+
+
+def sources():
+    """the files of this tree: what git knows and what is new, no results of builds"""
+    F = subprocess.run(['git', 'ls-files', '-coz', '--exclude-standard'], cwd=ROOT, capture_output=True, text=True).stdout.split('\0')
+    if len(F) < 2:                                                      # (a tree without git)
+        for d, D, N in os.walk(ROOT): D[:] = [x for x in D if not re.fullmatch(r'\.git|\.build|\.venv|__pycache__|out|out_.*|obj_.*', x)]; F += [os.path.relpath(f'{d}/{n}', ROOT) for n in N if not re.fullmatch(r'tb_\w+|\.DS_Store', n)]
+    return [f for f in F if f and not f.startswith(LEAVE_OUT) and os.path.lexists(f'{ROOT}/{f}')]
+
+
+def run_in(D, c, limit, threads):
+    """a command in a copy: ('right' | 'wrong' | 'time' | 'broken', seconds, output); broken: something could not be built or a script is damaged, the circuit was not tested"""
+    t0 = time.time(); L = D + '/.broken'; os.path.exists(L) and os.remove(L)
+    p = subprocess.Popen(c, cwd=D, env={**os.environ, 'COPY_BROKEN': L, 'COPY_JOBS': str(threads)}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True); ALIVE.add(p.pid)
+    def end():                                                          # (with everything that it has started)
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError): pass
+    try: o = p.communicate(timeout=limit)[0]; how = 'wrong' if p.returncode else 'right'
+    except subprocess.TimeoutExpired: end(); o = p.communicate()[0]; how = 'time'
+    finally: end(); ALIVE.discard(p.pid)
+    if os.path.exists(L): how = 'broken'; o = open(L).read() + o
+    elif how == 'wrong' and re.search(r'^(SyntaxError|IndentationError|ImportError|ModuleNotFoundError|NameError)\b', o, re.M): how = 'broken'
+    return how, time.time() - t0, o
+
+
+def mutants(py, only, jobs, seed):
+    """Every known defect, one at a time, in a copy of the sources: the tests named in tests/mutants.json must fail. First each of these tests has to pass in an unchanged copy, with the same seed: a test that
+    cannot run in the copy finds nothing, and neither does a defect that cannot be built. Both are errors. A test with a real clock that fails is run again without the defect, right behind it. A test that hangs counts when its time is up after 5 times (at least 300 s) of what it needs without the defect."""
+    M = json.load(open(ROOT + '/tests/mutants.json')); M = [m for m in M if not only or re.search(only, m['name'])]
+    if not M: sys.exit('no known defect with this name')
+    os.environ['GIT_DIR'] = subprocess.run(['git', 'rev-parse', '--absolute-git-dir'], cwd=ROOT, capture_output=True, text=True).stdout.strip() or ROOT + '/.git'        # (for benches that compare with an earlier revision)
+    T = os.path.realpath(tempfile.mkdtemp(prefix='mutants_')); O = T + '/original'; LOG = OUT + '/mutants'; F = sources(); shutil.rmtree(LOG, ignore_errors=True); os.makedirs(LOG); os.makedirs(T + '/bin'); os.nice(10); t0 = time.time(); par, threads = max(1, jobs // 2), min(2, jobs)
+    v = shutil.which('verilator') or sys.exit('no verilator'); open(T + '/bin/verilator', 'w').write(VERILATOR % (sys.executable, v)); os.chmod(T + '/bin/verilator', 0o755); os.environ['PATH'] = T + '/bin:' + os.environ['PATH']; os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+    x = os.path.dirname(ROOT) + '/x86_graphics_reference_library'; os.path.isdir(x) and os.symlink(x, T + '/x86_graphics_reference_library')          # (results of real processors, beside the tree)
+
+    def stop(*_):
+        for p in list(ALIVE):
+            try: os.killpg(p, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError): pass
+        shutil.rmtree(T, ignore_errors=True); os._exit(1)
+    signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop); lk = threading.Lock(); known = {}; base = {}
+
+    def commands(n, s):                                                 # the tasks with the name n and random numbers s
+        with lk:
+            if s not in known: known[s] = tasks('quick', py, SIM + '/tb_k62', s, 2) + soc_tasks(py)
+        return [(t[1], t[2]) for t in known[s] if re.fullmatch(n, t[1])]
+
+    def need(name, c): return {k for k, (exe, _, _) in PROGRAMS.items() if (not re.match(NO_K62, name) if k == 'tb_k62' else any(x.endswith(exe) for x in c))}
+    def place(c, D): return [x if x == py else x.replace(ROOT, D) for x in c]
+
+    def copy(D, src, need=(), edits=()):
+        """all sources (real files: whatever is written there stays there), the defect, the programs that the tests need; returns what is wrong"""
+        for f in F: os.makedirs(os.path.dirname(f'{D}/{f}'), exist_ok=True); shutil.copy2(f'{src}/{f}', f'{D}/{f}', follow_symlinks=False)
+        for f, x, y in edits:
+            if not os.path.exists(f'{D}/{f}'): return f'no file {f}'
+            t = open(f'{D}/{f}').read(); n = t.count(x)
+            if n != 1 or x == y: return f'the text to change is there {n} times: {x[:90]}' if n != 1 else 'the change changes nothing'
+            open(f'{D}/{f}', 'w').write(t.replace(x, y))
+        for f in {e[0] for e in edits if e[0].endswith('.py')}:
+            try: compile(open(f'{D}/{f}').read(), f, 'exec')
+            except SyntaxError as x: return f'{f}: {x}'
+        for k, (exe, c, files) in PROGRAMS.items():
+            p = f'{D}/{exe}'; new = src != O or any(re.match(files, e[0]) for e in edits)
+            if k in need: os.makedirs(os.path.dirname(p), exist_ok=True)
+            if k in need and new:
+                how, _, o = run_in(D, c, 3600, threads if src == O else jobs)
+                if how != 'right': return f'{exe} cannot be built: {evidence(o)}'
+            elif k in need: shutil.copy2(f'{O}/{exe}', p)
+            elif k == 'tb_k62' and src == O: open(p, 'w').write(f'#!/bin/sh\necho "a test uses {exe}, but NO_K62 in regress.py says that it does not" >> "$COPY_BROKEN"; exit 99\n'); os.chmod(p, 0o755)
+
+    def without(name, c):
+        D = tempfile.mkdtemp(prefix=f'without_{name}_', dir=T)
+        try: e = copy(D, O, need(name, c)); return ('broken', 0, e) if e else run_in(D, place(c, D), 7200, threads)
         finally: shutil.rmtree(D, ignore_errors=True)
 
-    bad = 0
-    with cf.ThreadPoolExecutor(max(1, jobs // 4)) as ex:
-        for f in cf.as_completed([ex.submit(go, m) for m in M]): m, ok, t, dt = f.result(); bad += ok is not True; print(f'  {"found    " if ok else "ERROR    " if ok is None else "NOT FOUND"} {m["name"]:34s} {t[:200]}  ({dt:.0f} s)', flush=True)
-    print(f'=== {len(M) - bad}/{len(M)} known defects are found by their tests ==='); return bad
+    def unchanged(name, c):
+        """the test without a defect; once for each command"""
+        with lk:
+            k = tuple(c); mine = k not in base
+            if mine: base[k] = cf.Future()
+        if mine:
+            try: r = without(name, c); r = without(name, c) if r[0] == 'wrong' and re.match(REAL_TIME, name) else r; r[0] == 'right' or open(f'{LOG}/without_{name}.log', 'w').write(r[2]); base[k].set_result(r)
+            except BaseException as x: base[k].set_exception(x); raise
+        return base[k].result()
+
+    def go(m):
+        t0 = time.time(); D = f'{T}/{m["name"]}'; why = []; C = [commands(n, seed) for n in m['tests']]
+        if not all(C): return m, None, f'no test {m["tests"][C.index([])]}', 0
+        for n, c in sum(C, []):
+            how, _, o = unchanged(n, c)
+            if how != 'right': return m, None, f'the test {n} does not run in the copy ({how}): {evidence(o)}', 0
+        try:
+            e = copy(D, O, set().union(*(need(n, c) for n, c in sum(C, []))), m['edits'])
+            if e: return m, None, e, time.time() - t0
+            for t in m['tests']:
+                hit = ''
+                for i in range(m.get('repeat', 1)):                     # (a rare one: more seeds until it is found)
+                    for n, c in commands(t, seed + 100 * i):
+                        h0, b, o = unchanged(n, c)
+                        if h0 != 'right': return m, None, f'the test {n} does not run in the copy with the seed {seed + 100 * i} ({h0}): {evidence(o)}', time.time() - t0
+                        for _ in range(3):
+                            how, dt, o = run_in(D, place(c, D), max(300, 5 * b), threads)
+                            if how != 'wrong' or not re.match(REAL_TIME, n) or without(n, c)[0] == 'right': break
+                        else: return m, None, f'{n}: fails without the defect, too (is the computer busy?)', time.time() - t0
+                        how == 'right' or open(f'{LOG}/{m["name"]}.log', 'a').write(f'=== {n}: {how}, {dt:.0f} s, without the defect {b:.0f} s\n{o}\n')
+                        if how == 'broken': return m, None, f'{n}: {evidence(o)}', time.time() - t0
+                        if how != 'right': hit = f'{n}: ' + (evidence(o) if how == 'wrong' else f'the time is up ({dt:.0f} s; without the defect {b:.0f} s): {evidence(o)}'); break
+                    if hit: break
+                if not hit: return m, False, f'{t}: passes ({m.get("repeat", 1)} x {len(commands(t, seed))})', time.time() - t0
+                why.append(hit)
+            return m, True, ' | '.join(why), time.time() - t0
+        finally: shutil.rmtree(D, ignore_errors=True)
+
+    try:
+        C = {(n, tuple(c)) for m in M for t in m['tests'] for n, c in commands(t, seed)}; print(f'=== {len(M)} known defects, {len(C)} tests, {par} at a time, seed {seed} ===', flush=True)
+        e = copy(O, ROOT, set().union(*(need(n, c) for n, c in C)))
+        if e: sys.exit('the unchanged sources: ' + e)
+        with cf.ThreadPoolExecutor(par) as ex:
+            R = {n: r for (n, c), r in zip(sorted(C), ex.map(lambda x: unchanged(x[0], list(x[1])), sorted(C)))}; no = {n: r for n, r in R.items() if r[0] != 'right'}
+            for n, r in no.items(): print(f'  ERROR     the test {n} does not run in the copy ({r[0]}): {evidence(r[2])}', flush=True)
+            print(f'  {len(R) - len(no)}/{len(R)} of the tests pass without a defect ({time.time() - t0:.0f} s; longest: {", ".join(f"{n} {r[1]:.0f}" for n, r in sorted(R.items(), key=lambda x: -x[1][1])[:4])} s)', flush=True); N = {True: 0, False: 0, None: 0}
+            for f in cf.as_completed([ex.submit(go, m) for m in M]): m, ok, t, dt = f.result(); N[ok] += 1; print(f'  {"found    " if ok else "ERROR    " if ok is None else "NOT FOUND"} {m["name"]:34s} {t[:260]}  ({dt:.0f} s)', flush=True)
+        print(f'=== {N[True]}/{len(M)} known defects are found by their tests' + (f', {N[False]} are not' if N[False] else '') + (f', {N[None]} errors: nothing is known about these' if N[None] else '') + f' ({time.time() - t0:.0f} s, {LOG}) ==='); return N[False] + N[None]
+    finally: shutil.rmtree(T, ignore_errors=True)
 
 
 def main():

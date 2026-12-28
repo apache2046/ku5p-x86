@@ -2,7 +2,8 @@
 // tb_link_rev.cpp — directed tests of the link to the host (top: link_wrap, as in tb_link.cpp), each aimed at one race. Only the pins are used.
 //   usage: tb_link_rev <test> [trials] [seed]
 //     ack    the host's answer for all writes comes while the FPGA is sending them again: are numbers sent that the guest never wrote?
-//     wake   the answer to a read is lost and another piece is looked at in the clock in which the request is to be repeated: is it repeated?
+//     wake   the answer to a read is lost and another piece is looked at in the clock in which the request is to be repeated: is it repeated? (that clock is looked for, then every one around it is tried)
+//     place  a written sector must keep its place until the host has it: else the guest reads what the host still has, the old one
 //     late   writes without an answer while a piece is worked on: are they sent again after RETRY?
 //     abort  ATA soft reset during a write that waits, then a write of the same sector with other data
 //     again  the FPGA starts again (new bitstream, reset key) while the server goes on with the same disk
@@ -31,15 +32,16 @@ static Vlink_wrap* d; static uint64_t t = 0, rs = 88172645463325252ULL; static u
 static const uint64_t US = 1000000, RETRY = 25000 * 4000ULL;                    // picoseconds
 
 // ---- memory controller, as in tb_link.cpp ----
-static std::unordered_map<uint32_t, Line> dram; struct Rd { Line b; uint64_t at; }; static std::deque<Rd> rq; static Line wb; static uint32_t wm; static uint64_t nui = 0;
+static std::unordered_map<uint32_t, Line> dram; struct Rd { Line b; uint64_t at; }; static bool calm = false; static uint32_t w_line = ~0u; static int w_lat = 18;      // calm: always ready, 18 clocks for a read, w_lat for the line w_line
+static std::deque<Rd> rq; static Line wb; static uint32_t wm; static uint64_t nui = 0;
 static Line& mem(uint32_t l) { auto i = dram.find(l); if (i == dram.end()) { Line x; x.fill(0xEE); i = dram.emplace(l, x).first; } return i->second; }
 static void ui_edge() {
   nui++; if (!d->ui_rst) {
     if (d->app_wdf_wren && d->app_wdf_rdy) { std::memcpy(wb.data(), &d->app_wdf_data[0], 32); wm = d->app_wdf_mask; }
-    if (d->app_en && d->app_rdy) { uint32_t a = d->app_addr >> 3; if (d->app_cmd == 0) { for (int i = 0; i < 32; i++) if (!(wm >> i & 1)) mem(a)[i] = wb[i]; } else { Rd r{mem(a), nui + 18 + rnd() % 40}; if (!rq.empty() && r.at <= rq.back().at) r.at = rq.back().at + 1; rq.push_back(r); } }
+    if (d->app_en && d->app_rdy) { uint32_t a = d->app_addr >> 3; if (d->app_cmd == 0) { for (int i = 0; i < 32; i++) if (!(wm >> i & 1)) mem(a)[i] = wb[i]; } else { Rd r{mem(a), nui + (calm ? (a == w_line ? w_lat : 18) : 18 + rnd() % 40)}; if (!rq.empty() && r.at <= rq.back().at) r.at = rq.back().at + 1; rq.push_back(r); } }
   }
   d->ui_clk = 1; d->eval(); d->app_rd_data_valid = 0; if (!rq.empty() && nui >= rq.front().at) { d->app_rd_data_valid = 1; std::memcpy(&d->app_rd_data[0], rq.front().b.data(), 32); rq.pop_front(); }
-  d->app_rdy = rnd() % 4 != 0; d->app_wdf_rdy = rnd() % 4 != 0; d->eval();
+  d->app_rdy = calm || rnd() % 4 != 0; d->app_wdf_rdy = calm || rnd() % 4 != 0; d->eval();
 }
 // ---- frames ----
 static uint32_t crc32(const uint8_t* b, size_t n) { uint32_t c = ~0u; for (size_t i = 0; i < n; i++) { c ^= b[i]; for (int k = 0; k < 8; k++) c = c & 1 ? c >> 1 ^ 0xEDB88320u : c >> 1; } return ~c; }
@@ -50,14 +52,14 @@ static void send(uint8_t type, uint8_t sub, uint16_t seq, uint32_t lba, uint32_t
   if (b.size() < 60) b.resize(60, 0); net.push_back({t + delay, b});
 }
 // ---- the host: only what the protocol says ----
-struct Wr { uint16_t seq; uint32_t lba; Sec s; uint64_t at; }; struct Host { uint32_t id = 0x5A5A1234, sectors = 0xC00000; std::map<uint32_t, Sec> img; uint16_t next = 0; int tail = -1; bool ack = true, answer = true, away = false; std::vector<Wr> got; std::vector<std::pair<uint32_t, uint64_t>> want; uint64_t again = 0; } h;
+struct Wr { uint16_t seq; uint32_t lba; Sec s; uint64_t at; }; struct Host { uint32_t id = 0x5A5A1234, sectors = 0xC00000; std::map<uint32_t, Sec> img; uint16_t next = 0; int tail = -1; bool ack = true, answer = true, away = false, deaf = false; std::vector<Wr> got; std::vector<std::pair<uint32_t, uint64_t>> want; uint64_t again = 0; } h;
 static Sec img(uint32_t l) { auto i = h.img.find(l); if (i != h.img.end()) return i->second; Sec s; for (int k = 0; k < 512; k++) s[k] = (l * 31 + k * 7 + (l >> 8)) & 0xFF; return s; }
 static V two(uint32_t l) { V p(1024); Sec a = img(l), b = img(l + 1); std::memcpy(&p[0], a.data(), 512); std::memcpy(&p[512], b.data(), 512); return p; }
 static void piece(uint32_t l, bool rep, uint64_t delay = 0) { l &= ~1u; send(6, rep, 0, l, h.id << 16 | h.next, two(l), delay); }
 static void ack(uint64_t delay = 0) { send(7, 0, h.next, 0, h.id << 16 | h.next, {}, delay); }
 static std::vector<V> looked;
 static void host_frame(const V& f) {
-  if (h.away) return;
+  if (h.away || (h.deaf && f[46] == 3)) return;                                                             // (deaf: packets with writes are lost on the way)
   uint8_t ty = f[46]; uint16_t seq; uint32_t lba, fl; std::memcpy(&seq, &f[48], 2); std::memcpy(&lba, &f[50], 4); std::memcpy(&fl, &f[54], 4); if (ty == 0x41) return; if (ty == 0x43) { looked.push_back(f); return; } if ((fl >> 16) != (h.id & 0xFFFF)) return;
   uint16_t f0 = fl; if (h.tail < 0 || (f0 != h.tail && ((int16_t)(f0 - h.next) > 0 || (int16_t)(f0 - h.tail) < 0))) h.next = f0; h.tail = f0;     // (as ku5_server.py: a new run of the server, or of the FPGA)
   if (ty == 1) { h.want.push_back({lba, t}); if (h.answer) piece(lba, true, US); }
@@ -74,10 +76,10 @@ static void gmii_edge() {
 // ---- the guest ----
 static uint32_t buf[128]; static bool done = false; static uint16_t guest_n = 0, num0 = 0;                 // writes made; number of the first one
 static void soc_edge() { d->soc_clk = 1; d->eval(); if (d->blk_buf_we) buf[d->blk_buf_waddr & 127] = d->blk_buf_wdata; if (d->blk_done) { done = true; d->blk_rd_req = d->blk_wr_req = 0; } d->blk_buf_rdata = buf[d->blk_buf_raddr & 127]; d->eval(); }
-static uint64_t nu = 2000, ns = 3050, ng = 4000;
+static uint64_t nu = 2000, ns = 3050, ng = 4000, ng_half = 4001;
 static void step() {
   if (nu <= ns && nu <= ng) { t = nu; nu += 2000; if (!d->ui_clk) ui_edge(); else { d->ui_clk = 0; d->eval(); } } else if (ns <= ng) { t = ns; ns += 3050; if (!d->soc_clk) soc_edge(); else { d->soc_clk = 0; d->eval(); } }
-  else { t = ng; ng += 4001; if (!d->gmii_clk) gmii_edge(); else { d->gmii_clk = 0; d->eval(); } }          // (a little slower: every phase to the memory's clock)
+  else { t = ng; ng += ng_half; if (!d->gmii_clk) gmii_edge(); else { d->gmii_clk = 0; d->eval(); } }          // (a little slower: every phase to the memory's clock)
 }
 static void run(uint64_t ps) { uint64_t e = t + ps; while (t < e) step(); }
 static bool until(std::function<bool()> f, uint64_t ps) { uint64_t e = t + ps; while (t < e) { if (f()) return true; step(); } return f(); }
@@ -111,16 +113,36 @@ static int t_ack(int trials) {
   std::printf(hits ? "ack: BUG\n" : "ack: ok\n"); return hits;
 }
 
-static int t_wake(int trials) {
-  int hits = 0; uint32_t x = 0x20000; h.answer = false; rd(x); until([] { return h.want.size() >= 2; }, 4 * RETRY); uint64_t period = h.want[1].second - h.want[0].second; h.answer = true; finish(4 * RETRY); run(5 * US);
-  std::printf("wake: asked again after %.2f us\n", period / 1e6);
-  for (int k = 0; k < trials; k++) {
-    x += 4; h.answer = false; h.want.clear(); run(rnd() % 20000); rd(x); until([] { return h.want.size() >= 1; }, 20 * US); if (h.want.empty()) { std::printf("  trial %d: sector %x was there\n", k, x); finish(US); continue; }
-    uint64_t at = h.want[0].second + period - 10500000 + rnd() % 1200 * 1000; run(at > t ? at - t : 0); piece(x + 2, false);      // (its KB is the next one; the piece needs 8.8 us on the wire)
-    if (!until([] { return h.want.size() >= 2; }, 20 * RETRY)) { hits++; std::printf("  trial %d: sector %x wanted once, its answer was lost; another piece came %.2f us after the request; no request again in %.0f us: the PC hangs\n", k, x, (at - h.want[0].second) / 1e6, 20 * RETRY / 1e6); piece(x, true); finish(RETRY); if (hits >= 2) break; }
-    else { h.answer = true; piece(x, true); finish(4 * RETRY); } run(2 * US);
+// The patience for a wanted sector ends (t_rd = RETRY) in just the clock in which the request is judged again because another piece has come (S_DO). The memory answers without chance here, all clocks keep their phase, and
+// the row of the table that this judging needs (line w_line of the memory) comes after w_lat clocks: that moves the judging clock by clock. First the latency is looked for with which it comes just behind the end of the
+// patience (the second request is later then), after that every one around it, with the request in both clocks of the memory that a byte of the network lasts.
+static uint64_t ask_twice(uint32_t x, uint32_t y, int lat, int phase, uint64_t at) {      // the time between the two requests; 0: there is no second one
+  w_line = 0x780000 | (x >> 7 & 0xFFF); w_lat = 18; h.answer = false; h.want.clear(); do step(); while (t % 6100 != 3050 || t % 8000 != phase * 4000u + 1950);        // (a rising edge of the PC's clock)
+  rd(x); if (!until([] { return h.want.size() >= 1; }, 20 * US)) return 1; uint64_t t0 = h.want[0].second; w_lat = lat;
+  if (y) { run(t0 + at - t); piece(y, false); } bool ok = until([] { return h.want.size() >= 2; }, 4 * RETRY); uint64_t p = ok ? h.want[1].second - t0 : 0; w_lat = 18; h.answer = true; piece(x, true); finish(4 * RETRY); run(5 * US); return p;
+}
+static int t_wake(int) {
+  int hits = 0, n = 0, lo = 18, hi = 1500; uint32_t x = 0x20000, y = 0x60000; calm = true; ng_half = 4000; ng = (t / 8000 + 2) * 8000 + (d->gmii_clk ? 4000 : 0); run(10 * US);
+  uint64_t p0 = ask_twice(x, 0, 18, 0, 0), at = p0 - 8752000 - 2000000; std::printf("wake: asked again after %.3f us\n", p0 / 1e6);        // (a piece needs 8.75 us on the wire)
+  auto one = [&](int lat, int ph) { x += 2; y += 0x80; n++; uint64_t p = ask_twice(x, y, lat, ph, at); if (!p && hits++ < 3) std::printf("  sector %x wanted once, its answer was lost; the row for another look came after %d clocks: no request again in %.0f us, the PC hangs\n", x, lat, 4 * RETRY / 1e6); return p; };
+  while (hi - lo > 1) { int m = (lo + hi) / 2; uint64_t p = one(m, 0); if (!p) break; (p > p0 + 40000 ? hi : lo) = m; }
+  int c = hi; if (!hits) for (int l = c - 40; l <= c + 4 && hits < 2; l++) for (int ph = 0; ph < 2; ph++) one(l, ph);
+  bool found = lo > 18 && hi < 1500; if (!found && !hits) std::printf("wake: the moment is not in the range that is tried\n");
+  calm = false; ng_half = 4001; w_line = ~0u; std::printf("wake: %d requests, the row around %d clocks late\n", n, c); std::printf(hits || !found ? "wake: BUG\n" : "wake: ok\n"); return hits || !found;
+}
+
+// A sector (a) is written, its packet is lost; the same place is wanted for another one (b), then for its neighbour (a + 2) again; the host confirms the write before all these and is asked for a: it has the old one.
+// The place has to stay a's until the host has a. (When it is lost, the number that keeps old pieces out is ahead of the queue, and the next confirmation puts it back.)
+static int t_place() {
+  const uint32_t part = 7u << 19; int bad = 0, early = 0;
+  for (int k = 0; k < 8; k++) {
+    uint32_t a = 0x8000 + 0x200 * k, b = a + part, z = 0x9A00 + k; Sec n = pattern(7000 + k), m = pattern(7100 + k), q = pattern(7200 + k); until([] { return d->q_tail == d->q_head; }, 10 * RETRY);
+    h.ack = false; h.got.clear(); wr_now(z, pattern(7300 + k)); until([] { return h.got.size() >= 1; }, 40 * US); h.deaf = true; wr_now(a, n); wr(b, m); guest_n++; bool e = finish(30 * US); early += e; if (e) { run(50000); wr_now(a + 2, q); }
+    ack(); run(5 * US); if (!e) { h.deaf = false; h.ack = true; if (!finish(10 * RETRY)) { std::printf("  %d: the write that waits for the place never ends\n", k); return 1; } run(50000); wr_now(a + 2, q); }
+    Sec s = rd_now(a); if (s != n) { bad++; std::printf("  sector %x: written, not yet with the host, its place taken by %x: the guest reads %s data\n", a, b, s == img(a) ? "OLD" : "wrong"); }
+    h.deaf = false; h.ack = true; if (!until([] { return d->q_tail == d->q_head; }, 20 * RETRY)) { bad++; std::printf("  %d: not all confirmed\n", k); } if (img(a) != n || img(b) != m || img(a + 2) != q) { bad++; std::printf("  %d: the image of the host is wrong\n", k); }
   }
-  std::printf(hits ? "wake: BUG\n" : "wake: ok\n"); return hits;
+  std::printf("place: %d of 8 places were taken before the host had what was in them, %d errors\n", early, bad); std::printf(bad ? "place: BUG\n" : "place: ok\n"); return bad;
 }
 
 static int t_late(int trials) {
@@ -178,6 +200,7 @@ static int t_disk() {        // another disk: pieces of the one before that come
   std::printf("disk: %d of 64 pairs of sectors with the data of the disk before\n", bad); std::printf(bad ? "disk: BUG\n" : "disk: ok\n"); return bad;
 }
 
+static const int T_WRITE = 1070000, T_READ = 1330000;      // ps
 static int t_ver(int trials) {
   std::map<uint16_t, std::pair<uint32_t, Sec>> w; uint16_t no = d->q_head; int bad = 0, stuck = 0; const uint32_t a = 0xE000; std::map<uint32_t, Sec> last; h.got.clear();
   for (int k = 0; k < trials; k++) {
@@ -200,7 +223,14 @@ static int t_full(int n) {
   std::printf("full: %d writes without a host, %d of them slow, %d sectors wrong afterwards\n", n, slow, wrong); bad += wrong + slow; std::printf(bad ? "full: BUG\n" : "full: ok\n"); return bad;
 }
 
+// how long the guest waits for a sector that is here, with the copy through the 32-bit window: the limits are a tenth above what it was on December 28th, 2026 (967 and 1,207 ns)
+static int t_time() {
+  uint64_t w = 0, r = 0, x; const uint32_t a = 0xA000; for (int i = 0; i < 16; i++) wr_now(a + i, pattern(i)); run(200 * US);
+  for (int i = 0; i < 64; i++) { x = t; wr(a + i % 16, pattern(i)); finish(RETRY); w += t - x; guest_n++; run(2 * US + rnd() % 8 * 1000); x = t; rd(a + (i + 5) % 16); finish(RETRY); r += t - x; run(2 * US + rnd() % 8 * 1000); }
+  int bad = w / 64 > T_WRITE || r / 64 > T_READ; std::printf("time: a write %llu ns (at most %d), a read %llu ns (at most %d)\n", (unsigned long long)(w / 64000), T_WRITE / 1000, (unsigned long long)(r / 64000), T_READ / 1000); std::printf(bad ? "time: BUG\n" : "time: ok\n"); return bad;
+}
+
 int main(int argc, char** argv) {
   std::string w = argc > 1 ? argv[1] : ""; int n = argc > 2 ? atoi(argv[2]) : 400; if (argc > 3) rs ^= strtoull(argv[3], 0, 0) * 0xD1342543DE82EF95ULL; d = new Vlink_wrap; start();
-  int r = w == "ack" ? t_ack(n) : w == "wake" ? t_wake(n) : w == "late" ? t_late(n > 60 ? 60 : n) : w == "abort" ? t_abort() : w == "reset" ? t_reset() : w == "look" ? t_look() : w == "again" ? t_again() : w == "old" ? t_old() : w == "disk" ? t_disk() : w == "ver" ? t_ver(n) : w == "full" ? t_full(n) : (std::printf("ack | wake | late | abort | again | reset | look | old | disk | ver | full\n"), 2); return r ? 1 : 0;
+  int r = w == "ack" ? t_ack(n) : w == "wake" ? t_wake(n) : w == "late" ? t_late(n > 60 ? 60 : n) : w == "abort" ? t_abort() : w == "reset" ? t_reset() : w == "look" ? t_look() : w == "again" ? t_again() : w == "old" ? t_old() : w == "disk" ? t_disk() : w == "ver" ? t_ver(n) : w == "full" ? t_full(n) : w == "time" ? t_time() : w == "place" ? t_place() : (std::printf("ack | wake | late | abort | again | reset | look | old | disk | place | ver | full | time\n"), 2); return r ? 1 : 0;
 }
