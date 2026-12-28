@@ -716,7 +716,7 @@ s31 停在引导程序（IDENTIFY 里每扇区字节数为 0）。Windows 2000 �
 - **s34i ＝ 发布候选，164.38 MHz** `[时序]`：建立 +0.000、保持 +0.001、脉宽 +0.000 ns，0 违例。来历：s34e 的网表（94aa53e），布局 ExtraTimingOpt；布线后三轮收敛 −0.068 → −0.027 → −0.015 → −0.003，脚本到三轮就降频，改用 `closing.tcl`（`SOC_CLK_DIV_F=9.125` 先把时钟调回来）再一轮到 0（s34g），再搬触发器（s34i，8 分钟）。同一网表的 AltSpreadLogic_high（s34e）、Explore（s34f）停在 −0.044、−0.048，只能 162.16 MHz，实测游戏慢 1～4 %。
 - **正式的卡** `[板]`（2026-12-26 05:09，s34c）：8 张盘：1 Windows 98（带图标）、2 Win2000 空位、3 WinXP 空位、4 Linux、5 games_a、6 games_c、7 games_d、8 apps；映像 `.build/lab/sdcard/card2.img`（`t/mkcard2.py` 生成，14184 MB）。板上写入 9933 MB 用 1885 s（5.5 MB/s，全零的 4251 MB 跳过），整卡比对 1479 s 一致，0 错误。能用的 6 张都启动过，画面正确。
 - **新的卡和板上闪存 `[板]`（2026-12-28，用户同意写闪存）**：`card3.img`（`t/mkcard3.py`）：Windows 98 各盘换成带 3dfx 驱动的，第 2、3 格是 Windows 2000 和 XP；写 14184 MB 约 12 分，比对 623 秒，一致。闪存（MT25QU256，32 MB，4 线，模式引脚硬接线）：先读两遍备份（出厂位流 7.4 MB，`.build/flash/`），写入 vd15（`fpga/flash_bit.tcl`，只改配置选项；`t/bitcmp.py` 证明帧数据与正式位流相同），读回逐字节一致。
-  `board/flashboot.py`：FPGA 自己从闪存配置（`openFPGALoader -r`），没有服务程序，8 张盘都到桌面，读卡 0 错误；1.7 秒出画面。**真正断电再上电还没有试过。**
+  `board/flashboot.py`：FPGA 自己从闪存配置（`openFPGALoader -r`），没有服务程序，8 张盘都到桌面，读卡 0 错误；1.7 秒出画面。断电再上电也通过（12-28 16:58）：读卡错误 1 次（`ba`，卡停顿超过 250 ms），重发后正常，整盘 1792 MB 核对无误（`board/cardcheck.py`，细节见 `docs/research/tf-disk.md`）。
   XP 的盘要从 2048 MB 缩到 1792 MB（`nt5/shrink32.py`，逐文件比较加 `fsck_msdos`）。缩小后 XP 把分区当新设备，每次开机都要求重启；从网络启动一次、重启、正常关机后写回（`tools/cardslot.py` 只写变化的 30 MB）就好了。
 - **PC 从卡启动，实板通过** `[板]`（s34c，2026-12-26）：19 秒到桌面（含 10 秒菜单），0 错误，写入的文件复位后还在、重装位流后消失；细节见 `docs/research/tf-disk.md`。
 - **Linux**（CrunchBang++ 9，自己的内核）`[板]`：13 秒到桌面，见 `docs/research/linux.md`；由它发现第 23 号缺陷（2.3 前面）。
