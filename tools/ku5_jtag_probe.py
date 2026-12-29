@@ -11,13 +11,19 @@ Supports:
   --soft-reset  : Pulse JTAG soft-reset to u_pc_soc via USER4 command word
   --ctrl HEX    : Write raw 16-bit control flags via USER4 (magic 0xA55A_xxxx)
   --profile SEC : Where the running software spends its time (samples of the ROB head's address, ~3000 a second)
-  --fps SEC     : Different pictures a second, IPC, MIPS, misses, flushes over SEC seconds, with a line every second
+  --fps SEC     : Changes of the picture a second, IPC, MIPS, misses, flushes over SEC seconds, with a line every second
   --pmu SEC     : The performance counters over SEC seconds, without the lines in between
+"Pictures a second" (avg_uniq_fps, 1s_uniq, "fps") are changes of the SOURCE picture: how often the signature of all dots that the graphics chip sends is another one than that of the picture before. It is
+not what the game has counted (half drawn pictures count, two finished ones between two refreshes are one), nor what leaves the HDMI port. Bitstreams up to vd16 have a signature that can miss a change (what
+moves up or down over a plain area, plain areas that change their colour): their number is a LOWER BOUND, "fps_least" in PMU_JSON; the next ones have a CRC, which misses one in 2^32. They also copy
+all counters in one clock before the banks are read ("snapshot"); before, the banks were read one after the other while they counted: the probe says how far IPC can be off, and refuses more than 1 %.
+An interlaced picture (1024x768 of the S3) has two vertical syncs and counts once; up to vd16 each of its fields counted, whether anything moved or not: such a number says nothing.
 The last line of --fps and --pmu is for programs: PMU_JSON {...} (tools/lab/board/pmu.py reads it). "IPC" and "MIPS" there count RETIRED EVENTS: an instruction
 pair that the CPU has joined (CMP + Jcc ...) and a group of four steps of a REP are one event. The simulator's cnt_retired_insns counts two and four for them:
 the numbers of the board and of the simulator cannot be compared one to one.
 """
 import argparse
+import collections
 import ctypes
 import datetime
 import json
@@ -272,16 +278,21 @@ class FtdiJtag:
         return [(raw256 >> (32 * i)) & 0xFFFFFFFF for i in range(8)]
 
     def read_fps_pmu_snapshot(self) -> tuple[list[int], list[int], list[int], list[int]]:
-        """Read Banks 0, 4, 5, 6 back-to-back in one JTAG burst (tight temporal alignment)."""
+        """Read Banks 0, 4, 5, 6 back-to-back. The test logic reset makes the circuit copy all counters in one clock, bit 7 of the control word means: the same copy for the next bank (sample_of() tells
+        whether it is so). Bitstreams up to vd16 know neither, their banks are from four moments. self.when: seconds (before, after) that the capture of each bank lies between"""
+        self.when = []
+
         def _dr256(cmd: int) -> list[int]:
+            t = now()
             raw256 = self.shift_dr(cmd, 256)
+            self.when.append((t, now()))
             return [(raw256 >> (32 * i)) & 0xFFFFFFFF for i in range(8)]
 
         self.reset_to_idle()
         self.shift_ir(IR_USER4)
-        b0 = _dr256(0xA55A0040)  # capture Bank 0, select Bank 4
-        b4 = _dr256(0xA55A0050)  # capture Bank 4, select Bank 5
-        b5 = _dr256(0xA55A0060)  # capture Bank 5, select Bank 6
+        b0 = _dr256(0xA55A00C0)  # capture Bank 0, select Bank 4
+        b4 = _dr256(0xA55A00D0)  # capture Bank 4, select Bank 5
+        b5 = _dr256(0xA55A00E0)  # capture Bank 5, select Bank 6
         b6 = _dr256(0xA55A0000)  # capture Bank 6, restore Bank 0
         return b0, b4, b5, b6
 
@@ -608,11 +619,23 @@ CLOCK_TOL = 0.005                                    # part by which the clock o
 UNREAD = "the counters could not be read (an old bitstream, or the FPGA is not configured)"
 OTHER = "another bitstream was loaded"
 RESET = "the counters do not fit the time: the PC was reset, or the FPGA was loaded again"
+LATE = "the circuit has not copied its counters: the clock of the PC stands still"
+MIXED = "the banks are not of the same sample: is another program at the test port?"
+QUICK = 0.003                                        # s: an old bitstream, its four banks read within this time are good enough (--profile gets 3000 banks a second, so four need about 0.0013)
+MOST_ERR = 0.01                                      # a window whose IPC or pictures a second can be further off is not valid (part of the value; IPC: or 0.005)
 
 
 def now() -> float:
     """Seconds. Unlike time.monotonic() on macOS this clock goes on while the computer sleeps."""
     return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def sample_of(b0: list[int], b4: list[int], b5: list[int], b6: list[int]) -> int | None | str:
+    """The number of the sample (0..63) that the four banks show; None: a bitstream up to vd16, which has none; a text: why they cannot be used."""
+    m = [b0[0] >> 8 & 1 | b0[0] >> 6 & 2 | (b0[0] & 63) << 2] + [x[7] >> 15 & 1 | x[7] >> 13 & 2 | (x[7] & 63) << 2 for x in (b4, b6)]      # bit 0: there are samples, 1: the new one is not there yet
+    if [x[7] >> 16 for x in (b0, b4, b5, b6)] != [0x55AA, 0x55A4, 0x55A5, 0x55A6] or not any(x & 1 for x in m):
+        return None                                  # (also what cannot be read at all: the marks of the banks say so)
+    return LATE if any(x & 2 for x in m) else m[0] >> 2 if m[0] == m[1] == m[2] else MIXED      # (bank 5 has no room for a number: it is read between two banks that have one)
 
 
 def pmu_delta(a: dict | None, b: dict | None, lo: float, hi: float) -> tuple[dict, str]:
@@ -646,45 +669,83 @@ def vid_delta(a: dict | None, b: dict | None, hi: float) -> tuple[dict, str]:
     return (d, "") if ok else ({}, RESET)
 
 
+Look = collections.namedtuple("Look", "t0 t1 pmu vid n gap at half why")    # one reading: time before and after, counters, pictures, number of the sample, seconds in which the banks were read (0: one sample), when bank 4 was read +- half
+
+
 class Window:
     """Adds up the counters over a window of time: the differences of neighbouring snapshots, each with the width of its counter. The difference between the first and the last
     snapshot is not enough, the counters go round. What nobody can tell is not guessed: bad (performance counters) and bad_v (pictures) say from where on and why."""
 
     def __init__(self, jtag):
-        self.jtag, self.n, self.bad, self.bad_v, self.dt = jtag, {}, "", "", 0.0
-        self.last = self.snap()
-        self.begin, self.mhz = self.last[0], (self.last[2] or {}).get("mhz")
+        self.jtag, self.n, self.gone, self.gone_v, self.dt = jtag, {}, "", "", 0.0
+        self.first = self.last = self.snap()
+        self.mhz, self.sampled = (self.last.pmu or {}).get("mhz"), self.last.n is not None
+        self.errors()
 
-    def snap(self) -> tuple[float, float, dict | None, dict | None]:
-        """time before, time after, performance counters, pictures"""
-        t0 = now()
-        b0, b4, b5, b6 = self.jtag.read_fps_pmu_snapshot()
-        t1 = now()
-        p = decode_pmu(b5) if b0[7] >> 16 == 0x55AA else None
-        if p:
-            p.update(decode_flush_pmu(b6) or {}, ins=b0[4])
-        return t0, t1, p, decode_video_fps(b4)
+    def snap(self) -> Look:
+        """One reading. Again when it cannot be used, or (an old bitstream) when it took so long that the banks do not belong together: the quickest of four"""
+        best = None
+        for _ in range(4):
+            t0 = now()
+            b0, b4, b5, b6 = self.jtag.read_fps_pmu_snapshot()
+            n, w = sample_of(b0, b4, b5, b6), self.jtag.when
+            why = n if isinstance(n, str) else ""
+            p = decode_pmu(b5) if b0[7] >> 16 == 0x55AA else None
+            if p:
+                p.update(decode_flush_pmu(b6) or {}, ins=b0[4])
+            i, j = w[1] if n is None else (t0, w[0][1])                  # (a sample is taken at the beginning of the reading, before bank 0 comes)
+            x = Look(t0, now(), None if why else p, None if why else decode_video_fps(b4), n, w[3][1] - w[0][0] if n is None else 0.0, (i + j) / 2, (j - i) / 2, why)
+            if best is None or (bool(x.why), x.gap) < (bool(best.why), best.gap):
+                best = x
+            if not best.why and best.gap <= QUICK:
+                break
+        return best
 
     def step(self):
         """one more snapshot"""
         a, b = self.last, self.snap()
-        self.last, self.dt = b, b[0] - self.begin
-        lo, hi, at = max(0.0, b[0] - a[1]), b[1] - a[0], f" (at {self.dt:.0f} s)"
-        d, why = pmu_delta(a[2], b[2], lo, hi)
-        e, why_v = vid_delta(a[3], b[3], hi)
+        self.last, self.dt = b, b.t0 - self.first.t0
+        lo, hi, at = max(0.0, b.t0 - a.t1), b.t1 - a.t0, f" (at {self.dt:.0f} s)"
+        d, why = pmu_delta(a.pmu, b.pmu, lo, hi)
+        e, why_v = vid_delta(a.vid, b.vid, hi)
         if why in (RESET, OTHER):
             why_v = why                              # (the same reset)
-        self.bad = self.bad or why and why + at
-        self.bad_v = self.bad_v or why_v and why_v + at
-        for k, x in ((d if not self.bad else {}) | (e if not self.bad_v else {})).items():
+        if a.why or b.why:
+            why = why_v = a.why or b.why
+        self.gone = self.gone or why and why + at
+        self.gone_v = self.gone_v or why_v and why_v + at
+        for k, x in ((d if not self.gone else {}) | (e if not self.gone_v else {})).items():
             self.n[k] = self.n.get(k, 0) + x
+        self.errors()
+
+    def errors(self):
+        """How far IPC and the pictures a second can be off up to here. One sample: the clocks of the PC are the time, nothing is off. Banks one after the other: between bank 0 and bank 5 the PC can have
+        retired anything from nothing to three events a clock, at the beginning and at the end; and nobody knows when exactly the pictures were read"""
+        a, b, n = self.first, self.last, self.n
+        self.sec = self.dt                           # seconds between the readings of the events, and of the pictures
+        self.sec_v = b.at - a.at
+        self.err = self.err_v = 0.0
+        self.bad, self.bad_v = self.gone, self.gone_v
+        if not n:
+            return
+        if self.sampled and not self.gone:
+            self.dt = self.sec = self.sec_v = n["cyc"] / (1e6 * self.mhz)
+        else:
+            self.err_v = (a.half + b.half) / max(self.sec_v, 1e-9)
+            if not self.gone_v and self.err_v > MOST_ERR:
+                self.bad_v = f"nobody knows when the pictures were read, the computer was too busy: {self.sec_v:.1f} s +- {100 * self.err_v:.0f} %; measure longer"
+            if not self.gone:
+                self.err = PMU_COUNTERS["ins"][1] * max(a.gap, b.gap) / max(self.sec, 1e-9)
+                if self.err > max(MOST_ERR * self.ipc(), 0.005):
+                    self.bad = f"this bitstream shows its counters one after the other, and they were read {1000 * max(a.gap, b.gap):.0f} ms apart: IPC is off by up to {self.err:.2f}; measure longer, or when the computer is less busy"
 
     def pct(self, k: str) -> float:
         return 100.0 * self.n[k] / max(self.n["cyc"], 1)
 
     def rate(self, k: str, form: str, unit: float = 1.0) -> str:
         """a counter a second, or n/a"""
-        return format(self.n[k] / self.dt / unit, form) if not (self.bad_v if k in VID_COUNTERS else self.bad) else "n/a".rjust(int(form.split(".")[0] or 0))
+        v = k in VID_COUNTERS
+        return format(self.n[k] / (self.sec_v if v else self.sec) / unit, form) if not (self.bad_v if v else self.bad) else "n/a".rjust(int(form.split(".")[0] or 0))
 
     def text(self) -> str:
         """the shares of the clocks"""
@@ -695,13 +756,21 @@ class Window:
     def ipc(self) -> float:
         return self.n["ins"] / max(self.n["cyc"], 1)
 
+    def fields(self) -> bool:
+        """up to vd16: are these perhaps the fields of an interlaced mode, which were always different?"""
+        v = self.last.vid
+        return not self.sampled and not self.bad_v and v["src_h"] >= 768 and self.n["uniq_tot"] >= self.n["vs_tot"] - 1
+
     def line(self, mode: str) -> str:
-        """The line for programs (tools/lab/board/pmu.py). What is not valid is null, and its counters are not there."""
+        """The line for programs (tools/lab/board/pmu.py). What is not valid is null, and its counters are not there. ..._error: how far the number can be off at most (up or down)"""
         ok, ok_v = not self.bad, not self.bad_v
+        fps = self.n["uniq_tot"] / self.sec_v if ok_v else None
+        least = False if self.sampled else None if self.fields() else True
         return "PMU_JSON " + json.dumps({
             "mode": mode, "seconds": round(self.dt, 3), "mhz": self.mhz, "valid": ok, "reason": self.bad,
-            "events_per_clock": round(self.ipc(), 3) if ok else None, "mips": round(self.n["ins"] / self.dt / 1e6, 2) if ok else None,
-            "fps": round(self.n["uniq_tot"] / self.dt, 2) if ok_v else None, "vs": round(self.n["vs_tot"] / self.dt, 2) if ok_v else None, "fps_reason": self.bad_v,
+            "events_per_clock": round(self.ipc(), 3) if ok else None, "mips": round(self.n["ins"] / self.sec / 1e6, 2) if ok else None,
+            "fps": round(fps, 2) if ok_v else None, "vs": round(self.n["vs_tot"] / self.sec_v, 2) if ok_v else None, "fps_reason": self.bad_v,
+            "snapshot": self.sampled, "fps_least": least, "events_per_clock_error": round(self.err, 4) if ok else None, "fps_error": round(fps * self.err_v, 3) if ok_v else None,
             "counters": {k: x for k, x in self.n.items() if (ok_v if k in VID_COUNTERS else ok)}})
 
 
@@ -729,8 +798,8 @@ def measure_fps(jtag, seconds: int):
     for i in range(seconds):
         time.sleep(1.0)
         w.step()
-        v = w.last[3] or v
-        s = f"src={v['src_w']}x{v['src_h']} -> HDMI={v['disp_w']}x{v['disp_h']}@{v['scale']}x({v['left']},{v['top']}) 1s_uniq={v['uniq_fps']:2d}fps 1s_vs={v['vs_fps']:2d}Hz" if w.last[3] else "no picture data"
+        v = w.last.vid or v
+        s = f"src={v['src_w']}x{v['src_h']} -> HDMI={v['disp_w']}x{v['disp_h']}@{v['scale']}x({v['left']},{v['top']}) 1s_uniq={v['uniq_fps']:2d}fps 1s_vs={v['vs_fps']:2d}Hz" if w.last.vid else "no picture data"
         pmu_s = f"NOT VALID: {w.bad}" if w.bad else (f"IPC={w.ipc():.2f} L1Dm={w.pct('l1d_miss'):.1f}% L2m={w.pct('l2_miss'):.1f}% TLBw={w.pct('tlb_walk'):.1f}% "
                                                      f"HUM={w.rate('hum_hit', '.0f', 1e3)}k/s")
         print(f"  [t+{i+1:02d}s] {s} | avg_uniq={w.rate('uniq_tot', '5.2f')}fps avg_vs={w.rate('vs_tot', '5.2f')}Hz mips={w.rate('ins', '6.2f', 1e6)} | {pmu_s}", flush=True)
@@ -738,6 +807,9 @@ def measure_fps(jtag, seconds: int):
     print(f"=== SUMMARY ({w.dt:.2f}s): avg_uniq_fps={w.rate('uniq_tot', '.2f')} fps  avg_vs={w.rate('vs_tot', '.2f')} Hz  avg_mips={w.rate('ins', '.2f', 1e6)} MIPS  {box} ===")
     if w.bad_v:
         print(f"=== PICTURES NOT VALID: {w.bad_v} ===")
+    elif not w.sampled:
+        print("=== (pictures: every field was a new one; up to vd16 that is always so in an interlaced mode, also when nothing moves) ===" if w.fields() else
+              "=== (pictures: changes of the source picture's signature; this bitstream can miss some, so this is a lower bound) ===")
     if w.bad:
         print(f"=== PMU ({w.mhz or 0:.1f} MHz): NOT VALID: {w.bad} ===")
     else:
@@ -799,7 +871,7 @@ def main():
     ap.add_argument("--read-rtc", action="store_true", help="Read onboard battery-backed PCF8563 hardware RTC")
     ap.add_argument("--pmu", type=int, default=0, help="Measure hardware PMU breakdown over N seconds (IPC and MIPS: retired events, not the instructions of the simulator)")
     ap.add_argument("--mode", action="store_true", help="Print columns and rows of the picture on the screen")
-    ap.add_argument("--fps", type=int, default=0, help="Measure exact hardware S3 unique FPS, MIPS & PMU over N seconds (any length; IPC and MIPS as for --pmu)")
+    ap.add_argument("--fps", type=int, default=0, help="Changes of the source picture a second (up to vd16: a lower bound), MIPS and performance counters over N seconds (any length; IPC and MIPS as for --pmu)")
     ap.add_argument("--profile", type=int, default=0, metavar="SEC", help="Statistical profile of the running software over SEC seconds (from s17 on)")
     ap.add_argument("--set-rtc", default=None, help="Set onboard PCF8563 RTC ('now' or 'YYYY-MM-DD HH:MM:SS')")
     ap.add_argument("--watch", type=int, default=0, help="Poll USER4 telemetry for N seconds")

@@ -1,7 +1,7 @@
 """trials.py <tag> <vm>[:<runs side by side>][,<vm>...] <directive>[,<directive>...] [over=0.08] [threads=4] [route] [stop=<ns>]: several placements of one netlist (.build/<tag>/fpga/out_pc_soc/post_opt.dcp, which may
 still be on its way), then the list of their timing after physical optimisation, best first; with 'route' the best one is routed (route_trial.tcl) in the first VM. A placement costs about half an hour,
 the luck of the placement is worth more than most changes of the RTL (docs/research/optimize.md, section 3)."""
-import os, queue, re, subprocess, sys, threading, time
+import glob, os, queue, re, shutil, subprocess, sys, threading, time
 W = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))); tag, vms, dirs = sys.argv[1:4]; B = f'{W}/.build/{tag}'; O = {k: v for k, v in (a.split('=') for a in sys.argv[4:] if '=' in a)}
 over, th = O.get('over', '0.08'), O.get('threads', '4'); Q = queue.Queue(); R = {}; t0 = time.time(); say = lambda *a: print(time.strftime('%H:%M:%S'), *a, flush=True)
 for d in dirs.split(','): Q.put(d)
@@ -19,7 +19,7 @@ if __name__ == '__main__':
     while not os.path.exists(P): time.sleep(20)
     s = -1
     while os.path.getsize(P) != s: s = os.path.getsize(P); time.sleep(15)
-    for f in ('place_trial.tcl', 'route_trial.tcl', 'finish.tcl', 'closing_lib.tcl', 'closing.tcl', 'lastmile.tcl', 'soc_clock.tcl'): subprocess.run(['cp', f'{W}/fpga/{f}', f'{B}/fpga/'], check=True)
+    for f in glob.glob(f'{W}/fpga/*.tcl'): shutil.copy2(f, f'{B}/fpga/')                    # (all of them: they load each other)
     T = [threading.Thread(target=worker, args=(v.split(':')[0],)) for v in vms.split(',') for _ in range(int((v.split(':') + ['1'])[1]))]; [t.start() for t in T]; [t.join() for t in T]
     L = sorted(R.items(), key=lambda x: x[1][0] + x[1][1] / 2000, reverse=True); say(f'{len(R)} placements in {(time.time() - t0) / 60:.0f} min:')
     for d, r in L: print(f'  {d:26s} WNS {r[0]:+.3f}  TNS {r[1]:+9.2f}  {r[2]:5d} endpoints  congestion {r[3]}')

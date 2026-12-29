@@ -33,6 +33,7 @@ if len(K) < 7: fail(f'only {len(K)} konst found in the sources: {K}')
 if not shutil.which('tclsh'): sys.exit('FAIL: this test needs tclsh')
 t = MODEL + ''.join(f'set W({u}) {w}\n' for u, w in K) + f'set DIV 9.0\nset LONGEST 0\nsource {{{R}/fpga/soc_clock.tcl}}\n' + ''.join(f'fresh; set_soc_clock {d}; show set\n' for d in DIV)
 LONG = (5.84, 5.99, 6.01, 6.24)                                         # (ns: the longest path of a routed design; best_soc_clock has to find the shortest period that is not shorter)
+t += 'set_soc_clock 9.25; design_sheet /dev/stdout {}; set ::INIT([lindex [lsort [array names ::INIT *u_k_rate/r_reg*]] 0]) 1\'bx; if {[catch {konst_value u_k_rate 28} e]} { puts "REFUSED $e" }\n'
 t += ''.join(f'set LONGEST {l}; set DIV 9.5; fresh; best_soc_clock; show best{l}\n' for l in LONG)
 r = subprocess.run(['tclsh'], input=t, capture_output=True, text=True)
 if r.returncode or r.stderr.strip(): fail('fpga/soc_clock.tcl: ' + r.stderr.strip()[:400])
@@ -47,6 +48,7 @@ for what, d, u, b in L:
 if len(L) != len(K) * (len(DIV) + len(LONG)): fail(f'{len(L)} numbers came out of soc_clock.tcl, not {len(K) * (len(DIV) + len(LONG))}')
 done = [float(d) for what, d, u, b in L if what == 'set' and u == L[0][2]]                                  # (each clock that was asked for, not another one twice)
 if done != DIV: fail(f'set_soc_clock: asked for the dividers {DIV}, the design has {done}')
+if 'DIVIDER 9.25\nRATE 162162162\nEND\nREFUSED konst ' not in r.stdout: fail('design_sheet: ' + ' / '.join(l for l in r.stdout.split('\n') if re.match('DIV|RATE|END|REF', l)))
 for l in LONG:
     d = next((d for w, d in N if w == f'best{l}'), 0)
     if not l <= d / 1.5 < l + 0.125 / 1.5 + 1e-6: fail(f'best_soc_clock: a path of {l} ns gives the divider {d} (period {d / 1.5:.3f} ns)')

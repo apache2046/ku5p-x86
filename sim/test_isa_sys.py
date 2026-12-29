@@ -9,14 +9,15 @@ TSS): the expected result is written down from the manual, or is that of the sam
   tasks     IRET with NT, task gates, JMP to a TSS                             gates    16 / 32-bit gates, parameters, 16-bit TSS, RETF / IRET to outer rings and V86
   strings   REP strings that reach the segment limit halfway (both directions) stack    every stack instruction at the end of the stack: #SS, nothing changed
   flags     POPF for every CPL and IOPL                                        priv     privileged instructions in ring 3 and V86, V86-only #UD, IOPL
-  restart   every instruction that writes memory on read-only and absent pages (inside one page and across two), repaired by the handler (--full: all 2,814, else 230: every form once, and those that take CF with both)
+  restart   every instruction that writes memory on read-only and absent pages (inside one page and across two), repaired by the handler (--full: all 2,814, else 230: every form once, and those that take CF, or compare, with both outcomes)
+  whole     FBSTP, FNSTENV, FNSAVE, SGDT, SIDT (several stores) into a page that cannot be written: nothing has changed when the handler starts; repaired while both addresses have one page behind them
   smc       every kind of store changes the next instruction of its own line   ud       undefined opcodes raise #UD, defined ones do not
   order     segment before page: an instruction that may not write its segment raises #GP whatever the page is, warm or cold
   rf        RF in the frames of faults, traps and interrupts and behind IRETD; FNSTENV masks the exceptions when everything is stored
   alias     one physical page at three linear addresses: REP MOVSD over every small distance, random loads, stores and string instructions against a model
   x87       #NM / #UD by CR0, control word through FLDENV / FRSTOR / FNSAVE    debug    INT1, breakpoints in DR0..DR3
 
-  ends      how a program ends is told apart: HLT behind long REP OUTS, an exception, a stop, no end at all; and the record of the exception that is delivered last (#DF)
+  ends      how a program ends is told apart: HLT behind long REP OUTS, an exception, a stop, no end at all; and the record of the exception that is delivered last (#DF, #PF)
 
 OPEN: known defects, printed but not counted as errors (--open: counted). Take an entry out when the RTL is repaired.
 """
@@ -234,14 +235,33 @@ class Suite:
         if not s.a.full:                                                                                                                    # every form once, then with the other carry: first those that take it
             h = lambda x: zlib.crc32(repr(x).encode()); F = {}
             for c in C: F.setdefault(c[0], []).append(c)
-            one = [min(L, key=h) for L in F.values()]; two = sorted((c[:3] + (1 - c[3],) for c in one), key=lambda c: (c[0].split()[0] not in ('adc', 'sbb', 'rcl', 'rcr', 'setc', 'seta'), h(c))); C = one + two[:230 - len(one)]
+            one = [min(L, key=h) for L in F.values()]; two = sorted((c[:3] + (1 - c[3],) for c in one), key=lambda c: (c[0].split()[0] not in ('adc', 'sbb', 'rcl', 'rcr', 'setc', 'seta', 'cmpxchg', 'cmpxchg8b'), h(c))); C = one + two[:230 - len(one)]
             if len(F) != 191 or len(set(C)) != 230: s.n += 1; s.report('restart the choice of the cases', [f'{len(F)} forms, {len(set(C))} cases'])
+        took = {}
         for o, a, p, cf in C:
-            p = dict(p); A = D + a; fl = 0x3002 | (0x811 if cf else 0x40); c = o.replace('X', f'0x{A:x}'); f87 = o[0] == 'f' and o[1] != 'n'; c = ('fninit\nfld1\nfldpi\n' if o[0] == 'f' else 'movd mm0, edx\n' if 'mm0' in o else '') + c
-            run = lambda p: s.t.run(asm(c), cpl=3, cr0=0x80010011, cr3=PD, fl=fl, mem=pages(p) | {SYS + 0x3000: H, SYS + 0x3F00: 0, SYS + 0x3F04: 0, D + 0xFC0: data}, regs=dict(eax=0x12345678, ecx=3, edx=0x9ABCDEF1, ebx=0x55667788, edi=A, esi=D + 0xFD0, ebp=7), idt={14: gate}, chk=[D + 0xFC0 + i for i in range(128)] + [SYS + 0x3F00, SYS + 0x3F04])
-            x, y = run({}), run(p); s.n += 1; e = [] if x['ok'] and y['ok'] and y['vec'] == 13 else ['no clean end']; e += [f'{r} {y[r]:x} want {x[r]:x}' for r in GPR if x[r] != y[r]] + [f'frame {[hex(v) for v in y["frame"][-6:]]} want {[hex(v) for v in x["frame"][-6:]]}'] * (x['frame'][-6:] != y['frame'][-6:]) + ['memory'] * (x['mem'][:128] != y['mem'][:128])
+            p = dict(p); A = D + a; fl = 0x3002 | (0x811 if cf else 0 if 'seta' in o else 0x40); c = o.replace('X', f'0x{A:x}'); f87 = o[0] == 'f' and o[1] != 'n'; c = ('fninit\nfld1\nfldpi\n' if o[0] == 'f' else 'movd mm0, edx\n' if 'mm0' in o else '') + c
+            dat = bytes(255 - x for x in data) if o[:3] == 'btr' else data; same = cf and 'cmpxchg' in o; at = lambda i: int.from_bytes(data[a - 0xFC0 + i:][:4], 'little')                               # (with one of the two carries: equal, so that the new value is stored)
+            run = lambda p: s.t.run(asm(c), cpl=3, cr0=0x80010011, cr3=PD, fl=fl, mem=pages(p) | {SYS + 0x3000: H, SYS + 0x3F00: 0, SYS + 0x3F04: 0, D + 0xFC0: dat}, regs=dict(eax=at(0) if same else 0x12345678, ecx=3, edx=at(4) if same and '8b' in o else 0x9ABCDEF1, ebx=0x55667788, edi=A, esi=D + 0xFD0, ebp=7), idt={14: gate}, chk=[D + 0xFC0 + i for i in range(128)] + [SYS + 0x3F00, SYS + 0x3F04])
+            x, y = run({}), run(p); s.n += 1; took[o.split()[0]] = took.get(o.split()[0], set()) | {x['mem'][:128] != dat}; e = [] if x['ok'] and y['ok'] and y['vec'] == 13 else ['no clean end']; e += [f'{r} {y[r]:x} want {x[r]:x}' for r in GPR if x[r] != y[r]] + [f'frame {[hex(v) for v in y["frame"][-6:]]} want {[hex(v) for v in x["frame"][-6:]]}'] * (x['frame'][-6:] != y['frame'][-6:]) + ['memory'] * (x['mem'][:128] != y['mem'][:128])
             if 'push' not in o: e += ['no page fault'] * (not y['mem'][128]); w = 6 | p.get(0x30, p[0x31]) & 1; g = y['mem'][129]; s.report(f'restart code {o!r} at {A:x}, pages {p}', [f'{g} want {w}'] * ('movs' not in o and g != w))      # (MOVS may stop at its source, PUSH only reads here)
             s.report(f'restart {o!r} at {A:x}, pages {p}, CF={cf}', e)
+        bad = [o for o in took if o not in ('push',) and True not in took[o]]; s.n += 1; s.report('restart instructions that never changed the memory', [' '.join(bad)] * bool(bad))
+
+    def whole(s):
+        PT = 0x2101000; data = bytes(17 + 73 * i & 255 for i in range(240)); R = SYS + 0x3E10; G = lambda h: (h >> 16) << 48 | 0x8E00 << 32 | 0x10 << 16 | h & 0xFFFF; H = SYS + 0x3000; fr = {5: 7, 6: 6, 3: 7}
+        see = asm(f'mov ecx, cr2\nmov [0x{R:x}], ecx\nfnstsw [0x{R + 4:x}]\nhlt'); O = [(o, k) for o, k in (('fbstp', 10), ('sgdt', 6), ('sidt', 6), ('fnstenv', 28), ('o16 fnstenv', 14), ('fnsave', 108), ('o16 fnsave', 94), ('fstp tword', 10), ('fistp qword', 8), ('fstp qword', 8))]
+        for o, k in O:
+            c = ('fninit\nfld1\nfldpi\n' if 'f' in o else '') + f'{o} [X]'
+            for n in sorted({*range(1, k)} if k < 12 or s.a.full else {1, 2, 3, 4, 7, 12, 13, k // 2, k - 5, k - 4, k - 3, k - 2, k - 1}):               # n bytes in front of the end of the page
+                A = D + 0x1000 - n; x = c.replace('X', f'0x{A:x}')
+                for p in (5, 6, 3) if s.a.full else ((5, 6, 3)[n % 3],):
+                    q = s.t.run(asm(x), cpl=3, cr0=0x80010011, cr3=0x2100000, fl=0x3002, mem=s.flat() | {PT + 4 * 0x31: 0x31000 | p, D + 0x1000 - 120: data, SYS + 0x80E: see}, chk=[*range(D + 0x1000 - 120, D + 0x1000 + 120), *range(R, R + 6)]); m = q['mem']
+                    q.update(changed=sum(a != b for a, b in zip(data, m)), cr2=int.from_bytes(m[240:244], 'little'), top=m[245] >> 3 & 7); s.check(f'whole {o}, {n} of {k} bytes in the first page, second page {p}', q, vec=14, err=fr[p], changed=0, cr2=0x31000, **(dict(top=6) if 'f' in o else {}))
+        for o, k in O:                                                                                                                       # the handler copies the page; both addresses had the same one behind them, so it must not find a part of the operand in it
+            c = ('fninit\nfild dword [0x25000]\n' if 'f' in o else '') + f'{o} [0x{D + 0xFFC:x}]\nfnstsw ax\nmov ebx, [0x{D + 0xFFC:x}]\nmov edx, [0x{D + 0x1FFC:x}]\nint 0x30'
+            h = asm(f'pushad\ncld\nmov esi, 0x31000\nmov edi, 0x40000\nmov ecx, 1024\nrep movsd\nmov dword [0x{PT + 4 * 0x31:x}], 0x40007\nmov eax, cr3\nmov cr3, eax\nmov eax, [esp + 32]\nmov [0x{R:x}], eax\npopad\nadd esp, 4\niretd', org=H); X = []
+            for p in (0x30005, 0x31007): X.append(s.t.run(asm(c), cpl=3, cr0=0x80010011, cr3=0x2100000, fl=0x3002, idt={14: G(H), 48: G(SYS + 0x830) | 0x6000 << 32}, mem=s.flat() | {PT + 4 * 0x31: p, H: h, R: 0, 0x25000: 90909090, D: b'\x5A' * 0x2000}, chk=[*range(D + 0xFF8, D + 0x1000), *range(0x40000 if p & 2 == 0 else 0x31000, (0x40000 if p & 2 == 0 else 0x31000) + 112), *range(R, R + 4)]))
+            y, w = X; g = y['mem'][-4:]; y.update(mem=y['mem'][:-4].hex()); s.check(f'whole {o} through two addresses of one page, repaired', y, vec=14, err=y['err'], eip=SYS + 0x830, eax=w['eax'], ebx=w['ebx'], edx=0x5A5A5A5A, mem=w['mem'][:-4].hex()); s.n += 1; s.report(f'whole {o} through two addresses of one page: page faults', [f'error code {g[0]}'] * (g[0] != 7))
 
     def rf(s):
         r = s.t.run; g = SYS >> 16 << 48 | 0xEE00 << 32 | 0x10 << 16 | 0x830; hs = SYS + 0x801
@@ -302,6 +322,9 @@ class Suite:
         s.check('ends HLT with TF = 1', r(b'', fl=0x102), vec=1, eip=SYS + 0x801)
         for n, c, i, v, q in (('#GP', 'mov ss, ax', {}, 13, 0), ('#GP, then #GP', 'mov ss, ax', {13: 0}, 8, 0), ('#DE', 'div ebx', {}, 0, 0), ('#DE, then #GP', 'div ebx', {0: 0}, 8, 0), ('#UD, then #GP', 'ud2', {6: 0}, 13, 0x33)):
             o = r(asm(c), idt=i); s.check(f'ends {n}', o, vec=v, err=q, eip=SYS + 0x800 + v)
+        for n, c, v in (('#UD', 'ud2', 6), ('#GP(1230)', 'mov ss, dx', 13), ('#DE', 'div ebx', 0), ('INT 2', 'int 2', 2)):                        # the page with the gate is absent
+            gate = lambda i: (SYS >> 16) << 48 | 0x8E00 << 32 | 0x10 << 16 | 0x800 + i; o = r(asm('lidt [0x25000]\n' + c), cr0=0x80010011, cr3=0x2100000, regs=dict(edx=0x1230), mem=s.flat() | {0x25000: struct.pack('<HI', 0x7FF, 0x31000 - 112), 0x2101000 + 4 * 0x30: 0x30006, 0x31000 - 112 + 8 * v: struct.pack('<Q', gate(v)), 0x31000: struct.pack('<Q', gate(14))})
+            s.check(f'ends {n}, then #PF at its gate', o, vec=14, err=0, eip=SYS + 0x80E)
         S = {x: (0, 0, 0xFFFF, 0xB900 if x == 'cs' else 0x3900) for x in SEG}; M = {4 * v: 0x1800 + v for v in (8, 13, 48)} | {0x1800 + v: b'\xF4' for v in (8, 13, 48)}
         for l, v, q in ((1023, 48, 0), (195, 48, 0), (194, 13, 0x182), (55, 13, 0x182), (54, 8, 0), (35, 8, 0), (34, None, 0)):                 # real mode: the table ends before the vector
             o = r(asm(f'lidt [d]\nint 0x30\nhlt\nd: dw {l}\ndd 0', 16, 0x1000), eip=0x1000, cr0=0x10, segs=S, regs=dict(esp=0x7000), mem=M); w = dict(vec=None if v == 48 else v, eip=0x1800 + (v or 0))
@@ -351,7 +374,7 @@ class Suite:
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument('--tb', default=ROOT + '/sim/tb_k62'); ap.add_argument('--only', default=''); ap.add_argument('--full', action='store_true'); ap.add_argument('--open', action='store_true'); a = ap.parse_args(); s = Suite(a)
-    for g in ('lock', 'length', 'tasks', 'gates', 'strings', 'stack', 'flags', 'priv', 'debug', 'x87', 'smc', 'ud', 'restart', 'order', 'rf', 'limits', 'ends', 'alias'):
+    for g in ('lock', 'length', 'tasks', 'gates', 'strings', 'stack', 'flags', 'priv', 'debug', 'x87', 'smc', 'ud', 'restart', 'whole', 'order', 'rf', 'limits', 'ends', 'alias'):
         if not a.only or re.search(a.only, g): n, b = s.n, s.bad; getattr(s, g)(); print(f'{g}: {s.n - n} cases, {s.bad - b} wrong', flush=True)
     for k, L in s.opened.items(): print(f'open defect ({len(L)} cases): {k}')
     print(f'=== system side of the instruction set: {s.n - s.bad - sum(map(len, s.opened.values()))}/{s.n} right, {sum(map(len, s.opened.values()))} open ==='); sys.exit(s.bad != 0)

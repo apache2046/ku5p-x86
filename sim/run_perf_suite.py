@@ -168,15 +168,18 @@ def main():
     snap["probes"] = perf_microbench.run_all(args.ddr_lat, quiet=False)
     if base and "probes" in base:
         print("\n--- P1 Probe Delta vs Baseline ---")
+        limit = args.fail_on_regress or 2.0
         for k, v in snap["probes"].items():
-            if k in base["probes"]:
-                bv = base["probes"][k]["val"]
-                pct = (v["val"] - bv) / bv * 100.0
-                flag = "  <-- FASTER!" if pct <= -2.0 else ("  <-- REGRESS!" if pct >= 2.0 else "")
-                print(f"  {k:18s}: {bv:7.2f} -> {v['val']:7.2f} {v['unit']:11s} ({pct:+6.2f}%){flag}"); n_cmp += 1
-                if pct > 0: regressions.append((k, round(pct, 1)))
+            b = base["probes"].get(k)
+            if not b or b["unit"] != v["unit"]: print(f"  {k:18s}: {v['val']:7.2f} {v['unit']}  MISSING in the baseline: nobody would notice if it became slower (--save)"); all_pass = False; continue
+            pct = (v["val"] - b["val"]) / b["val"] * 100.0; n_cmp += 1
+            flag = "  <-- FASTER!" if pct < -limit else ("  <-- REGRESS!" if pct > limit else "")
+            print(f"  {k:18s}: {b['val']:7.2f} -> {v['val']:7.2f} {v['unit']:11s} ({pct:+6.2f}%){flag}")
+            if pct > 0: regressions.append((k, pct))
         print(f"{n_cmp} probes compared with {args.compare}")
-        if n_cmp < len(base["probes"]): print(f"!!! {len(base['probes']) - n_cmp} probes of the baseline are missing !!!"); all_pass = False
+        gone = [k for k in base["probes"] if k not in snap["probes"]]
+        if gone: print(f"!!! MISSING: probes of the baseline that were not measured: {gone} !!!"); all_pass = False
+        if base.get("ddr_lat") != args.ddr_lat: print(f"!!! WRONG baseline: DDR latency {base.get('ddr_lat')}, not {args.ddr_lat} !!!"); all_pass = False
 
     # 2. P2/P3 Macro Benchmarks
     if args.mode in ("fast", "full"):
@@ -244,10 +247,10 @@ def main():
 
     print(f"Done in {time.time() - t0:.1f}s")
     if not all_pass:
-        print("!!! ONE OR MORE BENCHMARKS FAILED BIT-EXACT CHECK !!!")
+        print("!!! A RESULT IS WRONG, OR THERE IS NOTHING TO COMPARE IT WITH !!!")
         sys.exit(1)
     if args.fail_on_regress > 0:
-        bad = [(n, p) for n, p in regressions if p > args.fail_on_regress]
+        bad = [(n, round(p, 3)) for n, p in regressions if p > args.fail_on_regress]          # (exactly the limit is allowed; nothing is rounded before)
         if bad:
             print(f"!!! PERFORMANCE REGRESSION EXCEEDED +{args.fail_on_regress}%: {bad} !!!")
             sys.exit(2)

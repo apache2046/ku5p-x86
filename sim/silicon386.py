@@ -3,19 +3,19 @@
 Every integer instruction in real mode against results of a real 80386 (public set SingleStepTests/80386: registers, flags and memory before and after one
 instruction, with all operand / address size prefixes, segment overrides, LOCK, REP, accesses across offset FFFFh, exceptions through the vector table).
 
-  python3 sim/silicon386.py DIR_WITH_MOO_FILES [--per-file 60] [--only REGEX] [--skip N] [--jobs 3] [--tb sim/tb_k62] [--csv 80386.csv] [-v]
+  python3 sim/silicon386.py DIR_WITH_MOO_FILES [DIR ...] [--per-file 60] [--only REGEX] [--skip N] [--jobs 3] [--tb sim/tb_k62] [--open] [-v]
 
   --mode v86 | pm16 | pm32 | pm32r3: the same results are valid for other modes, too (instructions without an exception): V86 mode with IOPL 3, a 16-bit code
   segment of protected mode, a 32-bit code segment (the prefixes 66h and 67h are exchanged for no prefix and the other way round; 16-bit stack), also in ring 3.
   --mode limit: 32-bit code in ring 3, the segment of the memory operand ends exactly behind the operand, or one byte earlier (exception 13 or 12, nothing changed);
   the same with an expand-down segment.
 
-OPEN: a far return / IRET (32 bits) to an offset above the segment limit faults at the target instead of at the return; POP of a segment register with 32 bits reads 4 bytes (the 80386 reads 2). --open counts these as errors.
-
-Flags that Intel leaves undefined are compared separately ("undefined flags"): a difference there is reported, not counted as wrong.
-Differences between the 80386 and a P6 that are not errors are listed in p6_differs().
+Every case is one of these, and they are counted: exact; with other undefined bits (flags that Intel leaves undefined, the result of a 16-bit SHLD / SHRD by more than 16); exempted; wrong.
+Exempted is only what known() describes, bit by bit: KNOWN (a P6 differs from the 80386: the core has to do what a P6 does) and OPEN (defects that are not repaired yet; --open counts them as wrong).
+In real mode the exception that the simulator reports (seen or not, vector, error code) is compared, too, not only the frame and the handler. Not for INT n, INT3, INTO: they are no faults.
+Exit code: 0 nothing is wrong, or SKIPPED because there are no reference files; 1 something is wrong; 2 nothing has been judged (no case applies, the simulator cannot be started).
 """
-import argparse, concurrent.futures as cf, csv, glob, gzip, os, re, struct, subprocess, sys
+import argparse, collections, concurrent.futures as cf, glob, gzip, os, re, struct, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REGS = ['cr0', 'cr3', 'eax', 'ebx', 'ecx', 'edx', 'esi', 'edi', 'ebp', 'esp', 'cs', 'ds', 'es', 'fs', 'gs', 'ss', 'eip', 'eflags', 'dr6', 'dr7']
@@ -61,10 +61,11 @@ def tests(path, skip, n):
         yield T
 
 
-OPENED = False
 SYS = 0x2000000                                                                    # tables, handler and ring 0 stack of the other modes: above everything the tests use
 SEGLOAD = {0x07, 0x17, 0x1F, 0x8E, 0xC4, 0xC5, 0xFA1, 0xFA9, 0xFB2, 0xFB4, 0xFB5, 0x9A, 0xCA, 0xCB, 0xCF, 0xEA, 0x9D, 0xF06, 0xCC, 0xCD, 0xCE}
 RELATIVE = set(range(0x70, 0x80)) | set(range(0xF80, 0xF90)) | {0xE0, 0xE1, 0xE2, 0xE3, 0xE9, 0xEB}
+KNOWN = {'popad': 'POPAD: the 80386 loads the upper half of ESP from the stack, a P6 does not', 'sib': 'SIB byte with a scale but no index: the 80386 scales the base, a P6 does not'}
+OPEN = {'far_return': 'RETF, IRET (32 bits) to an offset above FFFFh: exception 13 comes at the target, not at the return', 'pop_segment': 'POP of a segment register (32 bits) reads 4 bytes, the 80386 reads 2: exception 12 at the end of the stack'}
 
 
 def operand(T):
@@ -77,11 +78,11 @@ def operand(T):
     return q[1], T['ea'], n
 
 
-def other_mode(T, mode, lim=None):
-    """the test for another mode: (input line, addresses to compare, expected registers, expected memory) or None"""
-    r, m = T['init']; f, mf = T['final']; want = {**r, **f}; p, op, mrm = decode(T['bytes']); b = T['bytes'][:-1]; e = want['eip'] - 1; g = mrm >> 3 & 7; seq = e == r['eip'] + len(b)
+def other_mode(T, mode, K=None, lim=None):
+    """the test for another mode: (input line, addresses to compare, offset of the HLT behind it) or None. K: what known() says; its memory is there, too"""
+    r, m = (K or T)['init']; f, mf = T['final']; want = {**r, **f}; p, op, mrm = decode(T['bytes']); b = T['bytes'][:-1]; e = want['eip'] - 1; g = mrm >> 3 & 7; seq = e == r['eip'] + len(b); mf = {**mf, **(K['final'][1] if K and 'exc' not in K else {})}
     faulted = not seq and op not in RELATIVE | {0xC2, 0xC3, 0xE8, 0xE9, 0xEA, 0xEB, 0xCA, 0xCB, 0xCF, 0x9A, 0xFF, 0xCD, 0xCC, 0xCE}
-    if faulted or p6_differs(T) or 0xF0 in p and not seq or (op == 0xFF and g in ((3, 5) if mode[:2] == 'pm' else ())): return None
+    if faulted or 0xF0 in p and not seq or (op == 0xFF and g in ((3, 5) if mode[:2] == 'pm' else ())): return None
     if not seq and (want['esp'] - r['esp']) & 0xFFFF == 0xFFFA and op not in (0x9A,): return None                     # (an exception of a transfer)
     if mode == 'v86' and op in (0xCC, 0xCD, 0xCE, 0xF06): return None
     if mode[:2] == 'pm' and (op in SEGLOAD | {0x06, 0x0E, 0x16, 0x1E, 0xFA0, 0xFA8, 0x8C} or [x for x in p if x in (0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65)][-1:] == [0x2E]): return None      # (other selectors; writes through CS)
@@ -106,40 +107,96 @@ def other_mode(T, mode, lim=None):
     s = ['CASE', H(r['eip'], 0x11, 0, fl), H(*[r[x] for x in GPR]), H(SYS, 0xFF, SYS + 0x100, 0xFF), '0 0 0 0', H(0x28, SYS + 0x4000, 0x2FFF, 0xB100)]                    # (flags: type 15:12, S 11, DPL 10:9, P 8, D 7, G 6, A 5)
     for x in SEG:
         v = r[x] & 0xFFFF; s.append(H(v if mode == 'v86' else 0x40 | ring, v << 4, lim[1] if lim and x == lim[0] else 0xFFFF, (0xB920 if x == 'cs' else 0x7920 if lim and x == lim[0] and lim[2] else 0x3920) | ring << 9 | (0x80 if mode[:4] == 'pm32' and x == 'cs' else 0)))
-    s.append(f'{len(mem)} {len(chk) + 40} 60000'); return ' '.join(s) + '\n' + ' '.join(f'{a:x} {v:x}' for a, v in mem.items()) + '\n' + ' '.join(f'{a:x}' for a in chk + fr) + '\n', chk, e, want
+    s.append(f'{len(mem)} {len(chk) + 40} 60000'); return ' '.join(s) + '\n' + ' '.join(f'{a:x} {v:x}' for a, v in mem.items()) + '\n' + ' '.join(f'{a:x}' for a in chk + fr) + '\n', chk, e
 
 
-def check_other(T, line, chk, e, want, mode):
-    q = line.split(); U, whole = undefined(T); bad, und = [], []
-    if not q or q[0] != 'RES' or q[1] != '1': return 'hangs', ''
+def frame(T):
+    """real mode: the 6 bytes at the top of the stack at the end (after an exception: IP, CS, flags)"""
+    w = {**T['init'][0], **T['final'][0]}; return [((w['ss'] & 0xFFFF) << 4) + (w['esp'] + i & 0xFFFF) for i in range(6)]
+
+
+def known(T):
+    """What the core is known to do instead of what the 80386 did: the same record with the other end, to be compared as exactly as the record itself ('as': the name in KNOWN or OPEN).
+    None: nothing; a text: why this record says nothing about a P6"""
+    p, op, m = decode(T['bytes']); r, m0 = T['init']; f, mf = T['final']; o32 = 0x66 in p; vec = T['exc'][0] if 'exc' in T else None; sp, up, ss = r['esp'] & 0xFFFF, r['esp'] & 0xFFFF0000, (r['ss'] & 0xFFFF) << 4
+    def pop(o, n): return sum(m0.get(ss + (sp + o + i & 0xFFFF), 0) << 8 * i for i in range(n))
+    def fault(name, vec, s, ip, cs, fl, regs, add={}):                              # an exception with the stack pointer s
+        K = dict(T, init=(r, {**m0, **add}), final=({**regs, 'esp': up | s - 6 & 0xFFFF, 'eflags': fl & ~0x300}, {}), **{'as': name}); a = frame(K); K['exc'] = vec, a[4]; K['final'][1].update(zip(a, struct.pack('<3H', ip & 0xFFFF, cs & 0xFFFF, fl & 0x7FD5 | 2))); return K
+    if op == 0x61 and o32 and vec is None: e = up | sp + 32 & 0xFFFF; return dict(T, final=({**f, 'esp': e}, mf), **{'as': 'popad'}) if e != f.get('esp', r['esp']) else None
+    if op in (0xCA, 0xCB, 0xCF) and o32 and vec == 13 and pop(0, 4) > 0xFFFF: return fault('far_return', 13, sp + (12 if op == 0xCF else 8 + (op == 0xCA) * int.from_bytes(T['bytes'][-3:-1], 'little')), pop(0, 4), pop(4, 2), pop(8, 4) if op == 0xCF else r['eflags'], f)
+    if op in (0x07, 0x17, 0x1F, 0xFA1, 0xFA9) and o32 and vec is None and sp in (0xFFFD, 0xFFFE):
+        h = next(a for a in range(0x500, 0x1000, 16) if a not in m0 and a not in mf); return fault('pop_segment', 12, sp, r['eip'], r['cs'], r['eflags'], {'cs': h >> 4, 'eip': 1}, dict(zip(range(0x30, 0x34), struct.pack('<2H', 0, h >> 4))))      # (the record has no handler)
+    s = T['bytes'][len(p) + (op > 255) + 2] if 0x67 in p and modrm(op) and m < 0xC0 and m & 7 == 4 else 0
+    if not s >> 6 or s >> 3 & 7 != 4 or s & 7 == 5 and m < 0x40 or vec == 6: return None                              # (no base, nothing to scale; exception 6: no access)
+    ea = T['ea']; T['ea'] = e = ea + r[GPR[s & 7]] * ((1 << (s >> 6)) - 1) & 0xFFFFFFFF                                 # (the record has the address of a P6)
+    if op == 0x8D: g = GPR[m >> 3 & 7]; return dict(T, ea=ea, final=({**f, g: ea if o32 else r[g] & 0xFFFF0000 | ea & 0xFFFF}, mf), **{'as': 'sib'})
+    o = operand(T)
+    if not o or op == 0x8F and s & 7 == 4 or vec is not None or max(e, ea) + o[2] > 0x10000: return 'sib, another operand'      # (POP: the new ESP counts)
+    b = (r[o[0]] & 0xFFFF) << 4; N = {b + e + i: b + ea + i for i in range(o[2])}                                       # the operand at the address of a P6, other bytes at the old one
+    if any(a in m0 or a in mf for a in N.values()): return 'sib, the place is in use'
+    return dict(T, ea=ea, init=(r, {**m0, **{n: m0.get(a, 0) for a, n in N.items()}, **{a: m0.get(a, 0) ^ 0xFF for a in N}}), final=(f, {N.get(a, a): v for a, v in mf.items()}), **{'as': 'sib'})
+
+
+def ended(q):
+    """how a run ended that did not come to the HLT; '': it did"""
+    if not q or q[0] != 'RES': return 'no answer' + ' '.join([''] + q)[:200]
+    return '' if q[1] == '1' else ('stops at an exception' if q[1] == '2' else 'hangs') + (f' (exception {int(q[3], 16)})' if q[2] == '1' else '')
+
+
+def refused(T, line, chk, vec, v86=False):
+    """V86 mode, ring 3: the instruction has to raise this exception with the error code 0 and to change nothing; what is wrong with it"""
+    q = line.split(); r, m0 = T['init']
+    if ended(q): return ended(q)
+    ram = [int(x, 16) for x in q[49:]]; fr = struct.unpack('<10I', bytes(ram[-40:])); x = fr if v86 else fr[4:]; g = dict(zip(GPR, (int(v, 16) for v in q[7:15]))); g['esp'] = x[4]; sel = dict(zip(SEG, (int(v, 16) for v in q[17:41:4])), cs=x[2], ss=x[5], **(dict(zip(('es', 'ds', 'fs', 'gs'), x[6:])) if v86 else {}))
+    if q[2:5] != ['1', f'{vec:x}', '0'] or x[0] or x[1] != r['eip'] or int(q[11], 16) != SYS + 0x2000 - 4 * len(x): return f'no exception {vec}: fault {q[2]} vector {q[3]} error {q[4]}, frame {" ".join(f"{v:x}" for v in x)}'
+    return ' '.join([f'{v} {g[v]:x} was {r[v]:x}' for v in GPR if g[v] != r[v]] + [f'{v} {sel[v] & 0xFFFF:x} was {w:x}' for v in SEG for w in [r[v] & 0xFFFF if v86 else 0x43] if sel[v] & 0xFFFF != w] + ([f'flags {x[3]:x} was {r["eflags"] & 0xED5:x}'] if (x[3] ^ r['eflags']) & 0xED5 else []) + [f'[{a:x}] changed' for a, v in zip(chk, ram) if v != m0.get(a, 0)])
+
+
+def check_other(T, line, chk, e, mode):
+    """(what is wrong, undefined bits that differ)"""
+    q = line.split(); v86 = mode == 'v86'; ring = 3 if mode in ('v86', 'pm32r3') else 0; r, m0 = T['init']; f, mf = T['final']; want = {**r, **f}
+    if ended(q): return ended(q), 0
+    if 'exc' in T: return refused(T, line, chk, T['exc'][0], v86), 0
     ram = bytes(int(x, 16) for x in q[49:49 + len(chk) + 40]); f = struct.unpack('<10I', ram[len(chk):]); got = dict(zip(['eip', 'eflags'] + GPR, (int(x, 16) for x in q[5:15])))
-    for i, g in enumerate(SEG): got[g] = int(q[17 + 4 * i], 16)
-    seg = SEG if mode == 'v86' else []
-    if mode in ('v86', 'pm32r3'):                                                  # HLT raised exception 13; the frame on the ring 0 stack: error, eip, cs, eflags, esp, ss (es, ds, fs, gs)
-        x = f if mode == 'v86' else f[4:]; esp = got['esp'] & 0xFFF
-        if q[2] != '1' or q[3] != 'd' or got['esp'] != SYS + 0x2000 - (40 if mode == 'v86' else 24): return f'(exception {int(q[3], 16)}) at eip {got["eip"]:x}, frame {" ".join(f"{v:x}" for v in f)}', ''
+    for i, g in enumerate(SEG): got[g] = int(q[17 + 4 * i], 16); want[g] = want[g] & 0xFFFF if v86 else 0x40 | ring
+    if ring:                                                                       # HLT raised exception 13; the frame on the ring 0 stack: error, eip, cs, eflags, esp, ss (es, ds, fs, gs)
+        x = f if v86 else f[4:]
+        if q[2:5] != ['1', 'd', '0'] or x[0] or got['esp'] != SYS + 0x2000 - (40 if v86 else 24): return f'exception {int(q[3], 16)} at eip {got["eip"]:x}, frame {" ".join(f"{v:x}" for v in f)}, want 13 at the HLT', 0
         got.update(eip=x[1], eflags=x[3], esp=x[4]); got.update(cs=x[2] & 0xFFFF, ss=x[5] & 0xFFFF)
-        if mode == 'v86': got.update(es=f[6], ds=f[7], fs=f[8], gs=f[9])
-    elif q[2] == '1': return f'(exception {int(q[3], 16)})', ''
-    if got['eip'] != e: bad.append(f"eip {got['eip']:x} want {e:x}")
+        if v86: got.update(es=f[6], ds=f[7], fs=f[8], gs=f[9])
+    elif q[2] != '0': return f'exception {int(q[3], 16)}, want none', 0
+    want['eip'] = e + 1
+    if decode(T['bytes'])[1] == 0x9C: a = frame(T)[1]; mf = {**mf, a: mf[a] & 0x8F | 0x30}                            # (PUSHF: IOPL 3 and NT 0 are those of the mode)
+    return compare(T, got, want, {a: mf.get(a, m0.get(a, 0)) for a in chk}, ram, 0xED5)
+
+
+def compare(T, got, want, mem, ram, mask):
+    """registers, segment registers, flags (mask), memory {address: value}, against what was found: (what is wrong, undefined bits that differ; bit 16: an undefined result)"""
+    U, dest = undefined(T); bad = []; und = 0; fl = dict(zip(frame(T)[4:], (0, 8))) if 'exc' in T else {}
+    if got['eip'] != want['eip'] - 1 & 0xFFFFFFFF: bad.append(f"eip {got['eip']:x} want {want['eip'] - 1:x}")
     for g in GPR:
-        if got[g] != want[g]: bad.append(f'{g} {got[g]:x} want {want[g]:x}')
-    for g in seg:
-        if got[g] & 0xFFFF != want[g] & 0xFFFF: bad.append(f'{g} {got[g]:x} want {want[g] & 0xFFFF:x}')
-    d = (got['eflags'] ^ want['eflags']) & 0xCD5
-    if d & ~U: bad.append(f"flags {got['eflags']:x} want {want['eflags'] & 0xCD5:x} (differ {d & ~U:x})")
-    op = decode(T['bytes'])[1]
-    for a, v in zip(chk, ram):
-        w = T['final'][1][a]
-        if v != w and not (op == 0x9C and v ^ w in (0x30, 0x10, 0x20, 0x40, 0x50, 0x60, 0x70, 2, 3)): bad.append(f'[{a:x}] {v:02x} want {w:02x}')
-    return ('', 'whole' if bad else '') if whole else (' '.join(bad), und)
+        if got[g] != want[g]:
+            if g in dest and not (got[g] ^ want[g]) >> 16: und |= 0x10000
+            else: bad.append(f'{g} {got[g]:x} want {want[g]:x}')
+    for g in SEG:
+        if (got[g] ^ want[g]) & 0xFFFF: bad.append(f'{g} {got[g]:x} want {want[g] & 0xFFFF:x}')
+    d = (got['eflags'] ^ want['eflags']) & mask; und |= d & U
+    if d & ~U: bad.append(f"flags {got['eflags'] & mask:x} want {want['eflags'] & mask:x} (differ {d & ~U:x})")
+    for (a, w), v in zip(mem.items(), ram):
+        if v == w: continue
+        if a in dest: und |= 0x10000
+        elif a in fl and not (v ^ w) << fl[a] & ~U: und |= (v ^ w) << fl[a]                                            # (undefined flags in the frame of an exception)
+        else: bad.append(f'[{a:x}] {v:02x} want {w:02x}')
+    return ' '.join(bad), und
 
 
-def case(T, more=()):
-    """the input line; None: the place of the HLT that ends the program is used by something else"""
-    r, m = T['init']; f = {**r, **T['final'][0]}; hlt = ((f['cs'] & 0xFFFF) << 4) + f['eip'] - 1
-    if T['final'][1].get(hlt, m.get(hlt, 0xF4)) != 0xF4: return None, None
-    m = {**m, hlt: 0xF4}; H = lambda *a: ' '.join(f'{x & 0xFFFFFFFF:x}' for x in a); chk = sorted(set(T['final'][1]) | set(more))
+def case(T, K=None):
+    """the input line and the addresses to compare; None: the place of the HLT that ends the program is used by something else"""
+    r, m = (K or T)['init']; m = dict(m); H = lambda *a: ' '.join(f'{x & 0xFFFFFFFF:x}' for x in a); chk = sorted(set(T['final'][1]) | set(K['final'][1] if K else ()))
+    for t in (T, K) if K else (T,):
+        f = {**r, **t['final'][0]}; hlt = ((f['cs'] & 0xFFFF) << 4) + f['eip'] - 1
+        if t['final'][1].get(hlt, m.get(hlt, 0xF4)) != 0xF4: return None
+        m[hlt] = 0xF4
     s = ['CASE', H(r['eip'], 0x10, 0, (r['eflags'] & 0xFFFF) | 2), H(*[r[g] for g in GPR]), H(0, 0xFFFF, 0, 0x3FF), '0 0 0 0', '0 0 0 0']
     for g in SEG: s.append(H(r[g] & 0xFFFF, (r[g] & 0xFFFF) << 4, 0xFFFF, 0xB920 if g == 'cs' else 0x3920))
     s.append(f'{len(m)} {len(chk)} 60000')
@@ -169,112 +226,106 @@ def modrm(op):
 
 
 def undefined(T):
-    """(flags Intel leaves undefined for this instruction, the operation is undefined as a whole)"""
-    p, op, m = decode(T['bytes']); r = T['init'][0]; w16 = 0x66 not in p; g = m >> 3 & 7
+    """(flags Intel leaves undefined for this instruction, registers and addresses whose contents are undefined)"""
+    p, op, m = decode(T['bytes']); r, m0 = T['init']; w16 = 0x66 not in p; g = m >> 3 & 7
+    if 'exc' in T and T['exc'][0] and all(T['final'][1].get(a, m0.get(a, 0)) == r['eip'] >> 8 * i & 0xFF for i, a in enumerate(frame(T)[:2])): return 0, ()          # it did not execute (exception 0: the flags are undefined, too; IP behind it: it did, the next one is beyond the limit)
     if op in (0xC0, 0xC1, 0xD0, 0xD1, 0xD2, 0xD3):
         w = 8 if op in (0xC0, 0xD0, 0xD2) else 16 if w16 else 32; n = {0xC0: T['bytes'][-2], 0xC1: T['bytes'][-2], 0xD0: 1, 0xD1: 1}.get(op, r['ecx'] & 0xFF) & 31
-        if n == 0: return 0, False
-        if g < 4: return (0 if n == 1 else OF), False
-        return AF | (0 if n == 1 else OF) | (CF if n >= w and g != 7 else 0), False
+        if n == 0: return 0, ()
+        if g < 4: return (0 if n == 1 else OF), ()
+        return AF | (0 if n == 1 else OF) | (CF if n >= w and g != 7 else 0), ()
     if op in (0xFA4, 0xFA5, 0xFAC, 0xFAD):
         n = (r['ecx'] if op & 1 else T['bytes'][-2]) & 31
-        return (0 if n == 0 else AF | (0 if n == 1 else OF)), w16 and n > 16
-    if op in (0xFA3, 0xFAB, 0xFB3, 0xFBB, 0xFBA): return OF | SF | AF | PF, False
-    if op in (0xFBC, 0xFBD): return CF | OF | SF | AF | PF, False
-    if op in (0xF6, 0xF7): return {0: AF, 1: AF, 4: SF | ZF | AF | PF, 5: SF | ZF | AF | PF, 6: 0x8D5, 7: 0x8D5}.get(g, 0), False
-    if op in (0x69, 0x6B, 0xFAF): return SF | ZF | AF | PF, False
-    if op in (0x27, 0x2F): return OF, False
-    if op in (0x37, 0x3F): return OF | SF | ZF | PF, False
-    if op in (0xD4, 0xD5): return OF | AF | CF, False
-    if op in (0x80, 0x81, 0x82, 0x83): return AF if g in (1, 4, 6) else 0, False
-    if op in (0x84, 0x85, 0xA8, 0xA9) or (op < 0x40 and op >> 3 & 7 in (1, 4, 6) and op & 7 < 6): return AF, False
-    return 0, False
-
-
-def open_defect(T):
-    p, op, m = decode(T['bytes'])
-    return 0x66 in p and op in (0xCA, 0xCB, 0xCF, 0x07, 0x17, 0x1F, 0xFA1, 0xFA9)
-
-
-def p6_differs(T):
-    """instructions that a P6 executes in another way than the 80386"""
-    p, op, m = decode(T['bytes']); b = T['bytes'][len(p) + (op > 255):]
-    if op == 0x61 and 0x66 in p: return 'POPAD: the 80386 loads the upper half of ESP from the stack'
-    if 0x67 in p and len(b) > 3 and m < 0xC0 and m & 7 == 4 and b[2] >> 3 & 7 == 4 and b[2] >> 6 and T['modrm']: return 'SIB without index: the 80386 scales the base'
-    return ''
+        if not w16 or n <= 16: return (0 if n == 0 else AF | (0 if n == 1 else OF)), ()
+        if m >= 0xC0: return 0x8D5, (GPR[m & 7],)
+        a = ((r[re.search(r'\[([c-gs]s):', T['name'])[1]] & 0xFFFF) << 4) + T['ea']; return 0x8D5, (a, a + 1)
+    if op in (0xFA3, 0xFAB, 0xFB3, 0xFBB, 0xFBA): return OF | SF | AF | PF, ()
+    if op in (0xFBC, 0xFBD): return CF | OF | SF | AF | PF, ()
+    if op in (0xF6, 0xF7): return {0: AF, 1: AF, 4: SF | ZF | AF | PF, 5: SF | ZF | AF | PF, 6: 0x8D5, 7: 0x8D5}.get(g, 0), ()
+    if op in (0x69, 0x6B, 0xFAF): return SF | ZF | AF | PF, ()
+    if op in (0x27, 0x2F): return OF, ()
+    if op in (0x37, 0x3F): return OF | SF | ZF | PF, ()
+    if op in (0xD4, 0xD5): return OF | AF | CF, ()
+    if op in (0x80, 0x81, 0x82, 0x83): return AF if g in (1, 4, 6) else 0, ()
+    if op in (0x84, 0x85, 0xA8, 0xA9) or (op < 0x40 and op >> 3 & 7 in (1, 4, 6) and op & 7 < 6): return AF, ()
+    return 0, ()
 
 
 def check(T, line, chk):
-    q = line.split(); r, m0 = T['init']; f, mf = T['final']
-    if not q or q[0] != 'RES': return 'no answer', ''
-    if q[1] != '1': return 'stops at an exception' if q[1] == '2' else 'hangs', ''
-    want = {**r, **f}; got = dict(zip(['eip', 'eflags'] + GPR, (int(x, 16) for x in q[5:15]))); bad, und = [], []
-    exc = int(q[2]); U, whole = undefined(T)
+    """real mode: (what is wrong, undefined bits that differ)"""
+    q = line.split(); r, m0 = T['init']; f, mf = T['final']; p, op, _ = decode(T['bytes'])
+    if ended(q): return ended(q), 0
+    vec = T['exc'][0] if 'exc' in T and (op not in (0xCC, 0xCD, 0xCE) or 0xF0 in p) else None; want = ['0', '0', '0'] if vec is None else ['1', f'{vec:x}', '0']; got = dict(zip(['eip', 'eflags'] + GPR, (int(x, 16) for x in q[5:15])))
     for i, g in enumerate(SEG): got[g] = int(q[17 + 4 * i], 16)
-    if exc: bad.append(f'(exception {int(q[3], 16)})')
-    if 0xF0 in decode(T['bytes'])[0] and want['eip'] - 1 != r['eip'] + len(T['bytes']) - 1 and not exc: bad.append('(LOCK: no exception 6)')
-    n0 = len(bad)
-    if got['eip'] != (want['eip'] - 1) & 0xFFFFFFFF: bad.append(f"eip {got['eip']:x} want {want['eip'] - 1:x}")
-    for g in GPR:
-        if got[g] != want[g]: bad.append(f'{g} {got[g]:x} want {want[g]:x}')
-    for g in SEG:
-        if got[g] != want[g] & 0xFFFF: bad.append(f'{g} {got[g]:x} want {want[g] & 0xFFFF:x}')
-    d = (got['eflags'] ^ want['eflags']) & 0x7FD5
-    if d & ~U: bad.append(f"flags {got['eflags'] & 0x7FD5:x} want {want['eflags'] & 0x7FD5:x} (differ {d & ~U:x})")
-    if d & U: und.append(d & U)
-    ram = [int(x, 16) for x in q[49:49 + len(chk)]]; base = (want['ss'] & 0xFFFF) << 4; fl = {base + ((want['esp'] + 4 + k) & 0xFFFF): k for k in (0, 1)}
-    for a, v in zip(chk, ram):
-        w = mf.get(a, m0.get(a, 0))
-        if v != w:
-            if a in fl and not (v ^ w) << 8 * fl[a] & ~U & 0xFFFF: und.append((v ^ w) << 8 * fl[a]); continue      # (undefined flags in the frame of an exception)
-            bad.append(f'[{a:x}] {v:02x} want {w:02x}')
-    if len(bad) == n0: bad = []
-    if whole: return '', 'whole' if bad else ''
-    return ' '.join(bad), und
+    bad, und = compare(T, got, {**r, **f}, {a: mf.get(a, m0.get(a, 0)) for a in chk}, [int(x, 16) for x in q[49:49 + len(chk)]], 0x7FD5)
+    return ' '.join(([f'exception reported: {" ".join(q[2:5])} want {" ".join(want)} (seen, vector, error code)'] if q[2:5] != want else []) + ([bad] if bad else [])), und
+
+
+class NoSimulator(Exception): pass
+
+
+class Simulator:
+    """tb_k62 --pm-run. One that cannot be started, or ends without ever giving an answer, is no result (NoSimulator); one that ends later has failed in that case and is started again"""
+    def __init__(s, tb): s.tb = tb; s.answers = 0; s.start()
+    def start(s): s.err = tempfile.TemporaryFile('w+'); s.p = subprocess.Popen(['nice', '-n', '15', s.tb, '--pm-run'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=s.err, text=True, bufsize=1)
+
+    def ask(s, x):
+        try: s.p.stdin.write(x); s.p.stdin.flush(); a = s.p.stdout.readline()
+        except OSError: a = ''
+        if a: s.answers += 1; return a
+        rc = s.p.wait(); s.err.seek(0); e = s.err.read().strip()[-300:].replace('\n', ' | ')
+        if not s.answers and not re.search('%Error|%Fatal|Assertion', e): raise NoSimulator(f'cannot start the simulator {s.tb}, or it says nothing: {e} (exit code {rc})')
+        s.start(); return f'(the simulator ended with the exit code {rc}: {e})'
+
+    def quit(s):
+        try: s.p.stdin.write('QUIT\n'); s.p.stdin.close()
+        except OSError: pass
+        s.p.wait()
 
 
 def run(a):
-    tb, path, skip, n, mode = a; R = []
-    p = subprocess.Popen(['nice', '-n', '15', tb, '--pm-run'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    """one file: (name, [(number, instruction, bytes, what is wrong, undefined bits that differ, name in KNOWN or OPEN)], {why records were left out: how many})"""
+    tb, path, skip, n, mode, opened = a; R = []; left = collections.Counter(); sim = Simulator(tb)
     for T in tests(path, skip, n):
-        if decode(T['bytes'])[1] == 0xF4: continue
-        T['modrm'] = modrm(decode(T['bytes'])[1]); T['prefetch'] = prefetched(T)
+        T['prefetch'] = prefetched(T); K = None if decode(T['bytes'])[1] == 0xF4 else known(T); o = None
+        if isinstance(K, str): left[K] += 1; continue
         if mode == 'limit':
-            o = operand(T); f = o and other_mode(T, 'pm32r3')
-            if not f or o[1] + o[2] > 0x10000: continue
+            o = None if K else operand(T)
+            if not o or o[1] + o[2] > 0x10000 or not other_mode(T, 'pm32r3'): left['no simple memory operand, or not for this mode'] += 1; continue
             for t, l, down, ok in (('last byte at the limit', o[1] + o[2] - 1, 0, 1), ('one byte over the limit', o[1] + o[2] - 2, 0, 0), ('expand-down, first byte above the limit', o[1] - 1, 1, 1), ('expand-down, first byte at the limit', o[1], 1, 0)):
                 if l < 0: continue
-                x = other_mode(T, 'pm32r3', (o[0], l, down)); p.stdin.write(x[0]); p.stdin.flush(); q = p.stdout.readline(); bad = und = ''
-                if ok: bad, und = check_other(T, q, *x[1:], 'pm32r3')
-                else:
-                    q = q.split(); r = T['init'][0]; ram = [int(v, 16) for v in q[49:]]; fr = struct.unpack('<10I', bytes(ram[-40:])) if len(ram) >= 40 else [0] * 10; g = dict(zip(GPR, (int(v, 16) for v in q[7:15])))
-                    if q[1:5] != ['1', '1', 'c' if o[0] == 'ss' else 'd', '0'] or fr[4] or fr[5] != r['eip']: bad = f'no exception {12 if o[0] == "ss" else 13}: fault {q[2]} vector {q[3]} error {q[4]}, frame {" ".join(f"{v:x}" for v in fr[4:])}'
-                    else: bad = ' '.join([f'{v} {g[v]:x} was {r[v]:x}' for v in GPR if v != 'esp' and g[v] != r[v]] + ([f'esp {fr[8]:x} was {r["esp"]:x}'] if fr[8] != r['esp'] else []) + ([f'flags {fr[7]:x} was {r["eflags"] & 0xCD5:x}'] if (fr[7] ^ r['eflags']) & 0xCD5 else []) +
-                                       [f'[{a:x}] changed' for a, v in zip(x[1], ram) if v != T['init'][1].get(a, 0)])
-                R.append((T['idx'], T['name'] + ', ' + t, T['bytes'].hex(), bad, und, ''))
+                x = other_mode(T, 'pm32r3', None, (o[0], l, down)); line = sim.ask(x[0]); bad, und = check_other(T, line, *x[1:], 'pm32r3') if ok else (refused(T, line, x[1], 12 if o[0] == 'ss' else 13), 0); R.append((T['idx'], T['name'] + ', ' + t, T['bytes'].hex(), bad, und, ''))
             continue
-        if mode != 'real':
-            o = other_mode(T, mode)
-            if o is None: continue
-            p.stdin.write(o[0]); p.stdin.flush(); bad, und = check_other(T, p.stdout.readline(), *o[1:], mode); R.append((T['idx'], T['name'], T['bytes'].hex(), bad, und, open_defect(T) and not OPENED and bad and 'open defect')); continue
-        s, chk = case(T)
-        if s is None: continue
-        p.stdin.write(s); p.stdin.flush(); bad, und = check(T, p.stdout.readline(), chk)
-        R.append((T['idx'], T['name'], T['bytes'].hex(), bad, und, p6_differs(T) or (open_defect(T) and not OPENED and bad and 'open defect')))
-    p.stdin.write('QUIT\n'); p.stdin.flush(); p.wait(); return os.path.basename(path).split('.MOO')[0], R
+        if decode(T['bytes'])[1] != 0xF4: o = case(T, K) if mode == 'real' else other_mode(T, mode, K)
+        if not o: left['not for this mode'] += 1; continue
+        line = sim.ask(o[0]); look = lambda t: check(t, line, o[1]) if mode == 'real' else check_other(t, line, *o[1:], mode); p6 = K and K['as'] in KNOWN; bad, und = look(K if p6 else T); name = K['as'] if p6 and not bad else ''
+        if bad and K and not p6 and not opened: b, u = look(K); bad, und, name = (f'{bad}; as {K["as"]} is known: {b}', und, '') if b else ('', u, K['as'])
+        R.append((T['idx'], T['name'], T['bytes'].hex(), bad, und, name))
+    sim.quit(); return os.path.basename(path).split('.MOO')[0], R, left
 
 
-if __name__ == '__main__':
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument('dir'); ap.add_argument('--per-file', type=int, default=60); ap.add_argument('--only', default=''); ap.add_argument('--mode', default='real', choices=['real', 'v86', 'pm16', 'pm32', 'pm32r3', 'limit'])
-    ap.add_argument('--skip', type=int, default=0); ap.add_argument('--jobs', type=int, default=3); ap.add_argument('--tb', default=ROOT + '/sim/tb_k62'); ap.add_argument('-v', action='store_true'); ap.add_argument('--open', action='store_true'); a = ap.parse_args(); OPENED = a.open; no = 0
-    F = [f for f in sorted(glob.glob(a.dir + '/*.MOO.gz')) if not a.only or re.fullmatch(a.only, os.path.basename(f).split('.MOO')[0])]; tot = nb = nu = 0
-    with cf.ThreadPoolExecutor(a.jobs) as ex:
-        for name, R in ex.map(run, [(a.tb, f, a.skip, a.per_file, a.mode) for f in F]):
-            bad = [x for x in R if x[3] and not x[5]]; known = [x for x in R if x[3] and x[5]]; no += sum(x[5] == 'open defect' for x in known); und = [x for x in R if x[4]]; tot += len(R); nb += len(bad); nu += len(und)
-            if bad: print(f'{name:14s} {len(bad)}/{len(R)} WRONG', flush=True); [print(f'      #{i} {t} [{b}]: {m[:300]}', flush=True) for i, t, b, m, u, k in bad[:40 if a.v else 3]]
-            if known and a.v: print(f'{name:14s} {len(known)} other than a 80386: {known[0][5]}')
-            if und and a.v:
-                x = 0
-                for u in und: x |= sum(set(u[4])) if isinstance(u[4], list) else 0xFFFF
-                print(f'{name:14s} {len(und)}/{len(R)} undefined flags or results differ (bits {x:x}), e.g. #{und[0][0]} {und[0][1]} [{und[0][2]}]')
-    print(f'=== real 80386, {a.mode}: {tot - nb}/{tot} instructions right, {no} open (32-bit far returns beyond the limit, POP of a segment register at the end of the stack), {len(F)} files; other undefined flags: {nu} ==='); sys.exit(nb != 0)
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument('dir', nargs='+'); ap.add_argument('--per-file', type=int, default=60); ap.add_argument('--only', default=''); ap.add_argument('--mode', default='real', choices=['real', 'v86', 'pm16', 'pm32', 'pm32r3', 'limit'])
+    ap.add_argument('--skip', type=int, default=0); ap.add_argument('--jobs', type=int, default=3); ap.add_argument('--tb', default=ROOT + '/sim/tb_k62'); ap.add_argument('-v', action='store_true'); ap.add_argument('--open', action='store_true'); a = ap.parse_args(); F = {}
+    for d in a.dir:
+        G = glob.glob(glob.escape(d) + '/*.MOO.gz'); [F.setdefault(os.path.basename(f).split('.MOO')[0], f) for f in G]
+        if not G: print(f'SKIPPED {d}: no reference files (*.MOO.gz) there')
+    if not F: print(f'SKIPPED: mode {a.mode}, nothing to compare with'); return 0
+    F = [f for n, f in sorted(F.items()) if not a.only or re.fullmatch(a.only, n)]; n = nu = nb = empty = 0; ex, left = collections.Counter(), collections.Counter()
+    if not F: print(f'nothing was tested: there is no reference file with a name like {a.only}'); return 2
+    try:
+        with cf.ThreadPoolExecutor(a.jobs) as pool:
+            for name, R, l in pool.map(run, [(a.tb, f, a.skip, a.per_file, a.mode, a.open) for f in F]):
+                bad = [x for x in R if x[3]]; und = [x for x in R if x[4] and not x[3]]; k = collections.Counter(x[5] for x in R if x[5]); nb += len(bad); nu += sum(not x[5] for x in und); ex += k; left += l; empty += not R; n += len(R); bits = 0
+                if bad: print(f'{name:14s} {len(bad)}/{len(R)} WRONG', flush=True); [print(f'      #{i} {t} [{b}]: {m[:400]}', flush=True) for i, t, b, m, *_ in bad[:40 if a.v else 3]]
+                for u in und: bits |= u[4]
+                if a.v: [print(f'{name:14s} {v}/{len(R)} exempted: {({**KNOWN, **OPEN})[x]}') for x, v in k.items()]
+                if a.v and und: print(f'{name:14s} {len(und)}/{len(R)} other undefined bits ({bits:x}), e.g. #{und[0][0]} {und[0][1]} [{und[0][2]}]')
+    except NoSimulator as x: print(x); return 2
+    ne = sum(ex.values()); L = lambda C: f' ({", ".join(f"{k}: {v}" for k, v in sorted(C.items()))})' if C else ''
+    print(f'=== real 80386, {a.mode}: {len(F)} files, {empty} without a case; {n} cases: {n - nu - ne - nb} exact, {nu} with other undefined bits, {ne} exempted{L(ex)}, {nb} wrong; {sum(left.values())} records left out{L(left)} ===')
+    if not n: print(f'nothing was tested: no record of these files is a case for the mode {a.mode}')
+    return 1 if nb else 0 if n else 2
+
+
+if __name__ == '__main__': sys.exit(main())

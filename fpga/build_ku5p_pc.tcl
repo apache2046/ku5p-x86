@@ -289,4 +289,5 @@ foreach {label fc tc} [list \
 
 set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]
 write_bitstream -force "${outdir}/ku5p_x86_pc_soc.bit"
+source soc_clock.tcl; design_sheet "${outdir}/design.txt" [list "${outdir}/ku5p_x86_pc_soc.bit" "${outdir}/route_timing.rpt" "${outdir}/route_util.rpt" "${outdir}/bus_skew.rpt" "${outdir}/ptr_bits.rpt" "${outdir}/check_timing.rpt"]
 puts ">>> [clock format [clock seconds]] BITSTREAM READY: ${outdir}/ku5p_x86_pc_soc.bit"

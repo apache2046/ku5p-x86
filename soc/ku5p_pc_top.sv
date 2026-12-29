@@ -785,17 +785,18 @@ module ku5p_pc_top #(
   //       2 (55A2h) last fault that is no page fault, last page fault                 6 (55A6h) flushes by their reason
   //       3 (55A3h) a second fault, last 4 interrupts, CR2, errors of the network     7 (55A7h) CRC of the picture, sample for the profiler, card
   //     Written: A55Ah control word, A55Ch time for the PCF8563, A55Dh command for the card
+  //     What is measured (events in bank 0, pictures in 4, all of 5 and 6) is one sample, copied in one clock of the PC (snap_hold). A new one is taken in every test
+  //     logic reset and by every control word, but not when its bit 7 is set: then the bank that it chooses shows the sample of the bank before
   // ==========================================================================
   logic [31:0] ret_insn_cnt_q  = 32'd0;
   logic [15:0] ram_req_cnt_q   = 16'd0;
   logic [15:0] ram_ack_cnt_q   = 16'd0;
   logic        ram_req_prev_q  = 1'b0;
   logic [7:0]  vid_frame_cnt_q = 8'd0;
-  logic        vid_vs_prev_q   = 1'b0;
   logic        s3_seen_nz_soc_q = 1'b0;
-  // Pictures that differ from the one before, counted at the output of the graphics chip
-  logic [31:0] vid_hash_q       = 32'h811C_9DC5;
-  logic [31:0] vid_prev_hash_q  = 32'd0;
+  // Pictures that differ from the one before, counted at the output of the graphics chip (an interlaced picture is two of vid_vs_total_q, but one here)
+  logic        pic_end, pic_new, pic_lit;
+  pic_sig u_pic_sig (.clk(clk_soc), .rst(soc_rst), .ce(vid_ce), .de(vid_de), .vs(vid_vs), .ilace(vid_ilace), .field(vid_field), .rgb(vid_rgb), .end_q(pic_end), .new_q(pic_new), .lit_q(pic_lit));
   logic [31:0] vid_uniq_total_q = 32'd0;
   logic [17:0] vid_vs_total_q   = 18'd0;
   logic [27:0] vid_sec_cyc_q    = 28'd0;
@@ -836,10 +837,7 @@ module ku5p_pc_top #(
       ram_ack_cnt_q    <= 16'd0;
       ram_req_prev_q   <= 1'b0;
       vid_frame_cnt_q  <= 8'd0;
-      vid_vs_prev_q    <= 1'b0;
       s3_seen_nz_soc_q <= 1'b0;
-      vid_hash_q       <= 32'h811C_9DC5;
-      vid_prev_hash_q  <= 32'd0;
       vid_uniq_total_q <= 32'd0;
       vid_vs_total_q   <= 18'd0;
       vid_sec_cyc_q    <= 28'd0;
@@ -897,34 +895,22 @@ module ku5p_pc_top #(
       if (ram_req && ram_cmd_ack)                       ram_req_cnt_q <= ram_req_cnt_q + 16'd1;
       ram_ack_cnt_q <= ram_ack_cnt_q + {15'd0, ram_rd_valid} + {15'd0, (ram_req && ram_wr && ram_cmd_ack)};
       begin
-        logic vs_rise, uniq_hit, sec_tick;
-        vs_rise  = vid_ce && vid_vs && !vid_vs_prev_q;
-        uniq_hit = vs_rise && (vid_hash_q != vid_prev_hash_q);
+        logic sec_tick;
         sec_tick = (vid_sec_cyc_q == k_rate_m1_q);
-        if (vid_ce) begin
-          vid_vs_prev_q <= vid_vs;
-          if (vs_rise) begin
-            vid_frame_cnt_q <= vid_frame_cnt_q + 8'd1;
-            vid_vs_total_q  <= vid_vs_total_q  + 18'd1;
-            vid_prev_hash_q <= vid_hash_q;
-            vid_hash_q      <= 32'h811C_9DC5;
-            if (uniq_hit) vid_uniq_total_q <= vid_uniq_total_q + 32'd1;
-          end else if (vid_de) begin
-            // (an addition: with XOR two equal rows of a multiple of 32 dots cancel out, so 320x200 pictures with doubled rows were never different)
-            vid_hash_q <= {vid_hash_q[30:0], vid_hash_q[31]} + {vid_rgb, 8'hB9};
-            if (vid_rgb != 24'd0) s3_seen_nz_soc_q <= 1'b1;
-          end
-        end
+        if (pic_end) vid_frame_cnt_q  <= vid_frame_cnt_q  + 8'd1;
+        if (pic_end) vid_vs_total_q   <= vid_vs_total_q   + 18'd1;
+        if (pic_new) vid_uniq_total_q <= vid_uniq_total_q + 32'd1;
+        if (pic_lit) s3_seen_nz_soc_q <= 1'b1;
         if (sec_tick) begin
           vid_sec_cyc_q  <= 28'd0;
-          vid_vs_fps_q   <= vid_vs_win_q   + {6'd0, vs_rise};
-          vid_uniq_fps_q <= vid_uniq_win_q + {6'd0, uniq_hit};
+          vid_vs_fps_q   <= vid_vs_win_q   + {6'd0, pic_end};
+          vid_uniq_fps_q <= vid_uniq_win_q + {6'd0, pic_new};
           vid_vs_win_q   <= 7'd0;
           vid_uniq_win_q <= 7'd0;
         end else begin
           vid_sec_cyc_q  <= vid_sec_cyc_q + 28'd1;
-          if (vs_rise  && !(&vid_vs_win_q))   vid_vs_win_q   <= vid_vs_win_q   + 7'd1;
-          if (uniq_hit && !(&vid_uniq_win_q)) vid_uniq_win_q <= vid_uniq_win_q + 7'd1;
+          if (pic_end && !(&vid_vs_win_q))   vid_vs_win_q   <= vid_vs_win_q   + 7'd1;
+          if (pic_new && !(&vid_uniq_win_q)) vid_uniq_win_q <= vid_uniq_win_q + 7'd1;
         end
       end
       if (dbg_intr_ack) begin
@@ -979,6 +965,18 @@ module ku5p_pc_top #(
     .link(net_link_seen), .busy(net_disk_busy),
     .n_ok(udp_rx_ok_cnt), .n_tx(udp_tx_cnt), .n_again8(udp_retry_cnt), .n_crc8(udp_crc_err_cnt), .n_drop8(udp_bad_seq_cnt));
 
+  // One sample of everything that is measured: the 8 banks are read one after the other, milliseconds apart, and a counter that is read while it counts can show old and new bits
+  wire         bscan_tck;
+  logic        snap_ask, snap_busy;
+  logic [5:0]  snap_n;                                 // number of the sample
+  logic [16:0][31:0] held;
+  snap_hold #(17 * 32) u_snap (.clk(clk_soc), .rclk(bscan_tck), .ask(snap_ask), .busy(snap_busy), .n_q(snap_n), .q(held), .d({
+    pmu_fl_sys_q, pmu_fl_viol_q, pmu_fl_mmu_q, pmu_fl_rep_q, pmu_fl_ind_q, pmu_fl_ret_q, pmu_fl_cond_q,          // 16..10: bank 6
+    pmu_flush_q, pmu_uc_hit_q, pmu_tlb_walk_q, pmu_l2_miss_q, pmu_hum_hit_q, pmu_l1d_miss_q, pmu_cyc_cnt_q,      // 9..3: bank 5
+    {vid_vs_fps_q, vid_uniq_fps_q, vid_vs_total_q}, vid_uniq_total_q,                                            // 2, 1: bank 4
+    ret_insn_cnt_q}));                                                                                           // 0: bank 0
+  wire [15:0] snap_mark = {1'b1, snap_busy, 8'd0, snap_n};      // in the banks 4 and 6 (0 up to vd16): there are samples, the new one is not there yet, its number
+
   // Bank 0: state of the board and the PC (55AAh)
   wire [31:0] jtag_w0 = {
     calib_done, ui_rst, soc_mmcm_locked, hdmi_locked,
@@ -986,12 +984,12 @@ module ku5p_pc_top #(
     eth_clk_alive_q, eth_is_1000m_q, net_link_seen, net_disk_busy,
     blk_rd_req, blk_wr_req, ram_req, ram_ack,
     dbg_cpu_halted, dbg_io_pending, dbg_mmio_pending, dbg_pic_intr,
-    s3_seen_nz_soc_q, gmii_rst, eth_rst_n, 9'd0
+    s3_seen_nz_soc_q, gmii_rst, eth_rst_n, 1'b1, snap_busy, 1'b0, snap_n        // (the last 9 bits as in snap_mark)
   };
   wire [31:0] jtag_w1 = dbg_cpu_pc;
   wire [31:0] jtag_w2 = {dbg_rob_cnt, dbg_cpl, dbg_rob_head_op, dbg_f1_pc[15:0]};
   wire [31:0] jtag_w3 = {dbg_post_code, dbg_cs_base[31:8]};
-  wire [31:0] jtag_w4 = ret_insn_cnt_q;
+  wire [31:0] jtag_w4 = held[0];                       // retired events
   wire [31:0] jtag_w5 = {ram_req_cnt_q, ram_ack_cnt_q};
   wire [31:0] jtag_w6 = {blk_lba[15:0], udp_rx_ok_cnt, udp_tx_cnt};
   wire [31:0] jtag_w7 = {16'h55AA, vid_frame_cnt_q, dbg_io_port[7:0]};
@@ -1033,9 +1031,8 @@ module ku5p_pc_top #(
 
   // Bank 4: PCF8563, scaler, pictures per second (55A4h)
   wire [255:0] jtag_bank4 = {
-    {16'h55A4, 16'd0},
-    {vid_vs_fps_q, vid_uniq_fps_q, vid_vs_total_q},
-    vid_uniq_total_q,
+    {16'h55A4, snap_mark},
+    held[2:1],                                         // {pictures and different pictures in the last second, pictures}, different pictures
     hdmi_scaler_info[63:32],
     hdmi_scaler_info[31:0],
     {8'd0, rtc_rd_bcd_50m[55:32]},
@@ -1046,25 +1043,13 @@ module ku5p_pc_top #(
   // Bank 5: performance counters (55A5h; bits 15:0 of the top word = clock in MHz x 10)
   wire [255:0] jtag_bank5 = {
     {16'h55A5, k_mhz},
-    pmu_flush_q,
-    pmu_uc_hit_q,
-    pmu_tlb_walk_q,
-    pmu_l2_miss_q,
-    pmu_hum_hit_q,
-    pmu_l1d_miss_q,
-    pmu_cyc_cnt_q
+    held[9:3]
   };
 
   // Bank 6: flushes by their reason (55A6h)
   wire [255:0] jtag_bank6 = {
-    {16'h55A6, 16'd0},
-    pmu_fl_sys_q,
-    pmu_fl_viol_q,
-    pmu_fl_mmu_q,
-    pmu_fl_rep_q,
-    pmu_fl_ind_q,
-    pmu_fl_ret_q,
-    pmu_fl_cond_q
+    {16'h55A6, snap_mark},
+    held[16:10]
   };
 
   // Bank 7 (magic 0x55A7): CRC-32 of the source pixels of the last HDMI frame (compare with a screenshot); a sample for the profiler
@@ -1078,7 +1063,7 @@ module ku5p_pc_top #(
     hdmi_frame_crc
   };
 
-  wire bscan_cap, bscan_rst, bscan_sel, bscan_shf, bscan_tck_raw, bscan_tck, bscan_tdi, bscan_upd;
+  wire bscan_cap, bscan_rst, bscan_sel, bscan_shf, bscan_tck_raw, bscan_tdi, bscan_upd;
   logic [255:0] bscan_sr_q = 256'd0;
 
   BSCANE2 #(
@@ -1098,7 +1083,10 @@ module ku5p_pc_top #(
   );
   BUFG u_bufg_bscan (.I(bscan_tck_raw), .O(bscan_tck));
 
+  logic bscan_rst_q = 1'b0;
+  assign snap_ask = bscan_rst ? !bscan_rst_q : (bscan_sel && bscan_upd && (bscan_sr_q[31:16] == 16'hA55A) && !bscan_sr_q[7]);
   always_ff @(posedge bscan_tck) begin
+    bscan_rst_q <= bscan_rst;
     if (bscan_rst) begin
       jtag_ctrl_q <= 16'd0;
     end else if (bscan_sel) begin
@@ -1129,6 +1117,58 @@ module ku5p_pc_top #(
         end
       end
     end
+  end
+endmodule
+
+// ============================================================================
+// pic_sig: is a picture of the graphics chip another one than the one before? It gets a signature of 32 bits, a CRC over 24 bits a dot whose polynomial has few terms
+// (x^32 + x^7 + x^6 + x^2 + 1, primitive): one LUT of 5 inputs a bit. Up to vd16 it was rotate and add: 32 turns are none, so plain areas and what moved up or down over them were
+// lost, and the two fields of an interlaced picture were always two new pictures
+// ============================================================================
+module pic_sig (
+  input  logic        clk, rst,
+  input  logic        ce, de, vs, ilace, field,         // interlaced: field is that of the dots before vs, a picture ends with field 1 (each field alone differs from the one before)
+  input  logic [23:0] rgb,
+  output logic        end_q, new_q, lit_q               // for one clock: vs has begun, the picture was a new one, a dot was not black
+);
+  logic        vs_prev_q, vs_q, whole_q, de_q;
+  logic [23:0] dot_q;
+  logic [31:0] sig_q, old_q;
+  wire         rise = ce && vs && !vs_prev_q;
+  wire  [31:0] h    = {8'd0, sig_q[31:8]};
+  always_ff @(posedge clk) begin
+    if (ce) vs_prev_q <= vs;
+    vs_q <= rise; whole_q <= rise && (field || !ilace); de_q <= ce && de && !rise; dot_q <= rgb;
+    if (whole_q) begin sig_q <= '1; old_q <= sig_q; end
+    else if (de_q) sig_q <= {sig_q[7:0], 24'd0} ^ h ^ (h << 2) ^ (h << 6) ^ (h << 7) ^ {8'd0, dot_q};          // sig * x^24 + dot
+    end_q <= vs_q; new_q <= whole_q && (sig_q != old_q); lit_q <= de_q && (dot_q != 24'd0);
+    if (rst) begin vs_prev_q <= 1'b0; vs_q <= 1'b0; whole_q <= 1'b0; de_q <= 1'b0; sig_q <= '1; old_q <= '0; end_q <= 1'b0; new_q <= 1'b0; lit_q <= 1'b0; end
+  end
+endmodule
+
+// ============================================================================
+// snap_hold: many counters (clk) for a reader with another clock (rclk). ask: all are copied in the same clock and stand still until the next ask. busy: not done yet, q must not be
+// used; it ends more than one clock of the reader (167 ns) after q has changed, so no bit is on its way then, and the paths need no limit (asynchronous groups in atk_ku5_pc.xdc)
+// ============================================================================
+module snap_hold #(parameter int W = 32) (
+  input  logic         clk,
+  input  logic [W-1:0] d,
+  output logic [W-1:0] q   = '0,
+  output logic [5:0]   n_q = 6'd0,                      // number of the sample
+  input  logic         rclk, ask,                       // (while it is busy an ask is part of the one before)
+  output logic         busy
+);
+  logic req_q = 1'b0, seen_q = 1'b0, go_q = 1'b0, ack_q = 1'b0;
+  (* ASYNC_REG = "TRUE" *) logic [1:0] req_s = 2'b00;
+  (* ASYNC_REG = "TRUE" *) logic [1:0] ack_s = 2'b00;
+  assign busy = req_q ^ ack_s[1];
+  always_ff @(posedge rclk) begin
+    ack_s <= {ack_s[0], ack_q};
+    if (ask && !busy) req_q <= !req_q;
+  end
+  always_ff @(posedge clk) begin                        // (no reset: a sample is taken while the PC is in reset, too)
+    req_s <= {req_s[0], req_q}; seen_q <= req_s[1]; go_q <= req_s[1] ^ seen_q;
+    if (go_q) begin q <= d; n_q <= n_q + 6'd1; ack_q <= seen_q; end
   end
 endmodule
 

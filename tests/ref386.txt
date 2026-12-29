@@ -1,0 +1,20 @@
+# Results of a real 80386 for sim/silicon386.py: 16 files whose instructions have a memory operand (the 20 files of the reference library have none, so that --mode limit has no case there).
+# They are not in this repository. Place: .build/lab/ref386/v1_ex_real_mode. From https://github.com/SingleStepTests/80386, commit 96d4dca7dca4111928391204e0bec7b15ebae757, folder v1_ex_real_mode;
+# licence there: data files are in the public domain, software MIT. One file: https://raw.githubusercontent.com/SingleStepTests/80386/<commit>/v1_ex_real_mode/<name>
+# name, git object id (git hash-object <name>)
+00.MOO.gz 2d187d428413f78426db983a4d52673b5966bc38
+01.MOO.gz dd96bd3f88e3a97bd8df435fced89d0b801f9245
+03.MOO.gz 7ce2b4ed0ce35241d1e74906f65fc6766a6a64cc
+6689.MOO.gz de601e7b0737b75c42b6978a8db2e39764bfe9eb
+668B.MOO.gz b95243cefdc338bc4bc931d93be9ce14e176f1a3
+88.MOO.gz c0dc5cb1328707a8493e897e09a6f90a9f8fa619
+89.MOO.gz 0fa81c6254f4059b5fde5dc1d936366a590ff41d
+8A.MOO.gz 4550350808cadd774638df70a2e9d986695f3cab
+8B.MOO.gz 40d6a99a67c54874ee2da93b105495a57773cd3e
+A0.MOO.gz 67ea783533ef01f4b6f63c8640684784178cbb25
+A1.MOO.gz 0c15d9b1d83adbdc3fd9b2226524efa5898b2a3f
+A2.MOO.gz 76ce2bb70dd0162636c95bcbe97aed524ff6d661
+A3.MOO.gz a89b9170f054ff497be48088473674ca4791db48
+C6.MOO.gz c1789211aa530f9aadb0bffb0db1b3984b158383
+C7.MOO.gz 3dcfae5a703114bc1f6039a3cb67fe6346a97431
+FF.6.MOO.gz 7939cff60b353b9e8a05375dba9311491ff03fc6

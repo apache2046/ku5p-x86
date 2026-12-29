@@ -386,7 +386,8 @@ module sys_unit #(
     S_RIO_TR        = 7'd72, // ... ask for the page
     S_RIO_TRW       = 7'd73, // ... wait for it
     S_RIO_GO        = 7'd74, // ... RAM?
-    S_RIO_RUN       = 7'd75  // ... the transfer
+    S_RIO_RUN       = 7'd75, // ... the transfer
+    S_MEM_SPAN      = 7'd63  // the first of several stores of one instruction: does the operand reach into the next page?
   } st_t;
 
   st_t st_q, mem_ret_q, desc_ret_q, stk_ret_q;
@@ -480,6 +481,7 @@ module sys_unit #(
   logic        m_supv_q;        // supervisor access (descriptor tables, TSS, stack of ring 0)
   logic [31:0] m_lo_paddr_q;
   logic [31:0] m_hi_paddr_q;
+  logic        span_q;                  // FBSTP, FNSTENV, FNSAVE, SGDT, SIDT: the parts behind this store go to the next page: it is looked at first, or a page fault would leave half an operand behind
   logic        desc64_q;             // current read is a descriptor within one cache line -> take both dwords at once
   // The last 4 pages used (GDT / LDT / IDT / TSS / stack): a hit saves the way through the MMU (S_MEM_TR)
   localparam int TL_N = 4;
@@ -930,6 +932,7 @@ module sys_unit #(
       desc64_q       <= 1'b0;
       m_lo_paddr_q   <= 32'd0;
       m_hi_paddr_q   <= 32'd0;
+      span_q         <= 1'b0;
       mmu_flush_all    <= 1'b0;
       mmu_flush_global <= 1'b0;
       mmu_invlpg_en    <= 1'b0;
@@ -1105,8 +1108,6 @@ module sys_unit #(
                 save_eip_q <= req_pc;
                 in_fault_q <= 1'b1;
                 last_faulted_q <= 1'b1;
-                last_fvec_q    <= req_exc_vec;
-                last_ferr_q    <= req_exc_err;
                 st_q       <= S_VEC_START;
               end else if (req_subop == SYS_EXT_INTR) begin
                 vec_err_q  <= 16'd0;
@@ -1141,7 +1142,6 @@ module sys_unit #(
                 if (pe_w && ((vm_w && (iopl_w < 2'd3)) || (!vm_w && (cpl_q > iopl_w)))) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   eflags_q[9] <= (op_q == SYS_STI);
@@ -1156,7 +1156,6 @@ module sys_unit #(
                 if (vm_w && (iopl_w < 2'd3)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   stk_seg_q  <= seg_q[SEG_SS];
@@ -1173,7 +1172,6 @@ module sys_unit #(
                 if (vm_w && (iopl_w < 2'd3)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else if (is_mem_q) begin
                   // Not in V86 mode: the value has been popped by the micro-ops before (v1_q), ESP is changed already
@@ -1206,7 +1204,6 @@ module sys_unit #(
                 if (pe_w && (cpl_q != 2'd0)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   cr0_q[3]    <= 1'b0; // CR0.TS is part of the UC context key (uc_ctx)
@@ -1219,13 +1216,11 @@ module sys_unit #(
                 if (pe_w && (cpl_q != 2'd0)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else if ((aux_sel_q == 3'd0) && v1_q[31] && !v1_q[0]) begin
                   // PG=1 with PE=0 -> #GP(0)
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   case (aux_sel_q)
@@ -1242,7 +1237,6 @@ module sys_unit #(
                 if (pe_w && (cpl_q != 2'd0)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   wb_gpr_we  <= 1'b1;
@@ -1263,7 +1257,6 @@ module sys_unit #(
                 if (pe_w && (cpl_q != 2'd0)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   dr_q[aux_sel_q] <= v1_q;
@@ -1274,7 +1267,6 @@ module sys_unit #(
                 if (pe_w && (cpl_q != 2'd0)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   wb_gpr_we   <= 1'b1;
@@ -1296,7 +1288,6 @@ module sys_unit #(
                 if (pe_w && cr4_q[2] && (cpl_q != 2'd0)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   seq_step_q <= 5'd0;
@@ -1309,7 +1300,6 @@ module sys_unit #(
                 if (pe_w && (cpl_q != 2'd0)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   cr0_q[3:0]  <= {v1_q[3:1], cr0_q[0] | v1_q[0]}; // LMSW cannot clear PE
@@ -1330,7 +1320,6 @@ module sys_unit #(
                     if (seg_chk_fault_q) begin
                       vec_num_q <= {3'd0, (mseg_q == SEG_SS) ? EXC_SS : EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                       in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                      last_fvec_q <= (mseg_q == SEG_SS) ? EXC_SS : EXC_GP; last_ferr_q <= 16'd0;
                       st_q <= S_VEC_START;
                     end else begin
                       m_wr_q <= 1'b1; m_addr_q <= seg_q[mseg_q].base + ea; m_wdata_q <= {16'd0, cr0_q[15:0]};
@@ -1350,7 +1339,6 @@ module sys_unit #(
                 if (pe_w && (cpl_q != 2'd0)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   logic [31:0] ea;
@@ -1362,7 +1350,6 @@ module sys_unit #(
                     if (seg_chk_fault_q) begin
                       vec_num_q <= {3'd0, (mseg_q == SEG_SS) ? EXC_SS : EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                       in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                      last_fvec_q <= (mseg_q == SEG_SS) ? EXC_SS : EXC_GP; last_ferr_q <= 16'd0;
                       st_q <= S_VEC_START;
                     end else begin
                       m_wr_q <= 1'b0; m_addr_q <= seg_q[mseg_q].base + ea; m_size_q <= 3'd2;
@@ -1383,12 +1370,11 @@ module sys_unit #(
                   if (seg_chk_fault_q) begin
                     vec_num_q <= {3'd0, (mseg_q == SEG_SS) ? EXC_SS : EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                     in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                    last_fvec_q <= (mseg_q == SEG_SS) ? EXC_SS : EXC_GP; last_ferr_q <= 16'd0;
                     st_q <= S_VEC_START;
                   end else begin
                     m_wr_q <= 1'b1; m_addr_q <= seg_q[mseg_q].base + ea; m_size_q <= 3'd2;
                     m_wdata_q <= {16'd0, (op_q == SYS_SGDT_LIM) ? gdtr_lim_q : idtr_lim_q};
-                    mem_ret_q <= S_SGDT_HI; st_q <= S_MEM_GO;
+                    mem_ret_q <= S_SGDT_HI; st_q <= S_MEM_SPAN;
                   end
                 end
               end
@@ -1398,7 +1384,6 @@ module sys_unit #(
                 if (!pe_w || vm_w) begin
                   vec_num_q <= {3'd0, EXC_UD}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_UD; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   logic [15:0] sv;
@@ -1413,7 +1398,6 @@ module sys_unit #(
                       if (seg_chk_fault_q) begin
                         vec_num_q <= {3'd0, (mseg_q == SEG_SS) ? EXC_SS : EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                         in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                        last_fvec_q <= (mseg_q == SEG_SS) ? EXC_SS : EXC_GP; last_ferr_q <= 16'd0;
                         st_q <= S_VEC_START;
                       end else begin
                         m_wr_q <= 1'b1; m_addr_q <= seg_q[mseg_q].base + ea; m_wdata_q <= {16'd0, sv};
@@ -1434,12 +1418,10 @@ module sys_unit #(
                 if (!pe_w || vm_w) begin
                   vec_num_q <= {3'd0, EXC_UD}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_UD; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else if (cpl_q != 2'd0) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else if ((op_q == SYS_LLDT) && (v1_q[15:2] == 14'd0)) begin
                   ldtr_q <= '{sel: v1_q[15:0], base: 32'd0, limit_raw: 20'd0, flags: 16'd0};
@@ -1448,7 +1430,6 @@ module sys_unit #(
                   // LTR null or TI=1 (LDT) -> #GP(sel & ~3)
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= v1_q[15:0] & 16'hFFFC; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= v1_q[15:0] & 16'hFFFC;
                   st_q <= S_VEC_START;
                 end else begin
                   d_sel_q     <= v1_q[15:0];
@@ -1465,7 +1446,6 @@ module sys_unit #(
                 if (!pe_w || vm_w) begin
                   vec_num_q <= {3'd0, EXC_UD}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_UD; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else if (v1_q[15:2] == 14'd0) begin
                   // Null selector -> ZF=0, no fault
@@ -1499,7 +1479,6 @@ module sys_unit #(
                 if (!pe_w || vm_w) begin
                   vec_num_q <= {3'd0, EXC_UD}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_UD; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else if (is_mem_q) begin
                   logic [31:0] ea;
@@ -1511,7 +1490,6 @@ module sys_unit #(
                     if (seg_chk_fault_q) begin
                       vec_num_q <= {3'd0, (mseg_q == SEG_SS) ? EXC_SS : EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                       in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                      last_fvec_q <= (mseg_q == SEG_SS) ? EXC_SS : EXC_GP; last_ferr_q <= 16'd0;
                       st_q <= S_VEC_START;
                     end else begin
                       m_wr_q <= 1'b0; m_addr_q <= seg_q[mseg_q].base + ea; m_size_q <= 3'd2;
@@ -1547,7 +1525,6 @@ module sys_unit #(
                     if (seg_chk_fault_q) begin
                       vec_num_q <= {3'd0, (mseg_q == SEG_SS) ? EXC_SS : EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                       in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                      last_fvec_q <= (mseg_q == SEG_SS) ? EXC_SS : EXC_GP; last_ferr_q <= 16'd0;
                       st_q <= S_VEC_START;
                     end else begin
                       m_wr_q <= 1'b1; m_addr_q <= seg_q[mseg_q].base + ea; m_wdata_q <= {16'd0, sv};
@@ -1588,7 +1565,6 @@ module sys_unit #(
                 if (aux_sel_q == SEG_CS) begin
                   vec_num_q <= {3'd0, EXC_UD}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_UD; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else if (!pe_w || vm_w) begin
                   // Real / V86 Mode: update selector & base = sel<<4 (preserve RM limit/flags)
@@ -1607,7 +1583,6 @@ module sys_unit #(
                     // Null selector into SS -> #GP(0)
                     vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                     in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                    last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                     st_q <= S_VEC_START;
                   end else begin
                     sw_we[aux_sel_q] = 1'b1; sw_sel = sel;
@@ -1663,7 +1638,6 @@ module sys_unit #(
                 end else if (v2_q[15:2] == 14'd0) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   d_sel_q     <= v2_q[15:0];
@@ -1681,7 +1655,6 @@ module sys_unit #(
                 if ((op_q == SYS_IRET) && vm_w && (iopl_w < 2'd3)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   stk_seg_q  <= seg_q[SEG_SS];
@@ -1713,7 +1686,6 @@ module sys_unit #(
                   // V86 with IOPL < 3: #GP(0) for INT imm8 (CD ib), not for INT3 (CC, imm[15]=1) and INTO
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   is_sw_int_q <= !(imm_q[15] && !imm16_q[1]);   // INT1 (F1): not for the DPL of the gate and the bit EXT, as a trap of the hardware
@@ -1735,7 +1707,6 @@ module sys_unit #(
                 if ((idx_s < lo_s) || (idx_s > hi_s)) begin
                   vec_num_q <= {3'd0, EXC_BR}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_BR; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   st_q <= S_FINISH;
@@ -1747,7 +1718,6 @@ module sys_unit #(
                 if (pe_w && (cpl_q != 2'd0)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else if (sys_mode) begin
                   hlt_sleep_q <= 1'b1;
@@ -1765,7 +1735,6 @@ module sys_unit #(
                   if (!tr_q.flags[8] || !tr_q.flags[15] || (seg_byte_limit(tr_q) < 32'h67)) begin
                     vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                     in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                    last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                     st_q <= S_VEC_START;
                   end else begin
                     // Read 16-bit iomap_base at tr.base + 0x66
@@ -1785,7 +1754,6 @@ module sys_unit #(
                 if (cr0_q[3] && cr0_q[1]) begin // TS && MP -> #NM
                   vec_num_q <= {3'd0, EXC_NM}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_NM; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   st_q <= S_FINISH;
@@ -1805,7 +1773,6 @@ module sys_unit #(
                 if ((op_q inside {SYS_INVD, SYS_WBINVD, SYS_INVLPG}) && pe_w && (cpl_q != 2'd0)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   if (op_q == SYS_INVLPG) begin
@@ -1822,7 +1789,6 @@ module sys_unit #(
                 if (cr0_q[3] || cr0_q[2]) begin
                   vec_num_q <= {3'd0, EXC_NM}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_NM; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   seq_step_q <= (op_q == SYS_MMX_CPY) ? 5'd13 : 5'd0;
@@ -1836,7 +1802,6 @@ module sys_unit #(
                 if (imm16_q[7:0] == 8'd0) begin
                   vec_num_q <= {3'd0, EXC_DE}; vec_err_q <= 16'd0; push_err_q <= 1'b0;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_DE; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   aam_q_q   <= 8'd0;
@@ -1852,7 +1817,6 @@ module sys_unit #(
                 if (pe_w && (cpl_q != 2'd0)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   seq_step_q <= 5'd0;
@@ -1864,7 +1828,6 @@ module sys_unit #(
                 if (pe_w && (cpl_q != 2'd0)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   if (arch_gpr[1] == 32'h0000_0010)
@@ -1884,7 +1847,6 @@ module sys_unit #(
                   if (seg_chk_fault_q) begin
                     vec_num_q <= {3'd0, (mseg_q == SEG_SS) ? EXC_SS : EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                     in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                    last_fvec_q <= (mseg_q == SEG_SS) ? EXC_SS : EXC_GP; last_ferr_q <= 16'd0;
                     st_q <= S_VEC_START;
                   end else begin
                     m_wr_q <= 1'b0; m_addr_q <= seg_q[mseg_q].base + ea; m_size_q <= 3'd4;
@@ -1913,6 +1875,13 @@ module sys_unit #(
           // ==================================================================
           // Memory Access (1, 2 or 4 bytes, 8 for pairs; any alignment, paging)
           // ==================================================================
+          S_MEM_SPAN: begin
+            logic [6:0] last;                                                    // the last byte of the operand
+            last   = (op_q == SYS_FBSTP) ? 7'd9 : (op_q == SYS_FSTENV) ? (op32_q ? 7'd27 : 7'd13) : (op_q == SYS_FSAVE) ? (op32_q ? 7'd107 : 7'd93) : 7'd5;
+            span_q <= pg_w && (({1'b0, m_addr_q[11:0]} + {6'd0, last}) > 13'd4095);
+            st_q   <= S_MEM_GO;
+          end
+
           S_MEM_GO: begin
             seg_chk_done_q <= 1'b0;
             if (seg_chk_done_q && seg_chk_fault_q) begin
@@ -1920,9 +1889,8 @@ module sys_unit #(
               m_supv_q  <= 1'b0;
               vec_num_q <= {3'd0, EXC_SS}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_SS; last_ferr_q <= 16'd0;
               st_q <= S_VEC_START;
-            end else if (pg_w && tl_hit && !(m_wr_q && m_xpage_c)) begin
+            end else if (pg_w && tl_hit && !(m_wr_q && m_xpage_c) && !span_q) begin
               m_lo_paddr_q <= {tl_pfn_c, m_addr_q[11:0]};
               mem_req      <= 1'b1;
               mem_wr       <= m_wr_q;
@@ -1948,6 +1916,7 @@ module sys_unit #(
 
           S_MEM_TR: begin
             if (mmu_sys_fault) begin
+              span_q      <= 1'b0;
               mmu_sys_req <= 1'b0;
               m_supv_q    <= 1'b0;
               cr2_q       <= mmu_sys_pf_cr2;
@@ -1956,11 +1925,7 @@ module sys_unit #(
               push_err_q  <= 1'b1;
               save_eip_q  <= pc_q;
               in_fault_q  <= 1'b1;
-              if (!last_faulted_q) begin
-                last_faulted_q <= 1'b1;
-                last_fvec_q    <= EXC_PF;
-                last_ferr_q    <= mmu_sys_pf_err;
-              end
+              last_faulted_q <= 1'b1;
               st_q        <= S_VEC_START;
             end else if (mmu_sys_ack) begin
               logic [1:0] tl_i;
@@ -1973,10 +1938,10 @@ module sys_unit #(
               if (!(|tl_same)) tl_rr_q <= tl_rr_q + 2'd1;
               mmu_sys_req  <= 1'b0;
               m_lo_paddr_q <= mmu_sys_paddr;
-              if (m_wr_q && m_cross_c && (m_addr_q[11:2] == 10'h3FF)) begin
+              if (span_q || (m_wr_q && m_xpage_c)) begin
                 // A write across two pages: look at the second page before the first one is changed
                 mmu_sys_req   <= 1'b1;
-                mmu_sys_vaddr <= {m_addr_q[31:2] + 30'd1, 2'b00};
+                mmu_sys_vaddr <= {m_addr_q[31:12] + 20'd1, 12'd0};
                 mmu_sys_wr    <= 1'b1;
                 mmu_sys_user  <= !m_supv_q && (cpl_q == 2'd3);
                 st_q          <= S_MEM_HI_PRETR;
@@ -1992,6 +1957,7 @@ module sys_unit #(
           end
 
           S_MEM_HI_PRETR: begin
+            if (mmu_sys_fault || mmu_sys_ack) span_q <= 1'b0;
             if (mmu_sys_fault) begin
               mmu_sys_req <= 1'b0;
               m_supv_q    <= 1'b0;
@@ -2001,11 +1967,7 @@ module sys_unit #(
               push_err_q  <= 1'b1;
               save_eip_q  <= pc_q;
               in_fault_q  <= 1'b1;
-              if (!last_faulted_q) begin
-                last_faulted_q <= 1'b1;
-                last_fvec_q    <= EXC_PF;
-                last_ferr_q    <= mmu_sys_pf_err;
-              end
+              last_faulted_q <= 1'b1;
               st_q        <= S_VEC_START;
             end else if (mmu_sys_ack) begin
               mmu_sys_req  <= 1'b0;
@@ -2088,11 +2050,7 @@ module sys_unit #(
               push_err_q  <= 1'b1;
               save_eip_q  <= pc_q;
               in_fault_q  <= 1'b1;
-              if (!last_faulted_q) begin
-                last_faulted_q <= 1'b1;
-                last_fvec_q    <= EXC_PF;
-                last_ferr_q    <= mmu_sys_pf_err;
-              end
+              last_faulted_q <= 1'b1;
               st_q        <= S_VEC_START;
             end else if (mmu_sys_ack) begin
               mmu_sys_req <= 1'b0;
@@ -2144,7 +2102,6 @@ module sys_unit #(
                               : ((d_sel_q & 16'hFFFC) | {15'd0, d_ext_bit_q});
               vec_num_q <= {3'd0, d_flt_vec_q}; vec_err_q <= ec; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= d_flt_vec_q; last_ferr_q <= ec;
               st_q <= S_VEC_START;
             end else begin
               d_addr_q  <= tbase + idx_b;
@@ -2251,7 +2208,6 @@ module sys_unit #(
               if (aux_sel_q == SEG_SS) begin
                 vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                 in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                 st_q <= S_VEC_START;
               end else begin
                 sw_we[aux_sel_q] = 1'b1; sw_sel = sel;
@@ -2288,12 +2244,10 @@ module sys_unit #(
               if ((rpl != cpl_q) || !s_bit || tp[3] || !tp[1] || (dpl != cpl_q)) begin
                 vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= err_s; push_err_q <= 1'b1;
                 in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_GP; last_ferr_q <= err_s;
                 st_q <= S_VEC_START;
               end else if (!p_bit) begin
                 vec_num_q <= {3'd0, EXC_SS}; vec_err_q <= err_s; push_err_q <= 1'b1;
                 in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_SS; last_ferr_q <= err_s;
                 st_q <= S_VEC_START;
               end else begin
                 cand_ss_q <= unpack_desc(d_sel_q, d_lo_q, hi | 32'h0000_0100);
@@ -2305,12 +2259,10 @@ module sys_unit #(
                   ((!tp[3] || !tp[2]) && ((cpl_q > dpl) || (rpl > dpl)))) begin
                 vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= err_s; push_err_q <= 1'b1;
                 in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_GP; last_ferr_q <= err_s;
                 st_q <= S_VEC_START;
               end else if (!p_bit) begin
                 vec_num_q <= {3'd0, EXC_NP}; vec_err_q <= err_s; push_err_q <= 1'b1;
                 in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_NP; last_ferr_q <= err_s;
                 st_q <= S_VEC_START;
               end else begin
                 cand_ss_q <= unpack_desc(d_sel_q, d_lo_q, hi | 32'h0000_0100);
@@ -2401,12 +2353,10 @@ module sys_unit #(
             if (hi[12] || (hi[11:8] != 4'd2)) begin
               vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_GP; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else if (!hi[15]) begin
               vec_num_q <= {3'd0, EXC_NP}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_NP; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else begin
               ldtr_q <= unpack_desc(d_sel_q, d_lo_q, hi);
@@ -2423,12 +2373,10 @@ module sys_unit #(
             if (hi[12] || !((hi[11:8] == 4'd1) || (hi[11:8] == 4'd9))) begin
               vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_GP; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else if (!hi[15]) begin
               vec_num_q <= {3'd0, EXC_NP}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_NP; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else begin
               // Mark the TSS busy in the GDT (bit 9: type 1 -> 3, 9 -> 11) and load TR
@@ -2622,7 +2570,6 @@ module sys_unit #(
                   if (seg_chk_fault_q) begin
                     vec_num_q <= {3'd0, EXC_SS}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                     in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                    last_fvec_q <= EXC_SS; last_ferr_q <= 16'd0;
                     st_q <= S_VEC_START;
                   end else begin
                     new_esp_q <= nbp;
@@ -2718,19 +2665,16 @@ module sys_unit #(
               if (!priv_ok) begin
                 vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= err_s; push_err_q <= 1'b1;
                 in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_GP; last_ferr_q <= err_s;
                 st_q <= S_VEC_START;
               end else if (!p_bit) begin
                 vec_num_q <= {3'd0, EXC_NP}; vec_err_q <= err_s; push_err_q <= 1'b1;
                 in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_NP; last_ferr_q <= err_s;
                 st_q <= S_VEC_START;
               end else begin
                 cs_d = unpack_desc({d_sel_q[15:2], cpl_q}, d_lo_q, hi | 32'h0000_0100);
                 if (tgt_eip_q > seg_byte_limit(cs_d)) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   cand_cs_q    <= cs_d;
@@ -2753,12 +2697,10 @@ module sys_unit #(
               if ((cpl_q > dpl) || (rpl > dpl)) begin
                 vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= err_s; push_err_q <= 1'b1;
                 in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_GP; last_ferr_q <= err_s;
                 st_q <= S_VEC_START;
               end else if (!p_bit) begin
                 vec_num_q <= {3'd0, EXC_NP}; vec_err_q <= err_s; push_err_q <= 1'b1;
                 in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_NP; last_ferr_q <= err_s;
                 st_q <= S_VEC_START;
               end else begin
                 gate_is32_q  <= (tp == 4'd12);
@@ -2768,7 +2710,6 @@ module sys_unit #(
                 if (d_lo_q[31:18] == 14'd0) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   d_sel_q     <= d_lo_q[31:16];
@@ -2782,7 +2723,6 @@ module sys_unit #(
             end else begin
               vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_GP; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end
           end
@@ -2805,12 +2745,10 @@ module sys_unit #(
             if (!s_bit || !tp[3] || (dpl > cpl_q) || (!is_far_call_q && !tp[2] && (dpl != cpl_q))) begin
               vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_GP; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else if (!p_bit) begin
               vec_num_q <= {3'd0, EXC_NP}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_NP; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else begin
               do_xpriv   = is_far_call_q && !tp[2] && (dpl < cpl_q);
@@ -2819,7 +2757,6 @@ module sys_unit #(
               if (tgt_eip_q > seg_byte_limit(cs_d)) begin
                 vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                 in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                 st_q <= S_VEC_START;
               end else begin
                 cand_cs_q    <= cs_d;
@@ -2837,7 +2774,6 @@ module sys_unit #(
                   if (!tr_q.flags[8] || ((ss_off + 32'd1) > seg_byte_limit(tr_q))) begin
                     vec_num_q <= {3'd0, EXC_TS}; vec_err_q <= tr_q.sel & 16'hFFFC; push_err_q <= 1'b1;
                     in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                    last_fvec_q <= EXC_TS; last_ferr_q <= tr_q.sel & 16'hFFFC;
                     st_q <= S_VEC_START;
                   end else begin
                     tss_esp_addr_q <= tr_q.base + esp_off;
@@ -2887,7 +2823,6 @@ module sys_unit #(
             if (m_rdata_q[15:2] == 14'd0) begin
               vec_num_q <= {3'd0, EXC_TS}; vec_err_q <= {15'd0, vec_ext_q}; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_TS; last_ferr_q <= {15'd0, vec_ext_q};
               st_q <= S_VEC_START;
             end else begin
               d_sel_q     <= m_rdata_q[15:0];
@@ -2916,12 +2851,10 @@ module sys_unit #(
             if ((rpl != new_cpl_q) || !s_bit || tp[3] || !tp[1] || (dpl != new_cpl_q)) begin
               vec_num_q <= {3'd0, EXC_TS}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_TS; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else if (!p_bit) begin
               vec_num_q <= {3'd0, EXC_SS}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_SS; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else begin
               cand_ss_q   <= unpack_desc(d_sel_q, d_lo_q, hi | 32'h0000_0100);
@@ -2965,7 +2898,6 @@ module sys_unit #(
                   if (seg_chk_fault_q) begin
                     vec_num_q <= {3'd0, EXC_SS}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                     in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                    last_fvec_q <= EXC_SS; last_ferr_q <= 16'd0;
                     st_q <= S_VEC_START;
                   end else begin
                     m_wr_q <= 1'b0; m_addr_q <= seg_q[SEG_SS].base + old_eff;
@@ -3074,7 +3006,6 @@ module sys_unit #(
                   end else if (m_rdata_q[15:2] == 14'd0) begin
                     vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                     in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                    last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                     st_q <= S_VEC_START;
                   end else begin
                     d_sel_q <= m_rdata_q[15:0]; d_flt_vec_q <= EXC_GP; d_ext_bit_q <= 1'b0; d_is_idt_q <= 1'b0;
@@ -3110,7 +3041,6 @@ module sys_unit #(
                   if (tgt_cs_sel_q[15:2] == 14'd0) begin
                     vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                     in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                    last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                     st_q <= S_VEC_START;
                   end else begin
                     d_sel_q <= tgt_cs_sel_q; d_flt_vec_q <= EXC_GP; d_ext_bit_q <= 1'b0; d_is_idt_q <= 1'b0;
@@ -3131,7 +3061,6 @@ module sys_unit #(
                 end else if (m_rdata_q[15:2] == 14'd0) begin
                   vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else begin
                   d_sel_q <= m_rdata_q[15:0]; d_flt_vec_q <= EXC_GP; d_ext_bit_q <= 1'b0; d_is_idt_q <= 1'b0;
@@ -3190,19 +3119,16 @@ module sys_unit #(
             if (!s_bit || !tp[3] || !priv_ok) begin
               vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_GP; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else if (!p_bit) begin
               vec_num_q <= {3'd0, EXC_NP}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_NP; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else begin
               cs_d = unpack_desc(d_sel_q, d_lo_q, hi | 32'h0000_0100);
               if (tgt_eip_q > seg_byte_limit(cs_d)) begin
                 vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                 in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                 st_q <= S_VEC_START;
               end else begin
                 cand_cs_q <= cs_d;
@@ -3242,12 +3168,10 @@ module sys_unit #(
             if ((rpl != new_cpl_q) || !s_bit || tp[3] || !tp[1] || (dpl != new_cpl_q)) begin
               vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_GP; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else if (!p_bit) begin
               vec_num_q <= {3'd0, EXC_SS}; vec_err_q <= err_s; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_SS; last_ferr_q <= err_s;
               st_q <= S_VEC_START;
             end else begin
               ss_d         = unpack_desc(d_sel_q, d_lo_q, hi | 32'h0000_0100);
@@ -3324,6 +3248,7 @@ module sys_unit #(
               // whose gate has DPL 0 would be refused for a program of ring 3 and end in #DF
               is_sw_int_q <= 1'b0;
               save_eip_q  <= pc_q; // address of the faulting instruction
+              last_fvec_q <= vec_num_q[4:0]; last_ferr_q <= vec_err_q;          // the record for the debug port: always the exception that is being delivered
               if (fault_cnt_q == 2'd2) begin
                 // Triple fault: halt
                 fin_halt_q <= 1'b1;
@@ -3331,12 +3256,11 @@ module sys_unit #(
               end else if (fault_cnt_q == 2'd1 && ((first_kind_q == 2'd1 && this_kind == 2'd1) || (first_kind_q == 2'd2 && this_kind != 2'd0))) begin
                 // Double fault (#DF, vector 8, err=0)
                 fault_cnt_q <= 2'd2;
-                vec_num_q   <= 8'd8;
-                vec_err_q   <= 16'd0;
+                vec_num_q   <= 8'd8;    last_fvec_q <= EXC_DF;
+                vec_err_q   <= 16'd0;   last_ferr_q <= 16'd0;
                 push_err_q  <= 1'b1;
                 d_is_idt_q  <= 1'b1;
                 d_flt_vec_q <= EXC_DF;
-                last_fvec_q <= EXC_DF; last_ferr_q <= 16'd0;          // (only a record for the debug port: the exception that is being delivered, not the first one)
                 d_ext_bit_q <= 1'b1;
                 desc_ret_q  <= S_VEC_IDT_CHK;
                 st_q        <= S_DESC_LO;
@@ -3353,7 +3277,6 @@ module sys_unit #(
                   ivt_off = {22'd0, vec_num_q, 2'b00};
                   if ((ivt_off + 32'd3) > {16'd0, idtr_lim_q}) begin       // #GP (then #DF, then the stop above)
                     vec_num_q   <= {3'd0, EXC_GP}; vec_err_q <= {5'd0, vec_num_q, 3'b010};
-                    last_fvec_q <= EXC_GP; last_ferr_q <= {5'd0, vec_num_q, 3'b010};
                   end else begin
                     m_wr_q <= 1'b0; m_addr_q <= idtr_base_q + ivt_off; m_size_q <= 3'd4;
                     mem_ret_q <= S_VEC_RM_LO; st_q <= S_MEM_GO;
@@ -3373,7 +3296,6 @@ module sys_unit #(
               if ((ivt_off + 32'd3) > {16'd0, idtr_lim_q}) begin
                 vec_num_q   <= {3'd0, EXC_GP}; vec_err_q <= {5'd0, vec_num_q, 3'b010};
                 in_fault_q  <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_GP; last_ferr_q <= {5'd0, vec_num_q, 3'b010};
               end else begin
                 m_wr_q <= 1'b0; m_addr_q <= idtr_base_q + ivt_off; m_size_q <= 3'd4;
                 mem_ret_q <= S_VEC_RM_LO; st_q <= S_MEM_GO;
@@ -3418,18 +3340,15 @@ module sys_unit #(
             if (s_bit || !(tp inside {4'd6, 4'd7, 4'd14, 4'd15})) begin
               vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= ec; push_err_q <= 1'b1;
               is_sw_int_q <= 1'b0; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_GP; last_ferr_q <= ec;
               st_q <= S_VEC_START;
             end else if (is_sw_int_q && (cpl_q > dpl)) begin
               // Software INT/INT3/INTO DPL violation -> #GP(vec*8 + 2)
               vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= {5'd0, vec_num_q, 3'b010}; push_err_q <= 1'b1;
               is_sw_int_q <= 1'b0; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_GP; last_ferr_q <= {5'd0, vec_num_q, 3'b010};
               st_q <= S_VEC_START;
             end else if (!p_bit) begin
               vec_num_q <= {3'd0, EXC_NP}; vec_err_q <= ec; push_err_q <= 1'b1;
               is_sw_int_q <= 1'b0; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_NP; last_ferr_q <= ec;
               st_q <= S_VEC_START;
             end else begin
               gate_is32_q   <= tp[3];       // 14,15 = 32-bit; 6,7 = 16-bit
@@ -3439,7 +3358,6 @@ module sys_unit #(
               if (d_lo_q[31:18] == 14'd0) begin
                 vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= {15'd0, (vec_ext_q || !is_sw_int_q)}; push_err_q <= 1'b1;
                 is_sw_int_q <= 1'b0; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_GP; last_ferr_q <= {15'd0, (vec_ext_q || !is_sw_int_q)};
                 st_q <= S_VEC_START;
               end else begin
                 d_is_idt_q  <= 1'b0;
@@ -3469,12 +3387,10 @@ module sys_unit #(
             if (!s_bit || !tp[3] || (dpl > cpl_q) || (vm_w && ((dpl != 2'd0) || tp[2]))) begin
               vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= ec; push_err_q <= 1'b1;
               is_sw_int_q <= 1'b0; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_GP; last_ferr_q <= ec;
               st_q <= S_VEC_START;
             end else if (!p_bit) begin
               vec_num_q <= {3'd0, EXC_NP}; vec_err_q <= ec; push_err_q <= 1'b1;
               is_sw_int_q <= 1'b0; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_NP; last_ferr_q <= ec;
               st_q <= S_VEC_START;
             end else begin
               do_xpriv   = !tp[2] && (dpl < cpl_q);
@@ -3483,7 +3399,6 @@ module sys_unit #(
               if (tgt_eip_q > seg_byte_limit(cs_d)) begin
                 vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                 is_sw_int_q <= 1'b0; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
                 st_q <= S_VEC_START;
               end else begin
                 cand_cs_q    <= cs_d;
@@ -3499,7 +3414,6 @@ module sys_unit #(
                   if (!tr_q.flags[8] || ((ss_off + 32'd1) > seg_byte_limit(tr_q))) begin
                     vec_num_q <= {3'd0, EXC_TS}; vec_err_q <= tr_q.sel & 16'hFFFC; push_err_q <= 1'b1;
                     is_sw_int_q <= 1'b0; in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                    last_fvec_q <= EXC_TS; last_ferr_q <= tr_q.sel & 16'hFFFC;
                     st_q <= S_VEC_START;
                   end else begin
                     tss_esp_addr_q <= tr_q.base + esp_off;
@@ -3529,7 +3443,6 @@ module sys_unit #(
             if ((byte_off + 32'd1) > seg_byte_limit(tr_q)) begin
               vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
               st_q <= S_VEC_START;
             end else begin
               m_wr_q <= 1'b0; m_addr_q <= tr_q.base + byte_off; m_size_q <= 3'd2;
@@ -3545,7 +3458,6 @@ module sys_unit #(
             if ((bits_sh & mask_p) != 16'd0) begin
               vec_num_q <= {3'd0, EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
               in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-              last_fvec_q <= EXC_GP; last_ferr_q <= 16'd0;
               st_q <= S_VEC_START;
             end else if (op_q == SYS_IO_CHK) begin
               st_q <= S_FINISH;
@@ -3743,13 +3655,12 @@ module sys_unit #(
                 if (seg_chk_fault_q) begin
                   vec_num_q <= {3'd0, (mseg_q == SEG_SS) ? EXC_SS : EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                   in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                  last_fvec_q <= (mseg_q == SEG_SS) ? EXC_SS : EXC_GP; last_ferr_q <= 16'd0;
                   st_q <= S_VEC_START;
                 end else if (is_st) begin
                   m_wr_q <= 1'b1; m_addr_q <= seg_q[mseg_q].base + ea; m_size_q <= step_sz[2:0];
                   m_wdata_q <= {16'hFFFF, arch_fpcw};
                   freg_idx_q <= 3'd0; bcnt_q <= 7'd0;
-                  seq_step_q <= 5'd1; mem_ret_q <= S_FTAG; st_q <= S_MEM_GO;
+                  seq_step_q <= 5'd1; mem_ret_q <= S_FTAG; st_q <= S_MEM_SPAN;
                 end else begin
                   m_wr_q <= 1'b0; m_addr_q <= seg_q[mseg_q].base + ea; m_size_q <= step_sz[2:0];
                   seq_step_q <= 5'd1; mem_ret_q <= S_FENV_SEQ; st_q <= S_MEM_GO;
@@ -3946,7 +3857,6 @@ module sys_unit #(
                   if (seg_chk_fault_q) begin
                     vec_num_q <= {3'd0, (mseg_q == SEG_SS) ? EXC_SS : EXC_GP}; vec_err_q <= 16'd0; push_err_q <= 1'b1;
                     in_fault_q <= 1'b1; last_faulted_q <= 1'b1;
-                    last_fvec_q <= (mseg_q == SEG_SS) ? EXC_SS : EXC_GP; last_ferr_q <= 16'd0;
                     st_q <= S_VEC_START;
                   end else if (op_q == SYS_FBSTP) begin
                     // Integer part = significand >> (16446 - exponent); at least 2^60 is more than 18 digits
@@ -4004,7 +3914,7 @@ module sys_unit #(
                                                      {16'd0, binv_q ? 16'hFFFF : {bsgn_q, 7'd0, bcd_q[71:64]}};
                 seq_step_q <= seq_step_q + 5'd1;
                 mem_ret_q  <= S_FBCD;
-                st_q       <= S_MEM_GO;
+                st_q       <= (seq_step_q == 5'd3) ? S_MEM_SPAN : S_MEM_GO;
               end
               5'd6: begin // FBSTP: pop
                 wb_fp_st_we <= 1'b1;

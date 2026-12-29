@@ -4473,7 +4473,7 @@
   "edits": [
    [
     "rtl/sys_unit.sv",
-    "                in_fault_q  <= 1'b1; last_faulted_q <= 1'b1;\n                last_fvec_q <= EXC_GP; last_ferr_q <= {5'd0, vec_num_q, 3'b010};\n",
+    "                in_fault_q  <= 1'b1; last_faulted_q <= 1'b1;\n",
     "                fin_halt_q <= 1'b1; st_q <= S_FINISH;\n"
    ]
   ]
@@ -4690,8 +4690,8 @@
   "edits": [
    [
     "rtl/sys_unit.sv",
-    "last_fvec_q <= EXC_DF; last_ferr_q <= 16'd0;",
-    ""
+    "                vec_num_q   <= 8'd8;    last_fvec_q <= EXC_DF;\n                vec_err_q   <= 16'd0;   last_ferr_q <= 16'd0;\n",
+    "                vec_num_q   <= 8'd8;\n                vec_err_q   <= 16'd0;\n"
    ]
   ]
  },
@@ -4810,14 +4810,14 @@
   "edits": [
    [
     "tools/lab/voodoo/vdprep.py",
-    "        m, w = B.get(k, (l, v)); a, b",
-    "        if k in B: continue\n        m, w = B.get(k, (l, v)); a, b"
+    "        w = B.get(k, (l, v))[1]; a = find(old, w)",
+    "        if k in B: continue\n        w = B.get(k, (l, v))[1]; a = find(old, w)"
    ]
   ]
  },
  {
   "name": "disk_driver_with_other_contents",
-  "bug": "vdprep.py: a driver file of the same name with other contents on the two disks was not reported",
+  "bug": "vdprep.py: a driver that finds other contents than before was not reported",
   "fixed": "this commit",
   "tests": [
    "disk_tools"
@@ -4825,8 +4825,8 @@
   "edits": [
    [
     "tools/lab/voodoo/vdprep.py",
-    "if a and b and a[2] != b[2]: print(",
-    "if False: print("
+    "            if f and g and f[2] == g[2]: continue",
+    "            if f and g: continue"
    ]
   ]
  },
@@ -4840,14 +4840,14 @@
   "edits": [
    [
     "tools/lab/voodoo/vdprep.py",
-    "if not same(v, w): print(",
-    "if False: print("
+    "            if f and g and f[2] == g[2]: continue",
+    "            if f and g and (f[2] == g[2] or f[1] != g[1]): continue"
    ]
   ]
  },
  {
   "name": "disk_driver_that_is_nowhere",
-  "bug": "vdprep.py: an entry of [drivers32] whose file neither disk has was taken over without a word",
+  "bug": "vdprep.py: an entry of [drivers32] whose file neither disk has was taken over",
   "fixed": "this commit",
   "tests": [
    "disk_tools"
@@ -4855,14 +4855,14 @@
   "edits": [
    [
     "tools/lab/voodoo/vdprep.py",
-    "        else: print(f'   NOT IN ORDER: ",
-    "        elif k not in B: add.append(l)\n        else: print(f'   NOT IN ORDER: "
+    "        if a and k not in B: add.append(l)",
+    "        if k not in B: add.append(l)"
    ]
   ]
  },
  {
   "name": "disk_put_in_place_without_driver",
-  "bug": "vdprep.py: a disk with an entry that has no file took the place of the earlier one, exit code 0",
+  "bug": "vdprep.py: a disk with an entry that has lost its file took the place of the earlier one, exit code 0",
   "fixed": "this commit",
   "tests": [
    "disk_tools"
@@ -4870,8 +4870,8 @@
   "edits": [
    [
     "tools/lab/voodoo/vdprep.py",
-    "bad.append(f'{m} without its file')",
-    "bad = []"
+    "    if bad: raise Bad(', '.join(bad))\n",
+    ""
    ]
   ]
  },
@@ -4885,8 +4885,8 @@
   "edits": [
    [
     "tools/lab/voodoo/vdprep.py",
-    "        merged(src, out); os.replace(t, out)",
-    "        merged(src, out); src == out or [os.remove(I + x) for x in os.listdir(I) if x.startswith(os.path.basename(out)[:-3])]; os.replace(t, out)"
+    "merged(src, out); os.replace(t, out)",
+    "merged(src, out); src == out or [os.remove(I + x) for x in os.listdir(I) if x.startswith(os.path.basename(out)[:-3])]; os.replace(t, out)"
    ]
   ]
  },
@@ -4915,7 +4915,7 @@
   "edits": [
    [
     "tools/lab/voodoo/vdprep.py",
-    "        if r.returncode: bad = bad + ['the check of the file systems did not succeed']\n",
+    "    if r.returncode: raise Bad(os.path.basename(img) + ': the check of the file systems did not succeed')\n",
     ""
    ]
   ]
@@ -4987,7 +4987,7 @@
  },
  {
   "name": "disk_with_driver_replaced",
-  "bug": "vdprep.py games_d: the disk with the driver was deleted and made from the one without it",
+  "bug": "vdprep.py: only the exact name of the disk with the driver was protected: \"GAMES_D\", a link, or a result that is the source of the next one replaced a source (external review v5, Spec 1)",
   "fixed": "this commit",
   "tests": [
    "disk_tools"
@@ -4995,8 +4995,8 @@
   "edits": [
    [
     "tools/lab/voodoo/vdprep.py",
-    "            if o == b: raise Bad(",
-    "            if False: raise Bad("
+    "                if os.path.exists(o) and os.path.samefile(s, o): raise Bad(",
+    "                if o == b: raise Bad("
    ]
   ]
  },
@@ -5285,8 +5285,859 @@
   "edits": [
    [
     "sim/regress.py",
-    "re.search(VERDICT, re.sub(r'\\b(0|no) (wrong|failed|differ\\w*|errors?)\\b', '', l)) for l in L",
-    "re.search(VERDICT, l) and ' 0 wrong' not in l for l in L"
+    "re.sub(r'\\b(0|no) (wrong|failed|differ\\w*|errors?)\\b', '', l)) for l in L if",
+    "'' if ' 0 wrong' in l else l) for l in L if"
+   ]
+  ]
+ },
+ {
+  "name": "store_of_several_parts_half_done",
+  "bug": "up to vd16: FBSTP, FNSTENV, FNSAVE, SGDT and SIDT had stored the part in the first page when the second one raised #PF (Astra v5, R1)",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "span_q <= pg_w && (({1'b0, m_addr_q[11:0]} + {6'd0, last}) > 13'd4095);",
+    "span_q <= 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "store_of_several_parts_length_of_the_16_bit_form",
+  "bug": "planted: the operand of a 16-bit FNSAVE ends a page too early in the check",
+  "fixed": "",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "(op32_q ? 7'd107 : 7'd93)",
+    "(op32_q ? 7'd107 : 7'd27)"
+   ]
+  ]
+ },
+ {
+  "name": "page_fault_at_the_gate_not_recorded",
+  "bug": "up to vd16: the debug port named the first exception when the gate of its handler was on an absent page and #PF was delivered (Astra v5)",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "              last_fvec_q <= vec_num_q[4:0]; last_ferr_q <= vec_err_q;",
+    "              if (fault_cnt_q == 2'd0) begin last_fvec_q <= vec_num_q[4:0]; last_ferr_q <= vec_err_q; end"
+   ]
+  ]
+ },
+ {
+  "name": "rep_history_table_not_trained",
+  "bug": "planted, only slower: the second table for the number of iterations of REP learns nothing; copying rows takes 19 % longer, and no test had a number for it (Astra v5)",
+  "fixed": "",
+  "tests": [
+   "probes"
+  ],
+  "edits": [
+   [
+    "rtl/fetch_decode.sv",
+    "ru_v_q   <= rep_train_v && !rst;",
+    "ru_v_q   <= rep_train_v && !rst && 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "usual_lines_count_as_a_verdict",
+  "bug": "to 7611cb0: a script that crashed behind \"361 different, all read back\" had found a planted defect (Astra v5: 12 of 213 outputs)",
+  "fixed": "this commit",
+  "tests": [
+   "regress_runner"
+  ],
+  "edits": [
+   [
+    "sim/regress.py",
+    "    U = {plain(l) for l in usual.split('\\n')};",
+    "    U = set();"
+   ]
+  ]
+ },
+ {
+  "name": "probe_without_a_number_to_compare_with",
+  "bug": "to 7611cb0: a new speed probe that was not in the baseline was measured and never compared (Astra v5)",
+  "fixed": "this commit",
+  "tests": [
+   "regress_runner"
+  ],
+  "edits": [
+   [
+    "sim/run_perf_suite.py",
+    "nobody would notice if it became slower (--save)\"); all_pass = False; continue",
+    "nobody would notice if it became slower (--save)\"); continue"
+   ]
+  ]
+ },
+ {
+  "name": "slowdown_rounded_down_to_the_limit",
+  "bug": "to 7611cb0: 2.04 % slower was rounded to 2.0 and passed (Astra v5)",
+  "fixed": "this commit",
+  "tests": [
+   "regress_runner"
+  ],
+  "edits": [
+   [
+    "sim/run_perf_suite.py",
+    "if pct > 0: regressions.append((k, pct))",
+    "if pct > 0: regressions.append((k, round(pct, 1)))"
+   ]
+  ]
+ },
+ {
+  "name": "release_takes_the_clock_of_a_log",
+  "bug": "to 7611cb0: the frequency of a release came from the newest log: a failed try at 169 MHz changed the page of a 166.7 MHz design (Astra v5, R3)",
+  "fixed": "this commit",
+  "tests": [
+   "pins"
+  ],
+  "edits": [
+   [
+    "sim/test_pins.py",
+    "abs(int(d[2]) - f) > 0.5 or abs(mhz * 1e6 / f - 1) > 0.0005",
+    "False"
+   ]
+  ]
+ },
+ {
+  "name": "repeated_line_hides_a_pointer",
+  "bug": "to 7611cb0: the list of the pointer bits was counted, not read: one line five times passed for a pointer that was missing (Astra v5, R4)",
+  "fixed": "this commit",
+  "tests": [
+   "pins"
+  ],
+  "edits": [
+   [
+    "sim/test_pins.py",
+    "    if sorted(i for i, _, _ in G) != list(range(1, n + 1)):",
+    "    if False:"
+   ],
+   [
+    "sim/test_pins.py",
+    "    if bad or len(G) != len(want):",
+    "    if False:"
+   ]
+  ]
+ },
+ {
+  "name": "disk_same_source_twice",
+  "bug": "vdprep.py: the same source twice, under two names, was made twice",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "            if any(os.path.samefile(s, x) for x in S[:i]): raise Bad(",
+    "            if False: raise Bad("
+   ]
+  ]
+ },
+ {
+  "name": "disk_read_error_is_no_file",
+  "bug": "vdprep.py: a file that could not be read was taken for one that is not there: AUTOEXEC.BAT was written anew without its lines, exit code 0 (external review v5, Spec 2)",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "    if r.returncode and not re.fullmatch(",
+    "    if False and not re.fullmatch("
+   ]
+  ]
+ },
+ {
+  "name": "disk_damaged_source",
+  "bug": "vdprep.py: the file system of the source was not checked: in a damaged directory mtools do not find a driver that is there, and it was lost with a note",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "check(s); copy(b, t, D)",
+    "copy(b, t, D)"
+   ]
+  ]
+ },
+ {
+  "name": "disk_drivers_of_one_input_only",
+  "bug": "vdprep.py: only the entries of the other disk were looked at: a driver that the disk with the driver had on its D: was lost, one that was hidden by another version not reported (external review v5, Spec 3 and 6)",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "    for i, q in zip((b, old), Q):",
+    "    for i, q in zip((old,), Q[1:]):"
+   ]
+  ]
+ },
+ {
+  "name": "disk_order_of_lines_decides",
+  "bug": "vdprep.py: which files were copied depended on the order of the lines in SYSTEM.INI",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "        if a and a[0] == C and not find(b, w):",
+    "        if a and a[0] == C and not find(new, w):"
+   ]
+  ]
+ },
+ {
+  "name": "disk_other_partitions_as_source",
+  "bug": "vdprep.py: the partition table came from the disk with the driver, also where the other disk had one with other lengths (external review v5, Spec 7)",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "            if P[i] != P[0]: raise Bad(",
+    "            if False: raise Bad("
+   ]
+  ]
+ },
+ {
+  "name": "disk_result_not_measured",
+  "bug": "vdprep.py: partition table, boot sectors and length of the finished image were not looked at before it took the place of the earlier one (external review v5, Spec 7)",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "        whole(t); merged(src, out)",
+    "        merged(src, out)"
+   ]
+  ]
+ },
+ {
+  "name": "disk_boot_sector_unchecked",
+  "bug": "vdprep.py: a file system that is larger than its partition was accepted",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    " or not 0 < s <= k: raise Bad(",
+    ": raise Bad("
+   ]
+  ]
+ },
+ {
+  "name": "disk_empty_system_ini",
+  "bug": "vdprep.py: an empty SYSTEM.INI was used as if the disk had no drivers",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "    if not x: raise Bad(f'{os.path.basename(img)}: WINDOWS/SYSTEM.INI '",
+    "    if x is None: raise Bad(f'{os.path.basename(img)}: WINDOWS/SYSTEM.INI '"
+   ]
+  ]
+ },
+ {
+  "name": "disk_empty_game_ini",
+  "bug": "vdprep.py: an empty INI file of a game was taken for a game that is not there",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "        if t is None: continue\n",
+    "        if not t: continue\n"
+   ]
+  ]
+ },
+ {
+  "name": "disk_other_glide_setting",
+  "bug": "vdprep.py: with any other setting of the 3dfx driver in AUTOEXEC.BAT the logo was not switched off",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "b'FX_GLIDE_NO_SPLASH' not in a.upper()",
+    "b'FX_GLIDE' not in a"
+   ]
+  ]
+ },
+ {
+  "name": "picture_signature_rotate_and_add",
+  "bug": "s28 to vd16: the signature of a picture was rotate and add: what goes up or down over a plain area, and a plain area of another colour, was no change (external review v5, R7)",
+  "fixed": "this commit",
+  "tests": [
+   "measure"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_pc_top.sv",
+    "sig_q <= {sig_q[7:0], 24'd0} ^ h ^ (h << 2) ^ (h << 6) ^ (h << 7) ^ {8'd0, dot_q};",
+    "sig_q <= {sig_q[30:0], sig_q[31]} + {dot_q, 8'hB9};"
+   ]
+  ]
+ },
+ {
+  "name": "picture_signature_xor",
+  "bug": "v6.4 to s27: rotate and XOR: pictures with doubled rows were never different",
+  "fixed": "this commit",
+  "tests": [
+   "measure"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_pc_top.sv",
+    "sig_q <= {sig_q[7:0], 24'd0} ^ h ^ (h << 2) ^ (h << 6) ^ (h << 7) ^ {8'd0, dot_q};",
+    "sig_q <= {sig_q[30:0], sig_q[31]} ^ ({8'd0, dot_q} + 32'h9E37_79B9);"
+   ]
+  ]
+ },
+ {
+  "name": "picture_each_field_is_new",
+  "bug": "v6.4 to vd16: the two fields of an interlaced picture (1024x768) are different pictures: 86 new pictures a second of a desktop where nothing moves",
+  "fixed": "this commit",
+  "tests": [
+   "measure"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_pc_top.sv",
+    "whole_q <= rise && (field || !ilace);",
+    "whole_q <= rise;"
+   ]
+  ]
+ },
+ {
+  "name": "picture_dots_without_enable",
+  "bug": "planted: dots count when the enable of the dot clock is off",
+  "fixed": "this commit",
+  "tests": [
+   "measure"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_pc_top.sv",
+    "de_q <= ce && de && !rise;",
+    "de_q <= de && !rise;"
+   ]
+  ]
+ },
+ {
+  "name": "picture_enable_a_clock_too_late",
+  "bug": "planted: a registered dot is taken or not by the enable that is there one clock later: the last dot of a row is lost, and what stands there between two dots decides",
+  "fixed": "this commit",
+  "tests": [
+   "measure"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_pc_top.sv",
+    "    if (whole_q) begin sig_q <= '1; old_q <= sig_q; end\n    else if (de_q)",
+    "    if (whole_q) begin sig_q <= '1; old_q <= sig_q; end\n    else if (de_q && de)"
+   ]
+  ]
+ },
+ {
+  "name": "sample_of_two_clocks",
+  "bug": "planted: half of the counters is copied a clock before the others",
+  "fixed": "this commit",
+  "tests": [
+   "measure"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_pc_top.sv",
+    "    if (go_q) begin q <= d; n_q",
+    "    if (req_s[1] ^ seen_q) q[W/2-1:0] <= d[W/2-1:0];\n    if (go_q) begin q[W-1:W/2] <= d[W-1:W/2]; n_q"
+   ]
+  ]
+ },
+ {
+  "name": "sample_bank5_is_not_held",
+  "bug": "v6.4 to vd16: the test port reads counters while they count, bank by bank (external review v5, R2); here only the clocks",
+  "fixed": "this commit",
+  "tests": [
+   "measure"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_pc_top.sv",
+    "    {16'h55A5, k_mhz},\n    held[9:3]\n",
+    "    {16'h55A5, k_mhz},\n    held[9:4], pmu_cyc_cnt_q\n"
+   ]
+  ]
+ },
+ {
+  "name": "sample_not_told_that_it_is_late",
+  "bug": "planted: nobody says that the sample is not there yet: when the clock of the PC stands still, or the test clock is fast, the last one looks like a new one",
+  "fixed": "this commit",
+  "tests": [
+   "measure"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_pc_top.sv",
+    "  assign busy = req_q ^ ack_s[1];",
+    "  assign busy = 1'b0;"
+   ]
+  ]
+ },
+ {
+  "name": "sample_not_taken_at_a_reset_of_the_port",
+  "bug": "planted: only control words take a sample, not the test logic reset: bank 0 of the next reading is from the end of the last one",
+  "fixed": "this commit",
+  "tests": [
+   "measure"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_pc_top.sv",
+    "snap_ask = bscan_rst ? !bscan_rst_q : (",
+    "snap_ask = bscan_rst ? 1'b0 : ("
+   ]
+  ]
+ },
+ {
+  "name": "sample_new_one_for_each_bank",
+  "bug": "planted: bit 7 of the control word is not looked at: every bank is from another sample",
+  "fixed": "this commit",
+  "tests": [
+   "measure"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_pc_top.sv",
+    "(bscan_sr_q[31:16] == 16'hA55A) && !bscan_sr_q[7]);",
+    "(bscan_sr_q[31:16] == 16'hA55A));"
+   ]
+  ]
+ },
+ {
+  "name": "sample_told_before_it_is_there",
+  "bug": "planted: the answer goes back when the question comes, three clocks before the counters are copied",
+  "fixed": "this commit",
+  "tests": [
+   "measure"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_pc_top.sv",
+    "q <= d; n_q <= n_q + 6'd1; ack_q <= seen_q; end\n",
+    "q <= d; n_q <= n_q + 6'd1; end\n    ack_q <= req_s[0];\n"
+   ]
+  ]
+ },
+ {
+  "name": "probe_takes_banks_of_two_samples",
+  "bug": "planted: the probe does not compare the numbers of the samples",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "m[0] >> 2 if m[0] == m[1] == m[2] else MIXED",
+    "m[0] >> 2 if m else MIXED"
+   ]
+  ]
+ },
+ {
+  "name": "probe_takes_a_sample_that_is_late",
+  "bug": "planted: the probe does not look whether the sample has been taken: with a clock that stands still it shows old numbers",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu",
+   "measure"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "    return LATE if any(x & 2 for x in m) else",
+    "    return LATE if not m else"
+   ]
+  ]
+ },
+ {
+  "name": "probe_banks_apart_are_not_bounded",
+  "bug": "v6.4 to vd16: the banks are read one after the other; 200 ms between two of them gave IPC 3.6 for 3.0 in a window of 1 s, and it was valid (external review v5, Spec 4)",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "                if self.err > max(MOST_ERR * self.ipc(), 0.005):\n",
+    "                if False:\n"
+   ]
+  ]
+ },
+ {
+  "name": "probe_error_for_one_event_a_clock",
+  "bug": "planted: the possible error of IPC is three times too small (the PC retires up to three events a clock)",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "self.err = PMU_COUNTERS[\"ins\"][1] * max(a.gap, b.gap)",
+    "self.err = max(a.gap, b.gap)"
+   ]
+  ]
+ },
+ {
+  "name": "probe_one_slow_reading_spoils_the_window",
+  "bug": "planted: a reading that took too long is not repeated",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "        for _ in range(4):\n",
+    "        for _ in range(1):\n"
+   ]
+  ]
+ },
+ {
+  "name": "probe_pictures_with_the_time_of_bank_0",
+  "bug": "v6.4 to vd16: the pictures (bank 4) were divided by the time between two readings of bank 0: 37 for 45 when the program stopped in between",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "        self.sec_v = b.at - a.at\n",
+    "        self.sec_v = self.dt\n"
+   ]
+  ]
+ },
+ {
+  "name": "probe_does_not_say_lower_bound",
+  "bug": "v6.4 to vd16: nothing said that the old signature can miss changes",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "        least = False if self.sampled else None if self.fields() else True\n",
+    "        least = False\n"
+   ]
+  ]
+ },
+ {
+  "name": "pmu_missing_lines_are_not_seen",
+  "bug": "to vd16: a stored output with only the last lines in between: the events went round, IPC 0.099 for 1.12 was valid (external review v5, Spec 5)",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/lab/board/pmu.py",
+    "    elif not one and not every: ",
+    "    elif not one and not L: "
+   ]
+  ]
+ },
+ {
+  "name": "pmu_two_kinds_of_windows",
+  "bug": "to vd16: an old and a new output in one text: the new one won (external review v5, Spec 5)",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/lab/board/pmu.py",
+    "    if max(len(J), len(W), len(P), len(re.findall(r'^\\s*\\[t\\+0*1s\\]', o, re.M))) > 1:",
+    "    if len(J) > 1 or not J and (len(S) > 1 or len(P) > 1):"
+   ],
+   [
+    "tools/lab/board/pmu.py",
+    "    if any(abs(w - j['seconds']) > 0.006 for w in W):",
+    "    if False:"
+   ]
+  ]
+ },
+ {
+  "name": "pmu_counter_is_missing",
+  "bug": "to vd16: PMU_JSON without a counter stopped the script with KeyError (external review v5, Spec 5)",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/lab/board/pmu.py",
+    "    if m: return f'PMU_JSON is damaged: no counter {\", \".join(m)}'\n",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "pmu_values_that_do_not_fit",
+  "bug": "planted: PMU_JSON whose IPC is not that of its counters is taken",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/lab/board/pmu.py",
+    "or abs(j['events_per_clock'] - c['ins'] / c['cyc']) > 0.0006 ",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "checker_exempts_a_whole_instruction",
+  "bug": "silicon386.py took every difference of POPAD (66 61) for the known one: a processor that hangs, stops or loads a wrong EAX passed",
+  "fixed": "the fifth external review (Astra v5, standards 1, 2, 3, 6 and R6)",
+  "tests": [
+   "checkers"
+  ],
+  "edits": [
+   [
+    "sim/silicon386.py",
+    "bad, und = look(K if p6 else T); name = K['as'] if p6 and not bad else ''",
+    "bad, und = ('', 0) if p6 else look(T); name = K['as'] if p6 else ''"
+   ]
+  ]
+ },
+ {
+  "name": "checker_exempts_a_whole_open_defect",
+  "bug": "silicon386.py took every difference of a 32-bit far return or POP of a segment register for the open defect",
+  "fixed": "the fifth external review (Astra v5, standards 1, 2, 3, 6 and R6)",
+  "tests": [
+   "checkers"
+  ],
+  "edits": [
+   [
+    "sim/silicon386.py",
+    "is known: {b}', und, '') if b else ('', u, K['as'])",
+    "is known: {b}', und, '') if 0 else ('', u, K['as'])"
+   ]
+  ]
+ },
+ {
+  "name": "checker_drops_the_reported_exception",
+  "bug": "silicon386.py did not compare the exception that the simulator reports (seen, vector) when frame and handler were right",
+  "fixed": "the fifth external review (Astra v5, standards 1, 2, 3, 6 and R6)",
+  "tests": [
+   "checkers"
+  ],
+  "edits": [
+   [
+    "sim/silicon386.py",
+    "if q[2:5] != want else []) + ([bad]",
+    "if 0 else []) + ([bad]"
+   ]
+  ]
+ },
+ {
+  "name": "checker_undefined_flags_of_a_fault",
+  "bug": "silicon386.py let the undefined flags of an instruction differ in the frame of a fault, too, although it did not execute",
+  "fixed": "the fifth external review (Astra v5, standards 1, 2, 3, 6 and R6)",
+  "tests": [
+   "checkers"
+  ],
+  "edits": [
+   [
+    "sim/silicon386.py",
+    "    if 'exc' in T and T['exc'][0] and all(",
+    "    if 0 and all("
+   ]
+  ]
+ },
+ {
+  "name": "checker_nothing_tested_is_right",
+  "bug": "silicon386.py --mode limit with files that have no case for it: 0/0 right, exit code 0",
+  "fixed": "the fifth external review (Astra v5, standards 1, 2, 3, 6 and R6)",
+  "tests": [
+   "checkers"
+  ],
+  "edits": [
+   [
+    "sim/silicon386.py",
+    "return 1 if nb else 0 if n else 2",
+    "return 1 if nb else 0"
+   ]
+  ]
+ },
+ {
+  "name": "checker_takes_a_missing_simulator_for_wrong",
+  "bug": "x87_exact.py called a simulator that is not there or cannot be started WRONG: the runner took that for a defect that was found",
+  "fixed": "the fifth external review (Astra v5, standards 1, 2, 3, 6 and R6)",
+  "tests": [
+   "checkers"
+  ],
+  "edits": [
+   [
+    "sim/x87_exact.py",
+    "        raise NoSimulator(f'cannot",
+    "        raise Stuck(f'cannot"
+   ]
+  ]
+ },
+ {
+  "name": "checker_goes_on_without_a_simulator",
+  "bug": "silicon386.py counted the missing answers of a simulator that cannot be started as wrong instructions",
+  "fixed": "the fifth external review (Astra v5, standards 1, 2, 3, 6 and R6)",
+  "tests": [
+   "checkers"
+  ],
+  "edits": [
+   [
+    "sim/silicon386.py",
+    "        if not s.answers and not re.search(",
+    "        if 0 and not re.search("
+   ]
+  ]
+ },
+ {
+  "name": "checker_exempts_a_constant_by_its_name",
+  "bug": "x87_exact.py took any value of FLDPI and the others for the known 1 ulp when the rounding was not to nearest, also 0",
+  "fixed": "the fifth external review (Astra v5, standards 1, 2, 3, 6 and R6)",
+  "tests": [
+   "checkers"
+  ],
+  "edits": [
+   [
+    "sim/x87_exact.py",
+    "return (e, o) if not e2 else (e if",
+    "return (e, o) if not e2 or o == 'constant' else (e if"
+   ]
+  ]
+ },
+ {
+  "name": "checker_exempts_any_result_with_a_denormal",
+  "bug": "x87_exact.py took any result for the known one when an operand or the right result was an 80-bit denormal or an invalid encoding",
+  "fixed": "the fifth external review (Astra v5, standards 1, 2, 3, 6 and R6)",
+  "tests": [
+   "checkers"
+  ],
+  "edits": [
+   [
+    "sim/x87_exact.py",
+    "return (e, o) if not e2 else (e if",
+    "return (e, o) if not e2 or o in KNOWN else (e if"
+   ]
+  ]
+ },
+ {
+  "name": "checker_exempts_fptan_by_its_name",
+  "bug": "x87_exact.py took any stack after FPTAN and FSINCOS with C2 = 1 for the known one",
+  "fixed": "the fifth external review (Astra v5, standards 1, 2, 3, 6 and R6)",
+  "tests": [
+   "checkers"
+  ],
+  "edits": [
+   [
+    "sim/x87_exact.py",
+    "o if g == z and C == c2 else ''",
+    "o"
+   ]
+  ]
+ },
+ {
+  "name": "checker_unknown_name_makes_fxch",
+  "bug": "x87_exact.py --only with a name that it did not know (fldpi, fsin, a regular expression) tested FXCH and said 1/1 right",
+  "fixed": "the fifth external review (Astra v5, standards 1, 2, 3, 6 and R6)",
+  "tests": [
+   "checkers"
+  ],
+  "edits": [
+   [
+    "sim/x87_exact.py",
+    "return [k for k in MIX if (c if k == 'const' else hit(k))], c,",
+    "return [k for k in MIX if (c if k == 'const' else hit(k))] or ['fxch'], c,"
+   ]
+  ]
+ },
+ {
+  "name": "fscale_denormal_half",
+  "bug": "FSCALE: a result below 2^-16382 half as large; x87_exact.py counted it as a known limit",
+  "fixed": "never in the sources: planted to try the checker",
+  "tests": [
+   "x87_exact"
+  ],
+  "edits": [
+   [
+    "rtl/x87_fpu.sv",
+    "misc_rsh_s_c  = 18'sd1 - misc_new_eb_c",
+    "misc_rsh_s_c  = 18'sd2 - misc_new_eb_c"
+   ]
+  ]
+ },
+ {
+  "name": "popad_ebx_from_the_place_of_esp",
+  "bug": "POPAD (32 bits) loads EBX from the place of ESP; silicon386.py exempted the instruction",
+  "fixed": "never in the sources: planted to try the checker",
+  "tests": [
+   "silicon386_real"
+  ],
+  "edits": [
+   [
+    "rtl/ucode_seq.sv",
+    "mk_ld_ss(REG_EBX, REG_ESP, 32'd16)",
+    "mk_ld_ss(REG_EBX, REG_ESP, 32'd12)"
+   ]
+  ]
+ },
+ {
+  "name": "debug_port_always_names_gp",
+  "bug": "the debug port names #GP for every exception; in real mode only frame and handler were compared",
+  "fixed": "never in the sources: planted to try the checker",
+  "tests": [
+   "silicon386_real"
+  ],
+  "edits": [
+   [
+    "rtl/x86_k62_top.sv",
+    "assign dbg_sys_fault_vec = sys_done_fault_vec;",
+    "assign dbg_sys_fault_vec = 5'd13;"
    ]
   ]
  }

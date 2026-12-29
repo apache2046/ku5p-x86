@@ -1,17 +1,16 @@
-"""mkrelease.py <tag> [current] ["<line about it>"...]: release/<tag>/ from the build .build/<tag>: bitstream (not in git), utilisation, timing summary, README with commit, clock, slack and SHA-256; 'current': release/current
-points to it. Refuses a build whose timing is not met."""
+"""mkrelease.py <tag> [current] [old] ["<line about it>"...]: release/<tag>/ from the build .build/<tag>: bitstream (not in git), utilisation, timing summary, README with commit, clock, slack and SHA-256; 'current': release/current
+points to it. Refuses a build whose timing is not met, or whose files do not belong to one design (design.txt; 'old': a build from before 2026-12-29 that has none)."""
 import hashlib, os, re, shutil, sys
 import labpath
-W = labpath.W; tag = sys.argv[1]; A = sys.argv[2:]; cur = 'current' in A; text = [a for a in A if a != 'current']; B = f'{W}/.build/{tag}'; O = B + '/fpga/out_pc_soc'; R = f'{W}/release/{tag}'
+W = labpath.W; tag = sys.argv[1]; A = sys.argv[2:]; cur, old = 'current' in A, 'old' in A; text = [a for a in A if a not in ('current', 'old')]; B = f'{W}/.build/{tag}'; O = B + '/fpga/out_pc_soc'; R = f'{W}/release/{tag}'
 rt = open(O + '/route_timing.rpt', errors='replace').read(); i = rt.index('Design Timing Summary')
-sys.path.insert(0, W + '/sim'); from test_pins import bits, constraints, free, skew, timing
+sys.path.insert(0, W + '/sim'); from test_pins import bits, clock, constraints, free, sheet, skew, timing
 read = lambda f: open(f'{O}/{f}', errors='replace').read() if os.path.exists(f'{O}/{f}') else ''; x = next((p for p in (f'{B}/fpga/atk_ku5_pc.xdc', W + '/fpga/atk_ku5_pc.xdc') if os.path.exists(p)))          # (the constraints of the build, if they are there)
-try: q = timing(rt); n = constraints(open(x).read()); sk = skew(read('bus_skew.rpt'), n); nb = bits(read('ptr_bits.rpt'), n); free(read('check_timing.rpt'))
-except ValueError as e: sys.exit(f'timing not met: {e}')
+try: q = timing(rt); n = constraints(open(x).read()); sk = skew(read('bus_skew.rpt'), n); nb = bits(read('ptr_bits.rpt'), n); free(read('check_timing.rpt')); mhz = clock(rt); old or sheet(read('design.txt'), mhz, {f: hashlib.sha256(open(f'{O}/{f}', 'rb').read()).hexdigest() for f in ('ku5p_x86_pc_soc.bit', 'route_timing.rpt', 'route_util.rpt', 'bus_skew.rpt', 'ptr_bits.rpt', 'check_timing.rpt')})
+except ValueError as e: sys.exit(f'refused: {e}')
 wns, whs, wpws, tot = q['wns'], q['whs'], q['wpws'], q['total']
 u = open(O + '/route_util.rpt').read(); use = lambda k: next((l.split('|')[2].strip() + ' (' + l.split('|')[-2].strip() + ' %)' for l in u.split('\n') if re.match(r'\|\s*' + re.escape(k), l)), '?')
-rev = open(B + '/REV.txt').read().split('\n')[0]; log = ''.join(open(f'{B}/{f}', errors='replace').read()[:400000] for f in sorted(os.listdir(B)) if f.startswith('vivado_build')); m = re.search(r'SOC_CLK_DIV_F=([\d.]+), rate=(\d+)', log); mhz = int(m[2]) / 1e6 if m else 0
-k = re.findall(r'>>> .*SoC clock 1500 MHz / ([\d.]+) = (\d+) Hz', ''.join(open(f'{B}/{f}', errors='replace').read() for f in sorted((f for f in os.listdir(B) if f.startswith('vivado_') and f.endswith('.log')), key=lambda f: os.path.getmtime(f'{B}/{f}')))); mhz = int(k[-1][1]) / 1e6 if k else mhz          # (chosen after routing, fpga/soc_clock.tcl)
+rev = open(B + '/REV.txt').read().split('\n')[0]
 os.makedirs(R, exist_ok=True); shutil.copy(O + '/ku5p_x86_pc_soc.bit', R); shutil.copy(O + '/route_util.rpt', R); open(R + '/timing_summary.txt', 'w').write(rt[max(0, rt.find('Timing Summary Report') - 200):i + 9000]); h = hashlib.sha256(open(R + '/ku5p_x86_pc_soc.bit', 'rb').read()).hexdigest()
 open(R + '/README.md', 'w').write(f'''# {tag}：{mhz:.1f} MHz
 

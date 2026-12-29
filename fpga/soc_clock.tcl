@@ -34,3 +34,19 @@ proc best_soc_clock {} {
   while {[get_property SLACK [get_timing_paths -delay_type max -max_paths 1 -group [get_clocks -of_objects [get_pins u_soc_mmcm/CLKOUT0]]]] < 0.0} { set d [expr {$d + 0.125}]; set_soc_clock $d }
   return $d
 }
+# what a konst really holds in this design; all its copies have to agree
+proc konst_value {name width} {
+  set r {}
+  foreach u [get_cells -hier -filter "NAME =~ */$name || NAME == $name"] {
+    set v 0; for {set i [expr {$width - 1}]} {$i >= 0} {incr i -1} { set b [string index [get_property INIT [lindex [get_cells "$u/r_reg\[$i\]"] 0]] end]; if {$b ne "0" && $b ne "1"} { error "konst $u: bit $i is $b" }; set v [expr {$v * 2 + $b}] }
+    lappend r $v
+  }
+  if {[llength [lsort -unique $r]] != 1} { error "konst $name: $r" }
+  return [lindex $r 0]
+}
+# design_sheet <file> <files>: divider and rate of the design in memory, and the checksums of what was written from it: tools/lab/sim/mkrelease.py takes nothing that does not belong together
+proc design_sheet {file files} {
+  set o [open $file w]; puts $o "DIVIDER [get_property CLKOUT0_DIVIDE_F [get_cells u_soc_mmcm]]"; puts $o "RATE [konst_value u_k_rate 28]"
+  foreach f $files { puts $o "SHA256 [lindex [exec sha256sum $f] 0] [file tail $f]" }
+  puts $o END; close $o
+}
