@@ -26,7 +26,7 @@ crash = 'Traceback (most recent call last):\n  File "t.py", line 3, in <module>\
 for name, o, want in (                                                  # what a test prints when it passes proves nothing when it fails
         ('a crash behind the usual lines', usual + '\n' + crash + "KeyError: 'width'", 'broken'), ('the word "expected" in a crash', crash + "KeyError: 'expected'", 'broken'), ('unpacking', crash + 'ValueError: not enough values to unpack (expected 2, got 1)', 'broken'),
         ('the usual lines with other numbers', usual.replace('361', '355').replace('8 r', '9 r') + '\n' + crash + 'IndexError: list index out of range', 'broken'), ('not 0 any more', usual.replace('0 programs', '3 programs'), 'wrong'), ('a verdict, then a crash', usual + '\nWRONG sector 5\n' + crash + "KeyError: 'width'", 'wrong'),
-        ('an assertion behind the usual lines', usual + '\n' + crash + 'AssertionError: 5', 'wrong'), ('an assertion of C++', usual + '\nAssertion failed: (x == 5), function run, file tb.cpp, line 7.', 'wrong')):
+        ('an assertion behind the usual lines', usual + '\n' + crash + 'AssertionError: 5', 'wrong'), ('a number of errors', usual + '\n1267 errors', 'wrong'), ('no errors, then an end without a word', usual + '\n0 errors', 'broken'), ('make about a program that failed', usual + '\nmake: *** [card] Error 1', 'broken'), ('an assertion of C++', usual + '\nAssertion failed: (x == 5), function run, file tb.cpp, line 7.', 'wrong')):
     check(name, regress.judged(o, usual)[0], want)
 check('the line that is shown', regress.evidence(usual.replace('0 programs', '3 programs'), usual), '=== 598,999 instructions, 3 programs wrong ===')
 

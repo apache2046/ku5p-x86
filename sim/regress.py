@@ -188,7 +188,7 @@ def build(py, tb, jobs, soc=False):
 
 NOT_RUN = (r"No rule to make target|nasm failed|[Cc]ouldn.t read file|missing close-brace|extra characters after close-|^invalid command name|command not found|cannot execute|cannot start|Exec format error|^dyld|"
            r"^(FileNotFoundError|PermissionError|IsADirectoryError|NotADirectoryError|SyntaxError|IndentationError|ImportError|ModuleNotFoundError|NameError|UnboundLocalError)\b")
-VERDICT = (r'AssertionError|Assertion failed', r'!!! |REGRESS', r'%Error|%Fatal|ERROR|FAIL|WRONG|HANG|DEADLOCK|MISSING|\bBUG\b', r'\bwrong\b|\bdiffer|\bwant\b|\bexpected\b|[Dd]id not halt|[Pp]robe .* failed')          # the plainest first
+VERDICT = (r'AssertionError|Assertion failed', r'!!! |REGRESS', r'%Error|%Fatal|ERROR|FAIL|WRONG|HANG|DEADLOCK|MISSING|\bBUG\b', r'\bwrong\b|\bdiffer|\bwant\b|\bexpected\b|[Dd]id not halt|[Pp]robe .* failed|\b[1-9]\d* errors?\b')          # the plainest first
 REPORTS = r'([\w.]+\.)?(AssertionError|CalledProcessError|RuntimeError|SystemExit)\b'          # exceptions with which a test tells what it has found; any other one (KeyError ...) is its own crash
 
 
