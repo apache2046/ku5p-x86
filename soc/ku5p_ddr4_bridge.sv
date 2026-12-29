@@ -304,8 +304,8 @@ module ku5p_ddr4_bridge (
   logic         wr_aborted_ui;
   logic [25:0]  ui_cur_addr_q;           // line in the 2 GB
   logic [5:0]   k_age_q;                 // how long the disk store has been waiting
-  logic [8:0]   w_age_q;                 // how long the writes of the PC and of the video side have been waiting: reads and the Voodoo go before them, but not for ever:
-  logic         w_late;                  // after 512 clocks it is their turn (every change between reads and writes costs the memory some ten clocks: with 64 the Voodoo lost up to 16 % of its pictures),
+  logic [9:0]   w_age_q;                 // how long the writes of the PC and of the video side have been waiting: reads and the Voodoo go before them, but not for ever:
+  logic         w_late;                  // after 1,024 clocks it is their turn (every change between reads and writes costs the memory some ten clocks: with 64 the Voodoo lost up to 16 % of its pictures),
   logic [1:0]   w_n_q;                   // four of them
   // Who has waited too long goes before the reads: the store, the Voodoo, the writes. A memory that is slow for a while makes all three late all the time, so they take turns,
   // and behind each of them a read that can go goes first: whatever the memory does, everybody is served within a few commands
@@ -368,7 +368,7 @@ module ku5p_ddr4_bridge (
         w_n_q   <= w_late ? w_n_q + 2'd1 : 2'd0;
         if (&w_n_q) w_late <= 1'b0;
       end else begin
-        w_age_q <= w_age_q + 9'd1;
+        w_age_q <= w_age_q + 10'd1;
         if (&w_age_q) w_late <= 1'b1;
       end
       if (rd_cmd_fire || vr_cmd_fire || kr_cmd_fire || gr_cmd_fire) begin
@@ -421,7 +421,7 @@ module ku5p_ddr4_bridge (
         end
       end
 
-      // Commands: reads before writes, but not for more than 512 clocks when some wait
+      // Commands: reads before writes, but not for more than 1,024 clocks when some wait
       case (ui_state)
         UI_IDLE: begin
           if (init_calib_complete && k_valid && (k_wr || own_room) &&
