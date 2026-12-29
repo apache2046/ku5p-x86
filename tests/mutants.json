@@ -4503,8 +4503,8 @@
   "edits": [
    [
     "sim/tb_k62.cpp",
-    "      if (dut->halted && last_flt) break; ",
-    "      if (dut->halted && last_flt) { done_ok = true; break; } "
+    "if (dut->halted && last_flt) { how = 2; break; }",
+    "if (dut->halted && last_flt) { how = 1; break; }"
    ]
   ]
  },
@@ -5272,6 +5272,21 @@
     "fpga/finish.tcl",
     "check_timing -verbose -file \"${outdir}/check_timing.rpt\"\n",
     ""
+   ]
+  ]
+ },
+ {
+  "name": "verdict_with_0_wrong_in_it_is_ignored",
+  "bug": "in the first repair of T1: an assertion whose text has \"0 wrong\" in it was no verdict (rep_io_dma_waits became an error)",
+  "fixed": "",
+  "tests": [
+   "regress_runner"
+  ],
+  "edits": [
+   [
+    "sim/regress.py",
+    "re.search(VERDICT, re.sub(r'\\b(0|no) (wrong|failed|differ\\w*|errors?)\\b', '', l)) for l in L",
+    "re.search(VERDICT, l) and ' 0 wrong' not in l for l in L"
    ]
   ]
  }

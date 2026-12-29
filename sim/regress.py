@@ -183,16 +183,16 @@ def build(py, tb, jobs, soc=False):
 
 def evidence(o):
     """the line of an output that says what is wrong"""
-    L = [l.strip() for l in o.split('\n') if l.strip()]; L = [l for l in L if not re.match(r'make|verilator -|guards against|.*(\b0 (wrong|failed|differ|errors)|\bPASS)\b', l)] or L or ['no output']
+    L = [l.strip() for l in o.split('\n') if l.strip()]; L = [l for l in L if l.startswith('AssertionError') or not re.match(r'make|verilator -|guards against|.*(\b0 (wrong|failed|differ|errors)|\bPASS)\b', l)] or L or ['no output']
     for x in (r'AssertionError: .', r'!!! |REGRESS', r'%Error|ERROR|FAIL.{5}|WRONG|HANG|DEADLOCK|MISSING|BUG', r'[Ee]rror|differ|want|\bwrong\b'):
         H = [l for l in L if re.search(x, l)]
         if H: return H[0][:150]
     return L[-1][:150]
 
 
-NOT_RUN = (r"No rule to make target|[Cc]ouldn.t read file|missing close-brace|extra characters after close-|^invalid command name|command not found|cannot execute|Exec format error|^dyld|"
+NOT_RUN = (r"No rule to make target|nasm failed|[Cc]ouldn.t read file|missing close-brace|extra characters after close-|^invalid command name|command not found|cannot execute|Exec format error|^dyld|"
            r"^(FileNotFoundError|PermissionError|IsADirectoryError|NotADirectoryError|SyntaxError|IndentationError|ImportError|ModuleNotFoundError|NameError|UnboundLocalError)\b")
-VERDICT = r'AssertionError|!!! |REGRESS|%Error|%Fatal|ERROR|FAIL|WRONG|HANG|DEADLOCK|MISSING|\bBUG\b|\bwrong\b|\bdiffer|\bwant\b|\bexpected\b'
+VERDICT = r'AssertionError|!!! |REGRESS|%Error|%Fatal|ERROR|FAIL|WRONG|HANG|DEADLOCK|MISSING|\bBUG\b|\bwrong\b|\bdiffer|\bwant\b|\bexpected\b|[Dd]id not halt|[Pp]robe .* failed'
 
 
 def judged(o):
@@ -204,7 +204,7 @@ def judged(o):
         trace = False; L.append(l)
     x = next((l for l in L if re.search(NOT_RUN, l)), None)
     if x: return 'broken', x.strip()[:200]
-    if any(re.search(VERDICT, l) and not re.match(r'.*(\b0 (wrong|failed|differ|errors)|\bPASS)\b', l) for l in L): return 'wrong', ''
+    if any(re.search(VERDICT, re.sub(r'\b(0|no) (wrong|failed|differ\w*|errors?)\b', '', l)) for l in L): return 'wrong', ''                          # ("5 cases, 0 wrong" is not a verdict; the rest of such a line can be one)
     return 'broken', 'ended without a verdict: ' + next((l.strip()[:150] for l in reversed(L) if l.strip()), 'no output')
 
 

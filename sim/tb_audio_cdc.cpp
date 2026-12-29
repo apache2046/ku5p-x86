@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
     for (auto& s : sb) for (auto& o : opl) ok |= l == mix(s.l, o.l, d->v_sb, d->v_fm, d->v_mst) && r == mix(s.r, o.r, d->v_sb, d->v_fm, d->v_mst);
     if (!ok && ++bad <= 5) { std::printf("TORN at %.3f us: %d %d; right would be", t / 1e6, l, r); for (auto& s : sb) for (auto& o : opl) std::printf(" %d %d,", mix(s.l, o.l, d->v_sb, d->v_fm, d->v_mst), mix(s.r, o.r, d->v_sb, d->v_fm, d->v_mst)); std::printf("\n"); }
   }
-  std::printf("audio_cdc: %llu samples of the DSP, %llu of the OPL3, the mixer took %llu (%llu shortly after a change), %llu torn\n", (unsigned long long)sbs, (unsigned long long)opls, (unsigned long long)ticks, (unsigned long long)both, (unsigned long long)bad);
+  std::printf("audio_cdc: %llu samples of the DSP, %llu of the OPL3, the mixer took %llu (%llu shortly after a change), %llu torn: %s\n", (unsigned long long)sbs, (unsigned long long)opls, (unsigned long long)ticks, (unsigned long long)both, (unsigned long long)bad, bad ? "WRONG" : "PASS");
   if (sbs < 100 || opls < 100 || ticks < 1000) { std::printf("ERROR: the test has done nothing\n"); return 1; }
   return bad != 0;
 }

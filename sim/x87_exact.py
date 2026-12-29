@@ -450,7 +450,7 @@ def accuracy(a, r, bad, tot, ops):
     T, W = [], {}
     for n, c in ops.items():
         for i in range(max(20, a.n // 20)): x, y = argument(n, r); T.append((n, 0x3F | r.choice([3, 3, 2, 0]) << 8 | r.choice([0, 0, 0, 1, 2, 3]) << 10, x, y, bytes.fromhex(c), [x, y][:2 if n in ('fptan', 'fsincos') else 1], b'', b'', None, 0, False))
-    m = b''.join(execute(a.tb, T[i:i + 1500]) or sys.exit('no clean end') for i in range(0, len(T), 1500))
+    m = b''.join(execute(a.tb, T[i:i + 1500]) or sys.exit('WRONG: the program did not come to its end') for i in range(0, len(T), 1500))
     for i, (n, cw, x, y, _, res, *_) in enumerate(T):
         rc = cw >> 10 & 3; tot[n] += 1
         for g, (N, E) in zip(results(m[i * SLOT:(i + 1) * SLOT], len(res)), exact(n, x, y)):
@@ -493,7 +493,7 @@ def main():
     r = random.Random(a.seed); bad, opened, known, tot = collections.defaultdict(list), collections.defaultdict(list), collections.Counter(), collections.Counter(); left = a.n
     while left > 0:
         T = [make(r, a.only) for _ in range(min(left, 1500))]; left -= len(T); m = execute(a.tb, T)
-        if m is None: print('no clean end'); sys.exit(2)
+        if m is None: print('WRONG: the program did not come to its end'); sys.exit(2)
         for i, (k, cw, x, y, code, res, mem, out, cc, cm, lim) in enumerate(T):
             q = m[i * SLOT:(i + 1) * SLOT]; sw = q[36] | q[37] << 8; e = []; tot[k] += 1
             for j, w in enumerate(res):

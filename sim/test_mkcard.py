@@ -157,4 +157,6 @@ def main():
     K.check(D + 'four.img', quiet); print(f'test_mkcard: PASS (seed {seed}; {done} files and folders the same after the partition was made smaller)')
 
 
-if __name__ == '__main__': main()
+if __name__ == '__main__':
+    try: main()
+    except K.Bad as e: sys.exit(f'FAIL: mkcard.py calls a right image bad, or has made a bad one: {e}')
