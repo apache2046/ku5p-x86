@@ -4664,5 +4664,615 @@
     "wb_flg_data <= {arch_spazo_cf[5:4], 1'b0, arch_spazo_cf[2:1], 1'b0}; wb_cf_we <= 1'b1; // ZF=0"
    ]
   ]
+ },
+ {
+  "name": "bench_takes_a_long_rep_for_the_end",
+  "bug": "up to vd16: the batch mode of the simulator took 330 clocks without a retired micro-op for the end of the program; REP OUTS of 512 elements needs more (Astra v4, D1)",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "sim/tb_k62.cpp",
+    "asleep = (dut->dbg_sleeping && !mem_busy && dut->dbg_sq_empty) ? asleep + 1 : 0;\n        if (asleep >= 2)",
+    "static uint32_t before; asleep = (dut->cnt_retired_uops == before && !mem_busy && dut->dbg_sq_empty) ? asleep + 1 : 0; before = dut->cnt_retired_uops;\n        if (asleep >= 330)"
+   ]
+  ]
+ },
+ {
+  "name": "double_fault_recorded_as_the_fault_before",
+  "bug": "up to vd16: the debug port named the #GP in between when #DF was delivered (Astra v4, D2)",
+  "fixed": "this commit",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "rtl/sys_unit.sv",
+    "last_fvec_q <= EXC_DF; last_ferr_q <= 16'd0;",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "bench_calls_a_stop_the_end",
+  "bug": "planted: a processor that has stopped at an exception counts as a program that has run out of time",
+  "fixed": "",
+  "tests": [
+   "isa_sys"
+  ],
+  "edits": [
+   [
+    "sim/tb_k62.cpp",
+    "if (dut->halted && last_flt) { how = 2; break; }",
+    "if (dut->halted && last_flt) { how = 0; break; }"
+   ]
+  ]
+ },
+ {
+  "name": "clock_set_is_not_the_one_asked_for",
+  "bug": "planted: soc_clock.tcl makes 166.7 MHz when it is asked for 162.2 (Astra v4, T5: the test counted seven clocks although one was there twice)",
+  "fixed": "",
+  "tests": [
+   "console_uart"
+  ],
+  "edits": [
+   [
+    "fpga/soc_clock.tcl",
+    "proc set_soc_clock {div} {",
+    "proc set_soc_clock {div} {\n  if {$div == 9.25} {set div 9.0}"
+   ]
+  ]
+ },
+ {
+  "name": "card_clock_one_period_while_there_is_no_room",
+  "bug": "planted: in a long stop the card gets one more clock period (Astra v4, T6: the test looked at the last 50 us only)",
+  "fixed": "",
+  "tests": [
+   "card"
+  ],
+  "edits": [
+   [
+    "soc/net/sd_reader.sv",
+    "wire         halt = (dt == D_CRC) && !room;",
+    "logic [15:0] hq; wire h0 = (dt == D_CRC) && !room; always_ff @(posedge clk) hq <= (rst || !h0) ? 16'd0 : hq + 16'd1;\n  wire         halt = h0 && !(hq >= 16'd5000 && hq < 16'd5005);"
+   ]
+  ]
+ },
+ {
+  "name": "crash_of_a_test_counts_as_found",
+  "bug": "up to vd16: a missing file, damaged Tcl or a test that crashed counted as a planted defect that was found (Astra v4, T1)",
+  "fixed": "this commit",
+  "tests": [
+   "regress_runner"
+  ],
+  "edits": [
+   [
+    "sim/regress.py",
+    "    if x: return 'broken', x.strip()[:200]\n",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "exit_code_is_the_number_of_errors",
+  "bug": "up to vd16: 256 errors of the planted defects gave the exit code 0 (Astra v4, T2)",
+  "fixed": "this commit",
+  "tests": [
+   "regress_runner"
+  ],
+  "edits": [
+   [
+    "sim/regress.py",
+    "return N[False] + N[None] > 0",
+    "return N[False] + N[None]"
+   ]
+  ]
+ },
+ {
+  "name": "pointer_without_a_limit_of_its_skew",
+  "bug": "vd15: pointers between two clocks without set_bus_skew (37 bits)",
+  "fixed": "42faf45",
+  "tests": [
+   "pins"
+  ],
+  "edits": [
+   [
+    "fpga/atk_ku5_pc.xdc",
+    "set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_wptr*_soc_reg*}]",
+    "# set_bus_skew -from [get_cells -quiet -hier -filter {IS_SEQUENTIAL && NAME =~ u_ddr4_bridge/wf_wptr*_soc_reg*}]"
+   ]
+  ]
+ },
+ {
+  "name": "release_without_the_list_of_pointer_bits",
+  "bug": "planted: the build does not check that every bit of the pointers has a limit (Astra v4, T4)",
+  "fixed": "",
+  "tests": [
+   "pins"
+  ],
+  "edits": [
+   [
+    "fpga/finish.tcl",
+    "source ptr_bits.tcl; ptr_bits \"${outdir}/ptr_bits.rpt\"\n",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "disk_shared_driver_without_file",
+  "bug": "vdprep.py: an entry of [drivers32] that both disks have was not looked at: its file, which only the C: that is replaced had, was lost",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "        m, w = B.get(k, (l, v)); a, b",
+    "        if k in B: continue\n        m, w = B.get(k, (l, v)); a, b"
+   ]
+  ]
+ },
+ {
+  "name": "disk_driver_with_other_contents",
+  "bug": "vdprep.py: a driver file of the same name with other contents on the two disks was not reported",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "if a and b and a[2] != b[2]: print(",
+    "if False: print("
+   ]
+  ]
+ },
+ {
+  "name": "disk_driver_key_with_other_file",
+  "bug": "vdprep.py: the same key of [drivers32] with another file on the two disks was not reported",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "if not same(v, w): print(",
+    "if False: print("
+   ]
+  ]
+ },
+ {
+  "name": "disk_driver_that_is_nowhere",
+  "bug": "vdprep.py: an entry of [drivers32] whose file neither disk has was taken over without a word",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "        else: print(f'   NOT IN ORDER: ",
+    "        elif k not in B: add.append(l)\n        else: print(f'   NOT IN ORDER: "
+   ]
+  ]
+ },
+ {
+  "name": "disk_put_in_place_without_driver",
+  "bug": "vdprep.py: a disk with an entry that has no file took the place of the earlier one, exit code 0",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "bad.append(f'{m} without its file')",
+    "bad = []"
+   ]
+  ]
+ },
+ {
+  "name": "disk_neighbours_deleted",
+  "bug": "vdprep.py: everything with the name vd_<name>.* was deleted, not only the earlier image: notes, other images",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "        merged(src, out); os.replace(t, out)",
+    "        merged(src, out); src == out or [os.remove(I + x) for x in os.listdir(I) if x.startswith(os.path.basename(out)[:-3])]; os.replace(t, out)"
+   ]
+  ]
+ },
+ {
+  "name": "disk_earlier_result_deleted_first",
+  "bug": "vdprep.py: the earlier image was deleted before the new one was made and checked",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "    w = tempfile.mkdtemp(prefix='vdprep_', dir=I); t = ",
+    "    src == out or os.path.exists(out) and os.remove(out)\n    w = tempfile.mkdtemp(prefix='vdprep_', dir=I); t = "
+   ]
+  ]
+ },
+ {
+  "name": "disk_put_in_place_unchecked",
+  "bug": "vdprep.py: the result of the check of the file systems was only printed: a damaged disk took the place of the earlier one, exit code 0",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "        if r.returncode: bad = bad + ['the check of the file systems did not succeed']\n",
+    ""
+   ]
+  ]
+ },
+ {
+  "name": "disk_with_driver_changed_in_place",
+  "bug": "vdprep.py: vd_games_d.img, from which all others are made, was changed in place and checked afterwards",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "t = w + '/' + os.path.basename(out)",
+    "t = src if src == out else w + '/' + os.path.basename(out)"
+   ],
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "        if subprocess.run(['cp', '-c', src, t], capture_output=True).returncode:",
+    "        if t != src and subprocess.run(['cp', '-c', src, t], capture_output=True).returncode:"
+   ]
+  ]
+ },
+ {
+  "name": "disk_changes_not_merged",
+  "bug": "vdprep.py: only the disk with the driver was looked at for a .cow file with changes that nobody has merged, not the source and the earlier result",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "    for f in F:\n        if os.path.exists(f[:-4] + '.cow')",
+    "    for f in (b,):\n        if os.path.exists(f[:-4] + '.cow')"
+   ]
+  ]
+ },
+ {
+  "name": "disk_source_cut_off",
+  "bug": "vdprep.py: an image that ends before its partitions do was used as a source",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "    if z < end: raise Bad(",
+    "    if False: raise Bad("
+   ]
+  ]
+ },
+ {
+  "name": "disk_copy_without_end",
+  "bug": "vdprep.py: the loop that copies C: did not end when the source did",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "            if not x: raise Bad(",
+    "            if False: raise Bad("
+   ]
+  ]
+ },
+ {
+  "name": "disk_with_driver_replaced",
+  "bug": "vdprep.py games_d: the disk with the driver was deleted and made from the one without it",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/voodoo/vdprep.py",
+    "            if o == b: raise Bad(",
+    "            if False: raise Bad("
+   ]
+  ]
+ },
+ {
+  "name": "fsckimg_always_exit_0",
+  "bug": "fsckimg.py: exit code 0 whatever was found",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/board/fsckimg.py",
+    "sys.exit(bad != 0)",
+    "sys.exit(0)"
+   ]
+  ]
+ },
+ {
+  "name": "fsckimg_silent_error",
+  "bug": "fsckimg.py: \"clean\" when fsck_msdos ended with an error and no text",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/board/fsckimg.py",
+    "ok = c == 0 and not re.search(",
+    "ok = not re.search("
+   ]
+  ]
+ },
+ {
+  "name": "fsckimg_missing_partition",
+  "bug": "fsckimg.py: a partition that was not found, and so not checked, was not reported",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/board/fsckimg.py",
+    "miss = {'s1', 's2'}",
+    "miss = set()"
+   ]
+  ]
+ },
+ {
+  "name": "fsckimg_not_attached",
+  "bug": "fsckimg.py: exit code 0 for an image that could not be attached",
+  "fixed": "this commit",
+  "tests": [
+   "disk_tools"
+  ],
+  "edits": [
+   [
+    "tools/lab/board/fsckimg.py",
+    "f'(exit code {c})'); bad += 1\n    if not D: continue",
+    "f'(exit code {c})')\n    if not D: continue"
+   ]
+  ]
+ },
+ {
+  "name": "probe_last_minus_first",
+  "bug": "v6.4 to vd16: ku5_jtag_probe.py took the last snapshot minus the first, modulo 2^32: at 166.7 MHz IPC and MIPS were wrong after about 19 s, the shares of the clocks after 26 s (external review, D5)",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "            self.n[k] = self.n.get(k, 0) + x\n",
+    "            self.n[k] = (self.n.get(k, 0) + x) % (1 << (32 if k != \"vs_tot\" else 18))\n"
+   ]
+  ]
+ },
+ {
+  "name": "probe_pmu_two_snapshots",
+  "bug": "v6.4 to vd16: ku5_jtag_probe.py took the last snapshot minus the first, modulo 2^32: at 166.7 MHz IPC and MIPS were wrong after about 19 s, the shares of the clocks after 26 s (external review, D5); the same for --pmu, which had two snapshots for a window of any length",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "    k = math.ceil(seconds * 1e6 * (w.mhz or 200) / (PMU_ROUND / 2)) ",
+    "    k = 1 "
+   ]
+  ]
+ },
+ {
+  "name": "probe_width_of_the_pictures",
+  "bug": "the counter of the pictures has 18 bits: with the width of the others a long window is refused or has a wrong refresh rate when it goes round",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "\"vs_tot\": 18}",
+    "\"vs_tot\": 32}"
+   ]
+  ]
+ },
+ {
+  "name": "probe_reset_by_the_clocks",
+  "bug": "v6.4 to vd16: a reset of the PC in the window looked like counters that went round (IPC=1.059 and 411 million fps in a trial); here: the clocks are not compared with the time",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "    if d[\"cyc\"] + (rounds << 32) > most:\n",
+    "    if False:\n"
+   ]
+  ]
+ },
+ {
+  "name": "probe_reset_by_the_others",
+  "bug": "a reset at the moment when the clocks go round fits the time: only the other counters, which went back, show it",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "    if any(d[k] > most * PMU_COUNTERS[k][1] for k in d):\n",
+    "    if False:\n"
+   ]
+  ]
+ },
+ {
+  "name": "probe_reset_and_the_pictures",
+  "bug": "the pictures are counted from 0 again after a reset, too: their own counters do not always show it",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "        if why in (RESET, OTHER):\n",
+    "        if why in ():\n"
+   ]
+  ]
+ },
+ {
+  "name": "probe_gap_not_seen",
+  "bug": "v6.4 to vd16: when the computer is late by more than 8.6 s nobody knows how often the retired events went round: the window must be refused",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "    if most >= PMU_ROUND:\n",
+    "    if False:\n"
+   ]
+  ]
+ },
+ {
+  "name": "probe_computer_sleeps",
+  "bug": "time.monotonic() stands still on macOS while the computer sleeps, the board goes on",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "    return time.clock_gettime(time.CLOCK_MONOTONIC)\n",
+    "    return time.monotonic()\n"
+   ]
+  ]
+ },
+ {
+  "name": "probe_events_a_clock",
+  "bug": "up to three events retire in a clock: with one the limit for a gap is three times too long, and a fast program looks like a reset",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "PMU_COUNTERS = {\"ins\": (32, 3),",
+    "PMU_COUNTERS = {\"ins\": (32, 1),"
+   ]
+  ]
+ },
+ {
+  "name": "probe_bank0_not_checked",
+  "bug": "v6.4 to vd16: the mark of bank 0 (retired events) was not looked at: a snapshot that could not be read counted",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/ku5_jtag_probe.py",
+    "        p = decode_pmu(b5) if b0[7] >> 16 == 0x55AA else None\n",
+    "        p = decode_pmu(b5)\n"
+   ]
+  ]
+ },
+ {
+  "name": "pmu_first_ipc",
+  "bug": "the lab scripts took the first IPC= in the text of the probe: the first second, beside fps and MIPS of the whole window (Alpha Centauri 1.36 for 1.198; external review, D6)",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/lab/board/pmu.py",
+    "ipc = g('IPC', P[0][1]); L = ",
+    "ipc = g('IPC', o); L = "
+   ],
+   [
+    "tools/lab/board/pmu.py",
+    "    elif abs(mips / z - ipc) > ipc * (0.01 + 0.15 / s) + 0.005:",
+    "    elif False:"
+   ]
+  ]
+ },
+ {
+  "name": "newgames_first_ipc",
+  "bug": "the same in newgames.py itself, without tools/lab/board/pmu.py",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/lab/board/newgames.py",
+    "        x = pmu.read(o); r.update({k: x[k] for k in ('fps', 'ipc', 'mips')}); r.update({} if x['valid'] else {'counters': 'not valid: ' + x['reason']})",
+    "        for k, e in (('fps', r'avg_uniq_fps=([\\d.]+)'), ('ipc', r'IPC=([\\d.]+)'), ('mips', r'avg_mips=([\\d.]+)')): m = re.search(e, o); r[k] = float(m[1]) if m else None"
+   ]
+  ]
+ },
+ {
+  "name": "pmu_old_text_went_round",
+  "bug": "a stored output of the old probe in which only the retired events went round (Age of Empires II, 160 MHz: IPC 0.099 for 1.12) looks sound but for the lines in between",
+  "fixed": "this commit",
+  "tests": [
+   "probe_pmu"
+  ],
+  "edits": [
+   [
+    "tools/lab/board/pmu.py",
+    "    elif any(b < a - T / 2 for a, b in zip(E, E[1:])):",
+    "    elif False:"
+   ]
+  ]
+ },
+ {
+  "name": "release_without_the_list_of_free_ends",
+  "bug": "planted: the build does not list what has no timing limit (Astra v4)",
+  "fixed": "",
+  "tests": [
+   "pins"
+  ],
+  "edits": [
+   [
+    "fpga/finish.tcl",
+    "check_timing -verbose -file \"${outdir}/check_timing.rpt\"\n",
+    ""
+   ]
+  ]
  }
 ]

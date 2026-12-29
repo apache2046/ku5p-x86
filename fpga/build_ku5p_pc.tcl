@@ -267,6 +267,8 @@ report_utilization -hierarchical -hierarchical_depth 3 -file "${outdir}/route_hi
 report_timing_summary -delay_type min_max -report_unconstrained -max_paths 20 -file "${outdir}/route_timing.rpt"
 report_clock_interaction -file "${outdir}/clock_interaction.rpt"
 report_bus_skew -file "${outdir}/bus_skew.rpt"
+source ptr_bits.tcl; ptr_bits "${outdir}/ptr_bits.rpt"
+check_timing -verbose -file "${outdir}/check_timing.rpt"
 
 set wns [get_property SLACK [get_timing_paths -delay_type max -max_paths 1]]
 set whs [get_property SLACK [get_timing_paths -delay_type min -max_paths 1]]

@@ -11,10 +11,17 @@ Supports:
   --soft-reset  : Pulse JTAG soft-reset to u_pc_soc via USER4 command word
   --ctrl HEX    : Write raw 16-bit control flags via USER4 (magic 0xA55A_xxxx)
   --profile SEC : Where the running software spends its time (samples of the ROB head's address, ~3000 a second)
+  --fps SEC     : Different pictures a second, IPC, MIPS, misses, flushes over SEC seconds, with a line every second
+  --pmu SEC     : The performance counters over SEC seconds, without the lines in between
+The last line of --fps and --pmu is for programs: PMU_JSON {...} (tools/lab/board/pmu.py reads it). "IPC" and "MIPS" there count RETIRED EVENTS: an instruction
+pair that the CPU has joined (CMP + Jcc ...) and a group of four steps of a REP are one event. The simulator's cnt_retired_insns counts two and four for them:
+the numbers of the board and of the simulator cannot be compared one to one.
 """
 import argparse
 import ctypes
 import datetime
+import json
+import math
 import os
 import struct
 import sys
@@ -578,17 +585,167 @@ def decode_flush_pmu(b6: list[int]) -> dict | None:
     }
 
 
-def fmt_flush_breakdown(fa: dict | None, fb: dict | None, d_cyc: int, d_ins: int) -> str | None:
-    if not fa or not fb:
+def fmt_flush_breakdown(d: dict) -> str | None:
+    """d: what the counters have grown by"""
+    if "cond" not in d:
         return None
-    keys = ("cond", "ret", "ind", "rep", "mmu", "viol", "sys")
-    d = {k: (fb[k] - fa[k]) & 0xFFFFFFFF for k in keys}
-    tot = sum(d.values())
+    tot = sum(d[k] for k in FLUSH_KINDS)
     t = max(tot, 1)
-    c = max(d_cyc, 1)
-    mpki = 1000.0 * tot / max(d_ins, 1)
-    parts = "  ".join(f"{k}={d[k]:,}({100.0*d[k]/t:.1f}%)" for k in keys)
+    c = max(d["cyc"], 1)
+    mpki = 1000.0 * tot / max(d["ins"], 1)
+    parts = "  ".join(f"{k}={d[k]:,}({100.0*d[k]/t:.1f}%)" for k in FLUSH_KINDS)
     return f"=== FLUSH 7-WAY (tot={tot:,}, {100.0*tot/c:.2f}%cyc, {mpki:.2f}/1kI): {parts} ==="
+
+
+# The counters of a measurement as soc/ku5p_pc_top.sv has them: bits, and the most a counter can grow in one clock of the PC. "ins" are the retired events
+# (dbg_ret_insn_v, up to three a clock). At 166.7 MHz "ins" can go round after 8.6 s, "cyc" does after 25.8 s
+FLUSH_KINDS = ("cond", "ret", "ind", "rep", "mmu", "viol", "sys")
+PMU_COUNTERS = {"ins": (32, 3), **{k: (32, 1) for k in ("cyc", "l1d_miss", "hum_hit", "l2_miss", "tlb_walk", "uc_hit", "flush", *FLUSH_KINDS)}}
+VID_COUNTERS = {"uniq_tot": 32, "vs_tot": 18}
+VS_MOST = 1000                                       # pictures a second: more than any mode has
+PMU_ROUND = min((1 << w) / m for w, m in PMU_COUNTERS.values())     # clocks in which the first counter can go round
+CLOCK_TOL = 0.005                                    # part by which the clock of the board and that of this computer may differ (seen: 0.0005; bank 5 has the MHz cut to one decimal)
+UNREAD = "the counters could not be read (an old bitstream, or the FPGA is not configured)"
+OTHER = "another bitstream was loaded"
+RESET = "the counters do not fit the time: the PC was reset, or the FPGA was loaded again"
+
+
+def now() -> float:
+    """Seconds. Unlike time.monotonic() on macOS this clock goes on while the computer sleeps."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def pmu_delta(a: dict | None, b: dict | None, lo: float, hi: float) -> tuple[dict, str]:
+    """What the performance counters have grown by between two snapshots, between lo and hi seconds apart -> (differences, "") or ({}, why nobody can tell)."""
+    if not a or not b or a.keys() != b.keys():
+        return {}, UNREAD
+    if a["mhz"] != b["mhz"]:
+        return {}, OTHER
+    hz = 1e6 * a["mhz"]
+    most = hz * hi * (1 + CLOCK_TOL)                 # clocks
+    d = {k: (b[k] - a[k]) % (1 << w) for k, (w, _) in PMU_COUNTERS.items() if k in a}
+    # A counter that went round and one that began at 0 again look the same. But "cyc" counts every clock, so it has to fit the time, after so many rounds as the time needs
+    rounds = max(0, math.ceil((hz * lo * (1 - CLOCK_TOL) - d["cyc"]) / (1 << 32)))
+    if d["cyc"] + (rounds << 32) > most:
+        return {}, RESET
+    if most >= PMU_ROUND:
+        return {}, f"{hi:.1f} s between two snapshots, a counter can go round in {PMU_ROUND / hz:.1f} s"
+    if any(d[k] > most * PMU_COUNTERS[k][1] for k in d):
+        return {}, RESET                             # (faster than it can: it went back)
+    return d, ""
+
+
+def vid_delta(a: dict | None, b: dict | None, hi: float) -> tuple[dict, str]:
+    """The same for the pictures (bank 4)."""
+    if not a or not b:
+        return {}, UNREAD
+    if VS_MOST * hi >= 1 << VID_COUNTERS["vs_tot"]:
+        return {}, f"{hi:.0f} s between two snapshots, the counter of the pictures can go round"
+    d = {k: (b[k] - a[k]) % (1 << w) for k, w in VID_COUNTERS.items()}
+    ok = d["uniq_tot"] <= d["vs_tot"] + 1 and d["vs_tot"] <= VS_MOST * hi + 1      # (+ 1: the bits of the two are not caught in the same instant)
+    return (d, "") if ok else ({}, RESET)
+
+
+class Window:
+    """Adds up the counters over a window of time: the differences of neighbouring snapshots, each with the width of its counter. The difference between the first and the last
+    snapshot is not enough, the counters go round. What nobody can tell is not guessed: bad (performance counters) and bad_v (pictures) say from where on and why."""
+
+    def __init__(self, jtag):
+        self.jtag, self.n, self.bad, self.bad_v, self.dt = jtag, {}, "", "", 0.0
+        self.last = self.snap()
+        self.begin, self.mhz = self.last[0], (self.last[2] or {}).get("mhz")
+
+    def snap(self) -> tuple[float, float, dict | None, dict | None]:
+        """time before, time after, performance counters, pictures"""
+        t0 = now()
+        b0, b4, b5, b6 = self.jtag.read_fps_pmu_snapshot()
+        t1 = now()
+        p = decode_pmu(b5) if b0[7] >> 16 == 0x55AA else None
+        if p:
+            p.update(decode_flush_pmu(b6) or {}, ins=b0[4])
+        return t0, t1, p, decode_video_fps(b4)
+
+    def step(self):
+        """one more snapshot"""
+        a, b = self.last, self.snap()
+        self.last, self.dt = b, b[0] - self.begin
+        lo, hi, at = max(0.0, b[0] - a[1]), b[1] - a[0], f" (at {self.dt:.0f} s)"
+        d, why = pmu_delta(a[2], b[2], lo, hi)
+        e, why_v = vid_delta(a[3], b[3], hi)
+        if why in (RESET, OTHER):
+            why_v = why                              # (the same reset)
+        self.bad = self.bad or why and why + at
+        self.bad_v = self.bad_v or why_v and why_v + at
+        for k, x in ((d if not self.bad else {}) | (e if not self.bad_v else {})).items():
+            self.n[k] = self.n.get(k, 0) + x
+
+    def pct(self, k: str) -> float:
+        return 100.0 * self.n[k] / max(self.n["cyc"], 1)
+
+    def rate(self, k: str, form: str, unit: float = 1.0) -> str:
+        """a counter a second, or n/a"""
+        return format(self.n[k] / self.dt / unit, form) if not (self.bad_v if k in VID_COUNTERS else self.bad) else "n/a".rjust(int(form.split(".")[0] or 0))
+
+    def text(self) -> str:
+        """the shares of the clocks"""
+        n = self.n
+        return (f"L1D_miss={self.pct('l1d_miss'):.1f}%  L2_DDR4={self.pct('l2_miss'):.1f}%  TLB_walk={self.pct('tlb_walk'):.1f}%  UC_hit={self.pct('uc_hit'):.1f}%  "
+                f"Flush={self.pct('flush'):.1f}%  HUM_hits={n['hum_hit']:,} ({self.rate('hum_hit', '.1f', 1e3)}k/s)")
+
+    def ipc(self) -> float:
+        return self.n["ins"] / max(self.n["cyc"], 1)
+
+    def line(self, mode: str) -> str:
+        """The line for programs (tools/lab/board/pmu.py). What is not valid is null, and its counters are not there."""
+        ok, ok_v = not self.bad, not self.bad_v
+        return "PMU_JSON " + json.dumps({
+            "mode": mode, "seconds": round(self.dt, 3), "mhz": self.mhz, "valid": ok, "reason": self.bad,
+            "events_per_clock": round(self.ipc(), 3) if ok else None, "mips": round(self.n["ins"] / self.dt / 1e6, 2) if ok else None,
+            "fps": round(self.n["uniq_tot"] / self.dt, 2) if ok_v else None, "vs": round(self.n["vs_tot"] / self.dt, 2) if ok_v else None, "fps_reason": self.bad_v,
+            "counters": {k: x for k, x in self.n.items() if (ok_v if k in VID_COUNTERS else ok)}})
+
+
+def measure_pmu(jtag, seconds: int):
+    w = Window(jtag)
+    k = math.ceil(seconds * 1e6 * (w.mhz or 200) / (PMU_ROUND / 2))      # a long window in parts of at most half the time in which a counter can go round: a busy computer may be late
+    for _ in range(k):
+        time.sleep(seconds / k)
+        w.step()
+    if w.bad:
+        print(f"=== KU5P-X86 Hardware PMU ({w.dt:.2f}s @ {w.mhz or 0:.1f} MHz) ===\n  NOT VALID: {w.bad}")
+    else:
+        print(f"=== KU5P-X86 Hardware PMU ({w.dt:.2f}s @ {w.mhz:.1f} MHz, cyc={w.n['cyc']:,}) ===")
+        print(f"  IPC={w.ipc():.3f}  MIPS={w.rate('ins', '.2f', 1e6)}  {w.text()}")
+        fl_line = fmt_flush_breakdown(w.n)
+        if fl_line:
+            print(f"  {fl_line}")
+    print(w.line("pmu"))
+
+
+def measure_fps(jtag, seconds: int):
+    """The lines in between show the whole window up to there, not the last second alone (1s_uniq and 1s_vs do: they are counted in the FPGA)."""
+    w = Window(jtag)
+    v = None
+    for i in range(seconds):
+        time.sleep(1.0)
+        w.step()
+        v = w.last[3] or v
+        s = f"src={v['src_w']}x{v['src_h']} -> HDMI={v['disp_w']}x{v['disp_h']}@{v['scale']}x({v['left']},{v['top']}) 1s_uniq={v['uniq_fps']:2d}fps 1s_vs={v['vs_fps']:2d}Hz" if w.last[3] else "no picture data"
+        pmu_s = f"NOT VALID: {w.bad}" if w.bad else (f"IPC={w.ipc():.2f} L1Dm={w.pct('l1d_miss'):.1f}% L2m={w.pct('l2_miss'):.1f}% TLBw={w.pct('tlb_walk'):.1f}% "
+                                                     f"HUM={w.rate('hum_hit', '.0f', 1e3)}k/s")
+        print(f"  [t+{i+1:02d}s] {s} | avg_uniq={w.rate('uniq_tot', '5.2f')}fps avg_vs={w.rate('vs_tot', '5.2f')}Hz mips={w.rate('ins', '6.2f', 1e6)} | {pmu_s}", flush=True)
+    box = f"HDMI={v['disp_w']}x{v['disp_h']}@{v['scale']}x+({v['left']},{v['top']})" if v else "HDMI=?"
+    print(f"=== SUMMARY ({w.dt:.2f}s): avg_uniq_fps={w.rate('uniq_tot', '.2f')} fps  avg_vs={w.rate('vs_tot', '.2f')} Hz  avg_mips={w.rate('ins', '.2f', 1e6)} MIPS  {box} ===")
+    if w.bad_v:
+        print(f"=== PICTURES NOT VALID: {w.bad_v} ===")
+    if w.bad:
+        print(f"=== PMU ({w.mhz or 0:.1f} MHz): NOT VALID: {w.bad} ===")
+    else:
+        print(f"=== PMU ({w.mhz:.1f} MHz): IPC={w.ipc():.3f}  {w.text()} ===")
+        fl_line = fmt_flush_breakdown(w.n)
+        if fl_line:
+            print(fl_line)
+    print(w.line("fps"))
 
 
 def card_word(words: list[str]) -> int:
@@ -640,9 +797,9 @@ def main():
     ap.add_argument("--dump", action="store_true", help="Read 256-bit USER4 telemetry once")
     ap.add_argument("--xray", action="store_true", help="Read all 4 USER4 X-Ray banks (regs, faults, IRQs, UDP)")
     ap.add_argument("--read-rtc", action="store_true", help="Read onboard battery-backed PCF8563 hardware RTC")
-    ap.add_argument("--pmu", type=int, default=0, help="Measure hardware PMU breakdown over N seconds")
+    ap.add_argument("--pmu", type=int, default=0, help="Measure hardware PMU breakdown over N seconds (IPC and MIPS: retired events, not the instructions of the simulator)")
     ap.add_argument("--mode", action="store_true", help="Print columns and rows of the picture on the screen")
-    ap.add_argument("--fps", type=int, default=0, help="Measure exact hardware S3 unique FPS, MIPS & PMU over N seconds")
+    ap.add_argument("--fps", type=int, default=0, help="Measure exact hardware S3 unique FPS, MIPS & PMU over N seconds (any length; IPC and MIPS as for --pmu)")
     ap.add_argument("--profile", type=int, default=0, metavar="SEC", help="Statistical profile of the running software over SEC seconds (from s17 on)")
     ap.add_argument("--set-rtc", default=None, help="Set onboard PCF8563 RTC ('now' or 'YYYY-MM-DD HH:MM:SS')")
     ap.add_argument("--watch", type=int, default=0, help="Poll USER4 telemetry for N seconds")
@@ -682,87 +839,12 @@ def main():
         if args.profile > 0:
             report_profile(jtag.profile(args.profile), args.profile)
         if args.pmu > 0:
-            t0 = time.monotonic()
-            b0_a, _, b5_a, b6_a = jtag.read_fps_pmu_snapshot()
-            pa = decode_pmu(b5_a)
-            fa = decode_flush_pmu(b6_a)
-            if pa is None:
-                print("Hardware PMU Bank 5 unavailable (legacy bitstream)")
-            else:
-                time.sleep(float(args.pmu))
-                t1 = time.monotonic()
-                b0_b, _, b5_b, b6_b = jtag.read_fps_pmu_snapshot()
-                pb = decode_pmu(b5_b)
-                fb = decode_flush_pmu(b6_b)
-                dt = t1 - t0
-                d_cyc = (pb["cyc"] - pa["cyc"]) & 0xFFFFFFFF
-                d_ins = (b0_b[4] - b0_a[4]) & 0xFFFFFFFF
-                d_l1d = (pb["l1d_miss"] - pa["l1d_miss"]) & 0xFFFFFFFF
-                d_hum = (pb["hum_hit"] - pa["hum_hit"]) & 0xFFFFFFFF
-                d_l2  = (pb["l2_miss"] - pa["l2_miss"]) & 0xFFFFFFFF
-                d_tlb = (pb["tlb_walk"] - pa["tlb_walk"]) & 0xFFFFFFFF
-                d_uc  = (pb["uc_hit"] - pa["uc_hit"]) & 0xFFFFFFFF
-                d_fl  = (pb["flush"] - pa["flush"]) & 0xFFFFFFFF
-                c = max(d_cyc, 1)
-                print(f"=== KU5P-X86 Hardware PMU ({dt:.2f}s @ {pb['mhz']:.1f} MHz, cyc={d_cyc:,}) ===")
-                print(f"  IPC={d_ins/c:.3f}  MIPS={d_ins/dt/1e6:.2f}  "
-                      f"L1D_miss={100*d_l1d/c:.1f}%  L2_DDR4={100*d_l2/c:.1f}%  "
-                      f"TLB_walk={100*d_tlb/c:.1f}%  UC_hit={100*d_uc/c:.1f}%  "
-                      f"Flush={100*d_fl/c:.1f}%  HUM_hits={d_hum:,} ({d_hum/dt/1e3:.1f}k/s)")
-                fl_line = fmt_flush_breakdown(fa, fb, d_cyc, d_ins)
-                if fl_line:
-                    print(f"  {fl_line}")
+            measure_pmu(jtag, args.pmu)
         if args.mode:
             v = decode_video_fps(jtag.read_fps_pmu_snapshot()[1])
             print(v["src_w"], v["src_h"]) if v else print(0, 0)
         if args.fps > 0:
-            t0 = time.monotonic()
-            b0_a, b4_a, b5_a, b6_a = jtag.read_fps_pmu_snapshot()
-            va = decode_video_fps(b4_a)
-            pa = decode_pmu(b5_a)
-            fa = decode_flush_pmu(b6_a)
-            ins_a = b0_a[4]
-            samples = []
-            for i in range(args.fps):
-                time.sleep(1.0)
-                t1 = time.monotonic()
-                b0_b, b4_b, b5_b, b6_b = jtag.read_fps_pmu_snapshot()
-                vb = decode_video_fps(b4_b)
-                pb = decode_pmu(b5_b)
-                fb = decode_flush_pmu(b6_b)
-                dt = t1 - t0
-                d_ins = (b0_b[4] - ins_a) & 0xFFFFFFFF
-                d_uniq = (vb["uniq_tot"] - va["uniq_tot"]) & 0xFFFFFFFF
-                d_vs = (vb["vs_tot"] - va["vs_tot"]) & 0x3FFFF
-                samples.append((dt, d_uniq, d_vs, d_ins, vb, pb, fb))
-                pmu_s = ""
-                if pa and pb:
-                    dc = max((pb["cyc"] - pa["cyc"]) & 0xFFFFFFFF, 1)
-                    dl1 = (pb["l1d_miss"] - pa["l1d_miss"]) & 0xFFFFFFFF
-                    dl2 = (pb["l2_miss"] - pa["l2_miss"]) & 0xFFFFFFFF
-                    dtl = (pb["tlb_walk"] - pa["tlb_walk"]) & 0xFFFFFFFF
-                    dhm = (pb["hum_hit"] - pa["hum_hit"]) & 0xFFFFFFFF
-                    pmu_s = f" | IPC={d_ins/dc:.2f} L1Dm={100*dl1/dc:.1f}% L2m={100*dl2/dc:.1f}% TLBw={100*dtl/dc:.1f}% HUM={dhm/dt/1e3:.0f}k/s"
-                print(f"  [t+{i+1:02d}s] src={vb['src_w']}x{vb['src_h']} -> HDMI={vb['disp_w']}x{vb['disp_h']}@{vb['scale']}x({vb['left']},{vb['top']}) "
-                      f"1s_uniq={vb['uniq_fps']:2d}fps 1s_vs={vb['vs_fps']:2d}Hz | "
-                      f"avg_uniq={d_uniq/dt:5.2f}fps avg_vs={d_vs/dt:5.2f}Hz mips={d_ins/dt/1e6:6.2f}{pmu_s}", flush=True)
-            if samples:
-                dt, d_uniq, d_vs, d_ins, vb, pb, fb = samples[-1]
-                print(f"=== SUMMARY ({dt:.2f}s): avg_uniq_fps={d_uniq/dt:.2f} fps  avg_vs={d_vs/dt:.2f} Hz  "
-                      f"avg_mips={d_ins/dt/1e6:.2f} MIPS  HDMI={vb['disp_w']}x{vb['disp_h']}@{vb['scale']}x+({vb['left']},{vb['top']}) ===")
-                if pa and pb:
-                    dc = max((pb["cyc"] - pa["cyc"]) & 0xFFFFFFFF, 1)
-                    dl1 = (pb["l1d_miss"] - pa["l1d_miss"]) & 0xFFFFFFFF
-                    dhm = (pb["hum_hit"] - pa["hum_hit"]) & 0xFFFFFFFF
-                    dl2 = (pb["l2_miss"] - pa["l2_miss"]) & 0xFFFFFFFF
-                    dtl = (pb["tlb_walk"] - pa["tlb_walk"]) & 0xFFFFFFFF
-                    duc = (pb["uc_hit"] - pa["uc_hit"]) & 0xFFFFFFFF
-                    dfl = (pb["flush"] - pa["flush"]) & 0xFFFFFFFF
-                    print(f"=== PMU ({pb['mhz']:.1f} MHz): IPC={d_ins/dc:.3f}  L1D_miss={100*dl1/dc:.1f}%  L2_DDR4={100*dl2/dc:.1f}%  "
-                          f"TLB_walk={100*dtl/dc:.1f}%  UC_hit={100*duc/dc:.1f}%  Flush={100*dfl/dc:.1f}%  HUM_hits={dhm:,} ({dhm/dt/1e3:.1f}k/s) ===")
-                    fl_line = fmt_flush_breakdown(fa, fb, dc, d_ins)
-                    if fl_line:
-                        print(fl_line)
+            measure_fps(jtag, args.fps)
         if args.hdmi is not None:
             b4, b7 = jtag.read_hdmi_bank()
             v = decode_video_fps(b4)

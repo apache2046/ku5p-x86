@@ -99,8 +99,9 @@ static void zero_sys_inputs(Vx86_k62_top* dut) {
   dut->init_tr_flags   = 0;
 }
 
-// --pm-stdin: one instruction (step mode). --pm-run: free running until nothing retires for 400 clocks (or $PM_IDLE; HLT waits for an interrupt); eip is then the address of
-// the oldest instruction, which is the HLT. The same input and output lines.
+// --pm-stdin: one instruction (step mode). --pm-run: free running until the processor sleeps in HLT; eip is then the address of the oldest instruction, which is the HLT. (Not "until nothing
+// retires for a while": a REP OUTS of 512 elements retires nothing for more than 2,000 clocks.) The same input and output lines. The first number of the answer is how it ended:
+// 1 the instruction or the program is through, 0 the clocks were used up before, 2 the processor has stopped at an exception that it cannot deliver.
 static int run_pm_stdin(bool to_halt) {
   constexpr size_t RAM_SZ = 64 * 1024 * 1024;
   std::vector<uint8_t> mem(RAM_SZ, 0);
@@ -108,8 +109,6 @@ static int run_pm_stdin(bool to_halt) {
   std::vector<uint32_t> dirty_addrs;
   dirty_addrs.reserve(4096);
 
-  const char* ie = std::getenv("PM_IDLE");
-  const uint32_t idle_max = ie ? std::atoi(ie) : 400;
   Vx86_k62_top* dut = nullptr;
   std::string line;
   while (std::getline(std::cin, line)) {
@@ -232,8 +231,8 @@ static int run_pm_stdin(bool to_halt) {
     bool     saw_fault  = false, last_flt = false;
     uint32_t fault_vec  = 0;
     uint32_t fault_err  = 0;
-    bool     done_ok    = false;
-    uint32_t ret_last   = 0, ret_idle = 0;
+    int      how        = 0;                 // 1 done, 0 out of time, 2 stopped by an exception that cannot be delivered
+    uint32_t asleep     = 0;
 
     for (uint32_t cyc = 0; cyc < max_cyc; ++cyc) {
       dut->mem_ack = 0;
@@ -306,27 +305,26 @@ static int run_pm_stdin(bool to_halt) {
         fault_err = dut->dbg_sys_fault_err;
       }
 
-      if (dut->halted && last_flt) break;              // stopped by an exception that cannot be delivered: that is not the end of the case (ok = 0)
+      if (dut->halted && last_flt) { how = 2; break; }
       if (to_halt) {
-        ret_idle = (dut->cnt_retired_uops == ret_last && !mem_busy && dut->dbg_sq_empty) ? ret_idle + 1 : 0;
-        ret_last = dut->cnt_retired_uops;
-        if (ret_idle > idle_max) { done_ok = true; break; }
+        asleep = (dut->dbg_sleeping && !mem_busy && dut->dbg_sq_empty) ? asleep + 1 : 0;
+        if (asleep >= 2) { how = 1; break; }             // (twice: with TF = 1 HLT sleeps for one clock before the trap)
         continue;
       }
       if (dut->dbg_step_done && dut->dbg_sq_empty) {
-        done_ok = true;
+        how = 1;
         break;
       }
       if (dut->halted && dut->dbg_sq_empty) {
-        done_ok = true;
+        how = 1;
         break;
       }
     }
 
     // Emit single-line result:
-    // RES <ok> <fault> <fvec> <ferr> <eip> <eflags> <eax..edi> <cr0> <cpl> <6x seg sel base lim flags> <tr sel base lim flags> <ldtr sel base lim flags> <chk_bytes...>
+    // RES <how it ended: 1, 0, 2> <fault> <fvec> <ferr> <eip> <eflags> <eax..edi> <cr0> <cpl> <6x seg sel base lim flags> <tr sel base lim flags> <ldtr sel base lim flags> <chk_bytes...>
     std::printf("RES %d %d %x %x %x %x %x %x %x %x %x %x %x %x %x %x",
-                done_ok ? 1 : 0, saw_fault ? 1 : 0, fault_vec, fault_err,
+                how, saw_fault ? 1 : 0, fault_vec, fault_err,
                 to_halt ? dut->dbg_rob_head_pc : dut->dbg_last_ret_next_pc, dut->arch_eflags,
                 dut->arch_eax, dut->arch_ecx, dut->arch_edx, dut->arch_ebx,
                 dut->arch_esp, dut->arch_ebp, dut->arch_esi, dut->arch_edi,

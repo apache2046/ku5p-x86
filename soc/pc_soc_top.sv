@@ -518,7 +518,7 @@ module pc_soc_top #(
     .dbg_st_commit_v (), .dbg_st_commit_addr(), .dbg_st_commit_wdata(),
     .dbg_st_commit_be(), .dbg_st_commit_hi_wdata(), .dbg_st_commit_hi_be(),
     .dbg_sys_done    (dbg_sys_done), .dbg_sys_faulted(dbg_sys_faulted), .dbg_sys_fault_vec(dbg_sys_fault_vec),
-    .dbg_sys_fault_err(dbg_sys_fault_err), .dbg_sys_done_eip(dbg_sys_done_eip),
+    .dbg_sys_fault_err(dbg_sys_fault_err), .dbg_sys_done_eip(dbg_sys_done_eip), .dbg_sleeping(),
     .dbg_f1_pc       (dbg_f1_pc), .dbg_fb_cnt(), .dbg_uq_cnt(),
     .dbg_rob_cnt     (dbg_rob_cnt), .dbg_rob_head_pc(dbg_rob_head_pc), .dbg_rob_head_op(dbg_rob_head_op),
     .cnt_cycles      (), .cnt_retired_insns(), .cnt_retired_uops(),

@@ -10,7 +10,7 @@ for k in sys.argv[6:]:
     if k.replace('.', '').isdigit(): time.sleep(float(k))
     elif k.startswith('='): b.type(k[1:].replace('\\n', '\n'), 0.03)
     else: b.key(*k.split('+'), delay=0.4)
-o = subprocess.run(['python3', '-B', (labpath.W + '/tools/ku5_jtag_probe.py'), '--fps', fs], capture_output=True, text=True).stdout; print('\n'.join(l[:230] for l in o.split('\n') if 'SUMMARY' in l or 'PMU' in l or 'FLUSH' in l))
+o = subprocess.run(['python3', '-B', (labpath.W + '/tools/ku5_jtag_probe.py'), '--fps', fs], capture_output=True, text=True).stdout; print('\n'.join(l[:230] for l in o.split('\n') if l.startswith('===')))
 P = []
 for i in range(sh): f = f'{O}/{n}_{i}.png'; b.snap(f); P.append(f); time.sleep(2.5)
 R = sorted(glob.glob(f'../apps/{n.split("-")[0]}/ref/*.png'))[:4]; im = Image.new('RGB', (4 * 400, 600))

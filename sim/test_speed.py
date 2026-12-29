@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""test_speed.py cpu | voodoo [--tb <simulator>] [--save] [--jobs n]: has anything become slower? Clocks of small programs against tests/baselines/speed.json.
+"""test_speed.py cpu | long | voodoo [--tb <simulator>] [--save] [--jobs n]: has anything become slower? Clocks of small programs against tests/baselines/speed.json.
   cpu      what operating systems do all the time (page walks, the first write in a page, page faults, interrupts, segment loads, flags) and ten compiled programs, whose results are checked, too
+  long     two more programs that take 3 times as long as all of "cpu" (bit fields, Fourier transform): after a change of memory accesses, x87 or retirement
   voodoo   a fast fill and eight scenes on the 3D card, and the checksums of their pictures
 The simulation gives the same number every time, so every difference is a consequence of a change: all are printed. Wrong: one that is more than 1 % (and more than a clock) slower, or a group that is 0.3 % slower on
 average. When a change is meant to cost or gain something: --save, and the reason in the commit. (Other speed checks: run_perf_suite.py probes, soc_vgawr.py --check, the longest waits in vid-port, 'time' in link-5.)"""
@@ -43,7 +44,7 @@ PAGES = ps.PM_HEADER + ps.SETUP_PAGING_4K + """
     pop edx
     dec edx
     jz .end
-    cmp ebp, 0                      ; pages that stay clean cannot be measured twice: the first pass counts
+    cmp ebp, 0                      ; 0: the first pass counts, for clean and for written pages alike (a second pass has other contents, and other caches)
     jne .again
 .end:
     out 0xF4, al
@@ -82,25 +83,25 @@ FAULT = ps.SETUP_PAGING_4K + """
 """
 def cpu_probes():
     P = [(n, o, s) for n, o, u, s in ps.PROBES]
-    for name, op in (('load', 'mov eax, [edi]'), ('store', 'mov [edi], ecx'), ('add', 'add [edi], ecx'), ('lock inc', 'lock inc dword [edi]'), ('xchg', 'xchg [edi], ebx'), ('bts', 'bts dword [edi], 3'), ('cmpxchg8b', 'cmpxchg8b [edi]')):
-        for d in (0, 1): P.append((f'page {name}, {"written before" if d else "clean"}', 64, PAGES % (0x40 * d, d, op)))
+    for name, op in (('load', 'mov eax, [edi]'), ('store', 'mov [edi], ecx'), ('add', 'add [edi], ecx'), ('lock inc', 'lock inc dword [edi]'), ('xchg', 'xchg [edi], ebx'), ('bts', 'bts dword [edi], 3'), ('cmpxchg8b, equal', 'xor eax, eax\n    xor edx, edx\n    cmpxchg8b [edi]'), ('cmpxchg8b, not equal', 'mov eax, 1\n    xor edx, edx\n    cmpxchg8b [edi]')):
+        for d in (0, 1): P.append((f'page {name}, {"written before" if d else "clean"}', 64, PAGES % (0x40 * d, 0, op)))
     P += [('page fault and restart', 50, LOOP % (FAULT, 'and dword [0x21600], ~1\n invlpg [edi]\n mov eax, [edi]', 'pf: or dword [0x21600], 1\n add esp, 4\n iretd\nalign 8\nidtr: dw 0x7FF\n dd 0x14000')),
           ('mov es', 200, LOOP % ('', 'mov eax, 0x10\n' + 'mov es, ax\n' * 4, '')), ('push es, pop es', 100, LOOP % ('', 'push es\n pop es\n' * 2, '')), ('pushfd, popfd', 100, LOOP % ('', 'pushfd\n popfd\n' * 2, '')),
           ('cli, sti', 100, LOOP % ('', 'cli\n sti\n' * 2, '')), ('far call and return', 50, LOOP % ('', 'call 0x08:far1', 'far1: retf')), ('lock cmpxchg', 100, LOOP % ('mov edi, 0x30000', 'lock cmpxchg [edi], edx\n' * 2, '')),
           ('random jump over an instruction', 200, LOOP % ('mov ebx, 12345', 'imul ebx, ebx, 1103515245\n add ebx, 12345\n test ebx, 0x10000\n jz $+4\n mov edi, ebx\n' * 4, '')),      # (joined with it: nothing to predict)
           ('rep stosd 4 KB', 50, LOOP % ('xor eax, eax', 'mov edi, 0x30000\n mov edx, ecx\n mov ecx, 1024\n rep stosd\n mov ecx, edx', '')), ('ld, st of 8 bytes across a line', 200, LOOP % ('mov edi, 0x3001C', 'fld qword [edi]\n fstp qword [edi]\n' * 2, ''))]
     return P
-def cpu(a):
+def cpu(a, names=('alu4', 'copy8', 'bits3', 'idea4000', 'huff5000', 'ray96', 'coremark_algo', 'dhrystone', 'sort8111', 'nb_lu'), group='programs'):
     ps.TB = rp.TB = a.tb or R + '/sim/tb_k62'; M = {m[0]: m for m in rp.MACRO_BENCHES}
-    names = ('alu4', 'copy8', 'bits3', 'idea4000', 'huff5000', 'ray96', 'coremark_algo', 'dhrystone', 'sort8111', 'nb_lu')
     def prog(n):
         _, path, want, extras, _, lim = M[n]; r = rp.run_macro(n, path, want, extras, 25, lim)
         return r['kcyc'] if r['pass'] else f'wrong result {r["ebx"]}, not {want}'
     def probe(p):
         try: return ps.run_probe('p', p[1], '', p[2], 25)['cycles']
         except RuntimeError as e: return str(e)[:300]
-    P = cpu_probes()
-    with cf.ThreadPoolExecutor(a.jobs) as x: X = [x.submit(prog, n) for n in reversed(names)], [x.submit(probe, p) for p in P]; return {'programs': dict(zip(reversed(names), (f.result() for f in X[0]))), 'system': {p[0]: f.result() for p, f in zip(P, X[1])}}
+    P = cpu_probes() if group == 'programs' else []
+    with cf.ThreadPoolExecutor(a.jobs) as x: X = [x.submit(prog, n) for n in reversed(names)], [x.submit(probe, p) for p in P]; return {group: dict(zip(reversed(names), (f.result() for f in X[0])))} | ({'system': {p[0]: f.result() for p, f in zip(P, X[1])}} if P else {})
+def long(a): return cpu(a, ('nb_bitfield', 'nb_fourier'), 'long')
 def voodoo(a):
     import voodoo_bench as vb
     if a.tb: vb.X = a.tb
@@ -128,8 +129,8 @@ def compare(now):
             if m > 0.3: bad.append(f'{g}: {m:+.2f} % on average')
     return bad
 if __name__ == '__main__':
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument('part', choices=('cpu', 'voodoo')); ap.add_argument('--tb'); ap.add_argument('--save', action='store_true'); ap.add_argument('--jobs', type=int, default=4); a = ap.parse_args()
-    now = {'cpu': cpu, 'voodoo': voodoo}[a.part](a); wrong = [f'{k}: {v}' for g, T in now.items() if g != 'pictures' for k, v in T.items() if not isinstance(v, int)]
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument('part', choices=('cpu', 'long', 'voodoo')); ap.add_argument('--tb'); ap.add_argument('--save', action='store_true'); ap.add_argument('--jobs', type=int, default=4); a = ap.parse_args()
+    now = {'cpu': cpu, 'long': long, 'voodoo': voodoo}[a.part](a); wrong = [f'{k}: {v}' for g, T in now.items() if g != 'pictures' for k, v in T.items() if not isinstance(v, int)]
     if a.save:
         if wrong: sys.exit('not saved: ' + '; '.join(wrong))
         J = json.load(open(B)) if os.path.exists(B) else {}; J.update(now); json.dump(J, open(B, 'w'), indent=1); print('saved:', {g: len(T) for g, T in now.items()}); sys.exit()

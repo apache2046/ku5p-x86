@@ -23,7 +23,9 @@
 | `bd.py` | bd.py — thin client for the KU5 UDP server's web API (keys, mouse, screenshots) |
 | `boardq.py` | boardq.py <fullboard arguments>...: queue for the board: waits until neither after.py nor fullboard.py runs and it has the lock, then starts fullboard.py (the board can do one thing at a time) |
 | `bootloop.py` | bootloop.py <tag> <n> [timeout s]: reset the PC (JTAG) n times without configuring the FPGA; time until the desktop is there; a picture, the registers and the server's log when it is not |
+| `cardcheck.py` | cardcheck.py <image of the card> [disk]: is the disk that the PC got from the card the one of the image? Reads it back out of the DDR4 of the running board (GET /look of a server without a disk, which is started here if none runs; the FPGA is not configured, t … |
 | `cdcheck.py` | cdcheck.py <bitstream> [image]: the CD-ROM drive in Windows 98 on the board. Two discs made of folders (a big file of random numbers, small files with long names, folders); Windows copies the first one to D: in a DOS box, the host compares what arrived byte by … |
+| `cleanclones.py` | cleanclones.py [delete]: the clones of disk images that start.py makes for every test (img/n<day><time>.img with .cow, .cow.id): lists, or deletes, those older than an hour that no server uses. Images with names of their own are never touched |
 | `clk.py` | clk.py <png> <x> <y> [double]: click at a screen position, photograph |
 | `colorshd.py` | colorshd.py [again] [hold=1200]: COLORS on the board against what a monitor must get, bit by bit: every dot of every mode; how many are exact, and the error of each colour |
 | `colorsloop.py` | colorsloop.py <n>: colorshd.py again and again on the Windows that runs, until a mode is not exact; then the palette that was really shown is worked out from the picture (8 bits: every index 0..255 has its own place) and kept: hdmi/colors_bad.json (December 27 … |
@@ -44,6 +46,7 @@
 | `diskspeed.py` | diskspeed.py <file on the guest>: DOS prompt copies the file to NUL; my server's log gives the rate |
 | `disktrace.py` | disktrace.py <name> <bitstream> [scenario,...]: boots a fresh image with the disk server's trace, runs the scenarios (boot is always the first), shuts Windows down; .build/lab/board/trace/<name>.bin and .json (marks: name, seconds) |
 | `dos.py` | dos.py <png> <wait_s> <cmd> [<cmd> ...]: type commands into the open DOS box, wait after each, photograph the text area (found by its black background, x2) |
+| `dosbench.py` | dosbench.py <bitstream> [tag]: programs of Phil's DOS benchmark pack as other FPGA projects run them: 3DBench 1.0c, PC Player Benchmark (/vgamode), Doom demo3 with max.cfg, Quake 1.06 demo1 with mode0.cfg without sound; in a DOS box of Windows 98, three times  … |
 | `dosbox.py` | start programs on the board with a check on the picture (keys sent to a desktop that is not ready are lost), and marks that tell a new result file from an old one open_box(b): a DOS box with the prompt D:\>; start_prog(b, cmd): Start / Run, until th … |
 | `dosgames.py` | dosgames.py <tag>: the DOS games of D:\ERAG\RUNG.BAT (Doom, Heretic, Hexen, Strife, Quake); results res64/<tag>_dg.txt, host times of the display modes in res64/<tag>_dg_times.txt |
 | `doshd.py` | doshd.py <name> <directory on D:> <command> <wait> <seconds> [keys to leave]: a DOS game from a DOS box, every HDMI picture recorded; both frame counters (HDMI, JTAG), flashes, tears |
@@ -56,6 +59,8 @@
 | `fillmore.py` | fillmore.py <tag> [name=value]...: the column of a version in docs/results-more.json, from its raw files: refbench.py (res64/<tag>_runl.txt), newgames.py (<tag>_ng.json, <tag>a_ng.json), diskab.py (in <tag>_qual.txt), unreal.py; values read from a picture (MDK … |
 | `film.py` | film.py <key> <seconds> [interval]: hold a key and take pictures meanwhile: how many are different, sheet of them in sheet.png |
 | `firstcheck.py` | firstcheck.py <tag>: the first checks of a new bitstream: GDICHK (random GDI operations against a DIB, pixel by pixel) in several modes, VGAWR (clocks per write through the window at A0000h). Results: res64/<tag>_gdi*.txt, res64/<tag>_vgawr.txt |
+| `flashboot.py` | flashboot.py [disk,...]: the board without the computer: the FPGA loads itself from its configuration flash (openFPGALoader -r, as after power on), the PC starts from the card in the slot, no server runs. JTAG only gives the order and chooses the disk (the men … |
+| `flashinfo.py` | flashinfo.py DUMP.bin [OTHER.bin]: what is in a dump of the configuration flash (openFPGALoader --dump-flash): bitstreams with their IDCODE and options, how much is used, whether the upper half only repeats the lower one; with OTHER: are they the same |
 | `flip60.py` | flip60.py [hold ms]: FLIPCHK.EXE (in D:\) from an open DOS prompt; screenshots as fast as possible; every one is identified by the numbers drawn into it and compared pixel by pixel |
 | `flipboard.py` | flipboard.py <tag> [hold ms]: run FLIPCHK.EXE on the board, take screenshots all the time, fetch its log; every screenshot is matched exactly against the two pictures of every mode; then the sequence of pictures shown is compared with what the program expects |
 | `fliphd.py` | fliphd.py [hold ms] [again]: FLIPCHK (all DirectDraw modes, page flips) with the capture card as the witness: EVERY HDMI picture is recorded (60 a second), identified by the numbers drawn into it and compared pixel by pixel. A picture must be one of the two dr … |
@@ -66,7 +71,7 @@
 | `flipwhy.py` | the screenshots of flip60.py that differ from their picture: is every pixel that of picture 0, picture 1 or not drawn yet (black / previous mode)? |
 | `fpsq.py` | fpsq.py <seconds> [label]: frame rate and the main counters on one line |
 | `fsbox.py` | fsbox.py <tag> [rounds]: DOS boxes on the full screen: open two boxes, switch each to the full screen, switch between them, back to windows; the text of the full screens is compared with the VGA font (any glyph that is not in the font counts as damaged). Pictu … |
-| `fsckimg.py` | fsckimg.py <image>...: checks both FAT file systems of disk images (fsck_msdos -n: nothing is changed, nothing is mounted); an image that is running has to be given as a clone |
+| `fsckimg.py` | fsckimg.py <image>...: checks both FAT file systems of disk images (fsck_msdos -n: nothing is changed, nothing is mounted); an image that is running has to be given as a clone. Exit code 0 only if both partitions of every image were found and checked and are i … |
 | `fullboard.py` | fullboard.py <bit> <tag> [parts]: the whole set of board tests for a bitstream, unattended. Every part starts Windows from a fresh copy of its image. Log: res64/<tag>_full.txt (one block per part, with the number of late answers of the disk server: figures of  … |
 | `gamehd.py` | gamehd.py <name> <seconds to wait> <seconds to record> <x y w h or 0> <command...>: a game through GRUN (ended after the time), all different HDMI pictures recorded (.build/lab/hdmi/g_<name>.rgb); prints pictures a second (each second), short-lived pictures (g … |
 | `gamet.py` | gamet.py <name> <start wait s> <fps seconds> <shots> <command> [keys before measuring ...]: start a program from the DOS box, press keys (kk syntax), measure unique frames, take pictures -> S/apps/_shots/<name>_<i>.png and a sheet with the reference |
@@ -97,7 +102,7 @@
 | `moregames.py` | moregames.py <bit> <tag> [game,...]: the other games, each from a fresh start of Windows: Shadow Warrior and Destruction Derby (need the single-step trap), Duke Nukem 3D, GTA, WarCraft II demo, ZSNES (MMX). Pictures frames/mg_<tag>_<game>_<n>.png and one sheet … |
 | `mousechk.py` | mousechk.py [n]: the virtual mouse on the board (link version 2): n moves to random places, is the hardware cursor there? time for a move; then relative movements that must add up; text typed at full speed into a DOS box is read back from a file |
 | `mousediag.py` | mousediag.py [n] [seed]: like the first part of mousechk.py, but every move is written down: where to, where the cursor is after it has come to rest, how the error changes, and the counters of the link; then 5 s without any input: does the cursor stay? |
-| `netup.py` | netup.py check\|on\|off: direct cable to the board on the USB network port, without touching any other network. The host gets an address in a small range of its own (192.168.246.1/30). The board's address is fixed in its bitstream (10.10.23.246, inside the wired … |
+| `netup.py` | netup.py check\|on\|off: direct cable to the board on the USB network port, without touching any other network. The host gets an address in a small range of its own (192.168.246.1/30). The board's address is fixed in its bitstream (10.10.23.246, which may lie in … |
 | `newgames.py` | newgames.py <tag> [game,...]: the games of games_a.img, games_b.img, games_c.img and games_d.img (tsfull, ut, ut512) that have a batch file D:\NAME.BAT, one after the other from the desktop, with the same actions every time (the older games: wingames.py, moreg … |
 | `offfile.py` | offfile.py <image> <file on D:>... [--c] [--ls dir] [--df]: files of an image that is not being served (with the changes in its .cow file); --c: partition C:. As a module: Off(image, part).read(path) |
 | `oldrun.py` | oldrun.py <image name without ending> <file on D:>...: files of a finished run: image plus overlay (.cow), read without a server. As a module: Old(name).read(path) |
@@ -116,6 +121,7 @@
 | `pidig.py` | pi_data.txt of Super PI from the board against pi of the host (Chudnovsky series, binary splitting) |
 | `pimon.py` | pimon.py <n> <seconds>: run RUNPI <n> on the board; every few seconds MIPS / IPC (JTAG) and the disk requests of my server |
 | `pipc.py` | pipc.py <n> <seconds>: RUNPI <n>; every 5 s: flushes by kind and the most frequent PCs (JTAG) |
+| `pmu.py` | pmu.py <file>...: what ku5_jtag_probe.py --fps N or --pmu N has printed -> the values of the WHOLE window, all of the same window. In a script: pmu.read(text)['ipc']. Never take the first "IPC=" of the text: the lines [t+01s] are the window up to there. A valu … |
 | `prepimg.py` | prepimg.py <bitstream> <image> [dir to delete on D:]...: settings that unattended runs need, made inside Windows itself and kept in the image: no message about little disk space (DisableLowDiskSpaceBroadcast), a pointer without acceleration; the image is repla … |
 | `probe.py` | probe.py <seconds>: run DDPROBE.EXE on the board, wait for the desktop, fetch its log |
 | `prof.py` | prof.py <seconds> <out.npy> [n blocks]: statistical profile of the running machine: samples by JTAG (last retired linear address, CPL, halted), as fast as the cable allows; prints the share of the modules and of the hottest 64-byte blocks. Compare with a disas … |
@@ -126,7 +132,7 @@
 | `qualify.py` | qualify.py <bitstream> <tag> [first step]: everything a new bitstream goes through, one after the other (about 3.5 hours): checksums of the FPU and MMX units against the RTL, ReactOS, fullboard.py, CD-ROM, disk, mouse, reference benchmarks, the newer games. Lo … |
 | `refbench.py` | refbench.py <tag> <bitstream> [image] [skip=SUPERPI,QUAKE]: the benchmarks that have published results of processors of 1997 to 2001 (docs/research/cpu2000.md, section 6): Roy Longbottom's DOS programs, Super PI 1M, Quake 640x480, Doom, 7-Zip with a 4 MB dicti … |
 | `report.py` | report.py <reference tag> <tag>...: all board results of some versions side by side, read from the raw result files (nothing typed in by hand): markdown table, change against the reference in percent speed (times and realtics: old / new - 1; rates: new / old - … |
-| `resdoc.py` | resdoc.py <tag>: writes docs/RESULTS.md: the tables of mkresults.py, the new games (res64/<tag>_ng.json, _nga.json), refbench (res64/<tag>_rb.json or the numbers given in docs/results-more.json), timing from release/<tag>, and the fixed parts below. Values wit … |
+| `resdoc.py` | resdoc.py <tag of the measurements> [<release>]: writes docs/RESULTS.md (the release may be a later one than the version with the complete set of measurements: the document says so): the tables of mkresults.py, the new games (res64/<tag>_ng.json, _nga.json), r … |
 | `resp.py` | resp.py [n]: time from Ctrl+Esc until the start menu is on the screen, and from Escape until it is gone |
 | `restfps.py` | restfps.py <tag> <game>[,...]: like wingames.py, but the pointer rests at a border of the picture while the pictures are counted (the map scrolls): movements of the pointer make pictures of their own, and how many depends on the way the mouse reaches the PC. C … |
 | `rosshot.py` | ReactOS runs: pictures of the desktop after some time, the start menu, a program (screens of the board) |
@@ -141,7 +147,7 @@
 | `scflush.py` | scflush.py <tag> <replay index> <wait s>...: StarCraft replay at x16 from the desktop or the list; after each wait 20 s of the counters: IPC, misses, causes of the flushes |
 | `schd.py` | schd.py <replay index> <seconds> [x y]: StarCraft: load a replay, play it at x16 for a while (or 1x: 'one'), record every HDMI picture of the game's window; flash.py and tears of the picture |
 | `scleave.py` | leave StarCraft from wherever it is, to the desktop (the main menu is known by its green words; Escape or X there means Exit) |
-| `scmem.py` | scmem.py <tag> <replay index> <seconds>: StarCraft replay at x16, share of the time in L1D misses and in L2 misses (DDR4) every second, from the desktop |
+| `scmem.py` | scmem.py <tag> <replay index> <seconds>: StarCraft replay at x16, share of the time in L1D misses and in L2 misses (DDR4), from the desktop. Each line of the table is the window from the start up to there |
 | `scq.py` | scq.py — the board's StarCraft control (sc.py) driving a QEMU guest instead: scq.py <guest> replay <idx> <out.png> [start] |
 | `screplay.py` | screplay.py <index> <tag> [mapx mapy at_fraction]... : play one replay at x16 on the board, log progress bar vs wall time and PMU samples |
 | `screst.py` | all StarCraft measurements so far: replays at x16 (seconds, mean fps and IPC) and fights at 1x |
@@ -186,6 +192,7 @@
 | File | What it does |
 |---|---|
 | `adoptroute.py` | adoptroute.py <tag> <directive>: the result of routeone.py (out_<directive>) becomes the result of the build (out_pc_soc), where mkrelease.py and the checks look for it. Files that are there already (of another routing) stop it |
+| `archive.py` | archive.py <tag>...: a build that is not needed any more: logs, reports and REV.txt go to .build/archive/<tag>, the rest of .build/<tag> is deleted. Refuses a build that has a release or whose synthesis or routing runs |
 | `area.py` | area.py <tag> [<tag2>] [report]: LUT / FF / memory by module of one or two builds (opt_hier.rpt by default) |
 | `bld2.py` | bld2.py <tree> <name>: both simulators of a tree at the same time: ck/<name> and reg/tb_k62_<name> |
 | `bldclean.py` | bldclean.py <tag>...: an old build keeps its bitstream, reports, REV.txt and logs (.build/archive/builds/<tag>), checkpoints and copies of the sources go (the sources are the commit in REV.txt) |
@@ -335,7 +342,7 @@
 | `vdtdraw.c` | a small software Voodoo Graphics (one TMU) that replays a .vdt file: proves that the trace is complete, gives reference pictures and exact pixel counts. Written from the SST-1 specification; independent of the RTL. Not claimed to be exact in the las … |
 | `vdtrace.py` | vdtrace.py <tree>[,<tree>] [windows\|all] [think] [-v]: replays recorded frames of games in the Voodoo bench of the work trees (.build/wt/<tree>); one line a frame, checksums compared between the trees; -v: where the clocks go |
 | `vdunreal.py` | the Glide driver of Unreal (from its own disc) onto img/vd_games_a.img; the batch file waits for no refresh, as in the test of Unreal Tournament |
-| `vduplink.py` | vduplink.py <tag> [seconds of the first start] [options of the game]: the timedemo of Half-Life Uplink (ku1, three times) with the renderer chosen in its own menu (OpenGL, "3Dfx Mini Driver"); board: Windows shows the desktop, disk vd_games_c. Pictures frames/ … |
+| `vduplink.py` | vduplink.py <tag> [seconds of the first start] [options of the game]: the timedemo of Half-Life Uplink (ku1, three times; option sw: the game's own renderer; vsync: every swap waits for the retrace as the driver does by itself, a frame then takes a multiple of … |
 
 ## `vid/`：Pictures and video（linked into `.build/lab/vid/`）
 

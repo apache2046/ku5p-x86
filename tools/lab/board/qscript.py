@@ -4,7 +4,7 @@ the JTAG probe (ku5_jtag_probe.py --fps N) is answered by counting the different
 Every other program and every network connection is refused, so that nothing can reach the real board. Results and pictures of the script: LAB/games_vm/qlab/board (res64/, frames/).
 A slow host: the clock of the guest falls behind (to less than half the speed when the host is busy) and GRUN.EXE ends a program minutes later than the script expects, therefore the look for the DOS box ('wg.png' in wingames.py, dosbox.open_box) waits until the desktop is back; SLOW=n makes the pauses in every script n times as long"""
 import labpath
-import hashlib, os, runpy, subprocess, sys, threading, time, types, urllib.request
+import hashlib, json, os, runpy, subprocess, sys, threading, time, types, urllib.request
 REAL = labpath.LAB; Q = REAL + '/games_vm/qlab'; HERE = os.path.dirname(os.path.abspath(__file__)); guest, script, args = sys.argv[1], sys.argv[2], sys.argv[3:]
 import qbd
 V = qbd.V = REAL + '/games_vm'                  # the images stay where they are, the results of the script go to qlab
@@ -74,7 +74,7 @@ class Probe:
         b = qbd.B(guest, 2); old = None; t = time.time()
         while time.time() - t < s.sec: h = hashlib.md5(b.pic()[2]).digest(); s.k += 1; s.n += h != old; old = h
         s.dt = time.time() - t; b.s.close()
-    def out(s): return f'SUMMARY QEMU, no board: avg_uniq_fps={(s.n - 1) / s.dt:.2f} IPC=0 L1D_miss=0 avg_mips=0 ({s.k} pictures looked at in {s.dt:.1f} s)\n'
+    def out(s): f = round((s.n - 1) / s.dt, 2); return f'=== SUMMARY ({s.dt:.2f}s): avg_uniq_fps={f:.2f} fps  QEMU, no board, {s.k} pictures looked at ===\nPMU_JSON ' + json.dumps(dict(mode='fps', seconds=round(s.dt, 3), mhz=None, valid=False, reason='QEMU, no board', events_per_clock=None, mips=None, fps=f, vs=None, fps_reason='', counters={})) + '\n'
     def communicate(s, *a, **k): s.t.join(); return s.out(), ''
     def wait(s, *a): s.t.join(); return 0
 

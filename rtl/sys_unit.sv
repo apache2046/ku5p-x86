@@ -3336,6 +3336,7 @@ module sys_unit #(
                 push_err_q  <= 1'b1;
                 d_is_idt_q  <= 1'b1;
                 d_flt_vec_q <= EXC_DF;
+                last_fvec_q <= EXC_DF; last_ferr_q <= 16'd0;          // (only a record for the debug port: the exception that is being delivered, not the first one)
                 d_ext_bit_q <= 1'b1;
                 desc_ret_q  <= S_VEC_IDT_CHK;
                 st_q        <= S_DESC_LO;

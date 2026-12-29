@@ -2,7 +2,7 @@
 import labpath
 import collections, re, subprocess, sys
 P = (labpath.W + '/tools/'); sys.path.insert(0, P)
-o = subprocess.run(['python3', '-B', P + 'ku5_jtag_probe.py', '--fps', '3'], capture_output=True, text=True).stdout; print('\n'.join(l[:330] for l in o.split('\n') if 'FLUSH' in l or 'PMU' in l))
+o = subprocess.run(['python3', '-B', P + 'ku5_jtag_probe.py', '--fps', '3'], capture_output=True, text=True).stdout; print('\n'.join(l[:330] for l in o.split('\n') if l.startswith(('=== PMU', '=== FLUSH'))))
 src = '''
 import sys, collections
 sys.path.insert(0, %r)

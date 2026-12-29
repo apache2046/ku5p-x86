@@ -1,9 +1,10 @@
 """wingames.py <tag> [game,...]: the Windows games one after the other with the same actions every time; frame rate and counters by JTAG, a picture of every step
 (res64/<tag>_wg.json, frames/wg_<tag>_<game>_<n>.png). Starts from the desktop; a DOS box is opened and used for all"""
 import os, labpath; labpath.cd('board')
-import json, re, subprocess, sys, time
+import json, subprocess, sys, time
 import numpy as np
 from PIL import Image
+import pmu
 from bd import B
 PY = '../venv/bin/python'; PROBE = (labpath.W + '/tools/ku5_jtag_probe.py'); tag = sys.argv[1]; b = B(); os.makedirs('frames', exist_ok=True)
 # directory, program, seconds before the first key, steps to the busy scene, seconds measured, actions meanwhile. GRUN.EXE ends the program afterwards
@@ -51,7 +52,7 @@ for cur in what:
     st = [x * sl if isinstance(x, (int, float)) and x >= 3 else x for x in steps]; busy = int(wait * sl + sum(x for x in st if isinstance(x, (int, float))) + 0.6 * sum(isinstance(x, str) for x in st) + sum(float(x.split(':')[2]) for x in st + during if isinstance(x, str) and x.startswith('hold:')) + sec + 16) + 35 * int(os.environ.get('NG_SNAP', 0))
     if not box(): print(cur, 'no DOS box', b.snap('wg.png')); break
     late = open('server_run.log').read().count('[LATE]'); sl = float(os.environ.get('SLOW', '1')); b.type('cd \\' + d + '\n', 0.03); t1 = time.time(); b.type((f'{cmd[4:]}\n' if cmd.startswith('dos ') else f'\\grun {busy} {cmd}\n'), 0.03); time.sleep(wait * sl); shot(); act(st); shot()
-    p = subprocess.Popen(['python3', '-B', PROBE, '--fps', str(sec)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True); act(during); o = p.communicate()[0]; f, sz = shot(); snaps(tag, cur); L = [l for l in o.split('\n') if 'SUMMARY' in l or 'PMU' in l or 'FLUSH' in l]
-    fps = re.search(r'avg_uniq_fps=([\d.]+)', o); ipc = re.search(r'IPC=([\d.]+)', o); R[cur] = {'fps': float(fps[1]) if fps else None, 'ipc': float(ipc[1]) if ipc else None, 'size': sz, 'late': open('server_run.log').read().count('[LATE]') - late, 'log': L}
+    p = subprocess.Popen(['python3', '-B', PROBE, '--fps', str(sec)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True); act(during); o = p.communicate()[0]; f, sz = shot(); snaps(tag, cur); L = [l for l in o.split('\n') if l.startswith(('===', 'PMU_JSON'))]
+    x = pmu.read(o); R[cur] = {'fps': x['fps'], 'ipc': x['ipc'], 'size': sz, 'late': open('server_run.log').read().count('[LATE]') - late, 'log': L}
     print(f"{cur:9} {R[cur]['fps']} fps  ipc {R[cur]['ipc']}  {sz}  late {R[cur]['late']}  ({time.time() - t0:.0f} s)", flush=True); act(['Escape', 2, 'Escape', 2, 'Escape', 2, 'Escape', 4]) if cmd.startswith('dos ') else time.sleep(max(0, t1 + busy + 9 - time.time())); shot()
     json.dump(R, open(f'res64/{tag}_wg.json', 'w'), indent=1)

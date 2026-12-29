@@ -283,8 +283,13 @@ static void t_fill() {
 // (The tests with random numbers come to this state only sometimes)
 static void t_stall() {
   Card c = four(0x4450000, 1200); window(&c, 0); power(&c); if (!until([] { return started(2, 16); }, 40000)) BAD("no menu"); menu(0xA0); if (!until([] { return started(2, 0); }, 20000)) BAD("no disk");
-  int n = 0, stood = 0; while (!(d->card_st[0] >> 14 & 1) && n < 200) { run(40 + n % 7 * 9); if (d->card_st[0] >> 14 & 1) break; blocked = true; run(200); uint64_t k = c.c.clocks; run(50); stood += k == c.c.clocks; blocked = false; n++; }
-  if (!until([] { return d->card_st[0] >> 14 & 1; }, 200000)) BAD("the memory is never full"); std::printf("  the memory took nothing for 250 us %d times, the clock of the card stood still in %d of them\n", n, stood); CHECK(n >= 10, "only %d stops", n); CHECK(stood >= n - 1, "the clock of the card goes on without room for a sector");
+  int n = 0, stood = 0; uint64_t extra = 0, worst = 0; while (!(d->card_st[0] >> 14 & 1) && n < 200) {
+    run(40 + n % 7 * 9); if (d->card_st[0] >> 14 & 1) break; blocked = true; uint64_t b = t, e = t + 250000000, k = c.c.clocks, last = t; bool still = false;
+    while (t < e) { step(); if (c.c.clocks != k) { extra += still; k = c.c.clocks; last = t; } else if (!still && t - last > 2000000) { still = true; worst = std::max(worst, last - b); } }          // (2 us without a clock: it has stopped; from then on not one more until the memory takes something again)
+    stood += still; blocked = false; n++;
+  }
+  if (!until([] { return d->card_st[0] >> 14 & 1; }, 200000)) BAD("the memory is never full"); std::printf("  the memory took nothing for 250 us %d times, the clock of the card stopped in %d of them after %.0f us at most, %llu clocks came behind that\n", n, stood, worst / 1e6, (unsigned long long)extra);
+  CHECK(n >= 10, "only %d stops", n); CHECK(stood == n, "the clock of the card goes on without room for a sector"); CHECK(!extra, "%llu clocks of the card while there is no room", (unsigned long long)extra);
   run(200); out(); for (uint32_t i = 0; i < c.disks[0].len; i++) rd(i); ends(c);
 }
 // sectors that cannot be read: an error for the PC, everything else goes on

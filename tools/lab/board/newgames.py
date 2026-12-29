@@ -7,7 +7,7 @@ import json, re, subprocess, sys, time
 sys.path.insert(0, '.')
 import numpy as np
 from PIL import Image, ImageDraw
-import dosbox, run
+import dosbox, pmu, run
 from bd import B
 from gfile import Guest
 PROBE = labpath.W + '/tools/ku5_jtag_probe.py'; REF = labpath.LAB + '/games_ref'; SL = float(os.environ.get('SLOW', '1')); tag = sys.argv[1]; b = B(); os.makedirs('frames', exist_ok=True)
@@ -98,7 +98,7 @@ def play(game):
         for i in range(int(os.environ.get('NG_SNAP', 0))):          # (NG_SNAP=<n>: snapshots of the scene for the simulator, SNAP.EXE has to be resident: lab/ck/<tag>_<game><n>)
             if not i: open(f'res64/{tag}_{game}_pmu.txt', 'w').write(subprocess.run(['python3', '-B', PROBE, '--pmu', '5'], capture_output=True, text=True).stdout)
             b.snap(f'frames/{tag}_{game}{i + 1}.png'); q = subprocess.run([sys.executable, '-B', 'snap.py', 'take', f'{tag}_{game}{i + 1}', '--key'], capture_output=True, text=True); print('  ', (q.stdout + q.stderr).strip().split('\n')[-1][:150], flush=True); time.sleep(2.5)
-        for k, e in (('fps', r'avg_uniq_fps=([\d.]+)'), ('ipc', r'IPC=([\d.]+)'), ('mips', r'avg_mips=([\d.]+)')): m = re.search(e, o); r[k] = float(m[1]) if m else None
+        x = pmu.read(o); r.update({k: x[k] for k in ('fps', 'ipc', 'mips')}); r.update({} if x['valid'] else {'counters': 'not valid: ' + x['reason']})          # (all of the whole window)
         shot(game)
     except Stop as e: r['stopped'] = str(e); shot(game)
     try: go(game, leave)
@@ -116,7 +116,7 @@ def play(game):
 for g in what:
     try: play(g)
     except Exception as e: R[g]['error'] = repr(e)[:200]
-    r = R[g]; print(f"{g:8} " + (f"{r.get('fps')} fps  ipc {r.get('ipc')}  {'x'.join(r['size'] or '?')}  likeness {r['likeness']}" if 'size' in r else 'NOT MEASURED') + ''.join(f'  {k}: {r[k]}' for k in ('own', 'stopped', 'desktop', 'error') if r.get(k)) + f"  ({r.get('seconds')} s)", flush=True)
+    r = R[g]; print(f"{g:8} " + (f"{r.get('fps')} fps  ipc {r.get('ipc')}  {'x'.join(r['size'] or '?')}  likeness {r['likeness']}" if 'size' in r else 'NOT MEASURED') + ''.join(f'  {k}: {r[k]}' for k in ('own', 'counters', 'stopped', 'desktop', 'error') if r.get(k)) + f"  ({r.get('seconds')} s)", flush=True)
     json.dump({'games': R, 'pictures': P}, open(f'res64/{tag}_ng.json', 'w'), indent=1)
     if r.get('desktop'): print('the desktop did not come back: restart the PC (start.py --fresh) and go on with the rest', flush=True); break
 W, H = 320, 240; L = [p for p in P if p[4]]; c = 2; o = Image.new('RGB', (2 * W * c, (H + 14) * max(1, (len(L) + c - 1) // c))); D = ImageDraw.Draw(o)

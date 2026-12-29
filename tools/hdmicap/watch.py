@@ -24,7 +24,9 @@ while time.time() < end:
     while n < q:
         n += 1; a = np.frombuffer(m, np.uint8, h['size'], DATA + (n % SLOTS) * MAXF)[::4999].copy()           # (4999: a prime number, so all three colours and many places)
         if slot(n) != n: missed += 1; continue
-        seen += 1; g = bool((a == 16).all())
+        g = bool((a == 16).all()) and bool((np.frombuffer(m, np.uint8, h['size'], DATA + (n % SLOTS) * MAXF) == 16).all())                                      # (few places first, then every dot)
+        if slot(n) != n: missed += 1; continue
+        seen += 1
         if g and since is None: since = (n, time.time()); events += 1; say('GREY from picture', n, state(h))
         if g: grey += 1
         if not g and since is not None: say(f'picture again after {n - since[0]} pictures, {time.time() - since[1]:.2f} s;', state(h)); since = None

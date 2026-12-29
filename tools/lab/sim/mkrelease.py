@@ -4,8 +4,9 @@ import hashlib, os, re, shutil, sys
 import labpath
 W = labpath.W; tag = sys.argv[1]; A = sys.argv[2:]; cur = 'current' in A; text = [a for a in A if a != 'current']; B = f'{W}/.build/{tag}'; O = B + '/fpga/out_pc_soc'; R = f'{W}/release/{tag}'
 rt = open(O + '/route_timing.rpt', errors='replace').read(); i = rt.index('Design Timing Summary')
-sys.path.insert(0, W + '/sim'); from test_pins import timing
-try: q = timing(rt)
+sys.path.insert(0, W + '/sim'); from test_pins import bits, constraints, free, skew, timing
+read = lambda f: open(f'{O}/{f}', errors='replace').read() if os.path.exists(f'{O}/{f}') else ''; x = next((p for p in (f'{B}/fpga/atk_ku5_pc.xdc', W + '/fpga/atk_ku5_pc.xdc') if os.path.exists(p)))          # (the constraints of the build, if they are there)
+try: q = timing(rt); n = constraints(open(x).read()); sk = skew(read('bus_skew.rpt'), n); nb = bits(read('ptr_bits.rpt'), n); free(read('check_timing.rpt'))
 except ValueError as e: sys.exit(f'timing not met: {e}')
 wns, whs, wpws, tot = q['wns'], q['whs'], q['wpws'], q['total']
 u = open(O + '/route_util.rpt').read(); use = lambda k: next((l.split('|')[2].strip() + ' (' + l.split('|')[-2].strip() + ' %)' for l in u.split('\n') if re.match(r'\|\s*' + re.escape(k), l)), '?')
@@ -15,7 +16,7 @@ os.makedirs(R, exist_ok=True); shutil.copy(O + '/ku5p_x86_pc_soc.bit', R); shuti
 open(R + '/README.md', 'w').write(f'''# {tag}：{mhz:.1f} MHz
 
 - 代码：提交 `{rev}`（分支 `claude-perf`）；Vivado 2025.2，器件 xcku5p-ffvb676-2-i。
-- 时序 `[时序报告]`：建立余量 {wns:+.3f} ns，保持余量 {whs:+.3f} ns，脉宽余量 {wpws:+.3f} ns，{tot} 个端点中失败 0 个。
+- 时序 `[时序报告]`：建立余量 {wns:+.3f} ns，保持余量 {whs:+.3f} ns，脉宽余量 {wpws:+.3f} ns，{tot} 个端点中失败 0 个；我们的 {n} 个跨时钟域指针共 {nb} 位，逐位核对都有约束，最小余量 {sk:.3f} ns。
 - 资源：LUT {use('CLB LUTs')}，触发器 {use('CLB Registers')}，块 RAM {use('Block RAM Tile')}，URAM {use('URAM')}，DSP {use('DSPs')}。
 - 位流 SHA-256：`{h}`（文件不在 git 里）。
 ''' + ''.join(f'- {t}\n' for t in text) + f'''- 性能与缺陷修复：[../../docs/RESULTS.md](../../docs/RESULTS.md)。

@@ -45,6 +45,8 @@ for what, d, u, b in L:
           'u_k_et1': lambda: abs(v * hz / 2**32 - 28.322e6) < 0.05, 'u_k_ref': lambda: abs(v * hz / 2**32 - 14.31818e6) < 0.05}.get(k, lambda: False)      # (soc/konst.sv: what each number means)
     if not ok(): fail(f'{what}, 1500 MHz / {d} = {hz:.0f} Hz: {k} = {v}' + (f': {hz / v:.0f} baud' if k == 'u_k_uart' and v else ''))
 if len(L) != len(K) * (len(DIV) + len(LONG)): fail(f'{len(L)} numbers came out of soc_clock.tcl, not {len(K) * (len(DIV) + len(LONG))}')
+done = [float(d) for what, d, u, b in L if what == 'set' and u == L[0][2]]                                  # (each clock that was asked for, not another one twice)
+if done != DIV: fail(f'set_soc_clock: asked for the dividers {DIV}, the design has {done}')
 for l in LONG:
     d = next((d for w, d in N if w == f'best{l}'), 0)
     if not l <= d / 1.5 < l + 0.125 / 1.5 + 1e-6: fail(f'best_soc_clock: a path of {l} ns gives the divider {d} (period {d / 1.5:.3f} ns)')
@@ -53,9 +55,11 @@ print(f'soc_clock.tcl: {len(K)} konst, {len(DIV)} dividers, {len(LONG)} designs 
 # ---- the serial line with these numbers
 r = subprocess.run(['verilator', '--cc', '--exe', '--build', '-j', '4', '-O3', '--x-assign', 'fast', '-CFLAGS', '-O2', '-Wno-fatal', '-Wno-lint', '--no-timing', '--timescale-override', '1ns/1ps', '--top-module', 'console_uart', '-Mdir', 'sim/obj_console_uart', '-o', 'tb', 'soc/ku5p_pc_top.sv', 'sim/tb_console_uart.cpp'], cwd=R, capture_output=True, text=True)
 if r.returncode: sys.exit((r.stdout + r.stderr)[-2500:])
+ran = []
 for (what, d), v in N.items():
     n = next((x for u, x in v.items() if u.endswith('/u_k_uart')), 0)
     if what != 'set': continue
     if not n: fail(f'no clocks for a bit with the divider {d}'); continue
-    r = subprocess.run([R + '/sim/obj_console_uart/tb', str(VCO / d), str(n)], capture_output=True, text=True); print(r.stdout.strip()[-600:]); bad += r.returncode != 0
+    r = subprocess.run([R + '/sim/obj_console_uart/tb', str(VCO / d), str(n)], capture_output=True, text=True); print(r.stdout.strip()[-600:]); bad += r.returncode != 0; ran.append(d)
+if sorted(ran) != DIV: fail(f'the serial line was tried with the dividers {sorted(ran)}, not with {DIV}')
 print('FAIL' if bad else 'PASS'); sys.exit(bad != 0)

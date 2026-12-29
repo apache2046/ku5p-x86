@@ -12,4 +12,4 @@ print('state', sc.state()); assert sc.load(idx)
 for _ in range(6): b.key('KeyU', delay=0.12)
 for i, w in enumerate(sys.argv[3:]):
     time.sleep(float(w)); o = subprocess.run(['python3', '-B', (labpath.W + '/tools/ku5_jtag_probe.py'), '--fps', '20'], capture_output=True, text=True).stdout; b.snap(f'scfl_{tag}_{idx}_{i}.png')
-    print(i, '\n'.join(l[:420] for l in o.split('\n') if 'SUMMARY' in l or 'PMU' in l or 'FLUSH' in l), flush=True)
+    print(i, '\n'.join(l[:420] for l in o.split('\n') if l.startswith('===')), flush=True)

@@ -3,6 +3,7 @@ Pictures frames/mg_<tag>_<game>_<n>.png and one sheet mg_<tag>.png, frame rate a
 import os, labpath; labpath.cd('board')
 import re, subprocess, sys, time
 from PIL import Image, ImageDraw
+import pmu
 PY = '../venv/bin/python'; PROBE = (labpath.W + '/tools/ku5_jtag_probe.py'); bit, tag = sys.argv[1:3]
 G = {
  'swsw':     ('swsw', 'sw640', [14, 'Escape', 1, 'Escape', 25, 'snap', 8, 'snap'], ['hold:ArrowUp:3', 'hold:ArrowLeft:2'], ['snap', 20, 'snap']),
@@ -30,8 +31,8 @@ for g in what:
             else: b.key(*a.split('+'), delay=0.4)
     if not dosbox.open_box(b): say(g, 'no DOS box'); continue
     b.type(f'cd \\{d}\n{cmd}\n', 0.03); act(before); p = subprocess.Popen(['python3', '-B', PROBE, '--fps', '9'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True); act(during); o = p.communicate()[0]; act(after)
-    f = re.search(r'avg_uniq_fps=([\d.]+)', o); i = re.search(r'IPC=([\d.]+)', o); q = [re.search(r'ret_insns=([\d,]+)', subprocess.run(['python3', '-B', PROBE, '--dump'], capture_output=True, text=True).stdout) for _ in range(2)]
-    say(f'{g:9} {f[1] if f else None} fps  IPC {i[1] if i else None}  sizes {sorted(set(map(str, (x[2] for x in P if x[1] == g))))}  alive {bool(q[0] and q[1] and q[0][1] != q[1][1])}')
+    r = pmu.read(o); q = [re.search(r'ret_insns=([\d,]+)', subprocess.run(['python3', '-B', PROBE, '--dump'], capture_output=True, text=True).stdout) for _ in range(2)]
+    say(f'{g:9} {r['fps']} fps  IPC {r['ipc']}  sizes {sorted(set(map(str, (x[2] for x in P if x[1] == g))))}  alive {bool(q[0] and q[1] and q[0][1] != q[1][1])}')
 W, H = 400, 300; c = 5; o = Image.new('RGB', (W * c, H * ((len(P) + c - 1) // c))); D = ImageDraw.Draw(o)
 for k, (f, g, s) in enumerate(P):
     try: a = Image.open(f).convert('RGB')

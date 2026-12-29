@@ -14,7 +14,7 @@ One command for the regression after a change of the SystemVerilog code.
 The simulator is built when a source is newer. Every task is a process of its own; output of failed ones: sim/out/regress/<task>.log. Random programs use new
 seeds every day (--seed repeats a run). A new defect gets a directed test, a module bench or a program in tests/corpus, and an entry in tests/mutants.json.
 """
-import argparse, concurrent.futures as cf, glob, importlib.util, json, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import argparse, collections, concurrent.futures as cf, glob, importlib.util, json, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIM, OUT, CORPUS = ROOT + '/sim', ROOT + '/sim/out/regress', ROOT + '/tests/corpus'
@@ -96,7 +96,10 @@ def tasks(tier, py, tb, seed, jobs):
     T.append(('module', 'card', ['make', '-C', ROOT, 'card', f'CARD_SEED={seed}'], 'disk from the microSD card: every kind of card, pulled out, exchanged, damaged; menu, host or card; a written sector is never lost or old again'))
     T.append(('module', 'card_tool', ['make', '-C', ROOT, 'card-tool'], 'the bitstream that writes the card, with its real program over UDP: faults of the card and of the network, the card pulled out'))
     T.append(('module', 'mkcard', [py, '-B', SIM + '/test_mkcard.py', str(seed)], 'image of the card: a FAT16 partition made smaller with random trees, places of the disks, wrong wishes'))
-    T.append(('module', 'pins', [py, '-B', SIM + '/test_pins.py'], 'no register in an I/O block, whose clock limit is lower; the release script refuses setup, hold and pulse width violations'))
+    T.append(('module', 'pins', [py, '-B', SIM + '/test_pins.py'], 'no register in an I/O block, whose clock limit is lower; the release script refuses setup, hold and pulse width violations, and a pointer between two clocks with a bit that has no limit'))
+    T.append(('module', 'regress_runner', [py, '-B', SIM + '/test_regress.py'], 'this program itself: a planted defect counts as found only when a test has judged the circuit'))
+    T.append(('module', 'probe_pmu', [py, '-B', SIM + '/test_probe_pmu.py', str(seed)], 'IPC, MIPS and pictures a second of the board: counters that go round, a reset inside the window, the scripts that read the numbers'))
+    T.append(('module', 'disk_tools', [py, '-B', SIM + '/test_disk_tools.py'], 'the makers and checkers of the disk images: nothing is lost, nothing damaged is put in place, a failed check is an exit code'))
     T.append(('module', 'vhid', ['make', '-C', ROOT, 'vhid'], 'virtual keyboard and mouse: every byte, answer, movement and click as a BIOS, a DOS driver and Windows 98 read them; nothing hangs'))
     for m in ('test_win98_std', 'test_sys_m12', 'test_paging_m13', 'test_nt5'):
         for f in functions(m): T.append(('directed', f if m == 'test_win98_std' else m.split('_')[1] + f[4:], me + ['func', m, f], ''))
@@ -125,6 +128,7 @@ def tasks(tier, py, tb, seed, jobs):
     b = sorted(glob.glob(ROOT + '/tests/baselines/r*.json'), key=lambda p: int(re.findall(r'\d+', os.path.basename(p))[0]))
     T.append(('speed', 'probes', [py, '-B', SIM + '/run_perf_suite.py', '--tb', tb, '--mode', 'fast' if full else 'probes', '--ddr-lat', '25', '--fmax', '160', *(['--compare', b[-1], '--fail-on-regress', '2.0'] if b else [])], 'no probe slower than the last baseline'))
     T.append(('speed', 'speed_cpu', [py, '-B', SIM + '/test_speed.py', 'cpu', '--tb', tb, '--jobs', '4'], 'page walks, faults, interrupts, segment loads, ten programs: no clock more than in tests/baselines/speed.json'))
+    if full: T.append(('speed', 'speed_long', [py, '-B', SIM + '/test_speed.py', 'long', '--tb', tb, '--jobs', '2'], 'two programs that take longer: bit fields, Fourier transform'))
     return T
 
 
@@ -186,10 +190,35 @@ def evidence(o):
     return L[-1][:150]
 
 
+NOT_RUN = (r"No rule to make target|[Cc]ouldn.t read file|missing close-brace|extra characters after close-|^invalid command name|command not found|cannot execute|Exec format error|^dyld|"
+           r"^(FileNotFoundError|PermissionError|IsADirectoryError|NotADirectoryError|SyntaxError|IndentationError|ImportError|ModuleNotFoundError|NameError|UnboundLocalError)\b")
+VERDICT = r'AssertionError|!!! |REGRESS|%Error|%Fatal|ERROR|FAIL|WRONG|HANG|DEADLOCK|MISSING|\bBUG\b|\bwrong\b|\bdiffer|\bwant\b|\bexpected\b'
+
+
+def judged(o):
+    """has a test that failed said anything about the circuit? Not when a file is missing, a script is damaged or the test itself has crashed (KeyError ...) without a verdict: ('wrong' | 'broken', why)"""
+    L = []; trace = False
+    for l in o.split('\n'):                                              # (the lines of the source that Python shows in a traceback say nothing)
+        if l.startswith('Traceback (most recent call last)'): trace = True; continue
+        if trace and (l.startswith(' ') or not l.strip()): continue
+        trace = False; L.append(l)
+    x = next((l for l in L if re.search(NOT_RUN, l)), None)
+    if x: return 'broken', x.strip()[:200]
+    if any(re.search(VERDICT, l) and not re.match(r'.*(\b0 (wrong|failed|differ|errors)|\bPASS)\b', l) for l in L): return 'wrong', ''
+    return 'broken', 'ended without a verdict: ' + next((l.strip()[:150] for l in reversed(L) if l.strip()), 'no output')
+
+
+def catalogue(M):
+    """what is wrong with the list of the known defects itself"""
+    E = [f'{n} is there {k} times' for n, k in collections.Counter(m['name'] for m in M).items() if k > 1]
+    for m in M: E += [f'{m["name"]}: no {k}' for k in ('tests', 'edits', 'bug') if not m.get(k)] + [f'{m["name"]}: an edit is not [file, old text, new text]' for e in m.get('edits', []) if len(e) != 3]
+    return E
+
+
 REAL_TIME = 'ut5_server|card_tool'                                       # programs that talk to each other over UDP with time limits: on a busy computer they can fail without any defect
 ALIVE = set()                                                           # process groups of the tests that are running
 LEAVE_OUT = ('docs/', 'release/', 'synth/reports/')                     # no test reads them
-NO_K62 = r'caches|muldiv|trans_|eq_|ut\d|audio_cdc|console_uart|win_post|s3_|vid_scaler|link|vhid|vid-port|card|mkcard|pins|voodoo|script_names|x87_trans_rom|test_pc_chipset_std'      # tests that do not use the simulator of the core
+NO_K62 = r'caches|muldiv|trans_|eq_|ut\d|audio_cdc|console_uart|win_post|s3_|vid_scaler|link|vhid|vid-port|card|mkcard|pins|regress_runner|disk_tools|probe_pmu|voodoo|script_names|x87_trans_rom|test_pc_chipset_std'      # tests that do not use the simulator of the core
 PROGRAMS = {'tb_k62': ('sim/tb_k62', ['make', 'build'], r'rtl/|sim/[^/]+\.(cpp|h)$|Makefile$'), 'caches': ('sim/obj_caches/caches', verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), '|'.join(CACHES)),
             'muldiv': ('sim/obj_muldiv/muldiv', verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'), '|'.join(MULDIV)), 'trans': ('sim/obj_trans/trans', verilate('trans_wrap', TRANS, 'trans', 'sim/obj_trans', RANDOM), '|'.join(TRANS + ['sim/ut/trans_hard.h']))}
 VERILATOR = '''#!%s
@@ -213,7 +242,7 @@ def sources():
 
 
 def run_in(D, c, limit, threads):
-    """a command in a copy: ('right' | 'wrong' | 'time' | 'broken', seconds, output); broken: something could not be built or a script is damaged, the circuit was not tested"""
+    """a command in a copy: ('right' | 'wrong' | 'time' | 'broken', seconds, output); broken: something could not be built, a file is missing or the test has crashed: the circuit was not tested"""
     t0 = time.time(); L = D + '/.broken'; os.path.exists(L) and os.remove(L)
     p = subprocess.Popen(c, cwd=D, env={**os.environ, 'COPY_BROKEN': L, 'COPY_JOBS': str(threads)}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True); ALIVE.add(p.pid)
     def end():                                                          # (with everything that it has started)
@@ -223,7 +252,7 @@ def run_in(D, c, limit, threads):
     except subprocess.TimeoutExpired: end(); o = p.communicate()[0]; how = 'time'
     finally: end(); ALIVE.discard(p.pid)
     if os.path.exists(L): how = 'broken'; o = open(L).read() + o
-    elif how == 'wrong' and re.search(r'^(SyntaxError|IndentationError|ImportError|ModuleNotFoundError|NameError)\b', o, re.M): how = 'broken'
+    elif how == 'wrong': how, x = judged(o); o = x + '\n' + o if x else o
     return how, time.time() - t0, o
 
 
@@ -232,6 +261,7 @@ def mutants(py, only, jobs, seed):
     cannot run in the copy finds nothing, and neither does a defect that cannot be built. Both are errors. A test with a real clock that fails is run again without the defect, right behind it. A test that hangs counts when its time is up after 5 times (at least 300 s) of what it needs without the defect."""
     M = json.load(open(ROOT + '/tests/mutants.json')); M = [m for m in M if not only or re.search(only, m['name'])]
     if not M: sys.exit('no known defect with this name')
+    if catalogue(M): sys.exit('tests/mutants.json: ' + '; '.join(catalogue(M)[:10]))
     os.environ['GIT_DIR'] = subprocess.run(['git', 'rev-parse', '--absolute-git-dir'], cwd=ROOT, capture_output=True, text=True).stdout.strip() or ROOT + '/.git'        # (for benches that compare with an earlier revision)
     T = os.path.realpath(tempfile.mkdtemp(prefix='mutants_')); O = T + '/original'; LOG = OUT + '/mutants'; F = sources(); shutil.rmtree(LOG, ignore_errors=True); os.makedirs(LOG); os.makedirs(T + '/bin'); os.nice(10); t0 = time.time(); par, threads = max(1, jobs // 2), min(2, jobs)
     v = shutil.which('verilator') or sys.exit('no verilator'); open(T + '/bin/verilator', 'w').write(VERILATOR % (sys.executable, v)); os.chmod(T + '/bin/verilator', 0o755); os.environ['PATH'] = T + '/bin:' + os.environ['PATH']; os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
@@ -324,7 +354,7 @@ def mutants(py, only, jobs, seed):
             for n, r in no.items(): print(f'  ERROR     the test {n} does not run in the copy ({r[0]}): {evidence(r[2])}', flush=True)
             print(f'  {len(R) - len(no)}/{len(R)} of the tests pass without a defect ({time.time() - t0:.0f} s; longest: {", ".join(f"{n} {r[1]:.0f}" for n, r in sorted(R.items(), key=lambda x: -x[1][1])[:4])} s)', flush=True); N = {True: 0, False: 0, None: 0}
             for f in cf.as_completed([ex.submit(go, m) for m in M]): m, ok, t, dt = f.result(); N[ok] += 1; print(f'  {"found    " if ok else "ERROR    " if ok is None else "NOT FOUND"} {m["name"]:34s} {t[:260]}  ({dt:.0f} s)', flush=True)
-        print(f'=== {N[True]}/{len(M)} known defects are found by their tests' + (f', {N[False]} are not' if N[False] else '') + (f', {N[None]} errors: nothing is known about these' if N[None] else '') + f' ({time.time() - t0:.0f} s, {LOG}) ==='); return N[False] + N[None]
+        print(f'=== {N[True]}/{len(M)} known defects are found by their tests' + (f', {N[False]} are not' if N[False] else '') + (f', {N[None]} errors: nothing is known about these' if N[None] else '') + f' ({time.time() - t0:.0f} s, {LOG}) ==='); return N[False] + N[None] > 0                  # (not the number: 256 errors would be exit code 0)
     finally: shutil.rmtree(T, ignore_errors=True)
 
 
@@ -333,10 +363,14 @@ def main():
         i = sys.argv.index('--one'); tb = sys.argv[sys.argv.index('--tb') + 1] if '--tb' in sys.argv[:i] else SIM + '/tb_k62'; sys.exit(one(sys.argv[i + 1:], tb))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument('tier', nargs='?', default='quick', choices=['quick', 'full', 'soc', 'mutants'])
     ap.add_argument('--only', help='only tasks (or mutants) whose name matches'); ap.add_argument('--list', action='store_true'); ap.add_argument('--jobs', type=int, default=max(2, (os.cpu_count() or 8) // 2)); ap.add_argument('--seed', type=int, default=int(time.strftime('%y%j'))); ap.add_argument('--tb', default=SIM + '/tb_k62'); ap.add_argument('--no-build', action='store_true'); ap.add_argument('-v', action='store_true', help='one line for every task')
-    a = ap.parse_args(); py = python()
+    a = ap.parse_args()
+    if a.tier == 'mutants' and a.list:                                  # (before anything is made or cleared)
+        M = [m for m in json.load(open(ROOT + '/tests/mutants.json')) if not a.only or re.search(a.only, m['name'])]; print('\n'.join(f'{m["name"]:46s} {", ".join(m["tests"]):34s} {m["bug"][:120]}' for m in M)); E = catalogue(M); sys.exit('; '.join(E) if E else None if M else 'no known defect with this name')
+    py = python()
     if a.tier == 'mutants': sys.exit(mutants(py, a.only, a.jobs, a.seed))
     T = soc_tasks(py) if a.tier == 'soc' else tasks(a.tier, py, a.tb, a.seed, a.jobs)
     if a.only: T = [t for t in T if re.search(a.only, t[1]) or re.search(a.only, t[0])]
+    if not T: sys.exit(f'no task with the name {a.only}')
     if a.list: print('\n'.join(f'{g:9s} {n:44s} {w}' for g, n, c, w in T)); return
     print(f'=== regression ({a.tier}): {len(T)} tasks, {a.jobs} at a time, seed {a.seed} ===', flush=True)
     if not a.no_build: build(py, a.tb, a.jobs, a.tier == 'soc')

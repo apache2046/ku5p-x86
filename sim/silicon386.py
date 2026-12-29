@@ -207,7 +207,7 @@ def p6_differs(T):
 def check(T, line, chk):
     q = line.split(); r, m0 = T['init']; f, mf = T['final']
     if not q or q[0] != 'RES': return 'no answer', ''
-    if q[1] != '1': return 'hangs', ''
+    if q[1] != '1': return 'stops at an exception' if q[1] == '2' else 'hangs', ''
     want = {**r, **f}; got = dict(zip(['eip', 'eflags'] + GPR, (int(x, 16) for x in q[5:15]))); bad, und = [], []
     exc = int(q[2]); U, whole = undefined(T)
     for i, g in enumerate(SEG): got[g] = int(q[17 + 4 * i], 16)
@@ -235,7 +235,7 @@ def check(T, line, chk):
 
 def run(a):
     tb, path, skip, n, mode = a; R = []
-    p = subprocess.Popen(['nice', '-n', '15', tb, '--pm-run'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1, env={**os.environ, 'PM_IDLE': '330'})
+    p = subprocess.Popen(['nice', '-n', '15', tb, '--pm-run'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
     for T in tests(path, skip, n):
         if decode(T['bytes'])[1] == 0xF4: continue
         T['modrm'] = modrm(decode(T['bytes'])[1]); T['prefetch'] = prefetched(T)

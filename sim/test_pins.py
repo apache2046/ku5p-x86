@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """test_pins.py: s34c to s34h had the registers at the pins of the microSD slot in the I/O blocks of an HD bank: these need 8 ns a period, their clock has 4 ns. Vivado says it only in the pulse width column of the timing summary,
-and nobody looked there. Checked here: no register in soc/ asks for an I/O block (IOB = "TRUE"; the network has its own IDDRE1 and ODDRE1), and timing(), which the release script uses, refuses a report with any kind of violation"""
+and nobody looked there. Checked here: no register in soc/ asks for an I/O block (IOB = "TRUE"; the network has its own IDDRE1 and ODDRE1), and timing(), which the release script uses, refuses a report with any kind of violation.
+The same for the pointers between two clocks: skew() reads report_bus_skew, bits() the list of fpga/ptr_bits.tcl (every single bit under a constraint); constraints() counts them in atk_ku5_pc.xdc"""
 import glob, os, re, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -14,6 +15,44 @@ def timing(text):
     if 'All user specified timing constraints are met' not in text: bad.append('Vivado says: constraints are not met')
     if bad: raise ValueError('; '.join(bad))
     return r
+
+
+def constraints(xdc): return len(re.findall(r'^set_bus_skew\s', xdc, re.M))
+
+
+def skew(text, n):
+    """report_bus_skew with our n constraints (and 4 of Vivado for its own dbg_hub): the smallest slack, or ValueError. (Vivado does not count a violation here in the timing summary)"""
+    h = text.rsplit('1. Bus Skew Report Summary', 1); h = h[1].split('2. Bus Skew Report Per Constraint', 1)[0] if len(h) == 2 else ''; T = re.findall(r'^(\d+)\s+\d+\s+(\[.*)$', h, re.M); I = [int(x) for x, _ in T]; own = sum('dbg_hub/' not in x for _, x in T); V = [tuple(map(float, x)) for x in re.findall(r'^\s*(?:Slow|Fast)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s*$', h, re.M)]
+    if own != n or I != list(range(1, len(I) + 1)) or len(V) != len(I): raise ValueError(f'bus skew: {own} of our {n} constraints are in the report, {len(V)} numbers for {len(I)} rows')
+    bad = [i for i, (lim, act, sl) in zip(I, V) if sl < 0 or abs(lim - act - sl) > 0.002]
+    if bad: raise ValueError(f'bus skew violated: constraint {bad}')
+    return min(v[2] for v in V)
+
+
+def bits(text, n):
+    """the list of ptr_bits.tcl: the number of bits, or ValueError"""
+    L = [l for l in text.split('\n') if l]; m = re.fullmatch(r'POINTERS (\d+) constraints, (\d+) bits, (\d+) wrong', L[-1]) if L else None
+    if not m: raise ValueError('pointer bits: the list is not complete')
+    bad = [l for l in L[:-1] if not l.startswith('COVERED ')]; k = len(L) - 1 - len(bad)
+    if bad or int(m[3]): raise ValueError(f'pointer bits without a constraint: {"; ".join(bad)[:300]}')
+    if int(m[1]) != n or int(m[2]) != k or k < 2 * n: raise ValueError(f'pointer bits: {m[1]} constraints ({n} in the XDC), {k} bits listed of {m[2]}')
+    return k
+
+
+# What has no limit, section by section of check_timing, and may be so: the JTAG primitive; keys, lamps, fan, clock chip, PS/2 and serial line are slow or sampled twice; the network has its own delay elements and the
+# picture its serialisers, their times come from the board (both without a limit since the first version)
+FREE = {'no_clock': 'u_bscan4/INTERNAL_TCK', 'unconstrained_internal_endpoints': 'u_bscan4/TDO', 'no_input_delay': 'eth_rx_ctl eth_rxd[0] eth_rxd[1] eth_rxd[2] eth_rxd[3] iic_sda key[0] key[1] ps2_bus[0] ps2_bus[1] ps2_bus[2] ps2_bus[3] sys_rst_n sd_cd_n',
+        'no_output_delay': 'c0_ddr4_reset_n eth_rst_n eth_tx_ctl eth_txc eth_txd[0] eth_txd[1] eth_txd[2] eth_txd[3] fan_pwm iic_scl iic_sda led[0] led[1] ps2_bus[0] ps2_bus[1] ps2_bus[2] ps2_bus[3] tmds_clk_p tmds_data_p[0] tmds_data_p[1] tmds_data_p[2] uart_txd sd_clk'}
+
+
+def free(text, want=FREE):
+    """check_timing -verbose: the number of ends without a limit, or ValueError when they are not exactly those of FREE"""
+    S = re.split(r'^\d+\. checking (\w+) \((\d+)\)\n-+\n', text, flags=re.M)[1:]; got = {n: (int(k), {l.strip() for l in b.split('\n') if l.strip() and not l.startswith(' ')}) for n, k, b in zip(S[::3], S[1::3], S[2::3])}
+    if len(got) != 12: raise ValueError(f'check_timing: {len(got)} of 12 sections in the report')
+    for n, (k, L) in got.items():
+        w = set(want.get(n, '').split())
+        if L != w or k != len(w): raise ValueError(f'check_timing, {n}: new {sorted(L - w)[:6]}, not there any more {sorted(w - L)[:6]}, {k} in all')
+    return sum(k for k, _ in got.values())
 
 
 HEAD = '| Design Timing Summary\n    WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints      WHS(ns)      THS(ns)  THS Failing Endpoints  THS Total Endpoints     WPWS(ns)     TPWS(ns)  TPWS Failing Endpoints  TPWS Total Endpoints\n    -------      -------\n'
@@ -31,4 +70,23 @@ if __name__ == '__main__':
         except ValueError as e: assert want and want in str(e), f'{e} instead of {want}'
     try: timing('nothing'); sys.exit('a report without a summary was accepted')
     except ValueError: pass
-    print(f'test_pins: PASS ({len(F)} files, {len(CASES) + 1} reports)')
+    row = lambda i, lim, act, sl, who='a': f'{i}   {60 + i}        [get_cells {who}]\n                    [get_cells b]\n                                   Slow              {lim:.3f}       {act:.3f}      {sl:.3f}\n'; S = lambda *r: '1. Bus Skew Report Summary\n---\n\nId  Position  From\n--  --\n' + ''.join(row(i + 1, *x) for i, x in enumerate(r)) + '\n2. Bus Skew Report Per Constraint\n'; ok = [(2, 0.5, 1.5), (3, 0.25, 2.75)]
+    B = lambda *l: '\n'.join(l + (f'POINTERS 2 constraints, {sum(x[0] in "CU" for x in l)} bits, {sum(x[0] != "C" for x in l)} wrong',)) + '\n'; c = [f'COVERED {i} 2.000 u/x_s1_reg[{k}] <- u/x_reg[{k}]' for i in (1, 2) for k in (0, 1)]; n = 0
+    for f, t, want in ((skew, S(*ok), 1.5), (skew, S(*ok, (16, 1, 15, 'dbg_hub/x')), 1.5), (skew, S(ok[0]), '1 of our 2'), (skew, S(ok[0], (16, 1, 15, 'dbg_hub/x')), '1 of our 2'), (skew, S(ok[0], (3, 3.5, -0.5)), 'violated: constraint [2]'), (skew, S(*ok, (16, 17, -1, 'dbg_hub/x')), 'violated: constraint [3]'), (skew, '', '0 of our 2'), (skew, S(*ok).split('1. Bus')[0], '0 of our 2'), (bits, B(*c), 4), (bits, B(*c[:3], 'UNCOVERED 2 2.000 u/x_s1_reg[1] <- u/y_reg[1]'), 'without a constraint'), (bits, B(*c[:2], 'EMPTY 2 2.000: 0 senders, 2 receivers: x'), 'EMPTY'),
+                       (bits, B(*c).replace('4 bits', '5 bits'), '4 bits listed of 5'), (bits, '\n'.join(c), 'not complete'), (bits, '', 'not complete')):
+        n += 1
+        try: got = f(t, 2)
+        except ValueError as e: got = str(e)
+        assert got == want if isinstance(want, (int, float)) else isinstance(got, str) and want in got, f'{f.__name__}: {got}, want {want}'
+    names = ['no_clock', 'constant_clock', 'pulse_width_clock', 'unconstrained_internal_endpoints', 'no_input_delay', 'no_output_delay', 'multiple_clock', 'generated_clocks', 'loops', 'partial_input_delay', 'partial_output_delay', 'latch_loops']
+    K = lambda add={}, N=names: 'check_timing report\n\n1. checking no_clock (1)\n2. checking constant_clock (0)\n\n' + ''.join(f'{i}. checking {a} ({len(l)})\n------\n There are {len(l)} of these. (HIGH)\n\n' + ''.join(z + '\n' for z in l) + '\n' for i, a in enumerate(N, 1) for l in [FREE.get(a, '').split() + add.get(a, [])])
+    for t, want in ((K(), 39), (K({'no_input_delay': ['sd_d[0]']}), "new ['sd_d[0]']"), (K({'loops': ['u_x/O']}), 'loops'), (K().replace('uart_txd\n', ''), "not there any more ['uart_txd']"), (K(N=names[:6]), '6 of 12'), ('', '0 of 12')):
+        n += 1
+        try: got = free(t)
+        except ValueError as e: got = str(e)
+        assert got == want if isinstance(want, int) else isinstance(got, str) and want in got, f'free: {got}, want {want}'
+    x = open(ROOT + '/fpga/atk_ku5_pc.xdc').read(); assert constraints(x) == 28, f'{constraints(x)} set_bus_skew in atk_ku5_pc.xdc: a queue more or less? (14 queues, 2 pointers each)'
+    for f in ('finish.tcl', 'build_ku5p_pc.tcl'):
+        t = open(f'{ROOT}/fpga/{f}').read(); assert 'ptr_bits "${outdir}/ptr_bits.rpt"' in t, f'{f} does not list the bits of the pointers'; assert 'check_timing -verbose -file "${outdir}/check_timing.rpt"' in t, f'{f} does not list what has no limit'
+    f = ROOT + '/tools/lab/sim/mkrelease.py'; assert not os.path.exists(f) or all(k in open(f).read() for k in ('timing(rt)', 'skew(', 'bits(', 'free(')), 'mkrelease.py leaves a check out'
+    print(f'test_pins: PASS ({len(F)} files, {len(CASES) + 1} timing reports, {n} reports of pointers and of ends without a limit)')

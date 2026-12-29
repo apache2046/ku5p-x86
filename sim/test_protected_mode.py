@@ -91,7 +91,7 @@ def check_case_result(t, res_line, chk_ram, strict_86box=False):
     parts = res_line.strip().split()
     if not parts or parts[0] != "RES":
         return f"malformed output: {res_line!r}", 0
-    ok = int(parts[1])
+    ok = parts[1] == '1'                         # (0: out of time, 2: stopped by an exception that cannot be delivered)
     saw_fault = int(parts[2])
     fvec = int(parts[3], 16)
     ferr = int(parts[4], 16)
@@ -122,7 +122,7 @@ def check_case_result(t, res_line, chk_ram, strict_86box=False):
     got_ram = [int(parts[idx + i], 16) for i in range(len(chk_ram))]
 
     if not ok:
-        return f"TIMEOUT/HANG (got_eip=0x{got_eip:x} fault={saw_fault}/{fvec})", 0
+        return f"{'SHUTDOWN' if parts[1] == '2' else 'TIMEOUT/HANG'} (got_eip=0x{got_eip:x} fault={saw_fault}/{fvec})", 0
 
     init = t["initial"]
     fin = t["final"]

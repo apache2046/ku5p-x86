@@ -19,6 +19,6 @@ b.key('Enter', delay=4); snap('start')
 if secs:
     r = probe(secs); open(f'{D}ra_{tag}_fps.txt', 'w').write(r)
     for l in r.split('\n'):
-        if 'SUMMARY' in l or 'PMU' in l or 'FLUSH' in l: print(l[:200])
+        if l.startswith('==='): print(l[:200])
     snap('end')
 sheet(fs, cols=4, size=(400, 300))

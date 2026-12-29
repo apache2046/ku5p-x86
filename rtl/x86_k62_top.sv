@@ -181,6 +181,7 @@ module x86_k62_top #(
   output logic         dbg_sys_faulted,
   output logic [4:0]   dbg_sys_fault_vec,
   output logic [15:0]  dbg_sys_fault_err,
+  output logic         dbg_sleeping,     // HLT has retired and waits for an interrupt
   output logic [31:0]  dbg_sys_done_eip,
   output logic [31:0]  dbg_f1_pc,
   output logic [2:0]   dbg_fb_cnt,
@@ -737,6 +738,7 @@ module x86_k62_top #(
   assign dbg_sys_faulted   = sys_done_faulted;
   assign dbg_sys_fault_vec = sys_done_fault_vec;
   assign dbg_sys_fault_err = sys_done_fault_err;
+  assign dbg_sleeping      = sys_sleeping;
   assign dbg_sys_done_eip       = sys_done_eip;
   assign dbg_sq_empty           = sq_empty && !l1d_busy && !mmu_hold_l1d;
   assign dbg_st_commit_v        = l1d_st_ack && (l1d_st_req || (sm_st_q == SM_ST_WAIT));

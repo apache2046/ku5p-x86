@@ -2,7 +2,7 @@
 Half-Life Uplink: timedemo ku1 four times, the game's own result from its console log (-condebug); Tribes: the same view, three windows of 10 s. Pictures frames/cg_<tag>_*.png, result res64/<tag>_cg.txt"""
 import os, labpath; labpath.cd('board')
 import re, subprocess, sys, time
-import dosbox, gfile
+import dosbox, gfile, pmu
 from bd import B
 tag = sys.argv[1]; only = sys.argv[2] if len(sys.argv) > 2 else ''; b = B(); n = 0; PROBE = (labpath.W + '/tools/ku5_jtag_probe.py'); OUT = open(f'res64/{tag}_cg.txt', 'a' if only else 'w', buffering=1); late0 = open('server_run.log').read().count('[LATE]')
 def say(*a): s = ' '.join(map(str, a)); print(s, flush=True); OUT.write(s + '\n')
@@ -27,8 +27,8 @@ if only != 'tribes':
 if not dosbox.open_box(b, new=True): sys.exit('no DOS box for Tribes')
 T = 105; b.type('cd \\tribes\ncls\n', 0.03); time.sleep(0.6); t0 = time.time(); b.type(f'\\grun {T} tribes.exe -host raindance\n', 0.03); time.sleep(50); s = shot('tribes')
 for i in range(3):
-    o = subprocess.run(['python3', '-B', PROBE, '--fps', '10'], capture_output=True, text=True).stdout; f = re.search(r'avg_uniq_fps=([\d.]+)', o); m = re.search(r'avg_mips=([\d.]+)', o); p = re.search(r'IPC=([\d.]+)', o)
-    say(f'tribes window {i}: {f[1] if f else None} fps  {m[1] if m else None} MIPS  IPC {p[1] if p else None}  {s}')
+    o = subprocess.run(['python3', '-B', PROBE, '--fps', '10'], capture_output=True, text=True).stdout; r = pmu.read(o)
+    say(f'tribes window {i}: {r['fps']} fps  {r['mips']} MIPS  IPC {r['ipc']}  {s}')
 shot('tribes_end')
 while time.time() - t0 < T + 10: time.sleep(2)
 shot('desk'); say('late answers of the disk server:', open('server_run.log').read().count('[LATE]') - late0)

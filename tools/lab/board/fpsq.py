@@ -1,6 +1,7 @@
 """fpsq.py <seconds> [label]: frame rate and the main counters on one line"""
 import labpath
-import re, subprocess, sys
+import subprocess, sys
+import pmu
 o = subprocess.run(['python3', '-B', (labpath.W + '/tools/ku5_jtag_probe.py'), '--fps', sys.argv[1]], capture_output=True, text=True).stdout
-g = lambda k: (re.search(k + r'=([\d.]+)', o) or ['', '?'])[1]
-print((sys.argv[2] if len(sys.argv) > 2 else '') + f': {g("avg_uniq_fps")} fps (refresh {g("avg_vs")} Hz), IPC {g("IPC")}, L1D misses {g("L1D_miss")} %, L2 {g("L2_DDR4")} %, {g("avg_mips")} MIPS')
+r = pmu.read(o); g = lambda k: '?' if r[k] is None else r[k]
+print((sys.argv[2] if len(sys.argv) > 2 else '') + f': {g("fps")} fps (refresh {g("vs")} Hz), IPC {g("ipc")}, L1D misses {g("l1d")} %, L2 {g("l2")} %, {g("mips")} MIPS' + ('' if r['valid'] else ', NOT VALID: ' + r['reason']))

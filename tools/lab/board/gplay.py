@@ -10,7 +10,7 @@ b = B(); O = '../apps/_shots'
 if float(fs) > 0:
     p = subprocess.Popen(['python3', '-B', (labpath.W + '/tools/ku5_jtag_probe.py'), '--fps', fs], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     if D: subprocess.run([PY, '-B', 'gkey.py', *D], check=True)
-    o = p.communicate()[0]; print('\n'.join(l[:230] for l in o.split('\n') if 'SUMMARY' in l or 'PMU' in l or 'FLUSH' in l))
+    o = p.communicate()[0]; print('\n'.join(l[:230] for l in o.split('\n') if l.startswith('===')))
 P = []
 for i in range(sh): f = f'{O}/{n}_{i}.png'; b.snap(f); P.append(f); time.sleep(1.5)
 R = sorted(glob.glob(f'../apps/{n.split("-")[0]}/ref/*.png'))[:4]; im = Image.new('RGB', (4 * 400, 600))
