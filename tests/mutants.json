@@ -4128,6 +4128,21 @@
   ]
  },
  {
+  "name": "memory_changes_direction_all_the_time",
+  "bug": "vd16, vd17: waiting writes went before the 3D card after 64 clocks; every change between reads and writes costs the DDR4 some ten clocks: Unreal was 4 % slower on the board, and no simulation showed it",
+  "fixed": "this commit",
+  "tests": [
+   "mem_share"
+  ],
+  "edits": [
+   [
+    "soc/ku5p_ddr4_bridge.sv",
+    "        if (&w_age_q) w_late <= 1'b1;\n",
+    "        if (&w_age_q[5:0]) w_late <= 1'b1;\n"
+   ]
+  ]
+ },
+ {
   "name": "disk_store_goes_before_the_voodoo",
   "bug": "to vd15: with nothing else to do the disk store always went before the Voodoo, which waited until the store stopped",
   "fixed": "this commit",

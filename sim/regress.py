@@ -122,6 +122,7 @@ def tasks(tier, py, tb, seed, jobs):
     T.append(('random', 'tag_word', [py, '-B', SIM + '/fuzz_tags.py', '--tb', tb, '--seeds', str(n), '--base', str(seed * 1000), '--jobs', '2'], 'x87 / MMX tag word'))
     T.append(('module', 'x87_exact', [py, '-B', SIM + '/x87_exact.py', '--tb', tb, '--n', '300000' if full else '10000', '--seed', str(seed)], 'x87 against exact arithmetic: rounding, precision, NaN, denormal results, transcendental instructions'))
     T.append(('module', 'checkers', [py, '-B', SIM + '/test_checkers.py', '--tb', tb], 'exemptions of silicon386.py and x87_exact.py take the known difference and nothing else; nothing tested is no success'))
+    T.append(('module', 'mem_share', [py, '-B', SIM + '/test_mem_share.py'], 'who gets how much of the DDR4, with the cost of changes between reads and writes: the 3D card is not slowed down, no write waits for ever'))
     T.append(('module', 'voodoo_random', [py, '-B', SIM + '/test_voodoo_random.py', '--seeds', '1:300' if full else '1:60', '--jobs', '4' if full else '2'], 'random operations on the 3D card: memory, counters, order of what follows a triangle'))
     T.append(('module', 'voodoo_card', [py, '-B', SIM + '/test_voodoo_card.py', str(seed)], 'the 3D card on its bus: queues, memory port, configuration, posted writes'))
     T.append(('directed', 'isa_sys', [py, '-B', SIM + '/test_isa_sys.py', '--tb', tb, *(['--full'] if full else [])], 'LOCK, gates, limits, restart after page faults, privileges, undefined opcodes'))
@@ -245,7 +246,7 @@ def catalogue(M):
 REAL_TIME = 'ut5_server|card_tool'                                       # programs that talk to each other over UDP with time limits: on a busy computer they can fail without any defect
 ALIVE = set()                                                           # process groups of the tests that are running
 LEAVE_OUT = ('docs/', 'release/', 'synth/reports/')                     # no test reads them
-NO_K62 = r'caches|muldiv|trans_|eq_|ut\d|audio_cdc|console_uart|win_post|s3_|vid_scaler|link|vhid|vid-port|card|mkcard|pins|regress_runner|disk_tools|probe_pmu|measure|voodoo|script_names|x87_trans_rom|test_pc_chipset_std'      # tests that do not use the simulator of the core
+NO_K62 = r'caches|muldiv|trans_|eq_|ut\d|audio_cdc|console_uart|win_post|s3_|vid_scaler|link|vhid|vid-port|card|mkcard|pins|regress_runner|disk_tools|probe_pmu|measure|mem_share|voodoo|script_names|x87_trans_rom|test_pc_chipset_std'      # tests that do not use the simulator of the core
 PROGRAMS = {'tb_k62': ('sim/tb_k62', ['make', 'build'], r'rtl/|sim/[^/]+\.(cpp|h)$|Makefile$'), 'caches': ('sim/obj_caches/caches', verilate('caches_wrap', CACHES, 'caches', 'sim/obj_caches'), '|'.join(CACHES)),
             'muldiv': ('sim/obj_muldiv/muldiv', verilate('muldiv_wrap', MULDIV, 'muldiv', 'sim/obj_muldiv'), '|'.join(MULDIV)), 'trans': ('sim/obj_trans/trans', verilate('trans_wrap', TRANS, 'trans', 'sim/obj_trans', RANDOM), '|'.join(TRANS + ['sim/ut/trans_hard.h']))}
 VERILATOR = '''#!%s
