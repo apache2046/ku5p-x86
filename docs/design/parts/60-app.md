@@ -16,8 +16,8 @@
 !data games
 
 ## 资料来源 {sources}
-- 结构参数：`rtl/`、`soc/`、`soc/vendor/`；表下的“来源”给出文件与行号，对应 vd15（提交 967a40e）。处理器核与 2D 部分的行号查对于 vd9；此后只有 `rtl/sys_unit.sv` 因 V86 返回的修正移动了几行。
-- 资源与时序：`.build/vd15/fpga/out_pc_soc/` 下的 Vivado 报告。
+- 结构参数：`rtl/`、`soc/`、`soc/vendor/`；表下的“来源”给出文件与行号，对应 vd15（提交 967a40e）；仲裁器、时钟约束和声音采样三处对应 vd18（提交 609c1a6）。处理器核与 2D 部分的行号查对于 vd9；此后只有 `rtl/sys_unit.sv` 因 V86 返回的修正移动了几行。
+- 资源与时序：`.build/vd18/fpga/out_pc_soc/` 下的 Vivado 报告，摘要在 `release/vd18/`。
 - 测量：`docs/RESULTS.md`、`docs/results-more.json`、`docs/WIN98-NOTES.md`；原始输出在 `.build/lab/board/res64/` 与 `.build/lab/voodoo/`。
 - 与同期处理器的比较：`docs/research/cpu2000.md`，列出每个公开成绩的网址与核对程度。
 - 开源部分：zSST（Voodoo 核）、Bochs BIOS、PC 芯片组与 OPL3 核；zSST 的来源与修改记录见 `soc/vendor/zsst/SOURCE.txt`。

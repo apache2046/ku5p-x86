@@ -5,7 +5,7 @@
   "repository": "https://github.com/apache2046/ku5p-x86",
   "branch": "claude-perf（d19b717）",
   "original": "release v6.4，提交 80144b0",
-  "current_release": "vd15，提交 967a40e，166.7 MHz（处理器和 2D 部分的逐项测量多来自 s34i，提交 94aa53e；vd15 上重测过，各组快 1～2 %）",
+  "current_release": "vd18，提交 609c1a6，169.0 MHz（处理器和 2D 部分的逐项测量多来自 s34i，提交 94aa53e；vd18 上重测过，各组快 2～3 %）",
   "labels": {
    "[板]": "实板测量",
    "[仿]": "RTL 仿真",

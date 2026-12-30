@@ -13,8 +13,8 @@
 | 预测 | TAGE 8K＋6 × 16K，统计修正器，ITTAGE，64 项链表返回栈，REP 次数预测 |
 | 缓存 | 微指令缓存 4,096 行；L1I 64 KB；L1D 128 KB；L2 1 MB；行均为 32 字节 |
 | 地址转换 | L1 TLB 指令、数据各 128 项；L2 TLB 8,192 项；页表遍历器 1 个 |
-| 面积 [时序] | 121,660 LUT，43,175 FF，230 RAMB36＋37 RAMB18，32 UltraRAM，75 DSP |
-!src `rtl/x86_k62_pkg.sv:9-46`、`rtl/x86_k62_top.sv`；面积取自 vd15 的 `route_hier.rpt`
+| 面积 [时序] | 120,714 LUT，43,499 FF，230 RAMB36＋37 RAMB18，32 UltraRAM，75 DSP |
+!src `rtl/x86_k62_pkg.sv:9-46`、`rtl/x86_k62_top.sv`；面积取自 vd18 的 `route_hier.rpt`
 
 ## 流水线 {pipe}
 微指令缓存命中时，从取指到执行 5 级；经译码器时 8 级。微指令缓存的行在 F2 直接写入微指令队列，不经过译码流水线末端的寄存器。

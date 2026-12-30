@@ -1,5 +1,5 @@
 """home.py: the first part of docs/index.html (what the project is, pictures, figures, how to begin) and all of docs/en/index.html, from the same data. build.py calls home(language).
-Numbers: PERF is the board acceptance of vd15 against v6.4 (docs/RESULTS.md, docs/WIN98-NOTES.md 3.10); everything else is also in the report and carries its label there."""
+Numbers: PERF is the board acceptance of vd18 against v6.4 (tools/lab/board/mkresults.py vd18, docs/WIN98-NOTES.md 4.2j); everything else is also in the report and carries its label there."""
 import html
 import figures
 E = html.escape
@@ -17,21 +17,21 @@ SHOTS = [
     ('ut', (640, 480), ('虚幻竞技场', 'Unreal Tournament'), ('Voodoo，固定录像 14.6 帧/秒', 'Voodoo, recorded demo at 14.6 fps')),
     ('halflife', (640, 480), ('半条命 Uplink', 'Half-Life: Uplink'), ('Voodoo，OpenGL，固定录像 50.8 帧/秒', 'Voodoo, OpenGL, recorded demo at 50.8 fps')),
     ('diablo2', (640, 480), ('暗黑破坏神 II', 'Diablo II'), ('Voodoo，Glide，25 帧/秒，游戏自身的上限', 'Voodoo, Glide, 25 fps, the limit of the game itself')),
-    ('redalert', (640, 400), ('红色警戒', 'Red Alert'), ('大战地图 37.4 帧/秒，640×400', 'Large battle at 37.4 fps, 640×400')),
+    ('redalert', (640, 400), ('红色警戒', 'Red Alert'), ('大战地图 37.0 帧/秒，640×400', 'Large battle at 37.0 fps, 640×400')),
 ]
 # (name zh, en), low, high, (remark zh, en)
 PERF = [
-    (('应用程序', 'Applications'), 2.12, 2.40, ('6 项与 7 项。含 MMX 与 32 位磁盘驱动的作用', '6 and 7 programs. Includes the effect of MMX and of 32-bit disk access')),
+    (('应用程序', 'Applications'), 2.16, 2.43, ('6 项与 7 项。含 MMX 与 32 位磁盘驱动的作用', '6 and 7 programs. Includes the effect of MMX and of 32-bit disk access')),
     (('半条命、Tribes、怪物卡车', 'Half-Life, Tribes, Monster Truck Madness'), 1.67, 1.67, ('软件渲染，3 项，在 s34i 上测得', 'Software rendering, 3 games, measured with s34i')),
-    (('SPEC95 类程序', 'SPEC95-class programs'), 1.62, 1.62, ('12 项，开源替代程序', '12 open-source stand-ins')),
-    (('DOS 游戏', 'DOS games'), 1.61, 1.61, ('13 项', '13 tests')),
-    (('星际争霸大战回放', 'StarCraft battle replays'), 1.42, 1.49, ('2 段', '2 replays')),
-    (('其中主时钟', 'Of which: clock'), 1.042, 1.042, ('160.0 → 166.7 MHz', '160.0 → 166.7 MHz')),
+    (('SPEC95 类程序', 'SPEC95-class programs'), 1.65, 1.65, ('12 项，开源替代程序', '12 open-source stand-ins')),
+    (('DOS 游戏', 'DOS games'), 1.63, 1.63, ('13 项', '13 tests')),
+    (('星际争霸大战回放', 'StarCraft battle replays'), 1.43, 1.52, ('2 段', '2 replays')),
+    (('其中主时钟', 'Of which: clock'), 1.056, 1.056, ('160.0 → 169.0 MHz', '160.0 → 169.0 MHz')),
 ]
 # Phil's DOS benchmark pack, frames a second, 320x200: 3DBench 1.0c, PC Player, Doom demo3 max, Quake demo1; ours on the board (tools/lab/board/dosbench.py), the others from their own pages on 28 December 2026 (docs/research/peers.md)
 TESTS = ['3DBench 1.0c', 'PC Player', 'Doom demo3', 'Quake demo1']
 PEERS = [
-    (('本项目 vd15', 'This project, vd15'), None, ('三发射乱序，166.7 MHz', 'three-wide out of order, 166.7 MHz'), (370.9, 134.1, 197.1, 94.6)),
+    (('本项目 vd18', 'This project, vd18'), None, ('三发射乱序，169.0 MHz', 'three-wide out of order, 169.0 MHz'), (377.6, 137.5, 199.7, 95.4)),
     ('z86_pc 0.2', 'https://github.com/nand2mario/z86_pc', ('三发射乱序，150 MHz（最坏情况 104.7）', 'three-wide out of order, 150 MHz (worst case 104.7)'), (154.7, 61.8, 90.0, 37.8)),
     ('ao486 TetriumDX', 'https://github.com/ZbuntowanyKamulec/ao486_TetriumDX_MiSTer', ('单发射顺序，75 MHz', 'scalar in order, 75 MHz'), (110.7, 22.6, 50.6, 16.5)),
     ('open486', 'https://github.com/open486/open486_fpga', ('8 级流水，100 MHz', '8-stage pipeline, 100 MHz'), (95.6, 22.8, 50.4, 17.0)),
@@ -75,13 +75,13 @@ T = dict(
     zh=dict(sub='一台做在单片 FPGA 里的 PC。乱序执行的 x86 处理器、芯片组、2D 与 3D 显卡全部是逻辑电路，运行原版 Windows 98、2000、XP 和 Linux。', src='GitHub 源码', begin='上手', dl='下载位流', report='技术报告', rel='发布版 {name}，{mhz} MHz，{part}', date='2026 年 12 月 30 日',
             nav=[('#peers', '对比'), ('#speed', '性能'), ('#parts', '结构'), ('#begin', '上手'), ('#docs', '文档'), ('#top', '技术报告')], other='English', theme='切换深浅色', shot='画面取自板子的 HDMI 输出，逐像素采集。', pick='选择画面',
             peers='据我们所知，最快的开源 FPGA x86 PC', peersp='同一个 DOS 测试包，320×200，帧/秒。四项都是第二名的 2.2 到 2.5 倍；乱序处理器、2D 引擎和 Voodoo 在同一片 FPGA 里，芯片中没有 ARM 硬核帮忙。', peersn='其他项目的数字取自它们自己的说明，2026 年 12 月 28 日查阅，没有复测；器件和运行环境不同。z86 是最接近的同类，也早于本项目公开了乱序 x86 核。', peersm='条件、出处与别人做得更好的地方', proj='项目',
-            speed='同样的工作，比起点版本快 1.4 到 2.4 倍', speedp='起点是 v6.4，同一块板子，160 MHz。时钟只贡献 4 %，其余来自每拍做的工作更多：浮点、访存、系统指令与显存写入。每组取几何平均，用发布版 vd15（166.7 MHz）在板上测得；vd18 的主时钟再快 1.4 %。', speedl='速度比，v6.4 为 1', more='逐项结果与口径', moreh='#sec-results',
+            speed='同样的工作，比起点版本快 1.4 到 2.4 倍', speedp='起点是 v6.4，同一块板子，160 MHz。时钟只贡献约 6 %，其余来自每拍做的工作更多：浮点、访存、系统指令与显存写入。每组取几何平均，用发布版 vd18 在板上测得，另注明的除外。', speedl='速度比，v6.4 为 1', more='逐项结果与口径', moreh='#sec-results',
             parts='四个部分，一片 FPGA', partsp='面积与布线后占用的 LUT 成比例。瓶颈是布线而不是逻辑：空闲的 22 % 大多用不上。', chapter='阅读这一篇', begin2='上手', beginp='板子是正点原子 ATK-KU5，还需要 JTAG 下载器、HDMI 显示器和一根网线。',
             beginn='仓库里没有操作系统、游戏和 3dfx 驱动；磁盘映像要用自己的安装介质制作。从源码构建目前只在作者的环境里完整跑过。', docs='文档', old='旧版 v6.4 的网页', oldt='改动之前的设计，留作对照', copy='复制', foot='为本项目写的源码以 MIT 许可证发布；整机含 GPL 3.0 的部分，整机与位流按 GPL 3.0 分发，见 THIRD_PARTY.md。游戏与操作系统的画面版权归各自的权利人。'),
     en=dict(sub='A PC inside a single FPGA. The out-of-order x86 processor, the chipset and both graphics cards are all logic; it runs unmodified Windows 98, 2000, XP and Linux.', src='Source on GitHub', begin='Get started', dl='Download', report='Technical report (Chinese)', rel='Release {name}, {mhz} MHz, {part}', date='30 December 2026',
             nav=[('#peers', 'Comparison'), ('#speed', 'Performance'), ('#parts', 'Architecture'), ('#begin', 'Get started'), ('#docs', 'Documents'), ('../#top', 'Report')], other='中文', theme='Light or dark', shot='Pictures are taken from the HDMI output of the board, pixel by pixel.', pick='Choose a picture',
             peers='To our knowledge the fastest open-source x86 PC on an FPGA', peersp='The same DOS benchmark pack, 320×200, frames a second: 2.2 to 2.5 times the next best in all four. The out-of-order processor, a 2D engine and a Voodoo share one FPGA, with no ARM core in the chip to help.', peersn='Figures of the other projects are from their own pages, read on 28 December 2026 and not measured again; devices and conditions differ. z86 is the closest relative, and its out-of-order x86 core was public before this one.', peersm='Conditions, sources and what others do better (Chinese)', proj='Project',
-            speed='The same work, 1.4 to 2.4 times as fast as the starting point', speedp='The starting point is v6.4 on the same board at 160 MHz. The clock adds only 4 %; the rest is more work per clock in floating point, memory access, system instructions and writes to video memory. Geometric means, measured on the board with release vd15 (166.7 MHz); the clock of vd18 is another 1.4 % faster.', speedl='Speed ratio, v6.4 is 1', more='All results and how they were measured (Chinese)', moreh='../#sec-results',
+            speed='The same work, 1.4 to 2.4 times as fast as the starting point', speedp='The starting point is v6.4 on the same board at 160 MHz. The clock adds only about 6 %; the rest is more work per clock in floating point, memory access, system instructions and writes to video memory. Geometric means, measured on the board with release vd18 unless noted.', speedl='Speed ratio, v6.4 is 1', more='All results and how they were measured (Chinese)', moreh='../#sec-results',
             parts='Four parts, one FPGA', partsp='Areas are in proportion to the LUTs used after routing. The limit is wiring, not logic: most of the free 22 % cannot be used.', chapter='Read the chapter (Chinese)', begin2='Get started', beginp='The board is an ALIENTEK ATK-KU5. You also need a JTAG cable, an HDMI display and an Ethernet cable.',
             beginn='The repository has no operating systems, games or 3dfx driver; disk images are made from your own installation media. So far the build from source has only been run in the author’s environment.', docs='Documents', old='Web page of v6.4', oldt='The design before the changes, for comparison', copy='Copy', foot='Source written here is under the MIT licence; the PC contains parts under the GPL 3.0, so the whole and its bitstreams are under the GPL 3.0, see THIRD_PARTY.md. Pictures of games and operating systems belong to their owners.'))
 CHIP_EN = {'CPU 处理器核': 'Processor core', '3D 加速器': '3D', 'SoC 平台': 'SoC platform', '2D 适配器': '2D adapter', '空闲': 'Free', '乱序后端': 'Out-of-order back end', '取指与译码（含微指令缓存）': 'Fetch and decode', 'x87 与 MMX': 'x87 and MMX', '装载/存储单元': 'Load/store unit', '系统单元': 'System', '分支预测': 'Branch', '乘除': 'Mul', '其余': 'Rest',
@@ -105,7 +105,7 @@ def home(lang, svg=chip):
     mx = [max(p[3][k] for p in PEERS) for k in range(4)]; nm = lambda p: f'<a href="{p[1]}">{E(L(p[0]))}</a>' if p[1] else E(L(p[0]))
     o.append(f'<section class="hs" id="peers"><div class="hh"><h2>{t["peers"]}</h2><p>{t["peersp"]}</p></div><div class="tw"><table class="peer"><thead><tr><th>{t["proj"]}</th>' + ''.join(f'<th>{x}</th>' for x in TESTS) + '</tr></thead><tbody>' + ''.join(f'<tr{" class=us" if not p[1] else ""}><th scope="row">{nm(p)}<small>{E(p[2][i])}</small></th>' + ''.join(f'<td><b>{v:.1f}</b><i style="width:{100 * v / mx[k]:.1f}%"></i></td>' for k, v in enumerate(p[3])) + '</tr>' for p in PEERS) + '</tbody></table></div>'
              f'<div class="tw"><table class="feat"><thead><tr><th></th>' + ''.join(f'<th>{E(L(p[0]))}</th>' for p in PEERS) + '</tr></thead><tbody>' + ''.join('<tr><th scope="row">' + E(f[0][i]) + '</th>' + ''.join(f'<td{" class=us" if k == 0 else ""}>{E(x[i])}</td>' for k, x in enumerate(f[1:])) + '</tr>' for f in FEAT) + f'</tbody></table></div><p class="nb">{t["peersn"]} <a href="{GH}/blob/main/docs/research/peers.md">{t["peersm"]}</a></p></section>')
-    M = 2.4; rows = ''.join(f'<div class="pr{" ck" if lo < 1.1 else ""}"><span class="pn">{E(n[i])}<small>{E(r[i])}</small></span><span class="pb0" aria-hidden="true"><i style="width:{100 * lo / M:.1f}%"></i>' + (f'<i class="hi" style="width:{100 * (hi - lo) / M:.1f}%"></i>' if hi > lo else '') + f'</span><span class="pv">×{lo:.2f}' + (f'–{hi:.2f}' if hi > lo else '') + '</span></div>' for n, lo, hi, r in PERF)
+    M = 2.5; rows = ''.join(f'<div class="pr{" ck" if lo < 1.1 else ""}"><span class="pn">{E(n[i])}<small>{E(r[i])}</small></span><span class="pb0" aria-hidden="true"><i style="width:{100 * lo / M:.1f}%"></i>' + (f'<i class="hi" style="width:{100 * (hi - lo) / M:.1f}%"></i>' if hi > lo else '') + f'</span><span class="pv">×{lo:.2f}' + (f'–{hi:.2f}' if hi > lo else '') + '</span></div>' for n, lo, hi, r in PERF)
     o.append(f'<section class="hs" id="speed"><div class="hh"><h2>{t["speed"]}</h2><p>{t["speedp"]}</p></div><div class="perf" style="--one:{100 / M:.2f}%"><p class="pl">{t["speedl"]} {lab("板")}</p>{rows}</div><p class="mo"><a href="{t["moreh"]}">{t["more"]}</a></p></section>')
     o.append(f'<section class="hs" id="parts"><div class="hh"><h2>{t["parts"]}</h2><p>{t["partsp"]}</p></div><div class="pt"><div class="cm">{svg(lang)}</div><div class="pl4">' + ''.join(f'<article style="--c:var(--{p})"><h3>{E(n[i])}</h3><p>{E(d[i])}</p><a href="{"" if lang == "zh" else "../"}#{p}">{t["chapter"]}</a></article>' for p, n, d in PARTS) + '</div></div></section>')
     o.append(f'<section class="hs" id="begin"><div class="hh"><h2>{t["begin2"]}</h2><p>{t["beginp"]}</p></div><ol class="steps">' + ''.join(f'<li><p>{E(a[i])}</p><pre class="sh">{E(c)}</pre></li>' for a, c in STEPS) + f'</ol><p class="nb">{t["beginn"]}</p></section>')

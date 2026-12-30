@@ -8,7 +8,7 @@
 
 这是第二代设计（分支 `main`，发布版 vd18，169.0 MHz）。第一代 v6.4 在分支 [`v1`](https://github.com/apache2046/ku5p-x86/tree/v1)；同样的工作，现在快 1.4～2.4 倍。
 
-**据我们所知，这是成绩最高的开源 FPGA x86 PC**：同一个 DOS 测试包的四项（3DBench 370.9、PC Player 134.1、Doom 197.1、Quake 94.6 帧/秒）都是已公开的第二名 z86_pc 的 2.2～2.5 倍（用发布版 vd15 在 166.7 MHz 下测得）。别人的数字取自各自的说明，条件和出处见 [docs/research/peers.md](docs/research/peers.md)。
+**据我们所知，这是成绩最高的开源 FPGA x86 PC**：同一个 DOS 测试包的四项（3DBench 377.6、PC Player 137.5、Doom 199.7、Quake 95.4 帧/秒）都是已公开的第二名 z86_pc 的 2.2～2.5 倍（用发布版 vd18 在 169.0 MHz 下测得）。别人的数字取自各自的说明，条件和出处见 [docs/research/peers.md](docs/research/peers.md)。
 
 - 板子：正点原子 ATK-KU5（Xilinx Kintex UltraScale+ `xcku5p-ffvb676-2-i`，2 GB DDR4），HDMI 输出 720p60。
 - 处理器：3 发射乱序 i686（P6 指令集加 MMX、80 位 x87），一级缓存 64 KB（指令）＋128 KB（数据），二级缓存 1 MB。

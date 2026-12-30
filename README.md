@@ -22,12 +22,12 @@ To our knowledge the fastest one that has been published. Phil's DOS benchmark p
 
 | | this project | [z86_pc 0.2](https://github.com/nand2mario/z86_pc) | [ao486 TetriumDX](https://github.com/ZbuntowanyKamulec/ao486_TetriumDX_MiSTer) | [open486](https://github.com/open486/open486_fpga) |
 |---|--:|--:|--:|--:|
-| 3DBench 1.0c | **370.9** | 154.7 | 110.7 | 95.6 |
-| PC Player Benchmark | **134.1** | 61.8 | 22.6 | 22.8 |
-| Doom demo3, maximum detail | **197.1** | 90.0 | 50.6 | 50.4 |
-| Quake demo1 | **94.6** | 37.8 | 16.5 | 17.0 |
+| 3DBench 1.0c | **377.6** | 154.7 | 110.7 | 95.6 |
+| PC Player Benchmark | **137.5** | 61.8 | 22.6 | 22.8 |
+| Doom demo3, maximum detail | **199.7** | 90.0 | 50.6 | 50.4 |
+| Quake demo1 | **95.4** | 37.8 | 16.5 | 17.0 |
 
-Ours were measured with release vd15 at 166.7 MHz. The figures of the other projects are from their own pages (28 December 2026), not measured again; devices and conditions differ. The out-of-order processor, a 2D engine and a Voodoo share one FPGA without an ARM core. z86 is the closest relative, and its out-of-order core was public first. Conditions, sources and what others do better: [peers.md](docs/research/peers.md) (Chinese).
+Ours were measured with release vd18 at 169.0 MHz. The figures of the other projects are from their own pages (28 December 2026), not measured again; devices and conditions differ. The out-of-order processor, a 2D engine and a Voodoo share one FPGA without an ARM core. z86 is the closest relative, and its out-of-order core was public first. Conditions, sources and what others do better: [peers.md](docs/research/peers.md) (Chinese).
 
 ## Speed
 
@@ -35,13 +35,13 @@ Measured on the board, against v6.4 on the same board at 160 MHz (geometric mean
 
 | Work | Speed ratio |
 |---|--:|
-| Applications (6 and 7 programs; includes MMX and 32-bit disk access) | 2.12–2.40 |
-| SPEC95-class programs (12 open stand-ins) | 1.62 |
-| DOS games (13 tests) | 1.61 |
-| StarCraft battle replays (2) | 1.42–1.49 |
-| of which the clock | 1.04 |
+| Applications (6 and 7 programs; includes MMX and 32-bit disk access) | 2.16–2.43 |
+| SPEC95-class programs (12 open stand-ins) | 1.65 |
+| DOS games (13 tests) | 1.63 |
+| StarCraft battle replays (2) | 1.43–1.52 |
+| of which the clock | 1.06 |
 
-Compared with published results of real machines it is as fast as a Pentium II of about 250 to 450 MHz, depending on the program ([sources](docs/research/cpu2000.md), Chinese). With the Voodoo: Half-Life: Uplink 50.6 fps, Unreal 30.0 fps, Unreal Tournament 14.2 fps, all at 640×480.
+Compared with published results of real machines it is as fast as a Pentium II of about 250 to 450 MHz, depending on the program ([sources](docs/research/cpu2000.md), Chinese). With the Voodoo: Half-Life: Uplink 50.8 fps, Unreal 30.7 fps, Unreal Tournament 14.6 fps, all at 640×480.
 
 ## Try it without a board
 
