@@ -6,9 +6,9 @@
 
 一台做在单片 FPGA 里的 PC：乱序执行的 x86 处理器，加上芯片组、S3 与 3dfx Voodoo 两块显卡、IDE 硬盘、声卡、键盘鼠标，能运行 Windows 98、2000、XP、Linux 和那个年代的游戏、应用程序。
 
-这是第二代设计（分支 `main`，发布版 vd15）。第一代 v6.4 在分支 [`v1`](https://github.com/apache2046/ku5p-x86/tree/v1)；同样的工作，现在快 1.4～2.4 倍。
+这是第二代设计（分支 `main`，发布版 vd18，169.0 MHz）。第一代 v6.4 在分支 [`v1`](https://github.com/apache2046/ku5p-x86/tree/v1)；同样的工作，现在快 1.4～2.4 倍。
 
-**据我们所知，这是成绩最高的开源 FPGA x86 PC**：同一个 DOS 测试包的四项（3DBench 370.9、PC Player 134.1、Doom 197.1、Quake 94.6 帧/秒）都是已公开的第二名 z86_pc 的 2.2～2.5 倍。别人的数字取自各自的说明，条件和出处见 [docs/research/peers.md](docs/research/peers.md)。
+**据我们所知，这是成绩最高的开源 FPGA x86 PC**：同一个 DOS 测试包的四项（3DBench 370.9、PC Player 134.1、Doom 197.1、Quake 94.6 帧/秒）都是已公开的第二名 z86_pc 的 2.2～2.5 倍（用发布版 vd15 在 166.7 MHz 下测得）。别人的数字取自各自的说明，条件和出处见 [docs/research/peers.md](docs/research/peers.md)。
 
 - 板子：正点原子 ATK-KU5（Xilinx Kintex UltraScale+ `xcku5p-ffvb676-2-i`，2 GB DDR4），HDMI 输出 720p60。
 - 处理器：3 发射乱序 i686（P6 指令集加 MMX、80 位 x87），一级缓存 64 KB（指令）＋128 KB（数据），二级缓存 1 MB。
@@ -17,7 +17,7 @@
 
 ## 使用
 
-现成的位流在 [Releases](https://github.com/apache2046/ku5p-x86/releases)，只能用于装 `xcku5p-ffvb676-2-i` 的正点原子 ATK-KU5（别的板子引脚不同），下载后放到 `release/vd15/`。电脑一侧的程序按 macOS 编写。
+现成的位流在 [Releases](https://github.com/apache2046/ku5p-x86/releases)，只能用于装 `xcku5p-ffvb676-2-i` 的正点原子 ATK-KU5（别的板子引脚不同），下载后放到 `release/vd18/`。电脑一侧的程序按 macOS 编写。
 
 
 ```sh
@@ -45,7 +45,7 @@
 
 每张盘第一次用时克隆一份给你（`my_<名字>.img`），改动都在自己的那份里；测试用的原件不变。
 
-**不接电脑启动**：板上的配置闪存里已写入 vd15，TF 卡里有 8 张盘。上电后 2 秒内出现菜单，用板上的 KEY1 换下一张、KEY0 启动；什么都不按，10 秒后启动第 1 张。盘：1 Windows 98、2 Windows 2000、3 Windows XP、4 Linux（用户名和密码都是 ku5）、5 games_a、6 games_c、7 games_d、8 apps。整张盘读进板上内存，之后的写入只留在内存里，断电或按 KEY_RST 就恢复原样，卡本身从不被写。键盘和鼠标仍然经网线来自电脑（`./ku5 card` 会启动键鼠服务）。
+**不接电脑启动**：板上的配置闪存里已写入 vd18，TF 卡里有 8 张盘。上电后 2 秒内出现菜单，用板上的 KEY1 换下一张、KEY0 启动；什么都不按，10 秒后启动第 1 张。盘：1 Windows 98、2 Windows 2000、3 Windows XP、4 Linux（用户名和密码都是 ku5）、5 games_a、6 games_c、7 games_d、8 apps。整张盘读进板上内存，之后的写入只留在内存里，断电或按 KEY_RST 就恢复原样，卡本身从不被写。键盘和鼠标仍然经网线来自电脑（`./ku5 card` 会启动键鼠服务）。
 换卡的内容：整张卡用 `tools/mkcard.py` 和 `tools/ku5_card.py`，只换一张盘用 `tools/cardslot.py`；XP 这样的 FAT32 盘先用 `tools/lab/nt5/shrink32.py` 缩到 1792 MB。
 
 `./ku5` 不带参数列出全部命令。画面窗口（KU5View）里 ⌘K 开始或结束用本机键鼠控制板子，⌘G 是游戏模式（锁定指针）。
@@ -70,7 +70,7 @@ vivado -mode batch -source regen_ddr4_2025.tcl      # DDR4 控制器，由仓库
 vivado -mode batch -source build_ku5p_pc.tcl        # 整机，默认 160 MHz；数小时，内存峰值约 18 GB
 ```
 
-发布版的 166.7 MHz 来自同一网表的几次布局中最好的一次（`tools/lab/sim/build.py`、`trials.py`）。这些脚本按作者的环境写成（虚拟机里的 Vivado），在别的机器上完整构建还没有试过。
+发布版的 169.0 MHz 来自多次布局中最好的一次（`tools/lab/sim/build.py`、`trials.py`）。这些脚本按作者的环境写成（虚拟机里的 Vivado），在别的机器上完整构建还没有试过。
 
 ## 目录
 

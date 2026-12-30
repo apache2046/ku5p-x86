@@ -5,7 +5,7 @@ import figures
 E = html.escape
 GH = 'https://github.com/apache2046/ku5p-x86'
 SITE = 'https://apache2046.github.io/ku5p-x86/'
-REL = dict(name='vd15', mhz='166.7', part='xcku5p-ffvb676-2-i')
+REL = dict(name='vd18', mhz='169.0', part='xcku5p-ffvb676-2-i')
 # picture, size, (title zh, en), (text zh, en)
 SHOTS = [
     ('winxp', (800, 600), ('Windows XP SP3', 'Windows XP SP3'), ('自带的 S3 与 IDE 驱动，800×600，16 位色', 'Its own S3 and IDE drivers, 800×600, 16-bit colour')),
@@ -13,9 +13,9 @@ SHOTS = [
     ('win2000', (800, 600), ('Windows 2000 SP4', 'Windows 2000 SP4'), ('自带的 S3 与 IDE 驱动', 'Its own S3 and IDE drivers')),
     ('linux', (800, 600), ('Linux 4.9', 'Linux 4.9'), ('Debian 9 用户态，13 秒到桌面', 'Debian 9 userland, desktop in 13 seconds')),
     ('starcraft', (640, 480), ('星际争霸：母巢之战', 'StarCraft: Brood War'), ('200 对 200 的大战地图，2D 引擎，640×480', '200 against 200 units, 2D engine, 640×480')),
-    ('unreal', (640, 480), ('Unreal', 'Unreal'), ('Voodoo，时间演示 30.0 帧/秒', 'Voodoo, time demo at 30.0 fps')),
-    ('ut', (640, 480), ('虚幻竞技场', 'Unreal Tournament'), ('Voodoo，固定录像 14.2 帧/秒', 'Voodoo, recorded demo at 14.2 fps')),
-    ('halflife', (640, 480), ('半条命 Uplink', 'Half-Life: Uplink'), ('Voodoo，OpenGL，固定录像 50.6 帧/秒', 'Voodoo, OpenGL, recorded demo at 50.6 fps')),
+    ('unreal', (640, 480), ('Unreal', 'Unreal'), ('Voodoo，时间演示 30.7 帧/秒', 'Voodoo, time demo at 30.7 fps')),
+    ('ut', (640, 480), ('虚幻竞技场', 'Unreal Tournament'), ('Voodoo，固定录像 14.6 帧/秒', 'Voodoo, recorded demo at 14.6 fps')),
+    ('halflife', (640, 480), ('半条命 Uplink', 'Half-Life: Uplink'), ('Voodoo，OpenGL，固定录像 50.8 帧/秒', 'Voodoo, OpenGL, recorded demo at 50.8 fps')),
     ('diablo2', (640, 480), ('暗黑破坏神 II', 'Diablo II'), ('Voodoo，Glide，25 帧/秒，游戏自身的上限', 'Voodoo, Glide, 25 fps, the limit of the game itself')),
     ('redalert', (640, 400), ('红色警戒', 'Red Alert'), ('大战地图 37.4 帧/秒，640×400', 'Large battle at 37.4 fps, 640×400')),
 ]
@@ -43,10 +43,10 @@ FEAT = [
     (('3D 加速', '3D accelerator'), ('Voodoo', 'Voodoo'), ('未写明', 'not stated'), ('无', 'none'), ('没有提到', 'not mentioned')),
 ]
 FIGS = [
-    ('166.7 MHz', ('主时钟，布线后建立、保持与脉宽全部满足', 'Main clock; set-up, hold and pulse width met after routing'), '时序'),
+    ('169.0 MHz', ('主时钟，布线后建立、保持与脉宽全部满足', 'Main clock; set-up, hold and pulse width met after routing'), '时序'),
     (('3 µop/拍', '3 µops/clock'), ('乱序执行，重排序缓冲 64 项，带 80 位 x87 与 MMX', 'Out of order, 64-entry reorder buffer, 80-bit x87 and MMX'), 'RTL'),
     ('250–450 MHz', ('折合 Pentium II 的主频，随程序而异', 'Pentium II clock with the same speed, depending on the program'), '推导'),
-    ('78.3 %', ('占用的 LUT，处理器、芯片组和两块显卡都在一片 FPGA 里', 'LUTs used: processor, chipset and both graphics cards in one FPGA'), '时序'),
+    ('78.1 %', ('占用的 LUT，处理器、芯片组和两块显卡都在一片 FPGA 里', 'LUTs used: processor, chipset and both graphics cards in one FPGA'), '时序'),
     ('×2.2–2.5', ('四项 DOS 测试，对已公开的开源同类中的第二名', 'Four DOS benchmarks, against the next best published open-source project'), '推导'),
     ('5', ('种操作系统到桌面：Windows 98、2000、XP，Linux，ReactOS', 'operating systems reach the desktop: Windows 98, 2000, XP, Linux, ReactOS'), '板'),
 ]
@@ -63,7 +63,7 @@ PARTS = [
 ]
 STEPS = [
     (('克隆，建立 Python 环境，跑一遍回归。不需要板子，需要 Verilator。', 'Clone, set up Python and run the regression. No board needed; Verilator is.'), f'git clone {GH}.git\ncd ku5p-x86\npython3 tools/lab/setup.py\nmake regress'),
-    (('下载发布版位流，放到 release/vd15。只能用于这块板子：别的板子引脚不同。也可以用 Vivado 2025.2 从源码生成，见 README。', 'Download the bitstream of the release into release/vd15. It is for this board only: other boards have other pins. Or build it from source with Vivado 2025.2, see the README.'), f'curl -L -o release/vd15/ku5p_x86_pc_soc.bit {GH}/releases/download/vd15/ku5p_x86_pc_soc.bit'),
+    (('下载发布版位流，放到 release/vd18。只能用于这块板子：别的板子引脚不同。也可以用 Vivado 2025.2 从源码生成，见 README。', 'Download the bitstream of the release into release/vd18. It is for this board only: other boards have other pins. Or build it from source with Vivado 2025.2, see the README.'), f'curl -L -o release/vd18/ku5p_x86_pc_soc.bit {GH}/releases/download/vd18/ku5p_x86_pc_soc.bit'),
     (('启动。电脑通过 JTAG 装入位流，经千兆网线提供磁盘、键盘和鼠标，画面从 HDMI 输出。', 'Start. The computer loads the bitstream over JTAG and serves disk, keyboard and mouse over the Ethernet cable; the picture is on HDMI.'), '# Windows 98, Windows XP, microSD\n./ku5 start\n./ku5 start --image xp\n./ku5 card'),
 ]
 DOCS = [
@@ -72,16 +72,16 @@ DOCS = [
     ('docs/research/linux.md', ('Linux', 'Linux')), ('docs/research/tf-disk.md', ('不接电脑，从 microSD 卡启动', 'Starting from a microSD card without a computer')), ('THIRD_PARTY.md', ('第三方部分与许可证', 'Third-party parts and licences')),
 ]
 T = dict(
-    zh=dict(sub='一台做在单片 FPGA 里的 PC。乱序执行的 x86 处理器、芯片组、2D 与 3D 显卡全部是逻辑电路，运行原版 Windows 98、2000、XP 和 Linux。', src='GitHub 源码', begin='上手', dl='下载位流', report='技术报告', rel='发布版 {name}，{mhz} MHz，{part}', date='2026 年 12 月 28 日',
+    zh=dict(sub='一台做在单片 FPGA 里的 PC。乱序执行的 x86 处理器、芯片组、2D 与 3D 显卡全部是逻辑电路，运行原版 Windows 98、2000、XP 和 Linux。', src='GitHub 源码', begin='上手', dl='下载位流', report='技术报告', rel='发布版 {name}，{mhz} MHz，{part}', date='2026 年 12 月 30 日',
             nav=[('#peers', '对比'), ('#speed', '性能'), ('#parts', '结构'), ('#begin', '上手'), ('#docs', '文档'), ('#top', '技术报告')], other='English', theme='切换深浅色', shot='画面取自板子的 HDMI 输出，逐像素采集。', pick='选择画面',
             peers='据我们所知，最快的开源 FPGA x86 PC', peersp='同一个 DOS 测试包，320×200，帧/秒。四项都是第二名的 2.2 到 2.5 倍；乱序处理器、2D 引擎和 Voodoo 在同一片 FPGA 里，芯片中没有 ARM 硬核帮忙。', peersn='其他项目的数字取自它们自己的说明，2026 年 12 月 28 日查阅，没有复测；器件和运行环境不同。z86 是最接近的同类，也早于本项目公开了乱序 x86 核。', peersm='条件、出处与别人做得更好的地方', proj='项目',
-            speed='同样的工作，比起点版本快 1.4 到 2.4 倍', speedp='起点是 v6.4，同一块板子，160 MHz。时钟只贡献 4 %，其余来自每拍做的工作更多：浮点、访存、系统指令与显存写入。每组取几何平均，在板上测得。', speedl='速度比，v6.4 为 1', more='逐项结果与口径', moreh='#sec-results',
+            speed='同样的工作，比起点版本快 1.4 到 2.4 倍', speedp='起点是 v6.4，同一块板子，160 MHz。时钟只贡献 4 %，其余来自每拍做的工作更多：浮点、访存、系统指令与显存写入。每组取几何平均，用发布版 vd15（166.7 MHz）在板上测得；vd18 的主时钟再快 1.4 %。', speedl='速度比，v6.4 为 1', more='逐项结果与口径', moreh='#sec-results',
             parts='四个部分，一片 FPGA', partsp='面积与布线后占用的 LUT 成比例。瓶颈是布线而不是逻辑：空闲的 22 % 大多用不上。', chapter='阅读这一篇', begin2='上手', beginp='板子是正点原子 ATK-KU5，还需要 JTAG 下载器、HDMI 显示器和一根网线。',
             beginn='仓库里没有操作系统、游戏和 3dfx 驱动；磁盘映像要用自己的安装介质制作。从源码构建目前只在作者的环境里完整跑过。', docs='文档', old='旧版 v6.4 的网页', oldt='改动之前的设计，留作对照', copy='复制', foot='为本项目写的源码以 MIT 许可证发布；整机含 GPL 3.0 的部分，整机与位流按 GPL 3.0 分发，见 THIRD_PARTY.md。游戏与操作系统的画面版权归各自的权利人。'),
-    en=dict(sub='A PC inside a single FPGA. The out-of-order x86 processor, the chipset and both graphics cards are all logic; it runs unmodified Windows 98, 2000, XP and Linux.', src='Source on GitHub', begin='Get started', dl='Download', report='Technical report (Chinese)', rel='Release {name}, {mhz} MHz, {part}', date='28 December 2026',
+    en=dict(sub='A PC inside a single FPGA. The out-of-order x86 processor, the chipset and both graphics cards are all logic; it runs unmodified Windows 98, 2000, XP and Linux.', src='Source on GitHub', begin='Get started', dl='Download', report='Technical report (Chinese)', rel='Release {name}, {mhz} MHz, {part}', date='30 December 2026',
             nav=[('#peers', 'Comparison'), ('#speed', 'Performance'), ('#parts', 'Architecture'), ('#begin', 'Get started'), ('#docs', 'Documents'), ('../#top', 'Report')], other='中文', theme='Light or dark', shot='Pictures are taken from the HDMI output of the board, pixel by pixel.', pick='Choose a picture',
             peers='To our knowledge the fastest open-source x86 PC on an FPGA', peersp='The same DOS benchmark pack, 320×200, frames a second: 2.2 to 2.5 times the next best in all four. The out-of-order processor, a 2D engine and a Voodoo share one FPGA, with no ARM core in the chip to help.', peersn='Figures of the other projects are from their own pages, read on 28 December 2026 and not measured again; devices and conditions differ. z86 is the closest relative, and its out-of-order x86 core was public before this one.', peersm='Conditions, sources and what others do better (Chinese)', proj='Project',
-            speed='The same work, 1.4 to 2.4 times as fast as the starting point', speedp='The starting point is v6.4 on the same board at 160 MHz. The clock adds only 4 %; the rest is more work per clock in floating point, memory access, system instructions and writes to video memory. Geometric means, measured on the board.', speedl='Speed ratio, v6.4 is 1', more='All results and how they were measured (Chinese)', moreh='../#sec-results',
+            speed='The same work, 1.4 to 2.4 times as fast as the starting point', speedp='The starting point is v6.4 on the same board at 160 MHz. The clock adds only 4 %; the rest is more work per clock in floating point, memory access, system instructions and writes to video memory. Geometric means, measured on the board with release vd15 (166.7 MHz); the clock of vd18 is another 1.4 % faster.', speedl='Speed ratio, v6.4 is 1', more='All results and how they were measured (Chinese)', moreh='../#sec-results',
             parts='Four parts, one FPGA', partsp='Areas are in proportion to the LUTs used after routing. The limit is wiring, not logic: most of the free 22 % cannot be used.', chapter='Read the chapter (Chinese)', begin2='Get started', beginp='The board is an ALIENTEK ATK-KU5. You also need a JTAG cable, an HDMI display and an Ethernet cable.',
             beginn='The repository has no operating systems, games or 3dfx driver; disk images are made from your own installation media. So far the build from source has only been run in the author’s environment.', docs='Documents', old='Web page of v6.4', oldt='The design before the changes, for comparison', copy='Copy', foot='Source written here is under the MIT licence; the PC contains parts under the GPL 3.0, so the whole and its bitstreams are under the GPL 3.0, see THIRD_PARTY.md. Pictures of games and operating systems belong to their owners.'))
 CHIP_EN = {'CPU 处理器核': 'Processor core', '3D 加速器': '3D', 'SoC 平台': 'SoC platform', '2D 适配器': '2D adapter', '空闲': 'Free', '乱序后端': 'Out-of-order back end', '取指与译码（含微指令缓存）': 'Fetch and decode', 'x87 与 MMX': 'x87 and MMX', '装载/存储单元': 'Load/store unit', '系统单元': 'System', '分支预测': 'Branch', '乘除': 'Mul', '其余': 'Rest',

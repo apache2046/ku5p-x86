@@ -11,7 +11,7 @@ except ValueError as e: sys.exit(f'refused: {e}')
 wns, whs, wpws, tot = q['wns'], q['whs'], q['wpws'], q['total']
 u = open(O + '/route_util.rpt').read(); use = lambda k: next((l.split('|')[2].strip() + ' (' + l.split('|')[-2].strip() + ' %)' for l in u.split('\n') if re.match(r'\|\s*' + re.escape(k), l)), '?')
 rev = open(B + '/REV.txt').read().split('\n')[0]
-os.makedirs(R, exist_ok=True); shutil.copy(O + '/ku5p_x86_pc_soc.bit', R); shutil.copy(O + '/route_util.rpt', R); open(R + '/timing_summary.txt', 'w').write(rt[max(0, rt.find('Timing Summary Report') - 200):i + 9000]); h = hashlib.sha256(open(R + '/ku5p_x86_pc_soc.bit', 'rb').read()).hexdigest()
+os.makedirs(R, exist_ok=True); shutil.copy(O + '/ku5p_x86_pc_soc.bit', R); open(R + '/route_util.rpt', 'w').write(re.sub(r'(\| Host +: )\S+', r'\1-', open(O + '/route_util.rpt').read())); open(R + '/timing_summary.txt', 'w').write(rt[max(0, rt.find('Timing Summary Report') - 200):i + 9000]); h = hashlib.sha256(open(R + '/ku5p_x86_pc_soc.bit', 'rb').read()).hexdigest()
 open(R + '/README.md', 'w').write(f'''# {tag}：{mhz:.1f} MHz
 
 - 代码：提交 `{rev}`（分支 `claude-perf`）；Vivado 2025.2，器件 xcku5p-ffvb676-2-i。

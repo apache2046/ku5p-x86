@@ -5367,7 +5367,7 @@
  },
  {
   "name": "usual_lines_count_as_a_verdict",
-  "bug": "to 7611cb0: a script that crashed behind \"361 different, all read back\" had found a planted defect (Astra v5: 12 of 213 outputs)",
+  "bug": "to fac99d7: a script that crashed behind \"361 different, all read back\" had found a planted defect (Astra v5: 12 of 213 outputs)",
   "fixed": "this commit",
   "tests": [
    "regress_runner"
@@ -5382,7 +5382,7 @@
  },
  {
   "name": "probe_without_a_number_to_compare_with",
-  "bug": "to 7611cb0: a new speed probe that was not in the baseline was measured and never compared (Astra v5)",
+  "bug": "to fac99d7: a new speed probe that was not in the baseline was measured and never compared (Astra v5)",
   "fixed": "this commit",
   "tests": [
    "regress_runner"
@@ -5397,7 +5397,7 @@
  },
  {
   "name": "slowdown_rounded_down_to_the_limit",
-  "bug": "to 7611cb0: 2.04 % slower was rounded to 2.0 and passed (Astra v5)",
+  "bug": "to fac99d7: 2.04 % slower was rounded to 2.0 and passed (Astra v5)",
   "fixed": "this commit",
   "tests": [
    "regress_runner"
@@ -5412,7 +5412,7 @@
  },
  {
   "name": "release_takes_the_clock_of_a_log",
-  "bug": "to 7611cb0: the frequency of a release came from the newest log: a failed try at 169 MHz changed the page of a 166.7 MHz design (Astra v5, R3)",
+  "bug": "to fac99d7: the frequency of a release came from the newest log: a failed try at 169 MHz changed the page of a 166.7 MHz design (Astra v5, R3)",
   "fixed": "this commit",
   "tests": [
    "pins"
@@ -5427,7 +5427,7 @@
  },
  {
   "name": "repeated_line_hides_a_pointer",
-  "bug": "to 7611cb0: the list of the pointer bits was counted, not read: one line five times passed for a pointer that was missing (Astra v5, R4)",
+  "bug": "to fac99d7: the list of the pointer bits was counted, not read: one line five times passed for a pointer that was missing (Astra v5, R4)",
   "fixed": "this commit",
   "tests": [
    "pins"

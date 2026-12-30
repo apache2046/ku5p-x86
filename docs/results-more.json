@@ -306,32 +306,32 @@
    "name": "虚幻竞技场，固定录像 309 帧，640×480×16，3 次平均",
    "soft": 8.7,
    "first": 10.09,
-   "new": 14.18,
-   "source": "vd15：.build/lab/voodoo/vdall_vd15.txt，board/ulgl_vd15.png，res64/vd15_full.txt；其余见 WIN98-NOTES.md 3.10"
+   "new": 14.6,
+   "source": "vd18：.build/lab/voodoo/vdall_vd18.txt，res64/u18_*_v18d_unreal.txt，res64/vd18_qual.txt，res64/vd18_full.txt；其余见 WIN98-NOTES.md 3.10"
   },
   {
    "name": "Unreal，时间演示，640×480×16，两圈平均",
    "soft": 10.45,
    "first": 13.74,
-   "new": 30.03,
-   "source": "vd15：.build/lab/voodoo/vdall_vd15.txt，board/ulgl_vd15.png，res64/vd15_full.txt；其余见 WIN98-NOTES.md 3.10"
+   "new": 30.7,
+   "source": "vd18：.build/lab/voodoo/vdall_vd18.txt，res64/u18_*_v18d_unreal.txt，res64/vd18_qual.txt，res64/vd18_full.txt；其余见 WIN98-NOTES.md 3.10"
   },
   {
    "name": "半条命 Uplink，固定录像 382 帧，640×480×16（3dfx 的小 OpenGL）",
    "soft": 22.4,
    "first": null,
-   "new": 50.63,
-   "source": "vd15：.build/lab/voodoo/vdall_vd15.txt，board/ulgl_vd15.png，res64/vd15_full.txt；其余见 WIN98-NOTES.md 3.10"
+   "new": 50.8,
+   "source": "vd18：.build/lab/voodoo/vdall_vd18.txt，res64/u18_*_v18d_unreal.txt，res64/vd18_qual.txt，res64/vd18_full.txt；其余见 WIN98-NOTES.md 3.10"
   },
   {
    "name": "Starsiege Tribes，同一视角，640×480×16",
    "soft": 20.1,
    "first": null,
-   "new": 39.67,
-   "source": "vd15：.build/lab/voodoo/vdall_vd15.txt，board/ulgl_vd15.png，res64/vd15_full.txt；其余见 WIN98-NOTES.md 3.10"
+   "new": 39.7,
+   "source": "vd18：.build/lab/voodoo/vdall_vd18.txt，res64/u18_*_v18d_unreal.txt，res64/vd18_qual.txt，res64/vd18_full.txt；其余见 WIN98-NOTES.md 3.10"
   },
   {
-   "name": "暗黑破坏神 II 试玩版，罗格营地（Glide 3；游戏自己限速 25）",
+   "name": "暗黑破坏神 II 试玩版，罗格营地（Glide 3；游戏自己限速 25；vd15 测得）",
    "soft": 25.0,
    "first": null,
    "new": 25.0,
